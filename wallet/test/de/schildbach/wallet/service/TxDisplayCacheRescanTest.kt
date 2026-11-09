@@ -294,6 +294,8 @@ class TxDisplayCacheRescanTest {
         verify(timeout = 5_000, exactly = 2) { cutoverUi.requestFullReconcile() }
         coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(emptyList(), emptyList()) }
         coVerify(exactly = 0) { displayDao.deleteAll() }
+        coVerify(exactly = 0) { displayDao.deleteAllL1() }
+        coVerify(exactly = 0) { displayDao.clearAllWithMemberships() }
         coVerify(exactly = 0) { groupDao.deleteAll() }
     }
 
@@ -307,6 +309,9 @@ class TxDisplayCacheRescanTest {
         walletReset.emit(Unit)
         // Both tables in one transaction on both paths.
         coVerify(timeout = 5_000, exactly = 2) { displayDao.replaceAllWithMemberships(emptyList(), emptyList()) }
+        // A rescan clears the L1 rows only: the shielded-activity rows are not
+        // dashj-derived and nothing dashj-side would write them back.
+        coVerify(exactly = 0) { displayDao.clearAllWithMemberships() }
         verify(exactly = 0) { cutoverUi.requestFullReconcile() }
     }
 
@@ -316,7 +321,9 @@ class TxDisplayCacheRescanTest {
 
         cache.clearDatabase()
 
-        coVerify(exactly = 1) { displayDao.replaceAllWithMemberships(emptyList(), emptyList()) }
+        // The wipe clears every row, shielded ones included, with the memberships.
+        coVerify(exactly = 1) { displayDao.clearAllWithMemberships() }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
     }
 
     /**
