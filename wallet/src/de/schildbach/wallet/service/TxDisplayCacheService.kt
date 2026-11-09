@@ -977,7 +977,8 @@ class TxDisplayCacheService @Inject constructor(
      * rescan) the cutover state is read under that lock and nothing is cleared
      * once it is committed: the SDK writes under the same lock from then on, so a
      * cutover that commits after an earlier check cannot have its rows deleted.
-     * A wallet wipe clears whatever the state.
+     * A wallet wipe clears whatever the state, and also the shielded-activity rows;
+     * a rescan clears the L1 rows only.
      *
      * The lock also orders the group-memo marker reset against a reconcile in
      * flight. The marker is a group count: left as it is, the next wallet's
@@ -988,7 +989,14 @@ class TxDisplayCacheService @Inject constructor(
             if (onlyIfDashjOwns && !rescanMayClearHistoryCache(cutoverCommittedOrUnknown())) {
                 return@withLock false
             }
-            txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
+            if (onlyIfDashjOwns) {
+                // A rescan re-derives the L1 rows only: the shielded-activity rows are
+                // not dashj-derived, and nothing dashj-side would write them back.
+                txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
+            } else {
+                // A wallet wipe: every row, L1 and shielded, with the memberships.
+                txDisplayCacheDao.clearAllWithMemberships()
+            }
             groupMemosReconciledForGroupCount = -1
             true
         }
