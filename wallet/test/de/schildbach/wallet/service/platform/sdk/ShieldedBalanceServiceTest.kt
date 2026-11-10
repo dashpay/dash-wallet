@@ -578,7 +578,9 @@ class ShieldedBalanceServiceTest {
         freshFundingBlocked: suspend () -> Boolean = { false },
         seedAssetLockKind: (String, AssetLockKind) -> Unit = { _, _ -> },
         fundingStore: PlatformFundingStore = FundingStore(),
-        coreAddressVersions: CoreAddressVersions? = CoreAddressVersions(pubKeyHash = 140, scriptHash = 19)
+        coreScriptToAddress: (ByteArray) -> String? = {
+            decodeCoreScriptAddress(it, org.bitcoinj.params.TestNet3Params.get())
+        }
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = config(enabled, l1ShadowEnabled, lastBalanceDuffs, consumed),
@@ -597,7 +599,7 @@ class ShieldedBalanceServiceTest {
         seedAssetLockKind = seedAssetLockKind,
         fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock(),
         platformFundingStore = fundingStore,
-        coreAddressVersions = { coreAddressVersions }
+        coreScriptToAddress = coreScriptToAddress
     )
 
     /** In-memory [PlatformFundingStore]: a pending record, a completion-unconfirmed set, or a read failure. */
@@ -1739,7 +1741,7 @@ class ShieldedBalanceServiceTest {
     @Test
     fun counterpartyOwnership_withoutNetworkVersions_isUnknownForWithdrawals() = runBlocking {
         val source = readySource()
-        val service = service(source, coreAddressVersions = null)
+        val service = service(source, coreScriptToAddress = { null })
         val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + ByteArray(20) + byteArrayOf(0x88.toByte(), 0xac.toByte())
         assertEquals(
             CounterpartyOwnership.UNKNOWN,
