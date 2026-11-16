@@ -8,23 +8,21 @@ buildscript {
         // truth for both the dependency coordinate (wallet/build.gradle) and the
         // DASH_SDK_VERSION BuildConfig field shown on the About screen once the
         // cutover hands L1 ownership to the SDK.
-        // 5.2.0-int05 is a superset of int04. From int04 it keeps platform#6534
-        // (ManagedCoreWallet.pooledSpendableBalance / pooledMaxSendable, the engine's own
-        // Max figure net of the fee) and platform#6571: credit withdrawals (Platform
-        // address, Shielded and Identity -> Core) pay 144 duffs/byte by default,
-        // readable as WithdrawalFees.defaultCoreFeePerByte, and
-        // preflightWithdrawal(Reason) require the rate. It keeps int02's
-        // platform#6499 (every Core transaction pays 100 duffs/byte) and the v5.2-dev
-        // bindings External Send uses (platform#5860 topUpIdentityFromAddresses,
-        // #5873 shieldedShieldToRecipient, #5896 shieldedShieldFromIdentityToRecipient).
-        // int05 adds five bindings: Groups.contractGroupInfo (platform#5421),
-        // Identities.fetchPublicKeysWithBlockTime (#5715), SystemQueries.currentEpoch
-        // (#4453), DocumentTransactions.deleteByValues (#5419) and
-        // PlatformWalletManager.withAdditionalSigningKeys.
-        // Its dash-sdk.db moves to Room schema 22 (MIGRATION_21_22 adds per-key repair
-        // columns to public_keys). The upgrade is one-way: an int04 build cannot open
-        // a database that int05 has upgraded.
-        dashSdkVersion = '5.2.0-int05-20261214.014846-1'
+        // 5.2.0-int06 = v5.2-dev 30d464004d (platform#5931 merged: the Rust side of
+        // topping up someone else's identity from Core) + platform#5933 (its Kotlin/JNI
+        // side: IdentityCredits.topUpExternalIdentityFromCore and
+        // resumeTopUpToRecordedRecipient, the recipient recorded on the lock's row; still
+        // OPEN upstream) + the carry and int04/int05's fixes. Everything int05 had stays:
+        // platform#6534 (pooledSpendableBalance / pooledMaxSendable), #6571 (credit
+        // withdrawals pay 144 duffs/byte, WithdrawalFees.defaultCoreFeePerByte), int02's
+        // #6499 (Core transactions pay 100 duffs/byte), the External Send bindings
+        // (#5860, #5873, #5896) and int05's five bindings.
+        // Recipe: dash-wallet-qa recipes/platform/5.2.0-int06.yaml.
+        // NOT PRODUCTION READY: dash-sdk.db moves from Room schema 22 to 23
+        // (MIGRATION_22_23 from the unmerged #5933). The upgrade is one-way, and if the
+        // merged #5933's schema 23 differs, a device that ran int06 has no migration path
+        // to it.
+        dashSdkVersion = '5.2.0-int06-20261217.040426-1'
         // Legacy dashj-platform SDK (org.dashj.platform). The 5.1.0 release on
         // Maven Central, for Platform 5.1; it replaces the 5.1.0-dev.3 snapshot.
         // It keeps the 5.0.1 client calls DashConnect needs (getProtocolVersion,
