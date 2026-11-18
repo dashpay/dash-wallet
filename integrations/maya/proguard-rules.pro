@@ -19,11 +19,12 @@
     <init>(...);
 }
 
-# Snapshot models persisted/restored via Gson (MayaConfig) are private nested
-# classes of SwapKitApiAggregator (package swapkit, not swapkit.model). Their
-# field names are the keys of JSON already stored by earlier versions, so they
-# must not change.
--keepclassmembers class org.dash.wallet.integrations.maya.swapkit.SwapKitApiAggregator$* {
+# Snapshot models persisted/restored via Gson (MayaConfig, one per swap
+# direction) are private TOP-LEVEL classes declared in SwapKitApiAggregator.kt
+# (package swapkit, not swapkit.model). Their field names are the keys of JSON
+# already stored by earlier versions, so they must not change.
+-keepclassmembers class org.dash.wallet.integrations.maya.swapkit.SwapKitSnapshot,
+                        org.dash.wallet.integrations.maya.swapkit.SwapKitPoolSnapshot {
     <fields>;
     <init>(...);
 }
