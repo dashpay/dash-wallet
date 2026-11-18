@@ -846,28 +846,33 @@ android.applicationVariants.all { variant ->
     // is never checksummed as if it were the new artifact.
     variant.assembleProvider.configure { finalizedBy(sha256Task) }
 
-    // Keep a copy of R8's mapping.txt next to the release APK (and AAB) it belongs to,
+    // Keep a copy of R8's mapping.txt next to the release APK or AAB it belongs to,
     // named by flavor and version, e.g. dash-wallet-prod-12.0.2-12000205-mapping.txt.
     // Each minified build has its own mapping, and it is the only way to retrace
     // support logs and stack traces from APKs handed out outside Play/Crashlytics.
+    // One task per artifact type: assemble writes only beside the APK, bundle only
+    // beside the AAB, so building one never overwrites the other's mapping.
     if (variant.buildType.minifyEnabled) {
         def mappingFile = layout.buildDirectory.file("outputs/mapping/${variantName}/mapping.txt").get().asFile
         def archiveName = "dash-wallet-${variant.flavorName}-${variant.versionName}-${variant.versionCode}-mapping.txt"
-        def apkDir = apkFiles.first().parentFile
-        def bundleDir = layout.buildDirectory.dir("outputs/bundle/${variantName}").get().asFile
-        def mappingTask = tasks.register("archive${variantName.capitalize()}Mapping") {
-            description = "Copies the ${variantName} R8 mapping.txt next to its APK/AAB as ${archiveName}"
-            onlyIf { mappingFile.exists() }
-            doLast {
-                [apkDir, bundleDir].findAll { it.exists() }.each { dir ->
-                    def target = new File(dir, archiveName)
-                    java.nio.file.Files.copy(mappingFile.toPath(), target.toPath(),
+        def targets = [
+                Apk   : [dir: apkFiles.first().parentFile, finalizes: "assemble${variantName.capitalize()}"],
+                Bundle: [dir: layout.buildDirectory.dir("outputs/bundle/${variantName}").get().asFile,
+                         finalizes: "bundle${variantName.capitalize()}"],
+        ]
+        targets.each { kind, target ->
+            def outDir = target.dir
+            def mappingTask = tasks.register("archive${variantName.capitalize()}${kind}Mapping") {
+                description = "Copies the ${variantName} R8 mapping.txt next to its ${kind} as ${archiveName}"
+                onlyIf { mappingFile.exists() && outDir.exists() }
+                doLast {
+                    def archived = new File(outDir, archiveName)
+                    java.nio.file.Files.copy(mappingFile.toPath(), archived.toPath(),
                             java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                    logger.lifecycle("Archived R8 mapping to ${target}")
+                    logger.lifecycle("Archived R8 mapping to ${archived}")
                 }
             }
+            tasks.matching { it.name == target.finalizes }.configureEach { finalizedBy(mappingTask) }
         }
-        variant.assembleProvider.configure { finalizedBy(mappingTask) }
-        tasks.matching { it.name == "bundle${variantName.capitalize()}" }.configureEach { finalizedBy(mappingTask) }
     }
 }
