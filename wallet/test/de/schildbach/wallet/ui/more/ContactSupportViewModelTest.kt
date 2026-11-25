@@ -410,16 +410,26 @@ class ContactSupportViewModelTest {
     }
 
     @Test
-    fun deletingOnFailure_removesThePartialFile_andRethrows() {
-        val dest = File(tmp.root, "partial.txt")
+    fun writingTo_removesThePartialFile_andRethrows() {
+        val dest = tmp.newFile("partial.txt").apply { writeText("earlier report") }
 
         val thrown = assertThrows(IllegalStateException::class.java) {
-            deletingOnFailure(dest) {
-                dest.writeText("half written")
+            writingTo(dest) { out ->
+                out.write("half written".toByteArray())
                 throw IllegalStateException("disk full")
             }
         }
         assertEquals("disk full", thrown.message)
         assertFalse(dest.exists())
+    }
+
+    @Test
+    fun writingTo_keepsAnEarlierReportsFile_whenDestCannotBeOpened() {
+        // A directory stands in for a dest whose open fails (EMFILE, EACCES).
+        val dest = tmp.newFolder("logcat.txt")
+        File(dest, "earlier").writeText("earlier report")
+
+        assertThrows(IOException::class.java) { writingTo(dest) { fail("never opened") } }
+        assertTrue(File(dest, "earlier").exists())
     }
 }

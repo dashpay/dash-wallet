@@ -163,55 +163,58 @@ internal fun fallbackReportText(userIssueDescription: String, failureClass: Stri
 /**
  * Copies the LAST [maxBytes] of [source] into [dest] (whole file when it
  * fits). Returns [dest], or null when the copy came out empty. A read or
- * write failure is thrown (no partial [dest] is left) so the caller's
- * report section can say the file is missing.
- *
- * [source] is opened before [dest] is touched: if it cannot be opened, a
- * [dest] left by an earlier report (which a share target may still be
- * reading) stays where it is.
+ * write failure is thrown so the caller's report section can say the file
+ * is missing; see [writingTo] for what is left behind.
  */
-internal fun copyTail(source: File, dest: File, maxBytes: Long): File? =
+internal fun copyTail(source: File, dest: File, maxBytes: Long): File? {
     FileInputStream(source).use { fis ->
-        deletingOnFailure(dest) {
-            val length = source.length()
-            if (length > maxBytes) {
-                var toSkip = length - maxBytes
-                while (toSkip > 0) {
-                    val skipped = fis.skip(toSkip)
-                    if (skipped <= 0) break
-                    toSkip -= skipped
-                }
+        val length = source.length()
+        if (length > maxBytes) {
+            var toSkip = length - maxBytes
+            while (toSkip > 0) {
+                val skipped = fis.skip(toSkip)
+                if (skipped <= 0) break
+                toSkip -= skipped
             }
-            FileOutputStream(dest).use { fos -> fis.copyTo(fos) }
-            if (dest.length() > 0) dest else null
         }
+        writingTo(dest) { fos -> fis.copyTo(fos) }
     }
+    return if (dest.length() > 0) dest else null
+}
 
 /**
  * Gzips [source] into [dest] and returns [dest] once both streams have
  * closed — the gzip trailer is written on close, so only then is the
- * archive complete. Throws on failure, leaving no partial [dest] behind.
- * As in [copyTail], [source] is opened first, so a failure to open it
- * leaves an earlier report's [dest] alone.
+ * archive complete. Throws on failure; see [writingTo].
  */
 internal fun gzipTo(source: File, dest: File): File {
     FileInputStream(source).use { fis ->
-        deletingOnFailure(dest) {
-            GZIPOutputStream(FileOutputStream(dest)).use { gzipOS -> fis.copyTo(gzipOS) }
-        }
+        writingTo(dest) { out -> GZIPOutputStream(out).use { gzipOS -> fis.copyTo(gzipOS) } }
     }
     reportSectionLog.info("{} compressed to {}", source.name, dest.name)
     return dest
 }
 
-/** Runs [block]; on any failure deletes the partly written [dest] and rethrows. */
-internal inline fun <T> deletingOnFailure(dest: File, block: () -> T): T =
-    try {
-        block()
+/**
+ * Opens [dest] for writing, runs [block] with it and closes it. If [block]
+ * or the close fails, the partly written [dest] is deleted and the failure
+ * rethrown.
+ *
+ * Report files have fixed names, and a share target may not yet have read an
+ * earlier report's copy. So [dest] becomes this report's only once opening it
+ * (which truncates it) has succeeded: a failure before that — the source
+ * cannot be opened, logcat cannot start, or [dest] itself cannot be opened —
+ * leaves the earlier file alone. Callers open their source first.
+ */
+internal inline fun <T> writingTo(dest: File, block: (FileOutputStream) -> T): T {
+    val out = FileOutputStream(dest)
+    return try {
+        out.use(block)
     } catch (t: Throwable) {
         runCatching { dest.delete() }
         throw t
     }
+}
 
 @HiltViewModel
 class ContactSupportViewModel @Inject constructor(
@@ -690,25 +693,24 @@ class ContactSupportViewModel @Inject constructor(
                 "--pid=${android.os.Process.myPid()}"
             ).redirectErrorStream(true).start()
             process = started
-            deletingOnFailure(dest) {
-                var written = 0L
-                FileOutputStream(dest).use { out ->
-                    started.inputStream.use { input ->
-                        val buffer = ByteArray(8192)
-                        while (written < MAX_LOGCAT_TAIL) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            val take = minOf(read.toLong(), MAX_LOGCAT_TAIL - written).toInt()
-                            out.write(buffer, 0, take)
-                            written += take
-                        }
+            val written = writingTo(dest) { out ->
+                var count = 0L
+                started.inputStream.use { input ->
+                    val buffer = ByteArray(8192)
+                    while (count < MAX_LOGCAT_TAIL) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        val take = minOf(read.toLong(), MAX_LOGCAT_TAIL - count).toInt()
+                        out.write(buffer, 0, take)
+                        count += take
                     }
                 }
-                if (!started.waitFor(LOGCAT_TIMEOUT_SECS, TimeUnit.SECONDS)) {
-                    log.info("logcat did not exit within {}s — taking what it produced", LOGCAT_TIMEOUT_SECS)
-                }
-                if (written > 0L) dest else { dest.delete(); null }
+                count
             }
+            if (!started.waitFor(LOGCAT_TIMEOUT_SECS, TimeUnit.SECONDS)) {
+                log.info("logcat did not exit within {}s — taking what it produced", LOGCAT_TIMEOUT_SECS)
+            }
+            if (written > 0L) dest else { dest.delete(); null }
         } finally {
             runCatching { process?.destroy() }
         }
