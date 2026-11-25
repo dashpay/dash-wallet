@@ -377,11 +377,20 @@ class ContactSupportViewModelTest {
     }
 
     @Test
-    fun gzipTo_leavesNoPartialArchive_whenTheSourceIsGone() {
-        val dest = File(tmp.root, "wallet.log.gz")
+    fun gzipTo_keepsAnEarlierReportsArchive_whenTheSourceIsGone() {
+        // An earlier report's archive, which its share target may not have opened yet.
+        val dest = tmp.newFile("wallet.log.gz").apply { writeText("earlier report") }
 
         assertThrows(IOException::class.java) { gzipTo(File(tmp.root, "missing.log"), dest) }
-        assertFalse(dest.exists())
+        assertEquals("earlier report", dest.readText())
+    }
+
+    @Test
+    fun copyTail_keepsAnEarlierReportsCopy_whenTheSourceIsGone() {
+        val dest = tmp.newFile("sdk-dash_spv-run.log").apply { writeText("earlier report") }
+
+        assertThrows(IOException::class.java) { copyTail(File(tmp.root, "missing.log"), dest, maxBytes = 4) }
+        assertEquals("earlier report", dest.readText())
     }
 
     @Test

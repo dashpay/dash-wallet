@@ -165,34 +165,43 @@ internal fun fallbackReportText(userIssueDescription: String, failureClass: Stri
  * fits). Returns [dest], or null when the copy came out empty. A read or
  * write failure is thrown (no partial [dest] is left) so the caller's
  * report section can say the file is missing.
+ *
+ * [source] is opened before [dest] is touched: if it cannot be opened, a
+ * [dest] left by an earlier report (which a share target may still be
+ * reading) stays where it is.
  */
-internal fun copyTail(source: File, dest: File, maxBytes: Long): File? = deletingOnFailure(dest) {
+internal fun copyTail(source: File, dest: File, maxBytes: Long): File? =
     FileInputStream(source).use { fis ->
-        val length = source.length()
-        if (length > maxBytes) {
-            var toSkip = length - maxBytes
-            while (toSkip > 0) {
-                val skipped = fis.skip(toSkip)
-                if (skipped <= 0) break
-                toSkip -= skipped
+        deletingOnFailure(dest) {
+            val length = source.length()
+            if (length > maxBytes) {
+                var toSkip = length - maxBytes
+                while (toSkip > 0) {
+                    val skipped = fis.skip(toSkip)
+                    if (skipped <= 0) break
+                    toSkip -= skipped
+                }
             }
+            FileOutputStream(dest).use { fos -> fis.copyTo(fos) }
+            if (dest.length() > 0) dest else null
         }
-        FileOutputStream(dest).use { fos -> fis.copyTo(fos) }
     }
-    if (dest.length() > 0) dest else null
-}
 
 /**
  * Gzips [source] into [dest] and returns [dest] once both streams have
  * closed — the gzip trailer is written on close, so only then is the
  * archive complete. Throws on failure, leaving no partial [dest] behind.
+ * As in [copyTail], [source] is opened first, so a failure to open it
+ * leaves an earlier report's [dest] alone.
  */
-internal fun gzipTo(source: File, dest: File): File = deletingOnFailure(dest) {
+internal fun gzipTo(source: File, dest: File): File {
     FileInputStream(source).use { fis ->
-        GZIPOutputStream(FileOutputStream(dest)).use { gzipOS -> fis.copyTo(gzipOS) }
+        deletingOnFailure(dest) {
+            GZIPOutputStream(FileOutputStream(dest)).use { gzipOS -> fis.copyTo(gzipOS) }
+        }
     }
     reportSectionLog.info("{} compressed to {}", source.name, dest.name)
-    dest
+    return dest
 }
 
 /** Runs [block]; on any failure deletes the partly written [dest] and rethrows. */
@@ -671,15 +680,17 @@ class ContactSupportViewModel @Inject constructor(
         val dest = File(reportDir, "logcat.txt")
         var process: Process? = null
         return try {
+            // Started before dest is touched: if logcat cannot run, an earlier
+            // report's logcat.txt (a share target may still be reading it)
+            // stays where it is.
+            val started = ProcessBuilder(
+                "logcat", "-d", "-v", "time",
+                "-b", "main", "-b", "crash",
+                "-t", MAX_LOGCAT_LINES.toString(),
+                "--pid=${android.os.Process.myPid()}"
+            ).redirectErrorStream(true).start()
+            process = started
             deletingOnFailure(dest) {
-                val started = ProcessBuilder(
-                    "logcat", "-d", "-v", "time",
-                    "-b", "main", "-b", "crash",
-                    "-t", MAX_LOGCAT_LINES.toString(),
-                    "--pid=${android.os.Process.myPid()}"
-                ).redirectErrorStream(true).start()
-                process = started
-
                 var written = 0L
                 FileOutputStream(dest).use { out ->
                     started.inputStream.use { input ->
