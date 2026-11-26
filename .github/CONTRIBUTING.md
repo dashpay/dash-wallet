@@ -9,6 +9,67 @@ for Contributors](https://source.android.com/setup/contribute/code-style).
 While our code style is not enforced by git, please use the Code | Reformat Code
 command in Android Studio.
 
+## Commit messages and PR titles
+
+Commits and pull request titles follow the [Conventional Commits
+specification](https://www.conventionalcommits.org/en/v1.0.0/):
+
+    <type>(<optional scope>): <description>
+
+For example, `fix(coinbase): keep the USDC address field when the keyboard closes`.
+PR titles are checked by the [PR title workflow](workflows/pr-title.yml). PRs are
+squash-merged, so the PR title becomes the commit message on `master`.
+
+- The description starts with a lowercase letter and has no trailing period.
+- Don't put a Jira key (`MO-1111`, `NMA-...`, `DMD-...`) in the PR title or in the first
+  line of a commit message. Put it in the PR description or the commit body instead, for
+  example `Jira: MO-1111`. CI checks the PR title and every commit's first line.
+- A breaking change gets `!` after the type or scope, as in `feat(dashpay)!: ...`.
+- Use the body to explain *why* the change was made; the diff shows *what*.
+- Keep commits atomic. Don't mix formatting fixes or moved code with real changes.
+- A PR titled `[WIP] ...` or labelled `bot` skips the title check.
+
+**Types:** `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`,
+`chore`, `revert`.
+
+**Scopes** are optional. Leave the scope out when a change spans many areas. Use one of
+these names, and don't invent variants (for example, write `explore-dash`, not `explore`
+or `exploredash`):
+
+| Scope | Area |
+|---|---|
+| `wallet` | Core wallet: send, receive, balances, transaction history |
+| `payments` | Payment flows, including internal transfers between balances |
+| `sync` | Blockchain sync and background sync jobs |
+| `ui` | Shared UI, styling and design updates |
+| `dashpay` | Usernames, identities, contacts, invitations |
+| `connect` | DashConnect |
+| `voting` | Username voting |
+| `coinjoin` | CoinJoin mixing |
+| `explore-dash` | Explore Dash (`features/exploredash`) |
+| `dashspend` | DashSpend gift cards |
+| `dashdirect` | DashDirect |
+| `coinbase` | Coinbase integration |
+| `uphold` | Uphold integration |
+| `crowdnode` | CrowdNode integration |
+| `maya` | Maya integration |
+| `dash-dex` | Dash DEX swaps |
+| `topper` | Topper |
+| `zenledger` | ZenLedger |
+| `widget` | Launcher widgets |
+| `scan` | QR scanning |
+| `devnet` | Devnet builds |
+| `common` | The `common` module |
+| `integration-android` | The `integration-android` library |
+| `fastlane` | Fastlane and store metadata |
+| `deps` | Dependency updates |
+| `claude` | Claude Code configuration and skills |
+
+To add a scope, add it to this table and to the `scopes` list in
+[pr-title.yml](workflows/pr-title.yml) in the same PR.
+
+## Questions and translations
+
 However if you've got a question or would like to start a discussion, please post to
 [GitHub Issues](https://github.com/dashevo/dash-wallet/issues).
 

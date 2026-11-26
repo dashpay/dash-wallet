@@ -1,0 +1,105 @@
+name: PR title
+
+# Checks that PR titles follow Conventional Commits. The rules are described in
+# .github/CONTRIBUTING.md; keep the scope list there and below in sync.
+# Adapted from dashpay/platform's .github/workflows/pr.yml.
+#
+# pull_request_target is safe here: this job never checks out or runs PR code,
+# it only reads the PR title and commit messages through the API.
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  pr-title:
+    name: PR title
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate conventional PR title
+        uses: amannn/action-semantic-pull-request@v5
+        with:
+          types: |
+            feat
+            fix
+            docs
+            style
+            refactor
+            perf
+            test
+            build
+            ci
+            chore
+            revert
+          # Regex patterns, auto-wrapped in ^ $.
+          scopes: |
+            wallet
+            payments
+            sync
+            ui
+            dashpay
+            connect
+            voting
+            coinjoin
+            explore-dash
+            dashspend
+            dashdirect
+            coinbase
+            uphold
+            crowdnode
+            maya
+            dash-dex
+            topper
+            zenledger
+            widget
+            scan
+            devnet
+            common
+            integration-android
+            fastlane
+            deps
+            claude
+          requireScope: false
+          # Lowercase first letter, and no Jira key (MO-1111, NMA-..., DMD-...).
+          # Keep the key list in sync with JIRA_KEY in the commit-subjects job.
+          subjectPattern: ^(?![A-Z])(?!.*\b(?:MO|NMA|DMD)-[0-9]+\b).+$
+          subjectPatternError: |
+            The subject "{subject}" in the pull request title "{title}"
+            must start with a lowercase letter and must not contain a Jira
+            key such as MO-1111. Put the Jira key in the PR description.
+          ignoreLabels: |
+            bot
+          wip: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  commit-subjects:
+    name: Commit subjects
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Reject Jira keys in commit subject lines
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          # Keep in sync with subjectPattern in the pr-title job.
+          JIRA_KEY: '\b(MO|NMA|DMD)-[0-9]+\b'
+        run: |
+          # Each line starts with the short SHA, so a subject can never be
+          # read as a workflow command (::...).
+          bad=$(gh api --paginate "repos/$REPO/pulls/$PR/commits" \
+            --jq '.[] | "\(.sha[0:9]) \(.commit.message | split("\n")[0])"' \
+            | grep -E "$JIRA_KEY" || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Commit subject lines must not contain a Jira key such as MO-1111. Move the key to the commit body (for example 'Jira: MO-1111') and reword these commits:"
+            printf '%s\n' "$bad"
+            exit 1
+          fi
