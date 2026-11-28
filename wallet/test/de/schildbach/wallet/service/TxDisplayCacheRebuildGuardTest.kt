@@ -17,7 +17,6 @@
 
 package de.schildbach.wallet.service
 
-import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -53,20 +52,6 @@ class TxDisplayCacheRebuildGuardTest {
         // The refusal is scoped to the cutover, or a fresh pre-cutover wallet would
         // stop rebuilding as it syncs.
         assertTrue(dashjMayWriteDisplayRows(cutoverCommitted = false))
-    }
-
-    @Test
-    fun onlyAFailedTransactionStillReachesARowAfterTheCutover() {
-        val sent = TxDisplayCacheEntry(
-            rowId = "a", title = "Sent", valueSatoshis = -5L, iconType = TxDisplayCacheEntry.ICON_SENT,
-            iconBgType = TxDisplayCacheEntry.BG_SENT, statusText = "", comment = "", transactionAmount = 1,
-            time = 1L, hasErrors = false, service = null, exchangeRateFiatCode = null,
-            exchangeRateFiatValue = null, contactUsername = null, contactDisplayName = null,
-            contactAvatarUrl = null, contactUserId = null
-        )
-        val failed = sent.copy(rowId = "b", hasErrors = true, iconType = TxDisplayCacheEntry.ICON_ERROR)
-        assertEquals(listOf(failed), erroredRows(listOf(sent, failed)))
-        assertTrue(erroredRows(listOf(sent)).isEmpty())
     }
 
     // ── The completeness check (fix 2) ────────────────────────────────

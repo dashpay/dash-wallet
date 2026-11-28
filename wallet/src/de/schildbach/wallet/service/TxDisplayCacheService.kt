@@ -72,6 +72,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.core.Transaction
 import org.bitcoinj.wallet.WalletEx
@@ -526,10 +527,12 @@ class TxDisplayCacheService @Inject constructor(
                         // Targeted updates: the rows read above only select what to
                         // decorate, so an SDK correction or a wallet wipe in between is
                         // never overwritten by that snapshot.
-                        for (row in decorated) {
-                            txDisplayCacheDao.updateMetadataDecoration(
-                                row.rowId, row.comment, row.service, row.customIconId
-                            )
+                        displayCacheRefreshBus.rowWrites.withLock {
+                            for (row in decorated) {
+                                txDisplayCacheDao.updateMetadataDecoration(
+                                    row.rowId, row.comment, row.service, row.customIconId
+                                )
+                            }
                         }
                         _currentPagingSource.value?.invalidate()
                         log.info(
@@ -1199,14 +1202,10 @@ class TxDisplayCacheService @Inject constructor(
         }
         // The wrapper list and group cache above still follow dashj, for the row
         // click-through; the display rows are the SDK's after the cutover.
-        if (displayEntries.isNotEmpty() && !dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
-            // The one thing dashj still tells a row: that the transaction failed. The
-            // SDK display path has no error state, so without this a dead or
-            // conflicting payment would stay "Sent". Only the error shape is written.
-            for (entry in erroredRows(displayEntries)) {
-                txDisplayCacheDao.updateErrorShape(entry.rowId, entry.title, entry.iconType, entry.iconBgType)
-            }
-        } else if (displayEntries.isNotEmpty()) {
+        // That includes the failed-transaction marking, which only dashj can supply:
+        // the held wallet hears of a dead or conflicting transaction only under the
+        // dashj sync diagnostic, and the SDK display path has no error state yet.
+        if (displayEntries.isNotEmpty() && dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
             val beforeCount = txDisplayCacheDao.getCount()
             // Never regress an SDK-stamped row: mid-rescan the dashj wrapper computes a
             // "Received +change"/no-contact misread for a contact send the SDK already
@@ -1530,18 +1529,21 @@ class TxDisplayCacheService @Inject constructor(
         // Chunked like every other reader here: SQLite's IN-clause variable cap is 999 and
         // a heavy DEX user's swap count is unbounded.
         val existingByRowId = HashMap<String, TxDisplayCacheEntry>(swapMetadata.size)
-        for (chunk in swapMetadata.map { it.txId.toString() }.chunked(500)) {
-            txDisplayCacheDao.getEntriesByIds(chunk).forEach { existingByRowId[it.rowId] = it }
-        }
-        val decorated = planSwapRowDecorations(swapMetadata, existingByRowId) { order ->
-            walletApplication.getString(
-                TransactionRowView.swapTitleRes(order.status),
-                order.fromAsset,
-                order.toAsset
-            )
+        // Read and write under the row-write lock: this upserts whole rows, so an SDK
+        // write in between would be undone by the rows read here.
+        val decorated = displayCacheRefreshBus.rowWrites.withLock {
+            for (chunk in swapMetadata.map { it.txId.toString() }.chunked(500)) {
+                txDisplayCacheDao.getEntriesByIds(chunk).forEach { existingByRowId[it.rowId] = it }
+            }
+            planSwapRowDecorations(swapMetadata, existingByRowId) { order ->
+                walletApplication.getString(
+                    TransactionRowView.swapTitleRes(order.status),
+                    order.fromAsset,
+                    order.toAsset
+                )
+            }.also { if (it.isNotEmpty()) txDisplayCacheDao.insertAll(it) }
         }
         if (decorated.isEmpty()) return
-        txDisplayCacheDao.insertAll(decorated)
         // Same belt-and-suspenders as the rest of this service: Room's InvalidationTracker
         // can miss an upsert on-device, and a swap row that is already correct in the table
         // but stale on screen is the very symptom this reconciler exists to end.
@@ -1573,15 +1575,17 @@ class TxDisplayCacheService @Inject constructor(
         // The rows read above only select what to decorate. Each write is a targeted
         // update of the decoration columns, so a concurrent SDK correction or a
         // wallet wipe is never overwritten by that snapshot.
-        for (row in decorated) {
-            txDisplayCacheDao.updateGiftCardDecoration(
-                rowId = row.rowId,
-                title = row.title,
-                iconType = row.iconType,
-                iconBgType = row.iconBgType,
-                service = row.service,
-                addFlags = GIFT_CARD_ROW_FLAGS
-            )
+        displayCacheRefreshBus.rowWrites.withLock {
+            for (row in decorated) {
+                txDisplayCacheDao.updateGiftCardDecoration(
+                    rowId = row.rowId,
+                    title = row.title,
+                    iconType = row.iconType,
+                    iconBgType = row.iconBgType,
+                    service = row.service,
+                    addFlags = GIFT_CARD_ROW_FLAGS
+                )
+            }
         }
         _currentPagingSource.value?.invalidate()
         log.info(
@@ -1880,14 +1884,6 @@ internal fun mergeDisplayEntryPreservingSdkStamped(
 }
 
 /**
- * The dashj-rendered [entries] that report a failed transaction: the only ones
- * that still reach a display row after the cutover, and then only as the error
- * shape ([de.schildbach.wallet.database.dao.TxDisplayCacheDao.updateErrorShape]). Pure.
- */
-internal fun erroredRows(entries: List<TxDisplayCacheEntry>): List<TxDisplayCacheEntry> =
-    entries.filter { it.hasErrors }
-
-/**
  * Whether the dashj-side writers may write `tx_display_cache` rows: only before
  * the cutover. After it the SDK store is the source of a row's amount, direction
  * and status ([de.schildbach.wallet.service.platform.sdk.CutoverUiDataService]),
@@ -1899,8 +1895,7 @@ internal fun erroredRows(entries: List<TxDisplayCacheEntry>): List<TxDisplayCach
  * [planSwapRowDecorations], [planGiftCardRowDecorations]). This covers the full
  * rebuild too, manual or on an empty cache: every SDK send is bridged into the
  * held wallet, so it is not empty, and a rebuild from it would re-render each
- * of them from that incomplete view. The one exception is a failed transaction's
- * error shape ([erroredRows]). An unreadable cutover state arrives here as
+ * of them from that incomplete view. An unreadable cutover state arrives here as
  * committed (see `cutoverCommittedOrUnknown`).
  */
 internal fun dashjMayWriteDisplayRows(cutoverCommitted: Boolean): Boolean = !cutoverCommitted

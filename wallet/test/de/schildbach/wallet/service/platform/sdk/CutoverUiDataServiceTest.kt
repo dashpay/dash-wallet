@@ -754,6 +754,36 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun plannedUpdateIsDroppedWhenItsRowChangedSinceThePassReadIt() {
+        val read = giftCardCachedAsReceipt(9)
+        val planned = read.copy(valueSatoshis = -35_459_707L, statusText = "")
+        val untouched = cacheEntry(rowId = displayHex(8), title = "Sent")
+        val plannedUntouched = untouched.copy(statusText = "")
+        val readByRowId = mapOf(read.rowId to read, untouched.rowId to untouched)
+
+        // A memo saved between the read and the write: that row waits for the next pass.
+        val withMemo = read.copy(comment = "birthday")
+        assertEquals(
+            listOf(plannedUntouched),
+            updatesOfUnchangedRows(
+                listOf(planned, plannedUntouched),
+                readByRowId,
+                mapOf(read.rowId to withMemo, untouched.rowId to untouched)
+            )
+        )
+        // A row deleted in between (wallet wipe) is not written back.
+        assertEquals(
+            listOf(plannedUntouched),
+            updatesOfUnchangedRows(listOf(planned, plannedUntouched), readByRowId, mapOf(untouched.rowId to untouched))
+        )
+        // Nothing changed: every update is written.
+        assertEquals(
+            listOf(planned, plannedUntouched),
+            updatesOfUnchangedRows(listOf(planned, plannedUntouched), readByRowId, readByRowId)
+        )
+    }
+
+    @Test
     fun syncPlan_giftCardSendFollowsALaterCorrectedNet() {
         // The store walker re-nets an OUTGOING record as its inputs' spent marks land,
         // and a row written before the cutover can hold a debit that is too small: the

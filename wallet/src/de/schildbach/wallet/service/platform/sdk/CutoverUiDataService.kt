@@ -631,6 +631,20 @@ internal fun giftCardRowFromRecord(
 }
 
 /**
+ * The planned [updates] whose row is still what the pass read: [readByRowId] is
+ * the row each update was planned from, [currentByRowId] the row as it is now.
+ * An update is a whole-row upsert, so one planned from a row that has changed
+ * since (a memo saved, a decoration applied, the row deleted) would undo that
+ * change. It is dropped, and the next pass plans it again from the new row.
+ * Pure, host-testable.
+ */
+internal fun updatesOfUnchangedRows(
+    updates: List<TxDisplayCacheEntry>,
+    readByRowId: Map<String, TxDisplayCacheEntry>,
+    currentByRowId: Map<String, TxDisplayCacheEntry>
+): List<TxDisplayCacheEntry> = updates.filter { currentByRowId[it.rowId] == readByRowId[it.rowId] }
+
+/**
  * [existing] with its time moved back to [record]'s block time when the cached
  * time is impossible: LATER than the block that contains the tx, by more than
  * [L1_BLOCK_TIME_SKEW_TOLERANCE_MS]. A tx can be seen before it is mined, never
@@ -5392,17 +5406,23 @@ class CutoverUiDataService internal constructor(
             val grouped = txGroupCacheDao.getGroupsForTxIds(listOf(txidHex))
                 .any { it.isMultiTxGroupRow }
             if (grouped) return
-            val existing = txDisplayCacheDao.getEntriesByIds(listOf(txidHex)).firstOrNull()
-            if (existing == null) {
-                // No row yet (the lock event beat the Detected/snapshot
-                // insert). Not a miss anymore: the insert pass consults the
-                // just-persisted lock (syncDisplayCache's status lift) and is
-                // born without "Processing".
-                log.info("engine IS lock for {} — no display row yet; persisted for the insert pass", txidHex)
-                return
+            // Read and write under the row-write lock, so a memo or decoration saved
+            // in between is not overwritten by the row read here.
+            val flipped = displayCacheRefreshBus.rowWrites.withLock {
+                val existing = txDisplayCacheDao.getEntriesByIds(listOf(txidHex)).firstOrNull()
+                if (existing == null) {
+                    // No row yet (the lock event beat the Detected/snapshot
+                    // insert). Not a miss anymore: the insert pass consults the
+                    // just-persisted lock (syncDisplayCache's status lift) and is
+                    // born without "Processing".
+                    log.info("engine IS lock for {} — no display row yet; persisted for the insert pass", txidHex)
+                    return@withLock false
+                }
+                val updated = planL1InstantLockRowUpdate(existing, resolveString) ?: return@withLock false
+                txDisplayCacheDao.insertAll(listOf(updated))
+                true
             }
-            val updated = planL1InstantLockRowUpdate(existing, resolveString) ?: return
-            txDisplayCacheDao.insertAll(listOf(updated))
+            if (!flipped) return
             displayCacheRefreshBus.markSdkAuthoritative(setOf(txidHex))
             // Force the reactive readers to refresh even if Room's tracker misses the flip.
             displayCacheRefreshBus.signalChanged()
@@ -5959,12 +5979,29 @@ class CutoverUiDataService internal constructor(
             // each row on its first sync pass.
             displayCacheRefreshBus.markSdkAuthoritative(plan.sdkAuthoritative)
             if (plan.inserts.isNotEmpty() || plan.updates.isNotEmpty()) {
-                txDisplayCacheDao.insertAll(plan.inserts + plan.updates)
-                // Force the reactive readers to refresh even if Room's tracker misses the write.
-                displayCacheRefreshBus.signalChanged()
+                // The updates were planned from rows read at the start of this pass. A
+                // memo, service tag or decoration may have been saved since, and an
+                // update is a whole-row upsert, so under the row-write lock each row is
+                // read again and one that changed is left for the next pass.
+                val updates = displayCacheRefreshBus.rowWrites.withLock {
+                    val current = HashMap<String, TxDisplayCacheEntry>(plan.updates.size)
+                    for (chunk in plan.updates.map { it.rowId }.chunked(500)) {
+                        txDisplayCacheDao.getEntriesByIds(chunk).forEach { current[it.rowId] = it }
+                    }
+                    updatesOfUnchangedRows(plan.updates, existing, current).also { unchanged ->
+                        if (plan.inserts.isNotEmpty() || unchanged.isNotEmpty()) {
+                            txDisplayCacheDao.insertAll(plan.inserts + unchanged)
+                        }
+                    }
+                }
+                if (plan.inserts.isNotEmpty() || updates.isNotEmpty()) {
+                    // Force the reactive readers to refresh even if Room's tracker misses the write.
+                    displayCacheRefreshBus.signalChanged()
+                }
                 log.info(
-                    "cutover UI display sync: {} SDK records → {} inserts, {} status updates",
-                    records.size, plan.inserts.size, plan.updates.size
+                    "cutover UI display sync: {} SDK records → {} inserts, {} status updates ({} left for the " +
+                        "next pass, changed since read)",
+                    records.size, plan.inserts.size, updates.size, plan.updates.size - updates.size
                 )
             }
             for ((txidHex, duffs) in plan.notifyIncoming) {

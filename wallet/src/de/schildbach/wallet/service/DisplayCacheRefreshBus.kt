@@ -21,6 +21,7 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.sync.Mutex
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -68,6 +69,17 @@ class DisplayCacheRefreshBus @Inject constructor() {
     fun signalChanged() {
         _changes.tryEmit(Unit)
     }
+
+    /**
+     * Held around each write of display rows that depends on rows read earlier, by
+     * both writers: [de.schildbach.wallet.service.platform.sdk.CutoverUiDataService]
+     * (which re-reads under it and skips a row that changed since its pass read it)
+     * and [de.schildbach.wallet.service.TxDisplayCacheService]'s metadata, swap and
+     * gift-card decoration. Without it an SDK pass could write its earlier snapshot
+     * of a row over a memo or decoration saved in between. Not reentrant; hold it
+     * only around DAO calls.
+     */
+    val rowWrites = Mutex()
 
     // ── SDK-authority register (see [markSdkAuthoritative]) ───────────────────────
     //

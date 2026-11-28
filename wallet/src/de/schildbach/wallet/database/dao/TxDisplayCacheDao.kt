@@ -142,17 +142,6 @@ interface TxDisplayCacheDao {
     )
     suspend fun updateMetadataDecoration(rowId: String, comment: String, service: String?, customIconId: String?): Int
 
-    /**
-     * Mark the row [rowId] as a failed transaction: the error flag, title and icon,
-     * with no secondary status. Its amount and every other column stay as cached.
-     * Returns the number of rows updated (0 when the row is gone).
-     */
-    @Query(
-        "UPDATE tx_display_cache SET hasErrors = 1, title = :title, iconType = :iconType, " +
-            "iconBgType = :iconBgType, statusText = '' WHERE rowId = :rowId"
-    )
-    suspend fun updateErrorShape(rowId: String, title: String, iconType: Int, iconBgType: Int): Int
-
     @Query("DELETE FROM tx_display_cache")
     suspend fun deleteAll()
 
