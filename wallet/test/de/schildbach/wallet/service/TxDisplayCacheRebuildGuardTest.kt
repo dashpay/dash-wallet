@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.service
 
+import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,7 +26,7 @@ import org.junit.Test
 
 /**
  * Host-JVM tests for the two display-cache rebuild decisions
- * ([dashjRebuildWouldEraseHistory] and [decideCacheRebuild]) — the pure cores
+ * ([dashjMayWriteDisplayRows] and [decideCacheRebuild]) — the pure cores
  * of [TxDisplayCacheService.forceRebuildTransactionCache] and its
  * sync-complete completeness check.
  *
@@ -41,29 +42,31 @@ class TxDisplayCacheRebuildGuardTest {
     // ── The rebuild guard (fix 1) ─────────────────────────────────────
 
     @Test
-    fun postCutoverRebuildOnAHeldDashjWalletIsRefused() {
-        assertTrue(dashjRebuildWouldEraseHistory(cutoverCommitted = true, dashjTxCount = 0))
+    fun postCutoverRebuildFromDashjIsRefused() {
+        // Whatever the held wallet holds: every SDK send is bridged into it, so it is
+        // not empty, and a rebuild would re-render each of them from dashj's view.
+        assertFalse(dashjMayWriteDisplayRows(cutoverCommitted = true))
     }
 
     @Test
-    fun preCutoverRebuildIsAllowedEvenWithAnEmptyWallet() {
-        // Nothing to erase and nothing to rebuild — but the refusal must be
-        // scoped to the cutover, not to emptiness, or a fresh pre-cutover
-        // wallet would stop rebuilding as it syncs.
-        assertFalse(dashjRebuildWouldEraseHistory(cutoverCommitted = false, dashjTxCount = 0))
+    fun preCutoverRebuildIsAllowed() {
+        // The refusal is scoped to the cutover, or a fresh pre-cutover wallet would
+        // stop rebuilding as it syncs.
+        assertTrue(dashjMayWriteDisplayRows(cutoverCommitted = false))
     }
 
     @Test
-    fun postCutoverRebuildIsAllowedWhileDashjStillHoldsTransactions() {
-        // The window between the cutover commit and the dashj wallet being
-        // emptied: dashj can still rebuild what it holds, so the refusal must
-        // not be on the cutover flag alone.
-        assertFalse(dashjRebuildWouldEraseHistory(cutoverCommitted = true, dashjTxCount = 28_291))
-    }
-
-    @Test
-    fun preCutoverRebuildIsAllowedWithAPopulatedWallet() {
-        assertFalse(dashjRebuildWouldEraseHistory(cutoverCommitted = false, dashjTxCount = 12))
+    fun onlyAFailedTransactionStillReachesARowAfterTheCutover() {
+        val sent = TxDisplayCacheEntry(
+            rowId = "a", title = "Sent", valueSatoshis = -5L, iconType = TxDisplayCacheEntry.ICON_SENT,
+            iconBgType = TxDisplayCacheEntry.BG_SENT, statusText = "", comment = "", transactionAmount = 1,
+            time = 1L, hasErrors = false, service = null, exchangeRateFiatCode = null,
+            exchangeRateFiatValue = null, contactUsername = null, contactDisplayName = null,
+            contactAvatarUrl = null, contactUserId = null
+        )
+        val failed = sent.copy(rowId = "b", hasErrors = true, iconType = TxDisplayCacheEntry.ICON_ERROR)
+        assertEquals(listOf(failed), erroredRows(listOf(sent, failed)))
+        assertTrue(erroredRows(listOf(sent)).isEmpty())
     }
 
     // ── The completeness check (fix 2) ────────────────────────────────
@@ -337,13 +340,6 @@ class TxDisplayCacheRebuildGuardTest {
                 displayRowCount = 120
             ).action
         )
-    }
-
-    @Test
-    fun dashjWritesDisplayRowsOnlyBeforeTheCutover() {
-        assertTrue(dashjMayWriteDisplayRows(cutoverCommitted = false))
-        // After it the SDK store owns the rows; an unreadable state arrives as committed.
-        assertFalse(dashjMayWriteDisplayRows(cutoverCommitted = true))
     }
 
     @Test

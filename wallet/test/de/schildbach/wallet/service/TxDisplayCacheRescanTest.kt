@@ -100,6 +100,9 @@ class TxDisplayCacheRescanTest {
     private val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
     private val cutoverUi = mockk<CutoverUiDataService>(relaxed = true)
     private val dashPayConfig = mockk<DashPayConfig>(relaxed = true)
+
+    /** Set by a test that stubs its own cutover state before [serviceWithWallet]. */
+    private var cutoverStateStubbed = false
     private var service: TxDisplayCacheService? = null
 
     /**
@@ -167,6 +170,12 @@ class TxDisplayCacheRescanTest {
         txStream: Flow<Transaction>? = null
     ): TxDisplayCacheService {
         coEvery { displayDao.getAll() } returns emptyList()
+        // Before the cutover unless the test says otherwise (stubbed after this call
+        // would race construction): these tests exercise the dashj rebuild and
+        // collector, which write display rows only then.
+        if (!cutoverStateStubbed) {
+            coEvery { dashPayConfig.get(DashPayConfig.CUTOVER_STATE) } returns CutoverState.DUAL_RUNNING.name
+        }
         if (firstCountReadThrows) {
             // Stubbed BEFORE the service exists: its combine pipeline starts at
             // construction, so restubbing afterwards would race the in-flight first
@@ -532,6 +541,24 @@ class TxDisplayCacheRescanTest {
     }
 
     /**
+     * After the cutover an empty cache is never filled from the held dashj wallet,
+     * which holds every bridged SDK send: the rebuild still publishes the live list,
+     * writes no rows and asks the SDK to reconcile.
+     */
+    @Test
+    fun emptyCacheAfterTheCutoverIsLeftToTheSdkReconcile() = runBlocking {
+        val wallet = mockk<WalletEx>(relaxed = true)
+        cutoverStateStubbed = true
+        coEvery { dashPayConfig.get(DashPayConfig.CUTOVER_STATE) } returns CutoverState.CUT_OVER.name
+        val cache = serviceWithWallet(MutableStateFlow(wallet), countReads = { 0 })
+        collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
+
+        awaitTrue { cache.transactionsLoaded.value }
+        verify(timeout = 5_000) { cutoverUi.requestFullReconcile() }
+        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+    }
+
+    /**
      * After the cutover a transaction dashj reports (an SDK send bridged into the held
      * wallet) still updates the wrapper list and the group cache, for the row
      * click-through, but writes no display row: the SDK store owns those, and dashj's
@@ -547,6 +574,7 @@ class TxDisplayCacheRescanTest {
         val txStream = MutableSharedFlow<Transaction>()
         val groupWrites = AtomicInteger(0)
         coEvery { groupDao.insertAll(any()) } coAnswers { groupWrites.incrementAndGet() }
+        cutoverStateStubbed = true
         coEvery { dashPayConfig.get(DashPayConfig.CUTOVER_STATE) } returns CutoverState.CUT_OVER.name
         val cache = serviceWithWallet(
             MutableStateFlow(wallet),
@@ -591,8 +619,6 @@ class TxDisplayCacheRescanTest {
         // Stubbed BEFORE the service exists for the same construction-race reason as
         // the group/count reads above.
         coEvery { displayDao.insertAll(capture(insertedRows)) } just Runs
-        // Before the cutover: only then does the dashj collector write display rows.
-        coEvery { dashPayConfig.get(DashPayConfig.CUTOVER_STATE) } returns CutoverState.DUAL_RUNNING.name
         val groupReadCalls = AtomicInteger(0)
         val cache = serviceWithWallet(
             MutableStateFlow(wallet),

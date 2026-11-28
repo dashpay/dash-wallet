@@ -523,7 +523,14 @@ class TxDisplayCacheService @Inject constructor(
                         existingRows
                     )
                     if (decorated.isNotEmpty()) {
-                        txDisplayCacheDao.insertAll(decorated)
+                        // Targeted updates: the rows read above only select what to
+                        // decorate, so an SDK correction or a wallet wipe in between is
+                        // never overwritten by that snapshot.
+                        for (row in decorated) {
+                            txDisplayCacheDao.updateMetadataDecoration(
+                                row.rowId, row.comment, row.service, row.customIconId
+                            )
+                        }
                         _currentPagingSource.value?.invalidate()
                         log.info(
                             "metadata re-decorated {} wrapperless row(s): {}",
@@ -796,9 +803,8 @@ class TxDisplayCacheService @Inject constructor(
      * the SDK pipelines have started.
      *
      * A read failure reports COMMITTED — the direction that refuses a
-     * destructive dashj rebuild it cannot prove is safe. The refusal only
-     * bites when the dashj wallet is also empty, where a rebuild has nothing
-     * to rebuild anyway.
+     * destructive dashj rebuild, and any dashj-side row write, it cannot prove
+     * is safe.
      */
     private suspend fun cutoverCommittedOrUnknown(): Boolean = try {
         !dashjEngineMayStart(CutoverState.fromStored(dashPayConfig.get(DashPayConfig.CUTOVER_STATE)))
@@ -818,24 +824,23 @@ class TxDisplayCacheService @Inject constructor(
     /**
      * Wipes both caches and rebuilds them from the dashj wallet.
      *
-     * REFUSES to run post-cutover on a held dashj wallet — see
-     * [dashjRebuildWouldEraseHistory]. Reachable from the home screen (a long
+     * REFUSES to run post-cutover, and requests an SDK reconcile instead — see
+     * [dashjMayWriteDisplayRows]. Reachable from the home screen (a long
      * press on the History title offers "refresh"), so the refusal has to be
      * structural, not a convention.
      */
     fun forceRebuildTransactionCache() {
         serviceScope.launch {
             val wallet = walletData.wallet ?: return@launch
-            val dashjTxCount = wallet.getTransactionCount(true)
-            if (dashjRebuildWouldEraseHistory(cutoverCommittedOrUnknown(), dashjTxCount)) {
-                log.error(
-                    "REFUSING to rebuild the transaction cache: the cutover is committed and the " +
-                        "dashj wallet holds 0 transactions, so rebuilding from it would wipe all " +
-                        "{} display rows / {} group rows and leave the history permanently empty " +
-                        "(the SDK owns the transactions now, and nothing re-populates a wiped " +
-                        "dashj-sourced cache)",
+            if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
+                log.warn(
+                    "not rebuilding the transaction cache from dashj: the cutover is committed and " +
+                        "the SDK owns the {} display rows / {} group rows; requesting an SDK " +
+                        "reconcile instead",
                     txDisplayCacheDao.getCount(), txGroupCacheDao.getTotalTxCount()
                 )
+                runCatching { cutoverUiDataService.get().requestFullReconcile() }
+                    .onFailure { log.warn("could not request the SDK reconcile", it) }
                 return@launch
             }
             txDisplayCacheDao.deleteAll()
@@ -982,13 +987,21 @@ class TxDisplayCacheService @Inject constructor(
             )
         }
 
-        val allEntries = wrappers.map { renderEntry(it) }
         // Set the filter flag BEFORE writing to Room so that when Room's invalidation
         // tracker fires the pagingSourceFactory callback (which reads _liveFilterFlag),
         // it already sees the correct flag rather than the stale previous value.
         _liveFilterFlag.value = filterFlag
-        txDisplayCacheDao.replaceAll(allEntries)
-        log.info("updateDisplayCache: {} rows in {}ms", allEntries.size, System.currentTimeMillis() - t0)
+        if (dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
+            val allEntries = wrappers.map { renderEntry(it) }
+            txDisplayCacheDao.replaceAll(allEntries)
+            log.info("updateDisplayCache: {} rows in {}ms", allEntries.size, System.currentTimeMillis() - t0)
+        } else {
+            // The rows are the SDK's after the cutover: an empty cache is filled by its
+            // reconcile, never from the held dashj wallet.
+            log.info("updateDisplayCache: cutover committed, rows left to the SDK reconcile")
+            runCatching { cutoverUiDataService.get().requestFullReconcile() }
+                .onFailure { log.warn("could not request the SDK reconcile", it) }
+        }
         _txDataSource.value = TxDataSource.RoomLive
     }
 
@@ -1186,7 +1199,14 @@ class TxDisplayCacheService @Inject constructor(
         }
         // The wrapper list and group cache above still follow dashj, for the row
         // click-through; the display rows are the SDK's after the cutover.
-        if (displayEntries.isNotEmpty() && dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
+        if (displayEntries.isNotEmpty() && !dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
+            // The one thing dashj still tells a row: that the transaction failed. The
+            // SDK display path has no error state, so without this a dead or
+            // conflicting payment would stay "Sent". Only the error shape is written.
+            for (entry in erroredRows(displayEntries)) {
+                txDisplayCacheDao.updateErrorShape(entry.rowId, entry.title, entry.iconType, entry.iconBgType)
+            }
+        } else if (displayEntries.isNotEmpty()) {
             val beforeCount = txDisplayCacheDao.getCount()
             // Never regress an SDK-stamped row: mid-rescan the dashj wrapper computes a
             // "Received +change"/no-contact misread for a contact send the SDK already
@@ -1860,15 +1880,12 @@ internal fun mergeDisplayEntryPreservingSdkStamped(
 }
 
 /**
- * Whether rebuilding the display/group caches from the dashj wallet would
- * DESTROY the user's visible history rather than refresh it.
- *
- * Post-cutover the dashj wallet is held with zero transactions while the SDK
- * feeds the caches, so a rebuild from it wipes both tables and re-populates
- * them from nothing — and no dashj-sourced path ever fills them again.
+ * The dashj-rendered [entries] that report a failed transaction: the only ones
+ * that still reach a display row after the cutover, and then only as the error
+ * shape ([de.schildbach.wallet.database.dao.TxDisplayCacheDao.updateErrorShape]). Pure.
  */
-internal fun dashjRebuildWouldEraseHistory(cutoverCommitted: Boolean, dashjTxCount: Int): Boolean =
-    cutoverCommitted && dashjTxCount == 0
+internal fun erroredRows(entries: List<TxDisplayCacheEntry>): List<TxDisplayCacheEntry> =
+    entries.filter { it.hasErrors }
 
 /**
  * Whether the dashj-side writers may write `tx_display_cache` rows: only before
@@ -1879,8 +1896,12 @@ internal fun dashjRebuildWouldEraseHistory(cutoverCommitted: Boolean, dashjTxCou
  * its change received, "Processing" (dashpay/dash-wallet#1745). Memo, service
  * tag, merchant icon, swap and gift-card decoration reach the row from the
  * metadata without a dashj transaction ([planMetadataRowDecorations],
- * [planSwapRowDecorations], [planGiftCardRowDecorations]). An unreadable
- * cutover state arrives here as committed (see `cutoverCommittedOrUnknown`).
+ * [planSwapRowDecorations], [planGiftCardRowDecorations]). This covers the full
+ * rebuild too, manual or on an empty cache: every SDK send is bridged into the
+ * held wallet, so it is not empty, and a rebuild from it would re-render each
+ * of them from that incomplete view. The one exception is a failed transaction's
+ * error shape ([erroredRows]). An unreadable cutover state arrives here as
+ * committed (see `cutoverCommittedOrUnknown`).
  */
 internal fun dashjMayWriteDisplayRows(cutoverCommitted: Boolean): Boolean = !cutoverCommitted
 
