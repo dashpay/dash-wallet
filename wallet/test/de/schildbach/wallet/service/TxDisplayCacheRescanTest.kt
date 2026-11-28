@@ -532,6 +532,43 @@ class TxDisplayCacheRescanTest {
     }
 
     /**
+     * After the cutover a transaction dashj reports (an SDK send bridged into the held
+     * wallet) still updates the wrapper list and the group cache, for the row
+     * click-through, but writes no display row: the SDK store owns those, and dashj's
+     * valuation of a payment whose input it never saw is its change, received
+     * (dashpay/dash-wallet#1745).
+     */
+    @Test
+    fun dashjCollectorWritesNoDisplayRowAfterTheCutover() = runBlocking {
+        val wallet = mockk<WalletEx>(relaxed = true)
+        val params = TestNet3Params.get()
+        Context.getOrCreate(params)
+        val streamStarts = AtomicInteger(0)
+        val txStream = MutableSharedFlow<Transaction>()
+        val groupWrites = AtomicInteger(0)
+        coEvery { groupDao.insertAll(any()) } coAnswers { groupWrites.incrementAndGet() }
+        coEvery { dashPayConfig.get(DashPayConfig.CUTOVER_STATE) } returns CutoverState.CUT_OVER.name
+        val cache = serviceWithWallet(
+            MutableStateFlow(wallet),
+            groupReads = { emptyList() },
+            txStream = txStream.onStart { streamStarts.incrementAndGet() }
+        )
+        collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
+        awaitTrue { streamStarts.get() >= 1 }
+
+        txStream.emit(
+            Transaction(params).apply {
+                addOutput(Coin.parseCoin("0.5"), Address.fromBase58(params, "yMY5bqWcknGy5xYBHSsh2xvHZiJsRucjuy"))
+            }
+        )
+
+        // The group cache write comes after the display write in the collector, so
+        // once it has run the display write was skipped, not merely still pending.
+        awaitTrue { groupWrites.get() >= 1 }
+        coVerify(exactly = 0) { displayDao.insertAll(any()) }
+    }
+
+    /**
      * MO-1109 regression (j): a CAUGHT warm-path hydration failure must skip that
      * emission's incremental dashj collector (observeTransactions), not only keep the
      * subscription alive — the hydrated factories are the only thing that keeps
@@ -554,6 +591,8 @@ class TxDisplayCacheRescanTest {
         // Stubbed BEFORE the service exists for the same construction-race reason as
         // the group/count reads above.
         coEvery { displayDao.insertAll(capture(insertedRows)) } just Runs
+        // Before the cutover: only then does the dashj collector write display rows.
+        coEvery { dashPayConfig.get(DashPayConfig.CUTOVER_STATE) } returns CutoverState.DUAL_RUNNING.name
         val groupReadCalls = AtomicInteger(0)
         val cache = serviceWithWallet(
             MutableStateFlow(wallet),

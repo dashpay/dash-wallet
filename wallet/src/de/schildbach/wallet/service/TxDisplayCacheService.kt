@@ -393,11 +393,18 @@ class TxDisplayCacheService @Inject constructor(
                     return@onEach
                 }
 
-                val inMemoryWrappers = wrappedTransactionList.filter { wrapper ->
-                    wrapper.transactions.keys.any { it in changedIds }
+                // After the cutover dashj writes no rows ([dashjMayWriteDisplayRows]):
+                // every changed row is decorated from the metadata directly, below.
+                val dashjWritesRows = dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())
+                val inMemoryWrappers = if (!dashjWritesRows) {
+                    emptyList()
+                } else {
+                    wrappedTransactionList.filter { wrapper ->
+                        wrapper.transactions.keys.any { it in changedIds }
+                    }
                 }
                 val inMemoryTxIds = inMemoryWrappers.flatMap { it.transactions.keys }.toSet()
-                val missingTxIds = changedIds.filter { it !in inMemoryTxIds }
+                val missingTxIds = if (dashjWritesRows) changedIds.filter { it !in inMemoryTxIds } else emptyList()
                 val lazyWrappers = if (missingTxIds.isNotEmpty()) {
                     val cacheEntries = txGroupCacheDao.getGroupsForTxIds(missingTxIds)
                     val loadedById = HashMap<String, TransactionWrapper>()
@@ -486,29 +493,26 @@ class TxDisplayCacheService @Inject constructor(
                             // the filter bucket stay frozen: the dashj rebuild still
                             // cannot be trusted for those, swap or not.
                             val swapDecorated = entry.swapStatus != null
-                            // So is the gift-card decoration ([isGiftCardDecorated]).
-                            val decorated = swapDecorated || isGiftCardDecorated(entry)
                             result = result.copy(
                                 valueSatoshis = existing.valueSatoshis,
-                                iconType      = if (decorated) entry.iconType else existing.iconType,
-                                iconBgType    = if (decorated) entry.iconBgType else existing.iconBgType,
-                                title         = if (decorated) entry.title else existing.title,
+                                iconType      = if (swapDecorated) entry.iconType else existing.iconType,
+                                iconBgType    = if (swapDecorated) entry.iconBgType else existing.iconBgType,
+                                title         = if (swapDecorated) entry.title else existing.title,
                                 statusText    = if (swapDecorated) entry.statusText else existing.statusText,
-                                filterFlags   = withGiftCardFlagOf(entry, existing.filterFlags)
+                                filterFlags   = existing.filterFlags
                             )
                         }
-                        keepGiftCardSend(result, existing)
+                        result
                     }
                     txDisplayCacheDao.insertAll(entries)
                 }
 
-                // Changed txids with NO resolvable wrapper: on a restored post-cutover
-                // device the affected rows are SDK-planned "fallback" metadata rows the
-                // held dashj wallet cannot render, so the rebuild above never reaches
-                // them — decorate the display-cache row directly by txid instead
-                // (memo/service/custom icon only; see [planMetadataRowDecorations]).
+                // Changed txids the rebuild above did not reach: after the cutover all
+                // of them, since dashj writes no rows then. Decorate the display-cache
+                // row directly by txid instead (memo/service/custom icon only; see
+                // [planMetadataRowDecorations]).
                 val wrappedTxIds = affectedWrappers.flatMapTo(mutableSetOf()) { it.transactions.keys }
-                val wrapperlessIds = changedIds.filterNot { it in wrappedTxIds }
+                val wrapperlessIds = metadataDecorationTxIds(changedIds, wrappedTxIds, dashjWritesRows)
                 if (wrapperlessIds.isNotEmpty()) {
                     val existingRows = HashMap<String, TxDisplayCacheEntry>(wrapperlessIds.size)
                     for (chunk in wrapperlessIds.chunked(500)) {
@@ -1180,7 +1184,9 @@ class TxDisplayCacheService @Inject constructor(
                 metadata[TxId.wrap(txId)]?.customIconId?.toString()
             )
         }
-        if (displayEntries.isNotEmpty()) {
+        // The wrapper list and group cache above still follow dashj, for the row
+        // click-through; the display rows are the SDK's after the cutover.
+        if (displayEntries.isNotEmpty() && dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
             val beforeCount = txDisplayCacheDao.getCount()
             // Never regress an SDK-stamped row: mid-rescan the dashj wrapper computes a
             // "Received +change"/no-contact misread for a contact send the SDK already
@@ -1279,7 +1285,9 @@ class TxDisplayCacheService @Inject constructor(
                         metadata[TxId.wrap(txId)]?.customIconId?.toString()
                     )
                 }
-            if (updatedEntries.isNotEmpty()) {
+            // After the cutover the SDK resolver attributes the row
+            // ([CutoverUiDataService.requestContactReResolution]).
+            if (updatedEntries.isNotEmpty() && dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
                 // Attach the freshly-resolved contact but never regress the SDK-stamped
                 // value/direction/status of an already-corrected row (the dashj wrapper
                 // misreads an SDK contact send as "Received +change").
@@ -1358,7 +1366,7 @@ class TxDisplayCacheService @Inject constructor(
                     metadata[TxId.wrap(txId)]?.customIconId?.toString()
                 )
             }
-        if (updatedEntries.isNotEmpty()) {
+        if (updatedEntries.isNotEmpty() && dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
             // Same preserve-merge as resolveAllContacts: attach the contact, keep the
             // SDK-stamped shape.
             txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(updatedEntries))
@@ -1839,61 +1847,17 @@ internal fun mergeDisplayEntryPreservingSdkStamped(
         // swap metadata (entry.swapStatus == null) never undresses an existing
         // swap row — the freeze keeps the cached shape as before.
         val swapDecorated = entry.swapStatus != null
-        // So is the gift-card decoration ([isGiftCardDecorated]).
-        val decorated = swapDecorated || isGiftCardDecorated(entry)
         result = result.copy(
             valueSatoshis = existing.valueSatoshis,
-            iconType      = if (decorated) entry.iconType else existing.iconType,
-            iconBgType    = if (decorated) entry.iconBgType else existing.iconBgType,
-            title         = if (decorated || sendingToSent) entry.title else existing.title,
+            iconType      = if (swapDecorated) entry.iconType else existing.iconType,
+            iconBgType    = if (swapDecorated) entry.iconBgType else existing.iconBgType,
+            title         = if (swapDecorated || sendingToSent) entry.title else existing.title,
             statusText    = if (swapDecorated || statusCleared) entry.statusText else existing.statusText,
-            filterFlags   = withGiftCardFlagOf(entry, existing.filterFlags)
+            filterFlags   = existing.filterFlags
         )
     }
-    return keepGiftCardSend(result, existing)
+    return result
 }
-
-/**
- * Whether a dashj rebuild rendered [entry] as a gift card: its title, icon and
- * filter flag then come from the DashSpend metadata, not from a dashj
- * valuation, so they pass the SDK-stamped freeze like the swap decoration. A
- * purchase whose row the SDK inserted first, as a plain send, still becomes a
- * gift-card row; its value, status and direction bucket stay frozen. An errored
- * rebuild carries the error shape instead and is not decoration. Pure.
- */
-internal fun isGiftCardDecorated(entry: TxDisplayCacheEntry): Boolean =
-    !entry.hasErrors && (entry.filterFlags and TxDisplayCacheEntry.FLAG_GIFT_CARD) != 0
-
-/** [flags] with the gift-card filter flag added when [entry] is gift-card decorated. Pure. */
-internal fun withGiftCardFlagOf(entry: TxDisplayCacheEntry, flags: Int): Int =
-    if (isGiftCardDecorated(entry)) flags or TxDisplayCacheEntry.FLAG_GIFT_CARD else flags
-
-/**
- * [entry], a dashj rebuild of a gift-card row, kept a send when the [existing]
- * row already is one. A gift card purchase is always a send, so a rebuild that
- * values it as a receipt is the held dashj wallet misreading an SDK-built
- * payment whose input it never saw (it reports the change output as received;
- * see [de.schildbach.wallet.service.platform.sdk.giftCardRowFromRecord]). The
- * cached send value stands, with no secondary status and the sent filter
- * bucket; the rebuild's title, icon, memo and gift-card flag pass through.
- *
- * This covers a row that is not SDK-stamped, which the freeze above does not
- * reach: the SDK-authority register is per process, so it is empty from a
- * restart until the first SDK sync pass claims the row. With no cached send to
- * keep, [entry] passes unchanged and that pass corrects it. Returns [entry] itself when nothing changes.
- * Pure, host-testable.
- */
-internal fun keepGiftCardSend(entry: TxDisplayCacheEntry, existing: TxDisplayCacheEntry?): TxDisplayCacheEntry =
-    if (existing != null && existing.valueSatoshis < 0L && entry.valueSatoshis > 0L && isGiftCardDecorated(entry)) {
-        entry.copy(
-            valueSatoshis = existing.valueSatoshis,
-            statusText = "",
-            filterFlags = (entry.filterFlags and TxDisplayCacheEntry.FLAG_RECEIVED.inv()) or
-                TxDisplayCacheEntry.FLAG_SENT
-        )
-    } else {
-        entry
-    }
 
 /**
  * Whether rebuilding the display/group caches from the dashj wallet would
@@ -1905,6 +1869,31 @@ internal fun keepGiftCardSend(entry: TxDisplayCacheEntry, existing: TxDisplayCac
  */
 internal fun dashjRebuildWouldEraseHistory(cutoverCommitted: Boolean, dashjTxCount: Int): Boolean =
     cutoverCommitted && dashjTxCount == 0
+
+/**
+ * Whether the dashj-side writers may write `tx_display_cache` rows: only before
+ * the cutover. After it the SDK store is the source of a row's amount, direction
+ * and status ([de.schildbach.wallet.service.platform.sdk.CutoverUiDataService]),
+ * and the held dashj wallet, which no longer syncs, can only misread a
+ * transaction the SDK built: it values a payment whose input it never saw as
+ * its change received, "Processing" (dashpay/dash-wallet#1745). Memo, service
+ * tag, merchant icon, swap and gift-card decoration reach the row from the
+ * metadata without a dashj transaction ([planMetadataRowDecorations],
+ * [planSwapRowDecorations], [planGiftCardRowDecorations]). An unreadable
+ * cutover state arrives here as committed (see `cutoverCommittedOrUnknown`).
+ */
+internal fun dashjMayWriteDisplayRows(cutoverCommitted: Boolean): Boolean = !cutoverCommitted
+
+/**
+ * The changed txids whose rows take the metadata decoration directly
+ * ([planMetadataRowDecorations]): every one of them once dashj no longer writes
+ * rows, else only those no dashj wrapper was rebuilt for. Pure.
+ */
+internal fun metadataDecorationTxIds(
+    changedIds: Set<String>,
+    rebuiltTxIds: Set<String>,
+    dashjWritesRows: Boolean
+): List<String> = if (dashjWritesRows) changedIds.filterNot { it in rebuiltTxIds } else changedIds.toList()
 
 /**
  * Whether a blockchain rescan may wipe the display/group caches — the pure

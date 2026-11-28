@@ -534,8 +534,7 @@ internal data class L1DisplaySyncPlan(
     /**
      * Every rowId this pass placed under SDK AUTHORITY — the SDK has a definitive
      * `transactions` record for it and the row is not one of the never-touch
-     * carve-outs (service/swap/error/CoinJoin group rows; a gift-card row is
-     * claimed once the record proves the send, see [isDefinitiveSend]). Reported so the
+     * carve-outs (service/gift-card/error/CoinJoin group rows). Reported so the
      * caller can tell the dashj-side display writers
      * ([de.schildbach.wallet.service.TxDisplayCacheService]) never to rewrite these
      * rows' direction/value/title/status — the "SDK-stamped" signal that works for
@@ -589,22 +588,16 @@ internal fun withoutCachedFee(
     }
 
 /**
- * Whether [record] proves a send: the store's own wallet-wide row
- * ([definitiveRecord]; a per-account event record does not count), OUTGOING,
- * with a negative net. Pure.
- */
-internal fun isDefinitiveSend(record: L1TxUiRecord, definitiveRecord: Boolean): Boolean =
-    definitiveRecord && record.direction == L1TxUiDirection.OUTGOING && record.netAmountDuffs < 0L
-
-/**
  * [entry], a gift-card row, with the amount of the send [record] proves it is.
- * A gift card purchase is always a send, but the dashj-side writer
- * ([de.schildbach.wallet.service.TxDisplayCacheService]) values an SDK-built
- * payment from the held dashj wallet, which never saw a coin funded after the
- * cutover: with the input unrecognised it reports the change output as money
- * received, "Processing" for good since that wallet no longer syncs
- * (dashpay/dash-wallet#1745: a 0.3546 purchase shown as + 33.98163). With only
- * some inputs recognised it reports a debit that is too small.
+ * A gift card purchase is always a send, but a row the dashj-side writer
+ * ([de.schildbach.wallet.service.TxDisplayCacheService]) wrote for an SDK-built
+ * payment can say otherwise: the held dashj wallet never saw a coin received
+ * after the cutover, so with the input unrecognised it reports the change output
+ * as money received, "Processing" for good (dashpay/dash-wallet#1745: a 0.3546
+ * purchase shown as + 33.98163), and with only some inputs recognised a debit
+ * that is too small. That writer no longer writes rows after the cutover
+ * ([de.schildbach.wallet.service.dashjMayWriteDisplayRows]); this repairs the
+ * rows it already wrote.
  *
  * The value follows a definitive OUTGOING record with a negative net on every
  * pass, as a plain row's does, so a net the store walker corrects later still
@@ -619,7 +612,9 @@ internal fun giftCardRowFromRecord(
     record: L1TxUiRecord,
     definitiveRecord: Boolean
 ): TxDisplayCacheEntry {
-    if (!isDefinitiveSend(record, definitiveRecord)) return entry
+    if (!definitiveRecord || record.direction != L1TxUiDirection.OUTGOING || record.netAmountDuffs >= 0L) {
+        return entry
+    }
     // Zero too: dashj renders a value that is not negative as received, "Processing".
     val cachedAsReceipt = entry.valueSatoshis >= 0L
     if (!cachedAsReceipt && entry.valueSatoshis == record.sentValueWithoutFeeDuffs) return entry
@@ -840,10 +835,6 @@ internal fun planL1DisplaySync(
             val kept = if (existing.hasErrors || (existing.filterFlags and TxDisplayCacheEntry.FLAG_COINJOIN) != 0) {
                 redated
             } else if (existing.swapStatus == null) {
-                // The row now holds the store's amount, so it is claimed like a plain
-                // send: a dashj rebuild that sees only some of the inputs would
-                // otherwise write its smaller debit over it.
-                if (isDefinitiveSend(record, restampFromDefinitiveRecord)) sdkAuthoritative += record.txidHex
                 giftCardRowFromRecord(withoutCachedFee(redated, record, contact), record, restampFromDefinitiveRecord)
             } else {
                 withoutCachedFee(redated, record, contact)

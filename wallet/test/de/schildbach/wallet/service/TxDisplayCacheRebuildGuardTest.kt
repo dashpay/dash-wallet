@@ -338,4 +338,21 @@ class TxDisplayCacheRebuildGuardTest {
             ).action
         )
     }
+
+    @Test
+    fun dashjWritesDisplayRowsOnlyBeforeTheCutover() {
+        assertTrue(dashjMayWriteDisplayRows(cutoverCommitted = false))
+        // After it the SDK store owns the rows; an unreadable state arrives as committed.
+        assertFalse(dashjMayWriteDisplayRows(cutoverCommitted = true))
+    }
+
+    @Test
+    fun metadataDecoratesEveryChangedRowOnceDashjWritesNone() {
+        val changed = setOf("a", "b", "c")
+        // Before the cutover a row dashj rebuilt is not decorated a second time.
+        assertEquals(listOf("b", "c"), metadataDecorationTxIds(changed, setOf("a"), dashjWritesRows = true))
+        // After it nothing is rebuilt from dashj, so every changed row is.
+        assertEquals(listOf("a", "b", "c"), metadataDecorationTxIds(changed, emptySet(), dashjWritesRows = false))
+        assertEquals(listOf("a", "b", "c"), metadataDecorationTxIds(changed, setOf("a"), dashjWritesRows = false))
+    }
 }
