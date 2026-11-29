@@ -1825,6 +1825,12 @@ class DashSpendViewModel @Inject constructor(
         return payment.isGreaterThan(balanceWithDiscount)
     }
 
+    /**
+     * Whether Continue may open the confirmation. The balance is judged at the rate now: it can
+     * have fallen since the amount was entered, and Confirm creates the order.
+     */
+    fun canOpenConfirmation(): Boolean = purchaseBlock == null && !exceedsBalance()
+
     fun logError(ctxSpendException: Throwable, message: String) {
         analytics.logError(ctxSpendException, message)
     }

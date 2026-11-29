@@ -569,6 +569,26 @@ class DashSpendCardCurrencyTest {
         assertPurchaseRefused(viewModel)
     }
 
+    // Invariant: no confirmation, and so no order, for a Dash amount the wallet cannot cover.
+    @Test
+    fun rateFallingBelowTheBalance_closesTheWayToTheConfirmation() = runBlocking {
+        ctxSells("USD", listOf("5", "500"))
+        setRate("USD", "25")
+        val viewModel = viewModel()
+        viewModel.openCtxMerchant()
+        viewModel.enter("25")
+        assertTrue(viewModel.canOpenConfirmation())
+
+        // 25 USD is now 2.5 DASH against a 1 DASH balance
+        setRate("USD", "10")
+
+        assertNull(viewModel.purchaseBlock)
+        assertFalse(viewModel.canOpenConfirmation())
+
+        setRate("USD", "25")
+        assertTrue(viewModel.canOpenConfirmation())
+    }
+
     @Test
     fun usdMerchant_behavesAsBefore() = runBlocking {
         ctxSells("USD", listOf("5", "500"))

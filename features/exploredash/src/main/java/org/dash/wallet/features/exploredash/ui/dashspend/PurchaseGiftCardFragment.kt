@@ -173,8 +173,12 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
         }
 
         enterAmountViewModel.onContinueEvent.observe(viewLifecycleOwner) { (_, fiat) ->
-            if (fiat.currencyCode == viewModel.cardCurrency && viewModel.purchaseBlock == null) {
-                PurchaseGiftCardConfirmDialog().show(requireActivity())
+            if (fiat.currencyCode == viewModel.cardCurrency) {
+                if (viewModel.canOpenConfirmation()) {
+                    PurchaseGiftCardConfirmDialog().show(requireActivity())
+                } else if (viewModel.purchaseBlock == null) {
+                    showBalanceError(true)
+                }
             }
         }
 
@@ -636,8 +640,10 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
                     setDiscountHint()
                 },
                 onContinue = {
-                    if (viewModel.purchaseBlock == null) {
+                    if (viewModel.canOpenConfirmation()) {
                         PurchaseGiftCardConfirmDialog().show(requireActivity())
+                    } else if (viewModel.purchaseBlock == null) {
+                        showBalanceError(true)
                     }
                 }
             )
