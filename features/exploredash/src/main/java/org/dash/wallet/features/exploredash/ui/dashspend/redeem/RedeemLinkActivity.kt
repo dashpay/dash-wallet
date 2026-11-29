@@ -93,7 +93,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -405,7 +404,8 @@ class RedeemLinkActivity : InteractionAwareActivity() {
         setContentView(
             ComposeView(this).apply {
                 setContent {
-                    val hasLightBackground = !isSystemInDarkTheme()
+                    val hasLightBackground = !isSystemInDarkTheme() &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
                     SideEffect {
                         WindowCompat.getInsetsController(window, window.decorView).apply {
                             isAppearanceLightStatusBars = hasLightBackground
@@ -843,8 +843,6 @@ private fun ChallengeBanner(challenge: String, onCopy: () -> Unit) {
             text = challenge,
             style = MyTheme.Typography.TitleMediumSemibold.copy(fontFamily = FontFamily.Monospace),
             color = colors.textPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .weight(1f)
                 .padding(start = 8.dp)

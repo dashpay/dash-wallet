@@ -207,7 +207,7 @@
     <string name="purchase_how_to_open_link_description">Tap Redeem gift card to open the page where the card is claimed.</string>
     <string name="purchase_how_to_enter_challenge">Enter the challenge code</string>
     <string name="purchase_how_to_enter_challenge_description">If the page asks for a challenge code, enter the one shown for this card.</string>
-    <string name="redeem_link_caution">External website. Never enter your recovery phrase here.</string>
+    <string name="redeem_link_caution">External website. Never enter your PIN or recovery phrase here.</string>
     <string name="redeem_link_challenge_label">Code:</string>
     <string name="redeem_link_copy_challenge">Copy challenge code</string>
     <string name="redeem_link_error">This page could not be loaded.</string>
