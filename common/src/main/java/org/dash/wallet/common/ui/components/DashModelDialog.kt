@@ -48,9 +48,9 @@ import org.dash.wallet.common.R
  * @param buttons List of button data with labels and click actions
  * @param content Optional custom content to display after text blocks
  * @param horizontalPadding Horizontal padding for the dialog (default: 15.dp)
- * @param scrollableBody Lets everything between the icon and the buttons scroll so the buttons stay on screen. Leave
- *   it off when a button is destructive: the body can then scroll out of view while the button stays.
- *   When on, [content] must not contain vertically scrolling or lazy layouts of its own.
+ * @param scrollableBody Lets everything between the icon and the buttons scroll so the buttons stay on screen.
+ *   Keep it off when a button is destructive: turning it on lets the warning scroll out of view while the button
+ *   stays visible. When on, [content] must not contain vertically scrolling or lazy layouts of its own.
  */
 @Composable
 fun ModalDialog(
