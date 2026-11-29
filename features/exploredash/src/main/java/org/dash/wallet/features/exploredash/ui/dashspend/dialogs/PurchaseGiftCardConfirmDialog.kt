@@ -136,6 +136,14 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
     companion object {
         private val log = LoggerFactory.getLogger(PurchaseGiftCardConfirmDialog::class.java)
 
+        /**
+         * Whether the buyer turned a higher price down. A dialog reports null both when it is
+         * dismissed and when it is torn down with an activity that is being recreated; only the
+         * first is an answer.
+         */
+        internal fun isDeclined(result: Boolean?, isActivityRecreating: Boolean): Boolean =
+            result == false || (result == null && !isActivityRecreating)
+
         // Baseline screen height (in dp, at the default font scale) needed to fit the amount,
         // detail card and action buttons in the wrap-content sheet. The actual threshold is
         // this value multiplied by the current fontScale: bigger fonts inflate the content, so
@@ -671,6 +679,8 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                     }
                     viewModel.acceptPriceChange(change)
                 }
+                // torn down with its activity: the question is still open for the screen rebuilt
+                !isDeclined(result, activity.isChangingConfigurations) -> Unit
                 else -> {
                     viewModel.declinePriceChange()
                     if (isAdded) {

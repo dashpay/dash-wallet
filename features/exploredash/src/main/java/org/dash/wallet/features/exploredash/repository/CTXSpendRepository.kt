@@ -313,14 +313,18 @@ class CTXSpendRepository @Inject constructor(
             throw UnusableMerchantDetailsException(e)
         }
         return response?.let {
+            // Gson leaves a field the answer omits null, whatever its Kotlin type says
+            val answered: List<String>? = response.denominations
+            val denominations = answered
+                ?: throw UnusableMerchantDetailsException(IllegalStateException("denominations missing"))
             giftCardMap[merchantId] = it
-            if (response.denominations.isEmpty()) {
+            if (denominations.isEmpty()) {
                 throw UnusableMerchantDetailsException(IllegalStateException("no denominations"), true)
             }
             try {
                 // read as decimals: toDouble() takes "NaN", and toFiat() would round 10.00001 into 10
                 val currency = GiftCardCurrency.normalize(response.currency)
-                val amounts = response.denominations.map { denom -> denom.trim().toBigDecimal() }
+                val amounts = denominations.map { denom -> denom.trim().toBigDecimal() }
                 require(amounts.all { amount -> GiftCardCurrency.isCardAmount(amount, currency) })
                 // a range is a minimum and a maximum; anything else cannot be bought from
                 val isRange = response.denominationsType == DenominationType.MinMax.value ||

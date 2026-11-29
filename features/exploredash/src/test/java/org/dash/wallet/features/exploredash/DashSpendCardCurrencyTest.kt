@@ -76,6 +76,7 @@ import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardQuote
 import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardShoppingCart
 import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardSubmissionState
 import org.dash.wallet.features.exploredash.ui.dashspend.PaidOrder
+import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.PurchaseGiftCardConfirmDialog
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.dash.wallet.features.exploredash.utils.GiftCardCurrency
 import org.dash.wallet.features.exploredash.utils.GiftCardPaymentGuard
@@ -1754,6 +1755,35 @@ class DashSpendCardCurrencyTest {
         viewModel.openCtxMerchant()
         assertEquals(CardCurrencyState.Known("USD"), viewModel.cardCurrencyState.value)
         assertNull(viewModel.purchaseBlock)
+    }
+
+    @Test
+    fun refreshAnsweredWithoutDenominations_blocksAMerchantThatHadThem() = runBlocking {
+        ctxSells("GBP", listOf("5", "500"))
+        setRate("GBP", "20")
+        val viewModel = viewModel()
+        val merchant = viewModel.openCtxMerchant()
+        viewModel.enter("25")
+        assertNull(viewModel.purchaseBlock)
+
+        val withoutDenominations = com.google.gson.Gson().fromJson(
+            "{\"id\":\"ctx-source\",\"denominationsType\":\"min-max\",\"currency\":\"GBP\"}",
+            GetMerchantResponse::class.java
+        )
+        api.stub { onBlocking { getMerchant(any()) } doReturn withoutDenominations }
+        viewModel.updateMerchantDetails(merchant)
+
+        assertEquals(GiftCardPurchaseBlock.CURRENCY_UNKNOWN, viewModel.purchaseBlock)
+        assertPurchaseRefused(viewModel)
+    }
+
+    @Test
+    fun higherPricePrompt_isDeclinedOnlyByTheBuyer() {
+        assertTrue(PurchaseGiftCardConfirmDialog.isDeclined(false, isActivityRecreating = false))
+        assertTrue(PurchaseGiftCardConfirmDialog.isDeclined(false, isActivityRecreating = true))
+        assertTrue(PurchaseGiftCardConfirmDialog.isDeclined(null, isActivityRecreating = false))
+        assertFalse(PurchaseGiftCardConfirmDialog.isDeclined(null, isActivityRecreating = true))
+        assertFalse(PurchaseGiftCardConfirmDialog.isDeclined(true, isActivityRecreating = false))
     }
 
     @Test
