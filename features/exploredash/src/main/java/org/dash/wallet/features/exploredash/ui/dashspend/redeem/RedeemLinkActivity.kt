@@ -54,6 +54,8 @@ import androidx.annotation.RequiresApi
 import androidx.annotation.VisibleForTesting
 import androidx.appcompat.app.AlertDialog
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,11 +66,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -77,19 +83,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
+import androidx.core.view.WindowCompat
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.ServiceWorkerClientCompat
@@ -395,6 +405,13 @@ class RedeemLinkActivity : InteractionAwareActivity() {
         setContentView(
             ComposeView(this).apply {
                 setContent {
+                    val hasLightBackground = !isSystemInDarkTheme()
+                    SideEffect {
+                        WindowCompat.getInsetsController(window, window.decorView).apply {
+                            isAppearanceLightStatusBars = hasLightBackground
+                            isAppearanceLightNavigationBars = hasLightBackground
+                        }
+                    }
                     DashWalletTheme {
                         RedeemLinkScreen(
                             title = merchantName,
@@ -796,6 +813,7 @@ private fun RedeemLinkScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
+                        .clipToBounds()
                 )
             }
         }
@@ -813,30 +831,38 @@ private fun ChallengeBanner(challenge: String, onCopy: () -> Unit) {
             .padding(horizontal = 20.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(colors.backgroundSecondary)
-            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = 16.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = stringResource(R.string.redeem_link_challenge_label),
-                style = MyTheme.Typography.LabelMedium,
-                color = colors.textTertiary
-            )
-            Text(
-                text = challenge,
-                style = MyTheme.Typography.TitleLargeSemibold.copy(fontFamily = FontFamily.Monospace),
-                color = colors.textPrimary
+        Text(
+            text = stringResource(R.string.redeem_link_challenge_label),
+            style = MyTheme.Typography.LabelMedium,
+            color = colors.textTertiary
+        )
+        Text(
+            text = challenge,
+            style = MyTheme.Typography.TitleMediumSemibold.copy(fontFamily = FontFamily.Monospace),
+            color = colors.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .padding(start = 8.dp)
+        )
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onCopy)
+                .semantics { contentDescription = copyDescription },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_copy),
+                contentDescription = null,
+                tint = colors.dashBlue
             )
         }
-        DashButton(
-            modifier = Modifier
-                .padding(start = 8.dp)
-                .semantics { contentDescription = copyDescription },
-            text = stringResource(R.string.redeem_link_copy),
-            style = Style.TintedBlue,
-            stretch = false,
-            onClick = onCopy
-        )
     }
 }
 
