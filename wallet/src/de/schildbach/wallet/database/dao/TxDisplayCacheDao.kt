@@ -142,6 +142,18 @@ interface TxDisplayCacheDao {
     )
     suspend fun updateMetadataDecoration(rowId: String, comment: String, service: String?, customIconId: String?): Int
 
+    /** Set only the memo of the row [rowId] (a group row's). Returns the number of rows updated. */
+    @Query("UPDATE tx_display_cache SET comment = :comment WHERE rowId = :rowId")
+    suspend fun updateComment(rowId: String, comment: String): Int
+
+    /**
+     * Insert the [entries] whose row does not exist yet and leave every existing
+     * row as it is. The one-time seeding of an empty history from the dashj wallet
+     * at upgrade uses it, so it can never overwrite a row the SDK wrote meanwhile.
+     */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMissing(entries: List<TxDisplayCacheEntry>)
+
     @Query("DELETE FROM tx_display_cache")
     suspend fun deleteAll()
 

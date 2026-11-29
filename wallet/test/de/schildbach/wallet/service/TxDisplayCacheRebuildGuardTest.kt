@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.service
 
+import de.schildbach.wallet.database.entity.TxGroupCacheEntry
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -52,6 +53,40 @@ class TxDisplayCacheRebuildGuardTest {
         // The refusal is scoped to the cutover, or a fresh pre-cutover wallet would
         // stop rebuilding as it syncs.
         assertTrue(dashjMayWriteDisplayRows(cutoverCommitted = false))
+    }
+
+    @Test
+    fun emptyCacheRebuildSeedsFromDashjOnlyUntilTheFirstSdkSyncFinished() {
+        assertEquals(DashjRebuildMode.REPLACE, dashjRebuildMode(cutoverCommitted = false, postCutoverCheckDone = false))
+        // The upgrade launch: add what is missing, replace nothing.
+        assertEquals(
+            DashjRebuildMode.SEED_MISSING,
+            dashjRebuildMode(cutoverCommitted = true, postCutoverCheckDone = false)
+        )
+        // From then on the SDK is the only source.
+        assertEquals(DashjRebuildMode.NONE, dashjRebuildMode(cutoverCommitted = true, postCutoverCheckDone = true))
+    }
+
+    @Test
+    fun groupRowTakesItsFirstMembersMemo() {
+        fun member(groupId: String, txId: String, order: Int, type: String = TxGroupCacheEntry.TYPE_COINJOIN) =
+            TxGroupCacheEntry(groupId, txId, type, "2026-03-01", order)
+        val memos = mapOf("a" to "first", "b" to "second", "c" to "single")
+        val plan = planGroupMemoUpdates(
+            listOf(
+                member("coinjoin_2026-03-01", "a", 0),
+                // Not the first member: the group row does not show its memo.
+                member("coinjoin_2026-03-01", "b", 1),
+                // A single-transaction entry is not a group; its own row is decorated by id.
+                member("c", "c", 0, TxGroupCacheEntry.TYPE_SINGLE)
+            )
+        ) { memos[it] ?: "" }
+        assertEquals(mapOf("coinjoin_2026-03-01" to "first"), plan)
+        // A cleared memo clears the group row's.
+        assertEquals(
+            mapOf("coinjoin_2026-03-01" to ""),
+            planGroupMemoUpdates(listOf(member("coinjoin_2026-03-01", "x", 0))) { "" }
+        )
     }
 
     // ── The completeness check (fix 2) ────────────────────────────────

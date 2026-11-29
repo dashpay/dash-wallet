@@ -110,7 +110,7 @@ class TxDisplayCacheRescanTest {
      * dashj reset event ([walletReset]) empty, so only the rescan paths act.
      */
     private fun service(cutover: CutoverState): TxDisplayCacheService {
-        coEvery { dashPayConfig.get(DashPayConfig.CUTOVER_STATE) } returns cutover.name
+        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } returns cutover.name
         coEvery { displayDao.getAll() } returns emptyList()
         coEvery { displayDao.getCount() } returns 3_272
         val walletData = mockk<WalletData>(relaxed = true) {
@@ -174,7 +174,9 @@ class TxDisplayCacheRescanTest {
         // would race construction): these tests exercise the dashj rebuild and
         // collector, which write display rows only then.
         if (!cutoverStateStubbed) {
-            coEvery { dashPayConfig.get(DashPayConfig.CUTOVER_STATE) } returns CutoverState.DUAL_RUNNING.name
+            coEvery {
+                dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE)
+            } returns CutoverState.DUAL_RUNNING.name
         }
         if (firstCountReadThrows) {
             // Stubbed BEFORE the service exists: its combine pipeline starts at
@@ -549,13 +551,44 @@ class TxDisplayCacheRescanTest {
     fun emptyCacheAfterTheCutoverIsLeftToTheSdkReconcile() = runBlocking {
         val wallet = mockk<WalletEx>(relaxed = true)
         cutoverStateStubbed = true
-        coEvery { dashPayConfig.get(DashPayConfig.CUTOVER_STATE) } returns CutoverState.CUT_OVER.name
+        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } returns CutoverState.CUT_OVER.name
+        // The SDK's first full sync has finished: seeding from dashj is over.
+        coEvery {
+            dashPayConfig.getPreservingErrors(DashPayConfig.POST_CUTOVER_COMPLETENESS_CHECKED)
+        } returns true
         val cache = serviceWithWallet(MutableStateFlow(wallet), countReads = { 0 })
         collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
 
         awaitTrue { cache.transactionsLoaded.value }
         verify(timeout = 5_000) { cutoverUi.requestFullReconcile() }
         coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.insertMissing(any()) }
+        // No membership without its row: the group cache is not written either.
+        coVerify(exactly = 0) { groupDao.replaceAll(any()) }
+        coVerify(exactly = 0) { groupDao.insertAll(any()) }
+    }
+
+    /**
+     * The upgrade launch: the cutover is committed, the history table is new and
+     * empty and the SDK has not finished its first sync. dashj fills the history
+     * once, adding rows and memberships without replacing any.
+     */
+    @Test
+    fun emptyCacheOnTheUpgradeLaunchIsSeededFromDashjWithoutReplacing() = runBlocking {
+        val wallet = mockk<WalletEx>(relaxed = true)
+        cutoverStateStubbed = true
+        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } returns CutoverState.CUT_OVER.name
+        coEvery {
+            dashPayConfig.getPreservingErrors(DashPayConfig.POST_CUTOVER_COMPLETENESS_CHECKED)
+        } returns null
+        val cache = serviceWithWallet(MutableStateFlow(wallet), countReads = { 0 })
+        collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
+
+        awaitTrue { cache.transactionsLoaded.value }
+        coVerify(timeout = 5_000) { displayDao.insertMissing(any()) }
+        coVerify { groupDao.insertAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { groupDao.replaceAll(any()) }
     }
 
     /**
@@ -575,7 +608,7 @@ class TxDisplayCacheRescanTest {
         val groupWrites = AtomicInteger(0)
         coEvery { groupDao.insertAll(any()) } coAnswers { groupWrites.incrementAndGet() }
         cutoverStateStubbed = true
-        coEvery { dashPayConfig.get(DashPayConfig.CUTOVER_STATE) } returns CutoverState.CUT_OVER.name
+        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } returns CutoverState.CUT_OVER.name
         val cache = serviceWithWallet(
             MutableStateFlow(wallet),
             groupReads = { emptyList() },

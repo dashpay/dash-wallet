@@ -5978,6 +5978,8 @@ class CutoverUiDataService internal constructor(
             // pre-cutover inert (this pass never runs); a fresh process simply re-claims
             // each row on its first sync pass.
             displayCacheRefreshBus.markSdkAuthoritative(plan.sdkAuthoritative)
+            // Rows whose planned update was left for the next pass (see below).
+            var skippedRowIds: Set<String> = emptySet()
             if (plan.inserts.isNotEmpty() || plan.updates.isNotEmpty()) {
                 // The updates were planned from rows read at the start of this pass. A
                 // memo, service tag or decoration may have been saved since, and an
@@ -5993,6 +5995,10 @@ class CutoverUiDataService internal constructor(
                             txDisplayCacheDao.insertAll(plan.inserts + unchanged)
                         }
                     }
+                }
+                if (updates.size != plan.updates.size) {
+                    val written = updates.mapTo(HashSet()) { it.rowId }
+                    skippedRowIds = plan.updates.mapNotNullTo(HashSet()) { it.rowId.takeIf { id -> id !in written } }
                 }
                 if (plan.inserts.isNotEmpty() || updates.isNotEmpty()) {
                     // Force the reactive readers to refresh even if Room's tracker misses the write.
@@ -6030,6 +6036,9 @@ class CutoverUiDataService internal constructor(
             for (record in records) {
                 if (record.status != L1TxUiStatus.CHAINLOCKED) continue
                 if (record.txidHex !in contactByTxid) continue
+                // Its correction was not written this pass, so the cached row does
+                // not equal the plan yet: the next pass must resolve it again.
+                if (record.txidHex in skippedRowIds) continue
                 if (signedNetByTxid.containsKey(record.txidHex)) {
                     terminalResolvedTxids += record.txidHex
                 }
