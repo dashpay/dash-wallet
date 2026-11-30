@@ -278,15 +278,8 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
 
     private var isRenderPending = false
 
-    /** The rebuild replaces a child fragment, which is refused once state is saved: then it waits for resume. */
     private fun postRenderPurchaseUi() {
-        view?.post {
-            if (isAdded && childFragmentManager.isStateSaved) {
-                isRenderPending = true
-            } else {
-                renderPurchaseUi()
-            }
-        }
+        view?.post { renderPurchaseUi() }
     }
 
     override fun onResume() {
@@ -299,6 +292,11 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
 
     /** Builds the amount entry or the denominations once the card currency and the mode are known. */
     private fun renderPurchaseUi() {
+        // it replaces a child fragment, which is refused once state is saved: then it waits for resume
+        if (isAdded && childFragmentManager.isStateSaved) {
+            isRenderPending = true
+            return
+        }
         if (view == null || !isAdded) {
             return
         }
