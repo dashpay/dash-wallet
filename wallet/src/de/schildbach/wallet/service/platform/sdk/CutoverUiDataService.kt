@@ -703,7 +703,8 @@ internal fun redatedFromBlock(existing: TxDisplayCacheEntry, record: L1TxUiRecor
  *   included.
  * - A gift-card row takes the value of a definitive OUTGOING record, and one
  *   cached as a receipt also the empty status and the sent filter bucket
- *   ([giftCardRowFromRecord]).
+ *   ([giftCardRowFromRecord]). Its "Processing" clears once the tx is locked or
+ *   in a block.
  * Everything else is left byte-identical.
  */
 internal fun planL1DisplaySync(
@@ -869,7 +870,19 @@ internal fun planL1DisplaySync(
             val kept = if (existing.hasErrors || (existing.filterFlags and TxDisplayCacheEntry.FLAG_COINJOIN) != 0) {
                 redated
             } else if (existing.swapStatus == null) {
-                giftCardRowFromRecord(withoutCachedFee(redated, record, contact), record, restampFromDefinitiveRecord)
+                val row = giftCardRowFromRecord(
+                    withoutCachedFee(redated, record, contact), record, restampFromDefinitiveRecord
+                )
+                // A gift-card row can carry "Processing" too (the store recorded it as
+                // incoming, or a row decorated while pending). It clears on a lock or a
+                // block like a plain row's; the title, value and flags stay the row's.
+                val settled = record.status == L1TxUiStatus.INSTANT_LOCKED ||
+                    record.status == L1TxUiStatus.CHAINLOCKED || record.status == L1TxUiStatus.IN_BLOCK
+                if (settled && row.statusText == resolve(R.string.transaction_row_status_processing)) {
+                    row.copy(statusText = "")
+                } else {
+                    row
+                }
             } else {
                 withoutCachedFee(redated, record, contact)
             }

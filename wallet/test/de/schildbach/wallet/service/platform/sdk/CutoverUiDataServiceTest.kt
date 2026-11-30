@@ -738,14 +738,18 @@ class CutoverUiDataServiceTest {
         val byRowId = mapOf(existing.rowId to existing)
         val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
         // The event feed's records are per account, never definitive.
+        // The amount, direction and flags stay; only "Processing" clears, since the
+        // transaction is in a block.
+        val settledOnly = existing.copy(statusText = "")
         val fromEvent = planL1DisplaySync(
             listOf(sent), byRowId, emptySet(), resolve, now, restampFromDefinitiveRecord = false
         )
-        assertTrue(fromEvent.updates.isEmpty())
+        assertEquals(settledOnly, fromEvent.updates.single())
         // A store row that itself reads incoming or internal proves nothing.
         for (direction in listOf(0, 2)) {
             val other = record(firstByte = 9, net = 3_398_163_022, context = 2, direction = direction)
-            assertTrue(planL1DisplaySync(listOf(other), byRowId, emptySet(), resolve, now).updates.isEmpty())
+            val plan = planL1DisplaySync(listOf(other), byRowId, emptySet(), resolve, now)
+            assertEquals(settledOnly, plan.updates.single())
         }
     }
 
@@ -841,6 +845,22 @@ class CutoverUiDataServiceTest {
             listOf(planned, plannedUntouched),
             updatesOfUnchangedRows(listOf(planned, plannedUntouched), readByRowId, readByRowId)
         )
+    }
+
+    @Test
+    fun syncPlan_giftCardRowLosesProcessingOnceTheTxIsLockedOrInABlock() {
+        // The store recorded the purchase as incoming, so the amount is not corrected,
+        // but the status still settles like a plain row's.
+        val existing = giftCardCachedAsReceipt(9)
+        val byRowId = mapOf(existing.rowId to existing)
+        for (context in listOf(1, 2, 3)) {
+            val incoming = record(firstByte = 9, net = 3_398_163_022, context = context, direction = 0)
+            val plan = planL1DisplaySync(listOf(incoming), byRowId, emptySet(), resolve, now)
+            assertEquals(existing.copy(statusText = ""), plan.updates.single())
+        }
+        // Still in the mempool: it stays.
+        val pending = record(firstByte = 9, net = 3_398_163_022, context = 0, direction = 0)
+        assertTrue(planL1DisplaySync(listOf(pending), byRowId, emptySet(), resolve, now).updates.isEmpty())
     }
 
     @Test
