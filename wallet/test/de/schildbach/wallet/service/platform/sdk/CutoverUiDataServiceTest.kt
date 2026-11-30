@@ -397,7 +397,6 @@ class CutoverUiDataServiceTest {
         assertTrue(plan.inserts.isEmpty())
         assertTrue(plan.updates.isEmpty())
         assertTrue(plan.notifyIncoming.isEmpty())
-        assertTrue(plan.sdkAuthoritative.isEmpty())
     }
 
     @Test
@@ -713,9 +712,6 @@ class CutoverUiDataServiceTest {
             filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
         )
         assertEquals(expected, plan.updates.single())
-        // The title, icon and gift-card flag are still not the planner's, so the
-        // row is not claimed either.
-        assertTrue(plan.sdkAuthoritative.isEmpty())
         // Idempotent: the corrected row is left alone.
         val again = planL1DisplaySync(listOf(sent), mapOf(expected.rowId to expected), emptySet(), resolve, now)
         assertTrue(again.updates.isEmpty())
@@ -1008,8 +1004,6 @@ class CutoverUiDataServiceTest {
         assertEquals(existing.time, row.time)
         assertEquals(existing.exchangeRateFiatCode, row.exchangeRateFiatCode)
         assertNull(row.contactUserId)
-        // The row is claimed for the dashj-writer preserve-guard.
-        assertTrue(displayHex(9) in plan.sdkAuthoritative)
 
         // Idempotent: replanning the corrected row writes nothing.
         val second = planL1DisplaySync(
@@ -1017,7 +1011,6 @@ class CutoverUiDataServiceTest {
         )
         assertTrue(second.inserts.isEmpty())
         assertTrue(second.updates.isEmpty())
-        assertTrue(displayHex(9) in second.sdkAuthoritative)
     }
 
     @Test
@@ -1062,8 +1055,7 @@ class CutoverUiDataServiceTest {
             )
             assertTrue("re-stamped ${resolve(titleRes)}", plan.updates.isEmpty())
         }
-        // The error / CoinJoin-flag carve-outs stay untouchable AND are never
-        // claimed as SDK-authoritative.
+        // The error / CoinJoin-flag carve-outs stay untouchable.
         val sendingTitle = resolve(R.string.transaction_row_status_sending)
         // A gift-card row takes the record's amount and nothing else: its title,
         // icon and flags are not the plain path's, and it is not claimed either.
@@ -1075,7 +1067,6 @@ class CutoverUiDataServiceTest {
             listOf(r), mapOf(giftCard.rowId to giftCard), emptySet(), resolve, now
         )
         assertEquals(giftCard.copy(valueSatoshis = -40_000_000L), giftCardPlan.updates.single())
-        assertTrue(giftCardPlan.sdkAuthoritative.isEmpty())
         val carved = listOf(
             cacheEntry(rowId = displayHex(9), title = sendingTitle, hasErrors = true),
             cacheEntry(
@@ -1088,11 +1079,9 @@ class CutoverUiDataServiceTest {
                 listOf(r), mapOf(entry.rowId to entry), emptySet(), resolve, now
             )
             assertTrue(plan.updates.isEmpty())
-            assertTrue(plan.sdkAuthoritative.isEmpty())
         }
         // A service-classified row takes ONLY the status edges: the title settles,
-        // but the definitive value re-stamp stays off it and it is never claimed
-        // as SDK-authoritative.
+        // but the definitive value re-stamp stays off it.
         val serviced = cacheEntry(rowId = displayHex(9), title = sendingTitle, service = "CrowdNode")
         val servicedPlan = planL1DisplaySync(
             listOf(r), mapOf(serviced.rowId to serviced), emptySet(), resolve, now
@@ -1101,7 +1090,6 @@ class CutoverUiDataServiceTest {
         assertEquals(resolve(R.string.transaction_row_status_sent), servicedRow.title)
         assertEquals(serviced.valueSatoshis, servicedRow.valueSatoshis)
         assertEquals(serviced.iconType, servicedRow.iconType)
-        assertTrue(servicedPlan.sdkAuthoritative.isEmpty())
     }
 
     @Test

@@ -530,20 +530,7 @@ internal data class L1DisplaySyncPlan(
     val inserts: List<TxDisplayCacheEntry>,
     val updates: List<TxDisplayCacheEntry>,
     /** (display txid, received duffs) per newly-discovered incoming tx. */
-    val notifyIncoming: List<Pair<String, Long>>,
-    /**
-     * Every rowId this pass placed under SDK AUTHORITY — the SDK has a definitive
-     * `transactions` record for it and the row is not one of the never-touch
-     * carve-outs (service/gift-card/error/CoinJoin group rows). Reported so the
-     * caller can tell the dashj-side display writers
-     * ([de.schildbach.wallet.service.TxDisplayCacheService]) never to rewrite these
-     * rows' direction/value/title/status — the "SDK-stamped" signal that works for
-     * NON-contact rows too (a contact row is additionally self-identifying via its
-     * `contactUserId` column). Includes rows the planner left byte-identical: they
-     * were VERIFIED against the SDK record this pass, which is exactly the same
-     * authority claim.
-     */
-    val sdkAuthoritative: Set<String> = emptySet()
+    val notifyIncoming: List<Pair<String, Long>>
 )
 
 /** Only notify receives first seen within this window (guards against re-notifying history after a cache wipe). */
@@ -744,7 +731,6 @@ internal fun planL1DisplaySync(
     val inserts = mutableListOf<TxDisplayCacheEntry>()
     val updates = mutableListOf<TxDisplayCacheEntry>()
     val notify = mutableListOf<Pair<String, Long>>()
-    val sdkAuthoritative = mutableSetOf<String>()
 
     // The three PLAIN direction titles. A cached row carrying one of them was
     // classified by its writer as an ordinary send/receive, so the SDK record may
@@ -811,7 +797,6 @@ internal fun planL1DisplaySync(
                 filterFlags = plan.filterFlags,
                 customIconId = meta?.customIconId?.toString()
             )
-            sdkAuthoritative += plan.rowId
             if (plan.isIncoming && record.netAmountDuffs > 0 &&
                 record.timestampMs >= nowMs - notifyWindowMs
             ) {
@@ -864,12 +849,8 @@ internal fun planL1DisplaySync(
         // while pending sticks there past its lock (the metadata tag is not an
         // alternate status feed the way `swap_orders` is). So such a row takes
         // ONLY the two surgical status edges below; every value/rate/shape
-        // re-stamp further down stays off it, and it is never claimed
-        // SDK-authoritative — same as before the guard split.
+        // re-stamp further down stays off it — same as before the guard split.
         val serviceClassified = existing.service != null
-        if (!serviceClassified) {
-            sdkAuthoritative += record.txidHex
-        }
 
         var updated = redated
         if (existing.title == resolve(R.string.transaction_row_status_sending) &&
@@ -1119,7 +1100,7 @@ internal fun planL1DisplaySync(
         }
         if (updated != existing) updates += updated
     }
-    return L1DisplaySyncPlan(inserts, updates, notify, sdkAuthoritative)
+    return L1DisplaySyncPlan(inserts, updates, notify)
 }
 
 // ── Engine-event → record / row-update mapping (instant receive) ──────
@@ -5423,7 +5404,6 @@ class CutoverUiDataService internal constructor(
                 true
             }
             if (!flipped) return
-            displayCacheRefreshBus.markSdkAuthoritative(setOf(txidHex))
             // Force the reactive readers to refresh even if Room's tracker misses the flip.
             displayCacheRefreshBus.signalChanged()
             log.info("engine IS lock for {} — display row flipped pre-block", txidHex)
@@ -5971,13 +5951,6 @@ class CutoverUiDataService internal constructor(
                 metadataByTxid = metadataByTxid,
                 restampFromDefinitiveRecord = !fromEngineEvent
             )
-            // Claim SDK AUTHORITY over every row this pass planned or verified, so the
-            // dashj-side rebuild writers ([TxDisplayCacheService]) can never rewrite their
-            // direction/value/title/status back to a dashj misread. Marked BEFORE the write
-            // so a concurrent dashj rebuild cannot slip in between. Purely in-memory and
-            // pre-cutover inert (this pass never runs); a fresh process simply re-claims
-            // each row on its first sync pass.
-            displayCacheRefreshBus.markSdkAuthoritative(plan.sdkAuthoritative)
             // Rows whose planned update was left for the next pass (see below).
             var skippedRowIds: Set<String> = emptySet()
             if (plan.inserts.isNotEmpty() || plan.updates.isNotEmpty()) {

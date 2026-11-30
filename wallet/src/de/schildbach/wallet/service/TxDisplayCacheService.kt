@@ -477,12 +477,9 @@ class TxDisplayCacheService @Inject constructor(
                         // value/icon/title/status/filter bucket across the rebuild. For a
                         // pre-cutover contact tx the existing row was built from the same dashj
                         // computation, so this copy is a no-op — behavior is byte-for-byte unchanged.
-                        // The SDK-authority register covers NON-contact rows (a plain
-                        // SDK-authored send has no contact identity and its dashj
-                        // rebuild is not always degenerate), closing the hole that let
-                        // a memo/tax edit revert a corrected plain send.
+                        // This path only runs before the cutover
+                        // ([dashjMayWriteDisplayRows]); after it dashj writes no rows.
                         val existingIsSdkStamped = existing.contactUserId != null ||
-                            displayCacheRefreshBus.isSdkAuthoritative(entry.rowId) ||
                             (entry.valueSatoshis == 0L && existing.valueSatoshis != 0L)
                         if (existingIsSdkStamped) {
                             // The swap decoration (convert icon, "Conversion"/
@@ -1246,7 +1243,14 @@ class TxDisplayCacheService @Inject constructor(
 
         if (affectedWrappers.isEmpty()) return
 
-        val displayEntries = affectedWrappers.map { wrapper ->
+        // The wrapper list and group cache still follow dashj, for the row
+        // click-through; the display rows are the SDK's after the cutover, so they are
+        // not even rendered then. That includes the failed-transaction marking, which
+        // only dashj can supply: the held wallet hears of a dead or conflicting
+        // transaction only under the dashj sync diagnostic, and the SDK display path
+        // has no error state yet.
+        val dashjWritesRows = dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())
+        val displayEntries = if (!dashjWritesRows) emptyList() else affectedWrappers.map { wrapper ->
             val txId = wrapper.transactions.keys.first()
             val row = TransactionRowView.fromTransactionWrapper(
                 wrapper, walletData.transactionBag, Constants.CONTEXT,
@@ -1261,12 +1265,7 @@ class TxDisplayCacheService @Inject constructor(
                 metadata[TxId.wrap(txId)]?.customIconId?.toString()
             )
         }
-        // The wrapper list and group cache above still follow dashj, for the row
-        // click-through; the display rows are the SDK's after the cutover.
-        // That includes the failed-transaction marking, which only dashj can supply:
-        // the held wallet hears of a dead or conflicting transaction only under the
-        // dashj sync diagnostic, and the SDK display path has no error state yet.
-        if (displayEntries.isNotEmpty() && dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
+        if (displayEntries.isNotEmpty()) {
             val beforeCount = txDisplayCacheDao.getCount()
             // Never regress an SDK-stamped row: mid-rescan the dashj wrapper computes a
             // "Received +change"/no-contact misread for a contact send the SDK already
@@ -1553,13 +1552,7 @@ class TxDisplayCacheService @Inject constructor(
         entry = entry,
         existing = existing,
         sendingTitle = walletApplication.getString(R.string.transaction_row_status_sending),
-        sentTitle = walletApplication.getString(R.string.transaction_row_status_sent),
-        // NON-contact SDK-stamped rows: the row carries no contact identity to
-        // recognise it by, so the SDK sync pipeline registers every rowId it planned
-        // or verified ([DisplayCacheRefreshBus.markSdkAuthoritative]) and this rebuild
-        // consults that register. Pre-cutover nothing registers, so the flag is always
-        // false and behaviour is byte-for-byte unchanged.
-        sdkAuthoritative = displayCacheRefreshBus.isSdkAuthoritative(entry.rowId)
+        sentTitle = walletApplication.getString(R.string.transaction_row_status_sent)
     )
 
     /** Batch [mergePreservingSdkStamped] over [entries] with one Room read for the existing rows. */
@@ -1846,16 +1839,15 @@ internal fun planMetadataRowDecorations(
  * (see that method's KDoc for the full rationale). Kept free of Android/Room so
  * the guard's carve-outs can be unit-tested directly.
  *
- * @param sdkAuthoritative whether the SDK sync pipeline has claimed authority over
- *        this rowId ([DisplayCacheRefreshBus.markSdkAuthoritative]) — the signal
- *        that identifies a NON-contact SDK-stamped row. Always false pre-cutover.
+ * Its callers run only before the cutover ([dashjMayWriteDisplayRows]). The
+ * in-memory register of rows the SDK had claimed, which this merge used to
+ * consult for non-contact rows, is gone with the writers it guarded against.
  */
 internal fun mergeDisplayEntryPreservingSdkStamped(
     entry: TxDisplayCacheEntry,
     existing: TxDisplayCacheEntry?,
     sendingTitle: String,
-    sentTitle: String,
-    sdkAuthoritative: Boolean
+    sentTitle: String
 ): TxDisplayCacheEntry {
     existing ?: return entry
     var result = entry
@@ -1912,7 +1904,7 @@ internal fun mergeDisplayEntryPreservingSdkStamped(
     // error rows out of every re-stamp, so a rebuild that newly reports hasErrors must
     // pass through whole — otherwise a failed tx would keep its "Sent" icon and title.
     val newlyErrored = entry.hasErrors && !existing.hasErrors
-    val sdkStamped = existing.contactUserId != null || sdkAuthoritative
+    val sdkStamped = existing.contactUserId != null
     if (!newlyErrored && (sdkStamped || degenerateRebuild)) {
         val sameDirection = entry.iconType == existing.iconType
         val allowStatusProgress = sameDirection && !degenerateRebuild
