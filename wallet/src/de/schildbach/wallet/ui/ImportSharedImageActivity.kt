@@ -57,7 +57,9 @@ class ImportSharedImageActivity : AppCompatActivity(), WalletLoadAware {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        afterLaunchWalletLoad(application as WalletApplication) { handleIntent(getIntent()) }
+        // The delivered intent, not getIntent(), which is still the first
+        // one: a share that arrives while the wallet loads is handled after it.
+        afterLaunchWalletLoad(application as WalletApplication) { handleIntent(intent) }
     }
 
     private fun handleIntent(intent: Intent) {
