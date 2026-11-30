@@ -165,6 +165,9 @@ class TxDisplayCacheService @Inject constructor(
     private val _currentFilter = MutableStateFlow(TxFilterType.ALL)
 
     @Volatile private var metadata: Map<TxId, PresentableTxMetadata> = mapOf()
+
+    /** The mixing-group count at the last full [reconcileGroupMemos]; -1 = none yet this process. */
+    @Volatile private var groupMemosReconciledForGroupCount = -1
     @Volatile private var contacts: Map<String, DashPayProfile> = mapOf()
     @Volatile private var contactsByTxId: Map<String, DashPayProfile> = mapOf()
     /**
@@ -375,15 +378,15 @@ class TxDisplayCacheService @Inject constructor(
                 // swap-orders table by txid and needs no dashj wrapper, so it must not be
                 // gated on either the changedIds diff below or on the wrapper being
                 // resolvable (see reconcileSwapRows).
-                reconcileSwapRows()
+                reconcileSafely("swap rows") { reconcileSwapRows() }
                 // Gift-card rows and mixing-group memos the same way, for the same reason.
-                reconcileGiftCardRows()
-                reconcileGroupMemos()
+                reconcileSafely("gift card rows") { reconcileGiftCardRows() }
 
                 val changedIds = buildSet<String> {
                     newMetadata.forEach { (id, meta) -> if (meta != oldMetadata[id]) add(id.toString()) }
                     oldMetadata.forEach { (id, _) -> if (id !in newMetadata) add(id.toString()) }
                 }
+                reconcileSafely("group memos") { reconcileGroupMemos(changedIds) }
 
                 if (changedIds.isEmpty()) {
                     // PresentableTxMetadata.equals ignores the decoded icon bitmap, so a
@@ -527,8 +530,12 @@ class TxDisplayCacheService @Inject constructor(
                         // never overwritten by that snapshot.
                         displayCacheRefreshBus.rowWrites.withLock {
                             for (row in decorated) {
+                                // The service and icon the metadata carries, or null:
+                                // the update keeps the row's CURRENT value for a null,
+                                // not the one this pass read before the lock.
+                                val meta = newMetadata[TxId.wrap(row.rowId)]
                                 txDisplayCacheDao.updateMetadataDecoration(
-                                    row.rowId, row.comment, row.service, row.customIconId
+                                    row.rowId, row.comment, meta?.service, meta?.customIconId?.toString()
                                 )
                             }
                         }
@@ -647,11 +654,11 @@ class TxDisplayCacheService @Inject constructor(
                 // just inserted or re-stamped may have lost (or never had) its swap
                 // decoration. Re-derive it from the swap orders before refreshing the
                 // readers, so the list never settles on a plain "Sending" row for a swap.
-                reconcileSwapRows()
+                reconcileSafely("swap rows") { reconcileSwapRows() }
                 // Nor of gift cards: a purchase it inserted is a plain send until now.
-                reconcileGiftCardRows()
+                reconcileSafely("gift card rows") { reconcileGiftCardRows() }
                 // Nor of memos: a mixing group it just created has none.
-                reconcileGroupMemos()
+                reconcileSafely("group memos") { reconcileGroupMemos(changedTxIds = null) }
                 _currentPagingSource.value?.invalidate()
             }
             .catch { e -> log.error("display cache refresh bus flow error", e) }
@@ -773,8 +780,16 @@ class TxDisplayCacheService @Inject constructor(
                 // Latch only a check that measured something: an unavailable SDK
                 // count is retried on the next trigger.
                 if (runPostCutoverCheck && sdkRecordCount != null) {
-                    runCatching { dashPayConfig.set(DashPayConfig.POST_CUTOVER_COMPLETENESS_CHECKED, true) }
-                        .onFailure { log.warn("could not latch the post-cutover completeness check", it) }
+                    // Under the row-write lock: the seed rereads this latch inside the
+                    // same lock, so a seed chosen before it cannot commit after it.
+                    runCatching {
+                        displayCacheRefreshBus.rowWrites.withLock {
+                            dashPayConfig.set(DashPayConfig.POST_CUTOVER_COMPLETENESS_CHECKED, true)
+                        }
+                    }.onFailure {
+                        if (it is CancellationException) throw it
+                        log.warn("could not latch the post-cutover completeness check", it)
+                    }
                 }
             } finally {
                 completenessCheckInFlight.set(false)
@@ -853,19 +868,31 @@ class TxDisplayCacheService @Inject constructor(
     fun forceRebuildTransactionCache() {
         serviceScope.launch {
             val wallet = walletData.wallet ?: return@launch
-            if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
-                log.warn(
-                    "not rebuilding the transaction cache from dashj: the cutover is committed and " +
-                        "the SDK owns the {} display rows / {} group rows; requesting an SDK " +
-                        "reconcile instead",
-                    txDisplayCacheDao.getCount(), txGroupCacheDao.getTotalTxCount()
-                )
+            // The ownership check and the wipe are one step under the row-write lock:
+            // the SDK writes under it once the cutover is committed, so a cutover that
+            // commits after the check cannot have its rows deleted here.
+            val refused = displayCacheRefreshBus.rowWrites.withLock {
+                if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
+                    true
+                } else {
+                    txDisplayCacheDao.deleteAll()
+                    txGroupCacheDao.deleteAll()
+                    false
+                }
+            }
+            if (refused) {
+                // The reconcile first: the counts below only feed the log line.
                 runCatching { cutoverUiDataService.get().requestFullReconcile() }
                     .onFailure { log.warn("could not request the SDK reconcile", it) }
+                val rows = countOrUnknown { txDisplayCacheDao.getCount() }
+                val grouped = countOrUnknown { txGroupCacheDao.getTotalTxCount() }
+                log.warn(
+                    "not rebuilding the transaction cache from dashj: the cutover is committed and " +
+                        "the SDK owns the {} display rows / {} group rows; requested an SDK reconcile instead",
+                    rows, grouped
+                )
                 return@launch
             }
-            txDisplayCacheDao.deleteAll()
-            txGroupCacheDao.deleteAll()
             wrappedTransactionList = emptyList()
             _txDataSource.value = TxDataSource.Empty
             val filter = TxDirectionFilter(_currentFilter.value, wallet)
@@ -958,7 +985,7 @@ class TxDisplayCacheService @Inject constructor(
                     t1 - t0, t2 - t1, t3 - t2, t3 - t0
                 )
 
-                // Publish the factories now, BEFORE the first suspension (persistGroupCache),
+                // Publish the factories now, BEFORE the first suspension (updateDisplayCache),
                 // unlike initializeFactoriesFromCache, which publishes only after its last
                 // hydrating read. The two paths differ in what the same-wallet fast-path
                 // check can see: this rebuild is entered only on a KNOWN zero row count, and
@@ -973,12 +1000,7 @@ class TxDisplayCacheService @Inject constructor(
                 // over this rebuild's rows, with no later re-hydration.
                 coinJoinWrapperFactory = cjFactory
 
-                // Memberships and rows are written, or not, together: a membership
-                // without its row hides the transaction from the SDK pass for good.
-                val mode = dashjRebuildMode(cutoverCommittedOrUnknown(), postCutoverCheckDoneOrUnknown())
-                log.info("rebuildWrappedList: dashj rebuild mode {}", mode)
-                if (mode == DashjRebuildMode.REPLACE) persistGroupCache(wrapped)
-                updateDisplayCache(wrapped.toList(), filter.direction.toFilterFlag(), mode)
+                updateDisplayCache(wrapped.toList(), filter.direction.toFilterFlag())
 
                 _isBuildingCache.value = false
                 _transactionsLoaded.value = true
@@ -991,11 +1013,16 @@ class TxDisplayCacheService @Inject constructor(
         }
     }
 
-    private suspend fun updateDisplayCache(
-        wrappers: List<TransactionWrapper>,
-        filterFlag: Int,
-        mode: DashjRebuildMode
-    ) {
+    /**
+     * Write a full dashj rebuild to the caches, in the mode that applies when the
+     * write happens ([dashjRebuildMode]). The mode is decided and the write made
+     * under the row-write lock, in one step: this rebuild starts before the
+     * cutover on an upgrade launch and suspends more than once, and a mode read up
+     * front could replace both tables after the SDK had begun writing them.
+     * Memberships and rows are written, or not, together: a membership without
+     * its row hides the transaction from the SDK pass for good.
+     */
+    private suspend fun updateDisplayCache(wrappers: List<TransactionWrapper>, filterFlag: Int) {
         val t0 = System.currentTimeMillis()
 
         fun renderEntry(wrapper: TransactionWrapper): TxDisplayCacheEntry {
@@ -1020,38 +1047,37 @@ class TxDisplayCacheService @Inject constructor(
         // tracker fires the pagingSourceFactory callback (which reads _liveFilterFlag),
         // it already sees the correct flag rather than the stale previous value.
         _liveFilterFlag.value = filterFlag
-        when (mode) {
-            DashjRebuildMode.REPLACE -> {
-                val allEntries = wrappers.map { renderEntry(it) }
-                txDisplayCacheDao.replaceAll(allEntries)
-                log.info("updateDisplayCache: {} rows in {}ms", allEntries.size, System.currentTimeMillis() - t0)
-            }
-            DashjRebuildMode.SEED_MISSING -> {
+        // Render outside the lock (the slow part), unless nothing will be written. The
+        // mode only ever moves REPLACE -> SEED_MISSING -> NONE, so rows not rendered
+        // here are never needed inside.
+        val likelyMode = dashjRebuildMode(cutoverCommittedOrUnknown(), postCutoverCheckDoneOrUnknown())
+        val allEntries = if (likelyMode == DashjRebuildMode.NONE) emptyList() else wrappers.map { renderEntry(it) }
+        val groupEntries = if (likelyMode == DashjRebuildMode.NONE) emptyList() else groupEntriesOf(wrappers)
+        val mode = displayCacheRefreshBus.rowWrites.withLock {
+            val current = dashjRebuildMode(cutoverCommittedOrUnknown(), postCutoverCheckDoneOrUnknown())
+            when (current) {
+                DashjRebuildMode.REPLACE -> {
+                    txGroupCacheDao.replaceAll(groupEntries)
+                    txDisplayCacheDao.replaceAll(allEntries)
+                }
                 // The upgrade launch: the history table is new and empty, and the held
                 // dashj wallet synced all of that history itself. Rows are only added,
                 // so one the SDK wrote meanwhile is never replaced.
-                val allEntries = wrappers.map { renderEntry(it) }
-                // Under the row-write lock: the SDK pass extends mixing groups under it
-                // and rechecks memberships there, so the two cannot interleave.
-                displayCacheRefreshBus.rowWrites.withLock {
-                    txDisplayCacheDao.seedMissing(allEntries, groupEntriesOf(wrappers))
-                }
-                log.info(
-                    "updateDisplayCache: seeded up to {} missing rows from dashj in {}ms",
-                    allEntries.size, System.currentTimeMillis() - t0
-                )
+                DashjRebuildMode.SEED_MISSING -> txDisplayCacheDao.seedMissing(allEntries, groupEntries)
+                DashjRebuildMode.NONE -> Unit
             }
-            DashjRebuildMode.NONE -> {
-                log.info("updateDisplayCache: cutover committed and synced once, rows left to the SDK reconcile")
-                runCatching { cutoverUiDataService.get().requestFullReconcile() }
-                    .onFailure { log.warn("could not request the SDK reconcile", it) }
-            }
+            current
+        }
+        log.info(
+            "updateDisplayCache: dashj rebuild mode {} ({} rows rendered) in {}ms",
+            mode, allEntries.size, System.currentTimeMillis() - t0
+        )
+        if (mode == DashjRebuildMode.NONE) {
+            // Cutover committed and synced once: the rows are left to the SDK reconcile.
+            runCatching { cutoverUiDataService.get().requestFullReconcile() }
+                .onFailure { log.warn("could not request the SDK reconcile", it) }
         }
         _txDataSource.value = TxDataSource.RoomLive
-    }
-
-    private suspend fun persistGroupCache(wrappers: Collection<TransactionWrapper>) {
-        txGroupCacheDao.replaceAll(groupEntriesOf(wrappers))
     }
 
     private fun groupEntriesOf(wrappers: Collection<TransactionWrapper>): List<TxGroupCacheEntry> =
@@ -1643,26 +1669,60 @@ class TxDisplayCacheService @Inject constructor(
     }
 
     /**
-     * Give every mixing group row the memo of its first member
-     * ([planGroupMemoUpdates]). Run on every metadata emission and every
-     * display-cache write signal, like the swap and gift-card reconcilers: a
-     * memo can arrive before the SDK pass has created the group row, and the
-     * metadata diff that carried it is not seen again. After the cutover only;
-     * before it the dashj rebuild renders the group row.
+     * Give mixing group rows the memo of their first member
+     * ([planGroupMemoUpdates]). After the cutover only; before it the dashj rebuild
+     * renders the group row.
+     *
+     * Every group is reconciled when the number of groups has changed since the
+     * last pass: a memo can arrive before the SDK pass has created the group row,
+     * and the metadata diff that carried it is not seen again. Otherwise only the
+     * groups whose first member is among [changedTxIds] are, so a write signal for
+     * an unrelated transaction costs one count query.
      */
-    private suspend fun reconcileGroupMemos() {
+    private suspend fun reconcileGroupMemos(changedTxIds: Set<String>?) {
         if (dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return
         val changed = displayCacheRefreshBus.rowWrites.withLock {
-            val firstMembers = txGroupCacheDao.getFirstGroupMembers()
-            if (firstMembers.isEmpty()) return@withLock 0
+            val groupCount = txGroupCacheDao.getCoinJoinGroupIds().size
+            val firstMembers = when {
+                groupCount != groupMemosReconciledForGroupCount -> txGroupCacheDao.getFirstGroupMembers()
+                changedTxIds.isNullOrEmpty() -> emptyList()
+                else -> changedTxIds.chunked(500).flatMap { txGroupCacheDao.getGroupsForTxIds(it) }
+            }
             val memos = planGroupMemoUpdates(firstMembers) { txId -> metadata[TxId.wrap(txId)]?.memo ?: "" }
             val rows = memos.keys.chunked(500).flatMap { txDisplayCacheDao.getEntriesByIds(it) }
-            rows.count { row ->
+            val written = rows.count { row ->
                 val memo = memos.getValue(row.rowId)
                 memo != row.comment && txDisplayCacheDao.updateComment(row.rowId, memo) > 0
             }
+            groupMemosReconciledForGroupCount = groupCount
+            written
         }
         if (changed > 0) _currentPagingSource.value?.invalidate()
+    }
+
+    /** A diagnostic count for a log line: -1 when the read fails, never an exception. */
+    private suspend fun countOrUnknown(read: suspend () -> Int): Int = try {
+        read()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        -1
+    }
+
+    /**
+     * Run one decoration reconciler so that its failure does not end the observer
+     * it runs in: the `catch` of those flows completes the subscription, and no
+     * later metadata emission or write signal would reach the history again. A
+     * failed reconcile is retried on the next trigger.
+     */
+    private suspend fun reconcileSafely(what: String, block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("{} reconcile failed; retried on the next trigger", what, e)
+        }
     }
 
     private fun computeFilterFlags(wrapper: TransactionWrapper): Int {

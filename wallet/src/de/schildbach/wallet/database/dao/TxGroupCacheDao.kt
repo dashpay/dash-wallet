@@ -103,6 +103,16 @@ interface TxGroupCacheDao {
     @Query("SELECT * FROM tx_group_cache WHERE wrapperType != 'single' AND sortOrder = 0")
     suspend fun getFirstGroupMembers(): List<TxGroupCacheEntry>
 
+    /**
+     * The last member (highest sort order, the latest transaction) of every
+     * multi-transaction group: the one whose historical exchange rate its row shows.
+     */
+    @Query(
+        """SELECT * FROM tx_group_cache AS m WHERE wrapperType != 'single' AND sortOrder =
+        (SELECT MAX(sortOrder) FROM tx_group_cache WHERE groupId = m.groupId)"""
+    )
+    suspend fun getLastGroupMembers(): List<TxGroupCacheEntry>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(entries: List<TxGroupCacheEntry>)
 

@@ -76,8 +76,10 @@ class DisplayCacheRefreshBus @Inject constructor() {
      * (which re-reads under it and skips a row that changed since its pass read it)
      * and [de.schildbach.wallet.service.TxDisplayCacheService]'s metadata, swap and
      * gift-card decoration. Without it an SDK pass could write its earlier snapshot
-     * of a row over a memo or decoration saved in between. Not reentrant; hold it
-     * only around DAO calls.
+     * of a row over a memo or decoration saved in between. The dashj-side full
+     * rebuild decides its mode and writes under it too, and the one-time
+     * completeness latch is set under it. Not reentrant; hold it only around DAO
+     * calls and the configuration reads those decisions need.
      */
     val rowWrites = Mutex()
 }

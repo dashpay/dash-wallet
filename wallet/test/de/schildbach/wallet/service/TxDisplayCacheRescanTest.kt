@@ -604,34 +604,37 @@ class TxDisplayCacheRescanTest {
         val wallet = mockk<WalletEx>(relaxed = true)
         val params = TestNet3Params.get()
         Context.getOrCreate(params)
-        val streamStarts = AtomicInteger(0)
         val txStream = MutableSharedFlow<Transaction>()
-        // The collector reads the cutover state right before its (skipped) writes.
-        val cutoverReads = AtomicInteger(0)
         cutoverStateStubbed = true
-        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } coAnswers {
-            cutoverReads.incrementAndGet()
-            CutoverState.CUT_OVER.name
-        }
+        coEvery {
+            dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE)
+        } returns CutoverState.CUT_OVER.name
         val cache = serviceWithWallet(
             MutableStateFlow(wallet),
             groupReads = { emptyList() },
-            txStream = txStream.onStart { streamStarts.incrementAndGet() }
+            txStream = txStream
         )
         collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
-        awaitTrue { streamStarts.get() >= 1 }
+        // The shared flow drops an emission with no registered subscriber.
+        withTimeout(5_000) { txStream.subscriptionCount.first { it > 0 } }
 
-        val tx = Transaction(params).apply {
-            addOutput(Coin.parseCoin("0.5"), Address.fromBase58(params, "yMY5bqWcknGy5xYBHSsh2xvHZiJsRucjuy"))
+        fun payment(amount: String) = Transaction(params).apply {
+            addOutput(Coin.parseCoin(amount), Address.fromBase58(params, "yMY5bqWcknGy5xYBHSsh2xvHZiJsRucjuy"))
         }
-        val readsBefore = cutoverReads.get()
-        txStream.emit(tx)
+        val first = payment("0.5")
+        txStream.emit(first)
+        // The wrapper list still follows dashj, for the row click-through.
+        awaitTrue { cache.getTransactionWrapper(first.txId.toString()) != null }
 
-        // The wrapper list still follows dashj, for the row click-through...
-        awaitTrue { cache.getTransactionWrapper(tx.txId.toString()) != null }
-        awaitTrue { cutoverReads.get() > readsBefore }
-        // ...but neither the display row nor its group membership is written: a
-        // membership without its row would hide the transaction from the SDK pass.
+        // A second transaction, emitted once the first batch is under way, is a later
+        // batch. The collector handles batches one after another, so when the second
+        // one's wrapper is visible the first batch has finished, writes included.
+        val second = payment("0.25")
+        txStream.emit(second)
+        awaitTrue { cache.getTransactionWrapper(second.txId.toString()) != null }
+
+        // Neither the display row nor its group membership was written: a membership
+        // without its row would hide the transaction from the SDK pass.
         coVerify(exactly = 0) { displayDao.insertAll(any()) }
         coVerify(exactly = 0) { groupDao.insertAll(any()) }
     }

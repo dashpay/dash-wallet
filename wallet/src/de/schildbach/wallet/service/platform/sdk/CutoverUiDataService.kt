@@ -604,6 +604,11 @@ internal fun giftCardRowFromRecord(
     }
     // Zero too: dashj renders a value that is not negative as received, "Processing".
     val cachedAsReceipt = entry.valueSatoshis >= 0L
+    // While the store walker has not recovered the fee, the record's sent value is
+    // the net with the fee still in it. A row that is already a send keeps its
+    // fee-free amount until the fee is known; a receipt is corrected regardless,
+    // and the next pass with the fee settles the amount.
+    if (!cachedAsReceipt && record.feeDuffs == null) return entry
     if (!cachedAsReceipt && entry.valueSatoshis == record.sentValueWithoutFeeDuffs) return entry
     return entry.copy(
         valueSatoshis = record.sentValueWithoutFeeDuffs,
@@ -661,6 +666,25 @@ internal fun withStoredRate(entry: TxDisplayCacheEntry, stored: TxStoredRate?): 
     } else {
         entry.copy(exchangeRateFiatCode = stored.fiatCode, exchangeRateFiatValue = stored.fiatValue)
     }
+
+/**
+ * The historical exchange rate each mixing group row takes, by group row id: the
+ * stored rate of the group's LAST transaction ([lastMembers], one entry per
+ * group, the member with the highest sort order). A transaction inside a group
+ * has no row of its own, so its rate can only show through the group row; the
+ * last transaction's is the rate of the day the group ended on. A group whose
+ * last transaction has no stored rate keeps the rate it has, and a group whose
+ * row is not cached or already holds that rate is not returned. Pure.
+ */
+internal fun planGroupRateUpdates(
+    lastMembers: List<TxGroupCacheEntry>,
+    storedRateByTxid: Map<String, TxStoredRate>,
+    groupRowById: Map<String, TxDisplayCacheEntry>
+): Map<String, TxStoredRate> = lastMembers.mapNotNull { member ->
+    val rate = storedRateByTxid[member.txId] ?: return@mapNotNull null
+    val row = groupRowById[member.groupId] ?: return@mapNotNull null
+    if (withStoredRate(row, rate) === row) null else member.groupId to rate
+}.toMap()
 
 /**
  * The planned [updates] whose row is still what the pass read: [readByRowId] is
@@ -5312,6 +5336,32 @@ class CutoverUiDataService internal constructor(
      *   existing row (grouped dashj-era rows excluded, mirroring the
      *   planner). Row absent → the persisted lock lifts the later insert.
      */
+    /**
+     * Give each mixing group row the stored historical rate of its last
+     * transaction ([planGroupRateUpdates]). A grouped transaction has no row of its
+     * own and the sync pass skips it, so nothing else carries its rate; a group the
+     * SDK created has none at all. The rows are read and written under the
+     * row-write lock, as a targeted update of the two rate columns.
+     */
+    private suspend fun reconcileMixingGroupRates() {
+        val lastMembers = txGroupCacheDao.getLastGroupMembers()
+        if (lastMembers.isEmpty()) return
+        val rates = resolveStoredRates(lastMembers.map { it.txId })
+        if (rates.isEmpty()) return
+        val changed = displayCacheRefreshBus.rowWrites.withLock {
+            val rows = lastMembers.map { it.groupId }.distinct().chunked(500)
+                .flatMap { txDisplayCacheDao.getEntriesByIds(it) }
+                .associateBy { it.rowId }
+            planGroupRateUpdates(lastMembers, rates, rows).onEach { (groupId, rate) ->
+                txDisplayCacheDao.updateExchangeRate(groupId, rate.fiatCode, rate.fiatValue)
+            }.size
+        }
+        if (changed > 0) {
+            displayCacheRefreshBus.signalChanged()
+            log.info("mixing group rate reconcile: {} group row(s) took their last transaction's rate", changed)
+        }
+    }
+
     private suspend fun handleTxEvent(event: L1TxEvent) {
         when (event) {
             is L1TxEvent.Detected -> {
@@ -5936,6 +5986,18 @@ class CutoverUiDataService internal constructor(
                             groupUpdates.sumOf { it.newMemberTxids.size }, groupUpdates.size
                         )
                     }
+                }
+            }
+
+            // Mixing group rows take the historical rate of their last transaction.
+            // On a snapshot pass only: the engine's event feed never creates a group.
+            // Fail-soft: a group keeps its rate this pass and the next one retries.
+            if (!fromEngineEvent) {
+                try {
+                    reconcileMixingGroupRates()
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    log.warn("mixing group rate reconcile failed; retried on the next pass", t)
                 }
             }
 

@@ -133,15 +133,25 @@ interface TxDisplayCacheDao {
     ): Int
 
     /**
-     * Set the row [rowId]'s memo, service tag and custom icon, and nothing else.
-     * Targeted for the same reason as [updateGiftCardDecoration]. Returns the
-     * number of rows updated (0 when the row is gone).
+     * Set the row [rowId]'s memo, and its service tag and custom icon when the
+     * metadata carries one: a null [service] or [customIconId] keeps the row's
+     * current value, read by this statement and not by the caller beforehand, so
+     * one the SDK writer set meanwhile is not cleared. Targeted for the same
+     * reason as [updateGiftCardDecoration]. Returns the number of rows updated (0
+     * when the row is gone).
      */
     @Query(
-        "UPDATE tx_display_cache SET comment = :comment, service = :service, " +
-            "customIconId = :customIconId WHERE rowId = :rowId"
+        "UPDATE tx_display_cache SET comment = :comment, service = COALESCE(:service, service), " +
+            "customIconId = COALESCE(:customIconId, customIconId) WHERE rowId = :rowId"
     )
     suspend fun updateMetadataDecoration(rowId: String, comment: String, service: String?, customIconId: String?): Int
+
+    /** Set only the historical exchange rate of the row [rowId] (a group row's). Returns the number of rows updated. */
+    @Query(
+        "UPDATE tx_display_cache SET exchangeRateFiatCode = :code, exchangeRateFiatValue = :value " +
+            "WHERE rowId = :rowId"
+    )
+    suspend fun updateExchangeRate(rowId: String, code: String, value: Long): Int
 
     /** Set only the memo of the row [rowId] (a group row's). Returns the number of rows updated. */
     @Query("UPDATE tx_display_cache SET comment = :comment WHERE rowId = :rowId")

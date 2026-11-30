@@ -839,6 +839,59 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun mixingGroupRowTakesTheRateOfItsLastTransaction() {
+        fun member(groupId: String, txId: String, order: Int) =
+            TxGroupCacheEntry(groupId, txId, TxGroupCacheEntry.TYPE_COINJOIN, "2026-03-01", order)
+        fun groupRow(id: String, code: String?, value: Long?) =
+            cacheEntry(rowId = id, title = "Mixing Transactions").copy(
+                exchangeRateFiatCode = code, exchangeRateFiatValue = value
+            )
+        val last = TxStoredRate("USD", 2_815_000_000L)
+        // One entry per group: its last member, as the DAO query returns them.
+        val lastMembers = listOf(
+            member("coinjoin_2026-03-01", "late", 7),
+            member("coinjoin_2026-03-02", "norate", 3),
+            member("coinjoin_2026-03-03", "settled", 1),
+            member("coinjoin_2026-03-04", "nogrouprow", 2)
+        )
+        val rates = mapOf("late" to last, "settled" to last, "nogrouprow" to last)
+        val rows = listOf(
+            // No rate yet (a group the SDK created), or the rate of another day.
+            groupRow("coinjoin_2026-03-01", null, null),
+            // Its last transaction has no stored rate: it keeps what it has.
+            groupRow("coinjoin_2026-03-02", "USD", 3_599_000_000L),
+            // Already holds its last transaction's rate.
+            groupRow("coinjoin_2026-03-03", "USD", 2_815_000_000L)
+        ).associateBy { it.rowId }
+
+        assertEquals(mapOf("coinjoin_2026-03-01" to last), planGroupRateUpdates(lastMembers, rates, rows))
+        // A different rate on the row is replaced by the last transaction's.
+        val stale = rows + ("coinjoin_2026-03-01" to groupRow("coinjoin_2026-03-01", "USD", 3_599_000_000L))
+        assertEquals(mapOf("coinjoin_2026-03-01" to last), planGroupRateUpdates(lastMembers, rates, stale))
+    }
+
+    @Test
+    fun giftCardSendKeepsItsAmountWhileTheFeeIsUnknown() {
+        // Without the fee the record's sent value is the net with the fee still in it.
+        val flags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+        val settled = giftCardCachedAsReceipt(9).copy(
+            valueSatoshis = -35_459_707L, statusText = "", filterFlags = flags
+        )
+        val feeUnknown = record(firstByte = 9, net = -35_459_933, fee = null, context = 2, direction = 1)
+        assertSame(settled, giftCardRowFromRecord(settled, feeUnknown, definitiveRecord = true))
+        // A row cached as a receipt is still corrected, to the net for now...
+        val receipt = giftCardCachedAsReceipt(9)
+        assertEquals(
+            -35_459_933L,
+            giftCardRowFromRecord(receipt, feeUnknown, definitiveRecord = true).valueSatoshis
+        )
+        // ...and the pass that knows the fee settles the fee-free amount.
+        val feeKnown = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+        val corrected = giftCardRowFromRecord(receipt, feeUnknown, definitiveRecord = true)
+        assertEquals(-35_459_707L, giftCardRowFromRecord(corrected, feeKnown, definitiveRecord = true).valueSatoshis)
+    }
+
+    @Test
     fun plannedUpdateIsDroppedWhenItsRowChangedSinceThePassReadIt() {
         val read = giftCardCachedAsReceipt(9)
         val planned = read.copy(valueSatoshis = -35_459_707L, statusText = "")
@@ -1193,15 +1246,21 @@ class CutoverUiDataServiceTest {
         // The error / CoinJoin-flag carve-outs stay untouchable.
         val sendingTitle = resolve(R.string.transaction_row_status_sending)
         // A gift-card row takes the record's amount and nothing else: its title,
-        // icon and flags are not the plain path's, and it is not claimed either.
+        // icon and flags are not the plain path's. The amount is the fee-free one,
+        // so the record must carry its fee (without it the row keeps its amount).
         val giftCard = cacheEntry(
             rowId = displayHex(9), title = sendingTitle,
             filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
         )
+        val withFee = record(firstByte = 9, net = -40_000_226, fee = 226, context = 3, direction = 1)
         val giftCardPlan = planL1DisplaySync(
-            listOf(r), mapOf(giftCard.rowId to giftCard), emptySet(), resolve, now
+            listOf(withFee), mapOf(giftCard.rowId to giftCard), emptySet(), resolve, now
         )
         assertEquals(giftCard.copy(valueSatoshis = -40_000_000L), giftCardPlan.updates.single())
+        assertTrue(
+            planL1DisplaySync(listOf(r), mapOf(giftCard.rowId to giftCard), emptySet(), resolve, now)
+                .updates.isEmpty()
+        )
         val carved = listOf(
             cacheEntry(rowId = displayHex(9), title = sendingTitle, hasErrors = true),
             cacheEntry(

@@ -110,35 +110,39 @@ class TxDisplayCacheMergeGuardTest {
     }
 
     @Test
-    fun rebuildStillDeliversTheDashjMemo() {
+    fun frozenRowStillTakesTheDashjMemo() {
         // The guard freezes the display SHAPE only — dashj's legitimate columns
-        // (memo, service classification, custom icon, time) still flow through.
-        val rebuild = dashjMisread.copy(
-            valueSatoshis = -96_450_513L,
-            iconType = TxDisplayCacheEntry.ICON_SENT,
-            iconBgType = TxDisplayCacheEntry.BG_SENT,
-            filterFlags = TxDisplayCacheEntry.FLAG_SENT,
+        // (memo, service classification, custom icon, time) still flow through. A
+        // contact row with a different non-zero rebuild amount is frozen, so the
+        // amount assertion tells the two rows apart.
+        val cachedContact = sdkCorrected.copy(contactUserId = "id-alice", contactUsername = "alice")
+        val rebuild = entry(
             title = sentTitle,
-            statusText = "",
+            valueSatoshis = -260L,
+            iconType = TxDisplayCacheEntry.ICON_SENT,
             comment = "new memo"
         )
-        val merged = merge(rebuild, sdkCorrected)
+        val merged = merge(rebuild, cachedContact)
         assertEquals("new memo", merged.comment)
         assertEquals(-96_450_513L, merged.valueSatoshis)
     }
 
     @Test
-    fun sameDirectionStatusProgressStillFlowsThrough() {
+    fun sameDirectionStatusProgressFlowsThroughAFrozenRow() {
+        // A contact row is frozen; the only refresh let through is same-direction
+        // status progress: "Sending" to "Sent", and a cleared secondary status.
         val cached = entry(
             title = sendingTitle,
             valueSatoshis = -1_000_000L,
             iconType = TxDisplayCacheEntry.ICON_SENT,
-            statusText = "Processing"
+            statusText = "Processing",
+            contactUserId = "id-alice"
         )
-        val rebuild = cached.copy(title = sentTitle, statusText = "")
+        val rebuild = cached.copy(title = sentTitle, statusText = "", valueSatoshis = -260L)
         val merged = merge(rebuild, cached)
         assertEquals(sentTitle, merged.title)
         assertEquals("", merged.statusText)
+        // The amount is still the cached one: the freeze held.
         assertEquals(-1_000_000L, merged.valueSatoshis)
     }
 
