@@ -140,6 +140,51 @@ class LockScreenActivityCreateGateTest {
         controller.start().resume().pause().stop().destroy()
     }
 
+    /** A saved fragment that, like AddressBookActivity's lists, reads the wallet as it attaches. */
+    class WalletReadingFragment : androidx.fragment.app.Fragment() {
+        override fun onAttach(context: android.content.Context) {
+            super.onAttach(context)
+            attached++
+        }
+
+        companion object {
+            var attached = 0
+        }
+    }
+
+    @Test
+    fun `while the launch load runs a restored screen does not restore fragments that read the wallet`() {
+        val previous = Robolectric.buildActivity(androidx.fragment.app.FragmentActivity::class.java).setup()
+        previous.get().supportFragmentManager.beginTransaction()
+            .add(WalletReadingFragment(), "list").commitNow()
+        val saved = Bundle()
+        previous.saveInstanceState(saved)
+        WalletReadingFragment.attached = 0
+
+        val controller = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = true)
+        val activity = controller.create(saved).get()
+
+        assertTrue(activity.isFinishing)
+        assertEquals("the saved fragment was not restored", 0, WalletReadingFragment.attached)
+        controller.start().resume().pause().stop().destroy()
+    }
+
+    @Test
+    fun `while the launch load runs a screen started for a result keeps its caller`() {
+        val controller = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = true)
+        shadowOf(controller.get()).setCallingActivity(
+            android.content.ComponentName("org.example.shop", "org.example.shop.Checkout")
+        )
+        val activity = controller.create().get()
+
+        // No hand-over: it goes on as before the hand-over existed, to the
+        // wallet checks (which wait for the load).
+        io.mockk.verify(exactly = 0) { activity.walletApplication.setPendingEntryIntent(any()) }
+        assertNull(shadowOf(activity).nextStartedActivity)
+        io.mockk.verify { activity.walletApplication.isWalletLoadDegraded }
+        controller.start().resume().pause().stop().destroy()
+    }
+
     private fun <T : LockScreenActivity> buildWithoutHilt(
         type: Class<T>,
         degraded: Boolean,

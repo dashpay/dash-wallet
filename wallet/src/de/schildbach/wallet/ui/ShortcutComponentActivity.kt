@@ -17,6 +17,7 @@
 package de.schildbach.wallet.ui
 
 import android.annotation.SuppressLint
+import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.WalletApplication
@@ -31,11 +32,25 @@ open class ShortcutComponentActivity : AppCompatActivity(), WalletLoadAware {
     @Inject lateinit var walletApplication: WalletApplication
 
 
+    /** Set when [onCreate] handed this screen over to the loading screen. */
+    private var handedOverWhileWalletLoads = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        // This screen skipped the main-thread wait for the launch's wallet
+        // load (WalletLoadAware). Decided before super.onCreate, which restores
+        // saved fragments (QuickReceiveActivity's navigation host) that read
+        // the wallet: a screen that hands over restores none. A shortcut opens
+        // it fresh, so its intent is opened again after the load. The injected
+        // fields are not set yet here.
+        val handOver = handsOverWhileWalletLoads(application as? WalletApplication)
+        super.onCreate(if (handOver) null else savedInstanceState)
+        if (handOver) {
+            handedOverWhileWalletLoads = redirectWhileWalletLoads(walletApplication, keepIntent = true)
+        }
+    }
+
     open fun finishIfNotInitialized(): Boolean {
-        // Before anything that reads the wallet: this screen skipped the
-        // main-thread wait for the launch's wallet load (WalletLoadAware).
-        // A shortcut opens it fresh, so its intent is opened again after the load.
-        if (redirectWhileWalletLoads(walletApplication, keepIntent = true)) return true
+        if (handedOverWhileWalletLoads) return true
         // Degraded first (see LockScreenActivity.onCreate): a widget or
         // shortcut can open this during a safe-mode retry, when reading the
         // wallet would wait on the main thread for the retry's parse.

@@ -2,6 +2,7 @@ package de.schildbach.wallet.ui
 
 import android.app.Activity
 import android.content.ComponentName
+import android.content.ContentResolver
 import android.content.Intent
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -23,7 +24,7 @@ import java.util.function.Consumer
  * action, data, type and extras, and nothing that grants access to content.
  */
 internal fun Activity.redirectWhileWalletLoads(application: WalletApplication, keepIntent: Boolean): Boolean {
-    if (!application.isLaunchWalletLoadInProgress) return false
+    if (!handsOverWhileWalletLoads(application)) return false
 
     if (keepIntent) {
         application.setPendingEntryIntent(entryIntentCopy(intent, componentName))
@@ -36,6 +37,34 @@ internal fun Activity.redirectWhileWalletLoads(application: WalletApplication, k
     )
     finish()
     return true
+}
+
+/**
+ * Whether this screen hands over to the loading screen
+ * ([redirectWhileWalletLoads]): the launch's wallet load is running, and
+ * nothing would be lost by finishing this screen and opening its intent again
+ * later. Not when another app started it for a result (the result goes back
+ * to this screen's caller), and not when its intent carries access to content
+ * (a grant belongs to this screen, and the copy carries none): such a screen
+ * waits for the load as it did before, on the main thread.
+ *
+ * Decided before super.onCreate, which restores saved fragments: some of them
+ * read the wallet as they attach. A screen that hands over passes a null
+ * state to super.onCreate.
+ */
+internal fun Activity.handsOverWhileWalletLoads(application: WalletApplication?): Boolean =
+    application != null &&
+        application.isLaunchWalletLoadInProgress &&
+        callingActivity == null &&
+        !carriesContentAccess(intent)
+
+/** The intent grants, or points at, content another app owns. */
+internal fun carriesContentAccess(intent: Intent?): Boolean {
+    if (intent == null) return false
+    val grants = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+    return intent.flags and grants != 0 ||
+        intent.clipData != null ||
+        ContentResolver.SCHEME_CONTENT == intent.data?.scheme
 }
 
 /**

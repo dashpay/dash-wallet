@@ -172,6 +172,21 @@ class WalletApplicationStartWalletLoadTest {
     }
 
     @Test
+    fun `a closed loading screen discards only its own pending entry intent`() {
+        val cancelled = Intent("test.CANCELLED")
+        app.setPendingEntryIntent(cancelled)
+        app.discardPendingEntryIntent(cancelled)
+        assertNull("Back on the loading screen cancels its link", app.peekPendingEntryIntent())
+
+        val replaced = Intent("test.REPLACED")
+        val later = Intent("test.LATER")
+        app.setPendingEntryIntent(replaced)
+        app.setPendingEntryIntent(later)
+        app.discardPendingEntryIntent(replaced)
+        assertEquals("a later link that replaced it is kept", later, app.peekPendingEntryIntent())
+    }
+
+    @Test
     fun `only screens that are not WalletLoadAware wait for the load before they are created`() {
         val plain = mockk<Activity>()
         val aware = mockk<Activity>(moreInterfaces = arrayOf(WalletLoadAware::class))

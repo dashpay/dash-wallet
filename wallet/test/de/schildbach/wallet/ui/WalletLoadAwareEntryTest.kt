@@ -69,6 +69,15 @@ class WalletLoadAwareEntryTest {
     }
 
     @Test
+    fun `an intent that carries content access is never handed over`() {
+        assertTrue(carriesContentAccess(Intent().addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)))
+        assertTrue(carriesContentAccess(Intent().apply { clipData = ClipData.newRawUri("x", Uri.parse("content://a/b")) }))
+        assertTrue(carriesContentAccess(Intent(Intent.ACTION_VIEW, Uri.parse("content://shop/request.bip70"))))
+        org.junit.Assert.assertFalse(carriesContentAccess(Intent(Intent.ACTION_VIEW, Uri.parse("dash:yjSvwyLB5X4dqQqVMPMu6UdrFpYZ3u9v5U"))))
+        org.junit.Assert.assertFalse(carriesContentAccess(null))
+    }
+
+    @Test
     fun `with no load running the screen goes on at once`() {
         val app = mockk<WalletApplication>(relaxed = true) {
             every { whenLaunchWalletLoadFinishes(any()) } returns false

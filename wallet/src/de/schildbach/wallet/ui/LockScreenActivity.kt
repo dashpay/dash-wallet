@@ -188,15 +188,20 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
      * whose wallet is missing or unusable.
      */
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-
         // The launch's wallet load is still running (a large wallet, a screen
         // the system restored or a link that started the app): this screen
-        // skipped the main-thread wait for it (WalletLoadAware), so hand over
-        // to the loading screen before anything below reads the wallet. A
-        // fresh start keeps its intent (a payment or App Connect link); a
-        // restored screen comes back on the home screen.
-        if (redirectWhileWalletLoads(walletApplication, keepIntent = savedInstanceState == null)) {
+        // skipped the main-thread wait for it (WalletLoadAware), so it hands
+        // over to the loading screen before anything reads the wallet. That
+        // is decided BEFORE super.onCreate, which restores saved fragments
+        // that read the wallet as they attach (AddressBookActivity's lists,
+        // NetworkMonitorActivity's block list): a screen that hands over
+        // restores none. A fresh start keeps its intent (a payment or App
+        // Connect link); a restored screen comes back on the home screen.
+        // The injected fields are not set yet here.
+        val handOver = handsOverWhileWalletLoads(walletApplicationBeforeInjection())
+        super.onCreate(if (handOver) null else savedInstanceState)
+
+        if (handOver && redirectWhileWalletLoads(walletApplication, keepIntent = savedInstanceState == null)) {
             finishedForNoWallet = true
             return
         }
@@ -252,8 +257,13 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
 
         setupBackupSeedReminder()
 
-        onCreateWithWallet(savedInstanceState)
+        // The state super.onCreate restored (none when this screen meant to hand over).
+        onCreateWithWallet(if (handOver) null else savedInstanceState)
     }
+
+    /** The application before super.onCreate injects [walletApplication] (set by hand in tests). */
+    private fun walletApplicationBeforeInjection(): WalletApplication? =
+        if (::walletApplication.isInitialized) walletApplication else application as? WalletApplication
 
     /**
      * Subclasses override this instead of [onCreate]. It runs where onCreate

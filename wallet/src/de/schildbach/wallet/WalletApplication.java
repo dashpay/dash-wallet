@@ -527,6 +527,25 @@ public class WalletApplication extends MultiDexApplication
         pendingEntryIntent = intent;
     }
 
+    /** Main thread: the pending entry intent, left in place; null when there is none. */
+    @MainThread
+    @Nullable
+    public Intent peekPendingEntryIntent() {
+        return pendingEntryIntent;
+    }
+
+    /**
+     * Main thread: drop the pending entry intent if it is still {@code intent}
+     * (the same instance): its loading screen was closed. A later one that
+     * replaced it is kept.
+     */
+    @MainThread
+    public void discardPendingEntryIntent(@NonNull final Intent intent) {
+        if (pendingEntryIntent == intent) {
+            pendingEntryIntent = null;
+        }
+    }
+
     /** Main thread: the pending entry intent, once; null when there is none. */
     @MainThread
     @Nullable
