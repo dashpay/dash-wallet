@@ -307,6 +307,11 @@ class DashSpendViewModel @Inject constructor(
     val balance: LiveData<Dash>
         get() = _balance
 
+    // What the wallet has reported in this run. The balance restored with the screen can be
+    // from before a spend, so it is shown but never judged against.
+    private val _reportedBalance = MutableStateFlow<Dash?>(null)
+    val reportedBalance: StateFlow<Dash?> = _reportedBalance.asStateFlow()
+
     val balanceWithDiscount: Dash?
         get() = _balance.value?.let { balance ->
             _giftCardMerchant.value?.let { merchant ->
@@ -499,7 +504,10 @@ class DashSpendViewModel @Inject constructor(
         walletDataProvider
             .observeTotalDashBalance()
             .distinctUntilChanged()
-            .onEach(_balance::postValue)
+            .onEach {
+                _reportedBalance.value = it
+                _balance.postValue(it)
+            }
             .launchIn(viewModelScope)
 
         // Save balance changes to SavedStateHandle
@@ -837,9 +845,8 @@ class DashSpendViewModel @Inject constructor(
      * just read can be lower than the one Continue was judged at.
      */
     private fun refuseUnlessAffordable(amount: Coin) {
-        val balance = _balance.value ?: return
-        val spendable = balance.minus(Constants.DEFAULT_TX_FEE.multiply(20))
-        if (amount.toDash().isGreaterThan(spendable)) {
+        val spendable = _reportedBalance.value?.minus(Constants.DEFAULT_TX_FEE.multiply(20))
+        if (spendable == null || amount.toDash().isGreaterThan(spendable)) {
             log.error("purchaseGiftCard error: the price at the rate now is above the balance")
             throw CTXSpendException(ResourceString(R.string.insufficient_money_msg))
         }
@@ -1845,7 +1852,8 @@ class DashSpendViewModel @Inject constructor(
      * have fallen since the amount was entered, and Confirm creates the order. A balance not
      * reported yet cannot be judged.
      */
-    fun canOpenConfirmation(): Boolean = purchaseBlock == null && _balance.value != null && !exceedsBalance()
+    fun canOpenConfirmation(): Boolean =
+        purchaseBlock == null && _reportedBalance.value != null && !exceedsBalance()
 
     fun logError(ctxSpendException: Throwable, message: String) {
         analytics.logError(ctxSpendException, message)

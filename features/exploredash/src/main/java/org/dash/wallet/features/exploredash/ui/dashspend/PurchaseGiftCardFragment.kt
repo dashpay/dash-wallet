@@ -565,6 +565,11 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
 
         viewModel.balance.observe(viewLifecycleOwner) { balance ->
             updateBalanceLabel(balance)
+            // a credit can make an amount affordable that was not
+            if (enterAmountFragment != null && viewModel.giftCardMerchant.value?.fixedDenomination == false) {
+                setCardPurchaseLimits()
+                updateView()
+            }
         }
     }
 
@@ -609,6 +614,7 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
         val merchant = viewModel.giftCardMerchant.collectAsState().value ?: return
         val isReplaying = viewModel.isBlockchainReplaying.collectAsStateWithLifecycle()
         val cardRate = viewModel.cardRateState.collectAsStateWithLifecycle()
+        val reportedBalance = viewModel.reportedBalance.collectAsStateWithLifecycle()
         val cardCurrency = viewModel.cardCurrency ?: return
 
         val colors = LocalDashColors.current
@@ -629,9 +635,9 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
                 denominations = merchant.denominations,
                 currency = Currency.getInstance(cardCurrency),
                 selectedDenomination = selectedDenomination.value.keys.firstOrNull()?.toBigDecimal()?.toDouble(),
-                // cardRate is read so that a rate arriving re-evaluates the checks
-                canContinue = cardRate.value.isUsable() && viewModel.purchaseBlock == null &&
-                    !viewModel.exceedsBalance() && !isReplaying.value,
+                // cardRate and the balance are read so that either arriving re-evaluates the checks
+                canContinue = cardRate.value.isUsable() && reportedBalance.value != null &&
+                    viewModel.purchaseBlock == null && !viewModel.exceedsBalance() && !isReplaying.value,
                 onDenominationSelected = { denomination ->
                     val fiat = GiftCardCurrency.toFiat(denomination, cardCurrency).toFiatValue()
                     val quantity = selectedDenomination.value.values.firstOrNull() ?: 1
