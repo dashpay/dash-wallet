@@ -813,6 +813,16 @@ class CutoverUiDataServiceTest {
         // Fiat keeps eight decimals, like the rate a history row stores.
         assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15"))
         assertEquals(null, storedRateOrNull("USD", "not a number"))
+        // The smallest-unit form one metadata writer stores: the same rate, not
+        // 2.8 billion per DASH.
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2815000000"))
+        assertEquals(storedRateOrNull("USD", "28.15"), storedRateOrNull("USD", "2815000000"))
+        // A whole-number rate from a decimal writer still carries its decimal point.
+        assertEquals(TxStoredRate("USD", 2_800_000_000L), storedRateOrNull("USD", "28.0"))
+        // No rate at all.
+        assertEquals(null, storedRateOrNull("USD", "0"))
+        assertEquals(null, storedRateOrNull("USD", "0.00"))
+        assertEquals(null, storedRateOrNull("USD", ""))
         val row = cacheEntry(rowId = displayHex(9), title = "Sent")
         assertSame(row, withStoredRate(row, null))
     }
@@ -861,6 +871,18 @@ class CutoverUiDataServiceTest {
         // Still in the mempool: it stays.
         val pending = record(firstByte = 9, net = 3_398_163_022, context = 0, direction = 0)
         assertTrue(planL1DisplaySync(listOf(pending), byRowId, emptySet(), resolve, now).updates.isEmpty())
+    }
+
+    @Test
+    fun instantLock_giftCardRowLosesProcessingAndKeepsItsTitle() {
+        val existing = giftCardCachedAsReceipt(9)
+        assertEquals(existing.copy(statusText = ""), planL1InstantLockRowUpdate(existing, resolve))
+        // Settled already: nothing to write. Its title is never re-labelled "Sent".
+        assertEquals(null, planL1InstantLockRowUpdate(existing.copy(statusText = ""), resolve))
+        val sendingTitled = existing.copy(
+            title = resolve(R.string.transaction_row_status_sending), statusText = ""
+        )
+        assertEquals(null, planL1InstantLockRowUpdate(sendingTitled, resolve))
     }
 
     @Test
@@ -4721,12 +4743,9 @@ class CutoverUiDataServiceTest {
             )
         }
         assertNull(planL1InstantLockRowUpdate(pendingLook(TxDisplayCacheEntry.FLAG_SENT, null, true), resolve))
-        assertNull(
-            planL1InstantLockRowUpdate(
-                pendingLook(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_GIFT_CARD, null, false),
-                resolve
-            )
-        )
+        // A gift-card row takes the status edge only: its title is never re-labelled.
+        val giftCard = pendingLook(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_GIFT_CARD, null, false)
+        assertEquals(giftCard.copy(statusText = ""), planL1InstantLockRowUpdate(giftCard, resolve))
         assertNull(
             planL1InstantLockRowUpdate(
                 pendingLook(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_COINJOIN, null, false),

@@ -161,7 +161,8 @@ interface TxDisplayCacheDao {
 
     /**
      * The one-time seeding of an empty history from the dashj wallet: the missing
-     * [rows] and the group [memberships], in ONE transaction. A membership without
+     * [rows] in, the group [memberships] in and the grouped transactions' own rows
+     * out, in ONE transaction. A membership without
      * its group row hides the transaction from the SDK pass for good, so a
      * cancellation or process death must not leave one table written.
      */
@@ -169,6 +170,13 @@ interface TxDisplayCacheDao {
     suspend fun seedMissing(rows: List<TxDisplayCacheEntry>, memberships: List<TxGroupCacheEntry>) {
         insertMissing(rows)
         insertGroupEntries(memberships)
+        // A transaction now inside a multi-transaction group is shown by its group
+        // row. A row of its own, written by the SDK pass before this seed, would stay
+        // beside it for good: later passes skip a grouped transaction.
+        memberships.filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE }
+            .map { it.txId }
+            .chunked(500)
+            .forEach { deleteByIds(it) }
     }
 
     /**

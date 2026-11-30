@@ -620,11 +620,28 @@ internal fun giftCardRowFromRecord(
 /** A transaction's stored historical exchange rate: [fiatValue] of [fiatCode] per DASH. */
 internal data class TxStoredRate(val fiatCode: String, val fiatValue: Long)
 
-/** The stored [rate] string of [currencyCode] as a [TxStoredRate], or null when it does not parse. Pure. */
-internal fun storedRateOrNull(currencyCode: String, rate: String): TxStoredRate? = try {
-    TxStoredRate(currencyCode, org.bitcoinj.utils.Fiat.parseFiat(currencyCode, rate).value)
-} catch (e: IllegalArgumentException) {
-    null
+/**
+ * The stored [rate] string of [currencyCode] as a [TxStoredRate], or null when it
+ * does not parse or is not positive.
+ *
+ * The metadata table holds two formats. Most writers store a decimal string
+ * ("28.15", always with a decimal point). One,
+ * [de.schildbach.wallet.service.WalletTransactionMetadataProvider]'s
+ * transaction sync, stores the fiat value in its smallest unit ("2815000000",
+ * digits only). Read as a decimal that would be 2.8 billion per DASH, so a
+ * string of digits only is taken as the smallest-unit value it is. Pure.
+ */
+internal fun storedRateOrNull(currencyCode: String, rate: String): TxStoredRate? {
+    val value = try {
+        if (rate.isNotEmpty() && rate.all { it in '0'..'9' }) {
+            rate.toLong()
+        } else {
+            org.bitcoinj.utils.Fiat.parseFiat(currencyCode, rate).value
+        }
+    } catch (e: IllegalArgumentException) {
+        return null
+    }
+    return if (value > 0L) TxStoredRate(currencyCode, value) else null
 }
 
 /**
@@ -1189,8 +1206,9 @@ internal fun l1TxUiRecordFromEvent(event: L1TxEvent.Detected, nowMs: Long): L1Tx
  * event, so the flip happens the moment the IS lock lands instead of on
  * the next Room emission. The event carries only a txid (no direction),
  * so the row itself tells us which edges apply. Same never-touch guards
- * as the planner: rows with richer semantics (gift card, swap, error,
- * CoinJoin) are left byte-identical, while a metadata-supplied `service`
+ * as the planner: rows with richer semantics (swap, error, CoinJoin) are
+ * left byte-identical, a gift-card row takes the status edge only (its
+ * title is its own), while a metadata-supplied `service`
  * classification alone does NOT opt a row out — its title/status are the
  * plain pending texts and these are exactly the two edges that must keep
  * firing on it. Returns null when nothing changes. Pure — host-testable.
@@ -1204,13 +1222,15 @@ internal fun planL1InstantLockRowUpdate(
     // deliberately absent: a serviced row still takes the status edges (see the
     // planner's guard split).
     if (existing.hasErrors || existing.swapStatus != null ||
-        (existing.filterFlags and TxDisplayCacheEntry.FLAG_GIFT_CARD) != 0 ||
         (existing.filterFlags and TxDisplayCacheEntry.FLAG_COINJOIN) != 0
     ) {
         return null
     }
+    // A gift-card row keeps its own title; only its pending status settles on the
+    // lock, as in [planL1DisplaySync]'s gift-card branch.
+    val giftCard = (existing.filterFlags and TxDisplayCacheEntry.FLAG_GIFT_CARD) != 0
     var updated = existing
-    if (updated.title == resolve(R.string.transaction_row_status_sending)) {
+    if (!giftCard && updated.title == resolve(R.string.transaction_row_status_sending)) {
         updated = updated.copy(title = resolve(R.string.transaction_row_status_sent))
     }
     if (updated.statusText.isNotEmpty() &&
@@ -6066,7 +6086,14 @@ class CutoverUiDataService internal constructor(
                     }
                     // An insert is an upsert too: a row that appeared since the read
                     // (the upgrade launch seeds the history from dashj) is not replaced.
-                    val inserts = plan.inserts.filter { it.rowId !in current }
+                    // Nor is a row inserted for a transaction that became a member of a
+                    // mixing group since the pass read the memberships (the same seed):
+                    // its group row already stands for it.
+                    val groupedMeanwhile = plan.inserts.map { it.rowId }.chunked(500)
+                        .flatMap { txGroupCacheDao.getGroupsForTxIds(it) }
+                        .filter { it.isMultiTxGroupRow }
+                        .mapTo(HashSet()) { it.txId }
+                    val inserts = plan.inserts.filter { it.rowId !in current && it.rowId !in groupedMeanwhile }
                     insertedCount = inserts.size
                     insertedRowIds = inserts.mapTo(HashSet()) { it.rowId }
                     updatesOfUnchangedRows(plan.updates, existing, current).also { unchanged ->
