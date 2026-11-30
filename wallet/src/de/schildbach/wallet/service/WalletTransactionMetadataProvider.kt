@@ -33,6 +33,8 @@ import kotlinx.coroutines.*
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.*
 import org.bitcoinj.coinjoin.utils.CoinJoinTransactionType
 import org.bitcoinj.core.*
@@ -94,6 +96,16 @@ class WalletTransactionMetadataProvider @Inject constructor(
     ) : AbstractCoroutineContextElement(Key) {
         companion object Key : CoroutineContext.Key<PreparedSdkRows>
     }
+
+    /**
+     * Serializes every read-then-write of a `transaction_metadata` row in this
+     * class ([updateAndInsertIfNotExist], [syncTransaction], the insert in
+     * [getTransactionMetadata]). Several writers read a row, suspend, then write
+     * the whole row back ([syncPlatformMetadata], [markGiftCardTransaction]); one
+     * interleaved with a targeted write of another column erased that column.
+     * Not reentrant: nothing run under it may call back into a locking method.
+     */
+    private val rowWrites = Mutex()
 
     private val syncScope = CoroutineScope(
         Executors.newFixedThreadPool(5).asCoroutineDispatcher()
@@ -165,17 +177,21 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 memo = myMemo,
                 service = platformService
             )
-            transactionMetadataDao.insert(metadata)
             // only add to the change cache if some metadata exists and this is not a CoinJoin tx
             val isCoinJoinTx = when (CoinJoinTransactionType.fromTx(this, walletData.wallet!!)) {
                 CoinJoinTransactionType.None, CoinJoinTransactionType.Send -> false
                 else -> true
             }
 
-            // only save Transaction metadata to
+            // Queue for Platform BEFORE the row is written. A caller that retries
+            // what the table lacks (DashjRateMigration) reads the row as "done": a
+            // process death between the two writes must leave the row missing, to
+            // be redone, never the row present and its upload never queued. A
+            // second queue entry from the retry carries the same values.
             if (!isCoinJoinTx && metadata.isNotEmpty() && !isSyncingPlatform && hasChanges && shouldSaveToCache()) {
                 transactionMetadataChangeCacheDao.insert(TransactionMetadataCacheItem(metadata))
             }
+            transactionMetadataDao.insert(metadata)
             log.info("txmetadata: inserting $metadata")
 
             importPlatformIconAndGiftCard(txId)
@@ -285,7 +301,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
         isSyncingPlatform: Boolean,
         fallbackMetadata: TransactionMetadata? = null,
         update: suspend (TransactionMetadata) -> Unit
-    ) {
+    ): Unit = rowWrites.withLock {
         val existing = transactionMetadataDao.load(txId)
 
         if (existing != null) {
@@ -392,8 +408,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 // update the rest from platform if not empty, otherwise keep existing
                 type = metadata.type.takeIf { it != TransactionCategory.Invalid } ?: existing.type,
                 taxCategory = metadata.taxCategory ?: existing.taxCategory,
-                currencyCode = metadata.currencyCode ?: existing.currencyCode,
-                rate = metadata.rate ?: existing.rate,
+                // The pair or nothing: a rate without its currency, or the "null"
+                // text an older merge produced, must not replace a stored rate.
+                currencyCode = if (hasStoredRate(metadata.currencyCode, metadata.rate)) {
+                    metadata.currencyCode
+                } else {
+                    existing.currencyCode ?: metadata.currencyCode
+                },
+                rate = if (hasStoredRate(metadata.currencyCode, metadata.rate)) metadata.rate else existing.rate,
                 memo = metadata.memo.ifEmpty { existing.memo },
                 service = metadata.service ?: existing.service,
                 timestamp = metadata.timestamp.takeIf { it != 0L } ?: existing.timestamp
@@ -610,14 +632,54 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
     suspend fun syncTransaction(tx: Transaction) {
         log.info("sync transaction metadata: ${tx.txId}")
+        // The row read, the rate copy and the insert under the row lock; the memo
+        // and service parts below take it themselves.
+        val metadata = rowWrites.withLock { syncRateOrInsert(tx) } ?: return
+
+        // sync transaction memo
+        if (metadata.memo.isNotBlank() && tx.memo == null) {
+            tx.memo = metadata.memo
+            // Same reasoning as the rate: a memo that was published
+            // but never reaches the transaction is invisible in a support
+            // log unless the apply itself is recorded. Length only — the
+            // memo is private user text and never goes in the log.
+            log.info(
+                "metadata APPLIED memo ({} chars) to tx {}",
+                metadata.memo.length, tx.txId
+            )
+        } else if (metadata.memo.isNotBlank() && tx.memo != null) {
+            log.info("metadata memo SKIPPED for tx {} — transaction already has one", tx.txId)
+        } else if (metadata.memo.isBlank() && tx.memo != null) {
+            setTransactionMemo(tx.txId.toTxId(), tx.memo!!)
+        }
+
+        // sync service name
+        if (metadata.service == null) {
+            val addressMetadata = getAddressMetadata(tx.txId.toTxId())
+            if (addressMetadata?.service != null) {
+                setTransactionService(tx.txId.toTxId(), addressMetadata.service)
+            }
+        }
+    }
+
+    /**
+     * The rate half of [syncTransaction], or the insert of a missing row. Returns
+     * the row as it was read when there was one, null after inserting it. Caller
+     * holds [rowWrites].
+     */
+    private suspend fun syncRateOrInsert(tx: Transaction): TransactionMetadata? {
         val metadata = transactionMetadataDao.load(tx.txId.toTxId())
         if (metadata != null) {
             // it does exist.  Check what is missing in the table vs the transaction
             log.info("sync transaction metadata exists: ${tx.txId}")
             val exchangeRate = tx.exchangeRate
+            // A stored rate counts only as a usable pair (hasStoredRate): a row
+            // holding the "null" text or no currency has no rate to apply and
+            // takes the transaction's.
+            val stored = hasStoredRate(metadata.currencyCode, metadata.rate)
             // sync exchange rates
             val storedRate = metadata.rate
-            if (storedRate != null && tx.exchangeRate == null) {
+            if (stored && storedRate != null && tx.exchangeRate == null) {
                 try {
                     tx.exchangeRate = org.bitcoinj.utils.ExchangeRate(
                         Fiat.parseFiat(
@@ -638,63 +700,44 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 } catch (e: Exception) {
                     log.error("Failed to parse exchange rate for metadata: {}. Error: {}", metadata, e.message, e)
                 }
-            } else if (metadata.rate != null && tx.exchangeRate != null) {
+            } else if (stored && tx.exchangeRate != null) {
                 // Not a defect — the transaction already carried a local rate
                 // (this device sent it). Logged so "no apply" is never
                 // ambiguous between "already had one" and "nothing stored".
                 log.info("metadata rate SKIPPED for tx {} — transaction already has one", tx.txId)
-            } else if (metadata.rate == null && exchangeRate != null) {
+            } else if (!stored && exchangeRate != null) {
                 // The decimal form, like every other writer of this column. This path
                 // used to store the fiat value in its smallest unit ("2815000000" for
                 // 28.15), which reads back as a rate of billions, and published it.
                 val rate = storedRateString(exchangeRate.fiat)
-                transactionMetadataDao.updateExchangeRate(
-                    tx.txId.toTxId(),
-                    exchangeRate.fiat.currencyCode,
-                    rate
-                )
+                // Queued for Platform first, then the table: see insertTransactionMetadata.
                 transactionMetadataChangeCacheDao.insertExchangeRate(
                     tx.txId.toTxId(),
                     exchangeRate.fiat.currencyCode,
                     rate
                 )
-            }
-
-            // sync transaction memo
-            if (metadata.memo.isNotBlank() && tx.memo == null) {
-                tx.memo = metadata.memo
-                // Same reasoning as the rate above: a memo that was published
-                // but never reaches the transaction is invisible in a support
-                // log unless the apply itself is recorded. Length only — the
-                // memo is private user text and never goes in the log.
-                log.info(
-                    "metadata APPLIED memo ({} chars) to tx {}",
-                    metadata.memo.length, tx.txId
+                transactionMetadataDao.updateExchangeRate(
+                    tx.txId.toTxId(),
+                    exchangeRate.fiat.currencyCode,
+                    rate
                 )
-            } else if (metadata.memo.isNotBlank() && tx.memo != null) {
-                log.info("metadata memo SKIPPED for tx {} — transaction already has one", tx.txId)
-            } else if (metadata.memo.isBlank() && tx.memo != null) {
-                setTransactionMemo(tx.txId.toTxId(), tx.memo!!)
             }
-
-            // sync service name
-            if (metadata.service == null) {
-                val addressMetadata = getAddressMetadata(tx.txId.toTxId())
-                if (addressMetadata?.service != null) {
-                    setTransactionService(tx.txId.toTxId(), addressMetadata.service)
-                }
-            }
-        } else {
-            // it does not exist, so import everything from the transaction
-            log.info("sync transaction metadata not exists: ${tx.txId}")
-            insertTransactionMetadata(tx.txId.toTxId(), false)
+            return metadata
         }
+        // it does not exist, so import everything from the transaction
+        log.info("sync transaction metadata not exists: ${tx.txId}")
+        insertTransactionMetadata(tx.txId.toTxId(), false)
+        return null
     }
 
     override suspend fun getTransactionMetadata(txId: TxId): TransactionMetadata? {
         var transactionMetadata = transactionMetadataDao.load(txId)
         if (transactionMetadata == null) {
-            insertTransactionMetadata(txId, false)
+            // Re-read under the row lock: an insert here replaces the row, so it
+            // must not land on one another writer created in between.
+            rowWrites.withLock {
+                if (transactionMetadataDao.load(txId) == null) insertTransactionMetadata(txId, false)
+            }
         }
 
         transactionMetadata = transactionMetadataDao.load(txId)
@@ -978,6 +1021,15 @@ class WalletTransactionMetadataProvider @Inject constructor(
  * (the display format rounds to four), trimmed to at least two: "28.00",
  * "0.00031245". Pure.
  */
+/**
+ * Whether a metadata row's [currencyCode] and [rate] are a rate at all: both
+ * present, and the rate not the "null" text an older Platform merge stored when
+ * the documents carried none. Mirrors [TransactionMetadataDao.loadHistoricalRates].
+ * Pure.
+ */
+internal fun hasStoredRate(currencyCode: String?, rate: String?): Boolean =
+    currencyCode != null && rate != null && rate != "null"
+
 internal fun storedRateString(fiat: Fiat): String =
     java.math.BigDecimal.valueOf(fiat.value, Fiat.SMALLEST_UNIT_EXPONENT).stripTrailingZeros().let {
         if (it.scale() < 2) it.setScale(2) else it

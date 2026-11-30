@@ -259,4 +259,60 @@ class WalletTransactionMetadataProviderSdkStoreTest {
         assertEquals(1, singleLookups)
         assertEquals(emptyList<Set<TxId>>(), batchLookups)
     }
+
+    private fun ratedTx(): org.bitcoinj.core.Transaction {
+        val params = org.bitcoinj.params.TestNet3Params.get()
+        org.bitcoinj.core.Context.getOrCreate(params)
+        return org.bitcoinj.core.Transaction(params).apply {
+            addOutput(
+                org.bitcoinj.core.Coin.parseCoin("0.5"),
+                org.bitcoinj.core.Address.fromBase58(params, "yMY5bqWcknGy5xYBHSsh2xvHZiJsRucjuy")
+            )
+            exchangeRate = org.bitcoinj.utils.ExchangeRate(org.bitcoinj.utils.Fiat.parseFiat("USD", "28.15"))
+        }
+    }
+
+    @Test
+    fun syncTransaction_copiesTheRate_queuedForPlatformBeforeTheTable() = runTest {
+        val tx = ratedTx()
+        val id = TxId.wrap(tx.txId.toString())
+        store[id] = sdkRow.copy(txId = id)
+
+        provider.syncTransaction(tx)
+
+        // Queue first: a process death between the two leaves the rate missing
+        // from the table, so the one-time copy redoes it rather than skipping it.
+        io.mockk.coVerifyOrder {
+            changeCacheDao.insertExchangeRate(id, "USD", "28.15", any())
+            metadataDao.updateExchangeRate(id, "USD", "28.15")
+        }
+    }
+
+    @Test
+    fun syncTransaction_aRowHoldingTheNullText_takesTheTransactionsRate() = runTest {
+        val tx = ratedTx()
+        val id = TxId.wrap(tx.txId.toString())
+        // What an older Platform re-merge left for a transaction whose documents had no rate.
+        store[id] = sdkRow.copy(txId = id, currencyCode = null, rate = "null")
+
+        provider.syncTransaction(tx)
+
+        coVerify(exactly = 1) { metadataDao.updateExchangeRate(id, "USD", "28.15") }
+    }
+
+    @Test
+    fun platformMetadataWithoutARate_keepsTheStoredRate() = runTest {
+        store[sdkOnlyTxId] = sdkRow.copy(currencyCode = "USD", rate = "24.50")
+
+        provider.syncPlatformMetadata(
+            sdkOnlyTxId,
+            sdkRow.copy(currencyCode = null, rate = "null", memo = "rent share"),
+            null,
+            null
+        )
+
+        assertEquals("24.50", store[sdkOnlyTxId]!!.rate)
+        assertEquals("USD", store[sdkOnlyTxId]!!.currencyCode)
+        assertEquals("rent share", store[sdkOnlyTxId]!!.memo)
+    }
 }

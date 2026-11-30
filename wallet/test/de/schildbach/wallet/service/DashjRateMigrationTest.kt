@@ -159,4 +159,57 @@ class DashjRateMigrationTest {
         assertEquals(listOf(b), txsMissingStoredRate(listOf(a, b), setOf(a.txId.toString())))
         assertEquals(listOf(a, b), txsMissingStoredRate(listOf(a, b), emptySet()))
     }
+
+    @Test
+    fun stoppedForAWalletWipe_noPassRunsUntilTheWipeIsDone() = runTest {
+        val missing = tx("0.25", "31.40")
+        notDoneYet()
+        every { wallet.getTransactions(true) } returns setOf(missing)
+        coEvery { dao.loadHistoricalRates(any()) } returns emptyList()
+        coEvery { provider.syncTransaction(any()) } returns Unit
+        val migration = migration(this)
+
+        migration.stopForWalletWipe()
+        assertNull(migration.runOnce())
+        migration.runOnceAsync()
+        testScheduler.advanceUntilIdle()
+
+        // Neither a row of the wiped wallet nor its done-flag is written.
+        coVerify(exactly = 0) { provider.syncTransaction(any()) }
+        coVerify(exactly = 0) { config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, any()) }
+
+        migration.resumeAfterWalletWipe()
+        assertEquals(1, migration.runOnce())
+    }
+
+    @Test
+    fun aWalletWipe_cancelsARunningPassBeforeItRecordsAnything() = runTest {
+        val first = tx("0.5", "28.15")
+        val second = tx("0.25", "31.40")
+        notDoneYet()
+        every { wallet.getTransactions(true) } returns linkedSetOf(first, second)
+        coEvery { dao.loadHistoricalRates(any()) } returns emptyList()
+        val reachedFirst = kotlinx.coroutines.CompletableDeferred<Unit>()
+        coEvery { provider.syncTransaction(any()) } coAnswers {
+            reachedFirst.complete(Unit)
+            kotlinx.coroutines.awaitCancellation()
+        }
+        val migration = migration(this)
+
+        migration.runOnceAsync()
+        reachedFirst.await()
+        migration.stopForWalletWipe()
+
+        coVerify(exactly = 1) { provider.syncTransaction(any()) }
+        coVerify(exactly = 0) { config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, any()) }
+    }
+
+    @Test
+    fun aStoredRateIsAUsablePair() {
+        assert(hasStoredRate("USD", "28.15"))
+        // The text an older Platform merge stored for "no rate", and half pairs.
+        assert(!hasStoredRate("USD", "null"))
+        assert(!hasStoredRate(null, "28.15"))
+        assert(!hasStoredRate("USD", null))
+    }
 }

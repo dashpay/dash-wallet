@@ -23,6 +23,10 @@ import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.util.toTxId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -64,17 +68,46 @@ class DashjRateMigration @Inject constructor(
     /** Single flight: a second request while a pass runs waits, then finds the latch set. */
     private val running = Mutex()
 
-    /** Request the pass. Returns at once; never throws. */
+    /** The requested pass, if one is under way. Guarded by this. */
+    private var job: Job? = null
+
+    /** Latched by [stopForWalletWipe] until [resumeAfterWalletWipe]: no pass starts or continues. */
+    @Volatile
+    private var wipeStopped = false
+
+    /** Request the pass. Returns at once; never throws. One at a time; refused during a wallet wipe. */
     fun runOnceAsync() {
-        scope.launch {
-            try {
-                runOnce()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                log.warn("copy of dashj exchange rates to the metadata table failed; retried next launch", e)
+        synchronized(this) {
+            if (wipeStopped || job?.isActive == true) return
+            job = scope.launch {
+                try {
+                    runOnce()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("copy of dashj exchange rates to the metadata table failed; retried next launch", e)
+                }
             }
         }
+    }
+
+    /**
+     * Reset Wallet: cancel the pass and wait until it has stopped, before the
+     * tables and configs of this wallet are cleared. A pass left running would
+     * write a row of the wiped wallet into the cleared table, or set the
+     * done-flag in the cleared config.
+     */
+    suspend fun stopForWalletWipe() {
+        val running = synchronized(this) {
+            wipeStopped = true
+            job.also { job = null }
+        }
+        running?.cancelAndJoin()
+    }
+
+    /** The wipe finished: the next wallet's launch may request the pass again. */
+    fun resumeAfterWalletWipe() {
+        wipeStopped = false
     }
 
     /**
@@ -85,6 +118,7 @@ class DashjRateMigration @Inject constructor(
      * then, since the table has its rate.
      */
     internal suspend fun runOnce(): Int? = running.withLock {
+        if (wipeStopped) return null
         // An unreadable store throws: no pass this launch, none recorded as done.
         if (dashPayConfig.getPreservingErrors(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA) == true) return null
         val wallet = walletData.wallet ?: return null
@@ -96,6 +130,8 @@ class DashjRateMigration @Inject constructor(
         val missing = txsMissingStoredRate(rated, stored)
         var failed = 0
         for (tx in missing) {
+            // A cancelled pass (wallet wipe) stops between transactions too.
+            currentCoroutineContext().ensureActive()
             try {
                 // Creates the metadata row when there is none, or fills in the rate
                 // of one that has none, and queues it for Platform, as the dashj

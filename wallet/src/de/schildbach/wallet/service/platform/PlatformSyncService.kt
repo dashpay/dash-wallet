@@ -2282,7 +2282,8 @@ class PlatformSynchronizationService @Inject constructor(
             sentTimestamp = docs.lastOrNull { it.sentTimestamp != null }?.sentTimestamp,
             taxCategory = docs.lastOrNull { it.taxCategory != null }?.taxCategory,
             currencyCode = docs.lastOrNull { it.currencyCode != null }?.currencyCode,
-            rate = docs.lastOrNull { it.rate != null }?.rate.toString(),
+            // `?.` on toString too: a missing rate is null, never the text "null".
+            rate = docs.lastOrNull { it.rate != null }?.rate?.toString(),
             memo = docs.lastOrNull { it.memo != null }?.memo,
             service = docs.lastOrNull { it.service != null }?.service,
             customIconUrl = docs.lastOrNull { it.customIconUrl != null }?.customIconUrl,
