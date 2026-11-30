@@ -475,6 +475,29 @@ class InternalTransferViewModelTest {
     }
 
     @Test
+    fun `a typed Shielded to Core amount is bounded by Max minus the Core fee, a Max by Max itself`() {
+        service.balances.getValue(SHIELDED).value = twoDash
+        service.max[SHIELDED to CORE] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.onSwap() // Shielded → Core
+        // Typed: the Core fee is withdrawn on top, so the Max figure itself does not fit.
+        viewModel.type("1")
+        assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), viewModel.state.limit)
+        assertTrue(viewModel.state.insufficientBalance)
+        assertFalse(viewModel.state.canContinue)
+        // The Max withdraws that figure itself (the fee comes out of it).
+        viewModel.onMaxClick()
+        assertEquals(oneDash, viewModel.state.limit)
+        assertTrue(viewModel.state.canContinue)
+        viewModel.onContinue()
+        val request = requireNotNull(viewModel.state.confirm).request
+        assertTrue(request.isMax)
+        // The captured Max is validated against the Max bound.
+        assertEquals(request, viewModel.confirmedRequest())
+        assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), viewModel.state.limitFor(isMax = false))
+    }
+
+    @Test
     fun `only a Shielded to Core Max has the Core fee included`() {
         for (from in SendBalance.entries) {
             for (to in SendBalance.entries) {

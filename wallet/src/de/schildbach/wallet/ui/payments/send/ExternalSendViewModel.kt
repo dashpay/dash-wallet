@@ -106,6 +106,19 @@ internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isM
 internal fun amountAfterWithdrawalCoreFee(amount: Dash): Dash = amount - Dash(WITHDRAWAL_CORE_FEE_DUFFS)
 
 /**
+ * What an amount from [source] may not exceed, given [maxSendable]. A Shielded → Core
+ * [maxSendable] is the GROSS withdrawal a Max makes ([withdrawalCoreFeeIncluded]); a typed amount
+ * has the Core fee withdrawn on top of it, so it is bounded by that Max minus the Core fee.
+ * Every other pair's bound is [maxSendable] itself. Null when [maxSendable] is.
+ */
+internal fun maxAmountBound(source: SendBalance, toCore: Boolean, isMax: Boolean, maxSendable: Dash?): Dash? =
+    if (maxSendable != null && toCore && source == SendBalance.SHIELDED && !isMax) {
+        amountAfterWithdrawalCoreFee(maxSendable)
+    } else {
+        maxSendable
+    }
+
+/**
  * The confirm sheet: [request] is exactly what Confirm sends. [fee] null with [feeLoading] false
  * means the fee cannot be known before the send (never fabricated).
  */
@@ -256,7 +269,10 @@ data class ExternalSendUIState(
      * pair whose Max is its bound ([maxBoundsAmount]) the max sendable only (null blocks).
      */
     val limit: Dash?
-        get() = if (maxIsTheBound) maxSendable else maxSendable ?: balance
+        get() {
+            val bound = maxAmountBound(source, destination is SendDestination.Core, isMax, maxSendable)
+            return if (maxIsTheBound) bound else bound ?: balance
+        }
 
     private val maxIsTheBound: Boolean
         get() = destination?.let { maxBoundsAmount(source, balanceKindOf(it)) } == true

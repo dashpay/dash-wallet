@@ -36,6 +36,7 @@ import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.ui.payments.send.ExternalSendConfirm
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountAfterWithdrawalCoreFee
+import de.schildbach.wallet.ui.payments.send.maxAmountBound
 import de.schildbach.wallet.ui.payments.send.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
@@ -191,7 +192,16 @@ data class InternalTransferUIState(
      * pair whose Max is its bound ([maxBoundsAmount]) Max only (null blocks): the balance would
      * overstate what the send accepts.
      */
-    val limit: Dash? get() = if (maxBoundsAmount(from, to)) maxSendable else maxSendable ?: balance
+    val limit: Dash? get() = limitFor(isMax)
+
+    /**
+     * [limit] for an amount that is ([isMax]) or is not a Max: a typed Shielded → Core amount has
+     * the Core fee withdrawn on top, so its bound is Max minus that fee ([maxAmountBound]).
+     */
+    fun limitFor(isMax: Boolean): Dash? {
+        val bound = maxAmountBound(from, to == SendBalance.CORE, isMax, maxSendable)
+        return if (maxBoundsAmount(from, to)) bound else bound ?: balance
+    }
 
     /** AC7: the amount is above Max; shown as "Insufficient balance" and blocks Continue. */
     val insufficientBalance: Boolean get() = limit?.let { amount.isGreaterThan(it) } == true
@@ -545,7 +555,8 @@ class InternalTransferViewModel @Inject constructor(
     private fun stillValid(request: InternalTransferRequest): Boolean {
         val state = _uiState.value
         if (!state.formEditable) return false
-        val limit = state.limit
+        // The bound of the CAPTURED request (Max or typed), not of the live form.
+        val limit = state.limitFor(request.isMax)
         val valid = state.from == request.from &&
             state.to == request.to &&
             state.support == InternalTransferSupport.SUPPORTED &&
