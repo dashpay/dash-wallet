@@ -649,9 +649,40 @@ internal fun storedRateOrNull(currencyCode: String, rate: String): TxStoredRate?
         }
     } catch (e: IllegalArgumentException) {
         return null
+    } catch (e: ArithmeticException) {
+        // Too large for a fiat amount: not a rate.
+        return null
     }
     return if (value > 0L) TxStoredRate(currencyCode, value) else null
 }
+
+/**
+ * [stored] as the rate it means when it went through Platform in the smallest
+ * unit, else [stored] unchanged.
+ *
+ * An older writer stored a rate as the fiat value in its smallest unit and
+ * published that number, so 28.15 went to Platform as 2815000000. Restored, it
+ * is the string "2.815E9": no longer digits only, so [storedRateOrNull] reads
+ * it as 2.8 billion per DASH. Nothing in the string tells the two apart; the
+ * size does. Such a rate is 100,000,000 times the real one, and a real
+ * historical rate has never been anywhere near [SMALLEST_UNIT_RATE_MIN_RATIO]
+ * times the current one ([currentFiatValue], the same currency; DASH has moved
+ * by a few thousand times in its whole history). Above that ratio it is taken
+ * as the smallest-unit value and divided back. Without a current rate for the
+ * currency the rate is returned as it is. Pure.
+ */
+internal fun recoveredFromSmallestUnit(stored: TxStoredRate, currentFiatValue: Long?): TxStoredRate {
+    if (currentFiatValue == null || currentFiatValue <= 0L) return stored
+    if (stored.fiatValue / SMALLEST_UNIT_RATE_MIN_RATIO <= currentFiatValue) return stored
+    val recovered = stored.fiatValue / SMALLEST_UNIT_PER_FIAT
+    return if (recovered > 0L) stored.copy(fiatValue = recovered) else stored
+}
+
+/** A stored rate more than this many times the current one was published in the smallest unit. */
+internal const val SMALLEST_UNIT_RATE_MIN_RATIO = 100_000L
+
+/** Smallest units per unit of fiat (eight decimals), the factor such a rate is off by. */
+internal const val SMALLEST_UNIT_PER_FIAT = 100_000_000L
 
 /**
  * [entry] with the transaction's [stored] historical exchange rate, when there
@@ -698,18 +729,20 @@ internal fun planGroupRateUpdates(
 
 /**
  * The planned [inserts] carrying the memo, service tag and custom icon of
- * [metadataNow], the metadata read again right before the write. A value the
- * metadata does not carry keeps what the plan gave the row. Pure.
+ * [metadataNow]: the presentable metadata of exactly these rows, read again right
+ * before the write. The read returns only transactions that have some, so a row
+ * absent from it has none now, and takes none: a memo cleared since the plan was
+ * made must not come back with the insert. Pure.
  */
 internal fun insertsWithCurrentMetadata(
     inserts: List<TxDisplayCacheEntry>,
     metadataNow: Map<String, PresentableTxMetadata>
 ): List<TxDisplayCacheEntry> = inserts.map { entry ->
-    val meta = metadataNow[entry.rowId] ?: return@map entry
+    val meta = metadataNow[entry.rowId]
     val current = entry.copy(
-        comment = meta.memo,
-        service = meta.service ?: entry.service,
-        customIconId = meta.customIconId?.toString() ?: entry.customIconId
+        comment = meta?.memo ?: "",
+        service = meta?.service,
+        customIconId = meta?.customIconId?.toString()
     )
     if (current == entry) entry else current
 }
@@ -2827,6 +2860,19 @@ class CutoverUiDataService internal constructor(
                         ?.let { row.txId.toString() to it.copy(timestampMs = row.timestamp) }
                 }
                 .toMap()
+                .let { rates ->
+                    // A rate that went through Platform in the smallest unit is
+                    // recognised by its size against the current rate of its
+                    // currency (recoveredFromSmallestUnit). One lookup per currency.
+                    val currentByCode = rates.values.map { it.fiatCode }.distinct().associateWith { code ->
+                        try {
+                            exchangeRatesDao.getRateSync(code)?.fiat?.value
+                        } catch (e: Exception) {
+                            null
+                        }
+                    }
+                    rates.mapValues { (_, rate) -> recoveredFromSmallestUnit(rate, currentByCode[rate.fiatCode]) }
+                }
         },
         clearContactResolutionCaches = { sdkTxContactResolver.clearNegativeCache() },
         txEvents = l1ShadowSyncService.txEvents,
@@ -5380,19 +5426,23 @@ class CutoverUiDataService internal constructor(
      * Give the mixing group rows [groupIds] the stored historical rate of their
      * latest rated transaction ([planGroupRateUpdates]). A grouped transaction has
      * no row of its own and the sync pass skips it, so nothing else carries its
-     * rate; a group the SDK created has none at all. The rows are read and written
-     * under the row-write lock, as a targeted update of the two rate columns.
+     * rate; a group the SDK created has none at all. Everything is read and the two
+     * rate columns written, as a targeted update, under the row-write lock.
      *
      * A snapshot page calls this for the groups it extended. Every group is looked
      * at once per full reconcile walk, when the walk is complete and one group per
      * call, which is how a rate stored later reaches a group.
      */
     private suspend fun reconcileMixingGroupRates(groupIds: Collection<String>) {
-        val members = groupIds.distinct().flatMap { txGroupCacheDao.getGroupEntries(it) }
-        if (members.isEmpty()) return
-        val rates = resolveStoredRates(members.map { it.txId })
-        if (rates.isEmpty()) return
+        // Members, rates and rows are all read under the lock that group extension
+        // and this write take: the per-walk call runs beside the collector, and a
+        // membership read before the lock could pick a "latest" member the
+        // collector has since superseded, then overwrite the newer rate.
         val changed = displayCacheRefreshBus.rowWrites.withLock {
+            val members = groupIds.distinct().flatMap { txGroupCacheDao.getGroupEntries(it) }
+            if (members.isEmpty()) return@withLock 0
+            val rates = resolveStoredRates(members.map { it.txId })
+            if (rates.isEmpty()) return@withLock 0
             val rows = members.map { it.groupId }.distinct().chunked(500)
                 .flatMap { txDisplayCacheDao.getEntriesByIds(it) }
                 .associateBy { it.rowId }
@@ -6206,18 +6256,25 @@ class CutoverUiDataService internal constructor(
                     // metadata read before this pass suspended; a memo saved since
                     // found no row to decorate, and nothing delivers it again. Read
                     // under the lock, an edit either is in this read or finds the row.
+                    // Null when the read fails: the rows then insert as planned. A
+                    // transaction absent from a read that succeeded has no memo,
+                    // service tag or icon now (one cleared since the plan included).
                     val metadataNow = if (insertsAsPlanned.isEmpty()) {
-                        emptyMap()
+                        null
                     } else {
                         try {
                             resolveMetadata(insertsAsPlanned.map { it.rowId })
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
                             log.warn("presentable metadata re-read failed; rows insert as planned", t)
-                            emptyMap()
+                            null
                         }
                     }
-                    val inserts = insertsWithCurrentMetadata(insertsAsPlanned, metadataNow)
+                    val inserts = if (metadataNow == null) {
+                        insertsAsPlanned
+                    } else {
+                        insertsWithCurrentMetadata(insertsAsPlanned, metadataNow)
+                    }
                     insertedCount = inserts.size
                     insertedRowIds = inserts.mapTo(HashSet()) { it.rowId }
                     updatesOfUnchangedRows(plan.updates, existing, current).also { unchanged ->

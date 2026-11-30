@@ -295,7 +295,11 @@ internal data class SeedPlan(val rows: List<TxDisplayCacheEntry>, val membership
  *   members it does not get. Its other members are left for the SDK pass.
  * - Members joining a group that already has members are ordered after them, in
  *   their own order, so no two members of a group share a sort order.
- * - A group row is seeded only with at least one of its memberships.
+ * - The row of every other group is seeded, also when all its members are members
+ *   already: the insert leaves an existing row alone, and a group whose
+ *   memberships were committed without their row (a process death in a version
+ *   that wrote the two tables separately) gets its row back. Without it those
+ *   transactions stay hidden: every SDK pass skips a grouped transaction.
  *
  * Pure.
  */
@@ -314,12 +318,9 @@ internal fun planSeed(
         val base = nextOrderOf.getValue(groupId)
         members.sortedBy { it.sortOrder }.mapIndexed { index, m -> m.copy(sortOrder = base + index) }
     }
-    val seededMemberships = kept.filter { it !in joining } + appended
-    val groupIds = multi.mapTo(HashSet()) { it.groupId }
-    val seededGroupIds = seededMemberships.filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE }
-        .mapTo(HashSet()) { it.groupId }
-    val seededRows = rows.filter { row ->
-        row.rowId !in existingGroupOf && (row.rowId !in groupIds || row.rowId in seededGroupIds)
+    val notJoining = kept.filter {
+        it.wrapperType == TxGroupCacheEntry.TYPE_SINGLE || it.groupId !in nextOrderOf
     }
-    return SeedPlan(seededRows, seededMemberships)
+    val seededRows = rows.filter { row -> row.rowId !in existingGroupOf && row.rowId !in conflicted }
+    return SeedPlan(seededRows, notJoining + appended)
 }

@@ -163,7 +163,10 @@ class TxDisplayCacheRebuildGuardTest {
     }
 
     @Test
-    fun seedOfAGroupWhoseMembersAreAllGroupedAlready_writesNoRowForIt() {
+    fun seedOfAGroupWhoseMembersAreAllMembersAlready_stillSeedsItsRow() {
+        // Memberships committed without their row (a process death in a version
+        // that wrote the two tables separately): the seed must bring the row back.
+        // The insert ignores a row that exists, so an intact group is unaffected.
         val memberships = listOf(seedMember("coinjoin_2026-03-01", "a", 0))
         val plan = planSeed(
             listOf(seedRow("coinjoin_2026-03-01")),
@@ -173,7 +176,7 @@ class TxDisplayCacheRebuildGuardTest {
         )
 
         assertEquals(emptyList<TxGroupCacheEntry>(), plan.memberships)
-        assertEquals(emptyList<String>(), plan.rows.map { it.rowId })
+        assertEquals(listOf("coinjoin_2026-03-01"), plan.rows.map { it.rowId })
     }
 
     @Test

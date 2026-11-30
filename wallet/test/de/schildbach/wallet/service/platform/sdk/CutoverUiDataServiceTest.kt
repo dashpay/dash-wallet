@@ -840,22 +840,45 @@ class CutoverUiDataServiceTest {
 
     @Test
     fun aNewRowTakesTheMetadataAsItIsAtTheWrite() {
-        val planned = cacheEntry(rowId = "aa", title = "Sent").copy(comment = "old memo", service = "ctx")
-        val untouched = cacheEntry(rowId = "bb", title = "Sent").copy(comment = "kept")
+        val edited = cacheEntry(rowId = "aa", title = "Sent").copy(comment = "old memo")
+        val cleared = cacheEntry(rowId = "bb", title = "Sent").copy(comment = "cleared since the plan")
+        val bare = cacheEntry(rowId = "cc", title = "Sent").copy(comment = "")
+        // The read returns only transactions that have metadata: "bb" has none now.
         val now = mapOf(
             "aa" to org.dash.wallet.common.data.PresentableTxMetadata(
                 org.dash.wallet.common.data.TxId.wrap("aa".repeat(32)),
-                memo = "edited while the pass ran"
+                memo = "edited while the pass ran",
+                service = "ctx"
             )
         )
 
-        val result = insertsWithCurrentMetadata(listOf(planned, untouched), now)
+        val result = insertsWithCurrentMetadata(listOf(edited, cleared, bare), now)
 
-        // The memo saved after the plan was made is on the row; a service tag the
-        // metadata does not carry keeps the planned one.
         assertEquals("edited while the pass ran", result[0].comment)
         assertEquals("ctx", result[0].service)
-        assertSame(untouched, result[1])
+        // A memo cleared after the plan was made does not come back with the insert.
+        assertEquals("", result[1].comment)
+        assertSame(bare, result[2])
+    }
+
+    @Test
+    fun aRateRestoredFromPlatformInTheSmallestUnitIsRecovered() {
+        val current = 2_815_000_000L // 28.15 per DASH now
+        // 28.15 published as 2815000000 and restored as "2.815E9".
+        val laundered = storedRateOrNull("USD", "2.815E9")!!
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), recoveredFromSmallestUnit(laundered, current))
+        // Real historical rates, from the lowest to the highest DASH has traded at.
+        for (real in listOf("0.25", "28.15", "1500.0")) {
+            val rate = storedRateOrNull("USD", real)!!
+            assertSame(rate, recoveredFromSmallestUnit(rate, current))
+        }
+        // The smallest-unit form of even the lowest rate is still far over the ratio.
+        val lowLaundered = storedRateOrNull("USD", "2.5E7")!!
+        assertEquals(TxStoredRate("USD", 25_000_000L), recoveredFromSmallestUnit(lowLaundered, current))
+        // No current rate for the currency: nothing to judge by.
+        assertSame(laundered, recoveredFromSmallestUnit(laundered, null))
+        // Too large for a fiat amount: not a rate.
+        assertNull(storedRateOrNull("IRR", "1.68E15"))
     }
 
     @Test
