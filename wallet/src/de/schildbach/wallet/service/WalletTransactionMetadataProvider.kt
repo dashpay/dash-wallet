@@ -82,6 +82,19 @@ class WalletTransactionMetadataProvider @Inject constructor(
 ) : TransactionMetadataProvider {
     companion object {
         private val log = LoggerFactory.getLogger(WalletTransactionMetadataProvider::class.java)
+
+        /**
+         * Serializes every read-then-write of a `transaction_metadata` row
+         * ([updateAndInsertIfNotExist], [syncTransaction], the insert in
+         * [getTransactionMetadata]). Several writers read a row, suspend, then write
+         * the whole row back ([syncPlatformMetadata], [markGiftCardTransaction]); one
+         * interleaved with a targeted write of another column erased that column.
+         * One for the process, not per instance: this class is injected unscoped,
+         * so Platform sync, the rate copy and the UI each hold their own instance
+         * over the same table. Not reentrant: nothing run under it may call back
+         * into a locking method.
+         */
+        private val rowWrites = Mutex()
     }
 
     /**
@@ -96,16 +109,6 @@ class WalletTransactionMetadataProvider @Inject constructor(
     ) : AbstractCoroutineContextElement(Key) {
         companion object Key : CoroutineContext.Key<PreparedSdkRows>
     }
-
-    /**
-     * Serializes every read-then-write of a `transaction_metadata` row in this
-     * class ([updateAndInsertIfNotExist], [syncTransaction], the insert in
-     * [getTransactionMetadata]). Several writers read a row, suspend, then write
-     * the whole row back ([syncPlatformMetadata], [markGiftCardTransaction]); one
-     * interleaved with a targeted write of another column erased that column.
-     * Not reentrant: nothing run under it may call back into a locking method.
-     */
-    private val rowWrites = Mutex()
 
     private val syncScope = CoroutineScope(
         Executors.newFixedThreadPool(5).asCoroutineDispatcher()
