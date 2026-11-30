@@ -215,6 +215,34 @@ class ShieldedCardDisplayTest {
         )
     }
 
+    /**
+     * thepastaclaw (B2): after a restart mid-reconcile the runtime can reach READY while
+     * still reconciling; the display balance is then pending (null) and the card must show
+     * "Syncing…", not the live zero, until the reconciliation settles.
+     */
+    @Test
+    fun `a pending display balance shows the placeholder even while READY`() {
+        for (context in listOf(true, false)) {
+            assertEquals(
+                ShieldedCardDisplay.SYNCING,
+                mapShieldedCardDisplay(
+                    ShieldedSyncStatus.READY, hasShieldedContext = context,
+                    cachedBalance = null, balanceUnreadable = false, spendReconciling = true,
+                    displayPending = true
+                )
+            )
+        }
+        // Autohide still outranks it.
+        assertEquals(
+            ShieldedCardDisplay.HIDDEN,
+            mapShieldedCardDisplay(
+                ShieldedSyncStatus.READY, hasShieldedContext = true,
+                cachedBalance = null, balanceUnreadable = false, spendReconciling = true,
+                hideBalance = true, displayPending = true
+            )
+        )
+    }
+
     @Test
     fun `not reconciling - identity-free wallet with no cache still shows the live zero`() {
         for (status in listOf(ShieldedSyncStatus.NOT_READY, ShieldedSyncStatus.SYNCING)) {

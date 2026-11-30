@@ -616,9 +616,11 @@ class MainViewModel @Inject constructor(
         // unset may authorize a zero; an unreadable one is unknown.
         enabledFlag = dashPayConfig.observePreservingErrors(DashPayConfig.USE_KOTLIN_SDK_SHIELDED)
             .map { Constants.SUPPORTS_PLATFORM && it == true },
-        // The display form: a spend's transient zero is held, not shown.
-        live = { shieldedBalanceService.observeDisplayedShieldedBalance() },
+        // The RAW store, not the display hold: Home adds it to live Core, so a
+        // held pre-spend amount could double count (see [homeShieldedBalance]).
+        live = { shieldedBalanceService.observeShieldedBalance() },
         status = { shieldedBalanceService.shieldedSyncStatus },
+        reconciling = { shieldedBalanceService.shieldedSpendReconciling },
         onError = { e, attempt -> log.error("home shielded balance flow error (attempt {})", attempt, e) }
     )
 
@@ -1034,6 +1036,7 @@ internal fun homeShieldedBalanceFlow(
     enabledFlag: Flow<Boolean>,
     live: () -> Flow<Dash>,
     status: () -> Flow<ShieldedSyncStatus>,
+    reconciling: () -> Flow<Boolean>,
     onError: (Throwable, Long) -> Unit,
     retryDelayMs: (Long) -> Long = ::readRetryDelayMs
 ): Flow<Dash?> = enabledFlag
@@ -1042,8 +1045,8 @@ internal fun homeShieldedBalanceFlow(
         if (!enabled) {
             flowOf(Dash.ZERO)
         } else {
-            combine(live(), status()) { balance, syncStatus ->
-                homeShieldedBalance(syncStatus, balance)
+            combine(live(), status(), reconciling()) { balance, syncStatus, spendReconciling ->
+                homeShieldedBalance(syncStatus, balance, spendReconciling)
             }
         }
     }
@@ -1063,12 +1066,14 @@ internal fun homeShieldedBalanceFlow(
  * The persisted last-known balance is deliberately NOT used here: it is one
  * install-wide value that can't be proven to belong to the loaded wallet.
  *
- * [live] is the service's DISPLAY balance
- * (`ShieldedBalanceService.observeDisplayedShieldedBalance`): after a local
- * shielded spend it keeps the last balance through the transient zero the
- * note store can read mid-spend (the iOS hold rule) and shows nonzero
- * intermediate readings at once, so the header no longer goes pending for
- * the whole reconciliation.
+ * While a local shielded spend is reconciling ([spendReconciling]) the amount
+ * is unknown too, even while READY (READY persists through later passes, so
+ * it does not mean the spend has settled). The header ADDS this amount to the
+ * live Core balance: after a Shielded → own-Core withdrawal Core can see the
+ * payout before the note store reflects the debit, so any pre-spend figure —
+ * the raw store's or the More card's held display value — would count the
+ * same funds twice. [live] is therefore the raw store
+ * (`observeShieldedBalance`), never the display hold.
  *
  * Platform identity is deliberately NOT consulted: with the shielded flag
  * on, `SdkWalletBinder` binds identity-free wallets too (fund → shield →
@@ -1078,8 +1083,9 @@ internal fun homeShieldedBalanceFlow(
  */
 internal fun homeShieldedBalance(
     status: ShieldedSyncStatus,
-    live: Dash
-): Dash? = if (status == ShieldedSyncStatus.READY) live else null
+    live: Dash,
+    spendReconciling: Boolean
+): Dash? = if (status == ShieldedSyncStatus.READY && !spendReconciling) live else null
 
 /**
  * Pick the DISPLAY form of the requested username, pure and host-testable.

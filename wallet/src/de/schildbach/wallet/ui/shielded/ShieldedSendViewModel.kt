@@ -22,12 +22,14 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
+import de.schildbach.wallet.service.platform.sdk.sendableShieldedBalance
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.launchIn
@@ -64,6 +66,13 @@ data class ShieldedSendUIState(
     val fiatCode: String = "USD",
     val rate: Fiat? = null,
     val shieldedBalance: Dash = Dash.ZERO,
+    /**
+     * What Max may fill in: [shieldedBalance] only while READY and no shielded
+     * spend is reconciling ([sendableShieldedBalance], the External Send rule);
+     * null (unknown, Max does nothing) otherwise — mid-reconciliation the store
+     * can still count a spend's reserved inputs.
+     */
+    val sendableBalance: Dash? = null,
     val ready: Boolean = false,
     val readyCheckDone: Boolean = false,
     val showConfirm: Boolean = false,
@@ -142,6 +151,14 @@ class ShieldedSendViewModel @Inject constructor(
             .onEach { _uiState.value = _uiState.value.copy(shieldedBalance = it) }
             .launchIn(viewModelScope)
 
+        combine(
+            shieldedBalanceService.observeShieldedBalance(),
+            shieldedBalanceService.shieldedSyncStatus,
+            shieldedBalanceService.shieldedSpendReconciling
+        ) { balance, status, reconciling -> sendableShieldedBalance(balance, status, reconciling) }
+            .onEach { _uiState.value = _uiState.value.copy(sendableBalance = it) }
+            .launchIn(viewModelScope)
+
         walletUIConfig.observe(WalletUIConfig.SELECTED_CURRENCY)
             .filterNotNull()
             .onEach { code -> _uiState.value = _uiState.value.copy(fiatCode = code) }
@@ -184,10 +201,12 @@ class ShieldedSendViewModel @Inject constructor(
 
     fun onMaxClick() {
         val state = _uiState.value
+        // Unknown while not READY or while a spend reconciles: never fill in a figure that may be stale.
+        val max = state.sendableBalance ?: return
         val text = if (state.dashMode) {
-            state.shieldedBalance.toKeypadString()
+            max.toKeypadString()
         } else {
-            state.shieldedBalance.toFiatAt(state.rate)?.toPlainString() ?: return
+            max.toFiatAt(state.rate)?.toPlainString() ?: return
         }
         _uiState.value = state.copy(amountText = text, submitState = ShieldedSubmitState.Idle)
     }

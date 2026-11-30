@@ -29,6 +29,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -37,6 +38,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -48,6 +50,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -504,6 +507,13 @@ internal sealed class ShieldedDisplayState {
 
     /** The note store can't be read: consumers fail closed. */
     object Unreadable : ShieldedDisplayState()
+
+    /**
+     * A local spend is reconciling and this runtime has no in-process baseline (a
+     * reconciliation restored from the durable marker after a restart, or nothing
+     * published yet): the store reading is not trusted, so consumers show "Syncing…".
+     */
+    object Pending : ShieldedDisplayState()
 }
 
 /** What the display-hold state machine does with one reading (see [decideShieldedDisplay]). */
@@ -515,7 +525,10 @@ internal enum class ShieldedDisplayDecision {
     START_HOLD,
 
     /** Keep showing the held balance. */
-    KEEP_HOLDING
+    KEEP_HOLDING,
+
+    /** Show nothing yet ([ShieldedDisplayState.Pending]); the reading does not become the baseline. */
+    PENDING
 }
 
 /**
@@ -539,9 +552,13 @@ internal enum class ShieldedDisplayDecision {
  * - Holding: release (publish the reading) as soon as the store reads above
  *   zero, the reconciliation settles, or the bounded window has ended
  *   ([holdWindowEnded]) — a genuine spend of everything must end at zero.
- *
- * With no published balance yet ([lastPublished] null, e.g. a new process)
- * nothing is held.
+ * - Not holding, [reconciling], and no in-process baseline ([lastPublished]
+ *   null: a reconciliation restored from the durable marker after a restart,
+ *   or one that began before this runtime published anything): PENDING. The
+ *   store can still count the spend's reserved inputs or read an intermediate
+ *   balance, and there is no earlier figure that is known to be right, so
+ *   nothing is shown (and nothing becomes the baseline) until the
+ *   reconciliation settles.
  */
 internal fun decideShieldedDisplay(
     storeReading: Dash,
@@ -555,6 +572,7 @@ internal fun decideShieldedDisplay(
     } else {
         ShieldedDisplayDecision.KEEP_HOLDING
     }
+    reconciling && lastPublished == null -> ShieldedDisplayDecision.PENDING
     reconciling && storeReading.isZero && lastPublished != null && lastPublished.isPositive ->
         ShieldedDisplayDecision.START_HOLD
     else -> ShieldedDisplayDecision.PUBLISH
@@ -1508,10 +1526,10 @@ class ShieldedBalanceServiceImpl internal constructor(
     private val foreground: () -> StateFlow<Boolean> = { AppForegroundMonitor.isForeground },
     /** [ShieldedSyncFreshnessPolicy.WATCHDOG_INTERVAL_MS]; injectable so a test need not wait 15 s. */
     private val watchdogIntervalMs: Long = ShieldedSyncFreshnessPolicy.WATCHDOG_INTERVAL_MS,
-    /** The display hold's forced-pass delays ([DISPLAY_HOLD_KICK_DELAYS_MS]); injectable for tests. */
-    private val displayHoldKickDelaysMs: List<Long> = DISPLAY_HOLD_KICK_DELAYS_MS,
-    /** The display hold's final grace ([DISPLAY_HOLD_GRACE_MS]); injectable for tests. */
-    private val displayHoldGraceMs: Long = DISPLAY_HOLD_GRACE_MS,
+    /** The display hold's fixed window ([DISPLAY_HOLD_WINDOW_MS]); injectable for tests. */
+    private val displayHoldWindowMs: Long = DISPLAY_HOLD_WINDOW_MS,
+    /** The display collector's retry delay after a store read error; injectable for tests. */
+    private val displayReadRetryDelayMs: (Long) -> Long = ::readRetryDelayMs,
     /**
      * A shielded write that moves credits to or from a Platform address was submitted (or may
      * have been): prod wires [PlatformAddressSyncService.schedulePlatformResync]. No-op default.
@@ -1649,7 +1667,7 @@ class ShieldedBalanceServiceImpl internal constructor(
 
     /**
      * What [observeDisplayedShieldedBalance] shows, published only by this
-     * runtime's [startDisplayHold] collector; null while no collector runs (not
+     * runtime's [runDisplayHold] collector; null while no collector runs (not
      * ready, torn down, or no [sweepScope]), when the raw store passes through.
      */
     private val _displayState = MutableStateFlow<ShieldedDisplayState?>(null)
@@ -1678,9 +1696,6 @@ class ShieldedBalanceServiceImpl internal constructor(
      */
     private var sweepJob: Job? = null
 
-    /** The display-hold collector ([startDisplayHold]); written and cancelled only under [readyMonitor]. */
-    private var displayJob: Job? = null
-
     /** The foreground freshness watchdog ([startFreshnessWatchdog]); written and cancelled only under [readyMonitor]. */
     private var freshnessJob: Job? = null
 
@@ -1694,6 +1709,14 @@ class ShieldedBalanceServiceImpl internal constructor(
 
     /** A watchdog-forced pass is running ([ShieldedSyncFreshnessPolicy]'s refreshInFlight). */
     private val freshnessRefreshInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * Forced passes ([forcedShieldedSync]) that were admitted for a published runtime and
+     * whose `syncShieldedNow()` has not returned yet. Incremented only under [readyMonitor]
+     * while that runtime is current, so once [tearDownReadyState] has run the count can only
+     * fall; [stopNativeLoop] waits for it before the native stop.
+     */
+    private val forcedSyncsInFlight = MutableStateFlow(0)
 
     override suspend fun lastKnownShieldedBalance(): Dash? = try {
         dashPayConfig.getLastShieldedBalanceDuffs()?.let { Dash(it) }
@@ -1758,10 +1781,9 @@ class ShieldedBalanceServiceImpl internal constructor(
         // last-known amount survives process death and the More card can
         // render it instantly on the next open (see [startBalancePersistence]).
         startBalancePersistence()
-        // Keep the balance visible through a spend's transient zero (the
-        // iOS hold rule), and force a pass when the last full scan is old
-        // while the app is visible (the iOS freshness watchdog).
-        startDisplayHold()
+        // Force a pass when the last full scan is old while the app is
+        // visible (the iOS freshness watchdog). The display hold (the iOS
+        // hold rule) starts inside the status poller, after its restore.
         startFreshnessWatchdog()
         return true
     }
@@ -2157,6 +2179,7 @@ class ShieldedBalanceServiceImpl internal constructor(
      * before starting a loop ([retryFailedNativeStopLocked]). Callers hold [lock].
      */
     private suspend fun stopNativeLoop() {
+        awaitForcedSyncsReturned()
         val owner = loopOwnerGeneration.get()
         val stopped = withContext(NonCancellable) {
             runCatching { source.stopShieldedSync() }
@@ -2164,6 +2187,65 @@ class ShieldedBalanceServiceImpl internal constructor(
                 .isSuccess
         }
         if (stopped) loopOwnerGeneration.compareAndSet(owner, NO_GENERATION)
+    }
+
+    /**
+     * Before a native stop: wait (non-cancellably, at most [stopLockTimeoutMs]) until every
+     * admitted forced pass ([forcedShieldedSync]) has returned from the SDK.
+     *
+     * The SDK's stop quiesces only passes that already hold its pass slot. A forced
+     * `syncShieldedNow()` reaches the slot on a runtime worker it was dispatched to
+     * (`platform_wallet_manager_shielded_sync_sync_now` → `block_on_worker` → `sync_now`,
+     * which takes its cancellation token and the slot there), so a stop that lands between
+     * the dispatch and the slot sees no pass, reopens admission and returns; the queued
+     * worker then runs a whole pass on the still-open manager after the stop. Cancelling the
+     * Kotlin job cannot reach a call already inside JNI (its `withContext(Dispatchers.IO)`
+     * completes only when the native call returns). Every caller has taken this runtime's
+     * ready latch down first (or none is published), so no new forced pass is admitted while
+     * this waits; once the count is zero every dispatched request has either run and returned
+     * or bailed, and the stop below cannot be overtaken by one.
+     *
+     * On timeout the stop runs anyway: a call still in flight after the bound is, in the
+     * SDK, almost always a pass that already holds the slot (a full scan takes tens of
+     * seconds), which that stop's quiesce cancels and drains — waiting longer would only
+     * keep it running.
+     */
+    private suspend fun awaitForcedSyncsReturned() = withContext(NonCancellable) {
+        if (forcedSyncsInFlight.value == 0) return@withContext
+        val returned = withTimeoutOrNull(stopLockTimeoutMs) { forcedSyncsInFlight.first { it == 0 } } != null
+        if (!returned) {
+            log.warn(
+                "shielded stop: a forced pass is still inside the SDK after {}s; stopping the loop anyway",
+                stopLockTimeoutMs / 1000
+            )
+        }
+    }
+
+    /**
+     * The single entry for every forced pass (settlement kicks, the post-spend immediate
+     * sync, the freshness watchdog): calls `syncShieldedNow()` only while the runtime it
+     * belongs to is still the published one — [sessionGeneration], or any published runtime
+     * when null — and registers the call in [forcedSyncsInFlight] under [readyMonitor], so
+     * [stopNativeLoop] can wait for it (see [awaitForcedSyncsReturned]). Returns false, with
+     * nothing called, when that runtime is gone. Failures propagate to the caller.
+     */
+    private suspend fun forcedShieldedSync(sessionGeneration: Int?): Boolean {
+        val admitted = synchronized(readyMonitor) {
+            val current = if (sessionGeneration == null) {
+                readyWalletIdHex.value != null && readyGeneration.get() != NO_GENERATION
+            } else {
+                isCurrentSessionLocked(sessionGeneration)
+            }
+            if (current) forcedSyncsInFlight.update { it + 1 }
+            current
+        }
+        if (!admitted) return false
+        try {
+            source.syncShieldedNow()
+        } finally {
+            forcedSyncsInFlight.update { it - 1 }
+        }
+        return true
     }
 
     /**
@@ -2216,8 +2298,6 @@ class ShieldedBalanceServiceImpl internal constructor(
         settlementKickJob = null
         // The display hold and the watchdog belong to this runtime: no held
         // value or forced pass survives it (a wipe reaches here through stop()).
-        displayJob?.cancel()
-        displayJob = null
         freshnessJob?.cancel()
         freshnessJob = null
         lastFullScanAtMs = null
@@ -2278,6 +2358,10 @@ class ShieldedBalanceServiceImpl internal constructor(
                 // reconciliation; restartReconciliation keeps the earlier since.
                 reconcileMutex.withLock { restartReconciliation(pendingSinceMs) }
             }
+            // The display hold starts only now, so its first reading is judged
+            // with the restored flag: a pre-restore reading must never become
+            // its baseline (a restored reconciliation shows "Syncing…").
+            val displayJob = launch { runDisplayHold(sessionGeneration) }
             // Settlement is driven by the SDK's per-pass RESULTS, not by polling
             // the in-flight flag: a polled busy→idle edge cannot tell a failed
             // pass from a successful one, and misses a pass that runs entirely
@@ -2318,6 +2402,7 @@ class ShieldedBalanceServiceImpl internal constructor(
                 delay(SYNC_STATUS_POLL_INTERVAL_MS)
             }
             settlementJob.cancel()
+            displayJob.cancel()
         }
     }
 
@@ -2524,20 +2609,21 @@ class ShieldedBalanceServiceImpl internal constructor(
 
     /**
      * The display form of [observeShieldedBalance] — see the interface. While
-     * this runtime's [startDisplayHold] collector runs it is that collector's
-     * published value (held or live); otherwise the raw store passes through
-     * (not ready: the `Dash.ZERO` placeholder consumers already gate on
-     * [shieldedSyncStatus]; no [sweepScope]: no hold). An unreadable store
-     * fails the flow, so consumers' retry paths show their fail-closed
-     * placeholder instead of the last value.
+     * this runtime's [runDisplayHold] collector runs it is that collector's
+     * published value (held, live, or null while pending); otherwise the raw
+     * store passes through (not ready: the `Dash.ZERO` placeholder consumers
+     * already gate on [shieldedSyncStatus]; no [sweepScope]: no hold). An
+     * unreadable store fails the flow, so consumers' retry paths show their
+     * fail-closed placeholder instead of the last value.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
-    override fun observeDisplayedShieldedBalance(): Flow<Dash> =
+    override fun observeDisplayedShieldedBalance(): Flow<Dash?> =
         _displayState.flatMapLatest { state ->
             when (state) {
                 null -> observeShieldedBalance()
                 is ShieldedDisplayState.Shown -> flowOf(state.balance)
-                ShieldedDisplayState.Unreadable -> flow<Dash> {
+                ShieldedDisplayState.Pending -> flowOf(null)
+                ShieldedDisplayState.Unreadable -> flow<Dash?> {
                     throw java.io.IOException("the shielded note store is unreadable")
                 }
             }
@@ -2559,126 +2645,106 @@ class ShieldedBalanceServiceImpl internal constructor(
     }
 
     /**
-     * Run the display hold ([decideShieldedDisplay]) for the runtime just
-     * published, so a spend's transient zero does not blank a funded balance
-     * and a reconciliation no longer shows "Syncing…" for up to a minute.
-     * Idempotent (a live collector is reused) and scoped to [sweepScope]; with
-     * no scope (host tests) nothing starts and the raw store is displayed.
-     * Caller holds [readyMonitor] with this runtime published.
+     * Run the display hold ([decideShieldedDisplay]) for the runtime of
+     * [sessionGeneration], so a spend's transient zero does not blank a funded
+     * balance and a reconciliation no longer shows "Syncing…" for up to a minute.
+     * Launched by this session's [startSyncStatusPolling] job AFTER it restored a
+     * pending reconciliation from the durable marker, so the first reading is
+     * judged with the restored flag (a pre-restore reading must not become the
+     * baseline); cancelled with that job ([tearDownReadyState]).
      *
      * The hold state (last published value, hold ticket, window job) is local to
      * this collector — per runtime, in-memory only, never persisted ([startBalancePersistence]
-     * stays gated on [_spendReconciling]); [tearDownReadyState] cancels it and
-     * clears what it published. A new process has no published value, so it never
-     * holds: with a pending reconcile marker the cache is already dropped and the
-     * surfaces stay fail-closed until READY.
+     * stays gated on [_spendReconciling]); [tearDownReadyState] clears what it
+     * published. A restored reconciliation has no in-process baseline, so it
+     * publishes [ShieldedDisplayState.Pending] until it settles.
      *
-     * The bounded window mirrors iOS `scheduleShieldedBalanceReconciliation`:
-     * forced passes after [displayHoldKickDelaysMs] (4 s, 12 s, 24 s apart), a
-     * short grace, then whatever the store reads is published — a genuine spend
-     * of everything ends at zero. Its clock starts once no local spend is in
-     * flight: iOS only ever sees the zero after the spend returned, and passes
-     * forced during the ~30 s proof would only compete with it.
+     * The hold is purely local display state with a fixed deadline
+     * ([runDisplayHoldWindow]): it forces no passes, so whether a hold started
+     * (that is, whether the balance read zero) never changes what the wallet
+     * asks the network. Post-spend passes come from the balance-independent
+     * settlement driver ([startSettlementKicks]) and [requestImmediateShieldedSync].
+     *
+     * A read error publishes [ShieldedDisplayState.Unreadable] (no held or old
+     * value stands in for an unreadable store) but keeps the active hold's
+     * baseline, ticket and ORIGINAL deadline: a recovery before the deadline that
+     * still reads zero shows the held value again, a positive reading publishes,
+     * and the deadline still ends the hold.
      */
-    private fun startDisplayHold() {
-        val scope = sweepScope ?: return
-        if (displayJob?.isActive == true) return
-        val sessionGeneration = readyGeneration.get()
-        displayJob = scope.launch {
-            // Tickets of holds whose window ended; a combine input so the end re-evaluates.
-            val windowEnded = MutableStateFlow(0L)
-            var tickets = 0L
-            var holdTicket = 0L
-            var holdWindow: Job? = null
-            var lastPublished: Dash? = null
+    private suspend fun runDisplayHold(sessionGeneration: Int) = coroutineScope {
+        // Tickets of holds whose window ended; a combine input so the end re-evaluates.
+        val windowEnded = MutableStateFlow(0L)
+        var tickets = 0L
+        var holdTicket = 0L
+        var holdWindow: Job? = null
+        var lastPublished: Dash? = null
 
-            fun publish(state: ShieldedDisplayState, held: Boolean): Boolean = synchronized(readyMonitor) {
-                if (!isCurrentSessionLocked(sessionGeneration)) return@synchronized false
-                _displayState.value = state
-                _shieldedBalanceHeld.value = held
-                true
-            }
+        fun publish(state: ShieldedDisplayState, held: Boolean): Boolean = synchronized(readyMonitor) {
+            if (!isCurrentSessionLocked(sessionGeneration)) return@synchronized false
+            _displayState.value = state
+            _shieldedBalanceHeld.value = held
+            true
+        }
 
-            fun endHold() {
-                holdWindow?.cancel()
-                holdWindow = null
-                holdTicket = 0L
-            }
+        fun endHold() {
+            holdWindow?.cancel()
+            holdWindow = null
+            holdTicket = 0L
+        }
 
-            combine(observeShieldedBalance(), _spendReconciling, windowEnded) { reading, reconciling, ended ->
-                Triple(reading, reconciling, ended)
-            }.retryWhen { e, attempt ->
-                if (e is CancellationException) return@retryWhen false
-                log.warn("shielded display balance unreadable; retrying ({})", safeErrorSummary(e))
-                // Fail closed: no held or old value stands in for an unreadable store.
-                endHold()
-                lastPublished = null
-                if (!publish(ShieldedDisplayState.Unreadable, held = false)) return@retryWhen false
-                delay(readRetryDelayMs(attempt))
-                true
-            }.collect { (reading, reconciling, ended) ->
-                val holding = holdTicket != 0L
-                when (
-                    decideShieldedDisplay(
-                        storeReading = reading,
-                        reconciling = reconciling,
-                        lastPublished = lastPublished,
-                        holding = holding,
-                        holdWindowEnded = holding && ended == holdTicket
-                    )
-                ) {
-                    ShieldedDisplayDecision.KEEP_HOLDING -> Unit
-                    ShieldedDisplayDecision.START_HOLD -> {
-                        val held = lastPublished ?: return@collect
-                        val ticket = ++tickets
-                        if (!publish(ShieldedDisplayState.Shown(held), held = true)) return@collect
-                        log.info("holding the shielded balance through a transient post-spend zero")
-                        holdTicket = ticket
-                        holdWindow = launch { runDisplayHoldWindow(sessionGeneration, ticket, windowEnded) }
-                    }
-                    ShieldedDisplayDecision.PUBLISH -> {
-                        if (holding) endHold()
-                        if (publish(ShieldedDisplayState.Shown(reading), held = false)) lastPublished = reading
-                    }
+        combine(observeShieldedBalance(), _spendReconciling, windowEnded) { reading, reconciling, ended ->
+            Triple(reading, reconciling, ended)
+        }.retryWhen { e, attempt ->
+            if (e is CancellationException) return@retryWhen false
+            log.warn("shielded display balance unreadable; retrying ({})", safeErrorSummary(e))
+            // Fail closed while unreadable; the hold itself (baseline, ticket, deadline) stays.
+            if (!publish(ShieldedDisplayState.Unreadable, held = false)) return@retryWhen false
+            delay(displayReadRetryDelayMs(attempt))
+            true
+        }.catch { e ->
+            // Not retried: this runtime is gone (or the collector is cancelled); end quietly.
+            if (e is CancellationException) throw e
+        }.collect { (reading, reconciling, ended) ->
+            val holding = holdTicket != 0L
+            when (
+                decideShieldedDisplay(
+                    storeReading = reading,
+                    reconciling = reconciling,
+                    lastPublished = lastPublished,
+                    holding = holding,
+                    holdWindowEnded = holding && ended == holdTicket
+                )
+            ) {
+                // Republished, so a recovery from an unreadable store shows the held value again.
+                ShieldedDisplayDecision.KEEP_HOLDING ->
+                    lastPublished?.let { publish(ShieldedDisplayState.Shown(it), held = true) }
+                ShieldedDisplayDecision.PENDING -> publish(ShieldedDisplayState.Pending, held = false)
+                ShieldedDisplayDecision.START_HOLD -> {
+                    val held = lastPublished ?: return@collect
+                    val ticket = ++tickets
+                    if (!publish(ShieldedDisplayState.Shown(held), held = true)) return@collect
+                    log.info("holding the shielded balance through a transient post-spend zero")
+                    holdTicket = ticket
+                    holdWindow = launch { runDisplayHoldWindow(ticket, windowEnded) }
+                }
+                ShieldedDisplayDecision.PUBLISH -> {
+                    if (holding) endHold()
+                    if (publish(ShieldedDisplayState.Shown(reading), held = false)) lastPublished = reading
                 }
             }
         }
     }
 
     /**
-     * The bounded window of one display hold (see [startDisplayHold]), run in the hold's own
-     * job ([this]); ends by publishing [ticket]. The end is a fixed deadline, the sum of
-     * [displayHoldKickDelaysMs] and [displayHoldGraceMs] from the window start (after the
-     * in-flight wait): the forced passes are launched as children at their offsets and never
-     * awaited, so a slow or stalled `syncShieldedNow()` cannot stretch the hold. At most one
-     * forced pass is in flight; a kick whose predecessor still runs is skipped. Cancelling the
-     * hold's job (release, teardown) cancels a running kick too.
+     * The bounded window of one display hold (see [runDisplayHold]), run in the hold's own
+     * job; ends by publishing [ticket]. A fixed deadline, [displayHoldWindowMs] after no local
+     * spend is in flight (iOS only ever sees the zero after the spend returned): nothing in it
+     * forces a pass or waits on the network. Cancelling the hold's job (release, teardown)
+     * ends it without publishing.
      */
-    private suspend fun CoroutineScope.runDisplayHoldWindow(
-        sessionGeneration: Int,
-        ticket: Long,
-        windowEnded: MutableStateFlow<Long>
-    ) {
+    private suspend fun runDisplayHoldWindow(ticket: Long, windowEnded: MutableStateFlow<Long>) {
         _localSpendInFlight.first { !it }
-        var kick: Job? = null
-        for (delayMs in displayHoldKickDelaysMs) {
-            delay(delayMs)
-            if (!synchronized(readyMonitor) { isCurrentSessionLocked(sessionGeneration) }) return
-            if (kick?.isActive == true) {
-                log.info("display-hold forced pass skipped: the previous one is still running")
-                continue
-            }
-            kick = launch {
-                try {
-                    source.syncShieldedNow()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    log.warn("display-hold shielded sync failed ({})", safeErrorSummary(e))
-                }
-            }
-        }
-        delay(displayHoldGraceMs)
+        delay(displayHoldWindowMs)
         log.info("shielded display hold window ended; publishing the store reading")
         windowEnded.value = ticket
     }
@@ -2732,7 +2798,7 @@ class ShieldedBalanceServiceImpl internal constructor(
         if (!stale || !freshnessRefreshInFlight.compareAndSet(false, true)) return
         try {
             log.info("shielded balance is stale ({}); forcing a pass", if (onForeground) "foreground" else "watchdog")
-            source.syncShieldedNow()
+            forcedShieldedSync(sessionGeneration)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -4056,17 +4122,22 @@ class ShieldedBalanceServiceImpl internal constructor(
         settlementKickJob?.cancel()
         settlementKickJob = null
         if (readyWalletIdHex.value == null) return
+        val sessionGeneration = readyGeneration.get()
         settlementKickJob = scope.launch {
             var completed = 0
             var failures = 0
             while (completed < SETTLEMENT_EVIDENCE_PASSES) {
                 if (reconcileMutex.withLock { reconcileGeneration } != generation) return@launch
-                val ok = runCatching { source.syncShieldedNow() }
-                    .onFailure {
-                        if (it is CancellationException) throw it
-                        log.warn("post-spend evidence pass failed; retrying", it)
-                    }
-                    .isSuccess
+                val ok = try {
+                    // Not admitted: this runtime is gone, and the next bring-up restarts the driver.
+                    if (!forcedShieldedSync(sessionGeneration)) return@launch
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("post-spend evidence pass failed; retrying ({})", safeErrorSummary(e))
+                    false
+                }
                 if (ok) {
                     completed++
                 } else {
@@ -4141,7 +4212,8 @@ class ShieldedBalanceServiceImpl internal constructor(
 
     private suspend fun kickImmediateShieldedSync() {
         try {
-            source.syncShieldedNow()
+            // No runtime published (stopped meanwhile): nothing to refresh; the next bring-up's loop does.
+            forcedShieldedSync(sessionGeneration = null)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("post-op immediate shielded sync failed; the 60s loop will catch up", t)
@@ -4215,14 +4287,12 @@ class ShieldedBalanceServiceImpl internal constructor(
 
 
         /**
-         * The display hold's forced passes: slept in turn before each one, so at
-         * +4 s, +16 s and +40 s — iOS `scheduleShieldedBalanceReconciliation`'s
-         * 4/12/24 s sleeps, covering Platform's usual indexing window.
+         * How long a display hold lasts at most, from the moment no local spend is in
+         * flight: the span of iOS `scheduleShieldedBalanceReconciliation` (its 4/12/24 s
+         * sleeps plus one 0.5 s delivery turn), covering Platform's usual indexing window.
+         * The hold forces no passes of its own (see [runDisplayHold]).
          */
-        internal val DISPLAY_HOLD_KICK_DELAYS_MS = listOf(4_000L, 12_000L, 24_000L)
-
-        /** The display hold's last grace after its final forced pass (iOS: one delivery turn, 0.5 s). */
-        internal const val DISPLAY_HOLD_GRACE_MS = 500L
+        internal const val DISPLAY_HOLD_WINDOW_MS = 40_500L
 
         /** Forced passes after a spend, so settlement evidence arrives promptly. */
         internal const val SETTLEMENT_EVIDENCE_PASSES = 2

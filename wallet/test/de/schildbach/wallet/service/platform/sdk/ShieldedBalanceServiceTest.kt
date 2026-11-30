@@ -5596,11 +5596,11 @@ class ShieldedBalanceServiceTest {
         source: FakeSource,
         cfg: DashPayConfig,
         sweepScope: CoroutineScope,
-        kickDelaysMs: List<Long> = listOf(60_000L),
-        graceMs: Long = 0L,
+        windowMs: Long = 60_000L,
         foreground: MutableStateFlow<Boolean> = MutableStateFlow(false),
         elapsedRealtime: () -> Long = { 0L },
-        watchdogIntervalMs: Long = 60_000L
+        watchdogIntervalMs: Long = 60_000L,
+        stopLockTimeoutMs: Long = ShieldedBalanceServiceImpl.STOP_LOCK_TIMEOUT_MS
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = cfg,
@@ -5611,8 +5611,9 @@ class ShieldedBalanceServiceTest {
         elapsedRealtime = elapsedRealtime,
         foreground = { foreground },
         watchdogIntervalMs = watchdogIntervalMs,
-        displayHoldKickDelaysMs = kickDelaysMs,
-        displayHoldGraceMs = graceMs
+        displayHoldWindowMs = windowMs,
+        displayReadRetryDelayMs = { 10L },
+        stopLockTimeoutMs = stopLockTimeoutMs
     )
 
     private suspend fun ShieldedBalanceServiceImpl.awaitDisplayed(expected: Dash) {
@@ -5739,26 +5740,30 @@ class ShieldedBalanceServiceTest {
     }
 
     /**
-     * The bounded window: forced passes after each delay (not before the spend
-     * call returned), then whatever the store reads is published, zero
-     * included, even though the reconciliation has not settled.
+     * The bounded window: a fixed deadline (not started before the spend call
+     * returned), then whatever the store reads is published, zero included,
+     * even though the reconciliation has not settled.
+     *
+     * thepastaclaw (B4): the hold forces NO passes. Before, a zero reading (and
+     * only a zero reading) added forced passes at +4/+16/+40 s, so the wallet's
+     * network traffic depended on its balance. Every pass here is the
+     * balance-independent post-spend driver's: two settlement kicks plus the
+     * immediate sync, exactly as for a spend that never reads zero.
      */
     @Test
-    fun displayHold_windowEnd_publishesTheStoreReading_afterItsForcedPasses() = runBlocking {
+    fun displayHold_windowEnd_publishesTheStoreReading_andForcesNoPassOfItsOwn() = runBlocking {
         val source = readySource()
         source.notesFlow.value = listOf(inputNote)
         val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         try {
-            val service = holdingService(source, config(true), sweepScope, kickDelaysMs = listOf(20L, 20L, 20L), graceMs = 20L)
+            val service = holdingService(source, config(true), sweepScope, windowMs = 300L)
             service.readyAndShowing(source, inputNote.value)
-            // Settlement's own kicks fail and back off, so every counted call is the window's.
-            source.onSyncNowSuspend = { throw IllegalStateException("not now") }
 
             val start = checkNotNull(service.beginExternalShieldedSpend())
             source.notesFlow.value = emptyList()
             withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
             // The window waits for the spend call to return.
-            delay(300)
+            delay(500)
             assertEquals("no forced pass while the spend is in flight", 0, source.syncNowCalls.get())
             assertTrue(service.shieldedBalanceHeld.value)
 
@@ -5766,8 +5771,12 @@ class ShieldedBalanceServiceTest {
             service.awaitDisplayed(Dash.ZERO)
             assertFalse(service.shieldedBalanceHeld.value)
             assertTrue("the reconciliation itself is still pending", service.shieldedSpendReconciling.value)
-            // 1 settlement kick + the async post-spend sync + 3 window kicks, at least the window's 3
-            assertTrue(source.syncNowCalls.get() >= 3)
+            delay(300)
+            assertEquals(
+                "only the balance-independent passes: 2 settlement kicks + the immediate sync",
+                ShieldedBalanceServiceImpl.SETTLEMENT_EVIDENCE_PASSES + 1,
+                source.syncNowCalls.get()
+            )
         } finally {
             sweepScope.cancel()
         }
@@ -5780,7 +5789,7 @@ class ShieldedBalanceServiceTest {
         source.notesFlow.value = listOf(inputNote)
         val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         try {
-            val service = holdingService(source, config(true), sweepScope, kickDelaysMs = listOf(300L), graceMs = 0L)
+            val service = holdingService(source, config(true), sweepScope, windowMs = 300L)
             service.readyAndShowing(source, inputNote.value)
             source.onSyncNowSuspend = { throw IllegalStateException("not now") }
 
@@ -5997,9 +6006,9 @@ class ShieldedBalanceServiceTest {
 
     /**
      * pre-review (10e5841de): the window awaited each blocking forced pass, so a stalled
-     * `syncShieldedNow()` never ended the hold. The end is now a fixed deadline: with a
-     * source whose forced pass never returns, the window still ends on time, publishes the
-     * store reading, and never runs a second window pass beside the stalled one.
+     * `syncShieldedNow()` never ended the hold. The end is a fixed deadline and the hold
+     * forces nothing: with every forced pass stalled, the window still ends on time and
+     * publishes the store reading.
      */
     @Test
     fun displayHold_aStalledForcedPass_doesNotStretchTheWindow() = runBlocking {
@@ -6007,7 +6016,7 @@ class ShieldedBalanceServiceTest {
         source.notesFlow.value = listOf(inputNote)
         val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         try {
-            val service = holdingService(source, config(true), sweepScope, kickDelaysMs = listOf(20L, 20L, 20L), graceMs = 20L)
+            val service = holdingService(source, config(true), sweepScope, windowMs = 80L)
             service.readyAndShowing(source, inputNote.value)
             source.onSyncNowSuspend = { kotlinx.coroutines.awaitCancellation() }
 
@@ -6019,10 +6028,198 @@ class ShieldedBalanceServiceTest {
             withTimeout(2_000) { service.observeDisplayedShieldedBalance().first { it == Dash.ZERO } }
             assertFalse(service.shieldedBalanceHeld.value)
             delay(100)
-            // Every forced pass parks: the settlement driver's first, the post-spend sync, and
-            // ONE window pass (its later kicks are skipped while it is still running).
-            assertEquals(3, source.syncNowCalls.get())
+            // Every forced pass parks: the settlement driver's first and the post-spend sync.
+            // The hold adds none.
+            assertEquals(2, source.syncNowCalls.get())
         } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    // ── thepastaclaw round: restored reconciliation, read-error recovery, stop fence ──
+
+    /**
+     * B2: after a restart mid-reconcile there is no in-process baseline. Whatever the store
+     * reads while the restored reconciliation runs — the reserved input still counted, a
+     * zero, the change — is not shown: the display is pending (null, the card's
+     * "Syncing…"). Once the reconciliation settles the reading is published.
+     */
+    @Test
+    fun display_aRestoredReconciliation_isPendingUntilItSettles_thenShowsTheBalance() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote) // the store still counts the spend's input
+        val cfg = config(true)
+        coEvery { cfg.shieldedSpendReconcilePendingSinceMs() } returns 0L
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, cfg, sweepScope)
+            assertTrue(service.ensureShieldedReady())
+            withTimeout(5_000) {
+                while (!service.shieldedSpendReconciling.value || source.passResults.subscriptionCount.value == 0) {
+                    delay(10)
+                }
+            }
+            withTimeout(5_000) { service.observeDisplayedShieldedBalance().first { it == null } }
+
+            source.notesFlow.value = emptyList()
+            delay(150)
+            assertNull("a zero is not shown", service.observeDisplayedShieldedBalance().first())
+            source.notesFlow.value = listOf(changeNote)
+            delay(150)
+            assertNull("nor an unsettled reading", service.observeDisplayedShieldedBalance().first())
+            assertFalse(service.shieldedBalanceHeld.value)
+
+            settleWith(service, source, changeNote.value)
+            service.awaitDisplayed(creditsToDash(changeNote.value))
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * B3: a read error during a hold shows nothing (fail closed) but no longer ends the
+     * hold: on recovery before the ORIGINAL deadline a zero shows the held value again;
+     * the deadline still ends the hold at the store reading.
+     */
+    @Test
+    fun displayHold_aReadErrorDuringTheHold_recoversToTheHeldValue_andKeepsTheDeadline() = runBlocking {
+        val failing = MutableStateFlow(false)
+        val source = object : FakeSource(hasSupport = true, boundWalletId = { walletIdHex }) {
+            override fun observeUnspentNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>> =
+                combine(notesFlow, failing) { notes, fail ->
+                    if (fail) throw java.io.IOException("room closed")
+                    notes
+                }
+        }
+        source.notesFlow.value = listOf(inputNote)
+        // The last-known-balance persister has no retry of its own.
+        val sweepScope = CoroutineScope(
+            Dispatchers.Default + SupervisorJob() + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+        )
+        try {
+            val windowMs = 1_500L
+            val service = holdingService(source, config(true), sweepScope, windowMs = windowMs)
+            service.readyAndShowing(source, inputNote.value)
+            val held = creditsToDash(inputNote.value)
+
+            val start = checkNotNull(service.beginExternalShieldedSpend())
+            source.notesFlow.value = emptyList()
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            service.endExternalShieldedSpend(start)
+            val windowStartedAt = System.currentTimeMillis()
+
+            failing.value = true
+            withTimeout(5_000) {
+                while (true) {
+                    val unreadable = try {
+                        service.observeDisplayedShieldedBalance().first()
+                        false
+                    } catch (e: java.io.IOException) {
+                        true
+                    }
+                    if (unreadable) break
+                    delay(10)
+                }
+            }
+            assertFalse("nothing is held while unreadable", service.shieldedBalanceHeld.value)
+
+            failing.value = false // recovers, still reading zero
+            withTimeout(5_000) {
+                while (true) {
+                    val shown = try {
+                        service.observeDisplayedShieldedBalance().first()
+                    } catch (e: java.io.IOException) {
+                        null // still unreadable: the retry has not run yet
+                    }
+                    if (shown == held) break
+                    delay(10)
+                }
+            }
+            assertTrue(service.shieldedBalanceHeld.value)
+            assertTrue(
+                "recovered before the original deadline",
+                System.currentTimeMillis() - windowStartedAt < windowMs
+            )
+
+            // The original deadline (not one restarted by the error) ends the hold.
+            withTimeout(windowMs + 2_000) { service.observeDisplayedShieldedBalance().first { it == Dash.ZERO } }
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * B5: the SDK's stop quiesces only a pass that holds its pass slot, and a forced
+     * `syncShieldedNow()` takes the slot on a worker after it entered JNI. A request
+     * dispatched but not yet admitted when stop() runs would scan the still-open manager
+     * after the stop. Modeled with a non-cancellable gate (a JNI call ignores coroutine
+     * cancellation): the native stop runs only after the forced call returned.
+     */
+    @Test
+    fun stop_runsTheNativeStop_onlyAfterADispatchedForcedPassReturned() = runBlocking {
+        val source = readySource()
+        val gate = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
+        source.onSyncNowSuspend = {
+            entered.complete(Unit)
+            withContext(NonCancellable) { gate.await() }
+            source.events += "syncNowReturned"
+        }
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(
+                source, config(true), sweepScope,
+                foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L
+            )
+            assertTrue(service.ensureShieldedReady())
+            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
+            withTimeout(5_000) { entered.await() }
+
+            val stopping = async(Dispatchers.Default) { service.stop() }
+            delay(300)
+            assertFalse("no native stop while the request is inside the SDK", source.events.contains("stop"))
+            assertFalse(stopping.isCompleted)
+
+            gate.complete(Unit)
+            withTimeout(5_000) { stopping.await() }
+            val events = source.events.toList()
+            assertTrue(events.contains("stop"))
+            assertTrue(events.indexOf("syncNowReturned") < events.indexOf("stop"))
+            assertEquals("no forced pass is admitted after the teardown", 1, source.syncNowCalls.get())
+        } finally {
+            gate.complete(Unit)
+            sweepScope.cancel()
+        }
+    }
+
+    /** B5: the wait is bounded by the stop timeout; a request that never returns does not block the stop. */
+    @Test
+    fun stop_aForcedPassThatNeverReturns_doesNotBlockTheNativeStopPastTheBound() = runBlocking {
+        val source = readySource()
+        val gate = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
+        source.onSyncNowSuspend = {
+            entered.complete(Unit)
+            withContext(NonCancellable) { gate.await() }
+        }
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(
+                source, config(true), sweepScope,
+                foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L,
+                stopLockTimeoutMs = 200L
+            )
+            assertTrue(service.ensureShieldedReady())
+            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
+            withTimeout(5_000) { entered.await() }
+
+            withTimeout(5_000) { service.stop() }
+            assertTrue(source.events.contains("stop"))
+        } finally {
+            gate.complete(Unit)
             sweepScope.cancel()
         }
     }
