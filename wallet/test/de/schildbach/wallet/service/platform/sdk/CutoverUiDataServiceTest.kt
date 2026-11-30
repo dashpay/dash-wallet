@@ -1790,7 +1790,9 @@ class CutoverUiDataServiceTest {
          */
         receiveRefreshDispatcher: kotlinx.coroutines.CoroutineDispatcher =
             scope.coroutineContext[kotlin.coroutines.ContinuationInterceptor] as? kotlinx.coroutines.test.TestDispatcher
-                ?: Dispatchers.IO
+                ?: Dispatchers.IO,
+        /** Whether the app is on screen; the reconcile ticker walks only while true. */
+        appInForeground: kotlinx.coroutines.flow.StateFlow<Boolean> = MutableStateFlow(true)
     ) = CutoverUiDataService(
         source = source,
         dashPayConfig = dashPayConfig,
@@ -1820,6 +1822,7 @@ class CutoverUiDataServiceTest {
         retryBind = retryBind,
         walletBindConfirmations = walletBindConfirmations,
         nowMs = { now },
+        appInForeground = appInForeground,
         receiveRefreshDispatcher = receiveRefreshDispatcher
     )
 
@@ -4335,6 +4338,81 @@ class CutoverUiDataServiceTest {
         service.requestFullReconcile()
         runCurrent()
         assertEquals("each request is one walk, never replayed", 2, source.reconcileWalks)
+    }
+
+    // The reconcile ticker on a large wallet (12.0.2 report: 38,440 records,
+    // 35-292 s per walk): it walks only while the app is on screen, and a tick
+    // landing mid-walk does not queue a walk right behind it.
+
+    @Test
+    fun reconcile_tickerWalksOnlyWhileTheAppIsInTheForeground() = runTest {
+        val foreground = MutableStateFlow(false)
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, appInForeground = foreground)
+        service.start()
+        testScheduler.advanceTimeBy(
+            CutoverUiDataService.RECONCILE_INITIAL_DELAY_MS + 5 * CutoverUiDataService.REFRESH_INTERVAL_MS
+        )
+        runCurrent()
+        assertEquals("no ticker walk while the app is in the background", 0, source.reconcileWalks)
+
+        foreground.value = true
+        runCurrent()
+        assertEquals("the app returns: the waiting tick walks at once", 1, source.reconcileWalks)
+        testScheduler.advanceTimeBy(CutoverUiDataService.REFRESH_INTERVAL_MS + 1)
+        runCurrent()
+        assertEquals("then once per interval", 2, source.reconcileWalks)
+
+        foreground.value = false
+        testScheduler.advanceTimeBy(5 * CutoverUiDataService.REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals("paused again in the background", 2, source.reconcileWalks)
+    }
+
+    @Test
+    fun reconcile_aRequestedWalkRunsInTheBackground() = runTest {
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope, appInForeground = MutableStateFlow(false)
+        )
+        service.start()
+        runCurrent()
+
+        service.requestFullReconcile()
+        runCurrent()
+        assertEquals(1, source.reconcileWalks)
+    }
+
+    @Test
+    fun reconcile_aTickerTickMidWalkDoesNotQueueAnotherWalk_aRequestStillDoes() = runTest {
+        val page = listOf(record(firstByte = 1, net = 100, context = 3, direction = 0))
+        val releaseWalk = MutableStateFlow(0) // the walk number allowed past its first page
+        val source = FakeSource(records = MutableStateFlow(emptyList())).apply {
+            reconcilePagesOverride = listOf(page)
+            beforePage = { walk, _ -> releaseWalk.first { it >= walk } }
+        }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        testScheduler.advanceTimeBy(CutoverUiDataService.RECONCILE_INITIAL_DELAY_MS + 1)
+        runCurrent()
+        assertEquals("the first ticker walk is running (held)", 1, source.reconcileWalks)
+
+        // Three ticks land while it runs: none of them queues a walk.
+        testScheduler.advanceTimeBy(3 * CutoverUiDataService.REFRESH_INTERVAL_MS)
+        runCurrent()
+        releaseWalk.value = 1
+        runCurrent()
+        assertEquals("no walk queued behind it by the ticks", 1, source.reconcileWalks)
+
+        // The next tick walks again (held), and a request mid-walk queues one more.
+        testScheduler.advanceTimeBy(CutoverUiDataService.REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(2, source.reconcileWalks)
+        service.requestFullReconcile()
+        runCurrent()
+        releaseWalk.value = 3
+        runCurrent()
+        assertEquals("the request still gets its own full walk", 3, source.reconcileWalks)
     }
 
     @Test

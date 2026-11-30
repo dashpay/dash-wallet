@@ -2809,6 +2809,16 @@ class CutoverUiDataService internal constructor(
      */
     private val reconcileInitialDelayMs: Long = RECONCILE_INITIAL_DELAY_MS,
     /**
+     * Whether an activity of the app is in the foreground
+     * ([de.schildbach.wallet.AppForegroundMonitor.isForeground]). The 60s
+     * reconcile ticker walks only while it is true: the walk converges a list
+     * nobody sees otherwise, and on a large wallet (38,440 records, 35-292 s
+     * per walk) it kept a cached process busy until the system killed it for
+     * excessive CPU (12.0.2 report, 2026-11-28). Requested walks run either
+     * way. Default true: the fake-fed tests model an app on screen.
+     */
+    private val appInForeground: StateFlow<Boolean> = MutableStateFlow(true),
+    /**
      * Where [refreshReceiveAddress] runs its blocking receive-address read. The
      * refresh lanes publish everything else on [scope]'s dispatcher; a fixed
      * [kotlinx.coroutines.Dispatchers.IO] here put one real-thread hop in the
@@ -2844,6 +2854,7 @@ class CutoverUiDataService internal constructor(
         sdkWalletBinder: SdkWalletBinder
     ) : this(
         source = DashSdkCutoverUiSource(sdkService, l1ShadowSyncService::storedNetsRepaired),
+        appInForeground = de.schildbach.wallet.AppForegroundMonitor.isForeground,
         dashPayConfig = dashPayConfig,
         scope = scope,
         txDisplayCacheDao = txDisplayCacheDao,
@@ -5329,6 +5340,15 @@ class CutoverUiDataService internal constructor(
                                 action.applied.complete(Unit)
                             }
                             is TxFeedAction.Reconcile -> {
+                                // A TICKER tick landing mid-walk is dropped: the walk
+                                // in flight is the convergence it asks for, and the
+                                // next tick follows. Queuing one more walk behind it
+                                // ran walks back to back on a wallet whose walk is
+                                // longer than the tick (35-292 s against 60 s on a
+                                // 38,440-record wallet, 12.0.2 report).
+                                if (reconcileJob?.isActive == true && !action.requested) {
+                                    return@collect
+                                }
                                 // Whatever triggered this, the walk it starts (or
                                 // the one more it queues) covers a pending request.
                                 fullReconcilePending.set(false)
@@ -5862,11 +5882,13 @@ class CutoverUiDataService internal constructor(
      * One line per finished walk, so a QA log shows whether the reconcile ran
      * and what it covered — before this a successful walk logged nothing, and
      * "never ran" read the same as "ran fine" (D-M-01 §5). Requested walks
-     * always log; the 60s ticker logs its first walk and any walk whose record
-     * count moved, so a settled wallet does not log once a minute forever.
+     * always log; the 60s ticker logs its first walk, any walk whose record
+     * count moved, and any walk that took [SLOW_WALK_LOG_MS] or longer, so a
+     * settled wallet does not log once a minute forever but a field log still
+     * shows a wallet whose walks are what keeps the process busy.
      */
     private fun logReconcileWalk(walk: Int, requested: Boolean, records: Int, pages: Int, elapsedMs: Long) {
-        if (requested || records != lastLoggedTickerWalkRecords) {
+        if (requested || records != lastLoggedTickerWalkRecords || elapsedMs >= SLOW_WALK_LOG_MS) {
             log.info(
                 "full reconcile walk #{} ({}) finished: {} records over {} pages in {}ms",
                 walk, if (requested) "requested" else "ticker", records, pages, elapsedMs
@@ -5879,11 +5901,14 @@ class CutoverUiDataService internal constructor(
      * The reconcile lane's ticker: DELAY-FIRST, unlike [ticker] — the first
      * full walk waits out [reconcileInitialDelayMs] (see there) and the
      * change feed alone carries the launch window; thereafter one walk per
-     * [refreshIntervalMs] preserves the 60s convergence semantics.
+     * [refreshIntervalMs] preserves the 60s convergence semantics while the
+     * app is in the foreground ([appInForeground]). In the background a tick
+     * waits until the app returns, so the first walk after that runs at once.
      */
     private fun reconcileTicker(): Flow<Unit> = flow {
         delay(reconcileInitialDelayMs)
         while (true) {
+            appInForeground.first { it }
             emit(Unit)
             delay(refreshIntervalMs)
         }
@@ -6407,6 +6432,9 @@ class CutoverUiDataService internal constructor(
 
         /** Grace before an activation's first full reconcile walk — see [reconcileInitialDelayMs]. */
         internal const val RECONCILE_INITIAL_DELAY_MS = 10_000L
+
+        /** A ticker walk this slow is always logged — see [logReconcileWalk]. */
+        internal const val SLOW_WALK_LOG_MS = 10_000L
         internal const val WALLET_BIND_RETRY_MS = 5_000L
         /** Backoff before re-collecting the merged tx feed after an exception. */
         internal const val TX_FEED_RETRY_MS = 5_000L
