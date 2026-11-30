@@ -576,32 +576,7 @@ public class WalletApplication extends MultiDexApplication
         });
         walletFile = getFileStreamPath(Constants.Files.WALLET_FILENAME_PROTOBUF);
         StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_CONFIG_LOADED, "CONFIG_LOADED");
-        WalletWipeState.State wipeState = WalletWipeState.INSTANCE.inspect(getFilesDir(), getNoBackupFilesDir());
-        if (wipeState == WalletWipeState.State.RECOVERY_REQUIRED) {
-            walletWipeRecoveryRequired = true;
-            log.warn("unverified wallet reset state; preserving files and blocking wallet startup");
-        } else if (wipeState == WalletWipeState.State.PENDING) {
-            // The previous process died inside a Reset Wallet. What is left on
-            // disk is a half-destroyed wallet, and loading it would present it
-            // as the user's own. Finish the wipe instead — it is idempotent,
-            // and it is the only path to a state the user can act on.
-            WalletApplicationExt.INSTANCE.resumeInterruptedWipe(this);
-        } else if (recoverableWalletFileExists()) {
-            if (StartupBreadcrumbs.isSafeModeAdvised()) {
-                // Crash-loop breaker: the last two launches died before the
-                // main UI. Skip the wallet load and every engine start so the
-                // app OPENS and OnboardingActivity offers the crash report;
-                // the launch after this one retries a normal start.
-                walletLoadSkippedSafeMode = true;
-                log.warn("SAFE MODE: {} consecutive launches died before the main UI — "
-                        + "skipping the wallet load so the app can open and offer a crash report",
-                        StartupBreadcrumbs.SAFE_MODE_THRESHOLD);
-                StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_WALLET_LOAD_SKIPPED_SAFE_MODE,
-                        "WALLET_LOAD_SKIPPED_SAFE_MODE");
-            } else {
-                startWalletLoad(runnable -> new Thread(runnable, "wallet-load").start());
-            }
-        }
+        routeWalletLoad(runnable -> new Thread(runnable, "wallet-load").start());
 
         // enable deadlock warnings to try to catch the cause of the stuck at "Syncing 31%"
         Threading.setUseDefaultAndroidPolicy(false);
@@ -656,6 +631,44 @@ public class WalletApplication extends MultiDexApplication
     }
 
     /**
+     * Decide this launch's wallet load and start it: none under a wipe marker
+     * (blocked, or the interrupted wipe is finished instead), none in safe
+     * mode, otherwise {@link #startWalletLoad} on {@code worker}. No start
+     * kind takes a synchronous path: the user's own launches load off the
+     * main thread too (12.0.2 report, 2026-11-28).
+     */
+    @VisibleForTesting
+    @MainThread
+    void routeWalletLoad(final Executor worker) {
+        WalletWipeState.State wipeState = WalletWipeState.INSTANCE.inspect(getFilesDir(), getNoBackupFilesDir());
+        if (wipeState == WalletWipeState.State.RECOVERY_REQUIRED) {
+            walletWipeRecoveryRequired = true;
+            log.warn("unverified wallet reset state; preserving files and blocking wallet startup");
+        } else if (wipeState == WalletWipeState.State.PENDING) {
+            // The previous process died inside a Reset Wallet. What is left on
+            // disk is a half-destroyed wallet, and loading it would present it
+            // as the user's own. Finish the wipe instead — it is idempotent,
+            // and it is the only path to a state the user can act on.
+            WalletApplicationExt.INSTANCE.resumeInterruptedWipe(this);
+        } else if (recoverableWalletFileExists()) {
+            if (StartupBreadcrumbs.isSafeModeAdvised()) {
+                // Crash-loop breaker: the last two launches died before the
+                // main UI. Skip the wallet load and every engine start so the
+                // app OPENS and OnboardingActivity offers the crash report;
+                // the launch after this one retries a normal start.
+                walletLoadSkippedSafeMode = true;
+                log.warn("SAFE MODE: {} consecutive launches died before the main UI — "
+                        + "skipping the wallet load so the app can open and offer a crash report",
+                        StartupBreadcrumbs.SAFE_MODE_THRESHOLD);
+                StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_WALLET_LOAD_SKIPPED_SAFE_MODE,
+                        "WALLET_LOAD_SKIPPED_SAFE_MODE");
+            } else {
+                startWalletLoad(worker);
+            }
+        }
+    }
+
+    /**
      * Start this launch's wallet load: the parse and the consistency check on
      * {@code worker}, so onCreate returns inside the system's start-up
      * deadline. The main-thread half (publish, finalizeInitialization, the
@@ -693,17 +706,22 @@ public class WalletApplication extends MultiDexApplication
         } catch (final Throwable t) {
             // DO NOT crash the launch and DO NOT touch the wallet file — open
             // degraded so OnboardingActivity can offer the crash report.
-            walletLoadFailed = true;
-            log.error("wallet load could not start — opening degraded for crash reporting", t);
-            StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_WALLET_LOAD_FAILED,
-                    "WALLET_LOAD_FAILED", t.getClass().getName());
-            try {
-                CrashReporter.saveBackgroundTrace(t, packageInfoProvider.getPackageInfo());
-            } catch (final Throwable ignored) {
-            }
-            // If the gate opened but its worker never ran, nothing would ever
-            // release it: end it here (main thread, which is where it ends).
+            recordWalletLoadStartFailure(t, "wallet load could not start — opening degraded for crash reporting");
+            // If the gate opened but its worker never ran, end it here (main
+            // thread, which is where it ends); start() released the parse wait.
             deferredWalletLoad.runCompletion();
+        }
+    }
+
+    /** A wallet load that never reached its worker: degraded, recorded for the crash report. Main thread. */
+    private void recordWalletLoadStartFailure(final Throwable t, final String message) {
+        walletLoadFailed = true;
+        log.error(message, t);
+        StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_WALLET_LOAD_FAILED,
+                "WALLET_LOAD_FAILED", t.getClass().getName());
+        try {
+            CrashReporter.saveBackgroundTrace(t, packageInfoProvider.getPackageInfo());
+        } catch (final Throwable ignored) {
         }
     }
 
@@ -866,18 +884,26 @@ public class WalletApplication extends MultiDexApplication
         final Handler mainHandler = new Handler(Looper.getMainLooper());
         final DeferredWalletLoad load = newDeferredWalletLoad();
         deferredWalletLoad = load;
-        load.start(
-                this::runDeferredWalletLoad,
-                () -> {
-                    // The load is over (either way): this is no longer a
-                    // launch that skipped it. Cleared before the publish so
-                    // initialisation runs as for any loaded wallet.
-                    walletLoadSkippedSafeMode = false;
-                    finishDeferredWalletLoad();
-                    completeSafeModeRetry();
-                },
-                mainHandler::post,
-                runnable -> new Thread(runnable, "wallet-load-retry").start());
+        try {
+            load.start(
+                    this::runDeferredWalletLoad,
+                    () -> {
+                        // The load is over (either way): this is no longer a
+                        // launch that skipped it. Cleared before the publish so
+                        // initialisation runs as for any loaded wallet.
+                        walletLoadSkippedSafeMode = false;
+                        finishDeferredWalletLoad();
+                        completeSafeModeRetry();
+                    },
+                    mainHandler::post,
+                    runnable -> new Thread(runnable, "wallet-load-retry").start());
+        } catch (final Throwable t) {
+            // The worker never started (start() has released any reader
+            // waiting for the parse). Stay degraded, as a failed load does,
+            // and end the gate here: the completion tells every waiter.
+            recordWalletLoadStartFailure(t, "safe-mode retry could not start the wallet load — staying degraded");
+            load.runCompletion();
+        }
     }
 
     /** Main thread: the retry's load is over, either way; tell every waiter. */

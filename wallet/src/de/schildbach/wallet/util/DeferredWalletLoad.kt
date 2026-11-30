@@ -99,6 +99,10 @@ class DeferredWalletLoad @JvmOverloads constructor(
      * throws, [completeOnMain] is handed to [mainThread].
      * [load] must handle its own failures; anything it throws is logged and the
      * completion still runs, so no waiter is ever stranded.
+     *
+     * If [worker] refuses the load (it cannot start a thread), this releases
+     * every reader already waiting for the parse and rethrows; the caller, on
+     * the main thread, then records the failure and calls [runCompletion].
      */
     fun start(
         load: Runnable,
@@ -108,20 +112,28 @@ class DeferredWalletLoad @JvmOverloads constructor(
     ) {
         completion = completeOnMain
         active = true
-        worker.execute(
-            Runnable {
-                workerThread = Thread.currentThread()
-                try {
-                    load.run()
-                } catch (t: Throwable) {
-                    log.error("deferred wallet load threw past its own handling", t)
-                } finally {
-                    loaded.countDown()
-                    mainThread.execute(Runnable { runCompletion() })
-                }
-            }
-        )
+        try {
+            worker.execute(task(load, mainThread))
+        } catch (t: Throwable) {
+            // No worker will ever count this down: a reader that arrived after
+            // `active` was set would otherwise wait for the parse forever.
+            loaded.countDown()
+            throw t
+        }
     }
+
+    private fun task(load: Runnable, mainThread: Executor): Runnable =
+        Runnable {
+            workerThread = Thread.currentThread()
+            try {
+                load.run()
+            } catch (t: Throwable) {
+                log.error("deferred wallet load threw past its own handling", t)
+            } finally {
+                loaded.countDown()
+                mainThread.execute(Runnable { runCompletion() })
+            }
+        }
 
     /** Run the main-thread completion exactly once, whoever gets here first. */
     fun runCompletion() {

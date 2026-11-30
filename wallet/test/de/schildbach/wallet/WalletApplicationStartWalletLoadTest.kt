@@ -36,13 +36,15 @@ import java.io.File
 import java.util.concurrent.Executor
 
 /**
- * [WalletApplication.startWalletLoad]: the wallet load of every launch, the
- * user's own included, runs off the main thread (12.0.2 report, 2026-11-28:
- * a launcher start parsed a 61.6 MB wallet on the main thread and was killed
- * for missing the bind deadline at FOREGROUND importance).
+ * [WalletApplication.routeWalletLoad], the wallet-load routing of
+ * `onCreate`: the load of every launch, the user's own included, runs off the
+ * main thread (12.0.2 report, 2026-11-28: a launcher start parsed a 61.6 MB
+ * wallet on the main thread and was killed for missing the bind deadline at
+ * FOREGROUND importance).
  *
- * Robolectric's process is a foreground one, so on the old code this start
- * took the synchronous `fullInitialization()` path.
+ * Robolectric's process is a foreground one, so on the old code this routing
+ * took the synchronous `fullInitialization()` path. (`onCreate` itself does
+ * not run here: `super.onCreate()` performs the Hilt injection.)
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [29], manifest = Config.NONE)
@@ -53,7 +55,9 @@ class WalletApplicationStartWalletLoadTest {
 
     @Before
     fun setUp() {
-        val walletFile = File(directory.root, "wallet-protobuf").apply { writeBytes(ByteArray(16)) }
+        val filesDir = directory.newFolder("files")
+        val noBackupDir = directory.newFolder("no_backup")
+        val walletFile = File(filesDir, "wallet-protobuf").apply { writeBytes(ByteArray(16)) }
         val plain = WalletApplication()
         WalletApplication::class.java.getDeclaredField("walletFile").apply {
             isAccessible = true
@@ -63,13 +67,17 @@ class WalletApplicationStartWalletLoadTest {
         // services); it is the same on every start path and not under test.
         app = spyk(plain)
         every { app["initEnvironment"]() } returns Unit
+        // No base context: the routing's file lookups resolve in the temp folder.
+        every { app.filesDir } returns filesDir
+        every { app.noBackupFilesDir } returns noBackupDir
+        every { app.getFileStreamPath(any()) } answers { File(filesDir, firstArg<String>()) }
     }
 
     @Test
     fun `a foreground start hands the parse to the worker and returns without loading`() {
         val queued = mutableListOf<Runnable>()
 
-        app.startWalletLoad(Executor { queued += it })
+        app.routeWalletLoad(Executor { queued += it })
 
         assertEquals("the parse is handed to the worker", 1, queued.size)
         assertTrue("the gate holds readers until the load ends", gate().isInProgress())
@@ -79,7 +87,7 @@ class WalletApplicationStartWalletLoadTest {
 
     @Test
     fun `a worker that cannot start opens degraded and strands no reader`() {
-        app.startWalletLoad(Executor { throw OutOfMemoryError("unable to create native thread") })
+        app.routeWalletLoad(Executor { throw OutOfMemoryError("unable to create native thread") })
 
         assertTrue(field("walletLoadFailed") as Boolean)
         assertFalse("no gate is left for a worker that never ran", gate().isInProgress())
