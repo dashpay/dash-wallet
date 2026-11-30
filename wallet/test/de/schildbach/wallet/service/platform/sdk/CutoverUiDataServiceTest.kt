@@ -828,6 +828,17 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun storedRateIsWrittenAsADecimalAndReadsBackAsTheSameRate() {
+        for (text in listOf("28.15", "28.00", "0.0731", "35.4866")) {
+            val fiat = org.bitcoinj.utils.Fiat.parseFiat("USD", text)
+            val stored = de.schildbach.wallet.service.storedRateString(fiat)
+            // Never the smallest-unit integer the transaction sync used to write.
+            assertTrue("$stored has a decimal point", stored.contains('.'))
+            assertEquals(TxStoredRate("USD", fiat.value), storedRateOrNull("USD", stored))
+        }
+    }
+
+    @Test
     fun plannedUpdateIsDroppedWhenItsRowChangedSinceThePassReadIt() {
         val read = giftCardCachedAsReceipt(9)
         val planned = read.copy(valueSatoshis = -35_459_707L, statusText = "")

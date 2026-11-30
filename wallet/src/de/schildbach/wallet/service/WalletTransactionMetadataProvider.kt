@@ -143,7 +143,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 // if we are pulling from platform, then update the tx object
                 exchangeRate = org.bitcoinj.utils.ExchangeRate(Fiat.parseFiat(code, rate))
             } else if (exchangeRate != null) {
-                rate = exchangeRate?.fiat?.let { MonetaryFormat.FIAT.noCode().format(it.toNeutralFiat()).toString() }
+                rate = exchangeRate?.fiat?.let { storedRateString(it) }
                 code = exchangeRate?.fiat?.currencyCode
                 hasChanges = true
             }
@@ -642,15 +642,19 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 // ambiguous between "already had one" and "nothing stored".
                 log.info("metadata rate SKIPPED for tx {} — transaction already has one", tx.txId)
             } else if (metadata.rate == null && exchangeRate != null) {
+                // The decimal form, like every other writer of this column. This path
+                // used to store the fiat value in its smallest unit ("2815000000" for
+                // 28.15), which reads back as a rate of billions, and published it.
+                val rate = storedRateString(exchangeRate.fiat)
                 transactionMetadataDao.updateExchangeRate(
                     tx.txId.toTxId(),
                     exchangeRate.fiat.currencyCode,
-                    exchangeRate.fiat.value.toString()
+                    rate
                 )
                 transactionMetadataChangeCacheDao.insertExchangeRate(
                     tx.txId.toTxId(),
                     exchangeRate.fiat.currencyCode,
-                    exchangeRate.fiat.value.toString()
+                    rate
                 )
             }
 
@@ -963,3 +967,12 @@ class WalletTransactionMetadataProvider @Inject constructor(
         iconBitmapDao.clear()
     }
 }
+
+/**
+ * The text a transaction's exchange rate is stored as in `transaction_metadata`:
+ * the fiat amount per DASH as a decimal ("28.15"), always with a decimal point,
+ * never the smallest-unit integer. Single-sourced so the writers of that column
+ * cannot disagree on its unit. Pure.
+ */
+internal fun storedRateString(fiat: Fiat): String =
+    MonetaryFormat.FIAT.noCode().format(fiat.toNeutralFiat()).toString()
