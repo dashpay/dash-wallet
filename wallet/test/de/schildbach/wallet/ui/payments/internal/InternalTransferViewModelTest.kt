@@ -133,7 +133,9 @@ class InternalTransferViewModelTest {
         val rates = mockk<ExchangeRatesProvider> {
             every { observeExchangeRate(any()) } returns rate
         }
+        // The page on show, as the fragment reports when it resumes.
         return InternalTransferViewModel(service, executor, walletUIConfig, rates, savedState)
+            .also { it.onPageVisible(true) }
     }
 
     private fun InternalTransferViewModel.type(amount: String) {
@@ -495,6 +497,36 @@ class InternalTransferViewModelTest {
         // The captured Max is validated against the Max bound.
         assertEquals(request, viewModel.confirmedRequest())
         assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), viewModel.state.limitFor(isMax = false))
+    }
+
+    @Test
+    fun `balances are read only while the page is visible`() {
+        service.balances.getValue(CORE).value = oneDash
+        val viewModel = buildViewModel()
+        assertEquals(oneDash, viewModel.state.balance)
+
+        viewModel.onPageVisible(false)
+        assertEquals(0, service.balances.getValue(CORE).subscriptionCount.value)
+        service.balances.getValue(CORE).value = twoDash
+        // Kept as last read while hidden; re-read when the page shows again.
+        assertEquals(oneDash, viewModel.state.balance)
+
+        viewModel.onPageVisible(true)
+        assertEquals(1, service.balances.getValue(CORE).subscriptionCount.value)
+        assertEquals(twoDash, viewModel.state.balance)
+    }
+
+    @Test
+    fun `a hidden page reads no balance, even after the pair changes`() {
+        service.balances.getValue(CORE).value = oneDash
+        service.balances.getValue(SHIELDED).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.onPageVisible(false)
+        viewModel.onSwap()
+        assertTrue(service.balances.values.all { it.subscriptionCount.value == 0 })
+        assertNull(viewModel.state.balance)
+        viewModel.onPageVisible(true)
+        assertEquals(twoDash, viewModel.state.balance)
     }
 
     @Test

@@ -28,7 +28,9 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
@@ -120,6 +122,12 @@ class InternalTransferFragment : Fragment(), LockScreenAware {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        // ViewPager2 lifts only the selected page to RESUMED, and a stopped activity pauses it:
+        // the balance reads (identity / Platform polling) run only while the page is on show.
+        viewLifecycleOwner.lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onResume(owner: LifecycleOwner) = viewModel.onPageVisible(true)
+            override fun onPause(owner: LifecycleOwner) = viewModel.onPageVisible(false)
+        })
         val walletLocked = (activity as? LockScreenActivity)?.walletLocked ?: return
         viewLifecycleOwner.lifecycleScope.launch {
             // The lock screen covers the activity in place, so this page stays RESUMED under it:

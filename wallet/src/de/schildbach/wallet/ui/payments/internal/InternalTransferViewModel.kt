@@ -249,6 +249,12 @@ class InternalTransferViewModel @Inject constructor(
 
     private var balanceJob: Job? = null
     private var balanceGeneration = 0
+
+    /**
+     * The page is on show ([onPageVisible]): the From balance and Max are read (Platform and
+     * identity balances by polling) only then. The transfer itself is app-scoped and unaffected.
+     */
+    private var pageVisible = false
     private var feeJob: Job? = null
 
     init {
@@ -294,8 +300,23 @@ class InternalTransferViewModel @Inject constructor(
                 }
             }
             .launchIn(viewModelScope)
+    }
 
-        restartBalance()
+    /**
+     * The page became visible (the selected tab of a started activity) or stopped being so.
+     * Hidden, the balance and Max reads stop (the values last read are kept, and are re-read as
+     * soon as the page shows again); the service re-checks every transfer anyway.
+     */
+    fun onPageVisible(visible: Boolean) {
+        if (pageVisible == visible) return
+        pageVisible = visible
+        if (visible) {
+            restartBalance()
+        } else {
+            balanceJob?.cancel()
+            balanceJob = null
+            ++balanceGeneration
+        }
     }
 
     /** Process restore: the pair the user chose and the amount. */
@@ -411,9 +432,14 @@ class InternalTransferViewModel @Inject constructor(
         if (changed) restartBalance()
     }
 
-    /** Observe the From balance and re-read Max for the pair on every balance change. */
+    /**
+     * Observe the From balance and re-read Max for the pair on every balance change, while the
+     * page is visible ([onPageVisible]).
+     */
     private fun restartBalance() {
         balanceJob?.cancel()
+        balanceJob = null
+        if (!pageVisible) return
         val from = _uiState.value.from
         val to = _uiState.value.to
         val generation = ++balanceGeneration
