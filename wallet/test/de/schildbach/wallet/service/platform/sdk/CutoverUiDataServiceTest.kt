@@ -4384,6 +4384,42 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun reconcile_aTickQueuedBehindBusyFeedIsDroppedOnceTheAppIsBackgrounded() = runTest {
+        // The tick is produced while the app is visible, but the feed is busy
+        // (a snapshot write is held), so it waits in the merged stream. The app
+        // goes to the background before the tick is handled: no walk.
+        val foreground = MutableStateFlow(true)
+        val writeGate = CompletableDeferred<Unit>()
+        val displayDao = mockk<TxDisplayCacheDao>(relaxed = true)
+        coEvery { displayDao.getEntriesByIds(any()) } coAnswers {
+            writeGate.await()
+            emptyList()
+        }
+        val source = FakeSource(
+            records = MutableStateFlow(listOf(record(firstByte = 1, net = 100, context = 3, direction = 0)))
+        )
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, appInForeground = foreground
+        )
+        service.start()
+        runCurrent()
+        assertFalse("the snapshot write holds the feed", writeGate.isCompleted)
+
+        testScheduler.advanceTimeBy(CutoverUiDataService.RECONCILE_INITIAL_DELAY_MS + 1)
+        runCurrent()
+        foreground.value = false
+        writeGate.complete(Unit)
+        runCurrent()
+        assertEquals("the queued tick does not walk in the background", 0, source.reconcileWalks)
+
+        // A request still walks in the background.
+        service.requestFullReconcile()
+        runCurrent()
+        assertEquals(1, source.reconcileWalks)
+    }
+
+    @Test
     fun reconcile_aTickerTickMidWalkDoesNotQueueAnotherWalk_aRequestStillDoes() = runTest {
         val page = listOf(record(firstByte = 1, net = 100, context = 3, direction = 0))
         val releaseWalk = MutableStateFlow(0) // the walk number allowed past its first page

@@ -5340,6 +5340,14 @@ class CutoverUiDataService internal constructor(
                                 action.applied.complete(Unit)
                             }
                             is TxFeedAction.Reconcile -> {
+                                // A TICKER tick is dropped if the app left the
+                                // foreground while it waited in the merged feed
+                                // behind other actions: the ticker only gates when
+                                // a tick is produced, not when it is handled.
+                                // Requested walks still run in the background.
+                                if (!action.requested && !appInForeground.value) {
+                                    return@collect
+                                }
                                 // A TICKER tick landing mid-walk is dropped: the walk
                                 // in flight is the convergence it asks for, and the
                                 // next tick follows. Queuing one more walk behind it
