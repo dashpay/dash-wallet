@@ -103,13 +103,6 @@ interface TxGroupCacheDao {
     @Query("SELECT * FROM tx_group_cache WHERE wrapperType != 'single' AND sortOrder = 0")
     suspend fun getFirstGroupMembers(): List<TxGroupCacheEntry>
 
-    /**
-     * Every member of every multi-transaction group. The mixing group rate pass
-     * picks each group's latest rated member from it, once per reconcile walk.
-     */
-    @Query("SELECT * FROM tx_group_cache WHERE wrapperType != 'single'")
-    suspend fun getMultiTxGroupMembers(): List<TxGroupCacheEntry>
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(entries: List<TxGroupCacheEntry>)
 

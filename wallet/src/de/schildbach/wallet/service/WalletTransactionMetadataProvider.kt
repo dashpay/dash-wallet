@@ -976,3 +976,19 @@ class WalletTransactionMetadataProvider @Inject constructor(
  */
 internal fun storedRateString(fiat: Fiat): String =
     MonetaryFormat.FIAT.noCode().format(fiat.toNeutralFiat()).toString()
+
+/**
+ * A stored rate string as the decimal it means. An older writer stored the fiat
+ * value in its smallest unit, digits only ("2815000000" for 28.15, eight
+ * decimals); every other writer stores a decimal with a point. Publishing the
+ * digits-only form as a number would publish a rate of billions per DASH, so it
+ * is converted here; any other string is returned as it is. Pure.
+ */
+internal fun decimalRateString(rate: String): String =
+    if (rate.isNotEmpty() && rate.all { it in '0'..'9' }) {
+        java.math.BigDecimal(rate).movePointLeft(8).stripTrailingZeros().let {
+            if (it.scale() < 1) it.setScale(1) else it
+        }.toPlainString()
+    } else {
+        rate
+    }

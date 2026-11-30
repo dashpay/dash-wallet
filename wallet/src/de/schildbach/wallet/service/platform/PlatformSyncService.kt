@@ -2233,7 +2233,9 @@ class PlatformSynchronizationService @Inject constructor(
                 it.txId.bytes.reversedArray(), // tx hash is stored in LE
                 it.sentTimestamp,
                 it.memo,
-                it.rate?.toDouble(),
+                // Decimal form first: a rate an older writer stored in the smallest
+                // unit would be published as billions per DASH (decimalRateString).
+                it.rate?.let { rate -> de.schildbach.wallet.service.decimalRateString(rate).toDouble() },
                 it.currencyCode,
                 it.taxCategory?.name?.lowercase(),
                 it.service,

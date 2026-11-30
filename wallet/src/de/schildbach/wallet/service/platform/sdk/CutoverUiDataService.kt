@@ -697,6 +697,24 @@ internal fun planGroupRateUpdates(
 }.toMap()
 
 /**
+ * The planned [inserts] carrying the memo, service tag and custom icon of
+ * [metadataNow], the metadata read again right before the write. A value the
+ * metadata does not carry keeps what the plan gave the row. Pure.
+ */
+internal fun insertsWithCurrentMetadata(
+    inserts: List<TxDisplayCacheEntry>,
+    metadataNow: Map<String, PresentableTxMetadata>
+): List<TxDisplayCacheEntry> = inserts.map { entry ->
+    val meta = metadataNow[entry.rowId] ?: return@map entry
+    val current = entry.copy(
+        comment = meta.memo,
+        service = meta.service ?: entry.service,
+        customIconId = meta.customIconId?.toString() ?: entry.customIconId
+    )
+    if (current == entry) entry else current
+}
+
+/**
  * The planned [updates] whose row is still what the pass read: [readByRowId] is
  * the row each update was planned from, [currentByRowId] the row as it is now.
  * An update is a whole-row upsert, so one planned from a row that has changed
@@ -5135,9 +5153,6 @@ class CutoverUiDataService internal constructor(
          */
         data class Reconcile(val requested: Boolean) : TxFeedAction()
 
-        /** A full reconcile walk completed: look at every mixing group's historical rate once. */
-        object ReconcileGroupRates : TxFeedAction()
-
         /** Queue a re-sum of these per-day "Mixing" group rows from their members' current nets. */
         data class ResumMixingGroups(val groupIds: Collection<String>) : TxFeedAction()
 
@@ -5253,7 +5268,6 @@ class CutoverUiDataService internal constructor(
                             is TxFeedAction.Snapshot -> syncDisplayCache(action.records)
                             is TxFeedAction.EngineEvent -> handleTxEvent(action.event)
                             is TxFeedAction.ResumMixingGroups -> resumQueue.enqueue(action.groupIds)
-                            is TxFeedAction.ReconcileGroupRates -> reconcileMixingGroupRatesSafely(groupIds = null)
                             is TxFeedAction.RecordsCorrected -> resumMixingGroupsHolding(action.txids, resumQueue)
                             is TxFeedAction.ApplyMixingGroupResum -> try {
                                 applyMixingGroupResum(action.tally, resumQueue)
@@ -5300,9 +5314,15 @@ class CutoverUiDataService internal constructor(
                                                 val mixingGroupIds = txGroupCacheDao.getCoinJoinGroupIds()
                                                 if (mixingGroupIds.isNotEmpty()) {
                                                     reconcilePages.emit(TxFeedAction.ResumMixingGroups(mixingGroupIds))
-                                                    // Once per walk, on the collector: a rate stored
-                                                    // after its group was built reaches the group row.
-                                                    reconcilePages.emit(TxFeedAction.ReconcileGroupRates)
+                                                    // Once per walk: a rate stored after its group
+                                                    // was built reaches the group row. Here, in the
+                                                    // walk's own job and one group at a time, so the
+                                                    // collector keeps serving live events and no more
+                                                    // than one group's members are held at once. The
+                                                    // write is a targeted update under the row lock.
+                                                    for (groupId in mixingGroupIds) {
+                                                        reconcileMixingGroupRatesSafely(listOf(groupId))
+                                                    }
                                                 }
                                                 logReconcileWalk(
                                                     walk, requested, records, pages,
@@ -5357,24 +5377,18 @@ class CutoverUiDataService internal constructor(
      *   planner). Row absent → the persisted lock lifts the later insert.
      */
     /**
-     * Give mixing group rows the stored historical rate of their latest rated
-     * transaction ([planGroupRateUpdates]): the groups [groupIds], or every group
-     * when null. A grouped transaction has no row of its own and the sync pass
-     * skips it, so nothing else carries its rate; a group the SDK created has none
-     * at all. The rows are read and written under the row-write lock, as a
-     * targeted update of the two rate columns.
+     * Give the mixing group rows [groupIds] the stored historical rate of their
+     * latest rated transaction ([planGroupRateUpdates]). A grouped transaction has
+     * no row of its own and the sync pass skips it, so nothing else carries its
+     * rate; a group the SDK created has none at all. The rows are read and written
+     * under the row-write lock, as a targeted update of the two rate columns.
      *
-     * Every group is looked at once per full reconcile walk, when the walk is
-     * complete, which is how a rate stored later reaches a group. A snapshot page
-     * looks only at the groups it extended: looking at all of them on each page
-     * multiplied the work by the number of pages of a large restore.
+     * A snapshot page calls this for the groups it extended. Every group is looked
+     * at once per full reconcile walk, when the walk is complete and one group per
+     * call, which is how a rate stored later reaches a group.
      */
-    private suspend fun reconcileMixingGroupRates(groupIds: Collection<String>?) {
-        val members = if (groupIds == null) {
-            txGroupCacheDao.getMultiTxGroupMembers()
-        } else {
-            groupIds.distinct().flatMap { txGroupCacheDao.getGroupEntries(it) }
-        }
+    private suspend fun reconcileMixingGroupRates(groupIds: Collection<String>) {
+        val members = groupIds.distinct().flatMap { txGroupCacheDao.getGroupEntries(it) }
         if (members.isEmpty()) return
         val rates = resolveStoredRates(members.map { it.txId })
         if (rates.isEmpty()) return
@@ -5393,7 +5407,7 @@ class CutoverUiDataService internal constructor(
     }
 
     /** [reconcileMixingGroupRates], fail-soft: a group keeps its rate and the next pass retries. */
-    private suspend fun reconcileMixingGroupRatesSafely(groupIds: Collection<String>?) {
+    private suspend fun reconcileMixingGroupRatesSafely(groupIds: Collection<String>) {
         try {
             reconcileMixingGroupRates(groupIds)
         } catch (t: Throwable) {
@@ -6187,7 +6201,23 @@ class CutoverUiDataService internal constructor(
                         .flatMap { txGroupCacheDao.getGroupsForTxIds(it) }
                         .filter { it.isMultiTxGroupRow }
                         .mapTo(HashSet()) { it.txId }
-                    val inserts = plan.inserts.filter { it.rowId !in current && it.rowId !in groupedMeanwhile }
+                    val insertsAsPlanned = plan.inserts.filter { it.rowId !in current && it.rowId !in groupedMeanwhile }
+                    // The memo and service tag as they are NOW. The plan joined the
+                    // metadata read before this pass suspended; a memo saved since
+                    // found no row to decorate, and nothing delivers it again. Read
+                    // under the lock, an edit either is in this read or finds the row.
+                    val metadataNow = if (insertsAsPlanned.isEmpty()) {
+                        emptyMap()
+                    } else {
+                        try {
+                            resolveMetadata(insertsAsPlanned.map { it.rowId })
+                        } catch (t: Throwable) {
+                            if (t is CancellationException) throw t
+                            log.warn("presentable metadata re-read failed; rows insert as planned", t)
+                            emptyMap()
+                        }
+                    }
+                    val inserts = insertsWithCurrentMetadata(insertsAsPlanned, metadataNow)
                     insertedCount = inserts.size
                     insertedRowIds = inserts.mapTo(HashSet()) { it.rowId }
                     updatesOfUnchangedRows(plan.updates, existing, current).also { unchanged ->

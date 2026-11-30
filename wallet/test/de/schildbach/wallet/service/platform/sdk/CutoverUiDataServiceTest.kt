@@ -839,6 +839,37 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun aNewRowTakesTheMetadataAsItIsAtTheWrite() {
+        val planned = cacheEntry(rowId = "aa", title = "Sent").copy(comment = "old memo", service = "ctx")
+        val untouched = cacheEntry(rowId = "bb", title = "Sent").copy(comment = "kept")
+        val now = mapOf(
+            "aa" to org.dash.wallet.common.data.PresentableTxMetadata(
+                org.dash.wallet.common.data.TxId.wrap("aa".repeat(32)),
+                memo = "edited while the pass ran"
+            )
+        )
+
+        val result = insertsWithCurrentMetadata(listOf(planned, untouched), now)
+
+        // The memo saved after the plan was made is on the row; a service tag the
+        // metadata does not carry keeps the planned one.
+        assertEquals("edited while the pass ran", result[0].comment)
+        assertEquals("ctx", result[0].service)
+        assertSame(untouched, result[1])
+    }
+
+    @Test
+    fun aRateStoredInTheSmallestUnitIsPublishedAsItsDecimal() {
+        assertEquals("28.15", de.schildbach.wallet.service.decimalRateString("2815000000"))
+        assertEquals("28.0", de.schildbach.wallet.service.decimalRateString("2800000000"))
+        assertEquals("0.5", de.schildbach.wallet.service.decimalRateString("50000000"))
+        // Already a decimal, or what Platform hands back: unchanged.
+        assertEquals("28.15", de.schildbach.wallet.service.decimalRateString("28.15"))
+        assertEquals("2.815E9", de.schildbach.wallet.service.decimalRateString("2.815E9"))
+        assertEquals(28.15, de.schildbach.wallet.service.decimalRateString("2815000000").toDouble(), 0.0)
+    }
+
+    @Test
     fun mixingGroupRowTakesTheRateOfItsLatestRatedTransaction() {
         fun member(groupId: String, txId: String, order: Int) =
             TxGroupCacheEntry(groupId, txId, TxGroupCacheEntry.TYPE_COINJOIN, "2026-03-01", order)

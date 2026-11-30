@@ -439,74 +439,81 @@ class TxDisplayCacheService @Inject constructor(
                             newMetadata[TxId.wrap(txId)]?.customIconId?.toString()
                         )
                     }
-                    val rowIds = newEntries.map { it.rowId }
-                    val existingByRowId = txDisplayCacheDao.getEntriesByIds(rowIds).associateBy { it.rowId }
-                    val entries = newEntries.map { entry ->
-                        val existing = existingByRowId[entry.rowId] ?: return@map entry
-                        var result = entry
-                        if (existing.service != null && result.service == null) {
-                            result = result.copy(
-                                service      = existing.service,
-                                iconType     = existing.iconType,
-                                iconBgType   = existing.iconBgType,
-                                customIconId = result.customIconId ?: existing.customIconId
-                            )
+                    // Ownership is checked again, and the rows read, merged and written,
+                    // under the row-write lock: the check above was made before this
+                    // rebuild suspended, the cutover can commit meanwhile, and a whole
+                    // row written after that would undo what the SDK pass wrote.
+                    displayCacheRefreshBus.rowWrites.withLock {
+                        if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return@withLock
+                        val rowIds = newEntries.map { it.rowId }
+                        val existingByRowId = txDisplayCacheDao.getEntriesByIds(rowIds).associateBy { it.rowId }
+                        val entries = newEntries.map { entry ->
+                            val existing = existingByRowId[entry.rowId] ?: return@map entry
+                            var result = entry
+                            if (existing.service != null && result.service == null) {
+                                result = result.copy(
+                                    service      = existing.service,
+                                    iconType     = existing.iconType,
+                                    iconBgType   = existing.iconBgType,
+                                    customIconId = result.customIconId ?: existing.customIconId
+                                )
+                            }
+                            // Post-cutover preserve-guard: this rebuild comes from the
+                            // dashj wrapper, which for an SDK-only tx reports value=0 /
+                            // rate=null. A memo/tax edit must NOT clobber a value/rate
+                            // that CutoverUiDataService already re-stamped onto the row,
+                            // so keep the existing non-degenerate value/rate (mirrors the
+                            // service-preservation guard above).
+                            if (result.valueSatoshis == 0L && existing.valueSatoshis != 0L) {
+                                result = result.copy(valueSatoshis = existing.valueSatoshis)
+                            }
+                            if (result.exchangeRateFiatCode == null &&
+                                result.exchangeRateFiatValue == null &&
+                                existing.exchangeRateFiatCode != null
+                            ) {
+                                result = result.copy(
+                                    exchangeRateFiatCode  = existing.exchangeRateFiatCode,
+                                    exchangeRateFiatValue = existing.exchangeRateFiatValue
+                                )
+                            }
+                            // Post-cutover preserve-guard (direction/amount/status/icon): an
+                            // SDK-stamped row carries the engine + contact correction that the dashj
+                            // wrapper cannot reproduce — an SDK contact send surfaces only its +change,
+                            // so this rebuild would revert the row to a "Received" misread (wrong icon,
+                            // title, direction and status). A memo/tax-category edit must never change a
+                            // tx's direction/amount/status, so when the existing row was SDK-stamped
+                            // (it carries a contact identity, or the dashj rebuild degenerated to
+                            // value 0 while the cached row holds a real value) preserve its
+                            // value/icon/title/status/filter bucket across the rebuild. For a
+                            // pre-cutover contact tx the existing row was built from the same dashj
+                            // computation, so this copy is a no-op — behavior is byte-for-byte unchanged.
+                            // This path only runs before the cutover
+                            // ([dashjMayWriteDisplayRows]); after it dashj writes no rows.
+                            val existingIsSdkStamped = existing.contactUserId != null ||
+                                (entry.valueSatoshis == 0L && existing.valueSatoshis != 0L)
+                            if (existingIsSdkStamped) {
+                                // The swap decoration (convert icon, "Conversion"/
+                                // "Converted" title, swapStatus) is METADATA-authoritative
+                                // — this very path runs BECAUSE the swap-orders table
+                                // changed — so it must pass the freeze or the home row
+                                // stays "Sent"/"Conversion" until a manual cache wipe
+                                // (2026-08-05 Maya field test). Value, exchange rate and
+                                // the filter bucket stay frozen: the dashj rebuild still
+                                // cannot be trusted for those, swap or not.
+                                val swapDecorated = entry.swapStatus != null
+                                result = result.copy(
+                                    valueSatoshis = existing.valueSatoshis,
+                                    iconType      = if (swapDecorated) entry.iconType else existing.iconType,
+                                    iconBgType    = if (swapDecorated) entry.iconBgType else existing.iconBgType,
+                                    title         = if (swapDecorated) entry.title else existing.title,
+                                    statusText    = if (swapDecorated) entry.statusText else existing.statusText,
+                                    filterFlags   = existing.filterFlags
+                                )
+                            }
+                            result
                         }
-                        // Post-cutover preserve-guard: this rebuild comes from the
-                        // dashj wrapper, which for an SDK-only tx reports value=0 /
-                        // rate=null. A memo/tax edit must NOT clobber a value/rate
-                        // that CutoverUiDataService already re-stamped onto the row,
-                        // so keep the existing non-degenerate value/rate (mirrors the
-                        // service-preservation guard above).
-                        if (result.valueSatoshis == 0L && existing.valueSatoshis != 0L) {
-                            result = result.copy(valueSatoshis = existing.valueSatoshis)
-                        }
-                        if (result.exchangeRateFiatCode == null &&
-                            result.exchangeRateFiatValue == null &&
-                            existing.exchangeRateFiatCode != null
-                        ) {
-                            result = result.copy(
-                                exchangeRateFiatCode  = existing.exchangeRateFiatCode,
-                                exchangeRateFiatValue = existing.exchangeRateFiatValue
-                            )
-                        }
-                        // Post-cutover preserve-guard (direction/amount/status/icon): an
-                        // SDK-stamped row carries the engine + contact correction that the dashj
-                        // wrapper cannot reproduce — an SDK contact send surfaces only its +change,
-                        // so this rebuild would revert the row to a "Received" misread (wrong icon,
-                        // title, direction and status). A memo/tax-category edit must never change a
-                        // tx's direction/amount/status, so when the existing row was SDK-stamped
-                        // (it carries a contact identity, or the dashj rebuild degenerated to
-                        // value 0 while the cached row holds a real value) preserve its
-                        // value/icon/title/status/filter bucket across the rebuild. For a
-                        // pre-cutover contact tx the existing row was built from the same dashj
-                        // computation, so this copy is a no-op — behavior is byte-for-byte unchanged.
-                        // This path only runs before the cutover
-                        // ([dashjMayWriteDisplayRows]); after it dashj writes no rows.
-                        val existingIsSdkStamped = existing.contactUserId != null ||
-                            (entry.valueSatoshis == 0L && existing.valueSatoshis != 0L)
-                        if (existingIsSdkStamped) {
-                            // The swap decoration (convert icon, "Conversion"/
-                            // "Converted" title, swapStatus) is METADATA-authoritative
-                            // — this very path runs BECAUSE the swap-orders table
-                            // changed — so it must pass the freeze or the home row
-                            // stays "Sent"/"Conversion" until a manual cache wipe
-                            // (2026-08-05 Maya field test). Value, exchange rate and
-                            // the filter bucket stay frozen: the dashj rebuild still
-                            // cannot be trusted for those, swap or not.
-                            val swapDecorated = entry.swapStatus != null
-                            result = result.copy(
-                                valueSatoshis = existing.valueSatoshis,
-                                iconType      = if (swapDecorated) entry.iconType else existing.iconType,
-                                iconBgType    = if (swapDecorated) entry.iconBgType else existing.iconBgType,
-                                title         = if (swapDecorated) entry.title else existing.title,
-                                statusText    = if (swapDecorated) entry.statusText else existing.statusText,
-                                filterFlags   = existing.filterFlags
-                            )
-                        }
-                        result
+                        txDisplayCacheDao.insertAll(entries)
                     }
-                    txDisplayCacheDao.insertAll(entries)
                 }
 
                 // Changed txids the rebuild above did not reach: after the cutover all
@@ -1291,21 +1298,6 @@ class TxDisplayCacheService @Inject constructor(
                 metadata[TxId.wrap(txId)]?.customIconId?.toString()
             )
         }
-        if (displayEntries.isNotEmpty()) {
-            val beforeCount = txDisplayCacheDao.getCount()
-            // Never regress an SDK-stamped row: mid-rescan the dashj wrapper computes a
-            // "Received +change"/no-contact misread for a contact send the SDK already
-            // corrected — merge so contact identity and direction/shape are preserved.
-            txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(displayEntries))
-            val afterCount = txDisplayCacheDao.getCount()
-            if (afterCount != beforeCount) {
-                log.info(
-                    "updateWrappedList: {} batch txs → {} affected wrappers | display {} → {} rows",
-                    txs.size, affectedWrappers.size, beforeCount, afterCount
-                )
-            }
-        }
-
         val groupEntries = affectedWrappers.flatMap { wrapper ->
             val type = when (wrapper) {
                 is CoinJoinMixingTxSet     -> TxGroupCacheEntry.TYPE_COINJOIN
@@ -1327,7 +1319,31 @@ class TxDisplayCacheService @Inject constructor(
         // grouping heuristic can take a bridged SDK payment for a mixing
         // transaction, and a membership without its group row would hide that
         // payment from the SDK pass.
-        if (dashjWritesRows) txGroupCacheDao.insertAll(groupEntries)
+        //
+        // Ownership is checked again and both writes are made under the row-write
+        // lock: the check above was made before this batch suspended, the cutover can
+        // commit meanwhile, and a whole row or a membership written after that would
+        // undo, or hide a transaction from, what the SDK pass wrote.
+        if (dashjWritesRows) {
+            displayCacheRefreshBus.rowWrites.withLock {
+                if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return@withLock
+                if (displayEntries.isNotEmpty()) {
+                    val beforeCount = txDisplayCacheDao.getCount()
+                    // Never regress an SDK-stamped row: mid-rescan the dashj wrapper computes a
+                    // "Received +change"/no-contact misread for a contact send the SDK already
+                    // corrected — merge so contact identity and direction/shape are preserved.
+                    txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(displayEntries))
+                    val afterCount = txDisplayCacheDao.getCount()
+                    if (afterCount != beforeCount) {
+                        log.info(
+                            "updateWrappedList: {} batch txs → {} affected wrappers | display {} → {} rows",
+                            txs.size, affectedWrappers.size, beforeCount, afterCount
+                        )
+                    }
+                }
+                txGroupCacheDao.insertAll(groupEntries)
+            }
+        }
 
         if (unknownTxs.isNotEmpty()) {
             resolveContactsForTransactions(unknownTxs, affectedWrappers)
@@ -1396,11 +1412,11 @@ class TxDisplayCacheService @Inject constructor(
                 }
             // After the cutover the SDK resolver attributes the row
             // ([CutoverUiDataService.requestContactReResolution]).
-            if (updatedEntries.isNotEmpty() && dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
+            if (updatedEntries.isNotEmpty()) {
                 // Attach the freshly-resolved contact but never regress the SDK-stamped
                 // value/direction/status of an already-corrected row (the dashj wrapper
                 // misreads an SDK contact send as "Received +change").
-                txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(updatedEntries))
+                writeDashjRowsIfOwned(updatedEntries)
             }
         }
     }
@@ -1475,10 +1491,24 @@ class TxDisplayCacheService @Inject constructor(
                     metadata[TxId.wrap(txId)]?.customIconId?.toString()
                 )
             }
-        if (updatedEntries.isNotEmpty() && dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
+        if (updatedEntries.isNotEmpty()) {
             // Same preserve-merge as resolveAllContacts: attach the contact, keep the
             // SDK-stamped shape.
-            txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(updatedEntries))
+            writeDashjRowsIfOwned(updatedEntries)
+        }
+    }
+
+    /**
+     * Merge and write dashj-rendered [entries], if dashj still owns the rows. The
+     * ownership check, the read of the current rows (the merge) and the write are
+     * one step under the row-write lock: a check made before the caller suspended
+     * says nothing once the cutover has committed, and a whole row written after
+     * it would undo what the SDK pass wrote.
+     */
+    private suspend fun writeDashjRowsIfOwned(entries: List<TxDisplayCacheEntry>) {
+        displayCacheRefreshBus.rowWrites.withLock {
+            if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return@withLock
+            txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(entries))
         }
     }
 
