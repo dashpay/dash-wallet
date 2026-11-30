@@ -1,0 +1,96 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package de.schildbach.wallet
+
+import android.app.Application
+import de.schildbach.wallet.util.DeferredWalletLoad
+import io.mockk.every
+import io.mockk.spyk
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.util.concurrent.Executor
+
+/**
+ * [WalletApplication.startWalletLoad]: the wallet load of every launch, the
+ * user's own included, runs off the main thread (12.0.2 report, 2026-11-28:
+ * a launcher start parsed a 61.6 MB wallet on the main thread and was killed
+ * for missing the bind deadline at FOREGROUND importance).
+ *
+ * Robolectric's process is a foreground one, so on the old code this start
+ * took the synchronous `fullInitialization()` path.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, sdk = [29], manifest = Config.NONE)
+class WalletApplicationStartWalletLoadTest {
+    @get:Rule val directory = TemporaryFolder()
+
+    private lateinit var app: WalletApplication
+
+    @Before
+    fun setUp() {
+        val walletFile = File(directory.root, "wallet-protobuf").apply { writeBytes(ByteArray(16)) }
+        val plain = WalletApplication()
+        WalletApplication::class.java.getDeclaredField("walletFile").apply {
+            isAccessible = true
+            set(plain, walletFile)
+        }
+        // initEnvironment needs a real application context (assets, system
+        // services); it is the same on every start path and not under test.
+        app = spyk(plain)
+        every { app["initEnvironment"]() } returns Unit
+    }
+
+    @Test
+    fun `a foreground start hands the parse to the worker and returns without loading`() {
+        val queued = mutableListOf<Runnable>()
+
+        app.startWalletLoad(Executor { queued += it })
+
+        assertEquals("the parse is handed to the worker", 1, queued.size)
+        assertTrue("the gate holds readers until the load ends", gate().isInProgress())
+        assertNull("nothing was parsed on the calling (main) thread", field("wallet"))
+        assertFalse(field("walletLoadFailed") as Boolean)
+    }
+
+    @Test
+    fun `a worker that cannot start opens degraded and strands no reader`() {
+        app.startWalletLoad(Executor { throw OutOfMemoryError("unable to create native thread") })
+
+        assertTrue(field("walletLoadFailed") as Boolean)
+        assertFalse("no gate is left for a worker that never ran", gate().isInProgress())
+        // Returns at once: a stranded gate would block this main-thread read forever.
+        assertTrue(app.isWalletLoadDegraded)
+    }
+
+    private fun gate(): DeferredWalletLoad = field("deferredWalletLoad") as DeferredWalletLoad
+
+    private fun field(name: String): Any? = WalletApplication::class.java.getDeclaredField(name).run {
+        isAccessible = true
+        get(app)
+    }
+}

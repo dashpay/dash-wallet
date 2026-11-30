@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.BooleanSupplier
 
 /**
- * The wallet load of a BACKGROUND process start, moved off the main thread.
+ * The wallet load of a process start, moved off the main thread.
  *
  * ## Why (12000022 crash reports, Pixel 8a, 61.6 MB wallet)
  *
@@ -62,7 +62,16 @@ import java.util.function.BooleanSupplier
  *    waits for the main-thread completion, bounded by [offMainTimeoutMs], so
  *    no unforeseen lock cycle through the main thread can turn into a hang.
  *
- * A foreground start (the user opening the app) is left exactly as it was.
+ * ## Foreground starts too (12.0.2 report, 2026-11-28)
+ *
+ * This first covered background starts only: a launch the user opened kept
+ * the synchronous load. On the same wallet a launcher start then took 6-9 s to
+ * parse and 2-5 s to check on the main thread, and two such launches in a row
+ * were killed for missing the bind deadline at FOREGROUND importance, which
+ * counts as a crash and put the next launch in safe mode. Every launch now
+ * loads this way; the first activity waits for the load in
+ * `onActivityPreCreated`, before it has a window, where no start-up deadline
+ * applies.
  */
 class DeferredWalletLoad @JvmOverloads constructor(
     private val isMainThread: BooleanSupplier,
@@ -221,36 +230,29 @@ class DeferredWalletLoad @JvmOverloads constructor(
          * VISIBLE mean the user is waiting. A foreground SERVICE (125, which is
          * what an alarm's `startForegroundService` gets), perceptible, service
          * and cached are all background starts. 0 or anything unreadable is
-         * treated as foreground, which keeps today's synchronous load.
+         * reported as foreground.
          */
         @JvmStatic
         internal fun isBackgroundImportance(importance: Int): Boolean =
             importance > IMPORTANCE_FOREGROUND && importance != IMPORTANCE_VISIBLE
 
-        /** How the last [isBackgroundStart] decided, for the start-up log. */
-        @Volatile
-        @JvmStatic
-        var lastDecision: String = "not evaluated"
-            private set
-
         /**
-         * Whether THIS process was started for background work, not for the
-         * user. Any doubt answers false, which keeps today's synchronous load.
-         * Never throws.
+         * Who started THIS process, for the start-up log: the user (launcher,
+         * recents, an activity start) or background work (alarm, job,
+         * broadcast, service…). Diagnostic only: every launch loads the wallet
+         * off the main thread, whoever started it. Never throws.
          *
          * API 35+: the NEWEST start record is this process's own, still in
          * progress. Its `pid` is not usable: the system records 0 there (seen
          * on API 36, 2026-09-29), so matching on `Process.myPid()` never found
-         * the record and every start fell back to "foreground". A newest record
-         * that is no longer in progress belongs to an earlier process, and the
-         * importance fallback decides instead.
+         * the record. A newest record that is no longer in progress belongs to
+         * an earlier process, and the importance fallback answers instead.
          */
         @JvmStatic
-        fun isBackgroundStart(context: Context): Boolean = try {
+        fun describeStart(context: Context): String = try {
             val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             if (activityManager == null) {
-                lastDecision = "no ActivityManager: foreground"
-                false
+                "no ActivityManager"
             } else {
                 val start: ApplicationStartInfo? =
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
@@ -261,19 +263,16 @@ class DeferredWalletLoad @JvmOverloads constructor(
                     }
                 if (start != null) {
                     val background = !isForegroundStartReason(start.reason)
-                    lastDecision = "start reason ${start.reason}: ${if (background) "background" else "foreground"}"
-                    background
+                    "start reason ${start.reason}: ${if (background) "background" else "foreground"}"
                 } else {
                     val info = ActivityManager.RunningAppProcessInfo()
                     ActivityManager.getMyMemoryState(info)
                     val background = isBackgroundImportance(info.importance)
-                    lastDecision = "importance ${info.importance}: ${if (background) "background" else "foreground"}"
-                    background
+                    "importance ${info.importance}: ${if (background) "background" else "foreground"}"
                 }
             }
         } catch (t: Throwable) {
-            lastDecision = "failed ($t): foreground"
-            false
+            "unknown (${t.javaClass.simpleName})"
         }
     }
 }

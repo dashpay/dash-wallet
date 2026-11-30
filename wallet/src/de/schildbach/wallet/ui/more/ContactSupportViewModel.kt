@@ -177,7 +177,7 @@ class ContactSupportViewModel @Inject constructor(
      * so no retry can start between the two reads here. Off the main thread
      * one could, and the wallet read would then wait for the whole parse
      * (review, #1594). Outside a retry neither read waits on the main thread:
-     * a background start's deferred load finished before the first activity
+     * the launch's deferred load finished before the first activity
      * was created (onActivityPreCreated), and the only other gate is a retry's.
      * (A retry clears the flag inside its own main-thread completion, after
      * the parse, so a read there finds the load done and does not wait.)

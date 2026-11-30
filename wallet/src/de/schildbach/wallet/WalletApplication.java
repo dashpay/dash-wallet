@@ -152,6 +152,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -243,9 +244,9 @@ public class WalletApplication extends MultiDexApplication
     private volatile Wallet committedWallet;
 
     /**
-     * The wallet load of a BACKGROUND process start, run off the main thread so
-     * onCreate meets the system's start-up deadline (see DeferredWalletLoad).
-     * Inactive on a foreground start, which loads synchronously as before.
+     * This launch's wallet load, run off the main thread so onCreate meets the
+     * system's start-up deadline (see DeferredWalletLoad and
+     * {@link #startWalletLoad}). Inactive when the launch loads no wallet.
      * Replaced by a fresh one-shot gate for each safe-mode retry
      * ({@link #retryWalletLoadAfterSafeMode}), which loads the same way.
      */
@@ -546,7 +547,7 @@ public class WalletApplication extends MultiDexApplication
         // registered; the sampler itself waits an interval before its first
         // scan, since the monitor reads "background" until an activity starts.
         ThreadCpuSampler.start();
-        // A background start's deferred wallet load must be finished before
+        // The launch's deferred wallet load must be finished before
         // ANY activity is created (review, 2026-09-30). UI lifecycle code reads
         // the wallet synchronously (fragments' onAttach, view models); blocked
         // there with a window already showing, a mid-load open could take an
@@ -597,48 +598,8 @@ public class WalletApplication extends MultiDexApplication
                         StartupBreadcrumbs.SAFE_MODE_THRESHOLD);
                 StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_WALLET_LOAD_SKIPPED_SAFE_MODE,
                         "WALLET_LOAD_SKIPPED_SAFE_MODE");
-            } else if (logStartKind(DeferredWalletLoad.isBackgroundStart(this))) {
-                // A BACKGROUND start (alarm, job, broadcast, service): parse and
-                // check the wallet on a worker so onCreate returns inside the
-                // system's start-up deadline. A 61 MB wallet took 9-11 s to
-                // parse plus ~4 s to check here, and every such start was
-                // killed ("[BIND APPLICATION ANR] bg anr"). The main-thread half
-                // (publish, finalizeInitialization, the milestone) follows in
-                // finishDeferredWalletLoad; anything that asks for the wallet
-                // meanwhile waits in the gate.
-                StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_WALLET_LOAD_BEGIN, "WALLET_LOAD_BEGIN",
-                        "size=" + walletFile.length());
-                StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_WALLET_LOAD_DEFERRED, "WALLET_LOAD_DEFERRED");
-                log.info("background start: loading the wallet off the main thread");
-                initEnvironment();
-                final Handler mainHandler = new Handler(Looper.getMainLooper());
-                deferredWalletLoad.start(
-                        this::runDeferredWalletLoad,
-                        this::finishDeferredWalletLoad,
-                        mainHandler::post,
-                        runnable -> new Thread(runnable, "wallet-load").start());
             } else {
-                StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_WALLET_LOAD_BEGIN, "WALLET_LOAD_BEGIN",
-                        "size=" + walletFile.length());
-                try {
-                    fullInitialization();
-                } catch (final Throwable t) {
-                    // The un-degradable stage failed in a way the internal
-                    // recovery (restore-from-backup) did not handle: an
-                    // OutOfMemoryError parsing a huge protobuf, an
-                    // Error("cannot read backup"), anything unforeseen. DO NOT
-                    // crash the launch and DO NOT touch the wallet file — open
-                    // degraded so OnboardingActivity can offer the crash
-                    // report instead of looping.
-                    walletLoadFailed = true;
-                    log.error("wallet load FAILED — opening degraded for crash reporting", t);
-                    StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_WALLET_LOAD_FAILED,
-                            "WALLET_LOAD_FAILED", t.getClass().getName() + ": " + t.getMessage());
-                    try {
-                        CrashReporter.saveBackgroundTrace(t, packageInfoProvider.getPackageInfo());
-                    } catch (final Throwable ignored) {
-                    }
-                }
+                startWalletLoad(runnable -> new Thread(runnable, "wallet-load").start());
             }
         }
 
@@ -687,7 +648,7 @@ public class WalletApplication extends MultiDexApplication
         // reclaiming a backgrounded app, a swipe-away, a reboot) is not a launch
         // failure and must never latch safe mode.
         //
-        // A deferred (background) wallet load marks it instead, from
+        // A launch that is loading the wallet marks it instead, from
         // finishDeferredWalletLoad, once the load has actually finished.
         if (!deferredWalletLoad.isInProgress()) {
             StartupBreadcrumbs.markLaunchComplete();
@@ -695,9 +656,60 @@ public class WalletApplication extends MultiDexApplication
     }
 
     /**
-     * The worker half of a background start's wallet load: the parse and the
-     * consistency check, exactly as a synchronous start runs them. Failures are
-     * handled as the synchronous path's catch handles them.
+     * Start this launch's wallet load: the parse and the consistency check on
+     * {@code worker}, so onCreate returns inside the system's start-up
+     * deadline. The main-thread half (publish, finalizeInitialization, the
+     * launch-complete milestone) follows in {@link #finishDeferredWalletLoad};
+     * anything that asks for the wallet meanwhile waits in the gate.
+     *
+     * <p>Every start loads this way, the user's own launches included. A
+     * 61.6 MB wallet took 6-9 s to parse and 2-5 s to check on the main
+     * thread of a launcher start, and two such launches in a row were killed
+     * ("[BIND APPLICATION ANR] … failed to complete startup", importance
+     * FOREGROUND), which put the next launch in safe mode (12.0.2 report,
+     * 2026-11-28). The first activity still waits for the load in
+     * onActivityPreCreated, where no start-up deadline applies.
+     *
+     * <p>A failure to start the load opens the app degraded, as a failed
+     * parse does, and never leaves a gate that no worker will release.
+     */
+    @VisibleForTesting
+    @MainThread
+    void startWalletLoad(final Executor worker) {
+        // Diagnostic only: every start loads off the main thread.
+        logStartKind();
+        StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_WALLET_LOAD_BEGIN, "WALLET_LOAD_BEGIN",
+                "size=" + walletFile.length());
+        StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_WALLET_LOAD_DEFERRED, "WALLET_LOAD_DEFERRED");
+        log.info("loading the wallet off the main thread");
+        try {
+            initEnvironment();
+            final Handler mainHandler = new Handler(Looper.getMainLooper());
+            deferredWalletLoad.start(
+                    this::runDeferredWalletLoad,
+                    this::finishDeferredWalletLoad,
+                    mainHandler::post,
+                    worker);
+        } catch (final Throwable t) {
+            // DO NOT crash the launch and DO NOT touch the wallet file — open
+            // degraded so OnboardingActivity can offer the crash report.
+            walletLoadFailed = true;
+            log.error("wallet load could not start — opening degraded for crash reporting", t);
+            StartupBreadcrumbs.mark(StartupBreadcrumbs.STAGE_WALLET_LOAD_FAILED,
+                    "WALLET_LOAD_FAILED", t.getClass().getName());
+            try {
+                CrashReporter.saveBackgroundTrace(t, packageInfoProvider.getPackageInfo());
+            } catch (final Throwable ignored) {
+            }
+            // If the gate opened but its worker never ran, nothing would ever
+            // release it: end it here (main thread, which is where it ends).
+            deferredWalletLoad.runCompletion();
+        }
+    }
+
+    /**
+     * The worker half of a launch's wallet load: the parse and the consistency
+     * check. Failures open the app degraded, with the wallet file untouched.
      */
     private void runDeferredWalletLoad() {
         try {
@@ -716,8 +728,8 @@ public class WalletApplication extends MultiDexApplication
     }
 
     /**
-     * The main-thread half: publish the wallet and finish initialisation, as
-     * the synchronous path does right after the check, then mark the milestone.
+     * The main-thread half: publish the wallet and finish initialisation right
+     * after the check, then mark the milestone.
      * Runs once, posted by the worker or inline from the gate.
      */
     private void finishDeferredWalletLoad() {
@@ -738,20 +750,19 @@ public class WalletApplication extends MultiDexApplication
         log.info("deferred wallet load finished (loaded={}, safeModeRetry={})",
                 wallet != null && !walletLoadFailed, safeModeRetryInProgress);
         // A safe-mode retry runs long after this launch was declared complete;
-        // only a deferred background start still owes the milestone.
+        // only the launch's own deferred load still owes the milestone.
         if (!safeModeRetryInProgress) {
             StartupBreadcrumbs.markLaunchComplete();
         }
     }
 
-    /** Log how the background/foreground start decision was made; returns it unchanged. */
-    private boolean logStartKind(final boolean background) {
-        log.info("STARTUP start kind: {}", DeferredWalletLoad.getLastDecision());
-        return background;
+    /** Log who started this process (the user, or background work). */
+    private void logStartKind() {
+        log.info("STARTUP start kind: {}", DeferredWalletLoad.describeStart(this));
     }
 
     /**
-     * A reader's wait for a background start's wallet load, if one is running
+     * A reader's wait for the launch's wallet load, if one is running
      * (see DeferredWalletLoad): always past the parse and check, so the field
      * is never null-because-loading or provisional; the main-thread completion
      * after that only up to the gate's bound.
@@ -776,9 +787,8 @@ public class WalletApplication extends MultiDexApplication
     /**
      * For a background component that changes the wallet it got from
      * {@link #getWallet()} (BootstrapReceiver's upgrade and maintenance on
-     * MY_PACKAGE_REPLACED): wait until a background start's load has finished
-     * completely, main-thread initialisation included, as it would have before
-     * any receiver ran in a synchronous start. A no-op otherwise.
+     * MY_PACKAGE_REPLACED): wait until the launch's wallet load has finished
+     * completely, main-thread initialisation included. A no-op otherwise.
      */
     @WorkerThread
     public void awaitWalletReadyForMutation() {
@@ -801,7 +811,7 @@ public class WalletApplication extends MultiDexApplication
      * fullInitialization() inline from the button's click handler, so a large
      * wallet's 5-13 s parse blocked the main thread and both of his retries
      * died of "Input dispatching timed out". It now loads the way a
-     * background start does: the parse and check on a worker behind a fresh
+     * normal launch does: the parse and check on a worker behind a fresh
      * {@link DeferredWalletLoad} gate, the publish and initialisation posted
      * back to the main thread.
      *
