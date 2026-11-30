@@ -163,12 +163,16 @@ class ExternalSendFragment : Fragment() {
         scanLauncher.launch(ScanActivity.getIntent(activity))
     }
 
-    /** The clipboard is read only here, on the user's tap; its text is never logged. */
+    /**
+     * The clipboard is read only here, on the user's tap; its text is never logged. Only an
+     * item's own text is read: `coerceToText` would open a URI-only item through another
+     * app's content provider on the main thread, and an address is never one.
+     */
     private fun showClipboard() {
         val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         val clip = clipboard?.primaryClip
         val text = if (clip != null && clip.itemCount > 0) {
-            clip.getItemAt(0).coerceToText(requireContext())?.toString()
+            clip.getItemAt(0).text?.toString()
         } else {
             null
         }

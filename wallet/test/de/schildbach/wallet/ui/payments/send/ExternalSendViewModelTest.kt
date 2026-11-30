@@ -258,6 +258,33 @@ class ExternalSendViewModelTest {
         assertTrue(viewModel.uiState.value.clipboardEntries.isEmpty())
     }
 
+    @Test
+    fun clipboard_onlyTheFirstTokensAreValidated() {
+        val viewModel = buildViewModel()
+        val filler = List(ExternalSendViewModel.MAX_CLIPBOARD_TOKENS) { "word" }.joinToString(" ")
+        viewModel.onClipboardRead("$filler $shieldedAddress")
+        assertTrue(viewModel.uiState.value.clipboardEntries.isEmpty())
+
+        viewModel.onClipboardRead("${filler.substringAfter(' ')} $shieldedAddress")
+        assertEquals(listOf(shieldedAddress), viewModel.uiState.value.clipboardEntries)
+    }
+
+    @Test
+    fun clipboard_textPastTheCharacterBound_isIgnored() {
+        val viewModel = buildViewModel()
+        val padding = " ".repeat(ExternalSendViewModel.MAX_CLIPBOARD_CHARS)
+        viewModel.onClipboardRead("$padding$shieldedAddress")
+        assertTrue(viewModel.uiState.value.clipboardEntries.isEmpty())
+    }
+
+    /** A token too long to be any destination does not hide a real address next to it. */
+    @Test
+    fun clipboard_withAnOversizedToken_stillOffersTheAddress() {
+        val viewModel = buildViewModel()
+        viewModel.onClipboardRead("${"2".repeat(4_000)} $shieldedAddress")
+        assertEquals(listOf(shieldedAddress), viewModel.uiState.value.clipboardEntries)
+    }
+
     // ── source choice ────────────────────────────────────────────────────────
 
     @Test

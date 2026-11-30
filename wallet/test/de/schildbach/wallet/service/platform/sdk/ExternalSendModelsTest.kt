@@ -385,6 +385,41 @@ class ExternalSendModelsTest {
         }
     }
 
+    // ── Oversized input ───────────────────────────────────────────────
+
+    @Test
+    fun base58LengthBounds_coverTheLongestRealEncodings() {
+        // The largest 25-byte (Core) and 32-byte (identity) values encode at the bound.
+        assertEquals(35, Base58.encode(ByteArray(25) { -1 }).length)
+        assertEquals(MAX_IDENTITY_ID_BASE58_LENGTH, Base58.encode(ByteArray(32) { -1 }).length)
+        val longestId = Base58.encode(ByteArray(32) { -1 })
+        assertEquals(SendDestination.Identity(longestId), valid(longestId, main))
+        // bech32m destinations are longer than either bound and are not affected by them.
+        assertTrue(shieldedTest.length > MAX_IDENTITY_ID_BASE58_LENGTH)
+        assertEquals(SendDestination.Shielded(shieldedTest), valid(shieldedTest, test))
+        assertEquals(SendDestination.Shielded(shieldedTest), valid("dash:$shieldedTest", test))
+    }
+
+    @Test
+    fun base58_oneCharacterPastTheBound_isRejectedBeforeDecoding() {
+        assertNull(decodeIdentityId("2".repeat(MAX_IDENTITY_ID_BASE58_LENGTH + 1)))
+        assertEquals(DestinationParse.Invalid, detectSendDestination("2".repeat(36), main))
+        assertEquals(DestinationParse.Invalid, detectSendDestination("2".repeat(45), main))
+    }
+
+    /**
+     * Base58 decoding is quadratic: a pasted 200k-character token would take far longer
+     * than the timeout if it reached either decoder (directly or as a `dash:` URI path).
+     */
+    @Test(timeout = 5_000)
+    fun anOversizedToken_isInvalid_withoutBeingDecoded() {
+        val huge = "2".repeat(200_000)
+        assertEquals(DestinationParse.Invalid, detectSendDestination(huge, main))
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$huge", main))
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$huge?amount=1", main))
+        assertNull(decodeIdentityId(huge))
+    }
+
     // ── Core → Platform record and arithmetic ─────────────────────────
 
     private val outPoint = "ab".repeat(32) + ":0"

@@ -109,6 +109,19 @@ private const val PLATFORM_HASH_LENGTH = 20
 /** Identity ids are 32 bytes. */
 internal const val IDENTITY_ID_LENGTH = 32
 
+/**
+ * The longest base58 string of 32 bytes (an identity id): ceil(32 * log(256) / log(58)) = 44.
+ * Checked BEFORE decoding: base58 decoding is quadratic in the input length and only
+ * checks the decoded size afterwards, so a pasted megabyte would freeze the UI thread.
+ */
+internal const val MAX_IDENTITY_ID_BASE58_LENGTH = 44
+
+/**
+ * The longest base58check Core address (1 version + 20 hash160 + 4 checksum = 25 bytes):
+ * ceil(25 * log(256) / log(58)) = 35. Checked before decoding, as above.
+ */
+private const val MAX_CORE_ADDRESS_BASE58_LENGTH = 35
+
 private const val MAINNET_HRP = "dash"
 private const val TESTNET_HRP = "tdash"
 
@@ -156,7 +169,7 @@ internal fun isP2pkhPlatformAddress(address: String): Boolean {
 /** The 32 bytes of a base58 identity id, or null when [identityIdBase58] is not one. */
 internal fun decodeIdentityId(identityIdBase58: String): ByteArray? {
     val trimmed = identityIdBase58.trim()
-    if (trimmed.isEmpty()) return null
+    if (trimmed.isEmpty() || trimmed.length > MAX_IDENTITY_ID_BASE58_LENGTH) return null
     val bytes = try {
         Base58.decode(trimmed)
     } catch (e: AddressFormatException) {
@@ -216,6 +229,8 @@ private fun detectPlainDestination(input: String, network: AddressNetwork): Dest
 
 /** A base58check Core address: Valid / WrongNetwork, or null when the input is not one at all. */
 private fun detectCoreAddress(input: String, network: AddressNetwork): DestinationParse? {
+    // Too long to be one: never hand it to the quadratic base58 decoder.
+    if (input.length > MAX_CORE_ADDRESS_BASE58_LENGTH) return null
     val decoded = try {
         AddressUtils.decode(input)
     } catch (e: AddressFormatException) {

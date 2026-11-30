@@ -318,6 +318,14 @@ class ExternalSendViewModel internal constructor(
         private const val FIAT_DECIMALS = 2
         private const val MAX_CLIPBOARD_ENTRIES = 3
 
+        /** Clipboard text read past this is ignored: far more than a few addresses or URIs. */
+        internal const val MAX_CLIPBOARD_CHARS = 4096
+
+        /** Whitespace-separated clipboard tokens validated at most, before the entries are taken. */
+        internal const val MAX_CLIPBOARD_TOKENS = 64
+
+        private val WHITESPACE = Regex("\\s+")
+
         /** "tdash1z...lrs27eg4" — the first 7 and last 8 characters of a long address or id. */
         fun shorten(value: String, head: Int = 7, tail: Int = 8): String =
             if (value.length <= head + tail + 3) value else "${value.take(head)}...${value.takeLast(tail)}"
@@ -452,14 +460,21 @@ class ExternalSendViewModel internal constructor(
 
     /**
      * The user tapped "Show clipboard": [text] is the clipboard's text, read only on that tap.
-     * Only tokens that are destinations of this network are offered.
+     * Only tokens that are destinations of this network are offered. This runs on the main
+     * thread, so the text and the number of tokens validated are bounded first
+     * ([MAX_CLIPBOARD_CHARS], [MAX_CLIPBOARD_TOKENS]), and validation stops at the
+     * [MAX_CLIPBOARD_ENTRIES]th entry.
      */
     fun onClipboardRead(text: String?) {
         val entries = text.orEmpty()
-            .split(Regex("\\s+"))
-            .filter { it.isNotEmpty() && detectSendDestination(it, network) is DestinationParse.Valid }
+            .take(MAX_CLIPBOARD_CHARS)
+            .splitToSequence(WHITESPACE)
+            .filter { it.isNotEmpty() }
+            .take(MAX_CLIPBOARD_TOKENS)
+            .filter { detectSendDestination(it, network) is DestinationParse.Valid }
             .distinct()
             .take(MAX_CLIPBOARD_ENTRIES)
+            .toList()
         _uiState.update { it.copy(clipboardShown = true, clipboardEntries = entries) }
     }
 
