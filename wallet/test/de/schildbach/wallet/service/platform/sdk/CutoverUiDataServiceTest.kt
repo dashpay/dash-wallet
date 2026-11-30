@@ -749,6 +749,70 @@ class CutoverUiDataServiceTest {
         }
     }
 
+    // ── The stored historical exchange rate ─────────────────────────────
+
+    @Test
+    fun syncPlan_insertTakesTheStoredRateOverTheCurrentOne() {
+        val received = record(firstByte = 7, net = 50_000_000, context = 2, direction = 0)
+        val stored = TxStoredRate("USD", 281_500L)
+
+        val withStored = planL1DisplaySync(
+            listOf(received), emptyMap(), emptySet(), resolve, now,
+            incomingFiatCode = "USD", incomingFiatValue = 359_900L,
+            storedRateByTxid = mapOf(received.txidHex to stored)
+        ).inserts.single()
+        assertEquals("USD", withStored.exchangeRateFiatCode)
+        assertEquals(281_500L, withStored.exchangeRateFiatValue)
+
+        // No stored rate: the current rate, as before.
+        val withoutStored = planL1DisplaySync(
+            listOf(received), emptyMap(), emptySet(), resolve, now,
+            incomingFiatCode = "USD", incomingFiatValue = 359_900L
+        ).inserts.single()
+        assertEquals(359_900L, withoutStored.exchangeRateFiatValue)
+    }
+
+    @Test
+    fun syncPlan_storedRateArrivingLaterReplacesTheRateOnEveryKindOfRow() {
+        val stored = TxStoredRate("USD", 281_500L)
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+        // A plain row stamped with the rate of the day it was first seen, a gift-card
+        // row (never-touch for its shape) and a service-tagged row.
+        val plain = cacheEntry(rowId = displayHex(9), title = "Sent").copy(
+            valueSatoshis = -35_459_707L, exchangeRateFiatCode = "USD", exchangeRateFiatValue = 359_900L
+        )
+        val giftCard = plain.copy(
+            title = "Gift card · CVS",
+            filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+        )
+        val serviced = plain.copy(service = "CrowdNode")
+        for (existing in listOf(plain, giftCard, serviced)) {
+            val plan = planL1DisplaySync(
+                listOf(sent), mapOf(existing.rowId to existing), emptySet(), resolve, now,
+                incomingFiatCode = "USD", incomingFiatValue = 400_000L,
+                storedRateByTxid = mapOf(sent.txidHex to stored)
+            )
+            assertEquals(existing.copy(exchangeRateFiatValue = 281_500L), plan.updates.single())
+            // Settled: the next pass writes nothing.
+            val settled = plan.updates.single()
+            assertTrue(
+                planL1DisplaySync(
+                    listOf(sent), mapOf(settled.rowId to settled), emptySet(), resolve, now,
+                    storedRateByTxid = mapOf(sent.txidHex to stored)
+                ).updates.isEmpty()
+            )
+        }
+    }
+
+    @Test
+    fun storedRateParsesOrIsSkipped() {
+        // Fiat keeps eight decimals, like the rate a history row stores.
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15"))
+        assertEquals(null, storedRateOrNull("USD", "not a number"))
+        val row = cacheEntry(rowId = displayHex(9), title = "Sent")
+        assertSame(row, withStoredRate(row, null))
+    }
+
     @Test
     fun plannedUpdateIsDroppedWhenItsRowChangedSinceThePassReadIt() {
         val read = giftCardCachedAsReceipt(9)
@@ -5370,7 +5434,11 @@ class CutoverUiDataServiceTest {
         // The three mixing txs collapsed into ONE per-day "Mixing" group row…
         val groupRows = slot<List<TxDisplayCacheEntry>>()
         val removedIds = slot<List<String>>()
-        coVerify { displayDao.upsertGroupRows(capture(groupRows), capture(removedIds)) }
+        // Memberships, group row and removed member rows in ONE transaction.
+        val members = slot<List<TxGroupCacheEntry>>()
+        coVerify {
+            displayDao.upsertGroupRowsWithMemberships(capture(members), capture(groupRows), capture(removedIds))
+        }
         val row = groupRows.captured.single()
         assertTrue(row.rowId.startsWith(MIXING_GROUP_ROWID_PREFIX))
         assertEquals(resolve(R.string.coinjoin_mixing_transactions), row.title)
@@ -5382,8 +5450,6 @@ class CutoverUiDataServiceTest {
         assertEquals(setOf(displayHex(1), displayHex(2), displayHex(3)), removedIds.captured.toSet())
         // …their membership is persisted for the group-cache readers
         // (detail-on-tap, later-pass exclusion, dashj-side writers)…
-        val members = slot<List<TxGroupCacheEntry>>()
-        coVerify { groupDao.insertAll(capture(members)) }
         assertEquals(3, members.captured.size)
         assertTrue(
             members.captured.all {
@@ -5422,7 +5488,7 @@ class CutoverUiDataServiceTest {
         service.start()
         runCurrent()
 
-        coVerify(exactly = 0) { displayDao.upsertGroupRows(any(), any()) }
+        coVerify(exactly = 0) { displayDao.upsertGroupRowsWithMemberships(any(), any(), any()) }
         coVerify(exactly = 0) { displayDao.insertAll(any()) }
         coVerify(exactly = 0) { groupDao.insertAll(any()) }
     }

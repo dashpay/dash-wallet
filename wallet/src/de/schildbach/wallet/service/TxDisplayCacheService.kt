@@ -74,7 +74,6 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import org.bitcoinj.core.Sha256Hash
-import org.bitcoinj.utils.Fiat
 import org.bitcoinj.core.Transaction
 import org.bitcoinj.wallet.WalletEx
 import de.schildbach.wallet.data.WalletData
@@ -539,18 +538,6 @@ class TxDisplayCacheService @Inject constructor(
                             decorated.size,
                             decorated.take(8).joinToString { "${it.rowId.take(8)} memo=${it.comment.length} chars" }
                         )
-                    }
-                    // The historical exchange rate comes with the same metadata. The
-                    // dashj rebuild used to carry it into the row; the SDK pass only
-                    // stamps today's rate on a row that has none.
-                    val rated = planRateDecorations(historicalRatesFor(wrapperlessIds), existingRows)
-                    if (rated.isNotEmpty()) {
-                        displayCacheRefreshBus.rowWrites.withLock {
-                            rated.forEach { (rowId, rate) ->
-                                txDisplayCacheDao.updateExchangeRate(rowId, rate.first, rate.second)
-                            }
-                        }
-                        _currentPagingSource.value?.invalidate()
                     }
                 }
             }
@@ -1044,7 +1031,11 @@ class TxDisplayCacheService @Inject constructor(
                 // dashj wallet synced all of that history itself. Rows are only added,
                 // so one the SDK wrote meanwhile is never replaced.
                 val allEntries = wrappers.map { renderEntry(it) }
-                txDisplayCacheDao.seedMissing(allEntries, groupEntriesOf(wrappers))
+                // Under the row-write lock: the SDK pass extends mixing groups under it
+                // and rechecks memberships there, so the two cannot interleave.
+                displayCacheRefreshBus.rowWrites.withLock {
+                    txDisplayCacheDao.seedMissing(allEntries, groupEntriesOf(wrappers))
+                }
                 log.info(
                     "updateDisplayCache: seeded up to {} missing rows from dashj in {}ms",
                     allEntries.size, System.currentTimeMillis() - t0
@@ -1674,33 +1665,6 @@ class TxDisplayCacheService @Inject constructor(
         if (changed > 0) _currentPagingSource.value?.invalidate()
     }
 
-    /**
-     * The historical exchange rate each of [txIds] carries in its metadata, as
-     * (currency code, fiat value per DASH). One table read for a large batch (the
-     * first metadata emission of a launch lists every transaction).
-     */
-    private suspend fun historicalRatesFor(txIds: List<String>): Map<String, Pair<String, Long>> {
-        val wanted = txIds.toHashSet()
-        val all = if (txIds.size > 50) {
-            metadataProvider.getAllTransactionMetadata()
-        } else {
-            txIds.mapNotNull { metadataProvider.getTransactionMetadata(TxId.wrap(it)) }
-        }
-        val rates = HashMap<String, Pair<String, Long>>()
-        for (meta in all) {
-            val id = meta.txId.toString()
-            val code = meta.currencyCode
-            val rate = meta.rate
-            if (id !in wanted || code == null || rate == null) continue
-            try {
-                rates[id] = code to Fiat.parseFiat(code, rate).value
-            } catch (e: IllegalArgumentException) {
-                log.warn("unparseable historical rate for {}", id.take(8))
-            }
-        }
-        return rates
-    }
-
     private fun computeFilterFlags(wrapper: TransactionWrapper): Int {
         val bag = walletData.transactionBag
         var flags = 0
@@ -2049,21 +2013,6 @@ internal fun planGroupMemoUpdates(
 ): Map<String, String> = memberships
     .filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE && it.sortOrder == 0 }
     .associate { it.groupId to memoOf(it.txId) }
-
-/**
- * The rows whose cached exchange rate differs from the historical rate their
- * metadata carries ([rateByTxId]: currency code and fiat value per DASH), by row
- * id. The metadata is the source of a transaction's historical rate; the SDK
- * pass can only stamp the rate of the day it first saw the row. Rows not cached
- * are skipped. Pure.
- */
-internal fun planRateDecorations(
-    rateByTxId: Map<String, Pair<String, Long>>,
-    existingByRowId: Map<String, TxDisplayCacheEntry>
-): Map<String, Pair<String, Long>> = rateByTxId.filter { (txId, rate) ->
-    val existing = existingByRowId[txId] ?: return@filter false
-    existing.exchangeRateFiatCode != rate.first || existing.exchangeRateFiatValue != rate.second
-}
 
 /**
  * The changed txids whose rows take the metadata decoration directly

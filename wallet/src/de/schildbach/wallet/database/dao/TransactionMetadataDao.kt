@@ -62,6 +62,17 @@ interface TransactionMetadataDao {
     )
     suspend fun loadPresentableMetadata(txIds: List<TxId>): Map<TxId, PresentableTxMetadata>
 
+    /**
+     * The stored historical exchange rate of each of [txIds] that has one (callers
+     * chunk below SQLite's 999-variable cap). A plain column read: it needs no
+     * loaded wallet, unlike [load]'s callers that fill in a default tax category.
+     */
+    @Query(
+        """SELECT txId, currencyCode, rate FROM transaction_metadata
+        WHERE txId IN (:txIds) AND currencyCode IS NOT NULL AND rate IS NOT NULL"""
+    )
+    suspend fun loadHistoricalRates(txIds: List<TxId>): List<TxHistoricalRate>
+
     @Query("SELECT * FROM transaction_metadata WHERE timestamp <= :end and timestamp >= :start")
     fun observeByTimestampRange(start: Long, end: Long): Flow<List<TransactionMetadata>>
 
@@ -86,3 +97,6 @@ interface TransactionMetadataDao {
     @Query("DELETE FROM transaction_metadata")
     suspend fun clear()
 }
+
+/** One row of [TransactionMetadataDao.loadHistoricalRates]: fiat [rate] per DASH in [currencyCode]. */
+data class TxHistoricalRate(val txId: TxId, val currencyCode: String, val rate: String)

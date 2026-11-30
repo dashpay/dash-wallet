@@ -171,12 +171,20 @@ interface TxDisplayCacheDao {
         insertGroupEntries(memberships)
     }
 
-    /** Set only the historical exchange rate of the row [rowId]. Returns the number of rows updated. */
-    @Query(
-        "UPDATE tx_display_cache SET exchangeRateFiatCode = :code, exchangeRateFiatValue = :value " +
-            "WHERE rowId = :rowId"
-    )
-    suspend fun updateExchangeRate(rowId: String, code: String, value: Long): Int
+    /**
+     * Extend mixing groups: the new [memberships], the group [rows] in and the
+     * members' own rows ([removeRowIds]) out, in ONE transaction. A membership
+     * committed without its group row hides the transaction from every later pass.
+     */
+    @Transaction
+    suspend fun upsertGroupRowsWithMemberships(
+        memberships: List<TxGroupCacheEntry>,
+        rows: List<TxDisplayCacheEntry>,
+        removeRowIds: List<String>
+    ) {
+        insertGroupEntries(memberships)
+        upsertGroupRows(rows, removeRowIds)
+    }
 
     @Query("DELETE FROM tx_display_cache")
     suspend fun deleteAll()

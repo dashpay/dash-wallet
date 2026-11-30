@@ -617,6 +617,34 @@ internal fun giftCardRowFromRecord(
     )
 }
 
+/** A transaction's stored historical exchange rate: [fiatValue] of [fiatCode] per DASH. */
+internal data class TxStoredRate(val fiatCode: String, val fiatValue: Long)
+
+/** The stored [rate] string of [currencyCode] as a [TxStoredRate], or null when it does not parse. Pure. */
+internal fun storedRateOrNull(currencyCode: String, rate: String): TxStoredRate? = try {
+    TxStoredRate(currencyCode, org.bitcoinj.utils.Fiat.parseFiat(currencyCode, rate).value)
+} catch (e: IllegalArgumentException) {
+    null
+}
+
+/**
+ * [entry] with the transaction's [stored] historical exchange rate, when there
+ * is one and the row holds another or none. The metadata table is the source of
+ * a transaction's historical rate (recorded when it was sent or received, or
+ * restored from Platform); the rate this writer can stamp by itself is only the
+ * rate of the day it first saw the row. Applied on every pass, so a rate that
+ * arrives after its row converges on the next one. Returns [entry] itself when
+ * nothing changes. Pure, host-testable.
+ */
+internal fun withStoredRate(entry: TxDisplayCacheEntry, stored: TxStoredRate?): TxDisplayCacheEntry =
+    if (stored == null ||
+        (entry.exchangeRateFiatCode == stored.fiatCode && entry.exchangeRateFiatValue == stored.fiatValue)
+    ) {
+        entry
+    } else {
+        entry.copy(exchangeRateFiatCode = stored.fiatCode, exchangeRateFiatValue = stored.fiatValue)
+    }
+
 /**
  * The planned [updates] whose row is still what the pass read: [readByRowId] is
  * the row each update was planned from, [currentByRowId] the row as it is now.
@@ -715,6 +743,12 @@ internal fun planL1DisplaySync(
     // metadata-change emission. Decoration only — never direction/value. Empty = no
     // metadata known (rows insert bare, as before).
     metadataByTxid: Map<String, PresentableTxMetadata> = emptyMap(),
+    // The stored historical exchange rate per txid, read app-side from the metadata
+    // table before this pure planner runs. It wins over the current rate on an
+    // insert and replaces a different rate on any existing row, the never-touch
+    // rows included: a rate is not part of a row's shape ([withStoredRate]).
+    // Empty = no stored rates known (rows keep the current-rate rules).
+    storedRateByTxid: Map<String, TxStoredRate> = emptyMap(),
     // Whether [records] came from the SDK's persisted `transactions` table (the Room
     // SNAPSHOT feed) — one wallet-wide row per txid, and therefore DEFINITIVE for a
     // plain row's direction/amount. False for the engine's instant tx feed, whose
@@ -764,6 +798,7 @@ internal fun planL1DisplaySync(
             // custom (merchant/service) icon. The direction shape above stays the
             // record's — metadata never drives value or direction.
             val meta = metadataByTxid[record.txidHex]
+            val storedRate = storedRateByTxid[record.txidHex]
             inserts += TxDisplayCacheEntry(
                 rowId = plan.rowId,
                 title = resolve(plan.titleRes),
@@ -784,8 +819,8 @@ internal fun planL1DisplaySync(
                 // fiat "not available". The tx happens "now", so the current rate
                 // is the correct historical rate for both directions (and internal
                 // moves). Both fields stay null only when the rate is unavailable.
-                exchangeRateFiatCode = incomingFiatCode,
-                exchangeRateFiatValue = incomingFiatValue,
+                exchangeRateFiatCode = storedRate?.fiatCode ?: incomingFiatCode,
+                exchangeRateFiatValue = storedRate?.fiatValue ?: incomingFiatValue,
                 // Stamp the DIP-15 contact so the row shows the contact avatar
                 // (the adapter renders it only when contact != null / the entry
                 // carries a contactUsername+contactUserId). Null-safe: an
@@ -838,7 +873,8 @@ internal fun planL1DisplaySync(
             } else {
                 withoutCachedFee(redated, record, contact)
             }
-            if (kept != existing) updates += kept
+            val rated = withStoredRate(kept, storedRateByTxid[record.txidHex])
+            if (rated != existing) updates += rated
             continue
         }
         // A service-CLASSIFIED row is only half-rich. The service column is a
@@ -876,6 +912,9 @@ internal fun planL1DisplaySync(
         }
         // Ahead of the service exit so a merchant send converges too.
         updated = withoutCachedFee(updated, record, contact)
+        // So is the stored historical rate. The current-rate stamp further down only
+        // fills a row that still has none.
+        updated = withStoredRate(updated, storedRateByTxid[record.txidHex])
         if (serviceClassified) {
             // Status transitions only (see the guard split above).
             if (updated != existing) updates += updated
@@ -2454,6 +2493,14 @@ class CutoverUiDataService internal constructor(
     private val resolveMetadata: suspend (Collection<String>) -> Map<String, PresentableTxMetadata> =
         { emptyMap() },
     /**
+     * The stored historical exchange rate per display txid, from the metadata
+     * table ([planL1DisplaySync]'s `storedRateByTxid`). Read for every record of a
+     * pass, not only the inserts: a rate restored from Platform can arrive after
+     * its row. Default empty for the snapshot tests.
+     */
+    private val resolveStoredRates: suspend (Collection<String>) -> Map<String, TxStoredRate> =
+        { emptyMap() },
+    /**
      * The engine's instant tx feed ([L1ShadowSyncService.txEvents]) —
      * mempool detections and IS locks, consumed by [txPipeline] ahead of
      * the Room snapshot so receives render pre-block. Empty by default
@@ -2684,6 +2731,13 @@ class CutoverUiDataService internal constructor(
                 .chunked(500)
                 .flatMap { chunk -> transactionMetadataDao.loadPresentableMetadata(chunk).entries }
                 .associate { (id, meta) -> id.toString() to meta }
+        },
+        resolveStoredRates = { txids ->
+            txids.map { hex -> TxId.wrap(hex) }
+                .chunked(500)
+                .flatMap { chunk -> transactionMetadataDao.loadHistoricalRates(chunk) }
+                .mapNotNull { row -> storedRateOrNull(row.currencyCode, row.rate)?.let { row.txId.toString() to it } }
+                .toMap()
         },
         clearContactResolutionCaches = { sdkTxContactResolver.clearNegativeCache() },
         txEvents = l1ShadowSyncService.txEvents,
@@ -5792,9 +5846,21 @@ class CutoverUiDataService internal constructor(
                     // writes whole rows, so a memo saved on a group row in between
                     // would be undone by the row read here.
                     val groupUpdates = displayCacheRefreshBus.rowWrites.withLock {
+                        // Memberships were read at the start of the pass. The upgrade
+                        // launch seeds groups from dashj under this same lock, so read
+                        // them again here: a transaction grouped meanwhile is not added
+                        // a second time (that would double its value in the row and
+                        // move it behind the group's first member).
+                        val groupedMeanwhile = mixingRecords.map { it.txidHex }.chunked(500)
+                            .flatMap { txGroupCacheDao.getGroupsForTxIds(it) }
+                            .filter { it.isMultiTxGroupRow }
+                            .mapTo(HashSet()) { it.txId }
+                        grouped += groupedMeanwhile
+                        val ungrouped = mixingRecords.filter { it.txidHex !in groupedMeanwhile }
+                        if (ungrouped.isEmpty()) return@withLock emptyList()
                         val existingGroupRows = txDisplayCacheDao.getEntriesByIds(groupIds).associateBy { it.rowId }
                         val planned = planMixingGroupUpdates(
-                            mixingRecords,
+                            ungrouped,
                             existingGroupRows,
                             resolveString(R.string.coinjoin_mixing_transactions),
                             zone,
@@ -5815,11 +5881,12 @@ class CutoverUiDataService internal constructor(
                                 )
                             }
                         }
-                        // Membership first (later passes must see these txids as
-                        // grouped), then the display swap in ONE transaction: group
-                        // row in, scattered individual member rows out.
-                        txGroupCacheDao.insertAll(groupEntries)
-                        txDisplayCacheDao.upsertGroupRows(
+                        // ONE transaction: memberships (later passes must see these
+                        // txids as grouped), the group row in, the scattered individual
+                        // member rows out. A membership committed without its group
+                        // row would hide the transaction from every later pass.
+                        txDisplayCacheDao.upsertGroupRowsWithMemberships(
+                            memberships = groupEntries,
                             rows = planned.map { it.row },
                             removeRowIds = planned.flatMap { it.newMemberTxids }
                         )
@@ -5828,11 +5895,13 @@ class CutoverUiDataService internal constructor(
                     // For the rest of this pass mixing members behave like any
                     // other grouped tx: the contact loop and the planner skip them.
                     grouped += groupUpdates.flatMap { it.newMemberTxids }
-                    displayCacheRefreshBus.signalChanged()
-                    log.info(
-                        "historical mixing display grouping: {} tx(s) collapsed into {} per-day group row(s)",
-                        groupUpdates.sumOf { it.newMemberTxids.size }, groupUpdates.size
-                    )
+                    if (groupUpdates.isNotEmpty()) {
+                        displayCacheRefreshBus.signalChanged()
+                        log.info(
+                            "historical mixing display grouping: {} tx(s) collapsed into {} per-day group row(s)",
+                            groupUpdates.sumOf { it.newMemberTxids.size }, groupUpdates.size
+                        )
+                    }
                 }
             }
 
@@ -5947,6 +6016,16 @@ class CutoverUiDataService internal constructor(
                 }
             }
 
+            // Fail-soft like the metadata read: without the stored rates the rows keep
+            // the current-rate rules this pass, and the next pass reads again.
+            val storedRateByTxid = try {
+                resolveStoredRates(records.mapNotNull { r -> r.txidHex.takeIf { it !in grouped } })
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                log.warn("stored exchange rate read failed; rows keep their rates this pass", t)
+                emptyMap()
+            }
+
             val plan = planL1DisplaySync(
                 records, existing, grouped, resolveString, nowMs(),
                 incomingFiatCode = fiat?.currencyCode,
@@ -5955,6 +6034,7 @@ class CutoverUiDataService internal constructor(
                 contactByTxid = contactByTxid,
                 signedNetByTxid = signedNetByTxid,
                 metadataByTxid = metadataByTxid,
+                storedRateByTxid = storedRateByTxid,
                 restampFromDefinitiveRecord = !fromEngineEvent
             )
             // Rows whose planned update was left for the next pass (see below).
@@ -5965,6 +6045,7 @@ class CutoverUiDataService internal constructor(
                 // update is a whole-row upsert, so under the row-write lock each row is
                 // read again and one that changed is left for the next pass.
                 var insertedCount = 0
+                var insertedRowIds: Set<String> = emptySet()
                 val updates = displayCacheRefreshBus.rowWrites.withLock {
                     val current = HashMap<String, TxDisplayCacheEntry>(plan.updates.size)
                     for (chunk in (plan.updates + plan.inserts).map { it.rowId }.chunked(500)) {
@@ -5974,15 +6055,19 @@ class CutoverUiDataService internal constructor(
                     // (the upgrade launch seeds the history from dashj) is not replaced.
                     val inserts = plan.inserts.filter { it.rowId !in current }
                     insertedCount = inserts.size
+                    insertedRowIds = inserts.mapTo(HashSet()) { it.rowId }
                     updatesOfUnchangedRows(plan.updates, existing, current).also { unchanged ->
                         if (inserts.isNotEmpty() || unchanged.isNotEmpty()) {
                             txDisplayCacheDao.insertAll(inserts + unchanged)
                         }
                     }
                 }
-                if (updates.size != plan.updates.size) {
-                    val written = updates.mapTo(HashSet()) { it.rowId }
-                    skippedRowIds = plan.updates.mapNotNullTo(HashSet()) { it.rowId.takeIf { id -> id !in written } }
+                if (updates.size != plan.updates.size || insertedCount != plan.inserts.size) {
+                    // Updates left for the next pass, and inserts dropped because their
+                    // row had appeared: neither wrote this pass's plan.
+                    val written = updates.mapTo(HashSet(insertedRowIds)) { it.rowId }
+                    skippedRowIds = (plan.updates + plan.inserts)
+                        .mapNotNullTo(HashSet()) { it.rowId.takeIf { id -> id !in written } }
                 }
                 if (insertedCount > 0 || updates.isNotEmpty()) {
                     // Force the reactive readers to refresh even if Room's tracker misses the write.
