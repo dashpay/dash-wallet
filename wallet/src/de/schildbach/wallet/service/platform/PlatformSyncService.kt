@@ -1548,7 +1548,7 @@ class PlatformSynchronizationService @Inject constructor(
                 // LEGACY_CONTACT_QUERY_TIMEOUT_MS for why the bound is
                 // generous rather than the SDK path's 6 s).
                 val lookup = boundedLegacyPlatformQuery(
-                    "getContactIdentity(sent request to ${contactRequest.toUserId})"
+                    "getContactIdentity(sent request)"
                 ) { platform.getContactIdentity(contactRequest.toUserId) }
                 val contactIdentity = lookup?.orElse(null)
                 if (contactIdentity == null) {
@@ -1618,7 +1618,7 @@ class PlatformSynchronizationService @Inject constructor(
                 // this received request would never be added to the wallet.
                 // Bounded exactly like the sent-request path above.
                 val lookup = boundedLegacyPlatformQuery(
-                    "getContactIdentity(received request from ${contactRequest.ownerId})"
+                    "getContactIdentity(received request)"
                 ) { platform.getContactIdentity(contactRequest.ownerId) }
                 val contactIdentity = lookup?.orElse(null)
                 if (contactIdentity == null) {
