@@ -18,9 +18,13 @@
 package de.schildbach.wallet
 
 import android.app.Application
+import android.os.Looper
 import de.schildbach.wallet.util.DeferredWalletLoad
 import io.mockk.every
+import io.mockk.just
+import io.mockk.runs
 import io.mockk.spyk
+import io.mockk.verify
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -31,6 +35,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
 import java.util.concurrent.Executor
@@ -71,6 +76,8 @@ class WalletApplicationStartWalletLoadTest {
         every { app.filesDir } returns filesDir
         every { app.noBackupFilesDir } returns noBackupDir
         every { app.getFileStreamPath(any()) } answers { File(filesDir, firstArg<String>()) }
+        // The launch-complete step (watchdog + milestone) is observed, not run.
+        every { app.completeLaunch() } just runs
     }
 
     @Test
@@ -93,6 +100,34 @@ class WalletApplicationStartWalletLoadTest {
         assertFalse("no gate is left for a worker that never ran", gate().isInProgress())
         // Returns at once: a stranded gate would block this main-thread read forever.
         assertTrue(app.isWalletLoadDegraded)
+    }
+
+    @Test
+    fun `a worker that cannot start completes the launch only after onCreate returns`() {
+        app.routeWalletLoad(Executor { throw OutOfMemoryError("unable to create native thread") })
+
+        // The completion ran inline, inside what would be onCreate: the rest of
+        // onCreate can still crash, so the launch is not a success yet.
+        verify(exactly = 0) { app.completeLaunch() }
+
+        shadowOf(Looper.getMainLooper()).idle()
+        verify(exactly = 1) { app.completeLaunch() }
+    }
+
+    @Test
+    fun `the watchdog and the milestone wait for the deferred load to finish`() {
+        val queued = mutableListOf<Runnable>()
+        app.routeWalletLoad(Executor { queued += it })
+        verify(exactly = 0) { app.completeLaunch() }
+
+        // The worker runs (this junk file fails the parse: degraded, still a
+        // finished load) and posts the completion to the main thread.
+        queued.single().run()
+        verify(exactly = 0) { app.completeLaunch() }
+
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(gate().isInProgress())
+        verify(exactly = 1) { app.completeLaunch() }
     }
 
     private fun gate(): DeferredWalletLoad = field("deferredWalletLoad") as DeferredWalletLoad

@@ -595,8 +595,6 @@ public class WalletApplication extends MultiDexApplication
         }
 
         resetBlockchainSyncProgress();
-        anrSupervisor = new AnrSupervisor();
-        anrSupervisor.start();
 
         runStartupStage(-1, "DEBUG_RECEIVERS", () -> {
             // DEBUG-only adb trigger for an L1 shadow hard reset; provably a
@@ -623,11 +621,44 @@ public class WalletApplication extends MultiDexApplication
         // reclaiming a backgrounded app, a swipe-away, a reboot) is not a launch
         // failure and must never latch safe mode.
         //
-        // A launch that is loading the wallet marks it instead, from
+        // A launch that is loading the wallet completes instead from
         // finishDeferredWalletLoad, once the load has actually finished.
         if (!deferredWalletLoad.isInProgress()) {
-            StartupBreadcrumbs.markLaunchComplete();
+            completeLaunch();
         }
+    }
+
+    /**
+     * The launch succeeded: start the ANR watchdog, then write the
+     * launch-complete milestone. Main thread, after onCreate has run to its
+     * end (directly from its last line, or posted by
+     * {@link #finishDeferredWalletLoad}). May run twice for one launch; both
+     * steps are idempotent.
+     *
+     * The watchdog starts only now, not earlier in onCreate: the first
+     * activity's deliberate wait for the wallet load in onActivityPreCreated
+     * would otherwise time out its one-second main-looper probe and be
+     * reported as an ANR. 12.0.2, which loaded synchronously in onCreate,
+     * also started it after the load.
+     */
+    @VisibleForTesting
+    @MainThread
+    void completeLaunch() {
+        try {
+            if (anrSupervisor == null) {
+                anrSupervisor = new AnrSupervisor();
+            }
+            anrSupervisor.start();
+        } catch (final Throwable t) {
+            // Optional diagnostics: a watchdog that cannot start (no native
+            // thread left) must not fail the launch.
+            log.error("ANR watchdog could not start", t);
+            try {
+                CrashReporter.saveBackgroundTrace(t, packageInfoProvider.getPackageInfo());
+            } catch (final Throwable ignored) {
+            }
+        }
+        StartupBreadcrumbs.markLaunchComplete();
     }
 
     /**
@@ -769,8 +800,14 @@ public class WalletApplication extends MultiDexApplication
                 wallet != null && !walletLoadFailed, safeModeRetryInProgress);
         // A safe-mode retry runs long after this launch was declared complete;
         // only the launch's own deferred load still owes the milestone.
+        //
+        // Posted, never run here: this completion can run inline during
+        // onCreate (a worker that could not start, or a main-thread reader
+        // there), and the launch is a success only once onCreate has returned.
+        // A post made during onCreate runs after it; in the inline case the
+        // end of onCreate also completes the launch, which is harmless.
         if (!safeModeRetryInProgress) {
-            StartupBreadcrumbs.markLaunchComplete();
+            new Handler(Looper.getMainLooper()).post(this::completeLaunch);
         }
     }
 
@@ -1058,7 +1095,10 @@ public class WalletApplication extends MultiDexApplication
         super.onTerminate();
         walletBalanceObserver.close();
         topUpRepository.close();
-        anrSupervisor.stop();
+        // Null when the launch never completed (completeLaunch starts it).
+        if (anrSupervisor != null) {
+            anrSupervisor.stop();
+        }
     }
 
     private void syncExploreData() {
