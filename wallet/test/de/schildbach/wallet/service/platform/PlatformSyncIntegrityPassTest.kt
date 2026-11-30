@@ -193,6 +193,20 @@ class PlatformSyncIntegrityPassTest {
     }
 
     @Test
+    fun aPass_derivesTheWalletEncryptionKeyOnce_andUpgradeIdentityReusesIt() = runBlocking {
+        // Each derivation is a full scrypt (N=65536): ~0.9 s of CPU on a phone.
+        // A 12.0.2 field log showed two per pass, the second from upgradeIdentity.
+        every { wallet.hasReceivingKeyChain(any()) } returns true
+        val key = org.bouncycastle.crypto.params.KeyParameter(ByteArray(32) { 7 })
+        every { platformRepo.getWalletEncryptionKey() } returns key
+
+        withTimeout(30_000) { service().updateContactRequests(initialSync = false) }
+
+        verify(exactly = 1) { platformRepo.getWalletEncryptionKey() }
+        coVerify(exactly = 1) { identityRepository.upgradeIdentity(refEq(key)) }
+    }
+
+    @Test
     fun healthyContacts_needNoContractAndNoLookup() = runBlocking {
         every { wallet.hasReceivingKeyChain(any()) } returns true
         every { contracts.get(dashpayContractId) } answers {

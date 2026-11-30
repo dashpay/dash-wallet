@@ -1266,11 +1266,14 @@ class PlatformSynchronizationService @Inject constructor(
 
                 coroutineScope {
                     try {
+                        // ONE scrypt derivation per pass (N=65536: ~0.9 s of CPU and a
+                        // ~64 MB spike on a phone), shared by every branch below.
+                        // upgradeIdentity derived its own copy, so each pass paid twice.
                         val myEncryptionKey = platformRepo.getWalletEncryptionKey()
 
                         awaitAll(
                             async {
-                                identityRepository.upgradeIdentity(platformRepo.getWalletEncryptionKey())
+                                identityRepository.upgradeIdentity(myEncryptionKey)
                             },
                             // fetch updated invitations
                             async {
