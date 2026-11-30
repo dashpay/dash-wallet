@@ -290,7 +290,7 @@ class InternalTransferExecutorTest {
     }
 
     @Test
-    fun `a wipe while the marker is written sends nothing and clears the marker it wrote`() {
+    fun `a wipe while the marker is written sends nothing and never clears the next wallet's marker`() {
         val executor = newExecutor()
         val setGate = CompletableDeferred<Unit>()
         marker.setGate = setGate
@@ -299,11 +299,15 @@ class InternalTransferExecutorTest {
 
         runBlocking { executor.forgetWalletState() }
         assertEquals(InternalTransferExecution.Idle, executor.state.value)
-        // The write lands after the wipe cleared the marker.
+        // The next wallet's transfer has written its own marker by the time the stale write lands.
+        marker.value = true
+        val clearsBefore = marker.clearCalls
         setGate.complete(Unit)
 
         assertTrue(service.transfers.isEmpty())
-        assertFalse(marker.value)
+        // Left set: a spurious warning at worst, never a dropped restart protection.
+        assertTrue(marker.value)
+        assertEquals(clearsBefore, marker.clearCalls)
         assertEquals(InternalTransferExecution.Idle, executor.state.value)
     }
 
