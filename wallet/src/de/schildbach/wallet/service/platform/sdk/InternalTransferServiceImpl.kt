@@ -68,8 +68,9 @@ internal interface InternalTransferSource {
     fun unadvertisedCoreAddress(): String
 
     /**
-     * [ShieldedBalanceService.ownPlatformAddressOf]: the own Platform address of [walletIdHex] from
-     * the SDK's address store (no shielded flag or runtime needed), or null.
+     * [ShieldedBalanceService.ownPlatformAddressOf]: an own Platform address of [walletIdHex] from
+     * the SDK's address store that Receive never advertises (no shielded flag or runtime
+     * needed), or null.
      */
     suspend fun ownPlatformAddress(walletIdHex: String): String?
 
@@ -164,8 +165,9 @@ internal class DashSdkInternalTransferSource(
  *   the confirmed wallet manages; the SDK refuses the wallet's own shielded address on the
  *   External Send's to-recipient Type 21. The fee is metered by Rust at execution (no estimate,
  *   no Max).
- * - Core → Platform, Identity → Platform: [ExternalSendService.send] to the confirmed wallet's own
- *   Platform address ([ShieldedBalanceService.ownPlatformAddressOf], no shielded flag needed);
+ * - Core → Platform, Identity → Platform: [ExternalSendService.send] to an own Platform address
+ *   of the confirmed wallet that Receive never advertises ([ShieldedBalanceService.ownPlatformAddressOf],
+ *   no shielded flag needed);
  *   unavailable = Not sent. Core → Platform is the External Send's `fundFromAssetLockExternal`:
  *   the own address receives [amount] exactly, the fee is paid on top, the Platform-fee margin's
  *   remainder goes to another own Platform address, and an earlier lock still pending refuses it

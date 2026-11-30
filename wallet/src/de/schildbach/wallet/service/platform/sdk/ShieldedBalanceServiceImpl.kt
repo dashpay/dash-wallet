@@ -639,6 +639,26 @@ internal fun <T, K : Comparable<K>> lowestUnusedOrNull(rows: List<T>, isUsed: (T
     rows.filter { !isUsed(it) }.minByOrNull(index)
 
 /**
+ * An own Platform address row for a SELF-payment (internal transfer destination, self-unshield
+ * target, asset-lock remainder) that Receive never advertises (checklist 4.15): never the row
+ * [lowestUnusedOrNull] picks over ALL of [rows] (the one [ShieldedBalanceService.platformReceiveAddress]
+ * shows), so pass the wallet's whole address list, not a pre-filtered one. Among the other rows
+ * that are [eligible]: the lowest-index unused one, else the lowest-index used one (reusing an
+ * own address that is no longer shown is harmless for a self-payment). Null when there is none.
+ * Pure — host-testable.
+ */
+internal fun <T, K : Comparable<K>> unadvertisedOwnRowOrNull(
+    rows: List<T>,
+    isUsed: (T) -> Boolean,
+    index: (T) -> K,
+    eligible: (T) -> Boolean = { true }
+): T? {
+    val advertised = lowestUnusedOrNull(rows, isUsed, index)
+    val candidates = rows.filter { it !== advertised && eligible(it) }
+    return candidates.filter { !isUsed(it) }.minByOrNull(index) ?: candidates.minByOrNull(index)
+}
+
+/**
  * Seam over the Kotlin SDK's shielded surface
  * ([org.dashfoundation.dashsdk.wallet.PlatformWalletManager]'s shielded
  * section + the shielded Room DAOs + [ShieldedProver]), so the
@@ -734,9 +754,11 @@ interface ShieldedSource {
     suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray?
 
     /**
-     * The wallet's own DIP-17 Platform receive address (bech32m) — the
-     * unshield-to-self target. Null when the SDK's address store has no
-     * row for the wallet yet.
+     * An own DIP-17 Platform address (bech32m) for self-payments — the
+     * unshield-to-self target and the internal transfers' Platform
+     * destination — that is never the one Receive advertises
+     * ([unadvertisedOwnRowOrNull]). Null when the SDK's address store has no
+     * such row for the wallet.
      */
     suspend fun ownPlatformAddressOrNull(walletId: ByteArray): String?
 
@@ -940,14 +962,10 @@ internal class DashSdkShieldedSource(
         manager().shieldedDefaultAddress(walletId, account = 0)
 
     override suspend fun ownPlatformAddressOrNull(walletId: ByteArray): String? {
-        // Mirror the example app's nextPlatformReceiveAddress: lowest
-        // unused DIP-17 index; fall back to the lowest-index row of any
-        // state (reusing our OWN used address is harmless for a
-        // self-unshield, and better than failing).
+        // Never the row Receive advertises (unusedPlatformAddressOrNull): a self-payment must
+        // not land on the address shown to payers (checklist 4.15).
         val rows = database().platformAddressDao().observeByWallet(walletId).first()
-        val row = rows.filter { !it.isUsed }.minByOrNull { it.addressIndex }
-            ?: rows.minByOrNull { it.addressIndex }
-        return row?.address
+        return unadvertisedOwnRowOrNull(rows, isUsed = { it.isUsed }, index = { it.addressIndex })?.address
     }
 
     override suspend fun unusedPlatformAddressOrNull(walletId: ByteArray): String? {

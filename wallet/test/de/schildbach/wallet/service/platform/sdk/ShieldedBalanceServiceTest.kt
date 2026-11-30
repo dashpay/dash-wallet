@@ -1661,6 +1661,34 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
+    fun unadvertisedOwnRowOrNull_neverPicksTheRowReceiveAdvertises() {
+        data class Row(val index: Int, val used: Boolean, val account: Int = 0)
+        fun advertised(rows: List<Row>) = lowestUnusedOrNull(rows, isUsed = { it.used }, index = { it.index })
+        fun pick(rows: List<Row>, eligible: (Row) -> Boolean = { true }) =
+            unadvertisedOwnRowOrNull(rows, isUsed = { it.used }, index = { it.index }, eligible = eligible)
+
+        // The next unused row above the advertised one.
+        val rows = listOf(Row(0, true), Row(1, false), Row(2, false), Row(3, false))
+        assertEquals(Row(1, false), advertised(rows))
+        assertEquals(Row(2, false), pick(rows))
+        // Only the advertised row is unused: an own used row, never the advertised one.
+        val oneUnused = listOf(Row(0, true), Row(1, false), Row(2, true))
+        assertEquals(Row(0, true), pick(oneUnused))
+        // Nothing but the advertised row: none.
+        assertNull(pick(listOf(Row(4, false))))
+        assertNull(pick(emptyList()))
+        // Every row used (nothing advertised): the lowest-index own row.
+        assertEquals(Row(0, true), pick(listOf(Row(2, true), Row(0, true))))
+        // The advertised row is computed over ALL rows, before the caller's filter: a filter
+        // that drops a lower unused row must not promote the advertised one.
+        val filtered = pick(rows) { it.index != 2 }
+        assertEquals(Row(3, false), filtered)
+        for (r in listOf(rows, oneUnused)) {
+            assertTrue(pick(r) !== advertised(r))
+        }
+    }
+
+    @Test
     fun platformReceiveAddress_nullWhenFlagOffOrNotReady() = runBlocking {
         assertNull(service(readySource(), enabled = false).platformReceiveAddress())
         val notBound = FakeSource(hasSupport = true, boundWalletId = { null })

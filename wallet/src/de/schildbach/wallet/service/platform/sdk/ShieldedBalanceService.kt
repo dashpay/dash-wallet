@@ -368,15 +368,16 @@ interface ShieldedBalanceService {
      * lowest-index UNUSED address the SDK has stored — or null when the flag
      * is off, the runtime is not ready, or the store has no unused row for the
      * wallet (every row used, or none yet). Never a used address, so payments
-     * cannot be linked through it; unlike the self-unshield target, which falls
-     * back to a used row. Null is retryable: Receive shows "unavailable" and
+     * cannot be linked through it. Self-payments never land on it
+     * ([ownPlatformAddressOf]). Null is retryable: Receive shows "unavailable" and
      * reads again on its next resume. Never throws (except cancellation).
      */
     suspend fun platformReceiveAddress(): String?
 
     /**
-     * The own Platform (DIP-17) receive address of the SDK wallet [walletIdHex] — the same row
-     * [platformReceiveAddress] picks — read straight from the SDK's address store. Unlike
+     * An own Platform (DIP-17) address of the SDK wallet [walletIdHex] for self-payments — never
+     * the row [platformReceiveAddress] advertises ([unadvertisedOwnRowOrNull]: another unused row,
+     * else a used one) — read straight from the SDK's address store. Unlike
      * [platformReceiveAddress] it needs only the SDK started, NOT the shielded flag or runtime,
      * and it is pinned to the given wallet. Null when [walletIdHex] is malformed, the store has
      * no row for it, or the read fails (fail closed). Never throws (except cancellation); the

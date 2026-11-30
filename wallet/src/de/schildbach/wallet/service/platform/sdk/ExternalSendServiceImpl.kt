@@ -613,8 +613,8 @@ internal interface ExternalSendSource {
     /**
      * A P2PKH address of [walletIdHex]'s own Platform payment account
      * ([EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX]) other than [excludeHash], for the remainder:
-     * the lowest unused index, else the lowest index (the selection the wallet's other
-     * self-payments use). Null when there is none; throws when unreadable.
+     * never the address Receive advertises ([unadvertisedOwnRowOrNull], the selection the
+     * wallet's other self-payments use). Null when there is none; throws when unreadable.
      */
     suspend fun ownPlatformRemainderAddress(walletIdHex: String, excludeHash: ByteArray): PlatformAddressBytes?
 
@@ -908,14 +908,15 @@ internal class DashSdkExternalSendSource(
         checkNotNull(walletIdFromHex(walletIdHex)) { "malformed SDK wallet id" }
 
     override suspend fun ownPlatformRemainderAddress(walletIdHex: String, excludeHash: ByteArray): PlatformAddressBytes? {
+        // The advertised row is computed over ALL the wallet's rows, as Receive does, before
+        // the remainder's own filter.
         val rows = database().platformAddressDao().observeByWallet(walletIdBytes(walletIdHex)).first()
-            .filter {
-                it.accountIndex == EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX &&
-                    it.addressType == 0 &&
-                    it.addressHash.size == 20 &&
-                    !it.addressHash.contentEquals(excludeHash)
-            }
-        val row = rows.filter { !it.isUsed }.minByOrNull { it.addressIndex } ?: rows.minByOrNull { it.addressIndex }
+        val row = unadvertisedOwnRowOrNull(rows, isUsed = { it.isUsed }, index = { it.addressIndex }) {
+            it.accountIndex == EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX &&
+                it.addressType == 0 &&
+                it.addressHash.size == 20 &&
+                !it.addressHash.contentEquals(excludeHash)
+        }
         return row?.let { PlatformAddressBytes(0, it.addressHash.copyOf()) }
     }
 
