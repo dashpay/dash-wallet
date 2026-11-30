@@ -811,18 +811,18 @@ class CutoverUiDataServiceTest {
     @Test
     fun storedRateParsesOrIsSkipped() {
         // Fiat keeps eight decimals, like the rate a history row stores.
-        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15"))
-        assertEquals(null, storedRateOrNull("USD", "not a number"))
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15", 2_815_000_000L))
+        assertEquals(null, storedRateOrNull("USD", "not a number", 2_815_000_000L))
         // The smallest-unit form one metadata writer stores: the same rate, not
         // 2.8 billion per DASH.
-        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2815000000"))
-        assertEquals(storedRateOrNull("USD", "28.15"), storedRateOrNull("USD", "2815000000"))
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2815000000", 2_815_000_000L))
+        assertEquals(storedRateOrNull("USD", "28.15", 2_815_000_000L), storedRateOrNull("USD", "2815000000", 2_815_000_000L))
         // A whole-number rate from a decimal writer still carries its decimal point.
-        assertEquals(TxStoredRate("USD", 2_800_000_000L), storedRateOrNull("USD", "28.0"))
+        assertEquals(TxStoredRate("USD", 2_800_000_000L), storedRateOrNull("USD", "28.0", 2_815_000_000L))
         // No rate at all.
-        assertEquals(null, storedRateOrNull("USD", "0"))
-        assertEquals(null, storedRateOrNull("USD", "0.00"))
-        assertEquals(null, storedRateOrNull("USD", ""))
+        assertEquals(null, storedRateOrNull("USD", "0", 2_815_000_000L))
+        assertEquals(null, storedRateOrNull("USD", "0.00", 2_815_000_000L))
+        assertEquals(null, storedRateOrNull("USD", "", 2_815_000_000L))
         val row = cacheEntry(rowId = displayHex(9), title = "Sent")
         assertSame(row, withStoredRate(row, null))
     }
@@ -834,7 +834,7 @@ class CutoverUiDataServiceTest {
             val stored = de.schildbach.wallet.service.storedRateString(fiat)
             // Never the smallest-unit integer the transaction sync used to write.
             assertTrue("$stored has a decimal point", stored.contains('.'))
-            assertEquals(TxStoredRate("USD", fiat.value), storedRateOrNull("USD", stored))
+            assertEquals(TxStoredRate("USD", fiat.value), storedRateOrNull("USD", stored, 2_815_000_000L))
         }
     }
 
@@ -865,20 +865,20 @@ class CutoverUiDataServiceTest {
     fun aRateRestoredFromPlatformInTheSmallestUnitIsRecovered() {
         val current = 2_815_000_000L // 28.15 per DASH now
         // 28.15 published as 2815000000 and restored as "2.815E9".
-        val laundered = storedRateOrNull("USD", "2.815E9")!!
-        assertEquals(TxStoredRate("USD", 2_815_000_000L), recoveredFromSmallestUnit(laundered, current))
-        // Real historical rates, from the lowest to the highest DASH has traded at.
-        for (real in listOf("0.25", "28.15", "1500.0")) {
-            val rate = storedRateOrNull("USD", real)!!
-            assertSame(rate, recoveredFromSmallestUnit(rate, current))
-        }
-        // The smallest-unit form of even the lowest rate is still far over the ratio.
-        val lowLaundered = storedRateOrNull("USD", "2.5E7")!!
-        assertEquals(TxStoredRate("USD", 25_000_000L), recoveredFromSmallestUnit(lowLaundered, current))
-        // No current rate for the currency: nothing to judge by.
-        assertSame(laundered, recoveredFromSmallestUnit(laundered, null))
-        // Too large for a fiat amount: not a rate.
-        assertNull(storedRateOrNull("IRR", "1.68E15"))
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2.815E9", current))
+        // The same for a rate above 922, whose restored form does not fit a fiat amount.
+        assertEquals(TxStoredRate("USD", 150_000_000_000L), storedRateOrNull("USD", "1.5E11", current))
+        // ...and for the lowest rate DASH has traded at.
+        assertEquals(TxStoredRate("USD", 25_000_000L), storedRateOrNull("USD", "2.5E7", current))
+        // Real historical rates, low to high, are used as they are.
+        assertEquals(TxStoredRate("USD", 25_000_000L), storedRateOrNull("USD", "0.25", current))
+        assertEquals(TxStoredRate("USD", 150_000_000_000L), storedRateOrNull("USD", "1500.0", current))
+        // No current rate for the currency: a decimal cannot be judged, so it is not
+        // used; the row keeps its rate until a pass that has the quote.
+        assertNull(storedRateOrNull("USD", "2.815E9", null))
+        assertNull(storedRateOrNull("USD", "28.15", null))
+        // The local smallest-unit form is recognised by its digits and needs no quote.
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2815000000", null))
     }
 
     @Test

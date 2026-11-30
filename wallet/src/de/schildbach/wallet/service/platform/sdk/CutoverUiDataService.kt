@@ -630,55 +630,55 @@ internal fun giftCardRowFromRecord(
 internal data class TxStoredRate(val fiatCode: String, val fiatValue: Long, val timestampMs: Long = 0)
 
 /**
- * The stored [rate] string of [currencyCode] as a [TxStoredRate], or null when it
- * does not parse or is not positive.
+ * The stored [rate] string of [currencyCode] as a [TxStoredRate], or null when
+ * it is not a usable rate (yet).
  *
- * The metadata table holds two formats. Most writers store a decimal string
- * ("28.15", always with a decimal point). One,
- * [de.schildbach.wallet.service.WalletTransactionMetadataProvider]'s
- * transaction sync, stores the fiat value in its smallest unit ("2815000000",
- * digits only). Read as a decimal that would be 2.8 billion per DASH, so a
- * string of digits only is taken as the smallest-unit value it is. Pure.
+ * The metadata table holds three forms of a rate:
+ *
+ * 1. A decimal string ("28.15", always with a decimal point): what most writers
+ *    store.
+ * 2. The fiat value in its smallest unit, digits only ("2815000000"): what
+ *    [de.schildbach.wallet.service.WalletTransactionMetadataProvider]'s
+ *    transaction sync stored in older versions. Recognised by its form.
+ * 3. Form 2 after a trip through Platform. It was published as the number
+ *    2815000000 and is restored as "2.815E9": a decimal by its form, and
+ *    100,000,000 times the real rate. Only its size tells it from form 1, so it
+ *    is judged against [currentFiatValue], the current rate of the same
+ *    currency: a real historical rate has never been near
+ *    [SMALLEST_UNIT_RATE_MIN_RATIO] times the current one (DASH has moved by a
+ *    few thousand times in its whole history), and form 3 is always far above
+ *    it. Above that ratio the value is divided back.
+ *
+ * A form 1 or 3 string cannot be judged without [currentFiatValue] (rates not
+ * loaded, as during a restore, or a currency no longer quoted). It is then not
+ * used: null, and the row keeps the rate it has until a pass that has the quote.
+ * Using it unjudged would show billions per DASH for form 3.
+ *
+ * All arithmetic is in [java.math.BigDecimal]: form 3 of a rate above about 922
+ * does not fit a fiat amount, so it must be divided back before it becomes one.
+ * Pure.
  */
-internal fun storedRateOrNull(currencyCode: String, rate: String): TxStoredRate? {
-    val value = try {
-        if (rate.isNotEmpty() && rate.all { it in '0'..'9' }) {
-            rate.toLong()
-        } else {
-            org.bitcoinj.utils.Fiat.parseFiat(currencyCode, rate).value
+internal fun storedRateOrNull(currencyCode: String, rate: String, currentFiatValue: Long?): TxStoredRate? {
+    if (rate.isEmpty()) return null
+    val perFiat = java.math.BigDecimal.valueOf(SMALLEST_UNIT_PER_FIAT)
+    val units = if (rate.all { it in '0'..'9' }) {
+        java.math.BigDecimal(rate)
+    } else {
+        if (currentFiatValue == null || currentFiatValue <= 0L) return null
+        val asDecimal = try {
+            java.math.BigDecimal(rate).multiply(perFiat)
+        } catch (e: NumberFormatException) {
+            return null
         }
-    } catch (e: IllegalArgumentException) {
-        return null
-    } catch (e: ArithmeticException) {
-        // Too large for a fiat amount: not a rate.
-        return null
-    }
-    return if (value > 0L) TxStoredRate(currencyCode, value) else null
+        val limit = java.math.BigDecimal.valueOf(currentFiatValue)
+            .multiply(java.math.BigDecimal.valueOf(SMALLEST_UNIT_RATE_MIN_RATIO))
+        if (asDecimal > limit) asDecimal.divide(perFiat) else asDecimal
+    }.setScale(0, java.math.RoundingMode.DOWN)
+    if (units.signum() <= 0 || units > java.math.BigDecimal.valueOf(Long.MAX_VALUE)) return null
+    return TxStoredRate(currencyCode, units.longValueExact())
 }
 
-/**
- * [stored] as the rate it means when it went through Platform in the smallest
- * unit, else [stored] unchanged.
- *
- * An older writer stored a rate as the fiat value in its smallest unit and
- * published that number, so 28.15 went to Platform as 2815000000. Restored, it
- * is the string "2.815E9": no longer digits only, so [storedRateOrNull] reads
- * it as 2.8 billion per DASH. Nothing in the string tells the two apart; the
- * size does. Such a rate is 100,000,000 times the real one, and a real
- * historical rate has never been anywhere near [SMALLEST_UNIT_RATE_MIN_RATIO]
- * times the current one ([currentFiatValue], the same currency; DASH has moved
- * by a few thousand times in its whole history). Above that ratio it is taken
- * as the smallest-unit value and divided back. Without a current rate for the
- * currency the rate is returned as it is. Pure.
- */
-internal fun recoveredFromSmallestUnit(stored: TxStoredRate, currentFiatValue: Long?): TxStoredRate {
-    if (currentFiatValue == null || currentFiatValue <= 0L) return stored
-    if (stored.fiatValue / SMALLEST_UNIT_RATE_MIN_RATIO <= currentFiatValue) return stored
-    val recovered = stored.fiatValue / SMALLEST_UNIT_PER_FIAT
-    return if (recovered > 0L) stored.copy(fiatValue = recovered) else stored
-}
-
-/** A stored rate more than this many times the current one was published in the smallest unit. */
+/** A stored decimal rate more than this many times the current one was published in the smallest unit. */
 internal const val SMALLEST_UNIT_RATE_MIN_RATIO = 100_000L
 
 /** Smallest units per unit of fiat (eight decimals), the factor such a rate is off by. */
@@ -2852,27 +2852,23 @@ class CutoverUiDataService internal constructor(
                 .associate { (id, meta) -> id.toString() to meta }
         },
         resolveStoredRates = { txids ->
-            txids.map { hex -> TxId.wrap(hex) }
+            val rows = txids.map { hex -> TxId.wrap(hex) }
                 .chunked(500)
                 .flatMap { chunk -> transactionMetadataDao.loadHistoricalRates(chunk) }
-                .mapNotNull { row ->
-                    storedRateOrNull(row.currencyCode, row.rate)
-                        ?.let { row.txId.toString() to it.copy(timestampMs = row.timestamp) }
+            // The current rate of each currency the stored rates are in: a rate that
+            // went through Platform in the smallest unit is recognised by its size
+            // against it (storedRateOrNull). One lookup per currency.
+            val currentByCode = rows.map { it.currencyCode }.distinct().associateWith { code ->
+                try {
+                    exchangeRatesDao.getRateSync(code)?.fiat?.value
+                } catch (e: Exception) {
+                    null
                 }
-                .toMap()
-                .let { rates ->
-                    // A rate that went through Platform in the smallest unit is
-                    // recognised by its size against the current rate of its
-                    // currency (recoveredFromSmallestUnit). One lookup per currency.
-                    val currentByCode = rates.values.map { it.fiatCode }.distinct().associateWith { code ->
-                        try {
-                            exchangeRatesDao.getRateSync(code)?.fiat?.value
-                        } catch (e: Exception) {
-                            null
-                        }
-                    }
-                    rates.mapValues { (_, rate) -> recoveredFromSmallestUnit(rate, currentByCode[rate.fiatCode]) }
-                }
+            }
+            rows.mapNotNull { row ->
+                storedRateOrNull(row.currencyCode, row.rate, currentByCode[row.currencyCode])
+                    ?.let { row.txId.toString() to it.copy(timestampMs = row.timestamp) }
+            }.toMap()
         },
         clearContactResolutionCaches = { sdkTxContactResolver.clearNegativeCache() },
         txEvents = l1ShadowSyncService.txEvents,
@@ -5426,27 +5422,33 @@ class CutoverUiDataService internal constructor(
      * Give the mixing group rows [groupIds] the stored historical rate of their
      * latest rated transaction ([planGroupRateUpdates]). A grouped transaction has
      * no row of its own and the sync pass skips it, so nothing else carries its
-     * rate; a group the SDK created has none at all. Everything is read and the two
-     * rate columns written, as a targeted update, under the row-write lock.
+     * rate; a group the SDK created has none at all. The two rate columns are
+     * written as a targeted update under the row-write lock, for the groups whose
+     * membership is still what was read.
      *
      * A snapshot page calls this for the groups it extended. Every group is looked
      * at once per full reconcile walk, when the walk is complete and one group per
      * call, which is how a rate stored later reaches a group.
      */
     private suspend fun reconcileMixingGroupRates(groupIds: Collection<String>) {
-        // Members, rates and rows are all read under the lock that group extension
-        // and this write take: the per-walk call runs beside the collector, and a
-        // membership read before the lock could pick a "latest" member the
-        // collector has since superseded, then overwrite the newer rate.
+        // Read outside the row-write lock, which live receive, InstantSend and
+        // decoration writes share: a group can hold thousands of members.
+        val members = groupIds.distinct().flatMap { txGroupCacheDao.getGroupEntries(it) }
+        if (members.isEmpty()) return
+        val rates = resolveStoredRates(members.map { it.txId })
+        if (rates.isEmpty()) return
+        val readCountByGroup = members.groupingBy { it.groupId }.eachCount()
         val changed = displayCacheRefreshBus.rowWrites.withLock {
-            val members = groupIds.distinct().flatMap { txGroupCacheDao.getGroupEntries(it) }
-            if (members.isEmpty()) return@withLock 0
-            val rates = resolveStoredRates(members.map { it.txId })
-            if (rates.isEmpty()) return@withLock 0
-            val rows = members.map { it.groupId }.distinct().chunked(500)
+            // Validated under the lock group extension takes: a group that gained a
+            // member since the read is left for the next pass, as the choice of its
+            // latest member was made without it and would overwrite a newer rate.
+            val unchanged = members.filter { m ->
+                txGroupCacheDao.countGroupMembers(m.groupId) == readCountByGroup[m.groupId]
+            }.takeIf { it.isNotEmpty() } ?: return@withLock 0
+            val rows = unchanged.map { it.groupId }.distinct().chunked(500)
                 .flatMap { txDisplayCacheDao.getEntriesByIds(it) }
                 .associateBy { it.rowId }
-            planGroupRateUpdates(members, rates, rows).onEach { (groupId, rate) ->
+            planGroupRateUpdates(unchanged, rates, rows).onEach { (groupId, rate) ->
                 txDisplayCacheDao.updateExchangeRate(groupId, rate.fiatCode, rate.fiatValue)
             }.size
         }

@@ -420,6 +420,9 @@ class TxDisplayCacheService @Inject constructor(
                     }.distinctBy { it.id }
                 } else emptyList()
                 val affectedWrappers = (inMemoryWrappers + lazyWrappers).distinctBy { it.id }
+                // Whether the rebuild below wrote its rows: it does not when the
+                // cutover committed between the check above and its locked recheck.
+                var dashjRebuildWrote = false
                 if (affectedWrappers.isNotEmpty()) {
                     val newEntries = affectedWrappers.map { wrapper ->
                         val txId = wrapper.transactions.keys.firstOrNull { it in changedIds }
@@ -513,15 +516,20 @@ class TxDisplayCacheService @Inject constructor(
                             result
                         }
                         txDisplayCacheDao.insertAll(entries)
+                        dashjRebuildWrote = true
                     }
                 }
 
                 // Changed txids the rebuild above did not reach: after the cutover all
                 // of them, since dashj writes no rows then. Decorate the display-cache
                 // row directly by txid instead (memo/service/custom icon only; see
-                // [planMetadataRowDecorations]).
+                // [planMetadataRowDecorations]). A rebuild that was prepared and then
+                // skipped at its locked recheck reached none of its rows either, so
+                // they are decorated here: this emission is not delivered again.
                 val wrappedTxIds = affectedWrappers.flatMapTo(mutableSetOf()) { it.transactions.keys }
-                val wrapperlessIds = metadataDecorationTxIds(changedIds, wrappedTxIds, dashjWritesRows)
+                val rebuildSkipped = affectedWrappers.isNotEmpty() && !dashjRebuildWrote
+                val wrapperlessIds =
+                    metadataDecorationTxIds(changedIds, wrappedTxIds, dashjWritesRows && !rebuildSkipped)
                 if (wrapperlessIds.isNotEmpty()) {
                     val existingRows = HashMap<String, TxDisplayCacheEntry>(wrapperlessIds.size)
                     for (chunk in wrapperlessIds.chunked(500)) {
