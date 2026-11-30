@@ -151,7 +151,8 @@ internal class DashSdkInternalTransferSource(
  *   External Send's Core → Shielded convention). A lock that went out with the shield still
  *   pending is [ExternalSendResult.CompletesAutomatically].
  * - Core → Identity, Shielded → Identity, Platform → Identity: [ExternalSendService.send] to
- *   the user's own identity id.
+ *   the user's own identity id, only when the confirmed wallet manages it (not watched-only);
+ *   otherwise Not sent, never the External Send's top-up of someone else's identity.
  * - Shielded → Core, Platform → Core, Identity → Core: [ExternalSendService.send] to the
  *   UNADVERTISED Core address ([InternalTransferSource.unadvertisedCoreAddress]); unavailable =
  *   Not sent. Platform → Core is the External Send's partial withdrawal: [amount] is the gross
@@ -329,8 +330,14 @@ class InternalTransferServiceImpl internal constructor(
                 delegate(pair, walletIdHex, from, SendDestination.Core(address), amount, isMax)
             }
             SendBalance.IDENTITY -> {
-                val id = ownIdentityId ?: return notSent(pair, NotSentReason.GENERIC, "no own identity")
-                delegate(pair, walletIdHex, from, SendDestination.Identity(id), amount, isMax)
+                // The stored id alone is not enough: the pinned wallet must manage it, or a
+                // Platform top-up would fall through to the external top-up (and a restored,
+                // not yet discovered identity is not this wallet's to credit as "own").
+                when (val managed = managedOwnIdentity(pair, walletIdHex, ownIdentityId)) {
+                    is ManagedIdentity.Refused -> managed.result
+                    is ManagedIdentity.Managed ->
+                        delegate(pair, walletIdHex, from, SendDestination.Identity(managed.base58), amount, isMax)
+                }
             }
             SendBalance.PLATFORM -> when (from) {
                 SendBalance.SHIELDED -> unshieldToOwnPlatform(pair, walletIdHex, amount, isMax)
@@ -406,12 +413,10 @@ class InternalTransferServiceImpl internal constructor(
         ownIdentityId: String?,
         amount: Dash
     ): ExternalSendResult {
-        val identityId = ownIdentityId?.let(::decodeIdentityId)
-            ?: return notSent(pair, NotSentReason.GENERIC, "no own identity")
-        val managed = readOrNull("managed identities") {
-            source.managedIdentityIds(walletIdHex).any { it.contentEquals(identityId) }
-        } ?: return notSent(pair, NotSentReason.GENERIC, "managed identities unreadable")
-        if (!managed) return notSent(pair, NotSentReason.NOT_SUPPORTED, "own identity not managed by the SDK wallet")
+        val identityId = when (val managed = managedOwnIdentity(pair, walletIdHex, ownIdentityId)) {
+            is ManagedIdentity.Refused -> return managed.result
+            is ManagedIdentity.Managed -> managed.bytes
+        }
         return mapWrite(
             pair,
             submitUnderWipeBarrier(pair, walletIdHex) { mark ->
@@ -419,6 +424,31 @@ class InternalTransferServiceImpl internal constructor(
                 source.shieldFromIdentity(identityId, amount, walletIdHex)
             }
         )
+    }
+
+    private sealed interface ManagedIdentity {
+        class Managed(val base58: String, val bytes: ByteArray) : ManagedIdentity
+        class Refused(val result: ExternalSendResult.NotSent) : ManagedIdentity
+    }
+
+    /**
+     * The user's own identity, only when the pinned wallet [walletIdHex] manages it (not
+     * watched-only): it signs a self-shield from it, and an internal top-up credits it as "own".
+     * Absent, malformed or unreadable → Not sent; not managed → Not sent (not supported).
+     */
+    private suspend fun managedOwnIdentity(pair: String, walletIdHex: String, ownIdentityId: String?): ManagedIdentity {
+        val id = ownIdentityId ?: return ManagedIdentity.Refused(notSent(pair, NotSentReason.GENERIC, "no own identity"))
+        val bytes = decodeIdentityId(id)
+            ?: return ManagedIdentity.Refused(notSent(pair, NotSentReason.GENERIC, "malformed own identity id"))
+        val managed = readOrNull("managed identities") {
+            source.managedIdentityIds(walletIdHex).any { it.contentEquals(bytes) }
+        } ?: return ManagedIdentity.Refused(notSent(pair, NotSentReason.GENERIC, "managed identities unreadable"))
+        if (!managed) {
+            return ManagedIdentity.Refused(
+                notSent(pair, NotSentReason.NOT_SUPPORTED, "own identity not managed by the SDK wallet")
+            )
+        }
+        return ManagedIdentity.Managed(id, bytes)
     }
 
     /** Unshield to the own Platform address; a Max retries once with the reported fee deficit. */

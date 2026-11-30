@@ -311,6 +311,26 @@ class InternalTransferServiceImplTest {
         assertEquals(emptyList<String>(), source.writes)
     }
 
+    @Test
+    fun `identity destinations the pinned wallet does not manage, or an unreadable list, fail closed`() {
+        for (from in listOf(CORE, SHIELDED, PLATFORM)) {
+            source.managedIdentitiesThrows = null
+            source.managedIdentities = listOf(ByteArray(32) { 7 })
+            assertEquals(ExternalSendResult.NotSent(NotSentReason.NOT_SUPPORTED), transfer(from, IDENTITY))
+            source.managedIdentities = emptyList()
+            assertEquals(ExternalSendResult.NotSent(NotSentReason.NOT_SUPPORTED), transfer(from, IDENTITY))
+            source.managedIdentitiesThrows = IllegalStateException("SDK wallet not loaded")
+            assertEquals(ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(from, IDENTITY))
+        }
+        source.managedIdentitiesThrows = null
+        source.identity = Result.success("not-base58-0OIl")
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(PLATFORM, IDENTITY))
+        assertNothingSubmitted()
+        // The managed set is read from the wallet confirmed, never "whichever is current".
+        assertTrue(source.managedIdentityReads.isNotEmpty())
+        assertTrue(source.managedIdentityReads.all { it == WALLET_A })
+    }
+
     // ── self routes ──────────────────────────────────────────────────────────
 
     @Test
