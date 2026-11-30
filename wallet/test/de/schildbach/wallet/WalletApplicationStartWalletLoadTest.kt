@@ -17,10 +17,13 @@
 
 package de.schildbach.wallet
 
+import android.app.Activity
 import android.app.Application
+import android.content.Intent
 import android.os.Looper
 import de.schildbach.wallet.util.DeferredWalletLoad
 import io.mockk.every
+import io.mockk.mockk
 import io.mockk.just
 import io.mockk.runs
 import io.mockk.spyk
@@ -128,6 +131,54 @@ class WalletApplicationStartWalletLoadTest {
         shadowOf(Looper.getMainLooper()).idle()
         assertFalse(gate().isInProgress())
         verify(exactly = 1) { app.completeLaunch() }
+    }
+
+    @Test
+    fun `the launch load in progress is reported without waiting, and waiters hear when it ends`() {
+        val noLoadAnswer = app.whenLaunchWalletLoadFinishes { throw AssertionError("no load is running") }
+        assertFalse("no load yet: the caller goes on at once", noLoadAnswer)
+
+        val queued = mutableListOf<Runnable>()
+        app.routeWalletLoad(Executor { queued += it })
+        assertTrue(app.isLaunchWalletLoadInProgress)
+
+        val answers = mutableListOf<Boolean>()
+        val seenInProgress = mutableListOf<Boolean>()
+        assertTrue(
+            app.whenLaunchWalletLoadFinishes {
+                answers += it
+                seenInProgress += app.isLaunchWalletLoadInProgress
+            }
+        )
+        val gone = java.util.function.Consumer<Boolean> { throw AssertionError("removed waiters are not called") }
+        assertTrue(app.whenLaunchWalletLoadFinishes(gone))
+        app.removeLaunchWalletLoadCallback(gone)
+
+        queued.single().run() // this junk file fails the parse: a finished, degraded load
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse(app.isLaunchWalletLoadInProgress)
+        assertEquals("told once, with no usable wallet", listOf(false), answers)
+        assertEquals("told only once the load reads as finished", listOf(false), seenInProgress)
+    }
+
+    @Test
+    fun `a pending entry intent is handed over once`() {
+        val entry = Intent("test.ENTRY")
+        app.setPendingEntryIntent(entry)
+
+        assertEquals(entry, app.takePendingEntryIntent())
+        assertNull(app.takePendingEntryIntent())
+    }
+
+    @Test
+    fun `only screens that are not WalletLoadAware wait for the load before they are created`() {
+        val plain = mockk<Activity>()
+        val aware = mockk<Activity>(moreInterfaces = arrayOf(WalletLoadAware::class))
+
+        assertTrue(WalletApplication.awaitsWalletLoadBeforeCreate(plain, false))
+        assertFalse(WalletApplication.awaitsWalletLoadBeforeCreate(aware, false))
+        assertFalse("never during a safe-mode retry", WalletApplication.awaitsWalletLoadBeforeCreate(plain, true))
     }
 
     private fun gate(): DeferredWalletLoad = field("deferredWalletLoad") as DeferredWalletLoad

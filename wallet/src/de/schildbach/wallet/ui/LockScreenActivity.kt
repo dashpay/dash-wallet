@@ -34,6 +34,7 @@ import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.AutoLogout
 import de.schildbach.wallet.WalletApplication
+import de.schildbach.wallet.WalletLoadAware
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.security.BiometricHelper
 import de.schildbach.wallet.security.BiometricLockoutException
@@ -73,7 +74,7 @@ import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 
 @AndroidEntryPoint
-open class LockScreenActivity : SecureActivity(), LockScreenHost {
+open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAware {
 
     companion object {
         const val INTENT_EXTRA_KEEP_UNLOCKED = "LockScreenActivity.keep_unlocked"
@@ -188,6 +189,17 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost {
      */
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // The launch's wallet load is still running (a large wallet, a screen
+        // the system restored or a link that started the app): this screen
+        // skipped the main-thread wait for it (WalletLoadAware), so hand over
+        // to the loading screen before anything below reads the wallet. A
+        // fresh start keeps its intent (a payment or App Connect link); a
+        // restored screen comes back on the home screen.
+        if (redirectWhileWalletLoads(walletApplication, keepIntent = savedInstanceState == null)) {
+            finishedForNoWallet = true
+            return
+        }
 
         // Degraded FIRST, and the wallet only after it: during a safe-mode
         // retry isWalletLoadDegraded answers at once, while reading the wallet

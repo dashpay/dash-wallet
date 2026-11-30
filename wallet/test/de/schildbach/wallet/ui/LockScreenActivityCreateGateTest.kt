@@ -108,16 +108,50 @@ class LockScreenActivityCreateGateTest {
         controller.start().resume().pause().stop().destroy()
     }
 
+    @Test
+    fun `while the launch load runs a fresh screen hands over to onboarding and keeps its link`() {
+        val link = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("dash:yjSvwyLB5X4dqQqVMPMu6UdrFpYZ3u9v5U"))
+        val controller = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = true)
+        controller.get().intent = link
+        val activity = controller.create().get()
+
+        assertFalse(activity.createdWithWallet)
+        assertTrue(activity.finishedEarly)
+        assertTrue(activity.isFinishing)
+        assertEquals(OnboardingActivity::class.java.name, shadowOf(activity).nextStartedActivity?.component?.className)
+        // The wallet was never read: it would wait for the parse on the main thread.
+        io.mockk.verify(exactly = 0) { activity.walletData.wallet }
+        io.mockk.verify(exactly = 0) { activity.walletApplication.isWalletLoadDegraded }
+        val kept = io.mockk.slot<Intent>()
+        io.mockk.verify { activity.walletApplication.setPendingEntryIntent(capture(kept)) }
+        assertEquals(link.data, kept.captured.data)
+        assertEquals(ProbeActivity::class.java.name, kept.captured.component?.className)
+        controller.start().resume().pause().stop().destroy()
+    }
+
+    @Test
+    fun `while the launch load runs a restored screen hands over without reopening itself`() {
+        val controller = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = true)
+        val activity = controller.create(Bundle()).get()
+
+        assertTrue(activity.isFinishing)
+        assertEquals(OnboardingActivity::class.java.name, shadowOf(activity).nextStartedActivity?.component?.className)
+        io.mockk.verify(exactly = 0) { activity.walletApplication.setPendingEntryIntent(any()) }
+        controller.start().resume().pause().stop().destroy()
+    }
+
     private fun <T : LockScreenActivity> buildWithoutHilt(
         type: Class<T>,
         degraded: Boolean,
-        wallet: Wallet?
+        wallet: Wallet?,
+        loading: Boolean = false
     ): ActivityController<T> {
         val controller = Robolectric.buildActivity(type)
         val activity = controller.get()
         markHiltInjected(activity)
         activity.walletApplication = mockk(relaxed = true) {
             every { isWalletLoadDegraded } returns degraded
+            every { isLaunchWalletLoadInProgress } returns loading
         }
         val walletData = mockk<WalletData>(relaxed = true)
         every { walletData.wallet } returns wallet

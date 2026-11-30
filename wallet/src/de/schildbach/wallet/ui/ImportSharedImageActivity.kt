@@ -26,6 +26,7 @@ import com.bumptech.glide.request.target.CustomTarget
 import com.bumptech.glide.request.transition.Transition
 import com.google.zxing.*
 import de.schildbach.wallet.WalletApplication
+import de.schildbach.wallet.WalletLoadAware
 import org.dash.wallet.common.data.PaymentIntent
 import de.schildbach.wallet.ui.payments.SweepWalletActivity
 import de.schildbach.wallet.ui.send.SendCoinsActivity
@@ -43,17 +44,20 @@ import org.slf4j.LoggerFactory
  * It search for the QR codes inside the image, decode them and try to parse
  * the decoded URI
  */
-class ImportSharedImageActivity : AppCompatActivity() {
+class ImportSharedImageActivity : AppCompatActivity(), WalletLoadAware {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         title = null
-        handleIntent(intent)
+        // The launch's wallet load may still be running (a share that started
+        // the app): this screen skipped the main-thread wait for it
+        // (WalletLoadAware) and waits here instead, keeping the share's grant.
+        afterLaunchWalletLoad(application as WalletApplication) { handleIntent(intent) }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIntent(getIntent())
+        afterLaunchWalletLoad(application as WalletApplication) { handleIntent(getIntent()) }
     }
 
     private fun handleIntent(intent: Intent) {

@@ -1,8 +1,75 @@
 package de.schildbach.wallet.ui
 
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Intent
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import de.schildbach.wallet.WalletApplication
+import java.util.function.Consumer
+
+/**
+ * The launch's wallet load is still running: hand this screen over to
+ * OnboardingActivity, which shows the splash and waits for the load without
+ * blocking the main thread, then routes as usual. Returns false, doing
+ * nothing, when no launch load is running. Call it before anything that reads
+ * the wallet, from a [de.schildbach.wallet.WalletLoadAware] screen.
+ *
+ * With [keepIntent] the intent this screen was started with is opened again
+ * once the wallet is loaded (a payment or App Connect link, a shortcut).
+ * Without it (a screen the system restored after the process died) the user
+ * lands on the home screen. The copy keeps this screen's own component, its
+ * action, data, type and extras, and nothing that grants access to content.
+ */
+internal fun Activity.redirectWhileWalletLoads(application: WalletApplication, keepIntent: Boolean): Boolean {
+    if (!application.isLaunchWalletLoadInProgress) return false
+
+    if (keepIntent) {
+        application.setPendingEntryIntent(entryIntentCopy(intent, componentName))
+    }
+    setResult(Activity.RESULT_CANCELED)
+    startActivity(
+        OnboardingActivity.createIntent(this).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+        )
+    )
+    finish()
+    return true
+}
+
+/**
+ * The entry intent to open again after the load: [component] (this app's own
+ * screen) with the original action, data, type and extras. No flags and no
+ * ClipData, so it grants nothing.
+ */
+internal fun entryIntentCopy(original: Intent, component: ComponentName): Intent =
+    Intent(original.action).apply {
+        setDataAndType(original.data, original.type)
+        original.extras?.let { putExtras(it) }
+        setComponent(component)
+    }
+
+/**
+ * Runs [then] now, or, while the launch's wallet load is still running, once
+ * it has finished: without blocking the main thread, so this screen stays
+ * responsive (Back closes it) for the seconds a large wallet takes to parse.
+ * For a transparent [de.schildbach.wallet.WalletLoadAware] screen that must
+ * keep its caller (a result, a share's content grant) instead of handing over
+ * to the loading screen. [then] does not run once this screen is finishing.
+ */
+internal fun ComponentActivity.afterLaunchWalletLoad(application: WalletApplication, then: () -> Unit) {
+    val waiter = Consumer<Boolean> { if (!isFinishing && !isDestroyed) then() }
+    if (!application.whenLaunchWalletLoadFinishes(waiter)) {
+        then()
+        return
+    }
+    lifecycle.addObserver(object : DefaultLifecycleObserver {
+        override fun onDestroy(owner: LifecycleOwner) {
+            application.removeLaunchWalletLoadCallback(waiter)
+        }
+    })
+}
 
 /** A recovered wallet can exist in memory without being safe to use yet. */
 internal fun Activity.redirectDegradedWallet(application: WalletApplication): Boolean {

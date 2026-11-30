@@ -20,17 +20,22 @@ import android.annotation.SuppressLint
 import androidx.appcompat.app.AppCompatActivity
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.WalletApplication
+import de.schildbach.wallet.WalletLoadAware
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import javax.inject.Inject
 
 @SuppressLint("Registered")
 @AndroidEntryPoint
-open class ShortcutComponentActivity : AppCompatActivity() {
+open class ShortcutComponentActivity : AppCompatActivity(), WalletLoadAware {
     @Inject lateinit var walletApplication: WalletApplication
 
 
     open fun finishIfNotInitialized(): Boolean {
+        // Before anything that reads the wallet: this screen skipped the
+        // main-thread wait for the launch's wallet load (WalletLoadAware).
+        // A shortcut opens it fresh, so its intent is opened again after the load.
+        if (redirectWhileWalletLoads(walletApplication, keepIntent = true)) return true
         // Degraded first (see LockScreenActivity.onCreate): a widget or
         // shortcut can open this during a safe-mode retry, when reading the
         // wallet would wait on the main thread for the retry's parse.

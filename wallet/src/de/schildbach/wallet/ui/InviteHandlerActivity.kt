@@ -24,6 +24,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.WalletApplication
+import de.schildbach.wallet.WalletLoadAware
 import de.schildbach.wallet.data.InvitationLinkData
 import de.schildbach.wallet.ui.invite.InviteHandler
 import de.schildbach.wallet.ui.main.MainActivity
@@ -41,7 +42,7 @@ import javax.inject.Inject
  */
 
 @AndroidEntryPoint
-class InviteHandlerActivity : AppCompatActivity() {
+class InviteHandlerActivity : AppCompatActivity(), WalletLoadAware {
     companion object {
         private val log = LoggerFactory.getLogger(InviteHandlerActivity::class.java)
     }
@@ -66,7 +67,10 @@ class InviteHandlerActivity : AppCompatActivity() {
         binding = ActivityTransparentBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        handleInvite(intent)
+        // The launch's wallet load may still be running (an invite link that
+        // started the app): this screen skipped the main-thread wait for it
+        // (WalletLoadAware) and waits here instead.
+        afterLaunchWalletLoad(walletApplication) { handleInvite(intent) }
     }
 
     private fun onboardingInProgress(): Boolean {
@@ -76,7 +80,7 @@ class InviteHandlerActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        handleInvite(intent)
+        afterLaunchWalletLoad(walletApplication) { handleInvite(intent) }
     }
 
     private fun handleInvite(intent: Intent?) {

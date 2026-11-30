@@ -266,6 +266,22 @@ public class WalletApplication extends MultiDexApplication
     private volatile boolean safeModeRetryInProgress = false;
     private final SafeModeRetryWaiters safeModeRetryCallbacks = new SafeModeRetryWaiters();
 
+    /**
+     * Screens waiting, without blocking the main thread, for this launch's own
+     * wallet load (not a safe-mode retry) to end. Main thread only; completed
+     * by {@link #finishDeferredWalletLoad}. See {@link WalletLoadAware}.
+     */
+    private final SafeModeRetryWaiters launchWalletLoadCallbacks = new SafeModeRetryWaiters();
+
+    /**
+     * The intent a screen was started with when it was sent to the loading
+     * screen because the launch's wallet load had not finished (a payment
+     * link, an App Connect link, a shortcut). Handed to the first
+     * OnboardingActivity created after the load. Kept in memory, never in an
+     * extra: OnboardingActivity is exported. Main thread only.
+     */
+    private Intent pendingEntryIntent;
+
     /** Set by the deferred worker when the parse and consistency check passed. */
     private volatile boolean deferredWalletChecked = false;
     private volatile AuthenticationGroupExtension authenticationGroupExtension;
@@ -460,6 +476,67 @@ public class WalletApplication extends MultiDexApplication
     }
 
     /**
+     * Whether {@code activity} waits on the main thread, before it is created,
+     * for the wallet load in progress: not during a safe-mode retry, and never
+     * for a {@link WalletLoadAware} screen. See onActivityPreCreated in onCreate.
+     */
+    @VisibleForTesting
+    static boolean awaitsWalletLoadBeforeCreate(final Activity activity, final boolean safeModeRetryInProgress) {
+        return !safeModeRetryInProgress && !(activity instanceof WalletLoadAware);
+    }
+
+    /**
+     * This launch's own wallet load (not a safe-mode retry) has not finished:
+     * reading the wallet now would wait on the calling thread for the parse.
+     * Never waits; any thread. Screens that are {@link WalletLoadAware} check
+     * it before anything that reads the wallet.
+     */
+    public boolean isLaunchWalletLoadInProgress() {
+        return !safeModeRetryInProgress && deferredWalletLoad.isInProgress();
+    }
+
+    /**
+     * Main thread: call {@code onDone} on the main thread once this launch's
+     * wallet load has finished, either way (true when a usable wallet is
+     * loaded). Returns false, and never calls it, when no launch load is in
+     * progress: the caller goes on at once. A caller that goes away first
+     * removes it with {@link #removeLaunchWalletLoadCallback}.
+     */
+    @MainThread
+    public boolean whenLaunchWalletLoadFinishes(@NonNull final Consumer<Boolean> onDone) {
+        if (!isLaunchWalletLoadInProgress()) {
+            return false;
+        }
+        launchWalletLoadCallbacks.add(onDone);
+        return true;
+    }
+
+    /** Main thread: {@code onDone} no longer wants the answer (its screen was destroyed). */
+    @MainThread
+    public void removeLaunchWalletLoadCallback(@NonNull final Consumer<Boolean> onDone) {
+        launchWalletLoadCallbacks.remove(onDone);
+    }
+
+    /**
+     * Main thread: remember the intent a screen was started with while the
+     * launch's wallet load was running, for the first OnboardingActivity after
+     * the load (see {@link #pendingEntryIntent}). A later one replaces it.
+     */
+    @MainThread
+    public void setPendingEntryIntent(@Nullable final Intent intent) {
+        pendingEntryIntent = intent;
+    }
+
+    /** Main thread: the pending entry intent, once; null when there is none. */
+    @MainThread
+    @Nullable
+    public Intent takePendingEntryIntent() {
+        final Intent intent = pendingEntryIntent;
+        pendingEntryIntent = null;
+        return intent;
+    }
+
+    /**
      * Both the primary wallet AND the key backup are unusable — only a restore
      * from the recovery phrase can bring this wallet back.
      */
@@ -562,7 +639,15 @@ public class WalletApplication extends MultiDexApplication
                 // up and must stay responsive (a rotation recreates it). It
                 // reads only the nonblocking status getters; a real wallet
                 // reader still waits in the gate.
-                if (!safeModeRetryInProgress) {
+                //
+                // Not for a WalletLoadAware screen either: it checks
+                // isLaunchWalletLoadInProgress before reading the wallet and,
+                // while the load runs, waits for it without blocking the main
+                // thread (or hands over to the loading screen that does). A
+                // main thread blocked here for the seconds a large wallet takes
+                // to parse is an input-dispatch ANR as soon as the user presses
+                // Back. Every other screen still waits here.
+                if (awaitsWalletLoadBeforeCreate(activity, safeModeRetryInProgress)) {
                     awaitDeferredWalletLoad();
                 }
             }
@@ -808,6 +893,12 @@ public class WalletApplication extends MultiDexApplication
         // end of onCreate also completes the launch, which is harmless.
         if (!safeModeRetryInProgress) {
             new Handler(Looper.getMainLooper()).post(this::completeLaunch);
+            // The screens waiting for this load go on: the gate is complete
+            // only after this completion returns, so they are told on the
+            // next main-thread message, when isLaunchWalletLoadInProgress()
+            // already answers false.
+            final boolean loaded = wallet != null && !walletLoadFailed;
+            new Handler(Looper.getMainLooper()).post(() -> launchWalletLoadCallbacks.complete(loaded));
         }
     }
 

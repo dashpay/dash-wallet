@@ -60,7 +60,13 @@ stuck spinner).
 **5.13 Never block the main thread on the `DeferredWalletLoad` gate.** Seven separate reachable paths were found in #1585
 and #1594: activity pre-create, onboarding, `LockScreenActivity`, a CrowdNode notification, widgets and Report issue.
 - Every launch defers the load, the user's own included, so a main-thread wait here is reachable on every cold start,
-  not only after a background start. The one deliberate wait is `onActivityPreCreated`, before the first window.
+  not only after a background start. `onActivityPreCreated` still waits, before the first window, but only for
+  screens that are not `WalletLoadAware`: on a large wallet that wait is seconds long, and a Back press during it is
+  an input-dispatch ANR (#1765 review).
+- A `WalletLoadAware` screen checks `isLaunchWalletLoadInProgress()` before anything reads the wallet. While the load
+  runs, a transparent handler waits in place (`afterLaunchWalletLoad`), and any other screen hands over to
+  `OnboardingActivity` (`redirectWhileWalletLoads`), which shows the splash and recreates itself when the load ends.
+  `LockScreenActivity` and every subclass are `WalletLoadAware`, so subclass setup belongs in `onCreateWithWallet`.
 - Recovery-UI checks skip the wait during a safe-mode retry.
 - Mutators and savers wait with no bound and ignore interrupts: `awaitDeferredWalletLoadForMutation()`. A timeout must
   never grant access to an unfinished wallet (#1585).

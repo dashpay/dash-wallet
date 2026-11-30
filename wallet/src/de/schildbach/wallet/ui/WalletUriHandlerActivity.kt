@@ -27,6 +27,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.WalletApplication
+import de.schildbach.wallet.WalletLoadAware
 import de.schildbach.wallet.data.freshReceiveAddressOffMain
 import kotlinx.coroutines.launch
 import de.schildbach.wallet.integration.android.BitcoinIntegration
@@ -49,7 +50,7 @@ import org.dash.wallet.common.services.ReceiveAddressUnavailableException
  * It could not be handled directly by WalletActivity, since it is configured
  * as a singleTask and doesn't support startActivityForResult(...) pattern.
  */
-class WalletUriHandlerActivity : AppCompatActivity() {
+class WalletUriHandlerActivity : AppCompatActivity(), WalletLoadAware {
     companion object {
         private const val REQUEST_CODE_SEND_FROM_WALLET_URI = 1
     }
@@ -59,11 +60,6 @@ class WalletUriHandlerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Degraded first (see LockScreenActivity.onCreate): during a safe-mode
-        // retry reading the wallet would wait on the main thread for the
-        // retry's parse. A degraded launch has no usable wallet either way.
-        val walletApplication = application as WalletApplication
-        wallet = if (walletApplication.isWalletLoadDegraded) null else walletApplication.wallet
         walletUriResultLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             var resultIntent: Intent? = null
             if (result.resultCode == Activity.RESULT_OK) {
@@ -75,12 +71,22 @@ class WalletUriHandlerActivity : AppCompatActivity() {
             setResult(result.resultCode, resultIntent)
             finish()
         }
-        handleIntent(intent)
+        // The launch's wallet load may still be running (a link that started
+        // the app): this screen skipped the main-thread wait for it
+        // (WalletLoadAware) and waits here instead, keeping its caller's result.
+        val walletApplication = application as WalletApplication
+        afterLaunchWalletLoad(walletApplication) {
+            // Degraded first (see LockScreenActivity.onCreate): during a safe-mode
+            // retry reading the wallet would wait on the main thread for the
+            // retry's parse. A degraded launch has no usable wallet either way.
+            wallet = if (walletApplication.isWalletLoadDegraded) null else walletApplication.wallet
+            handleIntent(intent)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIntent(getIntent())
+        afterLaunchWalletLoad(application as WalletApplication) { handleIntent(getIntent()) }
     }
 
     private fun handleIntent(intent: Intent) {
