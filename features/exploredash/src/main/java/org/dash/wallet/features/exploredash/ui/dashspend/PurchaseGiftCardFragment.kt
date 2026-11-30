@@ -187,7 +187,7 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
                         // The amount screen fell back to another currency. Its digits must not be
                         // re-read as the card's currency, so the entry is rebuilt empty. Posted:
                         // this runs inside the entry fragment's own callback.
-                        view?.post { renderPurchaseUi() }
+                        postRenderPurchaseUi()
                     } else {
                         viewModel.cardCurrency?.let { code -> enterAmountViewModel.selectedCurrencyCode = code }
                     }
@@ -236,7 +236,7 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
                 enterAmountViewModel.selectedCurrencyCode != cardCurrency
             ) {
                 // the entry went back to the wallet's currency, with or without a rate for it
-                view?.post { renderPurchaseUi() }
+                postRenderPurchaseUi()
             }
             updateEntryVisibility()
         }
@@ -274,6 +274,27 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
             )
         )
         updateView()
+    }
+
+    private var isRenderPending = false
+
+    /** The rebuild replaces a child fragment, which is refused once state is saved: then it waits for resume. */
+    private fun postRenderPurchaseUi() {
+        view?.post {
+            if (isAdded && childFragmentManager.isStateSaved) {
+                isRenderPending = true
+            } else {
+                renderPurchaseUi()
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (isRenderPending) {
+            isRenderPending = false
+            renderPurchaseUi()
+        }
     }
 
     /** Builds the amount entry or the denominations once the card currency and the mode are known. */
