@@ -178,26 +178,53 @@ interface TxDisplayCacheDao {
      */
     @Transaction
     suspend fun seedMissing(rows: List<TxDisplayCacheEntry>, memberships: List<TxGroupCacheEntry>) {
-        // A transaction the SDK pass already put in a group stays there. The key of
-        // a membership is (group, transaction), so seeding it into dashj's group for
-        // another day would not conflict: it would sit in two groups for good.
-        val alreadyGrouped = memberships.map { it.txId }.chunked(500)
-            .flatMapTo(HashSet()) { getGroupedTxIds(it) }
-        val seeded = membershipsToSeed(memberships, alreadyGrouped)
-        insertMissing(rows.filter { it.rowId !in alreadyGrouped })
-        insertGroupEntries(seeded)
+        // Read here, inside the transaction: what the SDK pass grouped meanwhile
+        // decides what is seeded ([planSeed]).
+        val existingGroupOf = memberships.map { it.txId }.chunked(500)
+            .flatMap { getGroupOfTxIds(it) }
+            .associate { it.txId to it.groupId }
+        val nextOrderOf = memberships.map { it.groupId }.distinct().chunked(500)
+            .flatMap { getNextSortOrders(it) }
+            .associate { it.groupId to it.nextOrder }
+        val plan = planSeed(rows, memberships, existingGroupOf, nextOrderOf)
+        insertMissing(plan.rows)
+        insertGroupEntries(plan.memberships)
         // A transaction now inside a multi-transaction group is shown by its group
         // row. A row of its own, written by the SDK pass before this seed, would stay
         // beside it for good: later passes skip a grouped transaction.
-        seeded.filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE }
+        plan.memberships.filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE }
             .map { it.txId }
             .chunked(500)
             .forEach { deleteByIds(it) }
     }
 
-    /** Which of [txIds] are already members of a multi-transaction group. */
-    @Query("SELECT txId FROM tx_group_cache WHERE wrapperType != 'single' AND txId IN (:txIds)")
-    suspend fun getGroupedTxIds(txIds: List<String>): List<String>
+    /** The multi-transaction group each of [txIds] is already a member of. */
+    @Query("SELECT txId, groupId FROM tx_group_cache WHERE wrapperType != 'single' AND txId IN (:txIds)")
+    suspend fun getGroupOfTxIds(txIds: List<String>): List<GroupedTxId>
+
+    /** For each of the multi-transaction [groupIds] that has members: the sort order after its last one. */
+    @Query(
+        "SELECT groupId, MAX(sortOrder) + 1 AS nextOrder FROM tx_group_cache " +
+            "WHERE wrapperType != 'single' AND groupId IN (:groupIds) GROUP BY groupId"
+    )
+    suspend fun getNextSortOrders(groupIds: List<String>): List<GroupNextOrder>
+
+    @Query("DELETE FROM tx_group_cache")
+    suspend fun deleteAllGroupEntries()
+
+    /**
+     * Replace both caches with a full dashj rebuild, in ONE transaction: the
+     * [memberships] and the [rows] commit or roll back together. A membership
+     * committed without its group row hides the transaction from every later SDK
+     * pass, so a failure between two separate replacements must not be possible.
+     */
+    @Transaction
+    suspend fun replaceAllWithMemberships(rows: List<TxDisplayCacheEntry>, memberships: List<TxGroupCacheEntry>) {
+        deleteAllGroupEntries()
+        if (memberships.isNotEmpty()) insertGroupEntries(memberships)
+        deleteAll()
+        if (rows.isNotEmpty()) insertAll(rows)
+    }
 
     /**
      * Extend mixing groups: the new [memberships], the group [rows] in and the
@@ -246,11 +273,53 @@ interface TxDisplayCacheDao {
     }
 }
 
+/** One row of [TxDisplayCacheDao.getGroupOfTxIds]. */
+data class GroupedTxId(val txId: String, val groupId: String)
+
+/** One row of [TxDisplayCacheDao.getNextSortOrders]. */
+data class GroupNextOrder(val groupId: String, val nextOrder: Int)
+
+/** What the one-time seed writes ([planSeed]). */
+internal data class SeedPlan(val rows: List<TxDisplayCacheEntry>, val memberships: List<TxGroupCacheEntry>)
+
 /**
- * The [memberships] the one-time seed writes: all but those of a transaction
- * that is [alreadyGrouped] in a multi-transaction group. Pure.
+ * What the one-time seed of the history from the dashj wallet writes, given what
+ * the SDK pass has grouped meanwhile: [existingGroupOf] is the multi-transaction
+ * group a transaction is already in, [nextOrderOf] the next free sort order of a
+ * group that already has members. Each transaction ends in exactly one place:
+ *
+ * - A transaction already in a group stays there: neither its membership nor a
+ *   row of its own is seeded.
+ * - A dashj group with a member the SDK put in ANOTHER group (the two disagree on
+ *   the day) is not seeded at all, row and memberships. Its row would total
+ *   members it does not get. Its other members are left for the SDK pass.
+ * - Members joining a group that already has members are ordered after them, in
+ *   their own order, so no two members of a group share a sort order.
+ * - A group row is seeded only with at least one of its memberships.
+ *
+ * Pure.
  */
-internal fun membershipsToSeed(
+internal fun planSeed(
+    rows: List<TxDisplayCacheEntry>,
     memberships: List<TxGroupCacheEntry>,
-    alreadyGrouped: Set<String>
-): List<TxGroupCacheEntry> = memberships.filter { it.txId !in alreadyGrouped }
+    existingGroupOf: Map<String, String>,
+    nextOrderOf: Map<String, Int>
+): SeedPlan {
+    val multi = memberships.filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE }
+    val conflicted = multi.filter { m -> existingGroupOf[m.txId].let { it != null && it != m.groupId } }
+        .mapTo(HashSet()) { it.groupId }
+    val kept = memberships.filter { it.txId !in existingGroupOf && it.groupId !in conflicted }
+    val joining = kept.filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE && it.groupId in nextOrderOf }
+    val appended = joining.groupBy { it.groupId }.flatMap { (groupId, members) ->
+        val base = nextOrderOf.getValue(groupId)
+        members.sortedBy { it.sortOrder }.mapIndexed { index, m -> m.copy(sortOrder = base + index) }
+    }
+    val seededMemberships = kept.filter { it !in joining } + appended
+    val groupIds = multi.mapTo(HashSet()) { it.groupId }
+    val seededGroupIds = seededMemberships.filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE }
+        .mapTo(HashSet()) { it.groupId }
+    val seededRows = rows.filter { row ->
+        row.rowId !in existingGroupOf && (row.rowId !in groupIds || row.rowId in seededGroupIds)
+    }
+    return SeedPlan(seededRows, seededMemberships)
+}

@@ -68,7 +68,7 @@ interface TransactionMetadataDao {
      * loaded wallet, unlike [load]'s callers that fill in a default tax category.
      */
     @Query(
-        """SELECT txId, currencyCode, rate FROM transaction_metadata
+        """SELECT txId, currencyCode, rate, timestamp FROM transaction_metadata
         WHERE txId IN (:txIds) AND currencyCode IS NOT NULL AND rate IS NOT NULL"""
     )
     suspend fun loadHistoricalRates(txIds: List<TxId>): List<TxHistoricalRate>
@@ -98,5 +98,8 @@ interface TransactionMetadataDao {
     suspend fun clear()
 }
 
-/** One row of [TransactionMetadataDao.loadHistoricalRates]: fiat [rate] per DASH in [currencyCode]. */
-data class TxHistoricalRate(val txId: TxId, val currencyCode: String, val rate: String)
+/**
+ * One row of [TransactionMetadataDao.loadHistoricalRates]: fiat [rate] per DASH in
+ * [currencyCode], and the transaction's [timestamp] (ms).
+ */
+data class TxHistoricalRate(val txId: TxId, val currencyCode: String, val rate: String, val timestamp: Long = 0)

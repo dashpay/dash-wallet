@@ -370,7 +370,7 @@ class TxDisplayCacheRescanTest {
         // CopyOnWriteArrayList: the capture appends on the service's worker thread and the
         // assertions read on the test thread.
         val replacedRows = CopyOnWriteArrayList<List<TxDisplayCacheEntry>>()
-        coEvery { displayDao.replaceAll(capture(replacedRows)) } just Runs
+        coEvery { displayDao.replaceAllWithMemberships(capture(replacedRows), any()) } just Runs
         val cache = serviceWithWallet(MutableStateFlow(wallet), rebuildWraps = listOf(singleTxWrapper(tx, params)))
 
         collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
@@ -381,7 +381,7 @@ class TxDisplayCacheRescanTest {
         coEvery { displayDao.getCount() } returns 0
         cache.setFilter(TxFilterType.SENT)
 
-        coVerify(timeout = 5_000) { displayDao.replaceAll(any()) }
+        coVerify(timeout = 5_000) { displayDao.replaceAllWithMemberships(any(), any()) }
         // coVerify returns once the call is RECORDED, which does not order with the
         // capture-append on the worker thread — await the captured rows before reading them.
         awaitTrue { replacedRows.isNotEmpty() }
@@ -432,7 +432,7 @@ class TxDisplayCacheRescanTest {
 
         // Neither pick re-hydrated or rebuilt: the unreadable count stayed on the fast path.
         coVerify(exactly = 1) { groupDao.getActiveGroups(any()) }
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
     }
 
     /**
@@ -459,7 +459,7 @@ class TxDisplayCacheRescanTest {
         coVerify(exactly = 1) { groupDao.getActiveGroups(any()) }
         // Asserted only after awaiting the warm-branch effects above, so a rebuild
         // in flight could not slip in after the check.
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
 
         // A later direction change still works: the second count read succeeds and the
         // now-RoomLive fast path invalidates the Pager.
@@ -468,7 +468,7 @@ class TxDisplayCacheRescanTest {
         awaitTrue { createdPagingSources.size >= 2 }
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, createdPagingSources[1].filterFlag)
         coVerify(exactly = 1) { groupDao.getActiveGroups(any()) }
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
     }
 
     /**
@@ -527,7 +527,7 @@ class TxDisplayCacheRescanTest {
         awaitTrue { createdPagingSources.size >= 2 }
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, createdPagingSources[1].filterFlag)
         assertTrue(cache.transactionsLoaded.value)
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
 
         // So did the filter subscription: a later pick (RECEIVED — _currentFilter is a
         // StateFlow, so re-picking SENT would not re-emit) still reaches the Pager, and
@@ -539,7 +539,7 @@ class TxDisplayCacheRescanTest {
         assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, createdPagingSources[2].filterFlag)
         coVerify(timeout = 5_000, exactly = 3) { groupDao.getActiveGroups(any()) }
         awaitTrue { cache.coinJoinWrapperFactory()?.wallet === wallet }
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
     }
 
     /**
@@ -561,7 +561,7 @@ class TxDisplayCacheRescanTest {
 
         awaitTrue { cache.transactionsLoaded.value }
         verify(timeout = 5_000) { cutoverUi.requestFullReconcile() }
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
         coVerify(exactly = 0) { displayDao.seedMissing(any(), any()) }
         // No membership without its row: the group cache is not written either.
         coVerify(exactly = 0) { groupDao.replaceAll(any()) }
@@ -587,7 +587,7 @@ class TxDisplayCacheRescanTest {
         awaitTrue { cache.transactionsLoaded.value }
         // Rows and memberships in one transaction, through one DAO call.
         coVerify(timeout = 5_000) { displayDao.seedMissing(any(), any()) }
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
         coVerify(exactly = 0) { groupDao.replaceAll(any()) }
         coVerify(exactly = 0) { groupDao.insertAll(any()) }
     }
@@ -712,7 +712,7 @@ class TxDisplayCacheRescanTest {
         assertEquals(tx.txId.toString(), insertedRows.last().first().rowId)
         // ...and nothing was ever persisted from the failed emission's window.
         assertTrue(insertedRows.flatten().all { it.rowId == tx.txId.toString() })
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
     }
 
     /**
@@ -844,7 +844,7 @@ class TxDisplayCacheRescanTest {
         val replaceAllEntered = CompletableDeferred<Unit>()
         val replaceAllCancelled = CompletableDeferred<Unit>()
         val letReplaceAllReturn = CompletableDeferred<Unit>()
-        coEvery { displayDao.replaceAll(any()) } coAnswers {
+        coEvery { displayDao.replaceAllWithMemberships(any(), any()) } coAnswers {
             replaceAllEntered.complete(Unit)
             // A suspend @Transaction DAO method is rolled back when a cancellation
             // lands inside its body (the count then stays a KNOWN zero, so the next
@@ -879,7 +879,7 @@ class TxDisplayCacheRescanTest {
         awaitTrue { createdPagingSources.size >= 2 }
         assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, createdPagingSources[1].filterFlag)
         coVerify(exactly = 1) { groupDao.getActiveGroups(any()) }
-        coVerify(exactly = 1) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 1) { displayDao.replaceAllWithMemberships(any(), any()) }
         assertEquals(1, wrapAllCoinJoinFactories.size)
     }
 

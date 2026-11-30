@@ -17,8 +17,10 @@
 
 package de.schildbach.wallet.service
 
-import de.schildbach.wallet.database.dao.membershipsToSeed
+import de.schildbach.wallet.database.dao.planSeed
 import de.schildbach.wallet.database.entity.TxGroupCacheEntry
+import io.mockk.every
+import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -90,21 +92,99 @@ class TxDisplayCacheRebuildGuardTest {
         )
     }
 
+    private fun seedMember(groupId: String, txId: String, order: Int, type: String = TxGroupCacheEntry.TYPE_COINJOIN) =
+        TxGroupCacheEntry(groupId, txId, type, "2026-03-01", order)
+
+    private fun seedRow(rowId: String) = mockk<de.schildbach.wallet.database.entity.TxDisplayCacheEntry> {
+        every { this@mockk.rowId } returns rowId
+    }
+
     @Test
-    fun seedLeavesATransactionInTheGroupItAlreadyHas() {
-        fun member(groupId: String, txId: String, type: String = TxGroupCacheEntry.TYPE_COINJOIN) =
-            TxGroupCacheEntry(groupId, txId, type, "2026-03-01", 0)
-        val dashjView = listOf(
-            member("coinjoin_2026-03-01", "a"),
-            // The SDK pass grouped this one under the next day already.
-            member("coinjoin_2026-03-01", "b"),
-            member("c", "c", TxGroupCacheEntry.TYPE_SINGLE)
+    fun seedWithNothingGroupedYet_writesEverything() {
+        val memberships = listOf(
+            seedMember("coinjoin_2026-03-01", "a", 0),
+            seedMember("coinjoin_2026-03-01", "b", 1),
+            seedMember("c", "c", 0, TxGroupCacheEntry.TYPE_SINGLE)
         )
+        val rows = listOf(seedRow("coinjoin_2026-03-01"), seedRow("c"))
+
+        val plan = planSeed(rows, memberships, existingGroupOf = emptyMap(), nextOrderOf = emptyMap())
+
+        assertEquals(memberships, plan.memberships)
+        assertEquals(rows, plan.rows)
+    }
+
+    @Test
+    fun seedJoiningAGroupTheSdkStarted_ordersItsMembersAfterTheExistingOnes() {
+        // The SDK pass already put "b" in the same group, at sort order 0.
+        val memberships = listOf(
+            seedMember("coinjoin_2026-03-01", "a", 0),
+            seedMember("coinjoin_2026-03-01", "b", 1),
+            seedMember("coinjoin_2026-03-01", "c", 2)
+        )
+        val plan = planSeed(
+            listOf(seedRow("coinjoin_2026-03-01")),
+            memberships,
+            existingGroupOf = mapOf("b" to "coinjoin_2026-03-01"),
+            nextOrderOf = mapOf("coinjoin_2026-03-01" to 1)
+        )
+
+        // "b" stays as it is; "a" and "c" follow it, so no two members share an order.
         assertEquals(
-            listOf(dashjView[0], dashjView[2]),
-            membershipsToSeed(dashjView, alreadyGrouped = setOf("b"))
+            listOf(seedMember("coinjoin_2026-03-01", "a", 1), seedMember("coinjoin_2026-03-01", "c", 2)),
+            plan.memberships
         )
-        assertEquals(dashjView, membershipsToSeed(dashjView, alreadyGrouped = emptySet()))
+        assertEquals(listOf("coinjoin_2026-03-01"), plan.rows.map { it.rowId })
+    }
+
+    @Test
+    fun seedDropsADashjGroupTheSdkGroupedUnderAnotherDay_rowIncluded() {
+        // dashj has a, b and d on 03-01; the SDK pass already grouped a and b under 03-02.
+        val memberships = listOf(
+            seedMember("coinjoin_2026-03-01", "a", 0),
+            seedMember("coinjoin_2026-03-01", "b", 1),
+            seedMember("coinjoin_2026-03-01", "d", 2),
+            seedMember("coinjoin_2026-03-05", "e", 0),
+            seedMember("s", "s", 0, TxGroupCacheEntry.TYPE_SINGLE)
+        )
+        val rows = listOf(seedRow("coinjoin_2026-03-01"), seedRow("coinjoin_2026-03-05"), seedRow("s"))
+
+        val plan = planSeed(
+            rows,
+            memberships,
+            existingGroupOf = mapOf("a" to "coinjoin_2026-03-02", "b" to "coinjoin_2026-03-02"),
+            nextOrderOf = emptyMap()
+        )
+
+        // No row for the 03-01 group (it would total members it does not get), and
+        // "d" is left for the SDK pass. The unrelated group and the single are seeded.
+        assertEquals(listOf(memberships[3], memberships[4]), plan.memberships)
+        assertEquals(listOf("coinjoin_2026-03-05", "s"), plan.rows.map { it.rowId })
+    }
+
+    @Test
+    fun seedOfAGroupWhoseMembersAreAllGroupedAlready_writesNoRowForIt() {
+        val memberships = listOf(seedMember("coinjoin_2026-03-01", "a", 0))
+        val plan = planSeed(
+            listOf(seedRow("coinjoin_2026-03-01")),
+            memberships,
+            existingGroupOf = mapOf("a" to "coinjoin_2026-03-01"),
+            nextOrderOf = mapOf("coinjoin_2026-03-01" to 1)
+        )
+
+        assertEquals(emptyList<TxGroupCacheEntry>(), plan.memberships)
+        assertEquals(emptyList<String>(), plan.rows.map { it.rowId })
+    }
+
+    @Test
+    fun unrenderedListsAreNeverWrittenAsAnEmptyWallet() {
+        // Rendered rows may be written in any mode.
+        DashjRebuildMode.values().forEach { assertTrue(canWriteRebuild(it, rendered = true)) }
+        // The first read failed (counted as NONE, nothing rendered) and the read under
+        // the lock succeeded: the rebuild renders and decides again, it does not write.
+        assertFalse(canWriteRebuild(DashjRebuildMode.REPLACE, rendered = false))
+        assertFalse(canWriteRebuild(DashjRebuildMode.SEED_MISSING, rendered = false))
+        assertTrue(canWriteRebuild(DashjRebuildMode.NONE, rendered = false))
     }
 
     // ── The completeness check (fix 2) ────────────────────────────────

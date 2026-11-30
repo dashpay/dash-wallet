@@ -1047,26 +1047,40 @@ class TxDisplayCacheService @Inject constructor(
         // tracker fires the pagingSourceFactory callback (which reads _liveFilterFlag),
         // it already sees the correct flag rather than the stale previous value.
         _liveFilterFlag.value = filterFlag
-        // Render outside the lock (the slow part), unless nothing will be written. The
-        // mode only ever moves REPLACE -> SEED_MISSING -> NONE, so rows not rendered
-        // here are never needed inside.
+        // Render outside the lock (the slow part), unless nothing will be written.
+        // The mode is read again under the lock and can differ: it normally only
+        // moves REPLACE -> SEED_MISSING -> NONE, but a failed read counts as NONE
+        // and can succeed a moment later. Lists that were not rendered are never
+        // written as if they were an empty wallet: the lock is released, the rows
+        // rendered, and the decision made again.
         val likelyMode = dashjRebuildMode(cutoverCommittedOrUnknown(), postCutoverCheckDoneOrUnknown())
-        val allEntries = if (likelyMode == DashjRebuildMode.NONE) emptyList() else wrappers.map { renderEntry(it) }
-        val groupEntries = if (likelyMode == DashjRebuildMode.NONE) emptyList() else groupEntriesOf(wrappers)
-        val mode = displayCacheRefreshBus.rowWrites.withLock {
-            val current = dashjRebuildMode(cutoverCommittedOrUnknown(), postCutoverCheckDoneOrUnknown())
-            when (current) {
-                DashjRebuildMode.REPLACE -> {
-                    txGroupCacheDao.replaceAll(groupEntries)
-                    txDisplayCacheDao.replaceAll(allEntries)
+        var rendered = likelyMode != DashjRebuildMode.NONE
+        var allEntries = if (rendered) wrappers.map { renderEntry(it) } else emptyList()
+        var groupEntries = if (rendered) groupEntriesOf(wrappers) else emptyList()
+        var mode: DashjRebuildMode
+        while (true) {
+            val written = displayCacheRefreshBus.rowWrites.withLock {
+                val current = dashjRebuildMode(cutoverCommittedOrUnknown(), postCutoverCheckDoneOrUnknown())
+                if (!canWriteRebuild(current, rendered)) return@withLock null
+                when (current) {
+                    // One transaction for both tables: memberships never commit
+                    // without their rows.
+                    DashjRebuildMode.REPLACE -> txDisplayCacheDao.replaceAllWithMemberships(allEntries, groupEntries)
+                    // The upgrade launch: the history table is new and empty, and the held
+                    // dashj wallet synced all of that history itself. Rows are only added,
+                    // so one the SDK wrote meanwhile is never replaced.
+                    DashjRebuildMode.SEED_MISSING -> txDisplayCacheDao.seedMissing(allEntries, groupEntries)
+                    DashjRebuildMode.NONE -> Unit
                 }
-                // The upgrade launch: the history table is new and empty, and the held
-                // dashj wallet synced all of that history itself. Rows are only added,
-                // so one the SDK wrote meanwhile is never replaced.
-                DashjRebuildMode.SEED_MISSING -> txDisplayCacheDao.seedMissing(allEntries, groupEntries)
-                DashjRebuildMode.NONE -> Unit
+                current
             }
-            current
+            if (written != null) {
+                mode = written
+                break
+            }
+            allEntries = wrappers.map { renderEntry(it) }
+            groupEntries = groupEntriesOf(wrappers)
+            rendered = true
         }
         log.info(
             "updateDisplayCache: dashj rebuild mode {} ({} rows rendered) in {}ms",
@@ -1681,21 +1695,35 @@ class TxDisplayCacheService @Inject constructor(
      */
     private suspend fun reconcileGroupMemos(changedTxIds: Set<String>?) {
         if (dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return
-        val changed = displayCacheRefreshBus.rowWrites.withLock {
-            val groupCount = txGroupCacheDao.getCoinJoinGroupIds().size
-            val firstMembers = when {
-                groupCount != groupMemosReconciledForGroupCount -> txGroupCacheDao.getFirstGroupMembers()
-                changedTxIds.isNullOrEmpty() -> emptyList()
-                else -> changedTxIds.chunked(500).flatMap { txGroupCacheDao.getGroupsForTxIds(it) }
+        val changed = try {
+            displayCacheRefreshBus.rowWrites.withLock {
+                val groupCount = txGroupCacheDao.getCoinJoinGroupIds().size
+                val firstMembers = when {
+                    groupCount != groupMemosReconciledForGroupCount -> txGroupCacheDao.getFirstGroupMembers()
+                    changedTxIds.isNullOrEmpty() -> emptyList()
+                    else -> changedTxIds.chunked(500).flatMap { txGroupCacheDao.getGroupsForTxIds(it) }
+                }
+                val memos = planGroupMemoUpdates(firstMembers) { txId -> metadata[TxId.wrap(txId)]?.memo ?: "" }
+                val rows = memos.keys.chunked(500).flatMap { txDisplayCacheDao.getEntriesByIds(it) }
+                var missed = false
+                val written = rows.count { row ->
+                    val memo = memos.getValue(row.rowId)
+                    if (memo == row.comment) return@count false
+                    val updated = txDisplayCacheDao.updateComment(row.rowId, memo) > 0
+                    if (!updated) missed = true
+                    updated
+                }
+                // A write that did not land leaves the marker unset, so the next
+                // trigger looks at every group again.
+                groupMemosReconciledForGroupCount = if (missed) -1 else groupCount
+                written
             }
-            val memos = planGroupMemoUpdates(firstMembers) { txId -> metadata[TxId.wrap(txId)]?.memo ?: "" }
-            val rows = memos.keys.chunked(500).flatMap { txDisplayCacheDao.getEntriesByIds(it) }
-            val written = rows.count { row ->
-                val memo = memos.getValue(row.rowId)
-                memo != row.comment && txDisplayCacheDao.updateComment(row.rowId, memo) > 0
-            }
-            groupMemosReconciledForGroupCount = groupCount
-            written
+        } catch (e: Exception) {
+            // The metadata change that named this group is not delivered again and the
+            // group count has not changed: without this the failed memo would never be
+            // retried. Unset the marker so the next trigger looks at every group.
+            groupMemosReconciledForGroupCount = -1
+            throw e
         }
         if (changed > 0) _currentPagingSource.value?.invalidate()
     }
@@ -2225,3 +2253,13 @@ internal fun decideCacheRebuild(
         CacheRebuildDecision(CacheRebuildAction.NONE, "cache is complete")
     }
 }
+
+/**
+ * Whether a dashj rebuild may write in [mode] with the lists it has: always when
+ * they were [rendered]; when they were not (the mode read before rendering was
+ * NONE), only if the mode is still NONE, which writes nothing. Unrendered lists
+ * are empty, and writing them in another mode would replace the history with
+ * nothing or seed nothing. Pure.
+ */
+internal fun canWriteRebuild(mode: DashjRebuildMode, rendered: Boolean): Boolean =
+    rendered || mode == DashjRebuildMode.NONE

@@ -839,35 +839,50 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
-    fun mixingGroupRowTakesTheRateOfItsLastTransaction() {
+    fun mixingGroupRowTakesTheRateOfItsLatestRatedTransaction() {
         fun member(groupId: String, txId: String, order: Int) =
             TxGroupCacheEntry(groupId, txId, TxGroupCacheEntry.TYPE_COINJOIN, "2026-03-01", order)
         fun groupRow(id: String, code: String?, value: Long?) =
             cacheEntry(rowId = id, title = "Mixing Transactions").copy(
                 exchangeRateFiatCode = code, exchangeRateFiatValue = value
             )
-        val last = TxStoredRate("USD", 2_815_000_000L)
-        // One entry per group: its last member, as the DAO query returns them.
-        val lastMembers = listOf(
-            member("coinjoin_2026-03-01", "late", 7),
-            member("coinjoin_2026-03-02", "norate", 3),
-            member("coinjoin_2026-03-03", "settled", 1),
-            member("coinjoin_2026-03-04", "nogrouprow", 2)
+        val early = TxStoredRate("USD", 3_100_000_000L, timestampMs = 1_000)
+        val latest = TxStoredRate("USD", 2_815_000_000L, timestampMs = 9_000)
+        val members = listOf(
+            member("coinjoin_2026-03-01", "first", 0),
+            member("coinjoin_2026-03-01", "newest", 1),
+            // Found in a later pass and appended: the highest sort order, but older.
+            member("coinjoin_2026-03-01", "foundLate", 2),
+            member("coinjoin_2026-03-02", "norate", 0),
+            member("coinjoin_2026-03-03", "settled", 0),
+            member("coinjoin_2026-03-04", "nogrouprow", 0)
         )
-        val rates = mapOf("late" to last, "settled" to last, "nogrouprow" to last)
+        val rates = mapOf(
+            "newest" to latest,
+            "foundLate" to early,
+            "settled" to latest,
+            "nogrouprow" to latest
+        )
         val rows = listOf(
             // No rate yet (a group the SDK created), or the rate of another day.
             groupRow("coinjoin_2026-03-01", null, null),
-            // Its last transaction has no stored rate: it keeps what it has.
+            // No member has a stored rate: it keeps what it has.
             groupRow("coinjoin_2026-03-02", "USD", 3_599_000_000L),
-            // Already holds its last transaction's rate.
+            // Already holds its latest transaction's rate.
             groupRow("coinjoin_2026-03-03", "USD", 2_815_000_000L)
         ).associateBy { it.rowId }
 
-        assertEquals(mapOf("coinjoin_2026-03-01" to last), planGroupRateUpdates(lastMembers, rates, rows))
-        // A different rate on the row is replaced by the last transaction's.
+        // By transaction time, not by sort order: "newest", not "foundLate".
+        assertEquals(mapOf("coinjoin_2026-03-01" to latest), planGroupRateUpdates(members, rates, rows))
+        // A different rate on the row is replaced.
         val stale = rows + ("coinjoin_2026-03-01" to groupRow("coinjoin_2026-03-01", "USD", 3_599_000_000L))
-        assertEquals(mapOf("coinjoin_2026-03-01" to last), planGroupRateUpdates(lastMembers, rates, stale))
+        assertEquals(mapOf("coinjoin_2026-03-01" to latest), planGroupRateUpdates(members, rates, stale))
+        // Equal times: the higher sort order decides.
+        val tied = mapOf("first" to early.copy(timestampMs = 5), "newest" to latest.copy(timestampMs = 5))
+        assertEquals(
+            mapOf("coinjoin_2026-03-01" to latest.copy(timestampMs = 5)),
+            planGroupRateUpdates(members.take(2), tied, rows)
+        )
     }
 
     @Test
