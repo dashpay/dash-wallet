@@ -5788,37 +5788,43 @@ class CutoverUiDataService internal constructor(
                 if (mixingRecords.isNotEmpty()) {
                     val zone = java.time.ZoneId.systemDefault()
                     val groupIds = mixingRecords.map { mixingGroupIdFor(it, zone, nowMs()) }.distinct()
-                    val existingGroupRows = txDisplayCacheDao.getEntriesByIds(groupIds).associateBy { it.rowId }
-                    val groupUpdates = planMixingGroupUpdates(
-                        mixingRecords,
-                        existingGroupRows,
-                        resolveString(R.string.coinjoin_mixing_transactions),
-                        zone,
-                        nowMs()
-                    )
-                    val groupEntries = mutableListOf<TxGroupCacheEntry>()
-                    for (update in groupUpdates) {
-                        // Continue sortOrder after any existing members (e.g. a
-                        // dashj-era group for the same day gaining SDK-only txs).
-                        val startOrder = txGroupCacheDao.getGroupEntries(update.groupId).size
-                        update.newMemberTxids.forEachIndexed { index, txid ->
-                            groupEntries += TxGroupCacheEntry(
-                                groupId = update.groupId,
-                                txId = txid,
-                                wrapperType = TxGroupCacheEntry.TYPE_COINJOIN,
-                                groupDate = update.groupDateIso,
-                                sortOrder = startOrder + index
-                            )
+                    // Read, plan and write under the row-write lock: the group upsert
+                    // writes whole rows, so a memo saved on a group row in between
+                    // would be undone by the row read here.
+                    val groupUpdates = displayCacheRefreshBus.rowWrites.withLock {
+                        val existingGroupRows = txDisplayCacheDao.getEntriesByIds(groupIds).associateBy { it.rowId }
+                        val planned = planMixingGroupUpdates(
+                            mixingRecords,
+                            existingGroupRows,
+                            resolveString(R.string.coinjoin_mixing_transactions),
+                            zone,
+                            nowMs()
+                        )
+                        val groupEntries = mutableListOf<TxGroupCacheEntry>()
+                        for (update in planned) {
+                            // Continue sortOrder after any existing members (e.g. a
+                            // dashj-era group for the same day gaining SDK-only txs).
+                            val startOrder = txGroupCacheDao.getGroupEntries(update.groupId).size
+                            update.newMemberTxids.forEachIndexed { index, txid ->
+                                groupEntries += TxGroupCacheEntry(
+                                    groupId = update.groupId,
+                                    txId = txid,
+                                    wrapperType = TxGroupCacheEntry.TYPE_COINJOIN,
+                                    groupDate = update.groupDateIso,
+                                    sortOrder = startOrder + index
+                                )
+                            }
                         }
+                        // Membership first (later passes must see these txids as
+                        // grouped), then the display swap in ONE transaction: group
+                        // row in, scattered individual member rows out.
+                        txGroupCacheDao.insertAll(groupEntries)
+                        txDisplayCacheDao.upsertGroupRows(
+                            rows = planned.map { it.row },
+                            removeRowIds = planned.flatMap { it.newMemberTxids }
+                        )
+                        planned
                     }
-                    // Membership first (later passes must see these txids as
-                    // grouped), then the display swap in ONE transaction: group
-                    // row in, scattered individual member rows out.
-                    txGroupCacheDao.insertAll(groupEntries)
-                    txDisplayCacheDao.upsertGroupRows(
-                        rows = groupUpdates.map { it.row },
-                        removeRowIds = groupUpdates.flatMap { it.newMemberTxids }
-                    )
                     // For the rest of this pass mixing members behave like any
                     // other grouped tx: the contact loop and the planner skip them.
                     grouped += groupUpdates.flatMap { it.newMemberTxids }
@@ -5958,14 +5964,19 @@ class CutoverUiDataService internal constructor(
                 // memo, service tag or decoration may have been saved since, and an
                 // update is a whole-row upsert, so under the row-write lock each row is
                 // read again and one that changed is left for the next pass.
+                var insertedCount = 0
                 val updates = displayCacheRefreshBus.rowWrites.withLock {
                     val current = HashMap<String, TxDisplayCacheEntry>(plan.updates.size)
-                    for (chunk in plan.updates.map { it.rowId }.chunked(500)) {
+                    for (chunk in (plan.updates + plan.inserts).map { it.rowId }.chunked(500)) {
                         txDisplayCacheDao.getEntriesByIds(chunk).forEach { current[it.rowId] = it }
                     }
+                    // An insert is an upsert too: a row that appeared since the read
+                    // (the upgrade launch seeds the history from dashj) is not replaced.
+                    val inserts = plan.inserts.filter { it.rowId !in current }
+                    insertedCount = inserts.size
                     updatesOfUnchangedRows(plan.updates, existing, current).also { unchanged ->
-                        if (plan.inserts.isNotEmpty() || unchanged.isNotEmpty()) {
-                            txDisplayCacheDao.insertAll(plan.inserts + unchanged)
+                        if (inserts.isNotEmpty() || unchanged.isNotEmpty()) {
+                            txDisplayCacheDao.insertAll(inserts + unchanged)
                         }
                     }
                 }
@@ -5973,14 +5984,15 @@ class CutoverUiDataService internal constructor(
                     val written = updates.mapTo(HashSet()) { it.rowId }
                     skippedRowIds = plan.updates.mapNotNullTo(HashSet()) { it.rowId.takeIf { id -> id !in written } }
                 }
-                if (plan.inserts.isNotEmpty() || updates.isNotEmpty()) {
+                if (insertedCount > 0 || updates.isNotEmpty()) {
                     // Force the reactive readers to refresh even if Room's tracker misses the write.
                     displayCacheRefreshBus.signalChanged()
                 }
                 log.info(
                     "cutover UI display sync: {} SDK records → {} inserts, {} status updates ({} left for the " +
                         "next pass, changed since read)",
-                    records.size, plan.inserts.size, updates.size, plan.updates.size - updates.size
+                    records.size, insertedCount, updates.size,
+                    plan.updates.size - updates.size + plan.inserts.size - insertedCount
                 )
             }
             for ((txidHex, duffs) in plan.notifyIncoming) {

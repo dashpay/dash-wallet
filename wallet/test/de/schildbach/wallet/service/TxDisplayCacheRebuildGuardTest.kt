@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.service
 
+import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.database.entity.TxGroupCacheEntry
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -87,6 +88,34 @@ class TxDisplayCacheRebuildGuardTest {
             mapOf("coinjoin_2026-03-01" to ""),
             planGroupMemoUpdates(listOf(member("coinjoin_2026-03-01", "x", 0))) { "" }
         )
+    }
+
+    @Test
+    fun historicalRateFromMetadataReplacesADifferentCachedRate() {
+        fun row(id: String, code: String?, value: Long?) = TxDisplayCacheEntry(
+            rowId = id, title = "Sent", valueSatoshis = -5L, iconType = TxDisplayCacheEntry.ICON_SENT,
+            iconBgType = TxDisplayCacheEntry.BG_SENT, statusText = "", comment = "", transactionAmount = 1,
+            time = 1L, hasErrors = false, service = null, exchangeRateFiatCode = code,
+            exchangeRateFiatValue = value, contactUsername = null, contactDisplayName = null,
+            contactAvatarUrl = null, contactUserId = null
+        )
+        val rows = mapOf(
+            "stamped-today" to row("stamped-today", "USD", 359_900L),
+            "no-rate" to row("no-rate", null, null),
+            "already-right" to row("already-right", "USD", 281_500L)
+        )
+        val historical = "USD" to 281_500L
+        val plan = planRateDecorations(
+            mapOf(
+                "stamped-today" to historical,
+                "no-rate" to historical,
+                "already-right" to historical,
+                // Not cached: nothing to decorate.
+                "missing" to historical
+            ),
+            rows
+        )
+        assertEquals(mapOf("stamped-today" to historical, "no-rate" to historical), plan)
     }
 
     // ── The completeness check (fix 2) ────────────────────────────────

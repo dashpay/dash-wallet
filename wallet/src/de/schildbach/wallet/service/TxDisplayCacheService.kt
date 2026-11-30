@@ -74,6 +74,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import org.bitcoinj.core.Sha256Hash
+import org.bitcoinj.utils.Fiat
 import org.bitcoinj.core.Transaction
 import org.bitcoinj.wallet.WalletEx
 import de.schildbach.wallet.data.WalletData
@@ -375,9 +376,10 @@ class TxDisplayCacheService @Inject constructor(
                 // swap-orders table by txid and needs no dashj wrapper, so it must not be
                 // gated on either the changedIds diff below or on the wrapper being
                 // resolvable (see reconcileSwapRows).
-                reconcileSwapRows(newMetadata)
-                // Gift-card rows the same way, for the same reason.
-                reconcileGiftCardRows(newMetadata)
+                reconcileSwapRows()
+                // Gift-card rows and mixing-group memos the same way, for the same reason.
+                reconcileGiftCardRows()
+                reconcileGroupMemos()
 
                 val changedIds = buildSet<String> {
                     newMetadata.forEach { (id, meta) -> if (meta != oldMetadata[id]) add(id.toString()) }
@@ -538,18 +540,15 @@ class TxDisplayCacheService @Inject constructor(
                             decorated.take(8).joinToString { "${it.rowId.take(8)} memo=${it.comment.length} chars" }
                         )
                     }
-                }
-                // A transaction inside a mixing group has no row of its own: the group
-                // row carries its first member's memo ([planGroupMemoUpdates]). Before
-                // the cutover the wrapper rebuild above re-renders that row.
-                if (!dashjWritesRows) {
-                    val memberships = changedIds.chunked(500).flatMap { txGroupCacheDao.getGroupsForTxIds(it) }
-                    val groupMemos = planGroupMemoUpdates(memberships) { txId ->
-                        newMetadata[TxId.wrap(txId)]?.memo ?: ""
-                    }
-                    if (groupMemos.isNotEmpty()) {
+                    // The historical exchange rate comes with the same metadata. The
+                    // dashj rebuild used to carry it into the row; the SDK pass only
+                    // stamps today's rate on a row that has none.
+                    val rated = planRateDecorations(historicalRatesFor(wrapperlessIds), existingRows)
+                    if (rated.isNotEmpty()) {
                         displayCacheRefreshBus.rowWrites.withLock {
-                            groupMemos.forEach { (groupId, memo) -> txDisplayCacheDao.updateComment(groupId, memo) }
+                            rated.forEach { (rowId, rate) ->
+                                txDisplayCacheDao.updateExchangeRate(rowId, rate.first, rate.second)
+                            }
                         }
                         _currentPagingSource.value?.invalidate()
                     }
@@ -661,9 +660,11 @@ class TxDisplayCacheService @Inject constructor(
                 // just inserted or re-stamped may have lost (or never had) its swap
                 // decoration. Re-derive it from the swap orders before refreshing the
                 // readers, so the list never settles on a plain "Sending" row for a swap.
-                reconcileSwapRows(metadata)
+                reconcileSwapRows()
                 // Nor of gift cards: a purchase it inserted is a plain send until now.
-                reconcileGiftCardRows(metadata)
+                reconcileGiftCardRows()
+                // Nor of memos: a mixing group it just created has none.
+                reconcileGroupMemos()
                 _currentPagingSource.value?.invalidate()
             }
             .catch { e -> log.error("display cache refresh bus flow error", e) }
@@ -989,7 +990,7 @@ class TxDisplayCacheService @Inject constructor(
                 // without its row hides the transaction from the SDK pass for good.
                 val mode = dashjRebuildMode(cutoverCommittedOrUnknown(), postCutoverCheckDoneOrUnknown())
                 log.info("rebuildWrappedList: dashj rebuild mode {}", mode)
-                if (mode != DashjRebuildMode.NONE) persistGroupCache(wrapped, mode)
+                if (mode == DashjRebuildMode.REPLACE) persistGroupCache(wrapped)
                 updateDisplayCache(wrapped.toList(), filter.direction.toFilterFlag(), mode)
 
                 _isBuildingCache.value = false
@@ -1043,7 +1044,7 @@ class TxDisplayCacheService @Inject constructor(
                 // dashj wallet synced all of that history itself. Rows are only added,
                 // so one the SDK wrote meanwhile is never replaced.
                 val allEntries = wrappers.map { renderEntry(it) }
-                txDisplayCacheDao.insertMissing(allEntries)
+                txDisplayCacheDao.seedMissing(allEntries, groupEntriesOf(wrappers))
                 log.info(
                     "updateDisplayCache: seeded up to {} missing rows from dashj in {}ms",
                     allEntries.size, System.currentTimeMillis() - t0
@@ -1058,11 +1059,12 @@ class TxDisplayCacheService @Inject constructor(
         _txDataSource.value = TxDataSource.RoomLive
     }
 
-    private suspend fun persistGroupCache(
-        wrappers: Collection<TransactionWrapper>,
-        mode: DashjRebuildMode = DashjRebuildMode.REPLACE
-    ) {
-        val entries = wrappers.flatMap { wrapper ->
+    private suspend fun persistGroupCache(wrappers: Collection<TransactionWrapper>) {
+        txGroupCacheDao.replaceAll(groupEntriesOf(wrappers))
+    }
+
+    private fun groupEntriesOf(wrappers: Collection<TransactionWrapper>): List<TxGroupCacheEntry> =
+        wrappers.flatMap { wrapper ->
             val type = when (wrapper) {
                 is CoinJoinMixingTxSet     -> TxGroupCacheEntry.TYPE_COINJOIN
                 else                       -> TxGroupCacheEntry.TYPE_SINGLE
@@ -1079,13 +1081,6 @@ class TxDisplayCacheService @Inject constructor(
                     )
                 }
         }
-        // Seeding only adds: the SDK pass may have recorded memberships of its own.
-        if (mode == DashjRebuildMode.SEED_MISSING) {
-            txGroupCacheDao.insertAll(entries)
-        } else {
-            txGroupCacheDao.replaceAll(entries)
-        }
-    }
 
     private suspend fun initializeFactoriesFromCache() {
         val wallet = walletData.wallet ?: return
@@ -1297,7 +1292,11 @@ class TxDisplayCacheService @Inject constructor(
                     )
                 }
         }
-        txGroupCacheDao.insertAll(groupEntries)
+        // Memberships follow the rows: after the cutover dashj writes neither. Its
+        // grouping heuristic can take a bridged SDK payment for a mixing
+        // transaction, and a membership without its group row would hide that
+        // payment from the SDK pass.
+        if (dashjWritesRows) txGroupCacheDao.insertAll(groupEntries)
 
         if (unknownTxs.isNotEmpty()) {
             resolveContactsForTransactions(unknownTxs, affectedWrappers)
@@ -1577,15 +1576,17 @@ class TxDisplayCacheService @Inject constructor(
      * Cheap and idempotent: one Room read over the swap txids only (a handful), and a write
      * only for rows that actually differ — a settled swap row costs one query per trigger.
      */
-    private suspend fun reconcileSwapRows(snapshot: Map<TxId, PresentableTxMetadata>) {
-        val swapMetadata = snapshot.values.filter { it.swapOrder != null }
-        if (swapMetadata.isEmpty()) return
+    private suspend fun reconcileSwapRows() {
+        if (metadata.values.none { it.swapOrder != null }) return
         // Chunked like every other reader here: SQLite's IN-clause variable cap is 999 and
         // a heavy DEX user's swap count is unbounded.
-        val existingByRowId = HashMap<String, TxDisplayCacheEntry>(swapMetadata.size)
+        val existingByRowId = HashMap<String, TxDisplayCacheEntry>()
         // Read and write under the row-write lock: this upserts whole rows, so an SDK
-        // write in between would be undone by the rows read here.
+        // write in between would be undone by the rows read here. The metadata is
+        // read inside it too, so of two concurrent passes the later one always
+        // decorates from the newer snapshot.
         val decorated = displayCacheRefreshBus.rowWrites.withLock {
+            val swapMetadata = metadata.values.filter { it.swapOrder != null }
             for (chunk in swapMetadata.map { it.txId.toString() }.chunked(500)) {
                 txDisplayCacheDao.getEntriesByIds(chunk).forEach { existingByRowId[it.rowId] = it }
             }
@@ -1615,22 +1616,22 @@ class TxDisplayCacheService @Inject constructor(
      * DashSpend metadata in [snapshot]. See [planGiftCardRowDecorations]. One Room
      * read over the gift-card txids, and a write only for rows that differ.
      */
-    private suspend fun reconcileGiftCardRows(snapshot: Map<TxId, PresentableTxMetadata>) {
-        val giftCardMetadata = snapshot.values.filter { ServiceName.isDashSpend(it.service) }
-        if (giftCardMetadata.isEmpty()) return
-        val existingByRowId = HashMap<String, TxDisplayCacheEntry>(giftCardMetadata.size)
-        for (chunk in giftCardMetadata.map { it.txId.toString() }.chunked(500)) {
-            txDisplayCacheDao.getEntriesByIds(chunk).forEach { existingByRowId[it.rowId] = it }
-        }
-        val decorated = planGiftCardRowDecorations(giftCardMetadata, existingByRowId) { merchant ->
-            walletApplication.getString(TransactionRowView.giftCardTitleRes(merchant), merchant ?: "")
-        }
-        if (decorated.isEmpty()) return
-        // The rows read above only select what to decorate. Each write is a targeted
-        // update of the decoration columns, so a concurrent SDK correction or a
-        // wallet wipe is never overwritten by that snapshot.
-        displayCacheRefreshBus.rowWrites.withLock {
-            for (row in decorated) {
+    private suspend fun reconcileGiftCardRows() {
+        if (metadata.values.none { ServiceName.isDashSpend(it.service) }) return
+        // Read, plan and write under the row-write lock, from the metadata as it is
+        // inside the lock: the metadata observer and the refresh bus both call this,
+        // and a pass holding an older snapshot (no merchant name yet) must not write
+        // its title over a newer pass's. Each write is still a targeted update of the
+        // decoration columns.
+        val decorated = displayCacheRefreshBus.rowWrites.withLock {
+            val giftCardMetadata = metadata.values.filter { ServiceName.isDashSpend(it.service) }
+            val existingByRowId = HashMap<String, TxDisplayCacheEntry>(giftCardMetadata.size)
+            for (chunk in giftCardMetadata.map { it.txId.toString() }.chunked(500)) {
+                txDisplayCacheDao.getEntriesByIds(chunk).forEach { existingByRowId[it.rowId] = it }
+            }
+            planGiftCardRowDecorations(giftCardMetadata, existingByRowId) { merchant ->
+                walletApplication.getString(TransactionRowView.giftCardTitleRes(merchant), merchant ?: "")
+            }.onEach { row ->
                 txDisplayCacheDao.updateGiftCardDecoration(
                     rowId = row.rowId,
                     title = row.title,
@@ -1641,13 +1642,63 @@ class TxDisplayCacheService @Inject constructor(
                 )
             }
         }
+        if (decorated.isEmpty()) return
         _currentPagingSource.value?.invalidate()
         log.info(
-            "gift card row reconcile: re-decorated {} of {} gift card row(s): {}",
+            "gift card row reconcile: re-decorated {} gift card row(s): {}",
             decorated.size,
-            existingByRowId.size,
             decorated.take(8).joinToString { it.rowId.take(8) }
         )
+    }
+
+    /**
+     * Give every mixing group row the memo of its first member
+     * ([planGroupMemoUpdates]). Run on every metadata emission and every
+     * display-cache write signal, like the swap and gift-card reconcilers: a
+     * memo can arrive before the SDK pass has created the group row, and the
+     * metadata diff that carried it is not seen again. After the cutover only;
+     * before it the dashj rebuild renders the group row.
+     */
+    private suspend fun reconcileGroupMemos() {
+        if (dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return
+        val changed = displayCacheRefreshBus.rowWrites.withLock {
+            val firstMembers = txGroupCacheDao.getFirstGroupMembers()
+            if (firstMembers.isEmpty()) return@withLock 0
+            val memos = planGroupMemoUpdates(firstMembers) { txId -> metadata[TxId.wrap(txId)]?.memo ?: "" }
+            val rows = memos.keys.chunked(500).flatMap { txDisplayCacheDao.getEntriesByIds(it) }
+            rows.count { row ->
+                val memo = memos.getValue(row.rowId)
+                memo != row.comment && txDisplayCacheDao.updateComment(row.rowId, memo) > 0
+            }
+        }
+        if (changed > 0) _currentPagingSource.value?.invalidate()
+    }
+
+    /**
+     * The historical exchange rate each of [txIds] carries in its metadata, as
+     * (currency code, fiat value per DASH). One table read for a large batch (the
+     * first metadata emission of a launch lists every transaction).
+     */
+    private suspend fun historicalRatesFor(txIds: List<String>): Map<String, Pair<String, Long>> {
+        val wanted = txIds.toHashSet()
+        val all = if (txIds.size > 50) {
+            metadataProvider.getAllTransactionMetadata()
+        } else {
+            txIds.mapNotNull { metadataProvider.getTransactionMetadata(TxId.wrap(it)) }
+        }
+        val rates = HashMap<String, Pair<String, Long>>()
+        for (meta in all) {
+            val id = meta.txId.toString()
+            val code = meta.currencyCode
+            val rate = meta.rate
+            if (id !in wanted || code == null || rate == null) continue
+            try {
+                rates[id] = code to Fiat.parseFiat(code, rate).value
+            } catch (e: IllegalArgumentException) {
+                log.warn("unparseable historical rate for {}", id.take(8))
+            }
+        }
+        return rates
     }
 
     private fun computeFilterFlags(wrapper: TransactionWrapper): Int {
@@ -1998,6 +2049,21 @@ internal fun planGroupMemoUpdates(
 ): Map<String, String> = memberships
     .filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE && it.sortOrder == 0 }
     .associate { it.groupId to memoOf(it.txId) }
+
+/**
+ * The rows whose cached exchange rate differs from the historical rate their
+ * metadata carries ([rateByTxId]: currency code and fiat value per DASH), by row
+ * id. The metadata is the source of a transaction's historical rate; the SDK
+ * pass can only stamp the rate of the day it first saw the row. Rows not cached
+ * are skipped. Pure.
+ */
+internal fun planRateDecorations(
+    rateByTxId: Map<String, Pair<String, Long>>,
+    existingByRowId: Map<String, TxDisplayCacheEntry>
+): Map<String, Pair<String, Long>> = rateByTxId.filter { (txId, rate) ->
+    val existing = existingByRowId[txId] ?: return@filter false
+    existing.exchangeRateFiatCode != rate.first || existing.exchangeRateFiatValue != rate.second
+}
 
 /**
  * The changed txids whose rows take the metadata decoration directly

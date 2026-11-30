@@ -562,7 +562,7 @@ class TxDisplayCacheRescanTest {
         awaitTrue { cache.transactionsLoaded.value }
         verify(timeout = 5_000) { cutoverUi.requestFullReconcile() }
         coVerify(exactly = 0) { displayDao.replaceAll(any()) }
-        coVerify(exactly = 0) { displayDao.insertMissing(any()) }
+        coVerify(exactly = 0) { displayDao.seedMissing(any(), any()) }
         // No membership without its row: the group cache is not written either.
         coVerify(exactly = 0) { groupDao.replaceAll(any()) }
         coVerify(exactly = 0) { groupDao.insertAll(any()) }
@@ -585,16 +585,17 @@ class TxDisplayCacheRescanTest {
         collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
 
         awaitTrue { cache.transactionsLoaded.value }
-        coVerify(timeout = 5_000) { displayDao.insertMissing(any()) }
-        coVerify { groupDao.insertAll(any()) }
+        // Rows and memberships in one transaction, through one DAO call.
+        coVerify(timeout = 5_000) { displayDao.seedMissing(any(), any()) }
         coVerify(exactly = 0) { displayDao.replaceAll(any()) }
         coVerify(exactly = 0) { groupDao.replaceAll(any()) }
+        coVerify(exactly = 0) { groupDao.insertAll(any()) }
     }
 
     /**
      * After the cutover a transaction dashj reports (an SDK send bridged into the held
-     * wallet) still updates the wrapper list and the group cache, for the row
-     * click-through, but writes no display row: the SDK store owns those, and dashj's
+     * wallet) still updates the in-memory wrapper list, for the row click-through,
+     * but writes no display row and no group membership: the SDK store owns those, and dashj's
      * valuation of a payment whose input it never saw is its change, received
      * (dashpay/dash-wallet#1745).
      */
@@ -605,10 +606,13 @@ class TxDisplayCacheRescanTest {
         Context.getOrCreate(params)
         val streamStarts = AtomicInteger(0)
         val txStream = MutableSharedFlow<Transaction>()
-        val groupWrites = AtomicInteger(0)
-        coEvery { groupDao.insertAll(any()) } coAnswers { groupWrites.incrementAndGet() }
+        // The collector reads the cutover state right before its (skipped) writes.
+        val cutoverReads = AtomicInteger(0)
         cutoverStateStubbed = true
-        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } returns CutoverState.CUT_OVER.name
+        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } coAnswers {
+            cutoverReads.incrementAndGet()
+            CutoverState.CUT_OVER.name
+        }
         val cache = serviceWithWallet(
             MutableStateFlow(wallet),
             groupReads = { emptyList() },
@@ -617,16 +621,19 @@ class TxDisplayCacheRescanTest {
         collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
         awaitTrue { streamStarts.get() >= 1 }
 
-        txStream.emit(
-            Transaction(params).apply {
-                addOutput(Coin.parseCoin("0.5"), Address.fromBase58(params, "yMY5bqWcknGy5xYBHSsh2xvHZiJsRucjuy"))
-            }
-        )
+        val tx = Transaction(params).apply {
+            addOutput(Coin.parseCoin("0.5"), Address.fromBase58(params, "yMY5bqWcknGy5xYBHSsh2xvHZiJsRucjuy"))
+        }
+        val readsBefore = cutoverReads.get()
+        txStream.emit(tx)
 
-        // The group cache write comes after the display write in the collector, so
-        // once it has run the display write was skipped, not merely still pending.
-        awaitTrue { groupWrites.get() >= 1 }
+        // The wrapper list still follows dashj, for the row click-through...
+        awaitTrue { cache.getTransactionWrapper(tx.txId.toString()) != null }
+        awaitTrue { cutoverReads.get() > readsBefore }
+        // ...but neither the display row nor its group membership is written: a
+        // membership without its row would hide the transaction from the SDK pass.
         coVerify(exactly = 0) { displayDao.insertAll(any()) }
+        coVerify(exactly = 0) { groupDao.insertAll(any()) }
     }
 
     /**

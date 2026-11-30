@@ -24,6 +24,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
+import de.schildbach.wallet.database.entity.TxGroupCacheEntry
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -153,6 +154,29 @@ interface TxDisplayCacheDao {
      */
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertMissing(entries: List<TxDisplayCacheEntry>)
+
+    /** Group memberships of [seedMissing]; this DAO writes them so both tables commit together. */
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertGroupEntries(entries: List<TxGroupCacheEntry>)
+
+    /**
+     * The one-time seeding of an empty history from the dashj wallet: the missing
+     * [rows] and the group [memberships], in ONE transaction. A membership without
+     * its group row hides the transaction from the SDK pass for good, so a
+     * cancellation or process death must not leave one table written.
+     */
+    @Transaction
+    suspend fun seedMissing(rows: List<TxDisplayCacheEntry>, memberships: List<TxGroupCacheEntry>) {
+        insertMissing(rows)
+        insertGroupEntries(memberships)
+    }
+
+    /** Set only the historical exchange rate of the row [rowId]. Returns the number of rows updated. */
+    @Query(
+        "UPDATE tx_display_cache SET exchangeRateFiatCode = :code, exchangeRateFiatValue = :value " +
+            "WHERE rowId = :rowId"
+    )
+    suspend fun updateExchangeRate(rowId: String, code: String, value: Long): Int
 
     @Query("DELETE FROM tx_display_cache")
     suspend fun deleteAll()
