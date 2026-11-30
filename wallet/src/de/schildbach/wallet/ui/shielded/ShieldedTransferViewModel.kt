@@ -27,6 +27,7 @@ import de.schildbach.wallet.service.platform.sdk.L1VerificationStatus
 import de.schildbach.wallet.service.platform.sdk.ShadowSyncPhase
 import de.schildbach.wallet.service.platform.sdk.ShadowSyncProgress
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
+import de.schildbach.wallet.service.platform.sdk.sendableShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
@@ -239,6 +240,12 @@ data class ShieldedTransferUIState(
      * gates BOTH directions via [shieldedPoolReady].
      */
     val shieldedSyncStatus: ShieldedSyncStatus = ShieldedSyncStatus.NOT_READY,
+    /**
+     * [ShieldedBalanceService.shieldedSpendReconciling], mirrored. While set the
+     * note store can still count a spend's reserved inputs, so Max FROM the shielded
+     * pool is unavailable ([sendableShieldedBalance], the External Send rule).
+     */
+    val shieldedSpendReconciling: Boolean = false,
     val readyCheckDone: Boolean = false,
     /**
      * True while the dashj L1 chain is synced ([isChainSyncedForTransfer]:
@@ -575,6 +582,9 @@ class ShieldedTransferViewModel @Inject constructor(
         shieldedBalanceService.shieldedSyncStatus
             .onEach { _uiState.value = _uiState.value.copy(shieldedSyncStatus = it) }
             .launchIn(viewModelScope)
+        shieldedBalanceService.shieldedSpendReconciling
+            .onEach { _uiState.value = _uiState.value.copy(shieldedSpendReconciling = it) }
+            .launchIn(viewModelScope)
 
         // ChainLocked-only wallet balance: re-select whenever the
         // chainlock/best heights move (Room state) or the wallet changes
@@ -714,6 +724,12 @@ class ShieldedTransferViewModel @Inject constructor(
 
     fun onMaxClick() {
         val state = _uiState.value
+        // From the pool, Max is unknown while not READY or while a spend reconciles.
+        if (state.direction == ShieldedTransferDirection.FromShielded &&
+            sendableShieldedBalance(state.shieldedBalance, state.shieldedSyncStatus, state.shieldedSpendReconciling) == null
+        ) {
+            return
+        }
         val text = maxAmountText(state) ?: return
         _uiState.value = state.copy(amountText = text, maxSelected = true, pinnedAmount = null)
         transferExecutor.clearRetryableResult()

@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.money.Dash
 import org.junit.Assert.assertEquals
@@ -30,10 +31,11 @@ import org.junit.Test
 
 /**
  * The shielded amount the home header adds to the L1 total
- * ([homeShieldedBalance]): the service's display balance when READY, otherwise
- * unknown (null) — never the transient zero the pool reads while not READY,
- * and never the install-wide
- * last-known balance (it can't be proven to belong to the loaded wallet).
+ * ([homeShieldedBalance]): the raw store balance when READY and no shielded
+ * spend is reconciling, otherwise unknown (null) — never the transient zero
+ * the pool reads while not READY, never a pre-spend amount that live Core may
+ * already count, and never the install-wide last-known balance (it can't be
+ * proven to belong to the loaded wallet).
  */
 class HomeShieldedBalanceTest {
 
@@ -41,42 +43,58 @@ class HomeShieldedBalanceTest {
 
     @Test
     fun `READY uses the live balance`() {
-        assertEquals(live, homeShieldedBalance(ShieldedSyncStatus.READY, live))
+        assertEquals(live, homeShieldedBalance(ShieldedSyncStatus.READY, live, false))
     }
 
     @Test
     fun `READY with nothing shielded is zero`() {
-        assertEquals(Dash.ZERO, homeShieldedBalance(ShieldedSyncStatus.READY, Dash.ZERO))
+        assertEquals(Dash.ZERO, homeShieldedBalance(ShieldedSyncStatus.READY, Dash.ZERO, false))
     }
 
     @Test
     fun `a funded READY wallet counts regardless of platform identity`() {
         // identity-free wallets bind when the shielded flag is on (fund → shield → create identity);
         // the selector has no identity input at all
-        assertEquals(live, homeShieldedBalance(ShieldedSyncStatus.READY, live))
+        assertEquals(live, homeShieldedBalance(ShieldedSyncStatus.READY, live, false))
     }
 
     /**
-     * Post-spend reconciliation no longer makes the header pending: the live
-     * input is the service's display balance, which holds the transient zero
-     * itself, so READY shows it (the old selector returned null here).
+     * thepastaclaw (B1): the header ADDS this amount to live Core. After a
+     * Shielded → own-Core withdrawal Core can see the payout before the store
+     * reflects the debit, so a pre-spend figure would be counted twice: while
+     * a spend reconciles the amount is pending, even when READY.
      */
     @Test
-    fun `READY shows the display balance, also while a spend reconciles`() = runBlocking {
-        val result = homeShieldedBalanceFlow(
-            enabledFlag = flowOf(true),
-            live = { flowOf(live) },
-            status = { flowOf(ShieldedSyncStatus.READY) },
-            onError = { _, _ -> },
-            retryDelayMs = { 0L }
-        ).take(1).toList()
-        assertEquals(listOf(live), result)
+    fun `reconciling and READY is pending`() {
+        assertNull(homeShieldedBalance(ShieldedSyncStatus.READY, live, true))
+        assertNull(homeShieldedBalance(ShieldedSyncStatus.SYNCING, live, true))
+    }
+
+    @Test
+    fun `the flow is pending while a spend reconciles, then shows the settled balance`() = runBlocking {
+        val reconciling = kotlinx.coroutines.flow.MutableStateFlow(true)
+        val values = mutableListOf<Dash?>()
+        val job = launch {
+            homeShieldedBalanceFlow(
+                enabledFlag = flowOf(true),
+                live = { flowOf(live) },
+                status = { flowOf(ShieldedSyncStatus.READY) },
+                reconciling = { reconciling },
+                onError = { _, _ -> },
+                retryDelayMs = { 0L }
+            ).collect { values += it }
+        }
+        kotlinx.coroutines.withTimeout(5_000) { while (values.isEmpty()) kotlinx.coroutines.delay(5) }
+        reconciling.value = false
+        kotlinx.coroutines.withTimeout(5_000) { while (values.size < 2) kotlinx.coroutines.delay(5) }
+        job.cancel()
+        assertEquals(listOf<Dash?>(null, live), values)
     }
 
     @Test
     fun `not ready is unknown, never the transient zero`() {
-        assertNull(homeShieldedBalance(ShieldedSyncStatus.NOT_READY, Dash.ZERO))
-        assertNull(homeShieldedBalance(ShieldedSyncStatus.SYNCING, Dash.ZERO))
+        assertNull(homeShieldedBalance(ShieldedSyncStatus.NOT_READY, Dash.ZERO, false))
+        assertNull(homeShieldedBalance(ShieldedSyncStatus.SYNCING, Dash.ZERO, false))
     }
 
     // ── homeShieldedBalanceFlow: fail closed on read errors ──────────────
@@ -85,6 +103,7 @@ class HomeShieldedBalanceTest {
         enabledFlag = enabledFlag,
         live = { flowOf(Dash(500L)) },
         status = { flowOf(ShieldedSyncStatus.READY) },
+        reconciling = { flowOf(false) },
         onError = { _, _ -> },
         retryDelayMs = { 0L }
     )
@@ -121,6 +140,7 @@ class HomeShieldedBalanceTest {
                 }
             },
             status = { flowOf(ShieldedSyncStatus.READY) },
+            reconciling = { flowOf(false) },
             onError = { _, _ -> },
             retryDelayMs = { 0L }
         ).take(2).toList()

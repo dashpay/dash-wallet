@@ -114,12 +114,33 @@ class ShieldedDisplayPolicyTest {
     }
 
     @Test
-    fun aZeroWithNoPreviousOrAZeroPrevious_publishes() {
-        assertEquals(ShieldedDisplayDecision.PUBLISH, decide(Dash.ZERO, reconciling = true, last = null, holding = false))
+    fun aZeroAfterAPublishedZero_publishes() {
         assertEquals(
             ShieldedDisplayDecision.PUBLISH,
             decide(Dash.ZERO, reconciling = true, last = Dash.ZERO, holding = false)
         )
+    }
+
+    /**
+     * thepastaclaw (B2): a reconciliation restored after a restart has no in-process
+     * baseline, and the runtime can reach READY while it still runs: whatever the store
+     * reads (zero, or a figure still counting reserved inputs) is not shown and does not
+     * become the baseline — the card shows "Syncing…".
+     */
+    @Test
+    fun reconcilingWithNoBaseline_isPending_whateverTheStoreReads() {
+        for (reading in listOf(Dash.ZERO, change, previous)) {
+            assertEquals(
+                ShieldedDisplayDecision.PENDING,
+                decide(reading, reconciling = true, last = null, holding = false)
+            )
+        }
+    }
+
+    @Test
+    fun noBaseline_onceTheReconciliationSettles_publishes() {
+        assertEquals(ShieldedDisplayDecision.PUBLISH, decide(Dash.ZERO, reconciling = false, last = null, holding = false))
+        assertEquals(ShieldedDisplayDecision.PUBLISH, decide(change, reconciling = false, last = null, holding = false))
     }
 
     @Test

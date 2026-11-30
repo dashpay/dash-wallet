@@ -303,22 +303,25 @@ interface ShieldedBalanceService {
     suspend fun lastKnownShieldedBalance(): Dash?
 
     /**
-     * The shielded balance as DISPLAY surfaces show it (home header, More
-     * card): [observeShieldedBalance], except that a transient post-spend
-     * zero is held — the iOS hold rule. While a spend from this app (or an
-     * external executor's, see [beginExternalShieldedSpend]) is reconciling,
-     * a store reading of zero after a published balance above zero keeps
-     * showing that balance until the store reads above zero, the
-     * reconciliation settles, or a bounded window of forced passes (about
-     * 40 s after the spend call returns) ends — then the reading is shown,
-     * zero included. Nonzero intermediate readings show at once. Gate it on
+     * The shielded balance as the More card shows it: [observeShieldedBalance],
+     * except that a transient post-spend zero is held — the iOS hold rule.
+     * While a spend from this app (or an external executor's, see
+     * [beginExternalShieldedSpend]) is reconciling, a store reading of zero
+     * after a published balance above zero keeps showing that balance until
+     * the store reads above zero, the reconciliation settles, or a fixed
+     * window (about 40 s after the spend call returns; the hold forces no
+     * passes) ends — then the reading is shown, zero included. Nonzero
+     * intermediate readings show at once. Emits null (PENDING: show
+     * "Syncing…") while a reconciliation runs with no in-process baseline — a
+     * reconciliation restored after a restart — until it settles. Gate it on
      * [ShieldedSyncStatus.READY] exactly like [observeShieldedBalance]; it
      * fails (throws) while the store is unreadable, so a consumer's retry
-     * path shows its placeholder. Never use it on a send / Max path: that
-     * reads [observeShieldedBalance] and treats the balance as unknown while
+     * path shows its placeholder. Never use it on a send / Max path or in a
+     * total that adds another balance (the Home header): those read
+     * [observeShieldedBalance] and treat the balance as unknown while
      * [shieldedSpendReconciling] is set.
      */
-    fun observeDisplayedShieldedBalance(): Flow<Dash>
+    fun observeDisplayedShieldedBalance(): Flow<Dash?>
 
     /**
      * True while [observeDisplayedShieldedBalance] is holding a pre-spend
@@ -336,8 +339,10 @@ interface ShieldedBalanceService {
      * restart while the durable reconcile marker is pending. While set the
      * note store can still count an ambiguous spend's reserved inputs as
      * unspent or read an intermediate balance, so a send / Max path must
-     * treat the shielded balance as UNKNOWN (null). Display surfaces do not
-     * gate on it (they read [observeDisplayedShieldedBalance]).
+     * treat the shielded balance as UNKNOWN (null), and so does the Home
+     * header's total (a Shielded → own-Core withdrawal can reach Core before
+     * the store reflects the debit). The More card reads
+     * [observeDisplayedShieldedBalance] instead.
      */
     val shieldedSpendReconciling: StateFlow<Boolean>
 
