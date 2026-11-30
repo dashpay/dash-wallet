@@ -321,6 +321,19 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
     // of `ShieldedIdentityDebitPending` and of `shieldedShieldFromIdentity*`).
     t is DashSdkError.PlatformWallet.ShieldedIdentityDebitPending ->
         SdkWriteResult.NotBroadcast(REASON_SHIELDED_IDENTITY_DEBIT_PENDING, t)
+    // An identity whose credits cannot cover the amount plus the fee (FFI code 39). At
+    // rs-platform-wallet int39 it has two sources, neither after a possible submission:
+    // the DPNS-purchase pre-flight against the local balance (dpns_marketplace.rs
+    // `purchase_dpns_name`, before signing), and `promote_identity_insufficient_balance`
+    // (error.rs), which the identity withdrawal, identity → addresses transfer and
+    // document-trade calls apply to Platform's `IdentityInsufficientBalanceError`. That
+    // promotion reads `dash_sdk::Error::consensus_error`, which is None for an
+    // unconfirmed submission, so it only fires on a definite CheckTx refusal, and the
+    // FFI maps an unconfirmed Sdk error to code 20 before any promotion. None of these
+    // transitions is funded by an asset lock. The identity shield (Type 21) does not
+    // raise it: its post-submit refusals settle into ShieldedSpendUnconfirmed (Ambiguous).
+    t is DashSdkError.PlatformWallet.InsufficientIdentityCredits ->
+        SdkWriteResult.NotBroadcast(REASON_PRE_BROADCAST_BUILD_SHORTFALL, t)
     t is DashSdkError.PlatformWallet.CoreInsufficientFunds ->
         SdkWriteResult.NotBroadcast(REASON_PRE_BROADCAST_BUILD_SHORTFALL, t)
     t is DashSdkError.PlatformWallet.AssetLockInsufficientFunds ->
@@ -331,11 +344,22 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
     // "Coin selection error: Insufficient funds: available N, required M").
     // Message-matched until the SDK exposes a typed InsufficientFunds error
     // (SDK issue to file). Retryable with a smaller amount.
+    //
+    // "Insufficient address balance" is dpp's `AddressNotEnoughFundsError`. The
+    // Platform-address sends (withdrawal, transfer, identity top-up from addresses)
+    // pick inputs from cached balances; rs-sdk `fetch_inputs_with_nonce`
+    // (address_inputs.rs) re-reads each input from Platform and raises it before the
+    // transition is signed. Platform raises the same error as a consensus verdict;
+    // rs-sdk returns a CheckTx refusal as is (definite: nothing executes) and turns a
+    // possibly accepted or result-wait verdict into StateTransitionResultUnconfirmed,
+    // which the first arm keeps Ambiguous. The message names the address and the
+    // balances, so the reason stays the static constant.
     t.message?.let { m ->
         m.contains("Insufficient funds") ||
             m.contains("Coin selection error") ||
             m.contains("transaction build failed") ||
-            m.contains("set_funding failed")
+            m.contains("set_funding failed") ||
+            m.contains("Insufficient address balance")
     } == true ->
         SdkWriteResult.NotBroadcast(REASON_PRE_BROADCAST_BUILD_SHORTFALL, t)
     // Shielded note selection (rs-platform-wallet note_selection.rs) runs
@@ -424,7 +448,13 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
             // A third-party shield (Type 15 / Type 21 to a recipient) whose recipient
             // this wallet's own shielded account recognizes: rs-platform-wallet
             // `resolve_shield_recipient` refuses it before building anything.
-            m.contains("recipient belongs to this shielded account")
+            m.contains("recipient belongs to this shielded account") ||
+            // The identity shield (Type 21) could not read the identity's nonce:
+            // rs-platform-wallet `shield_from_identity_to` (shielded/operations.rs)
+            // raises ShieldedBuildError("fetch identity nonce: …") before building,
+            // before recording the activity row and the redrive record, and before
+            // the broadcast. That is the only place this text is raised.
+            m.contains("fetch identity nonce")
     } == true ->
         SdkWriteResult.NotBroadcast("pre-broadcast shielded build-input validation failure", t)
     else -> SdkWriteResult.Ambiguous(t)

@@ -648,6 +648,89 @@ class SdkDashPayWritesTest {
         }
     }
 
+    @Test
+    fun classify_insufficientAddressBalance_isNotBroadcast_withStaticReason() {
+        // dpp AddressNotEnoughFundsError as rs-sdk fetch_inputs_with_nonce raises it when a
+        // cached Platform-address balance is stale; the Display names the address.
+        val address = "tdash1kzm3e3vqq5h3wtwm6kj4r8xsjv3mnfqx7cvv8g"
+        val shapes = listOf<Throwable>(
+            DashSdkError.ProtocolError(
+                "Protocol error: consensus error: Insufficient address balance for $address: " +
+                    "has 1000, requires at least 2000"
+            ),
+            DashSdkError.PlatformWallet.WalletOperation(
+                "Failed to top up identity from addresses: Insufficient address balance for " +
+                    "$address: has 1000, requires at least 2000"
+            )
+        )
+        for (error in shapes) {
+            val result = classifyBroadcastFailure(error)
+            assertTrue("${error.javaClass.simpleName} must be NotBroadcast", result is SdkWriteResult.NotBroadcast)
+            result as SdkWriteResult.NotBroadcast
+            assertEquals(REASON_PRE_BROADCAST_BUILD_SHORTFALL, result.reason)
+            assertFalse("the reason must not carry the address", result.reason.contains(address))
+            assertFalse(result.reason.contains("Insufficient address balance"))
+            assertSame(error, result.cause)
+        }
+    }
+
+    @Test
+    fun classify_insufficientIdentityCredits_isNotBroadcast_withStaticReason() {
+        val identityId = "8tB4nDJdwZ6r5n5o5GkZ5W5YH9K3XB3vZ2q6Wc6tqGQX"
+        val error = DashSdkError.PlatformWallet.InsufficientIdentityCredits(
+            identityId = identityId,
+            requiredCredits = 2_000_000uL,
+            availableCredits = 1_000_000uL
+        )
+        val result = classifyBroadcastFailure(error)
+        assertTrue(result is SdkWriteResult.NotBroadcast)
+        result as SdkWriteResult.NotBroadcast
+        assertEquals(REASON_PRE_BROADCAST_BUILD_SHORTFALL, result.reason)
+        assertFalse("the reason must not carry the identity", result.reason.contains(identityId))
+        assertSame(error, result.cause)
+    }
+
+    @Test
+    fun classify_identityShieldNonceFetchFailure_isNotBroadcast() {
+        val error = DashSdkError.PlatformWallet.WalletOperation(
+            "shielded shield from identity to recipient failed: Shielded build error: " +
+                "fetch identity nonce: Dapi client error: no available addresses to use"
+        )
+        val result = classifyBroadcastFailure(error)
+        assertTrue(result is SdkWriteResult.NotBroadcast)
+        result as SdkWriteResult.NotBroadcast
+        assertEquals("pre-broadcast shielded build-input validation failure", result.reason)
+        assertSame(error, result.cause)
+    }
+
+    @Test
+    fun classify_newPreBroadcastShapes_wrappedInUnconfirmed_stayAmbiguous() {
+        // The unconfirmed arm runs first: a possibly executed submission whose diagnostic
+        // reads like one of the new pre-broadcast refusals must stay Ambiguous.
+        val credits = DashSdkError.PlatformWallet.InsufficientIdentityCredits(
+            identityId = "id",
+            requiredCredits = 2uL,
+            availableCredits = 1uL
+        )
+        val errors = listOf<Throwable>(
+            DashSdkError.StateTransitionResultUnconfirmed("Insufficient address balance for a: has 1, requires at least 2"),
+            DashSdkError.PlatformWallet.TransactionBroadcastUnconfirmed("Insufficient address balance for a"),
+            DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("fetch identity nonce: timeout"),
+            DashSdkError.StateTransitionResultUnconfirmed("unproven", credits),
+            DashSdkError.PlatformWallet.InsufficientIdentityCredits(
+                identityId = "id",
+                requiredCredits = 2uL,
+                availableCredits = 1uL,
+                cause = DashSdkError.StateTransitionResultUnconfirmed("unproven")
+            )
+        )
+        for (error in errors) {
+            val result = classifyBroadcastFailure(error)
+            assertTrue("${error.javaClass.simpleName}(${error.message}) must be Ambiguous", result is SdkWriteResult.Ambiguous)
+            assertSame(error, (result as SdkWriteResult.Ambiguous).cause)
+        }
+    }
+
     // ── Preflight: everything before the broadcast is NotBroadcast ───────
 
     @Test
