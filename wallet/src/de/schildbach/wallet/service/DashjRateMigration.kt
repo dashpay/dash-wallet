@@ -1,0 +1,132 @@
+/*
+ * Copyright 2024 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package de.schildbach.wallet.service
+
+import de.schildbach.wallet.data.WalletData
+import de.schildbach.wallet.database.dao.TransactionMetadataDao
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
+import de.schildbach.wallet.util.toTxId
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.bitcoinj.core.Transaction
+import org.slf4j.LoggerFactory
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * One-time copy of the exchange rates the held dashj wallet carries on its
+ * transactions into the `transaction_metadata` table.
+ *
+ * The metadata table is where the history reads a transaction's historical rate
+ * from, and what is synced to Platform. A rate reached it only as a side effect
+ * of the dashj engine handling the transaction
+ * ([WalletTransactionMetadataProvider.syncTransaction]). That engine is held
+ * after the cutover, so a rate it never copied would stay in the dashj wallet
+ * file alone: shown from the upgrade seed, but not synced and lost on a restore.
+ *
+ * The pass runs once per install: on the launch that commits the cutover, or,
+ * for an install that cut over in an earlier version, on its first launch with
+ * this code. It is requested on every launch ([runOnceAsync]) and does nothing
+ * once [DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA] is set. It needs no
+ * cutover check of its own: before the cutover the dashj engine does the same
+ * copy per transaction, and a fresh or restored wallet's dashj side holds no
+ * transactions.
+ *
+ * Only a missing rate is written. A rate the table already has is left as it is,
+ * also when the dashj transaction carries a different one.
+ */
+@Singleton
+class DashjRateMigration @Inject constructor(
+    private val walletData: WalletData,
+    private val transactionMetadataDao: TransactionMetadataDao,
+    private val metadataProvider: WalletTransactionMetadataProvider,
+    private val dashPayConfig: DashPayConfig,
+    private val scope: CoroutineScope
+) {
+    /** Single flight: a second request while a pass runs waits, then finds the latch set. */
+    private val running = Mutex()
+
+    /** Request the pass. Returns at once; never throws. */
+    fun runOnceAsync() {
+        scope.launch {
+            try {
+                runOnce()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("copy of dashj exchange rates to the metadata table failed; retried next launch", e)
+            }
+        }
+    }
+
+    /**
+     * Run the pass unless it has run. Returns the number of rates copied, or null
+     * when nothing was attempted (already done, or no wallet loaded yet). The
+     * latch is set only when every missing rate was written, so a failed
+     * transaction is retried on the next launch; one already copied is skipped
+     * then, since the table has its rate.
+     */
+    internal suspend fun runOnce(): Int? = running.withLock {
+        // An unreadable store throws: no pass this launch, none recorded as done.
+        if (dashPayConfig.getPreservingErrors(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA) == true) return null
+        val wallet = walletData.wallet ?: return null
+        val rated = wallet.getTransactions(true).filter { it.exchangeRate != null }
+        val stored = HashSet<String>()
+        for (chunk in rated.map { it.txId.toTxId() }.chunked(500)) {
+            transactionMetadataDao.loadHistoricalRates(chunk).mapTo(stored) { it.txId.toString() }
+        }
+        val missing = txsMissingStoredRate(rated, stored)
+        var failed = 0
+        for (tx in missing) {
+            try {
+                // Creates the metadata row when there is none, or fills in the rate
+                // of one that has none, and queues it for Platform, as the dashj
+                // engine did when it handled the transaction.
+                metadataProvider.syncTransaction(tx)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failed++
+                log.warn("could not copy the exchange rate of tx {}", tx.txId, e)
+            }
+        }
+        if (failed == 0) dashPayConfig.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, true)
+        log.info(
+            "dashj exchange rates: {} transaction(s) carry one, {} were missing from the metadata table, " +
+                "{} copied, {} failed{}",
+            rated.size, missing.size, missing.size - failed, failed,
+            if (failed == 0) "" else " (retried next launch)"
+        )
+        missing.size - failed
+    }
+
+    companion object {
+        private val log = LoggerFactory.getLogger(DashjRateMigration::class.java)
+    }
+}
+
+/**
+ * The [rated] dashj transactions whose rate the metadata table does not hold
+ * yet ([storedTxIds]: the ids, as [org.bitcoinj.core.Sha256Hash.toString] prints
+ * them, of the rows that have one). Pure.
+ */
+internal fun txsMissingStoredRate(rated: List<Transaction>, storedTxIds: Set<String>): List<Transaction> =
+    rated.filter { it.txId.toString() !in storedTxIds }

@@ -616,6 +616,17 @@ open class DashPayConfig @Inject constructor(
             booleanPreferencesKey("post_cutover_completeness_checked")
 
         /**
+         * Set once the exchange rates carried by the held dashj wallet's
+         * transactions have been copied into the `transaction_metadata` table
+         * ([de.schildbach.wallet.service.DashjRateMigration]). The pass is
+         * requested on every launch and runs until this is set: on the launch
+         * that commits the cutover, or on the first launch with this code for an
+         * install that cut over in an earlier version.
+         */
+        val DASHJ_RATES_COPIED_TO_METADATA =
+            booleanPreferencesKey("dashj_rates_copied_to_metadata")
+
+        /**
          * DIAGNOSTIC toggle (Tools screen, debug instrumentation): un-hold the
          * dashj L1 engine AFTER the Phase 5d cutover has committed, so the
          * legacy peergroup syncs normally alongside the SDK — a backup /
