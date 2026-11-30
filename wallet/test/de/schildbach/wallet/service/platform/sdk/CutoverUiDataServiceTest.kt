@@ -874,6 +874,24 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun syncPlan_giftCardRowLosesConfirmingOnALockOnly() {
+        // "Confirming" is what dashj shows for a mined transaction with few
+        // confirmations and no lock. With the dashj writers off, only this clears it.
+        val existing = giftCardCachedAsReceipt(9).copy(
+            statusText = resolve(R.string.transaction_row_status_confirming)
+        )
+        val byRowId = mapOf(existing.rowId to existing)
+        for (context in listOf(1, 3)) {
+            val locked = record(firstByte = 9, net = 3_398_163_022, context = context, direction = 0)
+            val plan = planL1DisplaySync(listOf(locked), byRowId, emptySet(), resolve, now)
+            assertEquals(existing.copy(statusText = ""), plan.updates.single())
+        }
+        // In a block but not locked: it stays, as on a plain row.
+        val inBlock = record(firstByte = 9, net = 3_398_163_022, context = 2, direction = 0)
+        assertTrue(planL1DisplaySync(listOf(inBlock), byRowId, emptySet(), resolve, now).updates.isEmpty())
+    }
+
+    @Test
     fun instantLock_giftCardRowLosesProcessingAndKeepsItsTitle() {
         val existing = giftCardCachedAsReceipt(9)
         assertEquals(existing.copy(statusText = ""), planL1InstantLockRowUpdate(existing, resolve))

@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.service
 
+import de.schildbach.wallet.database.dao.membershipsToSeed
 import de.schildbach.wallet.database.entity.TxGroupCacheEntry
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -87,6 +88,23 @@ class TxDisplayCacheRebuildGuardTest {
             mapOf("coinjoin_2026-03-01" to ""),
             planGroupMemoUpdates(listOf(member("coinjoin_2026-03-01", "x", 0))) { "" }
         )
+    }
+
+    @Test
+    fun seedLeavesATransactionInTheGroupItAlreadyHas() {
+        fun member(groupId: String, txId: String, type: String = TxGroupCacheEntry.TYPE_COINJOIN) =
+            TxGroupCacheEntry(groupId, txId, type, "2026-03-01", 0)
+        val dashjView = listOf(
+            member("coinjoin_2026-03-01", "a"),
+            // The SDK pass grouped this one under the next day already.
+            member("coinjoin_2026-03-01", "b"),
+            member("c", "c", TxGroupCacheEntry.TYPE_SINGLE)
+        )
+        assertEquals(
+            listOf(dashjView[0], dashjView[2]),
+            membershipsToSeed(dashjView, alreadyGrouped = setOf("b"))
+        )
+        assertEquals(dashjView, membershipsToSeed(dashjView, alreadyGrouped = emptySet()))
     }
 
     // ── The completeness check (fix 2) ────────────────────────────────

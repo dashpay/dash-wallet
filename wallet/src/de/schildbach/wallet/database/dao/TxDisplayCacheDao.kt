@@ -168,16 +168,26 @@ interface TxDisplayCacheDao {
      */
     @Transaction
     suspend fun seedMissing(rows: List<TxDisplayCacheEntry>, memberships: List<TxGroupCacheEntry>) {
-        insertMissing(rows)
-        insertGroupEntries(memberships)
+        // A transaction the SDK pass already put in a group stays there. The key of
+        // a membership is (group, transaction), so seeding it into dashj's group for
+        // another day would not conflict: it would sit in two groups for good.
+        val alreadyGrouped = memberships.map { it.txId }.chunked(500)
+            .flatMapTo(HashSet()) { getGroupedTxIds(it) }
+        val seeded = membershipsToSeed(memberships, alreadyGrouped)
+        insertMissing(rows.filter { it.rowId !in alreadyGrouped })
+        insertGroupEntries(seeded)
         // A transaction now inside a multi-transaction group is shown by its group
         // row. A row of its own, written by the SDK pass before this seed, would stay
         // beside it for good: later passes skip a grouped transaction.
-        memberships.filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE }
+        seeded.filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE }
             .map { it.txId }
             .chunked(500)
             .forEach { deleteByIds(it) }
     }
+
+    /** Which of [txIds] are already members of a multi-transaction group. */
+    @Query("SELECT txId FROM tx_group_cache WHERE wrapperType != 'single' AND txId IN (:txIds)")
+    suspend fun getGroupedTxIds(txIds: List<String>): List<String>
 
     /**
      * Extend mixing groups: the new [memberships], the group [rows] in and the
@@ -225,3 +235,12 @@ interface TxDisplayCacheDao {
         if (entries.isNotEmpty()) insertAll(entries)
     }
 }
+
+/**
+ * The [memberships] the one-time seed writes: all but those of a transaction
+ * that is [alreadyGrouped] in a multi-transaction group. Pure.
+ */
+internal fun membershipsToSeed(
+    memberships: List<TxGroupCacheEntry>,
+    alreadyGrouped: Set<String>
+): List<TxGroupCacheEntry> = memberships.filter { it.txId !in alreadyGrouped }
