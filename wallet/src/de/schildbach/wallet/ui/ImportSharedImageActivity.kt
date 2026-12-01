@@ -26,7 +26,6 @@ import com.bumptech.glide.request.target.CustomTarget
 import com.bumptech.glide.request.transition.Transition
 import com.google.zxing.*
 import de.schildbach.wallet.WalletApplication
-import de.schildbach.wallet.WalletLoadAware
 import org.dash.wallet.common.data.PaymentIntent
 import de.schildbach.wallet.ui.payments.SweepWalletActivity
 import de.schildbach.wallet.ui.send.SendCoinsActivity
@@ -38,6 +37,8 @@ import org.bitcoinj.core.VerificationException
 import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.util.Qr
 import org.slf4j.LoggerFactory
+import org.dash.wallet.common.afterLaunchWalletLoad
+import org.dash.wallet.common.WalletLoadAware
 
 /**
  * The only purpose of this Activity is to handle images shared with the App

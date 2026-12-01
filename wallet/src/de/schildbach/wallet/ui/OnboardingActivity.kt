@@ -47,7 +47,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.viewpager2.widget.ViewPager2
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.WalletApplication
-import de.schildbach.wallet.WalletLoadAware
 import de.schildbach.wallet.data.InvitationLinkData
 import de.schildbach.wallet.ui.backup.RestoreFromFileActivity
 import de.schildbach.wallet.ui.main.MainActivity
@@ -76,6 +75,8 @@ import org.dash.wallet.common.ui.components.Style
 import org.dash.wallet.common.util.getMainTask
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
+import org.dash.wallet.common.WalletLoadAware
+import org.dash.wallet.common.LaunchWalletLoadWait
 
 private const val REGULAR_FLOW_TUTORIAL_REQUEST_CODE = 0
 const val SET_PIN_REQUEST_CODE = 1
@@ -144,9 +145,6 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
         }
     }
 
-    /** MainActivity and its manifest alias (NFC), as an entry intent's component names them. */
-    private val MAIN_ACTIVITY_CLASS_NAMES = setOf(MainActivity::class.java.name, "de.schildbach.wallet.MainActivity")
-
     private val viewModel by viewModels<OnboardingViewModel>()
     private val inviteHandlerViewModel by viewModels<InviteHandlerViewModel>()
     private lateinit var binding: ActivityOnboardingBinding
@@ -157,15 +155,8 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
     /** A safe-mode retry is loading the wallet off the main thread; drives the button's spinner. */
     private var safeModeRetryInProgress by mutableStateOf(false)
 
-    /** The intent of a screen that handed over to this one while the wallet loaded. See [onCreate]. */
-    private var pendingEntryIntent: Intent? = null
-
-    /**
-     * On the loading screen: the pending entry intent it is waiting to open.
-     * Discarded when the user closes the loading screen (Back), so the link
-     * does not open on a later, unrelated launch.
-     */
-    private var loadingEntryIntent: Intent? = null
+    /** The launch's wallet load is still running: this screen waits for it in place. See [onCreate]. */
+    private val launchWalletLoadWait = LaunchWalletLoadWait()
 
     /** This screen's callback in the running safe-mode retry; removed in [onDestroy]. */
     private var safeModeRetryCallback: Consumer<Boolean>? = null
@@ -190,39 +181,24 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // Decided before super.onCreate, which restores saved fragments that
-        // may read the wallet; the loading screen restores none. The injected
-        // fields are not set yet here.
-        val loading = (application as? WalletApplication)?.isLaunchWalletLoadInProgress == true
-        super.onCreate(if (loading) null else savedInstanceState)
         // THE LOADING SCREEN. The launch's wallet load is still running (a
         // large wallet takes seconds to parse): this screen skipped the
-        // main-thread wait for it (WalletLoadAware), and so did every screen
-        // that handed over to it. Show only the splash (this theme's window
-        // background) and stay responsive: Back closes the app instead of
-        // queueing behind a blocked main thread, which was an input-dispatch
-        // ANR. Everything below reads the wallet, so it runs once the load has
-        // finished, either way, in the same screen created again.
-        if (loading && walletApplication.isLaunchWalletLoadInProgress) {
+        // main-thread wait for it (WalletLoadAware). It shows only the splash
+        // and stays responsive: Back closes the app instead of queueing behind
+        // a blocked main thread, which was an input-dispatch ANR. Everything
+        // below reads the wallet, so it runs once the load has finished,
+        // either way, in the same screen created again with the state it was
+        // created with (LaunchWalletLoadWait). Decided before super.onCreate,
+        // which restores saved fragments that may read the wallet. The
+        // injected fields are not set yet here.
+        val waiting = launchWalletLoadWait.begin(application, savedInstanceState)
+        super.onCreate(if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState))
+        if (waiting) {
             log.info("the wallet is still loading — showing the splash until it has loaded")
-            loadingEntryIntent = walletApplication.peekPendingEntryIntent()
-            afterLaunchWalletLoad(walletApplication) {
-                // Created again with the wallet loaded; the new screen takes
-                // the link. loadingEntryIntent stays set until then: a Back
-                // that finishes this screen before the recreation still
-                // discards it (onDestroy), and recreate() itself is not a
-                // finish, so it discards nothing.
-                // afterLaunchWalletLoad runs this only once the screen is in
-                // front: the recreated screen routes on at once.
-                recreate()
-            }
+            launchWalletLoadWait.hold(this, R.drawable.splash_background)
             return
         }
-        // A screen that handed over to this one while the wallet loaded: its
-        // intent opens once the normal flow reaches the wallet. Taken by the
-        // first onboarding screen after the load, whichever way it routes, so
-        // it never opens later on.
-        pendingEntryIntent = walletApplication.takePendingEntryIntent()
+        launchWalletLoadWait.restoreDeliveredIntent(this)
         if (pinRetryController.isLockedForever && !walletApplication.isWalletWipeRecoveryRequired) {
             val binding = ActivityOnboardingPermLockBinding.inflate(layoutInflater)
             setContentView(binding.root)
@@ -385,25 +361,24 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
         // instance: the load carries on, and the recreated screen joins it.
         safeModeRetryCallback?.let { walletApplication.removeSafeModeRetryCallback(it) }
         safeModeRetryCallback = null
-        // The user left the loading screen before the wallet loaded: the link
-        // that brought them here is cancelled with it. Not when it is created
-        // again (not finishing), and not a later link that replaced it.
-        if (isFinishing) {
-            loadingEntryIntent?.let { walletApplication.discardPendingEntryIntent(it) }
-        }
-        loadingEntryIntent = null
         // Not set up on the loading screen or the permanent-lock screen.
         if (::binding.isInitialized) {
             binding.viewpager.unregisterOnPageChangeCallback(onPageChanged)
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // The loading screen saves the state it was created with.
+        launchWalletLoadWait.onSaveInstanceState(outState)
+    }
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        if (walletApplication.isLaunchWalletLoadInProgress) {
+        if (launchWalletLoadWait.waiting) {
             // Still the loading screen: it is created again once the wallet
             // has loaded, and handles this intent's invite then.
-            intent?.let { setIntent(it) }
+            launchWalletLoadWait.onNewIntent(this, intent)
             return
         }
         val invite: InvitationLinkData? = intent?.getParcelableExtra(EXTRA_INVITE)
@@ -457,17 +432,7 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
         val intent = Intent(this, MainActivity::class.java).apply {
             putExtras(this@OnboardingActivity.intent.extras ?: Bundle())
         }
-        val entry = pendingEntryIntent
-        pendingEntryIntent = null
-        when {
-            entry == null -> startActivity(intent)
-            // The home screen itself, started by a link (App Connect, a key
-            // import): open it with that link.
-            entry.component?.className in MAIN_ACTIVITY_CLASS_NAMES -> startActivity(entry)
-            // Another screen (a payment link, a shortcut) opens on top of the
-            // home screen, so Back from it lands in the wallet.
-            else -> startActivities(arrayOf(intent, entry))
-        }
+        startActivity(intent)
         finish()
     }
 

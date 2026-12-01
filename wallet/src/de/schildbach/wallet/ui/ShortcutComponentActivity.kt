@@ -17,14 +17,17 @@
 package de.schildbach.wallet.ui
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.WalletApplication
-import de.schildbach.wallet.WalletLoadAware
+import de.schildbach.wallet_test.R
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import javax.inject.Inject
+import org.dash.wallet.common.WalletLoadAware
+import org.dash.wallet.common.LaunchWalletLoadWait
 
 @SuppressLint("Registered")
 @AndroidEntryPoint
@@ -32,29 +35,42 @@ open class ShortcutComponentActivity : AppCompatActivity(), WalletLoadAware {
     @Inject lateinit var walletApplication: WalletApplication
 
 
-    /** Set when [onCreate] handed this screen over to the loading screen. */
-    private var handedOverWhileWalletLoads = false
+    private val launchWalletLoadWait = LaunchWalletLoadWait()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // This screen skipped the main-thread wait for the launch's wallet
-        // load (WalletLoadAware). Decided before super.onCreate, which restores
-        // saved fragments (QuickReceiveActivity's navigation host) that read
-        // the wallet: a screen that hands over restores none, and its intent
-        // is opened again after the load. A restored screen waits in place
-        // with its saved state (see LockScreenActivity.onCreate). The injected
-        // fields are not set yet here.
-        val handOver = handsOverWhileWalletLoads(
-            application as? WalletApplication,
-            restoring = savedInstanceState != null
-        )
-        super.onCreate(if (handOver) null else savedInstanceState)
-        if (handOver) {
-            handedOverWhileWalletLoads = redirectWhileWalletLoads(walletApplication)
+        // load (WalletLoadAware). While it runs the screen waits in place and
+        // is created again afterwards (LaunchWalletLoadWait). Decided before
+        // super.onCreate, which restores saved fragments
+        // (QuickReceiveActivity's navigation host) that read the wallet: the
+        // waiting screen restores none and keeps that state for the screen
+        // created again. The injected fields are not set yet here.
+        val waiting = launchWalletLoadWait.begin(application, savedInstanceState)
+        super.onCreate(if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState))
+        if (waiting) {
+            launchWalletLoadWait.hold(this, R.drawable.splash_background)
+        } else {
+            launchWalletLoadWait.restoreDeliveredIntent(this)
         }
     }
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        launchWalletLoadWait.onNewIntent(this, intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        launchWalletLoadWait.onSaveInstanceState(outState)
+    }
+
+    /**
+     * True when the subclass must stop its onCreate: the screen is waiting for
+     * the launch's wallet load (it is created again afterwards), or it was
+     * finished for want of a usable wallet.
+     */
     open fun finishIfNotInitialized(): Boolean {
-        if (handedOverWhileWalletLoads) return true
+        if (launchWalletLoadWait.waiting) return true
         // Degraded first (see LockScreenActivity.onCreate): a widget or
         // shortcut can open this during a safe-mode retry, when reading the
         // wallet would wait on the main thread for the retry's parse.

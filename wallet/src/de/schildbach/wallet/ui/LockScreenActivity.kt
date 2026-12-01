@@ -34,7 +34,6 @@ import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.AutoLogout
 import de.schildbach.wallet.WalletApplication
-import de.schildbach.wallet.WalletLoadAware
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.security.BiometricHelper
 import de.schildbach.wallet.security.BiometricLockoutException
@@ -72,6 +71,8 @@ import org.dash.wallet.common.util.observe
 import org.slf4j.LoggerFactory
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
+import org.dash.wallet.common.WalletLoadAware
+import org.dash.wallet.common.LaunchWalletLoadWait
 
 @AndroidEntryPoint
 open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAware {
@@ -114,22 +115,28 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
         get() = ::binding.isInitialized
 
     /**
-     * onCreate took its early finish: no wallet, or a degraded launch (which
-     * includes a safe-mode retry still loading). Set before that branch calls
-     * startActivity/finish, so subclass overrides of those see it too.
+     * onCreate skipped the wallet screen's setup: it took its early finish
+     * (no wallet, or a degraded launch, which includes a safe-mode retry still
+     * loading), or it is waiting in place for the launch's wallet load and
+     * will be created again ([LaunchWalletLoadWait]). Set before the early
+     * finish calls startActivity/finish, so subclass overrides of those see
+     * it too.
      *
      * THE SUBCLASS CONTRACT. Such an activity can be opened during a retry
      * (a notification, a widget or shortcut, a link) or restored into a
      * safe-mode process, and the system still calls into it after the early
-     * finish (pause, stop, destroy, user-leaving). Subclasses put their
+     * finish (pause, stop, destroy, user-leaving); a waiting screen is
+     * started, resumed, paused and stopped like any other. Subclasses put their
      * creation in [onCreateWithWallet], which is not called then, and every
      * other callback they override checks this flag before touching their own
      * UI or view models. A `by viewModels()` access creates the view model,
      * and wallet-backed view models read the wallet on creation, which during
      * a retry waits on the main thread for the whole parse.
      */
-    protected var finishedForNoWallet: Boolean = false
+    protected var skippedWalletSetup: Boolean = false
         private set
+
+    private val launchWalletLoadWait = LaunchWalletLoadWait()
 
     /**
      * Without the lock-screen UI (see [lockScreenUiReady]) nothing is
@@ -189,27 +196,23 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
      */
     override fun onCreate(savedInstanceState: Bundle?) {
         // The launch's wallet load is still running (a large wallet, a screen
-        // the system restored or a link that started the app): this screen
-        // skipped the main-thread wait for it (WalletLoadAware), so it hands
-        // over to the loading screen before anything reads the wallet. That
-        // is decided BEFORE super.onCreate, which restores saved fragments
-        // that read the wallet as they attach (AddressBookActivity's lists,
-        // NetworkMonitorActivity's block list): a screen that hands over
-        // restores none, and its intent (a payment or App Connect link) opens
-        // once the wallet has loaded. A screen the system restores does not
-        // hand over: its saved state (SendCoinsActivity's payment under
-        // review) is not in its intent, so it waits in place, as before.
-        // The injected fields are not set yet here.
-        val handOver = handsOverWhileWalletLoads(
-            walletApplicationBeforeInjection(),
-            restoring = savedInstanceState != null
-        )
-        super.onCreate(if (handOver) null else savedInstanceState)
-
-        if (handOver && redirectWhileWalletLoads(walletApplication)) {
-            finishedForNoWallet = true
+        // the system restored, a link or another app that started this one):
+        // this screen skipped the main-thread wait for it (WalletLoadAware)
+        // and waits in place instead, behind the splash, then is created
+        // again once the wallet has loaded (LaunchWalletLoadWait). Decided
+        // BEFORE super.onCreate, which restores saved fragments that read the
+        // wallet as they attach (AddressBookActivity's lists,
+        // NetworkMonitorActivity's block list): the waiting screen restores
+        // none, and keeps that state for the screen created again. The
+        // injected fields are not set yet here.
+        val waiting = launchWalletLoadWait.begin(walletApplicationBeforeInjection(), savedInstanceState)
+        super.onCreate(if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState))
+        if (waiting) {
+            skippedWalletSetup = true
+            launchWalletLoadWait.hold(this, R.drawable.splash_background)
             return
         }
+        launchWalletLoadWait.restoreDeliveredIntent(this)
 
         // Degraded FIRST, and the wallet only after it: during a safe-mode
         // retry isWalletLoadDegraded answers at once, while reading the wallet
@@ -236,7 +239,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
             // Degraded also covers a recovered wallet that is in memory but
             // not yet persisted: walletData.wallet is non-null, yet the
             // wallet must not be used.
-            finishedForNoWallet = true
+            skippedWalletSetup = true
             if (degraded) {
                 log.warn(
                     "degraded launch: {} was restored without a usable wallet — routing to onboarding",
@@ -262,8 +265,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
 
         setupBackupSeedReminder()
 
-        // The state super.onCreate restored (none when this screen meant to hand over).
-        onCreateWithWallet(if (handOver) null else savedInstanceState)
+        onCreateWithWallet(savedInstanceState)
     }
 
     /** The application before super.onCreate injects [walletApplication] (set by hand in tests). */
@@ -276,7 +278,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
      * up, and only with a usable wallet: when the launch is degraded (see
      * [WalletApplication.isWalletLoadDegraded]) or there is no wallet,
      * onCreate redirects or finishes and never calls it, and
-     * [finishedForNoWallet] is set for the remaining callbacks.
+     * [skippedWalletSetup] is set for the remaining callbacks.
      */
     protected open fun onCreateWithWallet(savedInstanceState: Bundle?) = Unit
 
@@ -769,8 +771,15 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
         }
     }
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        // While waiting for the wallet load: the screen created again handles it.
+        launchWalletLoadWait.onNewIntent(this, intent)
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        launchWalletLoadWait.onSaveInstanceState(outState)
 
         // TransactionTooLargeException is thrown when ActivityThread sends the saved state
         // over binder after onStop(), not here — so it cannot be caught. Instead, measure

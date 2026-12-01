@@ -45,9 +45,14 @@ import java.util.Calendar
 import java.util.Date
 import javax.inject.Inject
 import kotlin.collections.ArrayList
+import org.dash.wallet.common.WalletLoadAware
 
 @AndroidEntryPoint
-class RestoreWalletFromSeedActivity : RestoreFromFileActivity() {
+/**
+ * Reads the wallet only on the user's actions, never while it is created:
+ * created without waiting for the launch's wallet load.
+ */
+class RestoreWalletFromSeedActivity : RestoreFromFileActivity(), WalletLoadAware {
 
     companion object {
 

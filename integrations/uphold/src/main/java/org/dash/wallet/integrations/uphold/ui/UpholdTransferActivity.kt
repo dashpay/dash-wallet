@@ -52,9 +52,11 @@ import org.dash.wallet.integrations.uphold.data.UpholdTransaction
 import org.dash.wallet.integrations.uphold.ui.UpholdWithdrawalHelper.OnTransferListener
 import java.math.BigDecimal
 import javax.inject.Inject
+import org.dash.wallet.common.LaunchWalletLoadWait
+import org.dash.wallet.common.WalletLoadAware
 
 @AndroidEntryPoint
-class UpholdTransferActivity : InteractionAwareActivity() {
+class UpholdTransferActivity : InteractionAwareActivity(), WalletLoadAware {
 
     companion object {
 
@@ -78,8 +80,20 @@ class UpholdTransferActivity : InteractionAwareActivity() {
     private var balance: Dash = Dash.ZERO
     private lateinit var withdrawalDialog: UpholdWithdrawalHelper
 
+    private val launchWalletLoadWait = LaunchWalletLoadWait()
+
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+        // The launch's wallet load may still be running (this screen was
+        // restored after the process died): it waits in place and is created
+        // again once the wallet has loaded (LaunchWalletLoadWait); the amount
+        // screen reads the wallet. Decided before super.onCreate.
+        val waiting = launchWalletLoadWait.begin(application, savedInstanceState)
+        super.onCreate(if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState))
+        if (waiting) {
+            launchWalletLoadWait.hold(this)
+            return
+        }
+        launchWalletLoadWait.restoreDeliveredIntent(this)
 
         setContentView(R.layout.activity_uphold_tranfser)
         balance = Dash.valueOf(intent.extras?.getLong(EXTRA_MAX_AMOUNT, 0L) ?: 0L)
@@ -201,6 +215,11 @@ class UpholdTransferActivity : InteractionAwareActivity() {
             BigDecimal(amount.toPlainString()),
             false
         )
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        launchWalletLoadWait.onSaveInstanceState(outState)
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {

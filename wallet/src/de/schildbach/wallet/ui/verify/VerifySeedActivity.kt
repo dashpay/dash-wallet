@@ -28,11 +28,13 @@ import de.schildbach.wallet_test.R
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.InteractionAwareActivity
 import org.slf4j.LoggerFactory
+import org.dash.wallet.common.LaunchWalletLoadWait
+import org.dash.wallet.common.WalletLoadAware
 
 /**
  * @author Samuel Barbosa
  */
-class VerifySeedActivity : InteractionAwareActivity() {
+class VerifySeedActivity : InteractionAwareActivity(), WalletLoadAware {
 
     companion object {
         private val log = LoggerFactory.getLogger(VerifySeedActivity::class.java)
@@ -59,8 +61,20 @@ class VerifySeedActivity : InteractionAwareActivity() {
 
     private val viewModel: DecryptSeedViewModel by viewModels()
 
+    private val launchWalletLoadWait = LaunchWalletLoadWait()
+
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+        // The launch's wallet load may still be running (this screen was
+        // restored after the process died): it waits in place, behind the
+        // splash, and is created again once the wallet has loaded
+        // (LaunchWalletLoadWait). Decided before super.onCreate.
+        val waiting = launchWalletLoadWait.begin(application, savedInstanceState)
+        super.onCreate(if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState))
+        if (waiting) {
+            launchWalletLoadWait.hold(this, R.drawable.splash_background)
+            return
+        }
+        launchWalletLoadWait.restoreDeliveredIntent(this)
         super.setSecuredActivity(true)
         setContentView(R.layout.activity_verify_seed)
 
@@ -78,6 +92,11 @@ class VerifySeedActivity : InteractionAwareActivity() {
                 }
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        launchWalletLoadWait.onSaveInstanceState(outState)
     }
 
     override fun finish() {

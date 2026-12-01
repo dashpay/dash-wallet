@@ -27,7 +27,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.WalletApplication
-import de.schildbach.wallet.WalletLoadAware
 import de.schildbach.wallet.data.freshReceiveAddressOffMain
 import kotlinx.coroutines.launch
 import de.schildbach.wallet.integration.android.BitcoinIntegration
@@ -43,6 +42,8 @@ import org.dash.wallet.common.ui.formatString
 import org.dash.wallet.integrations.coinbase.CoinbaseConstants
 import org.dash.wallet.integrations.uphold.ui.UpholdPortalFragment
 import org.dash.wallet.common.services.ReceiveAddressUnavailableException
+import org.dash.wallet.common.afterLaunchWalletLoad
+import org.dash.wallet.common.WalletLoadAware
 
 /**
  * The only purpose of this Activity is to handle all so called Wallet Uris
@@ -89,8 +90,14 @@ class WalletUriHandlerActivity : AppCompatActivity(), WalletLoadAware {
         // The first request is handled again, as before the wallet-load wait:
         // the result callbacks read getIntent().data, and a request still in
         // flight (an address being generated) must be answered with its own
-        // data, never a later one's. Once the wallet has loaded.
-        afterLaunchWalletLoad(application as WalletApplication) { handleIntent(getIntent()) }
+        // data, never a later one's. Until the waiter onCreate registered has
+        // run (it sets the wallet just before it handles the request: the
+        // load is still running, or it waits for this screen to be in front),
+        // that waiter handles it, once: handling it here too would open it
+        // twice (two send screens for one payment request). A degraded launch
+        // has no wallet either, and this screen is finishing then.
+        if (wallet == null) return
+        handleIntent(getIntent())
     }
 
     private fun handleIntent(intent: Intent) {

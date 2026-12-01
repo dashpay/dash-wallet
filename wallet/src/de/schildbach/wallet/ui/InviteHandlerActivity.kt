@@ -25,7 +25,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.withResumed
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.WalletApplication
-import de.schildbach.wallet.WalletLoadAware
 import de.schildbach.wallet.data.InvitationLinkData
 import de.schildbach.wallet.ui.invite.InviteHandler
 import de.schildbach.wallet.ui.main.MainActivity
@@ -37,6 +36,8 @@ import org.dash.wallet.common.data.OnboardingState
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
+import org.dash.wallet.common.afterLaunchWalletLoad
+import org.dash.wallet.common.WalletLoadAware
 
 /** forward invitation to MainActivity if there is a wallet, otherwise Onboarding.
  * If onboarding is underway, then only save the invitation

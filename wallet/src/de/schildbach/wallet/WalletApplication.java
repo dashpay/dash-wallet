@@ -86,6 +86,8 @@ import org.bitcoinj.wallet.authentication.AuthenticationKeyUsage;
 import org.conscrypt.Conscrypt;
 import org.dash.wallet.common.AutoLogoutTimerHandler;
 import org.dash.wallet.common.Configuration;
+import org.dash.wallet.common.LaunchWalletLoadStatus;
+import org.dash.wallet.common.WalletLoadAware;
 import org.dash.wallet.common.InteractionAwareActivity;
 import de.schildbach.wallet.data.TransactionSetFingerprint;
 import de.schildbach.wallet.data.WalletChangeCounter;
@@ -212,7 +214,7 @@ import kotlinx.coroutines.flow.StateFlowKt;
  */
 @HiltAndroidApp
 public class WalletApplication extends MultiDexApplication
-        implements androidx.work.Configuration.Provider, AutoLogoutTimerHandler, WalletData {
+        implements androidx.work.Configuration.Provider, AutoLogoutTimerHandler, WalletData, LaunchWalletLoadStatus {
     private static WalletApplication instance;
     private Configuration config;
     private ActivityManager activityManager;
@@ -272,15 +274,6 @@ public class WalletApplication extends MultiDexApplication
      * by {@link #finishDeferredWalletLoad}. See {@link WalletLoadAware}.
      */
     private final SafeModeRetryWaiters launchWalletLoadCallbacks = new SafeModeRetryWaiters();
-
-    /**
-     * The intent a screen was started with when it was sent to the loading
-     * screen because the launch's wallet load had not finished (a payment
-     * link, an App Connect link, a shortcut). Handed to the first
-     * OnboardingActivity created after the load. Kept in memory, never in an
-     * extra: OnboardingActivity is exported. Main thread only.
-     */
-    private Intent pendingEntryIntent;
 
     /** Set by the deferred worker when the parse and consistency check passed. */
     private volatile boolean deferredWalletChecked = false;
@@ -493,6 +486,7 @@ public class WalletApplication extends MultiDexApplication
      * Never waits; any thread. Screens that are {@link WalletLoadAware} check
      * it before anything that reads the wallet.
      */
+    @Override
     public boolean isLaunchWalletLoadInProgress() {
         return !safeModeRetryInProgress && deferredWalletLoad.isInProgress();
     }
@@ -505,6 +499,7 @@ public class WalletApplication extends MultiDexApplication
      * removes it with {@link #removeLaunchWalletLoadCallback}.
      */
     @MainThread
+    @Override
     public boolean whenLaunchWalletLoadFinishes(@NonNull final Consumer<Boolean> onDone) {
         if (!isLaunchWalletLoadInProgress()) {
             return false;
@@ -515,46 +510,9 @@ public class WalletApplication extends MultiDexApplication
 
     /** Main thread: {@code onDone} no longer wants the answer (its screen was destroyed). */
     @MainThread
+    @Override
     public void removeLaunchWalletLoadCallback(@NonNull final Consumer<Boolean> onDone) {
         launchWalletLoadCallbacks.remove(onDone);
-    }
-
-    /**
-     * Main thread: remember the intent a screen was started with while the
-     * launch's wallet load was running, for the first OnboardingActivity after
-     * the load (see {@link #pendingEntryIntent}). A later one replaces it.
-     */
-    @MainThread
-    public void setPendingEntryIntent(@Nullable final Intent intent) {
-        pendingEntryIntent = intent;
-    }
-
-    /** Main thread: the pending entry intent, left in place; null when there is none. */
-    @MainThread
-    @Nullable
-    public Intent peekPendingEntryIntent() {
-        return pendingEntryIntent;
-    }
-
-    /**
-     * Main thread: drop the pending entry intent if it is still {@code intent}
-     * (the same instance): its loading screen was closed. A later one that
-     * replaced it is kept.
-     */
-    @MainThread
-    public void discardPendingEntryIntent(@NonNull final Intent intent) {
-        if (pendingEntryIntent == intent) {
-            pendingEntryIntent = null;
-        }
-    }
-
-    /** Main thread: the pending entry intent, once; null when there is none. */
-    @MainThread
-    @Nullable
-    public Intent takePendingEntryIntent() {
-        final Intent intent = pendingEntryIntent;
-        pendingEntryIntent = null;
-        return intent;
     }
 
     /**
@@ -645,14 +603,12 @@ public class WalletApplication extends MultiDexApplication
         // registered; the sampler itself waits an interval before its first
         // scan, since the monitor reads "background" until an activity starts.
         ThreadCpuSampler.start();
-        // The launch's deferred wallet load must be finished before
-        // ANY activity is created (review, 2026-09-30). UI lifecycle code reads
-        // the wallet synchronously (fragments' onAttach, view models); blocked
-        // there with a window already showing, a mid-load open could take an
-        // input-dispatch ANR. Waiting in onActivityPreCreated happens before
-        // the activity has a window, which is exactly where the old
-        // synchronous load made the user wait, and only for what is left of
-        // the load. A no-op when no deferred load is running.
+        // The launch's deferred wallet load must be finished before an
+        // activity reads the wallet (review, 2026-09-30): UI lifecycle code
+        // reads it synchronously (fragments' onAttach, view models). This
+        // app's activities wait for it themselves, without blocking the main
+        // thread (WalletLoadAware); any other activity waits here, before it
+        // is created. A no-op when no deferred load is running.
         registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
             @Override
             public void onActivityPreCreated(@NonNull Activity activity, @Nullable Bundle savedInstanceState) {
@@ -661,13 +617,17 @@ public class WalletApplication extends MultiDexApplication
                 // reads only the nonblocking status getters; a real wallet
                 // reader still waits in the gate.
                 //
-                // Not for a WalletLoadAware screen either: it checks
+                // Not for a WalletLoadAware screen either, which every one of
+                // this app's activities is: it checks
                 // isLaunchWalletLoadInProgress before reading the wallet and,
                 // while the load runs, waits for it without blocking the main
-                // thread (or hands over to the loading screen that does). A
-                // main thread blocked here for the seconds a large wallet takes
-                // to parse is an input-dispatch ANR as soon as the user presses
-                // Back. Every other screen still waits here.
+                // thread (LaunchWalletLoadWait). A main thread blocked here
+                // for the seconds a large wallet takes to parse is an
+                // input-dispatch ANR as soon as the user presses Back: on
+                // Android 15+ the activity is the focused app once resumed,
+                // before it has a window (checked on an API 35 emulator).
+                // Only a library's activity (which reads no wallet) still
+                // waits here.
                 if (awaitsWalletLoadBeforeCreate(activity, safeModeRetryInProgress)) {
                     awaitDeferredWalletLoad();
                 }

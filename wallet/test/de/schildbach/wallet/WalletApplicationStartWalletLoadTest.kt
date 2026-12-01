@@ -19,7 +19,6 @@ package de.schildbach.wallet
 
 import android.app.Activity
 import android.app.Application
-import android.content.Intent
 import android.os.Looper
 import de.schildbach.wallet.util.AnrSupervisor
 import de.schildbach.wallet.util.DeferredWalletLoad
@@ -43,6 +42,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
 import java.util.concurrent.Executor
+import org.dash.wallet.common.WalletLoadAware
 
 /**
  * [WalletApplication.routeWalletLoad], the wallet-load routing of
@@ -161,30 +161,6 @@ class WalletApplicationStartWalletLoadTest {
         assertFalse(app.isLaunchWalletLoadInProgress)
         assertEquals("told once, with no usable wallet", listOf(false), answers)
         assertEquals("told only once the load reads as finished", listOf(false), seenInProgress)
-    }
-
-    @Test
-    fun `a pending entry intent is handed over once`() {
-        val entry = Intent("test.ENTRY")
-        app.setPendingEntryIntent(entry)
-
-        assertEquals(entry, app.takePendingEntryIntent())
-        assertNull(app.takePendingEntryIntent())
-    }
-
-    @Test
-    fun `a closed loading screen discards only its own pending entry intent`() {
-        val cancelled = Intent("test.CANCELLED")
-        app.setPendingEntryIntent(cancelled)
-        app.discardPendingEntryIntent(cancelled)
-        assertNull("Back on the loading screen cancels its link", app.peekPendingEntryIntent())
-
-        val replaced = Intent("test.REPLACED")
-        val later = Intent("test.LATER")
-        app.setPendingEntryIntent(replaced)
-        app.setPendingEntryIntent(later)
-        app.discardPendingEntryIntent(replaced)
-        assertEquals("a later link that replaced it is kept", later, app.peekPendingEntryIntent())
     }
 
     @Test
