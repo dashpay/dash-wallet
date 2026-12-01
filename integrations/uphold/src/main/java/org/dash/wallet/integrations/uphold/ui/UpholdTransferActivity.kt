@@ -33,7 +33,9 @@ import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.InteractionAwareActivity
+import org.dash.wallet.common.LaunchWalletLoadWait
 import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.common.WalletLoadAware
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.freshReceiveAddressStringOffMain
 import org.dash.wallet.common.money.Dash
@@ -52,8 +54,6 @@ import org.dash.wallet.integrations.uphold.data.UpholdTransaction
 import org.dash.wallet.integrations.uphold.ui.UpholdWithdrawalHelper.OnTransferListener
 import java.math.BigDecimal
 import javax.inject.Inject
-import org.dash.wallet.common.LaunchWalletLoadWait
-import org.dash.wallet.common.WalletLoadAware
 
 @AndroidEntryPoint
 class UpholdTransferActivity : InteractionAwareActivity(), WalletLoadAware {
