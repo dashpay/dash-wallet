@@ -1,4 +1,12 @@
 DashPay Wallet
+v11.9.3
+  Widget
+  - The launcher balance widget hides the balance when Autohide Balance is on (#1646)
+
+  Maintenance
+  - Updated to dpp 5.1.0 (Platform protocol 15)
+  - Google Play releases are published as an app bundle (#1706)
+
 v11.9.2
   DashConnect
   - Available on mainnet: every entry point and operation is gated on the network running Platform protocol 14, with Retry when the version cannot be read (#1670)
