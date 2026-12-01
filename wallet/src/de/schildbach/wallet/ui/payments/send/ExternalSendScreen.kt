@@ -542,7 +542,7 @@ private fun ConfirmSheet(uiState: ExternalSendUIState, confirm: ExternalSendConf
         else -> ExternalSendViewModel.shorten(destination.display)
     }
     SendConfirmSheet(
-        // What the recipient receives (a Core Max drain: the amount minus the fee, unknown
+        // What the recipient receives (a Core → Core Max: the amount minus the fee, unknown
         // while the fee is; a Shielded → Core Max: the amount minus the Core fee).
         amount = confirm.recipientAmount?.takeIf { !confirm.feeIncluded || !confirm.feeLoading },
         rate = uiState.rate,

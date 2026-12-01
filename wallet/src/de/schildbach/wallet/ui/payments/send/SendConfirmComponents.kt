@@ -126,10 +126,10 @@ internal fun SheetOverlay(onDismiss: () -> Unit, content: @Composable ColumnScop
  * Figma 7076:47968 / 7107:48421: amount, From / To / Network fee / Total, info notes, buttons.
  *
  * @param amount what the recipient (or the own To balance) receives; null while not known yet
- *   (a drain's fee is loading), shown as unknown like the fee and total rows.
+ *   (a Core → Core Max's fee is loading), shown as unknown like the fee and total rows.
  * @param fee null with [feeLoading] false = cannot be known before the send (never fabricated).
  * @param total what leaves the balance; null while unknown.
- * @param feeIncluded the fee comes OUT of the amount (a Core → Core drain): [total] is exact.
+ * @param feeIncluded the fee comes OUT of the amount (a Core → Core Max): [total] is exact.
  * @param notes the System messages under the rows, in order.
  */
 @Composable
@@ -175,7 +175,7 @@ internal fun SendConfirmSheet(
                 )
                 DashValueRow(
                     label = stringResource(R.string.external_send_total),
-                    // A drain's total is the confirmed amount itself (exact); otherwise amount + fee.
+                    // A Core → Core Max's total is the confirmed amount itself; otherwise amount + fee.
                     value = total?.takeIf { shownFee != null || feeIncluded }?.let { value ->
                         approximate(value.toDisplayString(), !feeIncluded && shownFee?.exact != true)
                     },
