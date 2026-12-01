@@ -518,7 +518,8 @@ interface ShieldedBalanceService {
      * Emits the number of locks completed each time a
      * [resumePendingWalletShields] sweep finishes stage (b) of at least one
      * interrupted [shieldFromWallet] — the transfer the user was told would
-     * "finish automatically".
+     * "finish automatically". Counts only locks that paid this wallet's own pool:
+     * a resumed [shieldFromWalletToAddress] lock pays its recorded payee instead.
      *
      * The sweep runs in the BACKGROUND with no UI (it is kicked from
      * [ensureShieldedReady]), so without this event nothing ever tells the
@@ -638,11 +639,11 @@ interface ShieldedBalanceService {
      * [ShieldFromWalletOutcome.SHIELD_PENDING_RETRY] here means the lock is out and
      * stage (b) PROVABLY did not submit (its failure is a definitive pre-broadcast one):
      * the resume sweep ([resumePendingWalletShields]) re-derives the shield from the
-     * tracked lock and pays the SENDER's own default address, so the funds come back to
-     * the user's shielded balance, never to the external recipient. A stage (b) failure
-     * that may have submitted is [SdkWriteResult.Ambiguous]: the recipient may have been
-     * paid, and if not the same sweep returns the lock to the sender (the lock is
-     * single-use, so it is never paid twice).
+     * tracked lock and pays the recipient the SDK recorded for it when it was built — this
+     * external recipient (a lock tracked before the SDK recorded recipients pays the
+     * sender's own default address instead). A stage (b) failure that may have submitted
+     * is [SdkWriteResult.Ambiguous]: the recipient may have been paid, and if not the same
+     * sweep completes it (the lock is single-use, so it is never paid twice).
      *
      * A [ShieldFromWalletOutcome.COMPLETED] result carries the new lock's display txid
      * ([ShieldToAddressOutcome.lockTxIdOrNull]) when it could be identified.

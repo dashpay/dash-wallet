@@ -4092,6 +4092,73 @@ class ShieldedBalanceServiceTest {
         assertArrayEquals(source.defaultAddress, source.lastResumeRecipient)
     }
 
+    /**
+     * An interrupted External Send to someone else's Shielded address: the SDK recorded that
+     * payee on the lock and refuses any other recipient on resume, so both the automatic
+     * sweep and the user retry resume to the recorded payee — never the sender's default
+     * address, which is not needed (here it cannot even be read). Nothing is announced as a
+     * completed transfer into the user's own shielded balance.
+     */
+    @Test
+    fun resumeSweep_resumesToTheRecordedThirdPartyRecipient() = runBlocking {
+        val payee = ByteArray(43) { 0x55 }
+        val source = readySource()
+        val service = service(source, progress = { caughtUpProgress() })
+        source.shieldLocks = {
+            listOf(PendingWalletShieldLock("aa".repeat(32) + ":0", 1, 100_000, shieldedRecipientRaw43 = payee))
+        }
+        val default = requireNotNull(source.defaultAddress)
+        source.defaultAddress = null // a lookup would now fail the old sweep outright
+        val announced = mutableListOf<Int>()
+        val collector = launch(Dispatchers.Unconfined) { service.walletShieldResumed.collect { announced += it } }
+
+        assertEquals(1, service.resumePendingWalletShields())
+        assertArrayEquals(payee, source.lastResumeRecipient)
+
+        source.onResume = { _, _ -> }
+        assertEquals(1, service.resumePendingWalletShieldsOnUserRequest())
+        assertEquals(2, source.resumeCalls)
+        assertArrayEquals(payee, source.lastResumeRecipient)
+        assertFalse(payee.contentEquals(default))
+        assertTrue("a payment to a payee is not an own-pool completion", announced.isEmpty())
+        collector.cancel()
+    }
+
+    /** A lock tracked before the SDK recorded recipients carries none: it resumes to the default address. */
+    @Test
+    fun resumeSweep_legacyLockWithoutRecordedRecipient_resumesToTheDefaultAddress() = runBlocking {
+        val source = readySource()
+        val service = service(source, progress = { caughtUpProgress() })
+        source.shieldLocks = {
+            listOf(PendingWalletShieldLock("aa".repeat(32) + ":0", 1, 100_000, shieldedRecipientRaw43 = null))
+        }
+        val announced = mutableListOf<Int>()
+        val collector = launch(Dispatchers.Unconfined) { service.walletShieldResumed.collect { announced += it } }
+
+        assertEquals(1, service.resumePendingWalletShields())
+        assertArrayEquals(source.defaultAddress, source.lastResumeRecipient)
+        assertEquals(listOf(1), announced)
+        collector.cancel()
+    }
+
+    /** A recorded recipient equal to the wallet's own default address is an own-pool completion. */
+    @Test
+    fun resumeSweep_recordedOwnRecipient_isAnnounced() = runBlocking {
+        val source = readySource()
+        val service = service(source, progress = { caughtUpProgress() })
+        val own = requireNotNull(source.defaultAddress).copyOf()
+        source.shieldLocks = {
+            listOf(PendingWalletShieldLock("aa".repeat(32) + ":0", 1, 100_000, shieldedRecipientRaw43 = own))
+        }
+        val announced = mutableListOf<Int>()
+        val collector = launch(Dispatchers.Unconfined) { service.walletShieldResumed.collect { announced += it } }
+
+        assertEquals(1, service.resumePendingWalletShields())
+        assertArrayEquals(own, source.lastResumeRecipient)
+        assertEquals(listOf(1), announced)
+        collector.cancel()
+    }
+
     @Test
     fun resumeSweep_isolatesPerLockFailures() = runBlocking {
         val source = readySource()

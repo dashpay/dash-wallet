@@ -909,7 +909,7 @@ internal fun resultContentFor(result: ExternalSendResult, afterRestart: Boolean 
         if (afterRestart) R.string.external_send_ambiguous_after_restart_message else R.string.external_send_ambiguous_message,
         R.string.external_send_close
     )
-    ExternalSendResult.InterruptedFundsReturnToShielded -> ResultContent(
+    ExternalSendResult.InterruptedCompletesAutomatically -> ResultContent(
         org.dash.wallet.common.R.drawable.ic_toast_info_warning,
         R.string.external_send_interrupted_title,
         R.string.external_send_interrupted_message,

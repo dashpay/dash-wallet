@@ -110,7 +110,8 @@ internal fun notSentReasonFor(result: SdkWriteResult.NotBroadcast): NotSentReaso
         any(
             L1_FUNDING_GATE_CLOSED_REASON,
             "shielded runtime not ready",
-            "L1 sync not running"
+            "L1 sync not running",
+            REASON_SHIELDED_MERKLE_WITNESS_UNAVAILABLE
         ) -> NotSentReason.NOT_SYNCED
         any(
             REASON_PRE_BROADCAST_BUILD_SHORTFALL,
@@ -1964,8 +1965,8 @@ class ExternalSendServiceImpl internal constructor(
                 ShieldFromWalletOutcome.COMPLETED ->
                     ExternalSendResult.Sent(displayTxIdOrNull(result.value.lockTxIdOrNull))
                 ShieldFromWalletOutcome.SHIELD_PENDING_RETRY -> {
-                    log.warn("external send {}: lock out, shield not submitted — returns to own shielded", pair)
-                    ExternalSendResult.InterruptedFundsReturnToShielded
+                    log.warn("external send {}: lock out, shield not submitted — the pending-shield sweep completes it", pair)
+                    ExternalSendResult.InterruptedCompletesAutomatically
                 }
             }
             else -> mapWrite(pair, result)

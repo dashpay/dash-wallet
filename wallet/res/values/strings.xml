@@ -585,8 +585,8 @@
     <string name="external_send_not_sent_earlier_top_up_completed">An earlier, unfinished top-up of this identity was completed instead. This payment was not sent; try again to send it.</string>
     <string name="external_send_ambiguous_after_restart_message">The app was closed while a payment was being sent. It may have gone through: check your history before sending again.</string>
     <string name="external_send_ambiguous_message">Your payment may have gone through. Do not send it again; your balances will update after the next sync.</string>
-    <string name="external_send_interrupted_title">Payment not completed</string>
-    <string name="external_send_interrupted_message">The payment could not be completed. The funds will arrive in your Shielded balance instead; the recipient was not paid.</string>
+    <string name="external_send_interrupted_title">Payment still finishing</string>
+    <string name="external_send_interrupted_message">The funds have left your Core balance, but the payment has not reached the recipient yet. The wallet will finish it automatically. Do not send it again.</string>
     <string name="receive_address_unavailable">This address is not available right now</string>
     <string name="dash_connect_revoke_access">Revoke access</string>
 </resources>

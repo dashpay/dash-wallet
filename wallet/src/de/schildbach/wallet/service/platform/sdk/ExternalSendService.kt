@@ -86,10 +86,11 @@ sealed class ExternalSendResult {
 
     /**
      * Core → Shielded only: the L1 asset lock went out but the shield transition to the
-     * recipient provably did not. The wallet's pending-shield sweep completes it to the
-     * user's OWN shielded balance instead; the recipient is not paid. Terminal; no retry.
+     * recipient provably did not. The wallet's pending-shield sweep completes it from the
+     * tracked lock to the recipient the SDK recorded when it built the lock, i.e. this
+     * payee. Terminal; no retry (sending again would pay twice).
      */
-    object InterruptedFundsReturnToShielded : ExternalSendResult()
+    object InterruptedCompletesAutomatically : ExternalSendResult()
 }
 
 /**

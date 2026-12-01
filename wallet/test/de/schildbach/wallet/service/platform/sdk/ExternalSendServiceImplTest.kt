@@ -469,7 +469,7 @@ class ExternalSendServiceImplTest {
             SdkWriteResult.Broadcast(ShieldToAddressOutcome(ShieldFromWalletOutcome.SHIELD_PENDING_RETRY))
         }
         assertEquals(
-            ExternalSendResult.InterruptedFundsReturnToShielded,
+            ExternalSendResult.InterruptedCompletesAutomatically,
             service(source).send(SendBalance.CORE, shielded, amount, false)
         )
     }

@@ -167,6 +167,31 @@ internal const val REASON_SHIELDED_IDENTITY_DEBIT_PENDING =
 internal const val REASON_PLATFORM_SHIELD_CAPACITY_EXCEEDED =
     "pre-broadcast: the platform addresses cannot cover the shield amount and fee reserve"
 
+/**
+ * [classifyBroadcastFailure] reason for [DashSdkError.PlatformWallet.ShieldedWithdrawalAmountOutOfRange]
+ * (native code 79): a shielded withdrawal whose gross amount is outside the protocol range for
+ * its Core fee rate. Refused before any note is reserved or anything built; another amount fits.
+ */
+internal const val REASON_SHIELDED_WITHDRAWAL_AMOUNT_OUT_OF_RANGE =
+    "pre-broadcast: the shielded withdrawal amount is outside the protocol range"
+
+/**
+ * [classifyBroadcastFailure] reason for [DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes]
+ * (native code 78): the amount needs more notes than one shielded transition can spend.
+ * Refused during note selection, before any note is reserved or anything built.
+ */
+internal const val REASON_SHIELDED_SPEND_TOO_MANY_NOTES =
+    "pre-broadcast: the amount needs more shielded notes than one transition can spend"
+
+/**
+ * [classifyBroadcastFailure] reason for [DashSdkError.PlatformWallet.ShieldedMerkleWitnessUnavailable]
+ * (native code 88): no checkpoint of the local commitment tree covers a selected note yet.
+ * Refused while the spend is assembled, before the proof and the broadcast, with the notes
+ * released; a later shielded sync lifts it.
+ */
+internal const val REASON_SHIELDED_MERKLE_WITNESS_UNAVAILABLE =
+    "pre-broadcast: no commitment-tree checkpoint covers a selected shielded note yet"
+
 /** Whether [t], or an error in its cause chain, is [DashSdkError.PlatformWallet.PlatformShieldCapacityExceeded]. */
 private fun isPlatformShieldCapacityExceeded(t: Throwable): Boolean {
     var cause: Throwable? = t
@@ -217,6 +242,20 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
     // broadcast. Checked through the cause chain, but only after the unconfirmed arm above.
     isPlatformShieldCapacityExceeded(t) ->
         SdkWriteResult.NotBroadcast(REASON_PLATFORM_SHIELD_CAPACITY_EXCEEDED, t)
+    // Typed shielded-spend refusals, all raised before any note is reserved, the proof is
+    // built or anything is broadcast (rs-platform-wallet v5.2-dev, SDK 5.2.0-int01):
+    // - code 79: `reserve_unspent_notes` (shielded/operations.rs:5350) runs
+    //   `ensure_withdrawal_amount_in_range` (note_selection.rs:742) before reserving;
+    // - code 78: `select_notes_with_fee` (note_selection.rs:534), during selection, before
+    //   the reservation (operations.rs:5683 turns it into ShieldedPlanChanged for a plan);
+    // - code 88: `select_recorded_spends` (operations.rs:5137) and the token pool's
+    //   `spend_paths` (token_pool.rs:1253), while the spends are assembled, before the build.
+    t is DashSdkError.PlatformWallet.ShieldedWithdrawalAmountOutOfRange ->
+        SdkWriteResult.NotBroadcast(REASON_SHIELDED_WITHDRAWAL_AMOUNT_OUT_OF_RANGE, t)
+    t is DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes ->
+        SdkWriteResult.NotBroadcast(REASON_SHIELDED_SPEND_TOO_MANY_NOTES, t)
+    t is DashSdkError.PlatformWallet.ShieldedMerkleWitnessUnavailable ->
+        SdkWriteResult.NotBroadcast(REASON_SHIELDED_MERKLE_WITNESS_UNAVAILABLE, t)
     t is DashSdkError.InvalidParameter ||
         t is DashSdkError.InvalidState ||
         t is DashSdkError.NotFound ||

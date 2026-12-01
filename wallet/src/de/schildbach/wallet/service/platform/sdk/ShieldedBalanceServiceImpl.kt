@@ -486,8 +486,41 @@ data class PendingWalletShieldLock(
      * That answer is unauthenticated (it does not prove this wallet's credit exists), so it only
      * stops automatic resume retries ([retrySuppressed]); it never makes a lock settled.
      */
-    val platformConsumed: Boolean = false
+    val platformConsumed: Boolean = false,
+    /**
+     * The raw 43-byte Orchard recipient the SDK recorded for this lock when it was built
+     * (`AssetLockEntity.shieldedRecipientRaw43`): the sender's own address for a self-shield,
+     * the payee's for an External Send. A resume must pay it (the SDK refuses any other with
+     * `AssetLockRecipientMismatch`). Null for a lock tracked before the SDK recorded recipients;
+     * only such a lock is resumed to the wallet's default address. Kept out of [toString].
+     */
+    val shieldedRecipientRaw43: ByteArray? = null
 ) {
+    override fun equals(other: Any?): Boolean =
+        other is PendingWalletShieldLock &&
+            outPointHex == other.outPointHex &&
+            statusRaw == other.statusRaw &&
+            amountDuffs == other.amountDuffs &&
+            coinJoinFunded == other.coinJoinFunded &&
+            platformConsumed == other.platformConsumed &&
+            shieldedRecipientRaw43.contentEquals(other.shieldedRecipientRaw43)
+
+    override fun hashCode(): Int {
+        var result = outPointHex.hashCode()
+        result = 31 * result + statusRaw
+        result = 31 * result + amountDuffs.hashCode()
+        result = 31 * result + coinJoinFunded.hashCode()
+        result = 31 * result + platformConsumed.hashCode()
+        result = 31 * result + shieldedRecipientRaw43.contentHashCode()
+        return result
+    }
+
+    /** Never prints the recipient. */
+    override fun toString(): String =
+        "PendingWalletShieldLock(outPointHex=$outPointHex, statusRaw=$statusRaw, amountDuffs=$amountDuffs, " +
+            "coinJoinFunded=$coinJoinFunded, platformConsumed=$platformConsumed, " +
+            "recipientRecorded=${shieldedRecipientRaw43 != null})"
+
     /**
      * Resumable = pending: the SDK row is not `Consumed` (4), the ONLY terminal
      * status. Includes `Built` (0): a persisted Built row only survives an
@@ -984,7 +1017,11 @@ internal class DashSdkShieldedSource(
         val rows = db.assetLockDao()
             .observeByWalletAndFundingType(walletId, ASSET_LOCK_FUNDING_TYPE_SHIELDED_TOPUP)
             .first()
-        val locks = rows.map { PendingWalletShieldLock(it.outPointHex, it.statusRaw, it.amountDuffs) }
+        val locks = rows.map {
+            PendingWalletShieldLock(
+                it.outPointHex, it.statusRaw, it.amountDuffs, shieldedRecipientRaw43 = it.shieldedRecipientRaw43
+            )
+        }
         if (locks.none { it.resumable }) return locks
         // Only resumable locks matter to the CoinJoin drain guard; classify
         // them by whether their transaction spends CoinJoin account-0 TXOs.
@@ -2655,10 +2692,10 @@ class ShieldedBalanceServiceImpl internal constructor(
         lockedBefore: Set<String>,
         failure: Throwable,
         /**
-         * The lock pays someone else ([shieldFromWalletToAddress]). The resume sweep always
-         * pays the sender's own address, so SHIELD_PENDING_RETRY ("the funds come back to
-         * you") is only true when stage (b) provably did not submit; a stage (b) failure that
-         * may have reached Platform is Ambiguous (the recipient may have been paid).
+         * The lock pays someone else ([shieldFromWalletToAddress]). The resume sweep pays the
+         * recipient the SDK recorded for the lock, so SHIELD_PENDING_RETRY ("the payment
+         * finishes automatically") is reported only when stage (b) provably did not submit; a
+         * stage (b) failure that may have reached Platform stays Ambiguous.
          */
         externalRecipient: Boolean = false
     ): SdkWriteResult<ShieldFromWalletOutcome> {
@@ -2675,7 +2712,7 @@ class ShieldedBalanceServiceImpl internal constructor(
             log.error(
                 "shielded {}: the L1 asset lock is out and the shield transition to the external " +
                     "recipient may have been submitted — outcome unconfirmed; if it was not, the " +
-                    "pending-shield sweep returns the lock to this wallet's own shielded balance ({})",
+                    "pending-shield sweep completes it to the recorded recipient ({})",
                 operation,
                 safeErrorSummary(failure)
             )
@@ -2752,15 +2789,27 @@ class ShieldedBalanceServiceImpl internal constructor(
             }
             if (pending.isEmpty()) return 0
 
-            val recipient = try {
-                source.shieldedDefaultAddress(walletId)
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                log.warn("pending wallet-shield sweep: shielded address lookup failed", t)
-                null
-            } ?: return 0
+            // The wallet's default address, looked up at most once per sweep and only when
+            // needed: to resume a lock with no recorded recipient, and to tell whether a
+            // resumed lock paid this wallet's own pool. Null when the lookup fails.
+            var defaultLookedUp = false
+            var cachedDefault: ByteArray? = null
+            suspend fun defaultAddress(): ByteArray? {
+                if (!defaultLookedUp) {
+                    defaultLookedUp = true
+                    cachedDefault = try {
+                        source.shieldedDefaultAddress(walletId)
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        log.warn("pending wallet-shield sweep: shielded address lookup failed", t)
+                        null
+                    }
+                }
+                return cachedDefault
+            }
 
             var resumed = 0
+            var resumedToOwnPool = 0
             for (lock in pending) {
                 val attempts = attempted.getOrDefault(lock.outPointHex, 0)
                 // An explicit user retry gets one attempt past the budget;
@@ -2776,6 +2825,14 @@ class ShieldedBalanceServiceImpl internal constructor(
                 val outPoint = parseOutPointHex(lock.outPointHex)
                 if (outPoint == null) {
                     log.warn("pending wallet-shield lock has a malformed outpoint key; skipping")
+                    continue
+                }
+                // The recipient the SDK recorded when it built the lock (an External Send's payee,
+                // or this wallet's own address); only a lock tracked before recipients were
+                // recorded falls back to the wallet's default address.
+                val recipient = lock.shieldedRecipientRaw43 ?: defaultAddress()
+                if (recipient == null) {
+                    log.warn("pending wallet-shield lock {} not resumed: no shielded address to resume to", lock.outPointHex)
                     continue
                 }
                 // The pending reconciliation is durable before the resume
@@ -2795,6 +2852,9 @@ class ShieldedBalanceServiceImpl internal constructor(
                         endLocalSpend(spendStartedAtMs)
                     }
                     resumed++
+                    if (lock.shieldedRecipientRaw43 == null || recipient.contentEquals(defaultAddress())) {
+                        resumedToOwnPool++
+                    }
                     log.info("pending wallet-shield lock {} resumed and consumed", lock.outPointHex)
                     // An earlier (unauthenticated) already-consumed answer no longer stands.
                     if (lock.platformConsumed) forgetPlatformConsumed(listOf(lock.outPointHex))
@@ -2825,8 +2885,10 @@ class ShieldedBalanceServiceImpl internal constructor(
             // with no UI attached — publish it so the app can say so (see
             // [walletShieldResumed]). tryEmit: announcing must never block
             // or fail the sweep.
-            if (resumed > 0 && !_walletShieldResumed.tryEmit(resumed)) {
-                log.warn("pending wallet-shield completion event dropped ({} resumed)", resumed)
+            // Only locks that paid this wallet's own pool: an External Send's lock paid its
+            // payee, and the announcement says the user's shielded balance is updated.
+            if (resumedToOwnPool > 0 && !_walletShieldResumed.tryEmit(resumedToOwnPool)) {
+                log.warn("pending wallet-shield completion event dropped ({} resumed)", resumedToOwnPool)
             }
             resumed
         }

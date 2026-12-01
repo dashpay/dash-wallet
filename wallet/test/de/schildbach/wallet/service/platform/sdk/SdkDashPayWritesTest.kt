@@ -648,6 +648,67 @@ class SdkDashPayWritesTest {
         }
     }
 
+    /**
+     * The 5.2 SDK's typed shielded-spend refusals, all raised before any note is reserved or
+     * anything built (so before submission): each is NotBroadcast with its own reason, and the
+     * External Send maps it to an editable NotSent. Messages are the Rust Display texts.
+     */
+    @Test
+    fun classify_typedShieldedPreSubmissionRefusals_areNotBroadcast() {
+        val cases = listOf(
+            Triple(
+                DashSdkError.PlatformWallet.ShieldedWithdrawalAmountOutOfRange(
+                    "Shielded withdrawal amount 1 is outside the allowed range 2 to 3"
+                ),
+                REASON_SHIELDED_WITHDRAWAL_AMOUNT_OUT_OF_RANGE,
+                NotSentReason.GENERIC
+            ),
+            Triple(
+                DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes(
+                    "Shielded spend needs 7 notes, more than the 6 one transition can spend"
+                ),
+                REASON_SHIELDED_SPEND_TOO_MANY_NOTES,
+                NotSentReason.GENERIC
+            ),
+            Triple(
+                DashSdkError.PlatformWallet.ShieldedMerkleWitnessUnavailable(
+                    "Shielded Merkle witness unavailable: no checkpoint of the commitment tree covers the note"
+                ),
+                REASON_SHIELDED_MERKLE_WITNESS_UNAVAILABLE,
+                NotSentReason.NOT_SYNCED
+            )
+        )
+        for ((error, reason, notSent) in cases) {
+            val result = classifyBroadcastFailure(error)
+            assertTrue("${error.javaClass.simpleName} must be NotBroadcast", result is SdkWriteResult.NotBroadcast)
+            result as SdkWriteResult.NotBroadcast
+            assertEquals(reason, result.reason)
+            assertSame(error, result.cause)
+            assertEquals(error.javaClass.simpleName, notSent, notSentReasonFor(result))
+        }
+    }
+
+    /** An unconfirmed submission still wins over each typed refusal, wherever it sits in the chain. */
+    @Test
+    fun classify_unconfirmedOutcome_winsOverTypedShieldedRefusals() {
+        val refusals = listOf<(Throwable?) -> Throwable>(
+            { DashSdkError.PlatformWallet.ShieldedWithdrawalAmountOutOfRange("out of range", it) },
+            { DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes("too many notes", it) },
+            { DashSdkError.PlatformWallet.ShieldedMerkleWitnessUnavailable("no witness", it) }
+        )
+        for (refusal in refusals) {
+            val errors = listOf(
+                DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("unproven", refusal(null)),
+                refusal(DashSdkError.StateTransitionResultUnconfirmed("unproven"))
+            )
+            for (error in errors) {
+                val result = classifyBroadcastFailure(error)
+                assertTrue("${error.javaClass.simpleName} must be Ambiguous", result is SdkWriteResult.Ambiguous)
+                assertSame(error, (result as SdkWriteResult.Ambiguous).cause)
+            }
+        }
+    }
+
     @Test
     fun classify_insufficientAddressBalance_isNotBroadcast_withStaticReason() {
         // dpp AddressNotEnoughFundsError as rs-sdk fetch_inputs_with_nonce raises it when a

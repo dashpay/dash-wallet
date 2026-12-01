@@ -690,7 +690,7 @@ class ExternalSendViewModelTest {
             ExternalSendResult.Sent(null),
             ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS),
             ExternalSendResult.MayHaveGoneThrough,
-            ExternalSendResult.InterruptedFundsReturnToShielded
+            ExternalSendResult.InterruptedCompletesAutomatically
         )
         results.forEach { result ->
             service.sendResult = result
@@ -755,7 +755,7 @@ class ExternalSendViewModelTest {
         for (result in listOf(
             ExternalSendResult.Sent("txid"),
             ExternalSendResult.MayHaveGoneThrough,
-            ExternalSendResult.InterruptedFundsReturnToShielded
+            ExternalSendResult.InterruptedCompletesAutomatically
         )) {
             executor = newExecutor()
             service.sendResult = result
@@ -1054,7 +1054,7 @@ class ExternalSendViewModelTest {
 
     @Test
     fun inFlightMarker_survivesAnUnknownOutcome_untilAcknowledged() {
-        for (result in listOf(ExternalSendResult.MayHaveGoneThrough, ExternalSendResult.InterruptedFundsReturnToShielded)) {
+        for (result in listOf(ExternalSendResult.MayHaveGoneThrough, ExternalSendResult.InterruptedCompletesAutomatically)) {
             marker.value = false
             executor = newExecutor()
             service.sendResult = result
@@ -1219,7 +1219,7 @@ class ExternalSendViewModelTest {
             ExternalSendResult.Sent(lockTxId.dropLast(1) + "z"),
             ExternalSendResult.NotSent(NotSentReason.NOT_SYNCED),
             ExternalSendResult.MayHaveGoneThrough,
-            ExternalSendResult.InterruptedFundsReturnToShielded
+            ExternalSendResult.InterruptedCompletesAutomatically
         )
         for (result in others) {
             executor = newExecutor()

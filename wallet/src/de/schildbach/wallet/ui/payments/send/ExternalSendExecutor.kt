@@ -361,6 +361,6 @@ class ExternalSendExecutor internal constructor(
         is ExternalSendResult.Sent -> "Sent"
         is ExternalSendResult.NotSent -> "NotSent(${result.reason})"
         ExternalSendResult.MayHaveGoneThrough -> "MayHaveGoneThrough"
-        ExternalSendResult.InterruptedFundsReturnToShielded -> "InterruptedFundsReturnToShielded"
+        ExternalSendResult.InterruptedCompletesAutomatically -> "InterruptedCompletesAutomatically"
     }
 }
