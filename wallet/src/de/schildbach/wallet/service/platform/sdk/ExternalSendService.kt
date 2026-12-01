@@ -58,7 +58,7 @@ enum class NotSentReason {
 
     /**
      * A Max (whole-balance) send: the spendable balance is no longer what the user confirmed
-     * (funds arrived or left meanwhile), so nothing was drained; review and confirm again.
+     * (funds arrived or left meanwhile), so nothing was sent; review and confirm again.
      */
     BALANCE_CHANGED,
 
@@ -136,7 +136,7 @@ interface ExternalSendService {
 
     /**
      * The Max amount, or null when unknown: for Core → Core the whole spendable balance,
-     * GROSS of the drain fee (the drain delivers it minus the fee); for Shielded → Core the
+     * GROSS of the fee (the recipient receives it minus the [estimateFee] reserve); for Shielded → Core the
      * amount withdrawn (the recipient receives it minus the asset unlock's Core fee); for every
      * other pair the amount the recipient receives (balance minus the fee paid on top).
      * [destinationKind] is [balanceKindOf] of the destination. For the pairs where
@@ -152,9 +152,12 @@ interface ExternalSendService {
      * right before each native call (a change or null → NotSent, nothing submitted),
      * enforces [externalSendSupport] itself, and runs one attempt (plus, for a
      * shielded-funded or Core→Shielded [isMax] send, one fee-adjusted retry after a
-     * provably pre-broadcast shortfall). A Core → Core [isMax] send is the SDK drain and
-     * runs only while the max-sendable balance still equals [amount]
-     * ([NotSentReason.BALANCE_CHANGED] otherwise). The recipient of a Core → Shielded send
+     * provably pre-broadcast shortfall). A Core → Core [isMax] send confirms the gross
+     * max-sendable [amount] and pays the recipient exactly `amount − coreMaxFee`, the fee the
+     * confirm sheet took out of it ([estimateFee]), as an ordinary payment (never a drain, so
+     * never more); it runs only while the max-sendable balance still equals [amount]
+     * ([NotSentReason.BALANCE_CHANGED] otherwise) and is refused without [coreMaxFee]. Every
+     * other send ignores [coreMaxFee]. The recipient of a Core → Shielded send
      * receives [amount]; the shield pool fee is paid on top.
      *
      * Shielded legs block for a ~30s proof: run this on an application-scoped owner so
@@ -182,7 +185,8 @@ interface ExternalSendService {
         destination: SendDestination,
         amount: Dash,
         isMax: Boolean,
-        expectedWalletIdHex: String?
+        expectedWalletIdHex: String?,
+        coreMaxFee: Dash? = null
     ): ExternalSendResult
 
     /**

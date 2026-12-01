@@ -609,7 +609,7 @@ private fun ConfirmSheet(uiState: ExternalSendUIState, confirm: ExternalSendConf
                 .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState())
         ) {
-            // What the recipient receives (a Core Max drain: the amount minus the fee, unknown
+            // What the recipient receives (a Core → Core Max: the amount minus the fee, unknown
             // while the fee is; a Shielded → Core Max: the amount minus the Core fee).
             val recipientAmount = confirm.recipientAmount?.takeIf { !confirm.feeIncluded || !confirm.feeLoading }
             ConfirmAmount(recipientAmount, uiState.rate, uiState.fiatCode, unknown)
@@ -635,7 +635,7 @@ private fun ConfirmSheet(uiState: ExternalSendUIState, confirm: ExternalSendConf
                 )
                 DashValueRow(
                     label = stringResource(R.string.external_send_total),
-                    // A drain's total is the confirmed amount itself (exact); otherwise amount + fee.
+                    // A Core → Core Max's total is the confirmed amount itself; otherwise amount + fee.
                     value = confirm.total?.takeIf { fee != null || confirm.feeIncluded }?.let { total ->
                         approximate(total.toDisplayString(), !confirm.feeIncluded && fee?.exact != true)
                     },

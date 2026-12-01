@@ -47,14 +47,17 @@ import javax.inject.Singleton
  * Exactly what the user confirmed on the confirm sheet: captured BEFORE authentication and
  * passed to [ExternalSendService.send] unchanged. [expectedWalletIdHex] is the SDK wallet bound
  * when the confirm sheet opened ([ExternalSendService.currentWalletIdOrNull]); the send is
- * refused unless it is still the bound one. [toString] is redacted.
+ * refused unless it is still the bound one. [coreMaxFee]: for a Core → Core Max only, the fee
+ * the confirm sheet took out of [amount] (set when that fee arrives), so the recipient is paid
+ * exactly the `amount − fee` it showed; null otherwise. [toString] is redacted.
  */
 data class ExternalSendRequest(
     val source: SendBalance,
     val destination: SendDestination,
     val amount: Dash,
     val isMax: Boolean,
-    val expectedWalletIdHex: String?
+    val expectedWalletIdHex: String?,
+    val coreMaxFee: Dash? = null
 ) {
     override fun toString(): String = "ExternalSendRequest($source → $destination, <redacted>, isMax=$isMax)"
 }
@@ -265,7 +268,8 @@ class ExternalSendExecutor internal constructor(
                         request.destination,
                         request.amount,
                         request.isMax,
-                        request.expectedWalletIdHex
+                        request.expectedWalletIdHex,
+                        request.coreMaxFee
                     )
                 }
             } catch (e: CancellationException) {

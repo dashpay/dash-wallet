@@ -39,6 +39,7 @@ import kotlinx.coroutines.yield
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.payments.parsers.Base58
+import org.dash.wallet.common.services.InsufficientFundsException
 import org.dash.wallet.common.services.PaymentSubmissionPendingException
 import org.dash.wallet.common.services.WalletSession
 import org.dash.wallet.common.util.retryReadErrors
@@ -100,7 +101,8 @@ class ExternalSendServiceImplTest {
         var coreSend: () -> String = { "txid" }
         var nativeWrite: suspend () -> Unit = {}
         val shieldedAmounts = mutableListOf<Dash>()
-        var lastCoreEmptyWallet: Boolean? = null
+        var lastCoreAmount: Dash? = null
+        var protectedOutputs: () -> Boolean = { false }
         var lastSession: WalletSession? = null
         var lastCredits: Long? = null
         var lastPlatformTo: PlatformAddressBytes? = null
@@ -137,9 +139,11 @@ class ExternalSendServiceImplTest {
         override suspend fun shieldedFeeCredits(kind: ShieldedFeeKind): Long? = 2_000_500L
         override suspend fun spendableUtxoCount(): Int? = utxoCount
 
-        override suspend fun sendCore(address: String, amount: Dash, emptyWallet: Boolean, session: WalletSession?): String {
+        override fun coreMaxWouldSpendProtectedOutputs(): Boolean = protectedOutputs()
+
+        override suspend fun sendCore(address: String, amount: Dash, session: WalletSession?): String {
             calls += "sendCore"
-            lastCoreEmptyWallet = emptyWallet
+            lastCoreAmount = amount
             lastSession = session
             return coreSend()
         }
@@ -377,20 +381,78 @@ class ExternalSendServiceImplTest {
         source: SendBalance,
         destination: SendDestination,
         amount: Dash,
-        isMax: Boolean
-    ): ExternalSendResult = send(source, destination, amount, isMax, walletA)
+        isMax: Boolean,
+        coreMaxFee: Dash? = null
+    ): ExternalSendResult = send(source, destination, amount, isMax, walletA, coreMaxFee)
 
     // ── Each supported pair: right seam, right units ──────────────────
 
     @Test
-    fun coreToCore_sendsThroughTheCoreFunnel_withTheCapturedSession_andMaxAsSendAll() = runBlocking {
+    fun coreToCore_sendsThroughTheCoreFunnel_withTheCapturedSession_andMaxAsTheConfirmedRecipientAmount() =
+        runBlocking {
+            val source = source()
+            // A Max confirms the whole max-sendable balance; the sheet showed the recipient
+            // receiving it minus the fee. Exactly that is paid, as an ordinary payment.
+            val fee = Dash(561L)
+            val result = service(source).send(SendBalance.CORE, core, Dash(5_000_000L), isMax = true, coreMaxFee = fee)
+            assertEquals(ExternalSendResult.Sent("txid"), result)
+            assertEquals(listOf("sendCore"), source.calls)
+            assertEquals(Dash(5_000_000L - 561L), source.lastCoreAmount)
+            assertTrue(source.lastSession === source.session)
+
+            // A non-Max send pays exactly the amount; a stray fee is ignored.
+            source.calls.clear()
+            assertEquals(ExternalSendResult.Sent("txid"), service(source).send(SendBalance.CORE, core, amount, false, fee))
+            assertEquals(amount, source.lastCoreAmount)
+        }
+
+    @Test
+    fun coreMax_withoutAUsableConfirmedFee_isNotSent_withNoCall() = runBlocking {
         val source = source()
-        // A Max is the whole max-sendable balance the user confirmed.
-        val result = service(source).send(SendBalance.CORE, core, Dash(5_000_000L), isMax = true)
-        assertEquals(ExternalSendResult.Sent("txid"), result)
-        assertEquals(listOf("sendCore"), source.calls)
-        assertEquals(true, source.lastCoreEmptyWallet)
-        assertTrue(source.lastSession === source.session)
+        for (fee in listOf(null, Dash.ZERO, Dash(-1L), Dash(5_000_000L), Dash(6_000_000L))) {
+            assertEquals(
+                "$fee",
+                ExternalSendResult.NotSent(NotSentReason.GENERIC),
+                service(source).send(SendBalance.CORE, core, Dash(5_000_000L), isMax = true, coreMaxFee = fee)
+            )
+        }
+        assertTrue(source.calls.isEmpty())
+    }
+
+    @Test
+    fun coreMax_isRefused_whileTheWalletHoldsAppLockedOutputs_orTheCheckFails() = runBlocking {
+        val source = source().apply { protectedOutputs = { true } }
+        val fee = Dash(561L)
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.GENERIC),
+            service(source).send(SendBalance.CORE, core, Dash(5_000_000L), isMax = true, coreMaxFee = fee)
+        )
+        source.protectedOutputs = { throw IllegalStateException("unreadable") }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.GENERIC),
+            service(source).send(SendBalance.CORE, core, Dash(5_000_000L), isMax = true, coreMaxFee = fee)
+        )
+        assertTrue(source.calls.isEmpty())
+        // A non-Max send is an ordinary payment of a smaller amount: not gated on it.
+        assertEquals(ExternalSendResult.Sent("txid"), service(source).send(SendBalance.CORE, core, amount, isMax = false))
+    }
+
+    @Test
+    fun coreMax_aShortfallFromTheFunnel_isNotSent() = runBlocking {
+        // The fee came out a few duffs above the reserve, or funds left after the checks: the
+        // SDK build is short and the funnel refuses it before broadcast.
+        val shortfalls = listOf<() -> Exception>(
+            // What sdkSendNotAttemptedException raises for the SDK's typed CoreInsufficientFunds.
+            { IllegalStateException("the SDK send was not attempted (core send failed pre-broadcast)") },
+            { InsufficientFundsException("insufficient funds") },
+            { org.bitcoinj.core.InsufficientMoneyException(org.bitcoinj.core.Coin.valueOf(1L)) }
+        )
+        for (shortfall in shortfalls) {
+            val source = source().apply { coreSend = { throw shortfall() } }
+            val result = service(source).send(SendBalance.CORE, core, Dash(5_000_000L), isMax = true, coreMaxFee = Dash(561L))
+            assertTrue("$result", result is ExternalSendResult.NotSent)
+            assertEquals(listOf("sendCore"), source.calls)
+        }
     }
 
     @Test
@@ -1480,26 +1542,27 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
-    fun coreMax_drainsOnlyWhileTheBalanceIsWhatTheUserConfirmed() = runBlocking {
-        // Confirmed 1 DASH as Max; 5 DASH more arrived meanwhile: nothing is drained.
+    fun coreMax_sendsOnlyWhileTheBalanceIsWhatTheUserConfirmed() = runBlocking {
+        // Confirmed 1 DASH as Max; 5 DASH more arrived meanwhile: nothing is sent.
         val source = source().apply { coreMax = 600_000_000L }
+        val fee = Dash(561L)
         assertEquals(
             ExternalSendResult.NotSent(NotSentReason.BALANCE_CHANGED),
-            service(source).send(SendBalance.CORE, core, Dash(100_000_000L), isMax = true)
+            service(source).send(SendBalance.CORE, core, Dash(100_000_000L), isMax = true, coreMaxFee = fee)
         )
         assertTrue(source.calls.isEmpty())
 
         source.coreMax = null
         assertEquals(
             ExternalSendResult.NotSent(NotSentReason.BALANCE_CHANGED),
-            service(source).send(SendBalance.CORE, core, Dash(100_000_000L), isMax = true)
+            service(source).send(SendBalance.CORE, core, Dash(100_000_000L), isMax = true, coreMaxFee = fee)
         )
         assertTrue(source.calls.isEmpty())
 
-        // A non-Max send of the same amount is not a drain and is not gated on it.
+        // A non-Max send of the same amount is not gated on it.
         source.coreMax = 600_000_000L
         assertEquals(ExternalSendResult.Sent("txid"), service(source).send(SendBalance.CORE, core, amount, isMax = false))
-        assertEquals(false, source.lastCoreEmptyWallet)
+        assertEquals(amount, source.lastCoreAmount)
     }
 
     @Test

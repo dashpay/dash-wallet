@@ -485,8 +485,21 @@ internal interface ExternalSendSource {
     /** The SDK wallet's spendable UTXO count for the Max shield reserve, null when unknown. */
     suspend fun spendableUtxoCount(): Int?
 
+    /**
+     * [SdkL1SendService.maxPaymentWouldSpendProtectedOutputs]: true when a Core payment of
+     * (nearly) the whole balance could spend app-locked (CrowdNode) outputs, or the check
+     * failed (fail closed). Blocking.
+     */
+    fun coreMaxWouldSpendProtectedOutputs(): Boolean
+
     // Writes
-    suspend fun sendCore(address: String, amount: Dash, emptyWallet: Boolean, session: WalletSession?): String
+
+    /**
+     * A Core payment of exactly [amount] to [address] through the Core send funnel, the fee on
+     * top and the change back to the wallet. Never a send-all: External Send has no drain, so
+     * the recipient can never receive more than [amount].
+     */
+    suspend fun sendCore(address: String, amount: Dash, session: WalletSession?): String
     suspend fun shieldedWithdrawToCore(walletIdHex: String, address: String, amount: Dash): SdkWriteResult<Unit>
     suspend fun shieldedTransfer(walletIdHex: String, address: String, amount: Dash): SdkWriteResult<Unit>
     suspend fun shieldedUnshield(walletIdHex: String, address: String, amount: Dash): SdkWriteResult<Unit>
@@ -737,8 +750,10 @@ internal class DashSdkExternalSendSource(
 
     override suspend fun spendableUtxoCount(): Int? = walletData.spendableUtxoCount().takeIf { it > 0 }
 
-    override suspend fun sendCore(address: String, amount: Dash, emptyWallet: Boolean, session: WalletSession?): String =
-        sendPaymentService.sendCoins(address, amount, emptyWallet = emptyWallet, session = session)
+    override fun coreMaxWouldSpendProtectedOutputs(): Boolean = sdkL1SendService.maxPaymentWouldSpendProtectedOutputs()
+
+    override suspend fun sendCore(address: String, amount: Dash, session: WalletSession?): String =
+        sendPaymentService.sendCoins(address, amount, emptyWallet = false, session = session)
 
     override suspend fun shieldedWithdrawToCore(walletIdHex: String, address: String, amount: Dash) =
         shieldedBalanceService.withdrawToCoreExternal(address, amount, walletIdHex)
@@ -1115,7 +1130,8 @@ class ExternalSendServiceImpl internal constructor(
     /**
      * - Core → Core: the SDK send's size-based fee reserve ([sendAllFeeReserveDuffs] over the
      *   spendable UTXO count; the flat [SEND_ALL_FEE_RESERVE_DUFFS] when unknown), an upper
-     *   bound the real (smaller) fee never exceeds. A Max (drain) takes it OUT of the amount;
+     *   bound the real (smaller) fee never exceeds, with or without a change output. A Max
+     *   takes it OUT of the amount (the recipient receives `amount − reserve`, [sendCoreToCore]);
      *   any other send pays it on top.
      * - Core → Shielded: the shield pool fee ([shieldPoolFeeDuffs]), paid ON TOP of the
      *   amount ([send] locks `amount + pool fee`, the recipient receives `amount`); the L1
@@ -1166,10 +1182,10 @@ class ExternalSendServiceImpl internal constructor(
         }
 
     /**
-     * - Core → Core: the SDK's max-sendable L1 figure, GROSS of the drain fee (the drain
-     *   delivers it minus the fee — the Basic send's `sendAllBalance` semantics). Null (Max
-     *   unavailable) unless it exceeds the fee reserve [estimateFee] shows, so the confirmed
-     *   recipient amount (amount − fee) is always positive.
+     * - Core → Core: the SDK's max-sendable L1 figure, GROSS of the fee: the send pays the
+     *   recipient exactly that minus the fee reserve [estimateFee] shows ([sendCoreToCore]).
+     *   Null (Max unavailable) unless it exceeds that reserve, so the confirmed recipient
+     *   amount (amount − fee) is always positive.
      * - Core → Shielded: [coreToShieldedMaxDuffs] — from the asset-lock-eligible balance,
      *   less the L1 fee reserve and the shield pool fee.
      * - Core → Platform: [coreToPlatformMaxDuffsOrNull] — the same eligible balance less the
@@ -1258,9 +1274,9 @@ class ExternalSendServiceImpl internal constructor(
     private suspend fun coreSendFeeReserveDuffs(): Long = sendAllFeeReserveDuffs(source.spendableUtxoCount())
 
     /**
-     * The Core → Core Max (gross, drained): the pooled max sendable, null when unknown or not
-     * above the fee reserve (Max unavailable — the drain would deliver nothing). Throws when a
-     * read fails.
+     * The Core → Core Max (gross of the fee): the pooled max sendable, null when unknown or not
+     * above the fee reserve (Max unavailable — the recipient would receive nothing). Throws
+     * when a read fails.
      */
     private suspend fun coreToCoreMaxDuffs(): Long? {
         val pooled = source.observeCoreMaxSendableDuffs().first() ?: return null
@@ -1300,7 +1316,8 @@ class ExternalSendServiceImpl internal constructor(
         destination: SendDestination,
         amount: Dash,
         isMax: Boolean,
-        expectedWalletIdHex: String?
+        expectedWalletIdHex: String?,
+        coreMaxFee: Dash?
     ): ExternalSendResult {
         // (1) Captured before anything can suspend.
         val coreSession = if (source == SendBalance.CORE && destination is SendDestination.Core) {
@@ -1315,7 +1332,7 @@ class ExternalSendServiceImpl internal constructor(
         }
         return try {
             withContext(ioDispatcher) {
-                sendInner(source, destination, amount, isMax, coreSession, expectedWalletIdHex)
+                sendInner(source, destination, amount, isMax, coreSession, expectedWalletIdHex, coreMaxFee)
             }
         } catch (e: CancellationException) {
             throw e
@@ -1335,7 +1352,8 @@ class ExternalSendServiceImpl internal constructor(
         amount: Dash,
         isMax: Boolean,
         coreSession: WalletSession?,
-        expectedWalletIdHex: String?
+        expectedWalletIdHex: String?,
+        coreMaxFee: Dash?
     ): ExternalSendResult {
         val pair = "$source → ${kindOf(destination)}"
         if (!amount.isPositive) return notSent(pair, NotSentReason.GENERIC, "non-positive amount")
@@ -1414,7 +1432,8 @@ class ExternalSendServiceImpl internal constructor(
 
         // (5)+(6) The one write.
         return when (source) {
-            SendBalance.CORE -> sendFromCore(pair, walletIdHex, destination, amount, amountCredits, isMax, coreSession)
+            SendBalance.CORE ->
+                sendFromCore(pair, walletIdHex, destination, amount, amountCredits, isMax, coreSession, coreMaxFee)
             SendBalance.SHIELDED -> sendFromShielded(pair, walletIdHex, destination, amount, isMax)
             SendBalance.PLATFORM ->
                 sendFromPlatform(pair, walletIdHex, destination, amount, amountCredits, platformTopUpOfManaged)
@@ -1436,10 +1455,12 @@ class ExternalSendServiceImpl internal constructor(
         amount: Dash,
         amountCredits: Long,
         isMax: Boolean,
-        coreSession: WalletSession?
+        coreSession: WalletSession?,
+        coreMaxFee: Dash?
     ): ExternalSendResult {
         return when (destination) {
-            is SendDestination.Core -> sendCoreToCore(pair, walletIdHex, destination, amount, isMax, coreSession)
+            is SendDestination.Core ->
+                sendCoreToCore(pair, walletIdHex, destination, amount, isMax, coreSession, coreMaxFee)
             is SendDestination.Shielded -> sendCoreToShielded(pair, walletIdHex, destination, amount)
             is SendDestination.Identity -> {
                 // The top-up marks no submission point of its own: from its start a wipe that
@@ -1854,13 +1875,25 @@ class ExternalSendServiceImpl internal constructor(
     }
 
     /**
-     * A Max is the SDK drain (`emptyWallet`), whose amount is display-only: it spends
-     * whatever is spendable when the SDK builds it, the same as Basic Send's send-all. The
-     * check below is a best-effort guard, not a hard bound: the drain is only started while
-     * the SDK's max-sendable figure still equals the [amount] the user confirmed (anything
-     * else, or unreadable, is NotSent with nothing spent), but funds that arrive or leave
-     * between that check and the SDK's build are still drained. A hard cap would need an SDK
-     * capped-drain API.
+     * Every Core → Core send, a Max included, is an ordinary payment of a fixed amount
+     * ([ExternalSendSource.sendCore]): the recipient output is exactly that amount, the fee is
+     * on top and the change returns to the wallet. There is no drain, so the recipient never
+     * receives more than the confirm sheet showed.
+     *
+     * A Max confirms the gross max sendable ([amount], [coreToCoreMaxDuffs]) and the confirm
+     * sheet shows the recipient receiving `amount − fee` ([ExternalSendConfirm.recipientAmount]),
+     * the fee being the reserve [estimateFee] gave it ([coreMaxFee]). Exactly that recipient
+     * figure is paid. The reserve is an upper bound of the real fee (sized for every spendable
+     * input, plus a margin), so while the balance is unchanged the payment funds; the unused
+     * part of the reserve comes back as change, or goes to the fee when it would be dust. Funds
+     * that arrive after the checks below come back as change; funds that leave make the build
+     * short, which the funnel refuses before broadcast (NotSent).
+     *
+     * Before that, a Max is refused with nothing spent when [coreMaxFee] is missing or does not
+     * leave a positive recipient amount (the sheet showed no recipient figure), when the SDK's
+     * max-sendable figure no longer equals [amount] (BALANCE_CHANGED), and while the wallet
+     * holds app-locked (CrowdNode) outputs, which a payment of nearly the whole balance would
+     * spend.
      */
     private suspend fun sendCoreToCore(
         pair: String,
@@ -1868,26 +1901,37 @@ class ExternalSendServiceImpl internal constructor(
         destination: SendDestination.Core,
         amount: Dash,
         isMax: Boolean,
-        coreSession: WalletSession?
+        coreSession: WalletSession?,
+        coreMaxFee: Dash?
     ): ExternalSendResult {
-        if (isMax) {
+        val payment = if (isMax) {
+            val fee = coreMaxFee?.takeIf { it.isPositive && it.duffs < amount.duffs }
+                ?: return notSent(pair, NotSentReason.GENERIC, "no confirmed fee for the Max")
             val maxNow = try {
                 this.source.observeCoreMaxSendableDuffs().first()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                log.warn("external send {}: max sendable unreadable before the drain; not sent ({})", pair, safeErrorSummary(e))
+                log.warn("external send {}: max sendable unreadable before the send; not sent ({})", pair, safeErrorSummary(e))
                 return ExternalSendResult.NotSent(NotSentReason.GENERIC)
             }
             if (maxNow != amount.duffs) {
                 return notSent(pair, NotSentReason.BALANCE_CHANGED, "the balance changed since the Max was confirmed")
             }
+            val protected = readOrNull("app-locked outputs") { this.source.coreMaxWouldSpendProtectedOutputs() }
+                ?: return notSent(pair, NotSentReason.GENERIC, "app-locked output check unreadable")
+            if (protected) {
+                return notSent(pair, NotSentReason.GENERIC, "the wallet holds app-locked outputs a Max would spend")
+            }
+            amount - fee
+        } else {
+            amount
         }
         // Not under [submitUnderWipeBarrier]: the Core send funnel takes the wipe barrier itself
         // around its broadcast (SendCoinsTaskRunner), and [coreSession] pins it to this wallet.
         if (!stillBound(pair, walletIdHex)) return ExternalSendResult.NotSent(NotSentReason.GENERIC)
         return try {
-            val txId = this.source.sendCore(destination.address, amount, emptyWallet = isMax, session = coreSession)
+            val txId = this.source.sendCore(destination.address, payment, session = coreSession)
             log.info("external send {}: sent", pair)
             ExternalSendResult.Sent(txId)
         } catch (e: CancellationException) {

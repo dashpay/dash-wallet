@@ -103,7 +103,12 @@ class ExternalSendViewModelTest {
         override fun observeHasIdentity(): Flow<Boolean?> = hasIdentity
         override suspend fun isOwnIdentity(identityIdBase58: String): Boolean? = ownIdentity
         override suspend fun resolveIdentity(identityIdBase58: String): IdentityResolution = resolution
-        override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance) = fee
+        /** When set, [estimateFee] suspends on it (a slow fee read). */
+        var feeGate: CompletableDeferred<Unit>? = null
+        override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance): FeeEstimate? {
+            feeGate?.await()
+            return fee
+        }
         override suspend fun maxSendable(source: SendBalance, destinationKind: SendBalance): Dash? {
             maxGates[source]?.await()
             return max[source]
@@ -113,9 +118,10 @@ class ExternalSendViewModelTest {
             destination: SendDestination,
             amount: Dash,
             isMax: Boolean,
-            expectedWalletIdHex: String?
+            expectedWalletIdHex: String?,
+            coreMaxFee: Dash?
         ): ExternalSendResult {
-            sends += ExternalSendRequest(source, destination, amount, isMax, expectedWalletIdHex)
+            sends += ExternalSendRequest(source, destination, amount, isMax, expectedWalletIdHex, coreMaxFee)
             return sendGate?.await() ?: sendResult
         }
 
@@ -528,13 +534,22 @@ class ExternalSendViewModelTest {
         viewModel.onAmountContinue()
 
         val confirm = requireNotNull(viewModel.uiState.value.confirm)
+        // A Core → Core Max carries the fee the sheet took out of it: the recipient is paid
+        // exactly amount − fee.
         assertEquals(
-            ExternalSendRequest(SendBalance.CORE, SendDestination.Core(coreAddress), twoDash, isMax = true, WALLET_A),
+            ExternalSendRequest(
+                SendBalance.CORE,
+                SendDestination.Core(coreAddress),
+                twoDash,
+                isMax = true,
+                WALLET_A,
+                coreMaxFee = Dash(1_000)
+            ),
             confirm.request
         )
         assertEquals(service.fee, confirm.fee)
         assertFalse(confirm.feeLoading)
-        // A Core Max is the drain: the fee comes out of the amount (Basic's sendAllBalance).
+        // A Core Max: the fee comes out of the amount.
         assertTrue(confirm.feeIncluded)
         assertEquals(twoDash - Dash(1_000), confirm.recipientAmount)
         assertEquals(twoDash, confirm.total)
@@ -542,19 +557,55 @@ class ExternalSendViewModelTest {
     }
 
     @Test
-    fun aCoreMaxDrain_withTheFeeUnknown_hasNoRecipientAmount() {
-        val drain = ExternalSendConfirm(
+    fun aCoreMax_sendsTheFeeTheSheetShowed_andAConfirmBeforeItArrived_isRefused() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = twoDash
+        service.fee = FeeEstimate(Dash(1_000), exact = false)
+        val feeGate = CompletableDeferred<Unit>()
+        service.feeGate = feeGate
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onMaxClick()
+        viewModel.onAmountContinue()
+
+        // Confirmed while the fee (and so the recipient amount) was still loading.
+        val early = requireNotNull(viewModel.confirmedRequest())
+        assertNull(early.coreMaxFee)
+        feeGate.complete(Unit)
+        assertFalse(viewModel.submit(early))
+        assertTrue(service.sends.isEmpty())
+
+        val confirmed = requireNotNull(viewModel.confirmedRequest())
+        assertEquals(Dash(1_000), confirmed.coreMaxFee)
+        assertTrue(viewModel.submit(confirmed))
+        assertEquals(Dash(1_000), service.sends.single().coreMaxFee)
+    }
+
+    @Test
+    fun aNonMaxOrNonCoreSend_carriesNoCoreMaxFee() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.fee = FeeEstimate(Dash(1_000), exact = false)
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.type("1")
+        viewModel.onAmountContinue()
+        assertNull(requireNotNull(viewModel.confirmedRequest()).coreMaxFee)
+    }
+
+    @Test
+    fun aCoreMax_withTheFeeUnknown_hasNoRecipientAmount() {
+        val coreMax = ExternalSendConfirm(
             ExternalSendRequest(SendBalance.CORE, SendDestination.Core(coreAddress), twoDash, isMax = true, WALLET_A),
             fee = null,
             feeLoading = true
         )
-        assertTrue(drain.feeIncluded)
+        assertTrue(coreMax.feeIncluded)
         // Not the gross amount: that would overstate what the recipient receives.
-        assertNull(drain.recipientAmount)
-        assertNull(drain.copy(feeLoading = false).recipientAmount)
-        // The total of a drain is the confirmed amount itself, fee or not.
-        assertEquals(twoDash, drain.total)
-        assertEquals(twoDash - Dash(1_000), drain.copy(fee = FeeEstimate(Dash(1_000), exact = true), feeLoading = false).recipientAmount)
+        assertNull(coreMax.recipientAmount)
+        assertNull(coreMax.copy(feeLoading = false).recipientAmount)
+        // The total of a Core Max is the confirmed amount itself, fee or not.
+        assertEquals(twoDash, coreMax.total)
+        assertEquals(twoDash - Dash(1_000), coreMax.copy(fee = FeeEstimate(Dash(1_000), exact = true), feeLoading = false).recipientAmount)
     }
 
     @Test
@@ -906,7 +957,7 @@ class ExternalSendViewModelTest {
         assertEquals(oneDash, confirm.recipientAmount)
         assertEquals(oneDash + Dash(1_000), confirm.total)
 
-        // A Max to a Shielded address is not a drain: the pool fee is paid on top.
+        // A Max to a Shielded address pays the pool fee on top.
         val shieldMax = ExternalSendConfirm(
             ExternalSendRequest(SendBalance.CORE, SendDestination.Shielded(shieldedAddress), oneDash, true, WALLET_A),
             FeeEstimate(Dash(52_001), exact = false),

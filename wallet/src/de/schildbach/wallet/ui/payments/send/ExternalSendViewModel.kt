@@ -100,8 +100,10 @@ data class ExternalSendConfirm(
     val feeLoading: Boolean = true
 ) {
     /**
-     * A Core → Core Max is the SDK drain: the fee comes OUT of [ExternalSendRequest.amount]
-     * (the Basic send's `sendAllBalance` semantics: delivered = amount − fee, total = amount).
+     * A Core → Core Max: the fee comes OUT of [ExternalSendRequest.amount] (delivered =
+     * amount − fee, total = amount). The send pays the recipient exactly that delivered figure
+     * ([ExternalSendRequest.coreMaxFee]); the fee is a reserve, and its unused part returns to
+     * the wallet as change (or goes to the fee when it would be dust).
      */
     val feeIncluded: Boolean
         get() = request.isMax && request.source == SendBalance.CORE && request.destination is SendDestination.Core
@@ -115,9 +117,9 @@ data class ExternalSendConfirm(
         get() = request.isMax && request.source == SendBalance.SHIELDED && request.destination is SendDestination.Core
 
     /**
-     * What the recipient receives: the amount; for a drain the amount minus the fee (null while
-     * the fee is loading or unknown: the gross amount would overstate it); for a Shielded → Core
-     * Max the amount minus the Core fee.
+     * What the recipient receives: the amount; for a Core → Core Max the amount minus the fee
+     * (null while the fee is loading or unknown: the gross amount would overstate it); for a
+     * Shielded → Core Max the amount minus the Core fee.
      */
     val recipientAmount: Dash?
         get() = when {
@@ -128,7 +130,7 @@ data class ExternalSendConfirm(
 
     /**
      * What leaves the balance: what the recipient receives plus the fee (null while the fee is
-     * unknown), or for a drain the amount.
+     * unknown), or for a Core → Core Max the amount (at most: the fee is a reserve).
      */
     val total: Dash?
         get() = if (feeIncluded) request.amount else recipientAmount?.let { amount -> fee?.let { amount + it.fee } }
@@ -737,7 +739,11 @@ class ExternalSendViewModel internal constructor(
             _uiState.update { state ->
                 val confirm = state.confirm
                 if (confirm?.request == request) {
-                    state.copy(confirm = confirm.copy(fee = fee, feeLoading = false))
+                    // A Core → Core Max pays the recipient the amount minus exactly this fee, so
+                    // the request carries it; a Confirm captured before it arrived no longer
+                    // matches the sheet and is refused ([submit]).
+                    val confirmed = if (confirm.feeIncluded) request.copy(coreMaxFee = fee?.fee) else request
+                    state.copy(confirm = confirm.copy(request = confirmed, fee = fee, feeLoading = false))
                 } else {
                     state
                 }

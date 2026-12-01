@@ -2048,6 +2048,15 @@ class SdkL1SendService internal constructor(
         seamOutputLockRegistry.outputsAppLocked("SDK $operation", hasAppLockedSpendableOutputs)
 
     /**
+     * [hasProtectedOutputs] for a caller that pays (nearly) the whole pooled balance as an
+     * ORDINARY fixed-amount send rather than through [sendToAddress]'s drain, which checks it
+     * itself: External Send's Core → Core Max. Like the Maya max deposit, such a payment all but
+     * sweeps the wallet, so it would spend the same protected outputs. Fail closed; blocking
+     * (reads the held dashj wallet), so call it off the main thread.
+     */
+    fun maxPaymentWouldSpendProtectedOutputs(): Boolean = hasProtectedOutputs("l1MaxPayment")
+
+    /**
      * The largest amount a MAYACHAIN deposit can pay a vault right now:
      * spendable balance MINUS a fee reserve ([mayaMaxFeeReserveDuffs]).
      *
