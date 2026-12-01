@@ -143,7 +143,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 // if we are pulling from platform, then update the tx object
                 exchangeRate = org.bitcoinj.utils.ExchangeRate(Fiat.parseFiat(code, rate))
             } else if (exchangeRate != null) {
-                rate = exchangeRate?.fiat?.let { MonetaryFormat.FIAT.noCode().format(it.toNeutralFiat()).toString() }
+                rate = exchangeRate?.fiat?.let { storedRateString(it) }
                 code = exchangeRate?.fiat?.currencyCode
                 hasChanges = true
             }
@@ -616,12 +616,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
             log.info("sync transaction metadata exists: ${tx.txId}")
             val exchangeRate = tx.exchangeRate
             // sync exchange rates
-            if (metadata.rate != null && tx.exchangeRate == null) {
+            val storedRate = metadata.rate
+            if (storedRate != null && tx.exchangeRate == null) {
                 try {
                     tx.exchangeRate = org.bitcoinj.utils.ExchangeRate(
                         Fiat.parseFiat(
                             metadata.currencyCode,
-                            metadata.rate
+                            // An older writer stored the smallest-unit digits.
+                            decimalRateString(storedRate)
                         )
                     )
                     // The whole point of publishing a rate is that it survives a
@@ -642,15 +644,19 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 // ambiguous between "already had one" and "nothing stored".
                 log.info("metadata rate SKIPPED for tx {} — transaction already has one", tx.txId)
             } else if (metadata.rate == null && exchangeRate != null) {
+                // The decimal form, like every other writer of this column. This path
+                // used to store the fiat value in its smallest unit ("2815000000" for
+                // 28.15), which reads back as a rate of billions, and published it.
+                val rate = storedRateString(exchangeRate.fiat)
                 transactionMetadataDao.updateExchangeRate(
                     tx.txId.toTxId(),
                     exchangeRate.fiat.currencyCode,
-                    exchangeRate.fiat.value.toString()
+                    rate
                 )
                 transactionMetadataChangeCacheDao.insertExchangeRate(
                     tx.txId.toTxId(),
                     exchangeRate.fiat.currencyCode,
-                    exchangeRate.fiat.value.toString()
+                    rate
                 )
             }
 
@@ -963,3 +969,32 @@ class WalletTransactionMetadataProvider @Inject constructor(
         iconBitmapDao.clear()
     }
 }
+
+/**
+ * The text a transaction's exchange rate is stored as in `transaction_metadata`:
+ * the fiat amount per DASH as a decimal ("28.15"), always with a decimal point,
+ * never the smallest-unit integer. Single-sourced so the writers of that column
+ * cannot disagree on its unit. All eight decimals a fiat amount holds are kept
+ * (the display format rounds to four), trimmed to at least two: "28.00",
+ * "0.00031245". Pure.
+ */
+internal fun storedRateString(fiat: Fiat): String =
+    java.math.BigDecimal.valueOf(fiat.value, Fiat.SMALLEST_UNIT_EXPONENT).stripTrailingZeros().let {
+        if (it.scale() < 2) it.setScale(2) else it
+    }.toPlainString()
+
+/**
+ * A stored rate string as the decimal it means. An older writer stored the fiat
+ * value in its smallest unit, digits only ("2815000000" for 28.15, eight
+ * decimals); every other writer stores a decimal with a point. Publishing the
+ * digits-only form as a number would publish a rate of billions per DASH, so it
+ * is converted here; any other string is returned as it is. Pure.
+ */
+internal fun decimalRateString(rate: String): String =
+    if (rate.isNotEmpty() && rate.all { it in '0'..'9' }) {
+        java.math.BigDecimal(rate).movePointLeft(8).stripTrailingZeros().let {
+            if (it.scale() < 1) it.setScale(1) else it
+        }.toPlainString()
+    } else {
+        rate
+    }

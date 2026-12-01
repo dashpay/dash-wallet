@@ -72,6 +72,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.core.Transaction
 import org.bitcoinj.wallet.WalletEx
@@ -164,6 +165,9 @@ class TxDisplayCacheService @Inject constructor(
     private val _currentFilter = MutableStateFlow(TxFilterType.ALL)
 
     @Volatile private var metadata: Map<TxId, PresentableTxMetadata> = mapOf()
+
+    /** The mixing-group count at the last full [reconcileGroupMemos]; -1 = none yet this process. */
+    @Volatile private var groupMemosReconciledForGroupCount = -1
     @Volatile private var contacts: Map<String, DashPayProfile> = mapOf()
     @Volatile private var contactsByTxId: Map<String, DashPayProfile> = mapOf()
     /**
@@ -374,12 +378,15 @@ class TxDisplayCacheService @Inject constructor(
                 // swap-orders table by txid and needs no dashj wrapper, so it must not be
                 // gated on either the changedIds diff below or on the wrapper being
                 // resolvable (see reconcileSwapRows).
-                reconcileSwapRows(newMetadata)
+                reconcileSafely("swap rows") { reconcileSwapRows() }
+                // Gift-card rows and mixing-group memos the same way, for the same reason.
+                reconcileSafely("gift card rows") { reconcileGiftCardRows() }
 
                 val changedIds = buildSet<String> {
                     newMetadata.forEach { (id, meta) -> if (meta != oldMetadata[id]) add(id.toString()) }
                     oldMetadata.forEach { (id, _) -> if (id !in newMetadata) add(id.toString()) }
                 }
+                reconcileSafely("group memos") { reconcileGroupMemos(changedIds) }
 
                 if (changedIds.isEmpty()) {
                     // PresentableTxMetadata.equals ignores the decoded icon bitmap, so a
@@ -391,11 +398,18 @@ class TxDisplayCacheService @Inject constructor(
                     return@onEach
                 }
 
-                val inMemoryWrappers = wrappedTransactionList.filter { wrapper ->
-                    wrapper.transactions.keys.any { it in changedIds }
+                // After the cutover dashj writes no rows ([dashjMayWriteDisplayRows]):
+                // every changed row is decorated from the metadata directly, below.
+                val dashjWritesRows = dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())
+                val inMemoryWrappers = if (!dashjWritesRows) {
+                    emptyList()
+                } else {
+                    wrappedTransactionList.filter { wrapper ->
+                        wrapper.transactions.keys.any { it in changedIds }
+                    }
                 }
                 val inMemoryTxIds = inMemoryWrappers.flatMap { it.transactions.keys }.toSet()
-                val missingTxIds = changedIds.filter { it !in inMemoryTxIds }
+                val missingTxIds = if (dashjWritesRows) changedIds.filter { it !in inMemoryTxIds } else emptyList()
                 val lazyWrappers = if (missingTxIds.isNotEmpty()) {
                     val cacheEntries = txGroupCacheDao.getGroupsForTxIds(missingTxIds)
                     val loadedById = HashMap<String, TransactionWrapper>()
@@ -406,6 +420,9 @@ class TxDisplayCacheService @Inject constructor(
                     }.distinctBy { it.id }
                 } else emptyList()
                 val affectedWrappers = (inMemoryWrappers + lazyWrappers).distinctBy { it.id }
+                // Whether the rebuild below wrote its rows: it does not when the
+                // cutover committed between the check above and its locked recheck.
+                var dashjRebuildWrote = false
                 if (affectedWrappers.isNotEmpty()) {
                     val newEntries = affectedWrappers.map { wrapper ->
                         val txId = wrapper.transactions.keys.firstOrNull { it in changedIds }
@@ -425,86 +442,94 @@ class TxDisplayCacheService @Inject constructor(
                             newMetadata[TxId.wrap(txId)]?.customIconId?.toString()
                         )
                     }
-                    val rowIds = newEntries.map { it.rowId }
-                    val existingByRowId = txDisplayCacheDao.getEntriesByIds(rowIds).associateBy { it.rowId }
-                    val entries = newEntries.map { entry ->
-                        val existing = existingByRowId[entry.rowId] ?: return@map entry
-                        var result = entry
-                        if (existing.service != null && result.service == null) {
-                            result = result.copy(
-                                service      = existing.service,
-                                iconType     = existing.iconType,
-                                iconBgType   = existing.iconBgType,
-                                customIconId = result.customIconId ?: existing.customIconId
-                            )
+                    // Ownership is checked again, and the rows read, merged and written,
+                    // under the row-write lock: the check above was made before this
+                    // rebuild suspended, the cutover can commit meanwhile, and a whole
+                    // row written after that would undo what the SDK pass wrote.
+                    displayCacheRefreshBus.rowWrites.withLock {
+                        if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return@withLock
+                        val rowIds = newEntries.map { it.rowId }
+                        val existingByRowId = txDisplayCacheDao.getEntriesByIds(rowIds).associateBy { it.rowId }
+                        val entries = newEntries.map { entry ->
+                            val existing = existingByRowId[entry.rowId] ?: return@map entry
+                            var result = entry
+                            if (existing.service != null && result.service == null) {
+                                result = result.copy(
+                                    service      = existing.service,
+                                    iconType     = existing.iconType,
+                                    iconBgType   = existing.iconBgType,
+                                    customIconId = result.customIconId ?: existing.customIconId
+                                )
+                            }
+                            // Post-cutover preserve-guard: this rebuild comes from the
+                            // dashj wrapper, which for an SDK-only tx reports value=0 /
+                            // rate=null. A memo/tax edit must NOT clobber a value/rate
+                            // that CutoverUiDataService already re-stamped onto the row,
+                            // so keep the existing non-degenerate value/rate (mirrors the
+                            // service-preservation guard above).
+                            if (result.valueSatoshis == 0L && existing.valueSatoshis != 0L) {
+                                result = result.copy(valueSatoshis = existing.valueSatoshis)
+                            }
+                            if (result.exchangeRateFiatCode == null &&
+                                result.exchangeRateFiatValue == null &&
+                                existing.exchangeRateFiatCode != null
+                            ) {
+                                result = result.copy(
+                                    exchangeRateFiatCode  = existing.exchangeRateFiatCode,
+                                    exchangeRateFiatValue = existing.exchangeRateFiatValue
+                                )
+                            }
+                            // Post-cutover preserve-guard (direction/amount/status/icon): an
+                            // SDK-stamped row carries the engine + contact correction that the dashj
+                            // wrapper cannot reproduce — an SDK contact send surfaces only its +change,
+                            // so this rebuild would revert the row to a "Received" misread (wrong icon,
+                            // title, direction and status). A memo/tax-category edit must never change a
+                            // tx's direction/amount/status, so when the existing row was SDK-stamped
+                            // (it carries a contact identity, or the dashj rebuild degenerated to
+                            // value 0 while the cached row holds a real value) preserve its
+                            // value/icon/title/status/filter bucket across the rebuild. For a
+                            // pre-cutover contact tx the existing row was built from the same dashj
+                            // computation, so this copy is a no-op — behavior is byte-for-byte unchanged.
+                            // This path only runs before the cutover
+                            // ([dashjMayWriteDisplayRows]); after it dashj writes no rows.
+                            val existingIsSdkStamped = existing.contactUserId != null ||
+                                (entry.valueSatoshis == 0L && existing.valueSatoshis != 0L)
+                            if (existingIsSdkStamped) {
+                                // The swap decoration (convert icon, "Conversion"/
+                                // "Converted" title, swapStatus) is METADATA-authoritative
+                                // — this very path runs BECAUSE the swap-orders table
+                                // changed — so it must pass the freeze or the home row
+                                // stays "Sent"/"Conversion" until a manual cache wipe
+                                // (2026-08-05 Maya field test). Value, exchange rate and
+                                // the filter bucket stay frozen: the dashj rebuild still
+                                // cannot be trusted for those, swap or not.
+                                val swapDecorated = entry.swapStatus != null
+                                result = result.copy(
+                                    valueSatoshis = existing.valueSatoshis,
+                                    iconType      = if (swapDecorated) entry.iconType else existing.iconType,
+                                    iconBgType    = if (swapDecorated) entry.iconBgType else existing.iconBgType,
+                                    title         = if (swapDecorated) entry.title else existing.title,
+                                    statusText    = if (swapDecorated) entry.statusText else existing.statusText,
+                                    filterFlags   = existing.filterFlags
+                                )
+                            }
+                            result
                         }
-                        // Post-cutover preserve-guard: this rebuild comes from the
-                        // dashj wrapper, which for an SDK-only tx reports value=0 /
-                        // rate=null. A memo/tax edit must NOT clobber a value/rate
-                        // that CutoverUiDataService already re-stamped onto the row,
-                        // so keep the existing non-degenerate value/rate (mirrors the
-                        // service-preservation guard above).
-                        if (result.valueSatoshis == 0L && existing.valueSatoshis != 0L) {
-                            result = result.copy(valueSatoshis = existing.valueSatoshis)
-                        }
-                        if (result.exchangeRateFiatCode == null &&
-                            result.exchangeRateFiatValue == null &&
-                            existing.exchangeRateFiatCode != null
-                        ) {
-                            result = result.copy(
-                                exchangeRateFiatCode  = existing.exchangeRateFiatCode,
-                                exchangeRateFiatValue = existing.exchangeRateFiatValue
-                            )
-                        }
-                        // Post-cutover preserve-guard (direction/amount/status/icon): an
-                        // SDK-stamped row carries the engine + contact correction that the dashj
-                        // wrapper cannot reproduce — an SDK contact send surfaces only its +change,
-                        // so this rebuild would revert the row to a "Received" misread (wrong icon,
-                        // title, direction and status). A memo/tax-category edit must never change a
-                        // tx's direction/amount/status, so when the existing row was SDK-stamped
-                        // (it carries a contact identity, or the dashj rebuild degenerated to
-                        // value 0 while the cached row holds a real value) preserve its
-                        // value/icon/title/status/filter bucket across the rebuild. For a
-                        // pre-cutover contact tx the existing row was built from the same dashj
-                        // computation, so this copy is a no-op — behavior is byte-for-byte unchanged.
-                        // The SDK-authority register covers NON-contact rows (a plain
-                        // SDK-authored send has no contact identity and its dashj
-                        // rebuild is not always degenerate), closing the hole that let
-                        // a memo/tax edit revert a corrected plain send.
-                        val existingIsSdkStamped = existing.contactUserId != null ||
-                            displayCacheRefreshBus.isSdkAuthoritative(entry.rowId) ||
-                            (entry.valueSatoshis == 0L && existing.valueSatoshis != 0L)
-                        if (existingIsSdkStamped) {
-                            // The swap decoration (convert icon, "Conversion"/
-                            // "Converted" title, swapStatus) is METADATA-authoritative
-                            // — this very path runs BECAUSE the swap-orders table
-                            // changed — so it must pass the freeze or the home row
-                            // stays "Sent"/"Conversion" until a manual cache wipe
-                            // (2026-08-05 Maya field test). Value, exchange rate and
-                            // the filter bucket stay frozen: the dashj rebuild still
-                            // cannot be trusted for those, swap or not.
-                            val swapDecorated = entry.swapStatus != null
-                            result = result.copy(
-                                valueSatoshis = existing.valueSatoshis,
-                                iconType      = if (swapDecorated) entry.iconType else existing.iconType,
-                                iconBgType    = if (swapDecorated) entry.iconBgType else existing.iconBgType,
-                                title         = if (swapDecorated) entry.title else existing.title,
-                                statusText    = if (swapDecorated) entry.statusText else existing.statusText,
-                                filterFlags   = existing.filterFlags
-                            )
-                        }
-                        result
+                        txDisplayCacheDao.insertAll(entries)
+                        dashjRebuildWrote = true
                     }
-                    txDisplayCacheDao.insertAll(entries)
                 }
 
-                // Changed txids with NO resolvable wrapper: on a restored post-cutover
-                // device the affected rows are SDK-planned "fallback" metadata rows the
-                // held dashj wallet cannot render, so the rebuild above never reaches
-                // them — decorate the display-cache row directly by txid instead
-                // (memo/service/custom icon only; see [planMetadataRowDecorations]).
+                // Changed txids the rebuild above did not reach: after the cutover all
+                // of them, since dashj writes no rows then. Decorate the display-cache
+                // row directly by txid instead (memo/service/custom icon only; see
+                // [planMetadataRowDecorations]). A rebuild that was prepared and then
+                // skipped at its locked recheck reached none of its rows either, so
+                // they are decorated here: this emission is not delivered again.
                 val wrappedTxIds = affectedWrappers.flatMapTo(mutableSetOf()) { it.transactions.keys }
-                val wrapperlessIds = changedIds.filterNot { it in wrappedTxIds }
+                val rebuildSkipped = affectedWrappers.isNotEmpty() && !dashjRebuildWrote
+                val wrapperlessIds =
+                    metadataDecorationTxIds(changedIds, wrappedTxIds, dashjWritesRows && !rebuildSkipped)
                 if (wrapperlessIds.isNotEmpty()) {
                     val existingRows = HashMap<String, TxDisplayCacheEntry>(wrapperlessIds.size)
                     for (chunk in wrapperlessIds.chunked(500)) {
@@ -515,7 +540,20 @@ class TxDisplayCacheService @Inject constructor(
                         existingRows
                     )
                     if (decorated.isNotEmpty()) {
-                        txDisplayCacheDao.insertAll(decorated)
+                        // Targeted updates: the rows read above only select what to
+                        // decorate, so an SDK correction or a wallet wipe in between is
+                        // never overwritten by that snapshot.
+                        displayCacheRefreshBus.rowWrites.withLock {
+                            for (row in decorated) {
+                                // The service and icon the metadata carries, or null:
+                                // the update keeps the row's CURRENT value for a null,
+                                // not the one this pass read before the lock.
+                                val meta = newMetadata[TxId.wrap(row.rowId)]
+                                txDisplayCacheDao.updateMetadataDecoration(
+                                    row.rowId, row.comment, meta?.service, meta?.customIconId?.toString()
+                                )
+                            }
+                        }
                         _currentPagingSource.value?.invalidate()
                         log.info(
                             "metadata re-decorated {} wrapperless row(s): {}",
@@ -583,8 +621,6 @@ class TxDisplayCacheService @Inject constructor(
                 wrappedTransactionList = emptyList()
                 contactsByTxId = mapOf()
                 _cachedRows.value = emptyList()
-                txDisplayCacheDao.deleteAll()
-                txGroupCacheDao.deleteAll()
                 walletData.wallet?.let { wallet ->
                     coinJoinWrapperFactory = CoinJoinTxWrapperFactory(walletData.networkParameters, wallet as WalletEx)
                 }
@@ -631,7 +667,11 @@ class TxDisplayCacheService @Inject constructor(
                 // just inserted or re-stamped may have lost (or never had) its swap
                 // decoration. Re-derive it from the swap orders before refreshing the
                 // readers, so the list never settles on a plain "Sending" row for a swap.
-                reconcileSwapRows(metadata)
+                reconcileSafely("swap rows") { reconcileSwapRows() }
+                // Nor of gift cards: a purchase it inserted is a plain send until now.
+                reconcileSafely("gift card rows") { reconcileGiftCardRows() }
+                // Nor of memos: a mixing group it just created has none.
+                reconcileSafely("group memos") { reconcileGroupMemos(changedTxIds = null) }
                 _currentPagingSource.value?.invalidate()
             }
             .catch { e -> log.error("display cache refresh bus flow error", e) }
@@ -753,8 +793,16 @@ class TxDisplayCacheService @Inject constructor(
                 // Latch only a check that measured something: an unavailable SDK
                 // count is retried on the next trigger.
                 if (runPostCutoverCheck && sdkRecordCount != null) {
-                    runCatching { dashPayConfig.set(DashPayConfig.POST_CUTOVER_COMPLETENESS_CHECKED, true) }
-                        .onFailure { log.warn("could not latch the post-cutover completeness check", it) }
+                    // Under the row-write lock: the seed rereads this latch inside the
+                    // same lock, so a seed chosen before it cannot commit after it.
+                    runCatching {
+                        displayCacheRefreshBus.rowWrites.withLock {
+                            dashPayConfig.set(DashPayConfig.POST_CUTOVER_COMPLETENESS_CHECKED, true)
+                        }
+                    }.onFailure {
+                        if (it is CancellationException) throw it
+                        log.warn("could not latch the post-cutover completeness check", it)
+                    }
                 }
             } finally {
                 completenessCheckInFlight.set(false)
@@ -786,14 +834,31 @@ class TxDisplayCacheService @Inject constructor(
      * the SDK pipelines have started.
      *
      * A read failure reports COMMITTED — the direction that refuses a
-     * destructive dashj rebuild it cannot prove is safe. The refusal only
-     * bites when the dashj wallet is also empty, where a rebuild has nothing
-     * to rebuild anyway.
+     * destructive dashj rebuild, and any dashj-side row write, it cannot prove
+     * is safe.
      */
     private suspend fun cutoverCommittedOrUnknown(): Boolean = try {
-        !dashjEngineMayStart(CutoverState.fromStored(dashPayConfig.get(DashPayConfig.CUTOVER_STATE)))
+        // The error-preserving read: [DashPayConfig.get] reads an unreadable store as
+        // an absent key, which would parse as "not cut over" and let dashj write.
+        !dashjEngineMayStart(
+            CutoverState.fromStored(dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE))
+        )
     } catch (e: Exception) {
         log.warn("could not read the cutover state; treating it as committed", e)
+        true
+    }
+
+    /**
+     * Whether the one-time post-cutover completeness check has run, which is when
+     * the SDK's first full sync finished and seeding from dashj ends
+     * ([dashjRebuildMode]). An unreadable latch reads as done: no seeding.
+     */
+    private suspend fun postCutoverCheckDoneOrUnknown(): Boolean = try {
+        dashPayConfig.getPreservingErrors(DashPayConfig.POST_CUTOVER_COMPLETENESS_CHECKED) == true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("could not read the post-cutover check latch; not seeding from dashj", e)
         true
     }
 
@@ -808,28 +873,40 @@ class TxDisplayCacheService @Inject constructor(
     /**
      * Wipes both caches and rebuilds them from the dashj wallet.
      *
-     * REFUSES to run post-cutover on a held dashj wallet — see
-     * [dashjRebuildWouldEraseHistory]. Reachable from the home screen (a long
+     * REFUSES to run post-cutover, and requests an SDK reconcile instead — see
+     * [dashjMayWriteDisplayRows]. Reachable from the home screen (a long
      * press on the History title offers "refresh"), so the refusal has to be
      * structural, not a convention.
      */
     fun forceRebuildTransactionCache() {
         serviceScope.launch {
             val wallet = walletData.wallet ?: return@launch
-            val dashjTxCount = wallet.getTransactionCount(true)
-            if (dashjRebuildWouldEraseHistory(cutoverCommittedOrUnknown(), dashjTxCount)) {
-                log.error(
-                    "REFUSING to rebuild the transaction cache: the cutover is committed and the " +
-                        "dashj wallet holds 0 transactions, so rebuilding from it would wipe all " +
-                        "{} display rows / {} group rows and leave the history permanently empty " +
-                        "(the SDK owns the transactions now, and nothing re-populates a wiped " +
-                        "dashj-sourced cache)",
-                    txDisplayCacheDao.getCount(), txGroupCacheDao.getTotalTxCount()
+            // The ownership check and the wipe are one step under the row-write lock:
+            // the SDK writes under it once the cutover is committed, so a cutover that
+            // commits after the check cannot have its rows deleted here.
+            val refused = displayCacheRefreshBus.rowWrites.withLock {
+                if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
+                    true
+                } else {
+                    // Both tables in one transaction: rows cleared with their
+                    // memberships left behind would hide those transactions.
+                    txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
+                    false
+                }
+            }
+            if (refused) {
+                // The reconcile first: the counts below only feed the log line.
+                runCatching { cutoverUiDataService.get().requestFullReconcile() }
+                    .onFailure { log.warn("could not request the SDK reconcile", it) }
+                val rows = countOrUnknown { txDisplayCacheDao.getCount() }
+                val grouped = countOrUnknown { txGroupCacheDao.getTotalTxCount() }
+                log.warn(
+                    "not rebuilding the transaction cache from dashj: the cutover is committed and " +
+                        "the SDK owns the {} display rows / {} group rows; requested an SDK reconcile instead",
+                    rows, grouped
                 )
                 return@launch
             }
-            txDisplayCacheDao.deleteAll()
-            txGroupCacheDao.deleteAll()
             wrappedTransactionList = emptyList()
             _txDataSource.value = TxDataSource.Empty
             val filter = TxDirectionFilter(_currentFilter.value, wallet)
@@ -865,18 +942,19 @@ class TxDisplayCacheService @Inject constructor(
      */
     suspend fun clearDatabaseForRescan() {
         if (keptHistoryAcrossReset("rescan")) return
-        clearDatabase()
+        resetInMemoryAfterClear()
     }
 
     /**
      * The shared post-cutover guard for both rescan-driven clears: the
      * teardown's [clearDatabaseForRescan] and the dashj wallet-reset event the
      * next service start raises. Returns true when the rows were kept (a
-     * reconcile walk is requested in their place); false when the caller
-     * should clear as before.
+     * reconcile walk is requested in their place); false when both tables were
+     * cleared here. The ownership check and the clear are one step under the
+     * row-write lock ([clearTables]).
      */
     private suspend fun keptHistoryAcrossReset(trigger: String): Boolean {
-        if (rescanMayClearHistoryCache(cutoverCommittedOrUnknown())) return false
+        if (clearTables(onlyIfDashjOwns = true)) return false
         log.info(
             "{}: keeping {} display rows / {} group rows — the cutover is committed and the " +
                 "SDK keeps its transactions across a rescan; requesting a reconcile walk instead",
@@ -889,8 +967,33 @@ class TxDisplayCacheService @Inject constructor(
 
     /** clear database tables during a wipe wallet or (pre-cutover) rescan operation */
     suspend fun clearDatabase() {
-        txDisplayCacheDao.deleteAll()
-        txGroupCacheDao.deleteAll()
+        clearTables(onlyIfDashjOwns = false)
+        resetInMemoryAfterClear()
+    }
+
+    /**
+     * Empty the display rows and the group memberships in one transaction, under
+     * the row-write lock; true when they were cleared. With [onlyIfDashjOwns] (a
+     * rescan) the cutover state is read under that lock and nothing is cleared
+     * once it is committed: the SDK writes under the same lock from then on, so a
+     * cutover that commits after an earlier check cannot have its rows deleted.
+     * A wallet wipe clears whatever the state.
+     *
+     * The lock also orders the group-memo marker reset against a reconcile in
+     * flight. The marker is a group count: left as it is, the next wallet's
+     * groups would be skipped once it has as many.
+     */
+    private suspend fun clearTables(onlyIfDashjOwns: Boolean): Boolean =
+        displayCacheRefreshBus.rowWrites.withLock {
+            if (onlyIfDashjOwns && !rescanMayClearHistoryCache(cutoverCommittedOrUnknown())) {
+                return@withLock false
+            }
+            txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
+            groupMemosReconciledForGroupCount = -1
+            true
+        }
+
+    private fun resetInMemoryAfterClear() {
         wrappedTransactionList = emptyList()
         _cachedRows.value = emptyList()
         // Invalidate the current PagingSource so it re-queries the now-empty table.
@@ -922,7 +1025,7 @@ class TxDisplayCacheService @Inject constructor(
                     t1 - t0, t2 - t1, t3 - t2, t3 - t0
                 )
 
-                // Publish the factories now, BEFORE the first suspension (persistGroupCache),
+                // Publish the factories now, BEFORE the first suspension (updateDisplayCache),
                 // unlike initializeFactoriesFromCache, which publishes only after its last
                 // hydrating read. The two paths differ in what the same-wallet fast-path
                 // check can see: this rebuild is entered only on a KNOWN zero row count, and
@@ -937,7 +1040,6 @@ class TxDisplayCacheService @Inject constructor(
                 // over this rebuild's rows, with no later re-hydration.
                 coinJoinWrapperFactory = cjFactory
 
-                persistGroupCache(wrapped)
                 updateDisplayCache(wrapped.toList(), filter.direction.toFilterFlag())
 
                 _isBuildingCache.value = false
@@ -951,6 +1053,15 @@ class TxDisplayCacheService @Inject constructor(
         }
     }
 
+    /**
+     * Write a full dashj rebuild to the caches, in the mode that applies when the
+     * write happens ([dashjRebuildMode]). The mode is decided and the write made
+     * under the row-write lock, in one step: this rebuild starts before the
+     * cutover on an upgrade launch and suspends more than once, and a mode read up
+     * front could replace both tables after the SDK had begun writing them.
+     * Memberships and rows are written, or not, together: a membership without
+     * its row hides the transaction from the SDK pass for good.
+     */
     private suspend fun updateDisplayCache(wrappers: List<TransactionWrapper>, filterFlag: Int) {
         val t0 = System.currentTimeMillis()
 
@@ -972,18 +1083,59 @@ class TxDisplayCacheService @Inject constructor(
             )
         }
 
-        val allEntries = wrappers.map { renderEntry(it) }
         // Set the filter flag BEFORE writing to Room so that when Room's invalidation
         // tracker fires the pagingSourceFactory callback (which reads _liveFilterFlag),
         // it already sees the correct flag rather than the stale previous value.
         _liveFilterFlag.value = filterFlag
-        txDisplayCacheDao.replaceAll(allEntries)
-        log.info("updateDisplayCache: {} rows in {}ms", allEntries.size, System.currentTimeMillis() - t0)
+        // Render outside the lock (the slow part), unless nothing will be written.
+        // The mode is read again under the lock and can differ: it normally only
+        // moves REPLACE -> SEED_MISSING -> NONE, but a failed read counts as NONE
+        // and can succeed a moment later. Lists that were not rendered are never
+        // written as if they were an empty wallet: the lock is released, the rows
+        // rendered, and the decision made again.
+        val likelyMode = dashjRebuildMode(cutoverCommittedOrUnknown(), postCutoverCheckDoneOrUnknown())
+        var rendered = likelyMode != DashjRebuildMode.NONE
+        var allEntries = if (rendered) wrappers.map { renderEntry(it) } else emptyList()
+        var groupEntries = if (rendered) groupEntriesOf(wrappers) else emptyList()
+        var mode: DashjRebuildMode
+        while (true) {
+            val written = displayCacheRefreshBus.rowWrites.withLock {
+                val current = dashjRebuildMode(cutoverCommittedOrUnknown(), postCutoverCheckDoneOrUnknown())
+                if (!canWriteRebuild(current, rendered)) return@withLock null
+                when (current) {
+                    // One transaction for both tables: memberships never commit
+                    // without their rows.
+                    DashjRebuildMode.REPLACE -> txDisplayCacheDao.replaceAllWithMemberships(allEntries, groupEntries)
+                    // The upgrade launch: the history table is new and empty, and the held
+                    // dashj wallet synced all of that history itself. Rows are only added,
+                    // so one the SDK wrote meanwhile is never replaced.
+                    DashjRebuildMode.SEED_MISSING -> txDisplayCacheDao.seedMissing(allEntries, groupEntries)
+                    DashjRebuildMode.NONE -> Unit
+                }
+                current
+            }
+            if (written != null) {
+                mode = written
+                break
+            }
+            allEntries = wrappers.map { renderEntry(it) }
+            groupEntries = groupEntriesOf(wrappers)
+            rendered = true
+        }
+        log.info(
+            "updateDisplayCache: dashj rebuild mode {} ({} rows rendered) in {}ms",
+            mode, allEntries.size, System.currentTimeMillis() - t0
+        )
+        if (mode == DashjRebuildMode.NONE) {
+            // Cutover committed and synced once: the rows are left to the SDK reconcile.
+            runCatching { cutoverUiDataService.get().requestFullReconcile() }
+                .onFailure { log.warn("could not request the SDK reconcile", it) }
+        }
         _txDataSource.value = TxDataSource.RoomLive
     }
 
-    private suspend fun persistGroupCache(wrappers: Collection<TransactionWrapper>) {
-        val entries = wrappers.flatMap { wrapper ->
+    private fun groupEntriesOf(wrappers: Collection<TransactionWrapper>): List<TxGroupCacheEntry> =
+        wrappers.flatMap { wrapper ->
             val type = when (wrapper) {
                 is CoinJoinMixingTxSet     -> TxGroupCacheEntry.TYPE_COINJOIN
                 else                       -> TxGroupCacheEntry.TYPE_SINGLE
@@ -1000,8 +1152,6 @@ class TxDisplayCacheService @Inject constructor(
                     )
                 }
         }
-        txGroupCacheDao.replaceAll(entries)
-    }
 
     private suspend fun initializeFactoriesFromCache() {
         val wallet = walletData.wallet ?: return
@@ -1159,7 +1309,14 @@ class TxDisplayCacheService @Inject constructor(
 
         if (affectedWrappers.isEmpty()) return
 
-        val displayEntries = affectedWrappers.map { wrapper ->
+        // The wrapper list and group cache still follow dashj, for the row
+        // click-through; the display rows are the SDK's after the cutover, so they are
+        // not even rendered then. That includes the failed-transaction marking, which
+        // only dashj can supply: the held wallet hears of a dead or conflicting
+        // transaction only under the dashj sync diagnostic, and the SDK display path
+        // has no error state yet.
+        val dashjWritesRows = dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())
+        val displayEntries = if (!dashjWritesRows) emptyList() else affectedWrappers.map { wrapper ->
             val txId = wrapper.transactions.keys.first()
             val row = TransactionRowView.fromTransactionWrapper(
                 wrapper, walletData.transactionBag, Constants.CONTEXT,
@@ -1174,21 +1331,6 @@ class TxDisplayCacheService @Inject constructor(
                 metadata[TxId.wrap(txId)]?.customIconId?.toString()
             )
         }
-        if (displayEntries.isNotEmpty()) {
-            val beforeCount = txDisplayCacheDao.getCount()
-            // Never regress an SDK-stamped row: mid-rescan the dashj wrapper computes a
-            // "Received +change"/no-contact misread for a contact send the SDK already
-            // corrected — merge so contact identity and direction/shape are preserved.
-            txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(displayEntries))
-            val afterCount = txDisplayCacheDao.getCount()
-            if (afterCount != beforeCount) {
-                log.info(
-                    "updateWrappedList: {} batch txs → {} affected wrappers | display {} → {} rows",
-                    txs.size, affectedWrappers.size, beforeCount, afterCount
-                )
-            }
-        }
-
         val groupEntries = affectedWrappers.flatMap { wrapper ->
             val type = when (wrapper) {
                 is CoinJoinMixingTxSet     -> TxGroupCacheEntry.TYPE_COINJOIN
@@ -1206,7 +1348,35 @@ class TxDisplayCacheService @Inject constructor(
                     )
                 }
         }
-        txGroupCacheDao.insertAll(groupEntries)
+        // Memberships follow the rows: after the cutover dashj writes neither. Its
+        // grouping heuristic can take a bridged SDK payment for a mixing
+        // transaction, and a membership without its group row would hide that
+        // payment from the SDK pass.
+        //
+        // Ownership is checked again and both writes are made under the row-write
+        // lock: the check above was made before this batch suspended, the cutover can
+        // commit meanwhile, and a whole row or a membership written after that would
+        // undo, or hide a transaction from, what the SDK pass wrote.
+        if (dashjWritesRows) {
+            displayCacheRefreshBus.rowWrites.withLock {
+                if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return@withLock
+                if (displayEntries.isNotEmpty()) {
+                    val beforeCount = txDisplayCacheDao.getCount()
+                    // Never regress an SDK-stamped row: mid-rescan the dashj wrapper computes a
+                    // "Received +change"/no-contact misread for a contact send the SDK already
+                    // corrected — merge so contact identity and direction/shape are preserved.
+                    txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(displayEntries))
+                    val afterCount = txDisplayCacheDao.getCount()
+                    if (afterCount != beforeCount) {
+                        log.info(
+                            "updateWrappedList: {} batch txs → {} affected wrappers | display {} → {} rows",
+                            txs.size, affectedWrappers.size, beforeCount, afterCount
+                        )
+                    }
+                }
+                txGroupCacheDao.insertAll(groupEntries)
+            }
+        }
 
         if (unknownTxs.isNotEmpty()) {
             resolveContactsForTransactions(unknownTxs, affectedWrappers)
@@ -1273,11 +1443,13 @@ class TxDisplayCacheService @Inject constructor(
                         metadata[TxId.wrap(txId)]?.customIconId?.toString()
                     )
                 }
+            // After the cutover the SDK resolver attributes the row
+            // ([CutoverUiDataService.requestContactReResolution]).
             if (updatedEntries.isNotEmpty()) {
                 // Attach the freshly-resolved contact but never regress the SDK-stamped
                 // value/direction/status of an already-corrected row (the dashj wrapper
                 // misreads an SDK contact send as "Received +change").
-                txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(updatedEntries))
+                writeDashjRowsIfOwned(updatedEntries)
             }
         }
     }
@@ -1355,7 +1527,21 @@ class TxDisplayCacheService @Inject constructor(
         if (updatedEntries.isNotEmpty()) {
             // Same preserve-merge as resolveAllContacts: attach the contact, keep the
             // SDK-stamped shape.
-            txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(updatedEntries))
+            writeDashjRowsIfOwned(updatedEntries)
+        }
+    }
+
+    /**
+     * Merge and write dashj-rendered [entries], if dashj still owns the rows. The
+     * ownership check, the read of the current rows (the merge) and the write are
+     * one step under the row-write lock: a check made before the caller suspended
+     * says nothing once the cutover has committed, and a whole row written after
+     * it would undo what the SDK pass wrote.
+     */
+    private suspend fun writeDashjRowsIfOwned(entries: List<TxDisplayCacheEntry>) {
+        displayCacheRefreshBus.rowWrites.withLock {
+            if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return@withLock
+            txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(entries))
         }
     }
 
@@ -1459,13 +1645,7 @@ class TxDisplayCacheService @Inject constructor(
         entry = entry,
         existing = existing,
         sendingTitle = walletApplication.getString(R.string.transaction_row_status_sending),
-        sentTitle = walletApplication.getString(R.string.transaction_row_status_sent),
-        // NON-contact SDK-stamped rows: the row carries no contact identity to
-        // recognise it by, so the SDK sync pipeline registers every rowId it planned
-        // or verified ([DisplayCacheRefreshBus.markSdkAuthoritative]) and this rebuild
-        // consults that register. Pre-cutover nothing registers, so the flag is always
-        // false and behaviour is byte-for-byte unchanged.
-        sdkAuthoritative = displayCacheRefreshBus.isSdkAuthoritative(entry.rowId)
+        sentTitle = walletApplication.getString(R.string.transaction_row_status_sent)
     )
 
     /** Batch [mergePreservingSdkStamped] over [entries] with one Room read for the existing rows. */
@@ -1490,24 +1670,29 @@ class TxDisplayCacheService @Inject constructor(
      * Cheap and idempotent: one Room read over the swap txids only (a handful), and a write
      * only for rows that actually differ — a settled swap row costs one query per trigger.
      */
-    private suspend fun reconcileSwapRows(snapshot: Map<TxId, PresentableTxMetadata>) {
-        val swapMetadata = snapshot.values.filter { it.swapOrder != null }
-        if (swapMetadata.isEmpty()) return
+    private suspend fun reconcileSwapRows() {
+        if (metadata.values.none { it.swapOrder != null }) return
         // Chunked like every other reader here: SQLite's IN-clause variable cap is 999 and
         // a heavy DEX user's swap count is unbounded.
-        val existingByRowId = HashMap<String, TxDisplayCacheEntry>(swapMetadata.size)
-        for (chunk in swapMetadata.map { it.txId.toString() }.chunked(500)) {
-            txDisplayCacheDao.getEntriesByIds(chunk).forEach { existingByRowId[it.rowId] = it }
-        }
-        val decorated = planSwapRowDecorations(swapMetadata, existingByRowId) { order ->
-            walletApplication.getString(
-                TransactionRowView.swapTitleRes(order.status),
-                order.fromAsset,
-                order.toAsset
-            )
+        val existingByRowId = HashMap<String, TxDisplayCacheEntry>()
+        // Read and write under the row-write lock: this upserts whole rows, so an SDK
+        // write in between would be undone by the rows read here. The metadata is
+        // read inside it too, so of two concurrent passes the later one always
+        // decorates from the newer snapshot.
+        val decorated = displayCacheRefreshBus.rowWrites.withLock {
+            val swapMetadata = metadata.values.filter { it.swapOrder != null }
+            for (chunk in swapMetadata.map { it.txId.toString() }.chunked(500)) {
+                txDisplayCacheDao.getEntriesByIds(chunk).forEach { existingByRowId[it.rowId] = it }
+            }
+            planSwapRowDecorations(swapMetadata, existingByRowId) { order ->
+                walletApplication.getString(
+                    TransactionRowView.swapTitleRes(order.status),
+                    order.fromAsset,
+                    order.toAsset
+                )
+            }.also { if (it.isNotEmpty()) txDisplayCacheDao.insertAll(it) }
         }
         if (decorated.isEmpty()) return
-        txDisplayCacheDao.insertAll(decorated)
         // Same belt-and-suspenders as the rest of this service: Room's InvalidationTracker
         // can miss an upsert on-device, and a swap row that is already correct in the table
         // but stale on screen is the very symptom this reconciler exists to end.
@@ -1518,6 +1703,120 @@ class TxDisplayCacheService @Inject constructor(
             existingByRowId.size,
             decorated.joinToString { "${it.rowId.take(8)}→${it.title}" }
         )
+    }
+
+    /**
+     * Re-apply the gift-card decoration to every already-cached row whose txid has
+     * DashSpend metadata in [snapshot]. See [planGiftCardRowDecorations]. One Room
+     * read over the gift-card txids, and a write only for rows that differ.
+     */
+    private suspend fun reconcileGiftCardRows() {
+        if (metadata.values.none { ServiceName.isDashSpend(it.service) }) return
+        // Read, plan and write under the row-write lock, from the metadata as it is
+        // inside the lock: the metadata observer and the refresh bus both call this,
+        // and a pass holding an older snapshot (no merchant name yet) must not write
+        // its title over a newer pass's. Each write is still a targeted update of the
+        // decoration columns.
+        val decorated = displayCacheRefreshBus.rowWrites.withLock {
+            val giftCardMetadata = metadata.values.filter { ServiceName.isDashSpend(it.service) }
+            val existingByRowId = HashMap<String, TxDisplayCacheEntry>(giftCardMetadata.size)
+            for (chunk in giftCardMetadata.map { it.txId.toString() }.chunked(500)) {
+                txDisplayCacheDao.getEntriesByIds(chunk).forEach { existingByRowId[it.rowId] = it }
+            }
+            planGiftCardRowDecorations(giftCardMetadata, existingByRowId) { merchant ->
+                walletApplication.getString(TransactionRowView.giftCardTitleRes(merchant), merchant ?: "")
+            }.onEach { row ->
+                txDisplayCacheDao.updateGiftCardDecoration(
+                    rowId = row.rowId,
+                    title = row.title,
+                    iconType = row.iconType,
+                    iconBgType = row.iconBgType,
+                    service = row.service,
+                    addFlags = GIFT_CARD_ROW_FLAGS
+                )
+            }
+        }
+        if (decorated.isEmpty()) return
+        _currentPagingSource.value?.invalidate()
+        log.info(
+            "gift card row reconcile: re-decorated {} gift card row(s): {}",
+            decorated.size,
+            decorated.take(8).joinToString { it.rowId.take(8) }
+        )
+    }
+
+    /**
+     * Give mixing group rows the memo of their first member
+     * ([planGroupMemoUpdates]). After the cutover only; before it the dashj rebuild
+     * renders the group row.
+     *
+     * Every group is reconciled when the number of groups has changed since the
+     * last pass: a memo can arrive before the SDK pass has created the group row,
+     * and the metadata diff that carried it is not seen again. Otherwise only the
+     * groups whose first member is among [changedTxIds] are, so a write signal for
+     * an unrelated transaction costs one count query.
+     */
+    private suspend fun reconcileGroupMemos(changedTxIds: Set<String>?) {
+        if (dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return
+        val changed = try {
+            displayCacheRefreshBus.rowWrites.withLock {
+                val groupCount = txGroupCacheDao.getCoinJoinGroupIds().size
+                val firstMembers = when {
+                    groupCount != groupMemosReconciledForGroupCount -> txGroupCacheDao.getFirstGroupMembers()
+                    changedTxIds.isNullOrEmpty() -> emptyList()
+                    else -> changedTxIds.chunked(500).flatMap { txGroupCacheDao.getGroupsForTxIds(it) }
+                }
+                val memos = planGroupMemoUpdates(firstMembers) { txId -> metadata[TxId.wrap(txId)]?.memo ?: "" }
+                val rows = memos.keys.chunked(500).flatMap { txDisplayCacheDao.getEntriesByIds(it) }
+                // A memo whose group row does not exist yet (the SDK pass, or the
+                // seed, has not written it) is not delivered again either.
+                val present = rows.mapTo(HashSet()) { it.rowId }
+                var missed = memos.any { (groupId, memo) -> memo.isNotEmpty() && groupId !in present }
+                val written = rows.count { row ->
+                    val memo = memos.getValue(row.rowId)
+                    if (memo == row.comment) return@count false
+                    val updated = txDisplayCacheDao.updateComment(row.rowId, memo) > 0
+                    if (!updated) missed = true
+                    updated
+                }
+                // A write that did not land leaves the marker unset, so the next
+                // trigger looks at every group again.
+                groupMemosReconciledForGroupCount = if (missed) -1 else groupCount
+                written
+            }
+        } catch (e: Exception) {
+            // The metadata change that named this group is not delivered again and the
+            // group count has not changed: without this the failed memo would never be
+            // retried. Unset the marker so the next trigger looks at every group.
+            groupMemosReconciledForGroupCount = -1
+            throw e
+        }
+        if (changed > 0) _currentPagingSource.value?.invalidate()
+    }
+
+    /** A diagnostic count for a log line: -1 when the read fails, never an exception. */
+    private suspend fun countOrUnknown(read: suspend () -> Int): Int = try {
+        read()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        -1
+    }
+
+    /**
+     * Run one decoration reconciler so that its failure does not end the observer
+     * it runs in: the `catch` of those flows completes the subscription, and no
+     * later metadata emission or write signal would reach the history again. A
+     * failed reconcile is retried on the next trigger.
+     */
+    private suspend fun reconcileSafely(what: String, block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("{} reconcile failed; retried on the next trigger", what, e)
+        }
     }
 
     private fun computeFilterFlags(wrapper: TransactionWrapper): Int {
@@ -1612,6 +1911,51 @@ internal fun planSwapRowDecorations(
     decorated.takeIf { it != existing }
 }
 
+/** The filter flags every gift-card row carries: a purchase is a send. */
+internal const val GIFT_CARD_ROW_FLAGS = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+
+/**
+ * PURE planner for the GIFT-CARD DECORATION of already-cached display rows, the
+ * host-testable core of [TxDisplayCacheService.reconcileGiftCardRows].
+ *
+ * A gift card purchase's decoration (gift-card icon on the orange halo, the
+ * "Gift card · merchant" title, the Gift Cards filter flag) comes from its
+ * DashSpend metadata alone, the same as [TransactionRowView.fromTransaction]
+ * derives it. It needs no dashj transaction, so this planner also reaches a row
+ * the SDK writer inserted for a transaction the held dashj wallet does not have
+ * (a restored post-cutover wallet), which neither that writer nor
+ * [planMetadataRowDecorations] decorates. Like [planSwapRowDecorations] it runs
+ * on every metadata emission and every display-cache write signal, so it does
+ * not depend on which writer authored the row or on a metadata diff.
+ *
+ * Only the decoration is touched: value, status, time, rate, memo and contact
+ * stay as cached. The filter flags gain the gift-card and sent bits, as
+ * [TxDisplayCacheService]'s own flag computation gives a gift-card row. An
+ * errored row keeps its error shape and a swap row its swap decoration.
+ * Idempotent: a row that already matches is not returned.
+ *
+ * @param giftCardMetadata presentable metadata whose service is a DashSpend one.
+ * @param resolveTitle resolves a merchant name (null when not known yet) to the
+ *        row title; supply [TransactionRowView.giftCardTitleRes] formatted with it.
+ */
+internal fun planGiftCardRowDecorations(
+    giftCardMetadata: Collection<PresentableTxMetadata>,
+    existingByRowId: Map<String, TxDisplayCacheEntry>,
+    resolveTitle: (String?) -> String
+): List<TxDisplayCacheEntry> = giftCardMetadata.mapNotNull { meta ->
+    if (!ServiceName.isDashSpend(meta.service)) return@mapNotNull null
+    val existing = existingByRowId[meta.txId.toString()] ?: return@mapNotNull null
+    if (existing.hasErrors || existing.swapStatus != null) return@mapNotNull null
+    val decorated = existing.copy(
+        title = resolveTitle(meta.title),
+        iconType = TxDisplayCacheEntry.ICON_GIFT_CARD,
+        iconBgType = TxDisplayCacheEntry.BG_ORANGE,
+        service = meta.service,
+        filterFlags = existing.filterFlags or GIFT_CARD_ROW_FLAGS
+    )
+    decorated.takeIf { it != existing }
+}
+
 /**
  * PURE planner for the METADATA DECORATION of already-cached display rows whose
  * transaction the held dashj wallet cannot render — the host-testable core of
@@ -1630,7 +1974,8 @@ internal fun planSwapRowDecorations(
  * its source of truth, so a removed metadata row clears it), [TxDisplayCacheEntry.service]
  * (never un-classified) and [TxDisplayCacheEntry.customIconId] (the merchant/service
  * icon, rendered from live metadata at display time). Value, direction, icon, title,
- * status, time, rate, contact identity and the filter bucket are never touched.
+ * status, time, rate, contact identity and the filter bucket are never touched
+ * (a gift card's title, icon and filter flag come from [planGiftCardRowDecorations]).
  * Idempotent: a row that already matches is not returned.
  *
  * Stamping `service` here does NOT opt the row out of the SDK planner's later status
@@ -1663,16 +2008,15 @@ internal fun planMetadataRowDecorations(
  * (see that method's KDoc for the full rationale). Kept free of Android/Room so
  * the guard's carve-outs can be unit-tested directly.
  *
- * @param sdkAuthoritative whether the SDK sync pipeline has claimed authority over
- *        this rowId ([DisplayCacheRefreshBus.markSdkAuthoritative]) — the signal
- *        that identifies a NON-contact SDK-stamped row. Always false pre-cutover.
+ * Its callers run only before the cutover ([dashjMayWriteDisplayRows]). The
+ * in-memory register of rows the SDK had claimed, which this merge used to
+ * consult for non-contact rows, is gone with the writers it guarded against.
  */
 internal fun mergeDisplayEntryPreservingSdkStamped(
     entry: TxDisplayCacheEntry,
     existing: TxDisplayCacheEntry?,
     sendingTitle: String,
-    sentTitle: String,
-    sdkAuthoritative: Boolean
+    sentTitle: String
 ): TxDisplayCacheEntry {
     existing ?: return entry
     var result = entry
@@ -1729,7 +2073,7 @@ internal fun mergeDisplayEntryPreservingSdkStamped(
     // error rows out of every re-stamp, so a rebuild that newly reports hasErrors must
     // pass through whole — otherwise a failed tx would keep its "Sent" icon and title.
     val newlyErrored = entry.hasErrors && !existing.hasErrors
-    val sdkStamped = existing.contactUserId != null || sdkAuthoritative
+    val sdkStamped = existing.contactUserId != null
     if (!newlyErrored && (sdkStamped || degenerateRebuild)) {
         val sameDirection = entry.iconType == existing.iconType
         val allowStatusProgress = sameDirection && !degenerateRebuild
@@ -1762,15 +2106,78 @@ internal fun mergeDisplayEntryPreservingSdkStamped(
 }
 
 /**
- * Whether rebuilding the display/group caches from the dashj wallet would
- * DESTROY the user's visible history rather than refresh it.
- *
- * Post-cutover the dashj wallet is held with zero transactions while the SDK
- * feeds the caches, so a rebuild from it wipes both tables and re-populates
- * them from nothing — and no dashj-sourced path ever fills them again.
+ * Whether the dashj-side writers may write `tx_display_cache` rows: only before
+ * the cutover. After it the SDK store is the source of a row's amount, direction
+ * and status ([de.schildbach.wallet.service.platform.sdk.CutoverUiDataService]),
+ * and the held dashj wallet, which no longer syncs, can only misread a
+ * transaction the SDK built: it values a payment whose input it never saw as
+ * its change received, "Processing" (dashpay/dash-wallet#1745). Memo, service
+ * tag, merchant icon, swap and gift-card decoration reach the row from the
+ * metadata without a dashj transaction ([planMetadataRowDecorations],
+ * [planSwapRowDecorations], [planGiftCardRowDecorations]). The manual full
+ * rebuild is refused the same way: every SDK send is bridged into the held
+ * wallet, so it is not empty, and a rebuild from it would re-render each of them
+ * from that incomplete view. The automatic rebuild of an empty cache has its own
+ * rule ([dashjRebuildMode]). An unreadable cutover state arrives here as
+ * committed (see `cutoverCommittedOrUnknown`).
  */
-internal fun dashjRebuildWouldEraseHistory(cutoverCommitted: Boolean, dashjTxCount: Int): Boolean =
-    cutoverCommitted && dashjTxCount == 0
+internal fun dashjMayWriteDisplayRows(cutoverCommitted: Boolean): Boolean = !cutoverCommitted
+
+/** What a full rebuild of the history caches from the dashj wallet may write. */
+internal enum class DashjRebuildMode {
+    /** Before the cutover: both caches are replaced from dashj. */
+    REPLACE,
+
+    /** The upgrade launch: rows and memberships the caches lack are added, none replaced. */
+    SEED_MISSING,
+
+    /** Nothing: the SDK reconcile fills the caches. */
+    NONE
+}
+
+/**
+ * The mode of the automatic rebuild that runs when the history cache is found
+ * empty. Before the cutover dashj owns the caches. After it dashj may fill an
+ * empty history once: an install upgraded from a version without the history
+ * table commits the cutover on its first launch with that table empty, and the
+ * held dashj wallet synced all of that history itself, mixing groups included.
+ * That ends with the one-time post-cutover completeness check
+ * ([postCutoverCheckDone]), which runs when the SDK's first full sync has
+ * finished: from then on the SDK is the only source, and the held wallet also
+ * holds SDK sends it cannot value. A fresh or restored wallet's dashj side is
+ * empty, so seeding adds nothing there. Pure.
+ */
+internal fun dashjRebuildMode(cutoverCommitted: Boolean, postCutoverCheckDone: Boolean): DashjRebuildMode = when {
+    !cutoverCommitted -> DashjRebuildMode.REPLACE
+    !postCutoverCheckDone -> DashjRebuildMode.SEED_MISSING
+    else -> DashjRebuildMode.NONE
+}
+
+/**
+ * The memo each mixing group row takes after a metadata change, by group row
+ * id. A transaction inside a group has no display row of its own; the group row
+ * shows one member's memo. The dashj render took whichever member its hash map
+ * listed first; this takes the first by sort order, the same on every run.
+ * [memberships] are the group-cache entries of the changed transactions;
+ * single-transaction entries are not groups. Pure.
+ */
+internal fun planGroupMemoUpdates(
+    memberships: List<TxGroupCacheEntry>,
+    memoOf: (String) -> String
+): Map<String, String> = memberships
+    .filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE && it.sortOrder == 0 }
+    .associate { it.groupId to memoOf(it.txId) }
+
+/**
+ * The changed txids whose rows take the metadata decoration directly
+ * ([planMetadataRowDecorations]): every one of them once dashj no longer writes
+ * rows, else only those no dashj wrapper was rebuilt for. Pure.
+ */
+internal fun metadataDecorationTxIds(
+    changedIds: Set<String>,
+    rebuiltTxIds: Set<String>,
+    dashjWritesRows: Boolean
+): List<String> = if (dashjWritesRows) changedIds.filterNot { it in rebuiltTxIds } else changedIds.toList()
 
 /**
  * Whether a blockchain rescan may wipe the display/group caches — the pure
@@ -1912,3 +2319,13 @@ internal fun decideCacheRebuild(
         CacheRebuildDecision(CacheRebuildAction.NONE, "cache is complete")
     }
 }
+
+/**
+ * Whether a dashj rebuild may write in [mode] with the lists it has: always when
+ * they were [rendered]; when they were not (the mode read before rendering was
+ * NONE), only if the mode is still NONE, which writes nothing. Unrendered lists
+ * are empty, and writing them in another mode would replace the history with
+ * nothing or seed nothing. Pure.
+ */
+internal fun canWriteRebuild(mode: DashjRebuildMode, rendered: Boolean): Boolean =
+    rendered || mode == DashjRebuildMode.NONE

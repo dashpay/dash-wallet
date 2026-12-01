@@ -19,14 +19,13 @@ package de.schildbach.wallet.service
 
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * Host-JVM tests for the dashj-side display-cache PRESERVE GUARD
- * ([mergeDisplayEntryPreservingSdkStamped]) and the SDK-authority register on
- * [DisplayCacheRefreshBus] that identifies a NON-contact SDK-stamped row.
+ * ([mergeDisplayEntryPreservingSdkStamped]). Its callers run only before the
+ * cutover; after it the dashj-side writers write no display rows at all.
  *
  * Post-cutover the dashj wrapper cannot value an SDK-authored send (its inputs are
  * unconnected, so `tx.getValue(wallet)` degenerates to 0 or to a fee-only figure) and
@@ -94,15 +93,12 @@ class TxDisplayCacheMergeGuardTest {
 
     private fun merge(
         entry: TxDisplayCacheEntry,
-        existing: TxDisplayCacheEntry?,
-        sdkAuthoritative: Boolean
-    ) = mergeDisplayEntryPreservingSdkStamped(
-        entry, existing, sendingTitle, sentTitle, sdkAuthoritative
-    )
+        existing: TxDisplayCacheEntry?
+    ) = mergeDisplayEntryPreservingSdkStamped(entry, existing, sendingTitle, sentTitle)
 
     @Test
-    fun sdkAuthoritativeNonContactRowIsFrozenAgainstTheDashjRebuild() {
-        val merged = merge(dashjMisread, sdkCorrected, sdkAuthoritative = true)
+    fun degenerateRebuildOfANonContactRowIsFrozen() {
+        val merged = merge(dashjMisread, sdkCorrected)
         assertEquals(-96_450_513L, merged.valueSatoshis)
         assertEquals(TxDisplayCacheEntry.ICON_SENT, merged.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, merged.iconBgType)
@@ -114,41 +110,45 @@ class TxDisplayCacheMergeGuardTest {
     }
 
     @Test
-    fun sdkAuthoritativeRowStillTakesTheDashjMemo() {
+    fun frozenRowStillTakesTheDashjMemo() {
         // The guard freezes the display SHAPE only — dashj's legitimate columns
-        // (memo, service classification, custom icon, time) still flow through.
-        val rebuild = dashjMisread.copy(
-            valueSatoshis = -96_450_513L,
-            iconType = TxDisplayCacheEntry.ICON_SENT,
-            iconBgType = TxDisplayCacheEntry.BG_SENT,
-            filterFlags = TxDisplayCacheEntry.FLAG_SENT,
+        // (memo, service classification, custom icon, time) still flow through. A
+        // contact row with a different non-zero rebuild amount is frozen, so the
+        // amount assertion tells the two rows apart.
+        val cachedContact = sdkCorrected.copy(contactUserId = "id-alice", contactUsername = "alice")
+        val rebuild = entry(
             title = sentTitle,
-            statusText = "",
+            valueSatoshis = -260L,
+            iconType = TxDisplayCacheEntry.ICON_SENT,
             comment = "new memo"
         )
-        val merged = merge(rebuild, sdkCorrected, sdkAuthoritative = true)
+        val merged = merge(rebuild, cachedContact)
         assertEquals("new memo", merged.comment)
         assertEquals(-96_450_513L, merged.valueSatoshis)
     }
 
     @Test
-    fun sameDirectionStatusProgressStillFlowsThrough() {
+    fun sameDirectionStatusProgressFlowsThroughAFrozenRow() {
+        // A contact row is frozen; the only refresh let through is same-direction
+        // status progress: "Sending" to "Sent", and a cleared secondary status.
         val cached = entry(
             title = sendingTitle,
             valueSatoshis = -1_000_000L,
             iconType = TxDisplayCacheEntry.ICON_SENT,
-            statusText = "Processing"
+            statusText = "Processing",
+            contactUserId = "id-alice"
         )
-        val rebuild = cached.copy(title = sentTitle, statusText = "")
-        val merged = merge(rebuild, cached, sdkAuthoritative = true)
+        val rebuild = cached.copy(title = sentTitle, statusText = "", valueSatoshis = -260L)
+        val merged = merge(rebuild, cached)
         assertEquals(sentTitle, merged.title)
         assertEquals("", merged.statusText)
+        // The amount is still the cached one: the freeze held.
         assertEquals(-1_000_000L, merged.valueSatoshis)
     }
 
     @Test
-    fun unregisteredNonContactRowIsUntouched_preCutoverBehaviour() {
-        // Pre-cutover nothing registers rows, so a plain rebuild passes through
+    fun nonContactRowIsUntouched_preCutoverBehaviour() {
+        // A plain rebuild of a row without contact data passes through
         // byte-for-byte (the degenerate-value rule is the only legacy exception,
         // exercised below).
         val cached = entry(
@@ -157,20 +157,20 @@ class TxDisplayCacheMergeGuardTest {
             iconType = TxDisplayCacheEntry.ICON_SENT
         )
         val rebuild = cached.copy(valueSatoshis = -2_000_000L, statusText = "Confirming")
-        val merged = merge(rebuild, cached, sdkAuthoritative = false)
+        val merged = merge(rebuild, cached)
         assertEquals(rebuild, merged)
     }
 
     @Test
-    fun degenerateRebuildIsStillFrozenWithoutRegistration() {
-        val merged = merge(dashjMisread, sdkCorrected, sdkAuthoritative = false)
+    fun degenerateRebuildKeepsTheCachedTitleAndIcon() {
+        val merged = merge(dashjMisread, sdkCorrected)
         assertEquals(-96_450_513L, merged.valueSatoshis)
         assertEquals(TxDisplayCacheEntry.ICON_SENT, merged.iconType)
         assertEquals(sentTitle, merged.title)
     }
 
     @Test
-    fun contactRowIsFrozenRegardlessOfRegistration() {
+    fun contactRowIsFrozen() {
         val cachedContact = sdkCorrected.copy(
             contactUserId = "id-alice",
             contactUsername = "alice",
@@ -182,7 +182,7 @@ class TxDisplayCacheMergeGuardTest {
             valueSatoshis = -260L,
             iconType = TxDisplayCacheEntry.ICON_SENT
         )
-        val merged = merge(rebuild, cachedContact, sdkAuthoritative = false)
+        val merged = merge(rebuild, cachedContact)
         assertEquals(-40_000_000L, merged.valueSatoshis)
         assertEquals("id-alice", merged.contactUserId)
     }
@@ -198,7 +198,7 @@ class TxDisplayCacheMergeGuardTest {
             iconBgType = TxDisplayCacheEntry.BG_ERROR,
             valueSatoshis = -96_450_513L
         )
-        val merged = merge(errored, sdkCorrected, sdkAuthoritative = true)
+        val merged = merge(errored, sdkCorrected)
         assertTrue(merged.hasErrors)
         assertEquals(TxDisplayCacheEntry.ICON_ERROR, merged.iconType)
         assertEquals("Conflicting", merged.title)
@@ -206,41 +206,14 @@ class TxDisplayCacheMergeGuardTest {
 
     @Test
     fun missingExistingRowPassesThrough() {
-        assertEquals(dashjMisread, merge(dashjMisread, null, sdkAuthoritative = true))
+        assertEquals(dashjMisread, merge(dashjMisread, null))
     }
 
     @Test
     fun mergeIsIdempotent() {
-        val once = merge(dashjMisread, sdkCorrected, sdkAuthoritative = true)
-        val twice = merge(dashjMisread, once, sdkAuthoritative = true)
+        val once = merge(dashjMisread, sdkCorrected)
+        val twice = merge(dashjMisread, once)
         assertEquals(once, twice)
-    }
-
-    // ── The SDK-authority register ────────────────────────────────────
-
-    @Test
-    fun refreshBusRegistersAndReportsSdkAuthority() {
-        val bus = DisplayCacheRefreshBus()
-        assertFalse(bus.isSdkAuthoritative(rowId))
-        bus.markSdkAuthoritative(emptySet())
-        assertFalse(bus.isSdkAuthoritative(rowId))
-        bus.markSdkAuthoritative(setOf(rowId))
-        assertTrue(bus.isSdkAuthoritative(rowId))
-        // Idempotent re-marking.
-        bus.markSdkAuthoritative(listOf(rowId, rowId))
-        assertTrue(bus.isSdkAuthoritative(rowId))
-        assertFalse(bus.isSdkAuthoritative("cd".repeat(32)))
-    }
-
-    @Test
-    fun refreshBusRegisterIsBoundedAndEvictsEldest() {
-        val bus = DisplayCacheRefreshBus()
-        val overflow = DisplayCacheRefreshBus.SDK_AUTHORITATIVE_MAX + 16
-        bus.markSdkAuthoritative((0 until overflow).map { "row-$it" })
-        // Eldest evicted, newest retained — an evicted row is simply re-claimed
-        // by the next SDK sync pass.
-        assertFalse(bus.isSdkAuthoritative("row-0"))
-        assertTrue(bus.isSdkAuthoritative("row-${overflow - 1}"))
     }
 
     // ── Swap decoration vs. the freeze ────────────────────────────────────
@@ -264,9 +237,7 @@ class TxDisplayCacheMergeGuardTest {
         // SDK-stamped plain "Sent" row; the swap order then lands (PENDING).
         val merged = merge(
             swapRebuild("PENDING", "Conversion: DASH → RUNE"),
-            sdkCorrected,
-            sdkAuthoritative = true
-        )
+            sdkCorrected)
         assertEquals("Conversion: DASH → RUNE", merged.title)
         assertEquals(TxDisplayCacheEntry.ICON_CONVERT, merged.iconType)
         // The dashj-degenerate value never clobbers the SDK-stamped one.
@@ -285,9 +256,7 @@ class TxDisplayCacheMergeGuardTest {
         )
         val merged = merge(
             swapRebuild("COMPLETED", "Converted: DASH → RUNE"),
-            existingSwapRow,
-            sdkAuthoritative = true
-        )
+            existingSwapRow)
         assertEquals("Converted: DASH → RUNE", merged.title)
         assertEquals("COMPLETED", merged.swapStatus)
         assertEquals(-5_319_295L, merged.valueSatoshis)
@@ -303,7 +272,7 @@ class TxDisplayCacheMergeGuardTest {
             swapStatus = "COMPLETED"
         )
         // A live-tx batch rebuild that missed the metadata join keeps the shape.
-        val merged = merge(dashjMisread, existingSwapRow, sdkAuthoritative = true)
+        val merged = merge(dashjMisread, existingSwapRow)
         assertEquals("Converted: DASH → RUNE", merged.title)
         assertEquals(TxDisplayCacheEntry.ICON_CONVERT, merged.iconType)
         assertEquals(-5_319_295L, merged.valueSatoshis)
