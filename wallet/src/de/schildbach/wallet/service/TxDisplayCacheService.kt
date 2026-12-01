@@ -621,8 +621,7 @@ class TxDisplayCacheService @Inject constructor(
                 wrappedTransactionList = emptyList()
                 contactsByTxId = mapOf()
                 _cachedRows.value = emptyList()
-                txDisplayCacheDao.deleteAll()
-                txGroupCacheDao.deleteAll()
+                txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
                 walletData.wallet?.let { wallet ->
                     coinJoinWrapperFactory = CoinJoinTxWrapperFactory(walletData.networkParameters, wallet as WalletEx)
                 }
@@ -890,8 +889,9 @@ class TxDisplayCacheService @Inject constructor(
                 if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) {
                     true
                 } else {
-                    txDisplayCacheDao.deleteAll()
-                    txGroupCacheDao.deleteAll()
+                    // Both tables in one transaction: rows cleared with their
+                    // memberships left behind would hide those transactions.
+                    txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
                     false
                 }
             }
@@ -967,8 +967,13 @@ class TxDisplayCacheService @Inject constructor(
 
     /** clear database tables during a wipe wallet or (pre-cutover) rescan operation */
     suspend fun clearDatabase() {
-        txDisplayCacheDao.deleteAll()
-        txGroupCacheDao.deleteAll()
+        // Under the row-write lock, so a group-memo reconcile in flight cannot set
+        // its marker after this resets it. The marker is a group count: left as it
+        // is, the next wallet's groups would be skipped once it has as many.
+        displayCacheRefreshBus.rowWrites.withLock {
+            txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
+            groupMemosReconciledForGroupCount = -1
+        }
         wrappedTransactionList = emptyList()
         _cachedRows.value = emptyList()
         // Invalidate the current PagingSource so it re-queries the now-empty table.

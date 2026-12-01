@@ -873,10 +873,15 @@ class CutoverUiDataServiceTest {
         // Real historical rates, low to high, are used as they are.
         assertEquals(TxStoredRate("USD", 25_000_000L), storedRateOrNull("USD", "0.25", current))
         assertEquals(TxStoredRate("USD", 150_000_000_000L), storedRateOrNull("USD", "1500.0", current))
-        // No current rate for the currency: a decimal cannot be judged, so it is not
-        // used; the row keeps its rate until a pass that has the quote.
+        // No current rate for the currency: a whole-number decimal cannot be judged,
+        // so it is not used; the row keeps its rate until a pass that has the quote.
         assertNull(storedRateOrNull("USD", "2.815E9", null))
-        assertNull(storedRateOrNull("USD", "28.15", null))
+        assertNull(storedRateOrNull("USD", "28.0", null))
+        assertNull(storedRateOrNull("USD", "50000.0", null))
+        // A decimal with a fraction was never the smallest-unit form: no quote needed.
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15", null))
+        assertEquals(TxStoredRate("USD", 7_310_000L), storedRateOrNull("USD", "0.0731", null))
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15", 1L))
         // The local smallest-unit form is recognised by its digits and needs no quote.
         assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2815000000", null))
     }

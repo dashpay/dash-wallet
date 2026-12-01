@@ -292,6 +292,7 @@ class TxDisplayCacheRescanTest {
         // Both clears asked for a reconcile walk in place of the wipe; the
         // second one runs on the service's own worker, so wait for it.
         verify(timeout = 5_000, exactly = 2) { cutoverUi.requestFullReconcile() }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(emptyList(), emptyList()) }
         coVerify(exactly = 0) { displayDao.deleteAll() }
         coVerify(exactly = 0) { groupDao.deleteAll() }
     }
@@ -301,11 +302,11 @@ class TxDisplayCacheRescanTest {
         val cache = service(CutoverState.DUAL_RUNNING)
 
         cache.clearDatabaseForRescan()
-        coVerify(exactly = 1) { displayDao.deleteAll() }
+        coVerify(exactly = 1) { displayDao.replaceAllWithMemberships(emptyList(), emptyList()) }
 
         walletReset.emit(Unit)
-        coVerify(timeout = 5_000, exactly = 2) { displayDao.deleteAll() }
-        coVerify(exactly = 2) { groupDao.deleteAll() }
+        // Both tables in one transaction on both paths.
+        coVerify(timeout = 5_000, exactly = 2) { displayDao.replaceAllWithMemberships(emptyList(), emptyList()) }
         verify(exactly = 0) { cutoverUi.requestFullReconcile() }
     }
 
@@ -315,8 +316,7 @@ class TxDisplayCacheRescanTest {
 
         cache.clearDatabase()
 
-        coVerify(exactly = 1) { displayDao.deleteAll() }
-        coVerify(exactly = 1) { groupDao.deleteAll() }
+        coVerify(exactly = 1) { displayDao.replaceAllWithMemberships(emptyList(), emptyList()) }
     }
 
     /**

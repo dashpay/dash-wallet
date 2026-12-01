@@ -649,10 +649,13 @@ internal data class TxStoredRate(val fiatCode: String, val fiatValue: Long, val 
  *    few thousand times in its whole history), and form 3 is always far above
  *    it. Above that ratio the value is divided back.
  *
- * A form 1 or 3 string cannot be judged without [currentFiatValue] (rates not
- * loaded, as during a restore, or a currency no longer quoted). It is then not
- * used: null, and the row keeps the rate it has until a pass that has the quote.
- * Using it unjudged would show billions per DASH for form 3.
+ * Form 3 is a whole number of smallest units, so a decimal with a fraction
+ * ("28.15") is form 1 by its form and is used as it is, with or without a
+ * quote. A whole-number decimal ("28.0", "2.815E9", "2.5E7") is form 1 or 3
+ * and cannot be judged without [currentFiatValue] (rates not loaded, as during
+ * a restore, or a currency no longer quoted). It is then not used: null, and
+ * the row keeps the rate it has until a pass that has the quote. Using it
+ * unjudged would show billions per DASH for form 3.
  *
  * All arithmetic is in [java.math.BigDecimal]: form 3 of a rate above about 922
  * does not fit a fiat amount, so it must be divided back before it becomes one.
@@ -664,15 +667,20 @@ internal fun storedRateOrNull(currencyCode: String, rate: String, currentFiatVal
     val units = if (rate.all { it in '0'..'9' }) {
         java.math.BigDecimal(rate)
     } else {
-        if (currentFiatValue == null || currentFiatValue <= 0L) return null
-        val asDecimal = try {
-            java.math.BigDecimal(rate).multiply(perFiat)
+        val value = try {
+            java.math.BigDecimal(rate)
         } catch (e: NumberFormatException) {
             return null
         }
-        val limit = java.math.BigDecimal.valueOf(currentFiatValue)
-            .multiply(java.math.BigDecimal.valueOf(SMALLEST_UNIT_RATE_MIN_RATIO))
-        if (asDecimal > limit) asDecimal.divide(perFiat) else asDecimal
+        val asDecimal = value.multiply(perFiat)
+        if (value.stripTrailingZeros().scale() > 0) {
+            asDecimal
+        } else {
+            if (currentFiatValue == null || currentFiatValue <= 0L) return null
+            val limit = java.math.BigDecimal.valueOf(currentFiatValue)
+                .multiply(java.math.BigDecimal.valueOf(SMALLEST_UNIT_RATE_MIN_RATIO))
+            if (asDecimal > limit) asDecimal.divide(perFiat) else asDecimal
+        }
     }.setScale(0, java.math.RoundingMode.DOWN)
     if (units.signum() <= 0 || units > java.math.BigDecimal.valueOf(Long.MAX_VALUE)) return null
     return TxStoredRate(currencyCode, units.longValueExact())
@@ -5442,9 +5450,12 @@ class CutoverUiDataService internal constructor(
             // Validated under the lock group extension takes: a group that gained a
             // member since the read is left for the next pass, as the choice of its
             // latest member was made without it and would overwrite a newer rate.
-            val unchanged = members.filter { m ->
-                txGroupCacheDao.countGroupMembers(m.groupId) == readCountByGroup[m.groupId]
-            }.takeIf { it.isNotEmpty() } ?: return@withLock 0
+            // One count query per group, not per member: the lock is held.
+            val unchangedGroups = readCountByGroup.filter { (groupId, readCount) ->
+                txGroupCacheDao.countGroupMembers(groupId) == readCount
+            }.keys
+            val unchanged = members.filter { it.groupId in unchangedGroups }
+                .takeIf { it.isNotEmpty() } ?: return@withLock 0
             val rows = unchanged.map { it.groupId }.distinct().chunked(500)
                 .flatMap { txDisplayCacheDao.getEntriesByIds(it) }
                 .associateBy { it.rowId }
