@@ -1266,11 +1266,15 @@ class PlatformSynchronizationService @Inject constructor(
 
                 coroutineScope {
                     try {
+                        // One scrypt derivation (N=65536: ~0.9 s of CPU and a ~64 MB
+                        // spike on a phone) shared by the secondary sync tasks below;
+                        // upgradeIdentity used to derive its own copy. Repairing a
+                        // missing contact keychain above still derives separately.
                         val myEncryptionKey = platformRepo.getWalletEncryptionKey()
 
                         awaitAll(
                             async {
-                                identityRepository.upgradeIdentity(platformRepo.getWalletEncryptionKey())
+                                identityRepository.upgradeIdentity(myEncryptionKey)
                             },
                             // fetch updated invitations
                             async {
