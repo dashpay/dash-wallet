@@ -56,12 +56,21 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
          * WorkManager persisted can start again in a process that is about to
          * resume an interrupted wipe.
          *
+         * The save is not recorded either when [scanSawCopiedRates] is false: the
+         * one-time copy of the dashj exchange rates
+         * ([de.schildbach.wallet.service.DashjRateMigration]) had not finished when
+         * this worker started, so the scan can have passed a transaction before its
+         * rate was copied. Recording the save would put that rate behind the mark,
+         * where no later Past save looks. Left unrecorded, the next Past save scans
+         * the whole history again.
+         *
          * @return what was published, or null when a reset stopped it
          */
         internal suspend fun publishUnlessWalletReset(
             walletResetInProgress: () -> Boolean,
             publish: suspend () -> TxMetadataSaveInfo,
-            recordSave: suspend () -> Unit
+            recordSave: suspend () -> Unit,
+            scanSawCopiedRates: Boolean = true
         ): TxMetadataSaveInfo? {
             if (walletResetInProgress()) {
                 return null
@@ -71,7 +80,11 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
                 if (walletResetInProgress()) {
                     return null
                 }
-                recordSave()
+                if (scanSawCopiedRates) {
+                    recordSave()
+                } else {
+                    log.info("publish txmetadata: save not recorded, the dashj rate copy was unfinished at the start")
+                }
             }
             return saveInfo
         }
@@ -82,11 +95,23 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
         WalletWipeState.inspect(applicationContext.filesDir, applicationContext.noBackupFilesDir) !=
         WalletWipeState.State.NONE
 
+    // An unreadable flag counts as not copied: the save is then not recorded.
+    private suspend fun dashjRatesCopied(): Boolean = try {
+        dashPayConfig.getPreservingErrors(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA) == true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("could not read whether the dashj rates were copied", e)
+        false
+    }
+
     override suspend fun doWorkWithBaseProgress(): Result {
 
         return try {
             org.bitcoinj.core.Context.propagate(walletDataProvider.wallet!!.context)
             val now = System.currentTimeMillis()
+            // Read before the scan starts, never after it.
+            val scanSawCopiedRates = dashjRatesCopied()
             setProgress(0)
             val saveInfo = publishUnlessWalletReset(
                 ::walletResetInProgress,
@@ -97,7 +122,8 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
                         setProgress(progress)
                     }
                 },
-                recordSave = { dashPayConfig.set(TRANSACTION_METADATA_LAST_PAST_SAVE, now) }
+                recordSave = { dashPayConfig.set(TRANSACTION_METADATA_LAST_PAST_SAVE, now) },
+                scanSawCopiedRates = scanSawCopiedRates
             )
             if (saveInfo == null) {
                 log.info("publish txmetadata skipped: $WALLET_RESET")

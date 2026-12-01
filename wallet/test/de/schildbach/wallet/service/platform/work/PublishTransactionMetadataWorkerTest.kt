@@ -29,12 +29,17 @@ class PublishTransactionMetadataWorkerTest {
     private val calls = mutableListOf<String>()
     private val complete = TxMetadataSaveInfo(itemsSaved = 3, itemsToSave = 3)
 
-    private suspend fun publish(resetChecks: List<Boolean>, saveInfo: TxMetadataSaveInfo = complete): TxMetadataSaveInfo? {
+    private suspend fun publish(
+        resetChecks: List<Boolean>,
+        saveInfo: TxMetadataSaveInfo = complete,
+        scanSawCopiedRates: Boolean = true
+    ): TxMetadataSaveInfo? {
         val answers = resetChecks.iterator()
         return PublishTransactionMetadataWorker.publishUnlessWalletReset(
             walletResetInProgress = { answers.next() },
             publish = { calls += "publish"; saveInfo },
-            recordSave = { calls += "record save" }
+            recordSave = { calls += "record save" },
+            scanSawCopiedRates = scanSawCopiedRates
         )
     }
 
@@ -61,6 +66,12 @@ class PublishTransactionMetadataWorkerTest {
         val partial = TxMetadataSaveInfo(itemsSaved = 1, itemsToSave = 3)
 
         assertEquals(partial, publish(resetChecks = listOf(false), saveInfo = partial))
+        assertEquals(listOf("publish"), calls)
+    }
+
+    @Test
+    fun aPublishThatStartedBeforeTheRateCopyFinishedIsNotRecorded() = runTest {
+        assertEquals(complete, publish(resetChecks = listOf(false, false), scanSawCopiedRates = false))
         assertEquals(listOf("publish"), calls)
     }
 }

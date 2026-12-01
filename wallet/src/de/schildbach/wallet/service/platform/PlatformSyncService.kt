@@ -2227,7 +2227,8 @@ class PlatformSynchronizationService @Inject constructor(
             return 0
         }
         progressListener?.invoke(0)
-        log.info(PUBLISH, txMetadataItems.joinToString("\n") { it.toString() })
+        // Ids only: an item holds the memo and the gift card number, PIN and barcode.
+        log.info(PUBLISH, "{} item(s): {}", txMetadataItems.size, txMetadataItems.joinToString { it.txId.toString() })
         val metadataList = txMetadataItems.map {
             TxMetadataItem(
                 it.txId.bytes.reversedArray(), // tx hash is stored in LE
@@ -2460,10 +2461,8 @@ class PlatformSynchronizationService @Inject constructor(
                         // make sure it is not already saved?
 
                         val previouslySaved = transactionMetadataDocumentDao.getTransactionMetadata(txHash.toTxId())
-                        log.info("publish: previously saved: {}", previouslySaved)
 
                         val saved = mergeTransactionMetadataDocuments(txHash, previouslySaved)
-                        log.info("publish: merged saved: {}", saved)
 
                         // A row holding the "null" text an older merge stored has no
                         // rate. Compared as it is, it would differ from the saved
@@ -2473,9 +2472,15 @@ class PlatformSynchronizationService @Inject constructor(
                             if (hasRate) metadata else metadata.copy(currencyCode = null, rate = null),
                             giftCard.firstOrNull()
                         )
-                        log.info("publish: item: {}", metadataItem)
                         val diff = metadataItem - saved
-                        log.info("publish: diff: {}", diff)
+                        // No record contents: they hold the memo and the gift card
+                        // number, PIN and barcode, and this log can go to support.
+                        log.info(
+                            "publish: {}: {} saved document(s), {}",
+                            txHash,
+                            previouslySaved.size,
+                            if (diff.isNotEmpty()) "changes to save" else "nothing to save"
+                        )
                         if (diff.isNotEmpty() && !transactionMetadataChangeCacheDao.has(diff)) {
                             transactionMetadataChangeCacheDao.insert(diff)
                         }
