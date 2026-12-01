@@ -5268,7 +5268,7 @@ class L1ShadowSyncServiceTest {
         )
         service.startSynced(source)
         assertEquals(
-            ReportParityBreakdown(previouslyStored, "failed (IllegalStateException: boom)"),
+            ReportParityBreakdown(previouslyStored, "failed (IllegalStateException)"),
             service.parityBreakdownForReport()
         )
         service.stop()

@@ -377,11 +377,20 @@ class ContactSupportViewModelTest {
     }
 
     @Test
-    fun gzipTo_leavesNoPartialArchive_whenTheSourceIsGone() {
-        val dest = File(tmp.root, "wallet.log.gz")
+    fun gzipTo_keepsAnEarlierReportsArchive_whenTheSourceIsGone() {
+        // An earlier report's archive, which its share target may not have opened yet.
+        val dest = tmp.newFile("wallet.log.gz").apply { writeText("earlier report") }
 
         assertThrows(IOException::class.java) { gzipTo(File(tmp.root, "missing.log"), dest) }
-        assertFalse(dest.exists())
+        assertEquals("earlier report", dest.readText())
+    }
+
+    @Test
+    fun copyTail_keepsAnEarlierReportsCopy_whenTheSourceIsGone() {
+        val dest = tmp.newFile("sdk-dash_spv-run.log").apply { writeText("earlier report") }
+
+        assertThrows(IOException::class.java) { copyTail(File(tmp.root, "missing.log"), dest, maxBytes = 4) }
+        assertEquals("earlier report", dest.readText())
     }
 
     @Test
@@ -401,16 +410,26 @@ class ContactSupportViewModelTest {
     }
 
     @Test
-    fun deletingOnFailure_removesThePartialFile_andRethrows() {
-        val dest = File(tmp.root, "partial.txt")
+    fun writingTo_removesThePartialFile_andRethrows() {
+        val dest = tmp.newFile("partial.txt").apply { writeText("earlier report") }
 
         val thrown = assertThrows(IllegalStateException::class.java) {
-            deletingOnFailure(dest) {
-                dest.writeText("half written")
+            writingTo(dest) { out ->
+                out.write("half written".toByteArray())
                 throw IllegalStateException("disk full")
             }
         }
         assertEquals("disk full", thrown.message)
         assertFalse(dest.exists())
+    }
+
+    @Test
+    fun writingTo_keepsAnEarlierReportsFile_whenDestCannotBeOpened() {
+        // A directory stands in for a dest whose open fails (EMFILE, EACCES).
+        val dest = tmp.newFolder("logcat.txt")
+        File(dest, "earlier").writeText("earlier report")
+
+        assertThrows(IOException::class.java) { writingTo(dest) { fail("never opened") } }
+        assertTrue(File(dest, "earlier").exists())
     }
 }
