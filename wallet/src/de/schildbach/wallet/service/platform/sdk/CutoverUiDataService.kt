@@ -649,9 +649,11 @@ internal data class TxStoredRate(val fiatCode: String, val fiatValue: Long, val 
  *    few thousand times in its whole history), and form 3 is always far above
  *    it. Above that ratio the value is divided back.
  *
- * Form 3 is a whole number of smallest units, so a decimal with a fraction
- * ("28.15") is form 1 by its form and is used as it is, with or without a
- * quote. A whole-number decimal ("28.0", "2.815E9", "2.5E7") is form 1 or 3
+ * Form 3 is a whole number of smallest units written by `Double.toString`:
+ * "28.0" or "2.815E9", never "28.00". So a decimal with a fraction ("28.15") and
+ * a whole one in any other spelling ("28.00", what the local writers store) are
+ * form 1 by their form and are used as they are, with or without a quote. A
+ * whole number spelled that way ("28.0", "2.815E9", "2.5E7") is form 1 or 3
  * and cannot be judged without [currentFiatValue] (rates not loaded, as during
  * a restore, or a currency no longer quoted). It is then not used: null, and
  * the row keeps the rate it has until a pass that has the quote. Using it
@@ -673,7 +675,9 @@ internal fun storedRateOrNull(currencyCode: String, rate: String, currentFiatVal
             return null
         }
         val asDecimal = value.multiply(perFiat)
-        if (value.stripTrailingZeros().scale() > 0) {
+        val ambiguous = value.stripTrailingZeros().scale() <= 0 &&
+            (rate.endsWith(".0") || rate.contains('E', ignoreCase = true))
+        if (!ambiguous) {
             asDecimal
         } else {
             if (currentFiatValue == null || currentFiatValue <= 0L) return null
@@ -6269,9 +6273,12 @@ class CutoverUiDataService internal constructor(
                     // metadata read before this pass suspended; a memo saved since
                     // found no row to decorate, and nothing delivers it again. Read
                     // under the lock, an edit either is in this read or finds the row.
-                    // Null when the read fails: the rows then insert as planned. A
-                    // transaction absent from a read that succeeded has no memo,
-                    // service tag or icon now (one cleared since the plan included).
+                    // Null when the read fails: nothing is inserted then. A row written
+                    // with the planned metadata would keep it, as later passes do not
+                    // decorate a row that exists; left out, the next reconcile walk
+                    // inserts it. A transaction absent from a read that succeeded has
+                    // no memo, service tag or icon now (one cleared since the plan
+                    // included).
                     val metadataNow = if (insertsAsPlanned.isEmpty()) {
                         null
                     } else {
@@ -6279,12 +6286,12 @@ class CutoverUiDataService internal constructor(
                             resolveMetadata(insertsAsPlanned.map { it.rowId })
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
-                            log.warn("presentable metadata re-read failed; rows insert as planned", t)
+                            log.warn("presentable metadata re-read failed; inserts left for the next pass", t)
                             null
                         }
                     }
                     val inserts = if (metadataNow == null) {
-                        insertsAsPlanned
+                        emptyList()
                     } else {
                         insertsWithCurrentMetadata(insertsAsPlanned, metadataNow)
                     }

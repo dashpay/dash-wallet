@@ -882,6 +882,10 @@ class CutoverUiDataServiceTest {
         assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15", null))
         assertEquals(TxStoredRate("USD", 7_310_000L), storedRateOrNull("USD", "0.0731", null))
         assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15", 1L))
+        // A whole rate as the local writers store it: Double.toString never writes
+        // two decimals, so this was never the smallest-unit form either.
+        assertEquals(TxStoredRate("USD", 2_800_000_000L), storedRateOrNull("USD", "28.00", null))
+        assertEquals(TxStoredRate("USD", 2_800_000_000L), storedRateOrNull("USD", "28.00", 1L))
         // The local smallest-unit form is recognised by its digits and needs no quote.
         assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2815000000", null))
     }

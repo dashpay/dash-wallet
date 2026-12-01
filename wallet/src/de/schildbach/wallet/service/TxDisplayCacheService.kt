@@ -1768,7 +1768,10 @@ class TxDisplayCacheService @Inject constructor(
                 }
                 val memos = planGroupMemoUpdates(firstMembers) { txId -> metadata[TxId.wrap(txId)]?.memo ?: "" }
                 val rows = memos.keys.chunked(500).flatMap { txDisplayCacheDao.getEntriesByIds(it) }
-                var missed = false
+                // A memo whose group row does not exist yet (the SDK pass, or the
+                // seed, has not written it) is not delivered again either.
+                val present = rows.mapTo(HashSet()) { it.rowId }
+                var missed = memos.any { (groupId, memo) -> memo.isNotEmpty() && groupId !in present }
                 val written = rows.count { row ->
                     val memo = memos.getValue(row.rowId)
                     if (memo == row.comment) return@count false

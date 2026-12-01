@@ -186,7 +186,10 @@ interface TxDisplayCacheDao {
         val nextOrderOf = memberships.map { it.groupId }.distinct().chunked(500)
             .flatMap { getNextSortOrders(it) }
             .associate { it.groupId to it.nextOrder }
-        val plan = planSeed(rows, memberships, existingGroupOf, nextOrderOf)
+        val groupsWithRow = nextOrderOf.keys.chunked(500)
+            .flatMap { getEntriesByIds(it) }
+            .mapTo(HashSet()) { it.rowId }
+        val plan = planSeed(rows, memberships, existingGroupOf, nextOrderOf, groupsWithRow)
         insertMissing(plan.rows)
         insertGroupEntries(plan.memberships)
         // A transaction now inside a multi-transaction group is shown by its group
@@ -286,15 +289,21 @@ internal data class SeedPlan(val rows: List<TxDisplayCacheEntry>, val membership
  * What the one-time seed of the history from the dashj wallet writes, given what
  * the SDK pass has grouped meanwhile: [existingGroupOf] is the multi-transaction
  * group a transaction is already in, [nextOrderOf] the next free sort order of a
- * group that already has members. Each transaction ends in exactly one place:
+ * group that already has members, [groupsWithRow] those of them that have their
+ * display row. Each transaction ends in exactly one place:
  *
  * - A transaction already in a group stays there: neither its membership nor a
  *   row of its own is seeded.
  * - A dashj group with a member the SDK put in ANOTHER group (the two disagree on
  *   the day) is not seeded at all, row and memberships. Its row would total
  *   members it does not get. Its other members are left for the SDK pass.
- * - Members joining a group that already has members are ordered after them, in
- *   their own order, so no two members of a group share a sort order.
+ * - Members joining a group the SDK pass already shows (it has members and its
+ *   row) are not seeded: the row totals the members it has, the insert leaves an
+ *   existing row alone, and a membership added without its amount would make the
+ *   row wrong for good. They are left for the SDK pass, which adds a member
+ *   together with its amount.
+ * - Members joining a group that has members but no row are ordered after them,
+ *   in their own order, so no two members of a group share a sort order.
  * - The row of every other group is seeded, also when all its members are members
  *   already: the insert leaves an existing row alone, and a group whose
  *   memberships were committed without their row (a process death in a version
@@ -307,12 +316,16 @@ internal fun planSeed(
     rows: List<TxDisplayCacheEntry>,
     memberships: List<TxGroupCacheEntry>,
     existingGroupOf: Map<String, String>,
-    nextOrderOf: Map<String, Int>
+    nextOrderOf: Map<String, Int>,
+    groupsWithRow: Set<String> = emptySet()
 ): SeedPlan {
     val multi = memberships.filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE }
     val conflicted = multi.filter { m -> existingGroupOf[m.txId].let { it != null && it != m.groupId } }
         .mapTo(HashSet()) { it.groupId }
-    val kept = memberships.filter { it.txId !in existingGroupOf && it.groupId !in conflicted }
+    val kept = memberships.filter {
+        it.txId !in existingGroupOf && it.groupId !in conflicted &&
+            (it.wrapperType == TxGroupCacheEntry.TYPE_SINGLE || it.groupId !in groupsWithRow)
+    }
     val joining = kept.filter { it.wrapperType != TxGroupCacheEntry.TYPE_SINGLE && it.groupId in nextOrderOf }
     val appended = joining.groupBy { it.groupId }.flatMap { (groupId, members) ->
         val base = nextOrderOf.getValue(groupId)

@@ -115,8 +115,29 @@ class TxDisplayCacheRebuildGuardTest {
     }
 
     @Test
-    fun seedJoiningAGroupTheSdkStarted_ordersItsMembersAfterTheExistingOnes() {
-        // The SDK pass already put "b" in the same group, at sort order 0.
+    fun seedDoesNotExtendAGroupTheSdkAlreadyShows() {
+        // The SDK pass already put "b" in the same group and wrote its row, which
+        // totals "b" alone. The seed cannot change that row, so it adds no members.
+        val memberships = listOf(
+            seedMember("coinjoin_2026-03-01", "a", 0),
+            seedMember("coinjoin_2026-03-01", "b", 1),
+            seedMember("s", "s", 0, TxGroupCacheEntry.TYPE_SINGLE)
+        )
+        val plan = planSeed(
+            listOf(seedRow("coinjoin_2026-03-01"), seedRow("s")),
+            memberships,
+            existingGroupOf = mapOf("b" to "coinjoin_2026-03-01"),
+            nextOrderOf = mapOf("coinjoin_2026-03-01" to 1),
+            groupsWithRow = setOf("coinjoin_2026-03-01")
+        )
+
+        // "a" is left for the SDK pass; the single is seeded as usual.
+        assertEquals(listOf(memberships[2]), plan.memberships)
+    }
+
+    @Test
+    fun seedJoiningAGroupWithoutItsRow_ordersItsMembersAfterTheExistingOnes() {
+        // "b" is in the group at sort order 0, and the group has no row.
         val memberships = listOf(
             seedMember("coinjoin_2026-03-01", "a", 0),
             seedMember("coinjoin_2026-03-01", "b", 1),
