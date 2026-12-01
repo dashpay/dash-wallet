@@ -22,6 +22,7 @@ import android.os.Bundle
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.WalletLoadAware
@@ -88,11 +89,15 @@ class InviteHandlerActivity : AppCompatActivity(), WalletLoadAware {
         if (intent != null) {
             lifecycleScope.launch {
                 val invitation = viewModel.handleInvite(intent)
-                if (invitation != null) {
-                    handleInvite(invitation)
-                } else {
-                    log.info("No valid invitation found in intent, finishing activity")
-                    finish()
+                // Navigates on: only with this screen in front, not over an
+                // app the user switched to while the invite was read.
+                withResumed {
+                    if (invitation != null) {
+                        handleInvite(invitation)
+                    } else {
+                        log.info("No valid invitation found in intent, finishing activity")
+                        finish()
+                    }
                 }
             }
         } else {

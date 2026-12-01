@@ -22,6 +22,7 @@ import android.content.ClipData
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import de.schildbach.wallet.WalletApplication
 import io.mockk.every
@@ -35,6 +36,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.util.function.Consumer
 
@@ -96,21 +98,44 @@ class WalletLoadAwareEntryTest {
         val app = mockk<WalletApplication>(relaxed = true) {
             every { whenLaunchWalletLoadFinishes(capture(waiter)) } returns true
         }
-        val controller = Robolectric.buildActivity(ComponentActivity::class.java).create()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).create().start().resume()
         var ran = 0
 
         controller.get().afterLaunchWalletLoad(app) { ran++ }
         assertEquals("nothing runs while the wallet loads", 0, ran)
 
         waiter.captured.accept(true)
+        shadowOf(Looper.getMainLooper()).idle()
         assertEquals("runs once the load has finished", 1, ran)
 
         // A screen closed while waiting (Back): its waiter is removed, and an
         // answer that still arrives does nothing.
-        controller.destroy()
+        controller.pause().stop().destroy()
         verify { app.removeLaunchWalletLoadCallback(waiter.captured) }
         waiter.captured.accept(true)
+        shadowOf(Looper.getMainLooper()).idle()
         assertEquals(1, ran)
+    }
+
+    @Test
+    fun `a load that ends while the user is in another app goes on only once the screen is back in front`() {
+        val waiter = slot<Consumer<Boolean>>()
+        val app = mockk<WalletApplication>(relaxed = true) {
+            every { whenLaunchWalletLoadFinishes(capture(waiter)) } returns true
+        }
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).create().start().resume()
+        var ran = 0
+        controller.get().afterLaunchWalletLoad(app) { ran++ }
+
+        controller.pause().stop() // Home, or another app
+        waiter.captured.accept(true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("never navigates while in the background", 0, ran)
+
+        controller.start().resume()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, ran)
+        controller.pause().stop().destroy()
     }
 
     @Test

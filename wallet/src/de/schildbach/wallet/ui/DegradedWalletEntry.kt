@@ -7,7 +7,10 @@ import android.content.Intent
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import de.schildbach.wallet.WalletApplication
+import kotlinx.coroutines.launch
 import java.util.function.Consumer
 
 /**
@@ -87,9 +90,17 @@ internal fun entryIntentCopy(original: Intent, component: ComponentName): Intent
  * For a transparent [de.schildbach.wallet.WalletLoadAware] screen that must
  * keep its caller (a result, a share's content grant) instead of handing over
  * to the loading screen. [then] does not run once this screen is finishing.
+ *
+ * After a wait, [then] runs only once this screen is in front again
+ * (resumed): it navigates on at once, which must not bring the wallet back
+ * over an app the user switched to while the wallet loaded.
  */
 internal fun ComponentActivity.afterLaunchWalletLoad(application: WalletApplication, then: () -> Unit) {
-    val waiter = Consumer<Boolean> { if (!isFinishing && !isDestroyed) then() }
+    val waiter = Consumer<Boolean> {
+        if (!isFinishing && !isDestroyed) {
+            lifecycleScope.launch { withResumed { if (!isFinishing) then() } }
+        }
+    }
     if (!application.whenLaunchWalletLoadFinishes(waiter)) {
         then()
         return
