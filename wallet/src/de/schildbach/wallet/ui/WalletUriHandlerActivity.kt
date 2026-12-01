@@ -86,13 +86,11 @@ class WalletUriHandlerActivity : AppCompatActivity(), WalletLoadAware {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        // The delivered intent is the request handled now, once the wallet
-        // has loaded: it becomes this screen's intent then, so the result
-        // callbacks (which read intent.data) answer the request they handled.
-        afterLaunchWalletLoad(application as WalletApplication) {
-            setIntent(intent)
-            handleIntent(intent)
-        }
+        // The first request is handled again, as before the wallet-load wait:
+        // the result callbacks read getIntent().data, and a request still in
+        // flight (an address being generated) must be answered with its own
+        // data, never a later one's. Once the wallet has loaded.
+        afterLaunchWalletLoad(application as WalletApplication) { handleIntent(getIntent()) }
     }
 
     private fun handleIntent(intent: Intent) {

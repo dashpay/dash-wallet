@@ -44,6 +44,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import androidx.viewpager2.widget.ViewPager2
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.WalletApplication
@@ -212,7 +213,11 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
                 // that finishes this screen before the recreation still
                 // discards it (onDestroy), and recreate() itself is not a
                 // finish, so it discards nothing.
-                recreate()
+                //
+                // Only once this screen is in front: the recreated screen
+                // routes on at once (startActivity), which must not bring the
+                // wallet back over an app the user switched to while it loaded.
+                lifecycleScope.launch { withResumed { recreate() } }
             }
             return
         }
