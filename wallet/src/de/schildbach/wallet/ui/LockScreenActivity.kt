@@ -20,6 +20,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
+import android.os.Looper
 import android.os.Parcel
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.view.View
@@ -270,10 +271,15 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
 
         onCreateWithWallet(state)
         // Results that came back while this screen waited (a picker after a
-        // process death), now that the subclass's launchers are set up.
-        @Suppress("DEPRECATION")
-        launchWalletLoadWait.redeliverResults { requestCode, resultCode, data ->
-            onActivityResult(requestCode, resultCode, data)
+        // process death), once the screen is up: the next main-thread
+        // message, after onStart has created restored fragments' views (a
+        // dialog fragment reads its views in onActivityResult).
+        Handler(Looper.getMainLooper()).post {
+            if (isFinishing || isDestroyed) return@post
+            @Suppress("DEPRECATION")
+            launchWalletLoadWait.redeliverResults { requestCode, resultCode, data ->
+                onActivityResult(requestCode, resultCode, data)
+            }
         }
     }
 
