@@ -517,7 +517,15 @@ class SdkDashPayWritesTest {
             // note-value arithmetic guards in select_notes
             DashSdkError.PlatformWallet.WalletOperation(
                 "shielded transfer failed: Shielded build error: amount + fee overflows u64"
-            )
+            ),
+            // a third-party shield (Type 15 / 21) to this wallet's own Orchard address,
+            // refused by resolve_shield_recipient before anything is built
+            DashSdkError.PlatformWallet.WalletOperation(
+                "shielded shield failed: Shielded build error: recipient belongs to this shielded " +
+                    "account; use the self-shield entry point (no recipient) instead"
+            ),
+            // an earlier identity shield is unresolved: this one was never built
+            DashSdkError.PlatformWallet.ShieldedIdentityDebitPending("earlier identity debit unresolved")
         )
         for (error in liveShapes) {
             val result = classifyBroadcastFailure(error)
@@ -571,6 +579,215 @@ class SdkDashPayWritesTest {
                 "${error.javaClass.simpleName} must be Ambiguous",
                 result is SdkWriteResult.Ambiguous
             )
+            assertSame(error, (result as SdkWriteResult.Ambiguous).cause)
+        }
+    }
+
+    @Test
+    fun classify_typedUnconfirmed_isAmbiguous_whateverItsDiagnosticSays() {
+        // dashpay/platform#5556: the typed unconfirmed outcome embeds the SDK's unproven
+        // diagnostic, which may read exactly like a pre-broadcast refusal.
+        val preBroadcastLooking = listOf(
+            "no private key stored for key 1",
+            "Invalid identity data: no encryption key",
+            "Insufficient funds: available 1, required 2",
+            "asset lock coin selection is short",
+            "SPV client not started",
+            "invalid platform address",
+            "User not authenticated"
+        )
+        for (diagnostic in preBroadcastLooking) {
+            val errors = listOf<Throwable>(
+                DashSdkError.StateTransitionResultUnconfirmed(diagnostic),
+                DashSdkError.PlatformWallet.TransactionBroadcastUnconfirmed(diagnostic),
+                DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed(diagnostic),
+                DashSdkError.PlatformWallet.MasternodeWithdrawalUnconfirmed(diagnostic),
+                RuntimeException(diagnostic, DashSdkError.StateTransitionResultUnconfirmed(diagnostic))
+            )
+            for (error in errors) {
+                assertTrue("$diagnostic must stay unconfirmed", isSubmissionOutcomeUnconfirmed(error))
+                val result = classifyBroadcastFailure(error)
+                assertTrue("${error.javaClass.simpleName}($diagnostic) must be Ambiguous", result is SdkWriteResult.Ambiguous)
+                assertSame(error, (result as SdkWriteResult.Ambiguous).cause)
+            }
+        }
+        assertFalse(isSubmissionOutcomeUnconfirmed(DashSdkError.Timeout("dapi timeout")))
+        assertFalse(isSubmissionOutcomeUnconfirmed(DashSdkError.PlatformWallet.PublicContactRequestUnconfirmed("held")))
+        assertFalse(isSubmissionOutcomeUnconfirmed(RuntimeException("state transition outcome is unconfirmed")))
+    }
+
+    @Test
+    fun classify_platformShieldCapacityExceeded_isNotBroadcast_directAndWrapped() {
+        val direct = DashSdkError.PlatformWallet.PlatformShieldCapacityExceeded("capacity exceeded")
+        val wrapped = RuntimeException("shield failed", direct)
+        for (error in listOf<Throwable>(direct, wrapped)) {
+            val result = classifyBroadcastFailure(error)
+            assertTrue("${error.javaClass.simpleName} must be NotBroadcast", result is SdkWriteResult.NotBroadcast)
+            result as SdkWriteResult.NotBroadcast
+            assertEquals(REASON_PLATFORM_SHIELD_CAPACITY_EXCEEDED, result.reason)
+            assertSame(error, result.cause)
+        }
+    }
+
+    @Test
+    fun classify_unconfirmedWrappingPlatformShieldCapacityExceeded_staysAmbiguous() {
+        val capacity = DashSdkError.PlatformWallet.PlatformShieldCapacityExceeded("capacity exceeded")
+        val errors = listOf<Throwable>(
+            DashSdkError.StateTransitionResultUnconfirmed("unproven", capacity),
+            DashSdkError.PlatformWallet.TransactionBroadcastUnconfirmed("unproven", capacity),
+            // The capacity error outermost, an unconfirmed outcome deeper in the chain.
+            DashSdkError.PlatformWallet.PlatformShieldCapacityExceeded(
+                "capacity exceeded",
+                DashSdkError.StateTransitionResultUnconfirmed("unproven")
+            )
+        )
+        for (error in errors) {
+            val result = classifyBroadcastFailure(error)
+            assertTrue("${error.javaClass.simpleName} must be Ambiguous", result is SdkWriteResult.Ambiguous)
+            assertSame(error, (result as SdkWriteResult.Ambiguous).cause)
+        }
+    }
+
+    /**
+     * The 5.2 SDK's typed shielded-spend refusals, all raised before any note is reserved or
+     * anything built (so before submission): each is NotBroadcast with its own reason, and the
+     * External Send maps it to an editable NotSent. Messages are the Rust Display texts.
+     */
+    @Test
+    fun classify_typedShieldedPreSubmissionRefusals_areNotBroadcast() {
+        val cases = listOf(
+            Triple(
+                DashSdkError.PlatformWallet.ShieldedWithdrawalAmountOutOfRange(
+                    "Shielded withdrawal amount 1 is outside the allowed range 2 to 3"
+                ),
+                REASON_SHIELDED_WITHDRAWAL_AMOUNT_OUT_OF_RANGE,
+                NotSentReason.GENERIC
+            ),
+            Triple(
+                DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes(
+                    "Shielded spend needs 7 notes, more than the 6 one transition can spend"
+                ),
+                REASON_SHIELDED_SPEND_TOO_MANY_NOTES,
+                NotSentReason.GENERIC
+            ),
+            Triple(
+                DashSdkError.PlatformWallet.ShieldedMerkleWitnessUnavailable(
+                    "Shielded Merkle witness unavailable: no checkpoint of the commitment tree covers the note"
+                ),
+                REASON_SHIELDED_MERKLE_WITNESS_UNAVAILABLE,
+                NotSentReason.NOT_SYNCED
+            )
+        )
+        for ((error, reason, notSent) in cases) {
+            val result = classifyBroadcastFailure(error)
+            assertTrue("${error.javaClass.simpleName} must be NotBroadcast", result is SdkWriteResult.NotBroadcast)
+            result as SdkWriteResult.NotBroadcast
+            assertEquals(reason, result.reason)
+            assertSame(error, result.cause)
+            assertEquals(error.javaClass.simpleName, notSent, notSentReasonFor(result))
+        }
+    }
+
+    /** An unconfirmed submission still wins over each typed refusal, wherever it sits in the chain. */
+    @Test
+    fun classify_unconfirmedOutcome_winsOverTypedShieldedRefusals() {
+        val refusals = listOf<(Throwable?) -> Throwable>(
+            { DashSdkError.PlatformWallet.ShieldedWithdrawalAmountOutOfRange("out of range", it) },
+            { DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes("too many notes", it) },
+            { DashSdkError.PlatformWallet.ShieldedMerkleWitnessUnavailable("no witness", it) }
+        )
+        for (refusal in refusals) {
+            val errors = listOf(
+                DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("unproven", refusal(null)),
+                refusal(DashSdkError.StateTransitionResultUnconfirmed("unproven"))
+            )
+            for (error in errors) {
+                val result = classifyBroadcastFailure(error)
+                assertTrue("${error.javaClass.simpleName} must be Ambiguous", result is SdkWriteResult.Ambiguous)
+                assertSame(error, (result as SdkWriteResult.Ambiguous).cause)
+            }
+        }
+    }
+
+    @Test
+    fun classify_insufficientAddressBalance_isNotBroadcast_withStaticReason() {
+        // dpp AddressNotEnoughFundsError as rs-sdk fetch_inputs_with_nonce raises it when a
+        // cached Platform-address balance is stale; the Display names the address.
+        val address = "tdash1kzm3e3vqq5h3wtwm6kj4r8xsjv3mnfqx7cvv8g"
+        val shapes = listOf<Throwable>(
+            DashSdkError.ProtocolError(
+                "Protocol error: consensus error: Insufficient address balance for $address: " +
+                    "has 1000, requires at least 2000"
+            ),
+            DashSdkError.PlatformWallet.WalletOperation(
+                "Failed to top up identity from addresses: Insufficient address balance for " +
+                    "$address: has 1000, requires at least 2000"
+            )
+        )
+        for (error in shapes) {
+            val result = classifyBroadcastFailure(error)
+            assertTrue("${error.javaClass.simpleName} must be NotBroadcast", result is SdkWriteResult.NotBroadcast)
+            result as SdkWriteResult.NotBroadcast
+            assertEquals(REASON_PRE_BROADCAST_BUILD_SHORTFALL, result.reason)
+            assertFalse("the reason must not carry the address", result.reason.contains(address))
+            assertFalse(result.reason.contains("Insufficient address balance"))
+            assertSame(error, result.cause)
+        }
+    }
+
+    @Test
+    fun classify_insufficientIdentityCredits_isNotBroadcast_withStaticReason() {
+        val identityId = "8tB4nDJdwZ6r5n5o5GkZ5W5YH9K3XB3vZ2q6Wc6tqGQX"
+        val error = DashSdkError.PlatformWallet.InsufficientIdentityCredits(
+            identityId = identityId,
+            requiredCredits = 2_000_000uL,
+            availableCredits = 1_000_000uL
+        )
+        val result = classifyBroadcastFailure(error)
+        assertTrue(result is SdkWriteResult.NotBroadcast)
+        result as SdkWriteResult.NotBroadcast
+        assertEquals(REASON_PRE_BROADCAST_BUILD_SHORTFALL, result.reason)
+        assertFalse("the reason must not carry the identity", result.reason.contains(identityId))
+        assertSame(error, result.cause)
+    }
+
+    @Test
+    fun classify_identityShieldNonceFetchFailure_isNotBroadcast() {
+        val error = DashSdkError.PlatformWallet.WalletOperation(
+            "shielded shield from identity to recipient failed: Shielded build error: " +
+                "fetch identity nonce: Dapi client error: no available addresses to use"
+        )
+        val result = classifyBroadcastFailure(error)
+        assertTrue(result is SdkWriteResult.NotBroadcast)
+        result as SdkWriteResult.NotBroadcast
+        assertEquals("pre-broadcast shielded build-input validation failure", result.reason)
+        assertSame(error, result.cause)
+    }
+
+    @Test
+    fun classify_newPreBroadcastShapes_wrappedInUnconfirmed_stayAmbiguous() {
+        // The unconfirmed arm runs first: a possibly executed submission whose diagnostic
+        // reads like one of the new pre-broadcast refusals must stay Ambiguous.
+        val credits = DashSdkError.PlatformWallet.InsufficientIdentityCredits(
+            identityId = "id",
+            requiredCredits = 2uL,
+            availableCredits = 1uL
+        )
+        val errors = listOf<Throwable>(
+            DashSdkError.StateTransitionResultUnconfirmed("Insufficient address balance for a: has 1, requires at least 2"),
+            DashSdkError.PlatformWallet.TransactionBroadcastUnconfirmed("Insufficient address balance for a"),
+            DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("fetch identity nonce: timeout"),
+            DashSdkError.StateTransitionResultUnconfirmed("unproven", credits),
+            DashSdkError.PlatformWallet.InsufficientIdentityCredits(
+                identityId = "id",
+                requiredCredits = 2uL,
+                availableCredits = 1uL,
+                cause = DashSdkError.StateTransitionResultUnconfirmed("unproven")
+            )
+        )
+        for (error in errors) {
+            val result = classifyBroadcastFailure(error)
+            assertTrue("${error.javaClass.simpleName}(${error.message}) must be Ambiguous", result is SdkWriteResult.Ambiguous)
             assertSame(error, (result as SdkWriteResult.Ambiguous).cause)
         }
     }
