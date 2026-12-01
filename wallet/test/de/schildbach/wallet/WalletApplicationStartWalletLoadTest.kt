@@ -21,10 +21,12 @@ import android.app.Activity
 import android.app.Application
 import android.content.Intent
 import android.os.Looper
+import de.schildbach.wallet.util.AnrSupervisor
 import de.schildbach.wallet.util.DeferredWalletLoad
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.just
+import io.mockk.mockk
 import io.mockk.runs
 import io.mockk.spyk
 import io.mockk.verify
@@ -194,6 +196,24 @@ class WalletApplicationStartWalletLoadTest {
         assertTrue(WalletApplication.awaitsWalletLoadBeforeCreate(plain, false))
         assertFalse(WalletApplication.awaitsWalletLoadBeforeCreate(aware, false))
         assertFalse("never during a safe-mode retry", WalletApplication.awaitsWalletLoadBeforeCreate(plain, true))
+    }
+
+    @Test
+    fun `a launch completed twice starts the watchdog once`() {
+        // A worker that cannot start completes inline during onCreate: the
+        // posted completion and the end of onCreate both call completeLaunch.
+        // AnrSupervisor.start() would queue its runnable a second time.
+        val supervisor = mockk<AnrSupervisor>(relaxed = true)
+        WalletApplication::class.java.getDeclaredField("anrSupervisor").apply {
+            isAccessible = true
+            set(app, supervisor)
+        }
+        every { app.completeLaunch() } answers { callOriginal() }
+
+        app.completeLaunch()
+        app.completeLaunch()
+
+        verify(exactly = 1) { supervisor.start() }
     }
 
     private fun gate(): DeferredWalletLoad = field("deferredWalletLoad") as DeferredWalletLoad

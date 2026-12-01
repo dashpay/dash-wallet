@@ -323,6 +323,8 @@ public class WalletApplication extends MultiDexApplication
 
     private AutoLogout autoLogout;
     private AnrSupervisor anrSupervisor;
+    /** This launch has completed (see {@link #completeLaunch}). Main thread only. */
+    private boolean launchCompleted = false;
 
     /**
      * True from the moment the user confirms Reset Wallet until the wipe has
@@ -736,8 +738,10 @@ public class WalletApplication extends MultiDexApplication
      * The launch succeeded: start the ANR watchdog, then write the
      * launch-complete milestone. Main thread, after onCreate has run to its
      * end (directly from its last line, or posted by
-     * {@link #finishDeferredWalletLoad}). May run twice for one launch; both
-     * steps are idempotent.
+     * {@link #finishDeferredWalletLoad}). Both can happen for one launch (a
+     * worker that could not start completes inline during onCreate); only the
+     * first runs, because AnrSupervisor.start() queues its runnable again
+     * until the first one has begun.
      *
      * The watchdog starts only now, not earlier in onCreate: the first
      * activity's deliberate wait for the wallet load in onActivityPreCreated
@@ -748,6 +752,10 @@ public class WalletApplication extends MultiDexApplication
     @VisibleForTesting
     @MainThread
     void completeLaunch() {
+        if (launchCompleted) {
+            return;
+        }
+        launchCompleted = true;
         try {
             if (anrSupervisor == null) {
                 anrSupervisor = new AnrSupervisor();
@@ -909,7 +917,8 @@ public class WalletApplication extends MultiDexApplication
         // onCreate (a worker that could not start, or a main-thread reader
         // there), and the launch is a success only once onCreate has returned.
         // A post made during onCreate runs after it; in the inline case the
-        // end of onCreate also completes the launch, which is harmless.
+        // end of onCreate also completes the launch, and completeLaunch runs
+        // only the first of the two.
         if (!safeModeRetryInProgress) {
             new Handler(Looper.getMainLooper()).post(this::completeLaunch);
             // The screens waiting for this load go on: the gate is complete
