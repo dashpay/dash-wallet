@@ -206,7 +206,10 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
         // none, and keeps that state for the screen created again. The
         // injected fields are not set yet here.
         val waiting = launchWalletLoadWait.begin(walletApplicationBeforeInjection(), savedInstanceState)
-        super.onCreate(if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState))
+        // Null for a screen first created fresh, even when it is created again
+        // after its wait: a payment link is then still parsed from the intent.
+        val state = if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState)
+        super.onCreate(state)
         if (waiting) {
             skippedWalletSetup = true
             launchWalletLoadWait.hold(this, R.drawable.splash_background)
@@ -265,7 +268,13 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
 
         setupBackupSeedReminder()
 
-        onCreateWithWallet(savedInstanceState)
+        onCreateWithWallet(state)
+        // Results that came back while this screen waited (a picker after a
+        // process death), now that the subclass's launchers are set up.
+        @Suppress("DEPRECATION")
+        launchWalletLoadWait.redeliverResults { requestCode, resultCode, data ->
+            onActivityResult(requestCode, resultCode, data)
+        }
     }
 
     /** The application before super.onCreate injects [walletApplication] (set by hand in tests). */
@@ -775,6 +784,14 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
         super.onNewIntent(intent)
         // While waiting for the wallet load: the screen created again handles it.
         launchWalletLoadWait.onNewIntent(this, intent)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        // While waiting for the wallet load: kept for the screen created again.
+        if (launchWalletLoadWait.onActivityResult(requestCode, resultCode, data)) return
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

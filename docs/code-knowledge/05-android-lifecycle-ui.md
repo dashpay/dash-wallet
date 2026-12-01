@@ -75,6 +75,10 @@ and #1594: activity pre-create, onboarding, `LockScreenActivity`, a CrowdNode no
   overrides checks the wait (`skippedWalletSetup` in `LockScreenActivity` subclasses), and an override of
   `onSaveInstanceState` must not overwrite the held state. `LockScreenActivity` subclass setup belongs in
   `onCreateWithWallet`.
+- After the wait, read the state `stateToRestore` returns, never the raw `savedInstanceState`: `recreate()` passes a
+  non-null bundle to a screen first created fresh, which must still parse its link. Activity results delivered while
+  waiting are kept and replayed after setup (`redeliverResults`). Widget callbacks treat a load in progress as
+  not ready instead of reading the wallet.
 - Recovery-UI checks skip the wait during a safe-mode retry.
 - Mutators and savers wait with no bound and ignore interrupts: `awaitDeferredWalletLoadForMutation()`. A timeout must
   never grant access to an unfinished wallet (#1585).

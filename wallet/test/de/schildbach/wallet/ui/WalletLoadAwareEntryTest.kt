@@ -83,17 +83,34 @@ class WalletLoadAwareEntryTest {
         var setupRan = false
         var createdWith: Bundle? = null
         var recreateRequests = 0
+        val results = mutableListOf<Triple<Int, Int, Intent?>>()
 
         override fun onCreate(savedInstanceState: Bundle?) {
             val waiting = wait.begin(application, savedInstanceState)
-            super.onCreate(if (waiting) null else wait.stateToRestore(savedInstanceState))
+            val state = if (waiting) null else wait.stateToRestore(savedInstanceState)
+            super.onCreate(state)
             if (waiting) {
                 wait.hold(this)
                 return
             }
             wait.restoreDeliveredIntent(this)
             setupRan = true
-            createdWith = savedInstanceState
+            createdWith = state
+            wait.redeliverResults { requestCode, resultCode, data -> onActivityResult(requestCode, resultCode, data) }
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+            if (wait.onActivityResult(requestCode, resultCode, data)) return
+            @Suppress("DEPRECATION")
+            super.onActivityResult(requestCode, resultCode, data)
+            results += Triple(requestCode, resultCode, data)
+        }
+
+        /** As the system delivers a result to this screen. */
+        fun deliverResult(requestCode: Int, resultCode: Int, data: Intent?) {
+            @Suppress("DEPRECATION")
+            onActivityResult(requestCode, resultCode, data)
         }
 
         override fun onNewIntent(intent: Intent) {
@@ -224,6 +241,41 @@ class WalletLoadAwareEntryTest {
         app.loading = false
         val recreated = Robolectric.buildActivity(WaitingActivity::class.java, first).create(held).get()
         assertEquals(second.data, recreated.intent.data)
-        assertFalse("its own entry is not passed on", recreated.createdWith!!.keySet().any { it.contains("launch_wait") })
+        assertNull("first created fresh: nothing to restore, and none of the wait's own entries", recreated.createdWith)
+    }
+
+    @Test
+    fun `a screen first created fresh is still fresh when it is created again after its wait`() {
+        val waiting = Robolectric.buildActivity(WaitingActivity::class.java).create().start().resume()
+        val held = Bundle()
+        waiting.pause().stop().saveInstanceState(held)
+        waiting.destroy()
+
+        // recreate() hands the new screen a non-null bundle; a payment link
+        // must still be parsed from the intent, as on a first creation.
+        app.loading = false
+        val recreated = Robolectric.buildActivity(WaitingActivity::class.java).create(held).get()
+        assertTrue(recreated.setupRan)
+        assertNull(recreated.createdWith)
+    }
+
+    @Test
+    fun `a result that comes back while the screen waits is delivered once it is created again`() {
+        val original = Bundle().apply { putString("profile", "editing") }
+        val waiting = Robolectric.buildActivity(WaitingActivity::class.java).create(original).start().resume()
+        val photo = Intent().setData(Uri.parse("content://photos/1"))
+        waiting.get().deliverResult(7, android.app.Activity.RESULT_OK, photo)
+        assertTrue("not handled by the waiting screen", waiting.get().results.isEmpty())
+
+        val held = Bundle()
+        waiting.pause().stop().saveInstanceState(held)
+        waiting.destroy()
+
+        app.loading = false
+        val recreated = Robolectric.buildActivity(WaitingActivity::class.java).create(held).get()
+        assertEquals(1, recreated.results.size)
+        assertEquals(android.app.Activity.RESULT_OK, recreated.results.single().second)
+        assertEquals(photo.data, recreated.results.single().third?.data)
+        assertEquals("editing", recreated.createdWith?.getString("profile"))
     }
 }

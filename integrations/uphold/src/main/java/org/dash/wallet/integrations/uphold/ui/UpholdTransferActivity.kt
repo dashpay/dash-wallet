@@ -88,7 +88,9 @@ class UpholdTransferActivity : InteractionAwareActivity(), WalletLoadAware {
         // again once the wallet has loaded (LaunchWalletLoadWait); the amount
         // screen reads the wallet. Decided before super.onCreate.
         val waiting = launchWalletLoadWait.begin(application, savedInstanceState)
-        super.onCreate(if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState))
+        // Null for a screen first created fresh, even when created again after its wait.
+        val state = if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState)
+        super.onCreate(state)
         if (waiting) {
             launchWalletLoadWait.hold(this)
             return
@@ -98,7 +100,7 @@ class UpholdTransferActivity : InteractionAwareActivity(), WalletLoadAware {
         setContentView(R.layout.activity_uphold_tranfser)
         balance = Dash.valueOf(intent.extras?.getLong(EXTRA_MAX_AMOUNT, 0L) ?: 0L)
 
-        if (savedInstanceState == null) {
+        if (state == null) {
             val fragment = EnterAmountFragment.newInstanceDash()
             supportFragmentManager.beginTransaction()
                 .replace(R.id.container, fragment)

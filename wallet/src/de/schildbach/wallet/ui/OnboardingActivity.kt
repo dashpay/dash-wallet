@@ -23,6 +23,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -199,6 +201,16 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
             return
         }
         launchWalletLoadWait.restoreDeliveredIntent(this)
+        // Results that came back while this screen waited (a flow it started,
+        // after a process death), once this onCreate has routed: the next
+        // main-thread message.
+        Handler(Looper.getMainLooper()).post {
+            if (isFinishing || isDestroyed) return@post
+            @Suppress("DEPRECATION")
+            launchWalletLoadWait.redeliverResults { requestCode, resultCode, data ->
+                onActivityResult(requestCode, resultCode, data)
+            }
+        }
         if (pinRetryController.isLockedForever && !walletApplication.isWalletWipeRecoveryRequired) {
             val binding = ActivityOnboardingPermLockBinding.inflate(layoutInflater)
             setContentView(binding.root)
@@ -768,6 +780,8 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        // While waiting for the wallet load: kept for the screen created again.
+        if (launchWalletLoadWait.onActivityResult(requestCode, resultCode, data)) return
         super.onActivityResult(requestCode, resultCode, data)
 
         if (requestCode == REGULAR_FLOW_TUTORIAL_REQUEST_CODE) {

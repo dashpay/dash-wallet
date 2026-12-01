@@ -201,14 +201,16 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
 
     /**
      * No wallet to show. Every widget callback runs on the main thread, and
-     * during a safe-mode retry getWallet() would wait there for the retry's
-     * parse (minutes on a large wallet: a broadcast or input-dispatch ANR on
-     * the recovery screen). So a retry in progress counts as not ready, and
-     * the widget is left as it is; the retry refreshes it when it succeeds
-     * (WalletApplication.completeSafeModeRetry).
+     * while a wallet load runs getWallet() would wait there for its parse
+     * (seconds on a large wallet at every launch, minutes for a safe-mode
+     * retry): a broadcast ANR, or an input-dispatch ANR on the screen waiting
+     * for the load. So a load in progress counts as not ready, and the widget
+     * is left as it is; the load refreshes it when it succeeds
+     * (WalletApplication.finishDeferredWalletLoad, completeSafeModeRetry).
      */
     private static boolean walletNotReady(Context context) {
         final WalletApplication application = (WalletApplication) context.getApplicationContext();
-        return application.isSafeModeRetryInProgress() || application.getWallet() == null;
+        return application.isSafeModeRetryInProgress() || application.isLaunchWalletLoadInProgress()
+                || application.getWallet() == null;
     }
 }

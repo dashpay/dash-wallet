@@ -116,14 +116,17 @@ fun ComponentActivity.afterLaunchWalletLoad(status: LaunchWalletLoadStatus, then
  * some of which read the wallet as they attach):
  * ```
  * val waiting = wait.begin(application, savedInstanceState)
- * super.onCreate(if (waiting) null else wait.stateToRestore(savedInstanceState))
+ * val state = if (waiting) null else wait.stateToRestore(savedInstanceState)
+ * super.onCreate(state)
  * if (waiting) { wait.hold(this); return }
  * wait.restoreDeliveredIntent(this)
+ * // ... setup, reading `state`, never savedInstanceState ...
+ * wait.redeliverResults { rc, result, data -> onActivityResult(rc, result, data) }
  * ```
- * plus [onNewIntent] and [onSaveInstanceState] from the activity's own, and a
- * check of [waiting] in every other callback the activity overrides: the
- * waiting screen is started, resumed, paused and stopped like any other, with
- * none of its own setup done.
+ * plus [onNewIntent], [onSaveInstanceState] and [onActivityResult] from the
+ * activity's own, and a check of [waiting] in every other callback the
+ * activity overrides: the waiting screen is started, resumed, paused and
+ * stopped like any other, with none of its own setup done.
  */
 class LaunchWalletLoadWait {
     /** The screen is waiting for the load; it skipped its own setup. */
@@ -137,6 +140,14 @@ class LaunchWalletLoadWait {
     private var deliveredIntent: Intent? = null
 
     /**
+     * Activity results delivered while waiting (a restored screen whose
+     * picker or permission request returned during the load), kept for the
+     * recreated screen: the waiting screen has none of its own callbacks set
+     * up to take them. Each holds the request code, result code and data.
+     */
+    private var results = ArrayList<Bundle>()
+
+    /**
      * Whether this screen waits: the launch's wallet load is running. Keeps
      * [savedInstanceState] to save again while it waits.
      */
@@ -145,21 +156,43 @@ class LaunchWalletLoadWait {
         waiting = status?.isLaunchWalletLoadInProgress == true
         if (waiting) {
             this.status = status
-            heldState = savedInstanceState
+            // Restored while waiting again (a process death during the wait):
+            // what that wait kept carries over, and a screen first created
+            // fresh is still one.
+            heldState = savedInstanceState?.takeIf { !takeOwnEntries(it) }
         }
         return waiting
     }
 
     /**
-     * The state to pass to super.onCreate when not waiting: [savedInstanceState]
-     * without this class's own entry. Call [restoreDeliveredIntent] after super.onCreate.
+     * The state to pass to super.onCreate when not waiting, and to read in the
+     * rest of onCreate instead of [savedInstanceState]: without this class's
+     * own entries, and null for a screen that was first created fresh and then
+     * waited (its recreation gets a non-null bundle, but nothing was restored:
+     * a payment link must still be parsed from the intent). Call
+     * [restoreDeliveredIntent] after super.onCreate.
      */
     fun stateToRestore(savedInstanceState: Bundle?): Bundle? {
-        if (savedInstanceState != null && savedInstanceState.containsKey(KEY_DELIVERED_INTENT)) {
-            deliveredIntent = BundleCompat.getParcelable(savedInstanceState, KEY_DELIVERED_INTENT, Intent::class.java)
-            savedInstanceState.remove(KEY_DELIVERED_INTENT)
+        if (savedInstanceState == null) return null
+        return savedInstanceState.takeIf { !takeOwnEntries(it) }
+    }
+
+    /**
+     * Moves this class's own entries out of [state] into this instance.
+     * Returns true when the screen was first created fresh (nothing to restore).
+     */
+    private fun takeOwnEntries(state: Bundle): Boolean {
+        if (state.containsKey(KEY_DELIVERED_INTENT)) {
+            deliveredIntent = BundleCompat.getParcelable(state, KEY_DELIVERED_INTENT, Intent::class.java)
+            state.remove(KEY_DELIVERED_INTENT)
         }
-        return savedInstanceState
+        if (state.containsKey(KEY_RESULTS)) {
+            results = BundleCompat.getParcelableArrayList(state, KEY_RESULTS, Bundle::class.java) ?: ArrayList()
+            state.remove(KEY_RESULTS)
+        }
+        val createdFresh = state.getBoolean(KEY_CREATED_FRESH)
+        state.remove(KEY_CREATED_FRESH)
+        return createdFresh
     }
 
     /**
@@ -192,17 +225,63 @@ class LaunchWalletLoadWait {
     }
 
     /**
+     * From the activity's onActivityResult, before super: true when the screen
+     * is waiting and kept the result for the recreated screen (then do not
+     * call super, whose dispatch would find no callback and drop it).
+     */
+    fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (!waiting) return false
+        results.add(
+            Bundle().apply {
+                putInt(KEY_REQUEST_CODE, requestCode)
+                putInt(KEY_RESULT_CODE, resultCode)
+                putParcelable(KEY_DATA, data)
+            }
+        )
+        return true
+    }
+
+    /**
+     * At the end of onCreate when not waiting: the results the waiting screen
+     * kept, delivered once, after setup, to [deliver] (the activity's own
+     * onActivityResult, which dispatches to its result launchers).
+     */
+    fun redeliverResults(deliver: (requestCode: Int, resultCode: Int, data: Intent?) -> Unit) {
+        val kept = results
+        results = ArrayList()
+        kept.forEach {
+            deliver(
+                it.getInt(KEY_REQUEST_CODE),
+                it.getInt(KEY_RESULT_CODE),
+                BundleCompat.getParcelable(it, KEY_DATA, Intent::class.java)
+            )
+        }
+    }
+
+    /**
      * From the activity's onSaveInstanceState, after super: while waiting, the
      * saved state is the one the screen was created with (its own is empty),
-     * so the recreated screen, or one restored after a process death, gets it.
+     * so the recreated screen, or one restored after a process death, gets it,
+     * with what was delivered while it waited.
      */
     fun onSaveInstanceState(outState: Bundle) {
         if (!waiting) return
-        heldState?.let { outState.putAll(it) }
+        val held = heldState
+        if (held != null) {
+            outState.putAll(held)
+        } else {
+            outState.putBoolean(KEY_CREATED_FRESH, true)
+        }
         deliveredIntent?.let { outState.putParcelable(KEY_DELIVERED_INTENT, it) }
+        if (results.isNotEmpty()) outState.putParcelableArrayList(KEY_RESULTS, results)
     }
 
     companion object {
         private const val KEY_DELIVERED_INTENT = "org.dash.wallet.common.launch_wait.delivered_intent"
+        private const val KEY_CREATED_FRESH = "org.dash.wallet.common.launch_wait.created_fresh"
+        private const val KEY_RESULTS = "org.dash.wallet.common.launch_wait.results"
+        private const val KEY_REQUEST_CODE = "request_code"
+        private const val KEY_RESULT_CODE = "result_code"
+        private const val KEY_DATA = "data"
     }
 }

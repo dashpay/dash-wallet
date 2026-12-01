@@ -19,6 +19,8 @@ package de.schildbach.wallet.ui
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.appcompat.app.AppCompatActivity
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.WalletApplication
@@ -46,12 +48,42 @@ open class ShortcutComponentActivity : AppCompatActivity(), WalletLoadAware {
         // waiting screen restores none and keeps that state for the screen
         // created again. The injected fields are not set yet here.
         val waiting = launchWalletLoadWait.begin(application, savedInstanceState)
-        super.onCreate(if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState))
+        restoredState = if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState)
+        super.onCreate(restoredState)
         if (waiting) {
             launchWalletLoadWait.hold(this, R.drawable.splash_background)
         } else {
             launchWalletLoadWait.restoreDeliveredIntent(this)
+            // Results that came back while this screen waited, once the
+            // subclass's onCreate has set it up (the next main-thread message).
+            Handler(Looper.getMainLooper()).post {
+                if (isFinishing || isDestroyed) return@post
+                @Suppress("DEPRECATION")
+                launchWalletLoadWait.redeliverResults { requestCode, resultCode, data ->
+                    onActivityResult(requestCode, resultCode, data)
+                }
+            }
         }
+    }
+
+    /**
+     * The saved state this screen was restored from, for the subclass to read
+     * instead of its onCreate parameter: null for a screen first created fresh,
+     * even when it is created again after waiting for the wallet load.
+     */
+    protected var restoredState: Bundle? = null
+        private set
+
+    /** Waiting for the launch's wallet load: the subclass did none of its setup. */
+    protected val waitingForWalletLoad: Boolean
+        get() = launchWalletLoadWait.waiting
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        // While waiting for the wallet load: kept for the screen created again.
+        if (launchWalletLoadWait.onActivityResult(requestCode, resultCode, data)) return
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onNewIntent(intent: Intent?) {

@@ -886,7 +886,19 @@ public class WalletApplication extends MultiDexApplication
             // next main-thread message, when isLaunchWalletLoadInProgress()
             // already answers false.
             final boolean loaded = wallet != null && !walletLoadFailed;
-            new Handler(Looper.getMainLooper()).post(() -> launchWalletLoadCallbacks.complete(loaded));
+            new Handler(Looper.getMainLooper()).post(() -> {
+                launchWalletLoadCallbacks.complete(loaded);
+                // The balance widget skipped its updates while the wallet
+                // loaded (WalletBalanceWidgetProvider.walletNotReady). The
+                // load is over here, so the balance read does not wait.
+                if (loaded && !isWalletLoadDegraded()) {
+                    try {
+                        WalletBalanceWidgetProvider.updateWidgets(this, getWalletBalance());
+                    } catch (final Throwable t) {
+                        log.warn("could not refresh the balance widget after the wallet load", t);
+                    }
+                }
+            });
         }
     }
 
