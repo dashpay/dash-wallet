@@ -780,10 +780,18 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
         }
     }
 
+    /**
+     * This screen handles intents delivered to it (onNewIntent), so one that
+     * arrives while it waits for the wallet load is kept for the screen
+     * created again. False for every screen that never handled them: a
+     * checkout must keep the payment that opened it, never adopt a later one.
+     */
+    protected open val handlesNewIntents: Boolean = false
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         // While waiting for the wallet load: the screen created again handles it.
-        launchWalletLoadWait.onNewIntent(this, intent)
+        if (handlesNewIntents) launchWalletLoadWait.onNewIntent(this, intent)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {

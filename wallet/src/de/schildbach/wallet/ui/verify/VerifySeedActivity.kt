@@ -100,6 +100,11 @@ class VerifySeedActivity : InteractionAwareActivity(), WalletLoadAware {
     }
 
     override fun finish() {
+        // Back on the loading splash: just leave, without opening the wallet.
+        if (launchWalletLoadWait.waiting) {
+            super.finish()
+            return
+        }
         overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
         val launchMainActivity = intent.getBooleanExtra(NAVIGATE_TO_HOME, true)
 

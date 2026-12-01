@@ -307,4 +307,25 @@ class WalletLoadAwareEntryTest {
         assertEquals(android.Manifest.permission.CAMERA, data?.getStringArrayExtra(extras.EXTRA_PERMISSIONS)?.single())
         assertEquals(0, data?.getIntArrayExtra(extras.EXTRA_PERMISSION_GRANT_RESULTS)?.single())
     }
+
+    @Test
+    fun `a permission answer while waiting clears the restored request-outstanding flag`() {
+        // Saved with a permission prompt open, before the process died.
+        val original = Bundle().apply { putBoolean("android:hasCurrentPermissionsRequest", true) }
+        val waiting = Robolectric.buildActivity(WaitingActivity::class.java).create(original).start().resume()
+        // As the framework delivers it: it clears its own live flag first.
+        android.app.Activity::class.java.getDeclaredField("mHasCurrentPermissionsRequest").apply {
+            isAccessible = true
+            setBoolean(waiting.get(), false)
+        }
+        waiting.get().deliverPermissions(3, arrayOf(android.Manifest.permission.CAMERA), intArrayOf(-1))
+
+        val held = Bundle()
+        waiting.pause().stop().saveInstanceState(held)
+        waiting.destroy()
+
+        // Answered: the recreated screen must not think a request is still open,
+        // or it would cancel every later one without showing a prompt.
+        assertFalse(held.getBoolean("android:hasCurrentPermissionsRequest"))
+    }
 }

@@ -445,6 +445,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         viewModel.refreshContactsOnResume()
     }
 
+    // An intent delivered while this screen waits for the wallet load is
+    // handled by the screen created again (LockScreenActivity).
+    override val handlesNewIntents: Boolean = true
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         intent ?: return

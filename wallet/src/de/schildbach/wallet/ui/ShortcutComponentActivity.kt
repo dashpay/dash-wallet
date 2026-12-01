@@ -92,11 +92,6 @@ open class ShortcutComponentActivity : AppCompatActivity(), WalletLoadAware {
         super.onActivityResult(requestCode, resultCode, data)
     }
 
-    override fun onNewIntent(intent: Intent?) {
-        super.onNewIntent(intent)
-        launchWalletLoadWait.onNewIntent(this, intent)
-    }
-
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         launchWalletLoadWait.onSaveInstanceState(outState)

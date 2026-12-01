@@ -192,6 +192,27 @@ class LockScreenActivityCreateGateTest {
         controller.start().resume().pause().stop().destroy()
     }
 
+    @Test
+    fun `while the launch load runs a later payment link does not replace the one that opened the screen`() {
+        val first = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("dash:yjSvwyLB5X4dqQqVMPMu6UdrFpYZ3u9v5U?amount=0.01"))
+        val second = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("dash:yRdHYt6nG1ooQuXRHHgMNa2YxK4Y4AeqBR?amount=5"))
+        val controller = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = true)
+        controller.get().intent = first
+        controller.create().start().resume()
+
+        // A screen that never handled new intents (a checkout) keeps its own.
+        controller.newIntent(second)
+        val held = Bundle()
+        controller.pause().stop().saveInstanceState(held)
+        controller.destroy()
+
+        val recreated = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = false)
+        recreated.get().intent = first
+        recreated.create(held)
+        assertEquals(first.data, recreated.get().intent.data)
+        recreated.destroy()
+    }
+
     private fun <T : LockScreenActivity> buildWithoutHilt(
         type: Class<T>,
         degraded: Boolean,

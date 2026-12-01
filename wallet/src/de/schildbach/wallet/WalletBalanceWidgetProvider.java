@@ -25,6 +25,8 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.os.AsyncTask;
 import android.os.Bundle;
+import android.os.Looper;
+import android.os.Handler;
 import androidx.preference.PreferenceManager;
 import android.text.Spannable;
 import android.text.style.ForegroundColorSpan;
@@ -79,6 +81,8 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
     public void onUpdate(final Context context, final AppWidgetManager appWidgetManager, final int[] appWidgetIds) {
         if (!walletNotReady(context)) {
             updateWidgets(context, appWidgetManager, appWidgetIds, getBalance(context));
+        } else {
+            refreshAfterLaunchWalletLoad(context);
         }
     }
 
@@ -87,7 +91,42 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
                                           final int appWidgetId, final Bundle newOptions) {
         if (!walletNotReady(context)) {
             updateWidget(context, appWidgetManager, appWidgetId, newOptions, getBalance(context));
+        } else {
+            refreshAfterLaunchWalletLoad(context);
         }
+    }
+
+    /** One refresh is already waiting for the launch's wallet load. Main thread. */
+    private static boolean refreshAfterLoadPending = false;
+
+    /**
+     * An update skipped because the launch's wallet load is running (the
+     * widget's own update can be what started the process, and nothing else
+     * may refresh it then: the blockchain service is not started for a
+     * widget). Once the load has finished with a usable wallet, refresh every
+     * installed widget, once however many updates were skipped. The balance
+     * is read off the main thread: on a large wallet that read can be slow.
+     * Main thread; does nothing when no launch load is running.
+     */
+    private static void refreshAfterLaunchWalletLoad(final Context context) {
+        if (refreshAfterLoadPending) {
+            return;
+        }
+        final WalletApplication application = (WalletApplication) context.getApplicationContext();
+        refreshAfterLoadPending = application.whenLaunchWalletLoadFinishes(loaded -> {
+            refreshAfterLoadPending = false;
+            if (!loaded || application.isWalletLoadDegraded()) {
+                return;
+            }
+            new Thread(() -> {
+                try {
+                    final Coin balance = application.getWalletBalance();
+                    new Handler(Looper.getMainLooper()).post(() -> updateWidgets(application, balance));
+                } catch (final Throwable t) {
+                    log.warn("could not refresh the balance widget after the wallet load", t);
+                }
+            }, "widget-refresh").start();
+        });
     }
 
     public static void updateWidgets(final Context context, final Coin balance) {
@@ -205,8 +244,8 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
      * (seconds on a large wallet at every launch, minutes for a safe-mode
      * retry): a broadcast ANR, or an input-dispatch ANR on the screen waiting
      * for the load. So a load in progress counts as not ready, and the widget
-     * is left as it is: the blockchain service refreshes it once the launch's
-     * load has finished, and a successful safe-mode retry does too
+     * is left as it is, then refreshed once the launch's load has finished
+     * (refreshAfterLaunchWalletLoad), or by a successful safe-mode retry
      * (WalletApplication.completeSafeModeRetry).
      */
     private static boolean walletNotReady(Context context) {

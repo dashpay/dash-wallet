@@ -251,6 +251,10 @@ class LaunchWalletLoadWait {
      */
     fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray): Boolean {
         if (!waiting) return false
+        // The request is answered: the held state's "request outstanding" flag
+        // (saved before the process died) must not come back, or the
+        // recreated screen would cancel every later permission request.
+        heldState?.remove(KEY_FRAMEWORK_PERMISSION_REQUEST)
         val data = Intent()
             .putExtra(ActivityResultContracts.RequestMultiplePermissions.EXTRA_PERMISSIONS, permissions)
             .putExtra(ActivityResultContracts.RequestMultiplePermissions.EXTRA_PERMISSION_GRANT_RESULTS, grantResults)
@@ -294,6 +298,8 @@ class LaunchWalletLoadWait {
 
     companion object {
         private const val KEY_DELIVERED_INTENT = "org.dash.wallet.common.launch_wait.delivered_intent"
+        /** Activity's own saved-state key for an outstanding permission request. */
+        private const val KEY_FRAMEWORK_PERMISSION_REQUEST = "android:hasCurrentPermissionsRequest"
         private const val KEY_CREATED_FRESH = "org.dash.wallet.common.launch_wait.created_fresh"
         private const val KEY_RESULTS = "org.dash.wallet.common.launch_wait.results"
         private const val KEY_REQUEST_CODE = "request_code"
