@@ -621,7 +621,6 @@ class TxDisplayCacheService @Inject constructor(
                 wrappedTransactionList = emptyList()
                 contactsByTxId = mapOf()
                 _cachedRows.value = emptyList()
-                txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
                 walletData.wallet?.let { wallet ->
                     coinJoinWrapperFactory = CoinJoinTxWrapperFactory(walletData.networkParameters, wallet as WalletEx)
                 }
@@ -943,18 +942,19 @@ class TxDisplayCacheService @Inject constructor(
      */
     suspend fun clearDatabaseForRescan() {
         if (keptHistoryAcrossReset("rescan")) return
-        clearDatabase()
+        resetInMemoryAfterClear()
     }
 
     /**
      * The shared post-cutover guard for both rescan-driven clears: the
      * teardown's [clearDatabaseForRescan] and the dashj wallet-reset event the
      * next service start raises. Returns true when the rows were kept (a
-     * reconcile walk is requested in their place); false when the caller
-     * should clear as before.
+     * reconcile walk is requested in their place); false when both tables were
+     * cleared here. The ownership check and the clear are one step under the
+     * row-write lock ([clearTables]).
      */
     private suspend fun keptHistoryAcrossReset(trigger: String): Boolean {
-        if (rescanMayClearHistoryCache(cutoverCommittedOrUnknown())) return false
+        if (clearTables(onlyIfDashjOwns = true)) return false
         log.info(
             "{}: keeping {} display rows / {} group rows — the cutover is committed and the " +
                 "SDK keeps its transactions across a rescan; requesting a reconcile walk instead",
@@ -967,13 +967,33 @@ class TxDisplayCacheService @Inject constructor(
 
     /** clear database tables during a wipe wallet or (pre-cutover) rescan operation */
     suspend fun clearDatabase() {
-        // Under the row-write lock, so a group-memo reconcile in flight cannot set
-        // its marker after this resets it. The marker is a group count: left as it
-        // is, the next wallet's groups would be skipped once it has as many.
+        clearTables(onlyIfDashjOwns = false)
+        resetInMemoryAfterClear()
+    }
+
+    /**
+     * Empty the display rows and the group memberships in one transaction, under
+     * the row-write lock; true when they were cleared. With [onlyIfDashjOwns] (a
+     * rescan) the cutover state is read under that lock and nothing is cleared
+     * once it is committed: the SDK writes under the same lock from then on, so a
+     * cutover that commits after an earlier check cannot have its rows deleted.
+     * A wallet wipe clears whatever the state.
+     *
+     * The lock also orders the group-memo marker reset against a reconcile in
+     * flight. The marker is a group count: left as it is, the next wallet's
+     * groups would be skipped once it has as many.
+     */
+    private suspend fun clearTables(onlyIfDashjOwns: Boolean): Boolean =
         displayCacheRefreshBus.rowWrites.withLock {
+            if (onlyIfDashjOwns && !rescanMayClearHistoryCache(cutoverCommittedOrUnknown())) {
+                return@withLock false
+            }
             txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
             groupMemosReconciledForGroupCount = -1
+            true
         }
+
+    private fun resetInMemoryAfterClear() {
         wrappedTransactionList = emptyList()
         _cachedRows.value = emptyList()
         // Invalidate the current PagingSource so it re-queries the now-empty table.

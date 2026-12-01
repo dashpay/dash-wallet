@@ -616,12 +616,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
             log.info("sync transaction metadata exists: ${tx.txId}")
             val exchangeRate = tx.exchangeRate
             // sync exchange rates
-            if (metadata.rate != null && tx.exchangeRate == null) {
+            val storedRate = metadata.rate
+            if (storedRate != null && tx.exchangeRate == null) {
                 try {
                     tx.exchangeRate = org.bitcoinj.utils.ExchangeRate(
                         Fiat.parseFiat(
                             metadata.currencyCode,
-                            metadata.rate
+                            // An older writer stored the smallest-unit digits.
+                            decimalRateString(storedRate)
                         )
                     )
                     // The whole point of publishing a rate is that it survives a
