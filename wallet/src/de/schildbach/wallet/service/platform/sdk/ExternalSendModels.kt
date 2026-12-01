@@ -392,7 +392,7 @@ enum class SendSupport {
  * 5. `shieldedShieldFromIdentityToRecipient` (Type 21 to a third party's Orchard address).
  *
  * 6. An identity this wallet manages: `identityCredits.topUpFromAddresses`. Any other
- *    identity: `identityCredits.topUpExternalIdentityFromAddresses` (platform#5860; Rust
+ *    identity: `identityCredits.topUpIdentityFromAddresses` (platform#5860; Rust
  *    fetches it from Platform, and an identity Platform does not have fails `NotFound`
  *    before anything is signed). Supported either way here; [ExternalSendService.send]
  *    picks the call from the managed set and refuses (Not sent) when that set is

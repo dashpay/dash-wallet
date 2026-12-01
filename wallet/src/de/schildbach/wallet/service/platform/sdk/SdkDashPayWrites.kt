@@ -322,16 +322,18 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
     t is DashSdkError.PlatformWallet.ShieldedIdentityDebitPending ->
         SdkWriteResult.NotBroadcast(REASON_SHIELDED_IDENTITY_DEBIT_PENDING, t)
     // An identity whose credits cannot cover the amount plus the fee (FFI code 39). At
-    // rs-platform-wallet int39 it has two sources, neither after a possible submission:
-    // the DPNS-purchase pre-flight against the local balance (dpns_marketplace.rs
-    // `purchase_dpns_name`, before signing), and `promote_identity_insufficient_balance`
-    // (error.rs), which the identity withdrawal, identity → addresses transfer and
-    // document-trade calls apply to Platform's `IdentityInsufficientBalanceError`. That
-    // promotion reads `dash_sdk::Error::consensus_error`, which is None for an
-    // unconfirmed submission, so it only fires on a definite CheckTx refusal, and the
-    // FFI maps an unconfirmed Sdk error to code 20 before any promotion. None of these
-    // transitions is funded by an asset lock. The identity shield (Type 21) does not
-    // raise it: its post-submit refusals settle into ShieldedSpendUnconfirmed (Ambiguous).
+    // rs-platform-wallet v5.2-dev (SDK 5.2.0-int01) every source is either before any
+    // submission or a definite refusal:
+    // - the DPNS-purchase pre-flight against the local balance, before signing;
+    // - the identity shield (Type 21) pre-flight against the proved balance, before the
+    //   redrive guard is armed or anything is broadcast (its post-submit refusals still
+    //   settle into ShieldedSpendUnconfirmed, Ambiguous);
+    // - `promote_identity_insufficient_balance`, which the identity withdrawal, identity
+    //   → addresses transfer, DPNS give-up and document-trade calls apply to Platform's
+    //   `IdentityInsufficientBalanceError`. It reads `dash_sdk::Error::consensus_error`,
+    //   which is None for an unconfirmed submission, so it only fires on a definite
+    //   CheckTx refusal; the FFI maps an unconfirmed Sdk error to code 20 first.
+    // None of these transitions is funded by an asset lock.
     t is DashSdkError.PlatformWallet.InsufficientIdentityCredits ->
         SdkWriteResult.NotBroadcast(REASON_PRE_BROADCAST_BUILD_SHORTFALL, t)
     t is DashSdkError.PlatformWallet.CoreInsufficientFunds ->

@@ -516,7 +516,7 @@ internal interface ExternalSendSource {
 
     /**
      * Platform addresses → an identity [walletIdHex] does NOT manage
-     * (`topUpExternalIdentityFromAddresses`, platform#5860); an identity Platform does not
+     * (`topUpIdentityFromAddresses`, platform#5860); an identity Platform does not
      * have fails `DashSdkError.NotFound` before anything is signed.
      */
     suspend fun platformTopUpExternalIdentity(walletIdHex: String, identityId: ByteArray, inputs: List<FundingInput>)
@@ -799,7 +799,7 @@ internal class DashSdkExternalSendSource(
         inputs: List<FundingInput>
     ) {
         val manager = manager()
-        manager.identityCredits.topUpExternalIdentityFromAddresses(
+        manager.identityCredits.topUpIdentityFromAddresses(
             walletHandle = wallet(walletIdHex).handle,
             identityId = identityId,
             inputs = inputs,
