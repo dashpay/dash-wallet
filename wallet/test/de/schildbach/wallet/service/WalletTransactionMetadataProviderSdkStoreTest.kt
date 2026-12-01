@@ -303,6 +303,33 @@ class WalletTransactionMetadataProviderSdkStoreTest {
     }
 
     @Test
+    fun copyRateIfMissing_aRowCreatedWithoutTheRate_getsTheCapturedRate() = runTest {
+        // The loaded wallet does not hold the transaction (it was replaced since the
+        // copy listed it), so the row comes from the SDK store, which has no rate.
+        coEvery { documentDao.getTransactionExchangeRate(sdkOnlyTxId) } returns null
+        val tx = mockk<org.bitcoinj.core.Transaction>()
+        every { tx.txId } returns org.bitcoinj.core.Sha256Hash.wrap(sdkOnlyTxId.toString())
+        every { tx.exchangeRate } returns
+            org.bitcoinj.utils.ExchangeRate(org.bitcoinj.utils.Fiat.parseFiat("USD", "28.15"))
+
+        assertEquals(true, provider.copyRateIfMissing(tx))
+
+        assertNotNull(store[sdkOnlyTxId])
+        coVerify(exactly = 1) { metadataDao.updateExchangeRate(sdkOnlyTxId, "USD", "28.15") }
+    }
+
+    @Test
+    fun copyRateIfMissing_noRowCanBeCreated_throws() = runTest {
+        // Neither the loaded wallet nor the SDK store holds it: not a copied rate.
+        val tx = ratedTx()
+
+        val thrown = runCatching { provider.copyRateIfMissing(tx) }.exceptionOrNull()
+
+        assertEquals(IllegalStateException::class.java, thrown?.javaClass)
+        coVerify(exactly = 0) { metadataDao.updateExchangeRate(any(), any(), any()) }
+    }
+
+    @Test
     fun copyRateIfMissing_leavesAStoredRateAlone() = runTest {
         val tx = ratedTx()
         val id = TxId.wrap(tx.txId.toString())

@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapConcat
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
@@ -219,11 +220,21 @@ class TransactionMetadataSettingsViewModel @Inject constructor(
             }
             .launchIn(viewModelScope)
 
+        // Scanned again when its inputs change, not once: a Past save moves the
+        // mark the scan starts from, and the one-time copy of the dashj rates
+        // (DashjRateMigration) adds unsaved rates while this screen may be open.
         viewModelScope.launch(Dispatchers.IO) {
-            val (oldUnsavedList, firstUnsavedDate) = platformSyncService.getUnsavedTransactions()
-            log.info("old unsaved count: ${oldUnsavedList.size}")
-            _uiState.update { it.copy(firstUnsavedTxDate = firstUnsavedDate) }
-            _oldUnsavedTransactions.value = oldUnsavedList
+            combine(
+                dashPayConfig.observe(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE),
+                dashPayConfig.observe(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA)
+            ) { lastPastSave, ratesCopied -> lastPastSave to ratesCopied }
+                .distinctUntilChanged()
+                .collectLatest {
+                    val (oldUnsavedList, firstUnsavedDate) = platformSyncService.getUnsavedTransactions()
+                    log.info("old unsaved count: ${oldUnsavedList.size}")
+                    _uiState.update { it.copy(firstUnsavedTxDate = firstUnsavedDate) }
+                    _oldUnsavedTransactions.value = oldUnsavedList
+                }
         }
     }
 

@@ -725,8 +725,11 @@ class WalletTransactionMetadataProvider @Inject constructor(
      * - A row that exists gets its two rate columns set. Its memo, service and
      *   other columns are not read from the transaction, so a memo the user
      *   cleared stays cleared.
-     * - A missing row is created from the transaction, as a Platform import
-     *   creates one.
+     * - A missing row is created as a Platform import creates one, and then given
+     *   the rate of [tx] if it has none: the insert reads the transaction from
+     *   the wallet loaded NOW, which after a wallet replacement is not the one
+     *   [tx] came from. Throws when no row could be created, so the caller does
+     *   not count the rate as copied.
      * - Nothing is queued for Platform. These are past transactions: the "Past"
      *   save compares every stored row with what Platform holds and uploads the
      *   difference, under the user's own settings.
@@ -736,8 +739,17 @@ class WalletTransactionMetadataProvider @Inject constructor(
         val txId = tx.txId.toTxId()
         val row = transactionMetadataDao.load(txId)
         when {
-            // isSyncingPlatform = true is what keeps the new row out of the upload queue.
-            row == null -> insertTransactionMetadata(txId, isSyncingPlatform = true) != null
+            row == null -> {
+                // isSyncingPlatform = true is what keeps the new row out of the upload queue.
+                insertTransactionMetadata(txId, isSyncingPlatform = true)
+                val created = checkNotNull(transactionMetadataDao.load(txId)) {
+                    "no metadata row could be created for $txId"
+                }
+                if (!hasStoredRate(created.currencyCode, created.rate)) {
+                    transactionMetadataDao.updateExchangeRate(txId, fiat.currencyCode, storedRateString(fiat))
+                }
+                true
+            }
             hasStoredRate(row.currencyCode, row.rate) -> false
             else -> {
                 transactionMetadataDao.updateExchangeRate(txId, fiat.currencyCode, storedRateString(fiat))

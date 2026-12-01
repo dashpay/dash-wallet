@@ -84,6 +84,14 @@ class DashjRateMigrationTest {
         coVerify(exactly = 0) { provider.copyRateIfMissing(inTable) }
         coVerify(exactly = 0) { provider.copyRateIfMissing(noRate) }
         coVerify(exactly = 1) { config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, true) }
+        // The Past save skips transactions older than its last run: reopened before
+        // the first rate is written and again after the last, so these are not skipped.
+        io.mockk.coVerifyOrder {
+            config.set(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE, 0L)
+            provider.copyRateIfMissing(missing)
+            config.set(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE, 0L)
+            config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, true)
+        }
     }
 
     @Test
@@ -97,6 +105,8 @@ class DashjRateMigrationTest {
 
         coVerify(exactly = 0) { provider.copyRateIfMissing(any()) }
         coVerify(exactly = 1) { config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, true) }
+        // Nothing copied: the user's last Past save still stands.
+        coVerify(exactly = 0) { config.set(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE, any()) }
     }
 
     @Test

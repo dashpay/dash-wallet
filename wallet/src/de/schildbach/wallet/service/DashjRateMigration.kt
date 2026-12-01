@@ -48,7 +48,10 @@ import javax.inject.Singleton
  * The copy is local: it writes the rate columns and queues nothing for Platform
  * ([WalletTransactionMetadataProvider.copyRateIfMissing]). These are past
  * transactions, and uploading them is the user's "Past" save, which reads the
- * table this pass fills.
+ * table this pass fills. That save skips every transaction older than the last
+ * one, so a pass that has rates to copy clears
+ * [DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE]: the next Past save looks
+ * at the whole history again and uploads what differs from Platform.
  *
  * The pass runs once per install: on the launch that commits the cutover, or,
  * for an install that cut over in an earlier version, on its first launch with
@@ -132,6 +135,10 @@ class DashjRateMigration @Inject constructor(
             transactionMetadataDao.loadHistoricalRates(chunk).mapTo(stored) { it.txId.toString() }
         }
         val missing = txsMissingStoredRate(rated, stored)
+        // Before the first rate is written, so a process death mid-pass cannot leave
+        // copied rates behind the mark; and again after the last one, for a Past
+        // save that ran during the pass and set the mark past them.
+        if (missing.isNotEmpty()) reopenPastSave()
         var failed = 0
         for (tx in missing) {
             // A cancelled pass (wallet wipe) stops between transactions too.
@@ -147,6 +154,7 @@ class DashjRateMigration @Inject constructor(
                 log.warn("could not copy the exchange rate of tx {}", tx.txId, e)
             }
         }
+        if (missing.isNotEmpty()) reopenPastSave()
         if (failed == 0) dashPayConfig.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, true)
         log.info(
             "dashj exchange rates: {} transaction(s) carry one, {} were missing from the metadata table, " +
@@ -155,6 +163,11 @@ class DashjRateMigration @Inject constructor(
             if (failed == 0) "" else " (retried next launch)"
         )
         missing.size - failed
+    }
+
+    /** Make every transaction eligible for the next "Past" save again; see the class doc. */
+    private suspend fun reopenPastSave() {
+        dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE, 0L)
     }
 
     companion object {
