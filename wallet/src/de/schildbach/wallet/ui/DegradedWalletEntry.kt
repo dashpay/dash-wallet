@@ -17,18 +17,15 @@ import java.util.function.Consumer
  * nothing, when no launch load is running. Call it before anything that reads
  * the wallet, from a [de.schildbach.wallet.WalletLoadAware] screen.
  *
- * With [keepIntent] the intent this screen was started with is opened again
- * once the wallet is loaded (a payment or App Connect link, a shortcut).
- * Without it (a screen the system restored after the process died) the user
- * lands on the home screen. The copy keeps this screen's own component, its
- * action, data, type and extras, and nothing that grants access to content.
+ * The intent this screen was started with is opened again once the wallet
+ * is loaded (a payment or App Connect link, a shortcut). The copy keeps this
+ * screen's own component, its action, data, type and extras, and nothing that
+ * grants access to content.
  */
-internal fun Activity.redirectWhileWalletLoads(application: WalletApplication, keepIntent: Boolean): Boolean {
-    if (!handsOverWhileWalletLoads(application)) return false
+internal fun Activity.redirectWhileWalletLoads(application: WalletApplication): Boolean {
+    if (!handsOverWhileWalletLoads(application, restoring = false)) return false
 
-    if (keepIntent) {
-        application.setPendingEntryIntent(entryIntentCopy(intent, componentName))
-    }
+    application.setPendingEntryIntent(entryIntentCopy(intent, componentName))
     setResult(Activity.RESULT_CANCELED)
     startActivity(
         OnboardingActivity.createIntent(this).addFlags(
@@ -46,14 +43,18 @@ internal fun Activity.redirectWhileWalletLoads(application: WalletApplication, k
  * later. Not when another app started it for a result (the result goes back
  * to this screen's caller), and not when its intent carries access to content
  * (a grant belongs to this screen, and the copy carries none): such a screen
- * waits for the load as it did before, on the main thread.
+ * waits for the load as it did before, on the main thread. And not when the
+ * system is restoring it ([restoring]: a saved state after the process
+ * died): its saved state (a payment under review) is not in its intent, so
+ * it waits in place too and keeps that state.
  *
  * Decided before super.onCreate, which restores saved fragments: some of them
  * read the wallet as they attach. A screen that hands over passes a null
  * state to super.onCreate.
  */
-internal fun Activity.handsOverWhileWalletLoads(application: WalletApplication?): Boolean =
-    application != null &&
+internal fun Activity.handsOverWhileWalletLoads(application: WalletApplication?, restoring: Boolean): Boolean =
+    !restoring &&
+        application != null &&
         application.isLaunchWalletLoadInProgress &&
         callingActivity == null &&
         !carriesContentAccess(intent)

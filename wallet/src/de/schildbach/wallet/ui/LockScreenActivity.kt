@@ -195,13 +195,18 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
         // is decided BEFORE super.onCreate, which restores saved fragments
         // that read the wallet as they attach (AddressBookActivity's lists,
         // NetworkMonitorActivity's block list): a screen that hands over
-        // restores none. A fresh start keeps its intent (a payment or App
-        // Connect link); a restored screen comes back on the home screen.
+        // restores none, and its intent (a payment or App Connect link) opens
+        // once the wallet has loaded. A screen the system restores does not
+        // hand over: its saved state (SendCoinsActivity's payment under
+        // review) is not in its intent, so it waits in place, as before.
         // The injected fields are not set yet here.
-        val handOver = handsOverWhileWalletLoads(walletApplicationBeforeInjection())
+        val handOver = handsOverWhileWalletLoads(
+            walletApplicationBeforeInjection(),
+            restoring = savedInstanceState != null
+        )
         super.onCreate(if (handOver) null else savedInstanceState)
 
-        if (handOver && redirectWhileWalletLoads(walletApplication, keepIntent = savedInstanceState == null)) {
+        if (handOver && redirectWhileWalletLoads(walletApplication)) {
             finishedForNoWallet = true
             return
         }

@@ -26,7 +26,6 @@ import de.schildbach.wallet.util.DeferredWalletLoad
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.just
-import io.mockk.mockk
 import io.mockk.runs
 import io.mockk.spyk
 import io.mockk.verify

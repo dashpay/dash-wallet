@@ -129,17 +129,6 @@ class LockScreenActivityCreateGateTest {
         controller.start().resume().pause().stop().destroy()
     }
 
-    @Test
-    fun `while the launch load runs a restored screen hands over without reopening itself`() {
-        val controller = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = true)
-        val activity = controller.create(Bundle()).get()
-
-        assertTrue(activity.isFinishing)
-        assertEquals(OnboardingActivity::class.java.name, shadowOf(activity).nextStartedActivity?.component?.className)
-        io.mockk.verify(exactly = 0) { activity.walletApplication.setPendingEntryIntent(any()) }
-        controller.start().resume().pause().stop().destroy()
-    }
-
     /** A saved fragment that, like AddressBookActivity's lists, reads the wallet as it attaches. */
     class WalletReadingFragment : androidx.fragment.app.Fragment() {
         override fun onAttach(context: android.content.Context) {
@@ -153,7 +142,7 @@ class LockScreenActivityCreateGateTest {
     }
 
     @Test
-    fun `while the launch load runs a restored screen does not restore fragments that read the wallet`() {
+    fun `while the launch load runs a restored screen waits in place and keeps its saved state`() {
         val previous = Robolectric.buildActivity(androidx.fragment.app.FragmentActivity::class.java).setup()
         previous.get().supportFragmentManager.beginTransaction()
             .add(WalletReadingFragment(), "list").commitNow()
@@ -164,8 +153,13 @@ class LockScreenActivityCreateGateTest {
         val controller = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = true)
         val activity = controller.create(saved).get()
 
-        assertTrue(activity.isFinishing)
-        assertEquals("the saved fragment was not restored", 0, WalletReadingFragment.attached)
+        // Its saved state (a payment under review) is not in its intent: it
+        // does not hand over, restores its fragments and goes on to the
+        // wallet checks (which wait for the load), as before the hand-over.
+        io.mockk.verify(exactly = 0) { activity.walletApplication.setPendingEntryIntent(any()) }
+        assertNull(shadowOf(activity).nextStartedActivity)
+        assertEquals("the saved fragment was restored", 1, WalletReadingFragment.attached)
+        io.mockk.verify { activity.walletApplication.isWalletLoadDegraded }
         controller.start().resume().pause().stop().destroy()
     }
 

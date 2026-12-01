@@ -114,7 +114,7 @@ class WalletLoadAwareEntryTest {
     }
 
     @Test
-    fun `while the load runs a screen hands over with its intent only when asked to`() {
+    fun `while the load runs a fresh screen hands over with its intent, a restored one never`() {
         val app = mockk<WalletApplication>(relaxed = true) {
             every { isLaunchWalletLoadInProgress } returns true
         }
@@ -122,18 +122,13 @@ class WalletLoadAwareEntryTest {
         val link = Intent(Intent.ACTION_VIEW, Uri.parse("dashpay://connect?v=2"))
         val activity = Robolectric.buildActivity(ComponentActivity::class.java, link).create().get()
 
-        assertTrue(activity.redirectWhileWalletLoads(app, keepIntent = true))
+        assertTrue(activity.handsOverWhileWalletLoads(app, restoring = false))
+        org.junit.Assert.assertFalse(activity.handsOverWhileWalletLoads(app, restoring = true))
+        assertTrue(activity.redirectWhileWalletLoads(app))
 
         assertTrue(activity.isFinishing)
         verify { app.setPendingEntryIntent(capture(kept)) }
         assertEquals(link.data, kept.captured.data)
         assertEquals(activity.componentName, kept.captured.component)
-
-        val restored = Robolectric.buildActivity(ComponentActivity::class.java, link).create().get()
-        val other = mockk<WalletApplication>(relaxed = true) {
-            every { isLaunchWalletLoadInProgress } returns true
-        }
-        assertTrue(restored.redirectWhileWalletLoads(other, keepIntent = false))
-        verify(exactly = 0) { other.setPendingEntryIntent(any()) }
     }
 }

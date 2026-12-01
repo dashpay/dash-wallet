@@ -64,8 +64,10 @@ and #1594: activity pre-create, onboarding, `LockScreenActivity`, a CrowdNode no
   screens that are not `WalletLoadAware`: on a large wallet that wait is seconds long, and a Back press during it is
   an input-dispatch ANR (#1765 review).
 - A `WalletLoadAware` screen checks `isLaunchWalletLoadInProgress()` before anything reads the wallet. While the load
-  runs, a transparent handler waits in place (`afterLaunchWalletLoad`), and any other screen hands over to
-  `OnboardingActivity` (`redirectWhileWalletLoads`), which shows the splash and recreates itself when the load ends.
+  runs, a transparent handler waits in place (`afterLaunchWalletLoad`), and any other screen started fresh hands over
+  to `OnboardingActivity` (`redirectWhileWalletLoads`), which shows the splash and recreates itself when the load ends.
+  A screen the system restores does not hand over: its saved state (a payment under review) is not in its intent
+  (#1772 review).
   `LockScreenActivity` and every subclass are `WalletLoadAware`, so subclass setup belongs in `onCreateWithWallet`.
 - Recovery-UI checks skip the wait during a safe-mode retry.
 - Mutators and savers wait with no bound and ignore interrupts: `awaitDeferredWalletLoadForMutation()`. A timeout must

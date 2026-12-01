@@ -207,9 +207,11 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
             log.info("the wallet is still loading — showing the splash until it has loaded")
             loadingEntryIntent = walletApplication.peekPendingEntryIntent()
             afterLaunchWalletLoad(walletApplication) {
-                // Created again with the wallet loaded: the link it waits for
-                // now belongs to the new screen.
-                loadingEntryIntent = null
+                // Created again with the wallet loaded; the new screen takes
+                // the link. loadingEntryIntent stays set until then: a Back
+                // that finishes this screen before the recreation still
+                // discards it (onDestroy), and recreate() itself is not a
+                // finish, so it discards nothing.
                 recreate()
             }
             return

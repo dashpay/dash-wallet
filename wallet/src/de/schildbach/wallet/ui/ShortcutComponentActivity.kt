@@ -39,13 +39,17 @@ open class ShortcutComponentActivity : AppCompatActivity(), WalletLoadAware {
         // This screen skipped the main-thread wait for the launch's wallet
         // load (WalletLoadAware). Decided before super.onCreate, which restores
         // saved fragments (QuickReceiveActivity's navigation host) that read
-        // the wallet: a screen that hands over restores none. A shortcut opens
-        // it fresh, so its intent is opened again after the load. The injected
+        // the wallet: a screen that hands over restores none, and its intent
+        // is opened again after the load. A restored screen waits in place
+        // with its saved state (see LockScreenActivity.onCreate). The injected
         // fields are not set yet here.
-        val handOver = handsOverWhileWalletLoads(application as? WalletApplication)
+        val handOver = handsOverWhileWalletLoads(
+            application as? WalletApplication,
+            restoring = savedInstanceState != null
+        )
         super.onCreate(if (handOver) null else savedInstanceState)
         if (handOver) {
-            handedOverWhileWalletLoads = redirectWhileWalletLoads(walletApplication, keepIntent = true)
+            handedOverWhileWalletLoads = redirectWhileWalletLoads(walletApplication)
         }
     }
 
