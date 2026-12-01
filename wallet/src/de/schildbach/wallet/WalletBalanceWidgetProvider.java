@@ -79,6 +79,13 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
     public void onUpdate(final Context context, final AppWidgetManager appWidgetManager, final int[] appWidgetIds) {
         if (!walletNotReady(context)) {
             updateWidgets(context, appWidgetManager, appWidgetIds, getBalance(context));
+        } else {
+            afterLaunchWalletLoad(context, () -> {
+                // Asked again: widgets added or removed while the wallet loaded.
+                final int[] ids = appWidgetManager.getAppWidgetIds(
+                        new ComponentName(context, WalletBalanceWidgetProvider.class));
+                updateWidgets(context, appWidgetManager, ids, getBalance(context));
+            });
         }
     }
 
@@ -87,6 +94,42 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
                                           final int appWidgetId, final Bundle newOptions) {
         if (!walletNotReady(context)) {
             updateWidget(context, appWidgetManager, appWidgetId, newOptions, getBalance(context));
+        } else {
+            afterLaunchWalletLoad(context, () -> updateWidget(context, appWidgetManager, appWidgetId,
+                    getAppWidgetOptions(appWidgetManager, appWidgetId), getBalance(context)));
+        }
+    }
+
+    /**
+     * An update that arrived while the launch's wallet load runs: the widget's
+     * own update can be what started the process, and nothing else may
+     * refresh the widget then (the blockchain service is not started for a
+     * widget). Keeps the broadcast open (goAsync, which also keeps the
+     * process from being reclaimed) until the load has finished, then renders
+     * through the normal path, reading the balance at that moment, so no older
+     * snapshot can land after a newer update. A load that fails leaves the
+     * widget as it is. When no launch load is running (a safe-mode retry),
+     * the widget is left as it is; the retry refreshes it.
+     */
+    private void afterLaunchWalletLoad(final Context context, final Runnable render) {
+        final WalletApplication application = (WalletApplication) context.getApplicationContext();
+        if (!application.isLaunchWalletLoadInProgress()) {
+            return;
+        }
+        final PendingResult pending = goAsync();
+        final boolean waiting = application.whenLaunchWalletLoadFinishes(loaded -> {
+            try {
+                if (loaded && !walletNotReady(context)) {
+                    render.run();
+                }
+            } catch (final RuntimeException x) { // system server dead?
+                log.warn("cannot update app widgets after the wallet load", x);
+            } finally {
+                pending.finish();
+            }
+        });
+        if (!waiting) {
+            pending.finish();
         }
     }
 
@@ -201,14 +244,17 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
 
     /**
      * No wallet to show. Every widget callback runs on the main thread, and
-     * during a safe-mode retry getWallet() would wait there for the retry's
-     * parse (minutes on a large wallet: a broadcast or input-dispatch ANR on
-     * the recovery screen). So a retry in progress counts as not ready, and
-     * the widget is left as it is; the retry refreshes it when it succeeds
+     * while a wallet load runs getWallet() would wait there for its parse
+     * (seconds on a large wallet at every launch, minutes for a safe-mode
+     * retry): a broadcast ANR, or an input-dispatch ANR on the screen waiting
+     * for the load. So a load in progress counts as not ready, and the widget
+     * is left as it is, then rendered once the launch's load has finished
+     * (afterLaunchWalletLoad), or by a successful safe-mode retry
      * (WalletApplication.completeSafeModeRetry).
      */
     private static boolean walletNotReady(Context context) {
         final WalletApplication application = (WalletApplication) context.getApplicationContext();
-        return application.isSafeModeRetryInProgress() || application.getWallet() == null;
+        return application.isSafeModeRetryInProgress() || application.isLaunchWalletLoadInProgress()
+                || application.getWallet() == null;
     }
 }
