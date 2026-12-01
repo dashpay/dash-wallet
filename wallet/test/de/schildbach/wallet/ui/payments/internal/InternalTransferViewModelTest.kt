@@ -508,12 +508,76 @@ class InternalTransferViewModelTest {
         viewModel.onPageVisible(false)
         assertEquals(0, service.balances.getValue(CORE).subscriptionCount.value)
         service.balances.getValue(CORE).value = twoDash
-        // Kept as last read while hidden; re-read when the page shows again.
-        assertEquals(oneDash, viewModel.state.balance)
+        // Unknown while hidden; re-read when the page shows again.
+        assertNull(viewModel.state.balance)
 
         viewModel.onPageVisible(true)
         assertEquals(1, service.balances.getValue(CORE).subscriptionCount.value)
         assertEquals(twoDash, viewModel.state.balance)
+    }
+
+    @Test
+    fun `hiding the page drops balance and Max, so Continue waits for the re-read`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to SHIELDED] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.type("1")
+        assertTrue(viewModel.state.canContinue)
+
+        viewModel.onPageVisible(false)
+        assertNull(viewModel.state.balance)
+        assertNull(viewModel.state.maxSendable)
+        assertFalse(viewModel.state.canContinue)
+        // A Continue tap meanwhile opens nothing, and the typed amount is kept.
+        viewModel.onContinue()
+        assertNull(viewModel.state.confirm)
+        assertEquals("1", viewModel.state.amountText)
+
+        // On show again, nothing is enabled before the first read arrives.
+        service.balances.getValue(CORE).value = null
+        viewModel.onPageVisible(true)
+        assertFalse(viewModel.state.canContinue)
+        service.balances.getValue(CORE).value = twoDash
+        assertEquals(twoDash, viewModel.state.balance)
+        assertEquals(oneDash, viewModel.state.maxSendable)
+        assertTrue(viewModel.state.canContinue)
+        assertEquals(oneDash, viewModel.state.amount)
+    }
+
+    @Test
+    fun `a chosen Max survives the page being hidden and is bounded by the re-read Max`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to SHIELDED] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.onMaxClick()
+        assertTrue(viewModel.state.isMax)
+
+        viewModel.onPageVisible(false)
+        assertTrue(viewModel.state.isMax)
+        assertEquals(oneDash, viewModel.state.amount)
+        assertFalse(viewModel.state.canContinue)
+
+        viewModel.onPageVisible(true)
+        assertTrue(viewModel.state.isMax)
+        assertTrue(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `an open confirm sheet keeps balance and Max while authentication pauses the page`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to SHIELDED] = twoDash
+        val viewModel = buildViewModel()
+        viewModel.type("1")
+        viewModel.onContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+
+        // A biometric or device-credential prompt pauses the page; the captured request is
+        // submitted as soon as it returns, before any re-read.
+        viewModel.onPageVisible(false)
+        assertEquals(twoDash, viewModel.state.balance)
+        assertEquals(twoDash, viewModel.state.maxSendable)
+        assertTrue(viewModel.submit(request))
+        assertEquals(listOf(request), service.transfers)
     }
 
     @Test

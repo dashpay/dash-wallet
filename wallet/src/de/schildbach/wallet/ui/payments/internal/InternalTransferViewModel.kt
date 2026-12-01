@@ -304,8 +304,12 @@ class InternalTransferViewModel @Inject constructor(
 
     /**
      * The page became visible (the selected tab of a started activity) or stopped being so.
-     * Hidden, the balance and Max reads stop (the values last read are kept, and are re-read as
-     * soon as the page shows again); the service re-checks every transfer anyway.
+     * Hidden, the balance and Max reads stop and both become unknown (null), so Continue and
+     * Max stay off until the page shows again and they are re-read: a value read before the
+     * page was hidden is never acted on. The typed amount and a chosen Max are kept. Not while
+     * a confirm sheet is open: authentication (biometric, device credential) can pause the page,
+     * and [submit] re-validates the captured request against these values as soon as it returns;
+     * they are re-read on resume all the same, and the service re-checks every transfer anyway.
      */
     fun onPageVisible(visible: Boolean) {
         if (pageVisible == visible) return
@@ -316,6 +320,7 @@ class InternalTransferViewModel @Inject constructor(
             balanceJob?.cancel()
             balanceJob = null
             ++balanceGeneration
+            _uiState.update { if (it.confirm != null) it else it.copy(balance = null, maxSendable = null) }
         }
     }
 
