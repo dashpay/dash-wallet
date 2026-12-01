@@ -4851,9 +4851,10 @@ class L1ShadowSyncService internal constructor(
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            log.warn("ParityBreakdown failed", t)
-            // The class only: this text reaches the support report's parity
-            // attachment (parityBreakdownForReport), and a message can carry a path.
+            // The class only, in the log and the result: wallet.log and the
+            // parity attachment (parityBreakdownForReport) both go out with the
+            // support report, and a message can carry a path.
+            log.warn("ParityBreakdown failed ({})", t.javaClass.simpleName)
             ParityBreakdownRunResult.Failed(t.javaClass.simpleName)
         }
         synchronized(breakdownLock) {
