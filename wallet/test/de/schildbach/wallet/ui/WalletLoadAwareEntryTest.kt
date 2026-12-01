@@ -107,6 +107,15 @@ class WalletLoadAwareEntryTest {
             results += Triple(requestCode, resultCode, data)
         }
 
+        override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+            if (wait.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
+            super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        }
+
+        /** As the system delivers a permission answer to this screen. */
+        fun deliverPermissions(requestCode: Int, permissions: Array<String>, grantResults: IntArray) =
+            onRequestPermissionsResult(requestCode, permissions, grantResults)
+
         /** As the system delivers a result to this screen. */
         fun deliverResult(requestCode: Int, resultCode: Int, data: Intent?) {
             @Suppress("DEPRECATION")
@@ -277,5 +286,25 @@ class WalletLoadAwareEntryTest {
         assertEquals(android.app.Activity.RESULT_OK, recreated.results.single().second)
         assertEquals(photo.data, recreated.results.single().third?.data)
         assertEquals("editing", recreated.createdWith?.getString("profile"))
+    }
+
+    @Test
+    fun `a permission answer that comes back while the screen waits reaches it once it is created again`() {
+        val waiting = Robolectric.buildActivity(WaitingActivity::class.java).create(Bundle()).start().resume()
+        waiting.get().deliverPermissions(3, arrayOf(android.Manifest.permission.CAMERA), intArrayOf(0))
+
+        val held = Bundle()
+        waiting.pause().stop().saveInstanceState(held)
+        waiting.destroy()
+
+        app.loading = false
+        val recreated = Robolectric.buildActivity(WaitingActivity::class.java).create(held).get()
+        val (requestCode, resultCode, data) = recreated.results.single()
+        assertEquals(3, requestCode)
+        assertEquals(android.app.Activity.RESULT_OK, resultCode)
+        // As ComponentActivity hands a permission answer to its launchers.
+        val extras = androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
+        assertEquals(android.Manifest.permission.CAMERA, data?.getStringArrayExtra(extras.EXTRA_PERMISSIONS)?.single())
+        assertEquals(0, data?.getIntArrayExtra(extras.EXTRA_PERMISSION_GRANT_RESULTS)?.single())
     }
 }

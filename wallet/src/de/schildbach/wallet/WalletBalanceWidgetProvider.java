@@ -205,8 +205,9 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
      * (seconds on a large wallet at every launch, minutes for a safe-mode
      * retry): a broadcast ANR, or an input-dispatch ANR on the screen waiting
      * for the load. So a load in progress counts as not ready, and the widget
-     * is left as it is; the load refreshes it when it succeeds
-     * (WalletApplication.finishDeferredWalletLoad, completeSafeModeRetry).
+     * is left as it is: the blockchain service refreshes it once the launch's
+     * load has finished, and a successful safe-mode retry does too
+     * (WalletApplication.completeSafeModeRetry).
      */
     private static boolean walletNotReady(Context context) {
         final WalletApplication application = (WalletApplication) context.getApplicationContext();

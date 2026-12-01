@@ -17,10 +17,12 @@
 
 package org.dash.wallet.common
 
+import android.app.Activity
 import android.app.Application
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.annotation.MainThread
 import androidx.core.os.BundleCompat
@@ -123,8 +125,8 @@ fun ComponentActivity.afterLaunchWalletLoad(status: LaunchWalletLoadStatus, then
  * // ... setup, reading `state`, never savedInstanceState ...
  * wait.redeliverResults { rc, result, data -> onActivityResult(rc, result, data) }
  * ```
- * plus [onNewIntent], [onSaveInstanceState] and [onActivityResult] from the
- * activity's own, and a check of [waiting] in every other callback the
+ * plus [onNewIntent], [onSaveInstanceState], [onActivityResult] and
+ * [onRequestPermissionsResult] from the activity's own, and a check of [waiting] in every other callback the
  * activity overrides: the waiting screen is started, resumed, paused and
  * stopped like any other, with none of its own setup done.
  */
@@ -239,6 +241,20 @@ class LaunchWalletLoadWait {
             }
         )
         return true
+    }
+
+    /**
+     * From the activity's onRequestPermissionsResult, before super: true when
+     * the screen is waiting and kept the answer for the recreated screen. Kept
+     * as the activity result ComponentActivity makes of it for its permission
+     * launchers, so [redeliverResults] reaches them the same way.
+     */
+    fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray): Boolean {
+        if (!waiting) return false
+        val data = Intent()
+            .putExtra(ActivityResultContracts.RequestMultiplePermissions.EXTRA_PERMISSIONS, permissions)
+            .putExtra(ActivityResultContracts.RequestMultiplePermissions.EXTRA_PERMISSION_GRANT_RESULTS, grantResults)
+        return onActivityResult(requestCode, Activity.RESULT_OK, data)
     }
 
     /**

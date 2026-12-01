@@ -78,6 +78,12 @@ open class ShortcutComponentActivity : AppCompatActivity(), WalletLoadAware {
     protected val waitingForWalletLoad: Boolean
         get() = launchWalletLoadWait.waiting
 
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        // While waiting for the wallet load: kept for the screen created again.
+        if (launchWalletLoadWait.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         // While waiting for the wallet load: kept for the screen created again.
