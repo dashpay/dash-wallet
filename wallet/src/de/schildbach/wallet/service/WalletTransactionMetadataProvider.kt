@@ -974,10 +974,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
  * The text a transaction's exchange rate is stored as in `transaction_metadata`:
  * the fiat amount per DASH as a decimal ("28.15"), always with a decimal point,
  * never the smallest-unit integer. Single-sourced so the writers of that column
- * cannot disagree on its unit. Pure.
+ * cannot disagree on its unit. All eight decimals a fiat amount holds are kept
+ * (the display format rounds to four), trimmed to at least two: "28.00",
+ * "0.00031245". Pure.
  */
 internal fun storedRateString(fiat: Fiat): String =
-    MonetaryFormat.FIAT.noCode().format(fiat.toNeutralFiat()).toString()
+    java.math.BigDecimal.valueOf(fiat.value, Fiat.SMALLEST_UNIT_EXPONENT).stripTrailingZeros().let {
+        if (it.scale() < 2) it.setScale(2) else it
+    }.toPlainString()
 
 /**
  * A stored rate string as the decimal it means. An older writer stored the fiat

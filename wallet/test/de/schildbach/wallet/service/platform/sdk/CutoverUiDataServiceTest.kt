@@ -829,7 +829,10 @@ class CutoverUiDataServiceTest {
 
     @Test
     fun storedRateIsWrittenAsADecimalAndReadsBackAsTheSameRate() {
-        for (text in listOf("28.15", "28.00", "0.0731", "35.4866")) {
+        // Eight decimals survive: the display format would round them to four.
+        assertEquals("0.00031245", de.schildbach.wallet.service.storedRateString(org.bitcoinj.utils.Fiat.parseFiat("USD", "0.00031245")))
+        assertEquals("28.00", de.schildbach.wallet.service.storedRateString(org.bitcoinj.utils.Fiat.parseFiat("USD", "28")))
+        for (text in listOf("28.15", "28.00", "0.0731", "35.4866", "0.00031245", "1500.12345678")) {
             val fiat = org.bitcoinj.utils.Fiat.parseFiat("USD", text)
             val stored = de.schildbach.wallet.service.storedRateString(fiat)
             // Never the smallest-unit integer the transaction sync used to write.
