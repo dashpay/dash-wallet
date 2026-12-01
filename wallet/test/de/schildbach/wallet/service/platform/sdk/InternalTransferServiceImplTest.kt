@@ -87,7 +87,8 @@ class InternalTransferServiceImplTest {
             destination: SendDestination,
             amount: Dash,
             isMax: Boolean,
-            expectedWalletIdHex: String?
+            expectedWalletIdHex: String?,
+            coreMaxFee: Dash?
         ): ExternalSendResult {
             sends += Send(source, destination, amount, isMax, expectedWalletIdHex)
             return result
