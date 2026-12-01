@@ -41,8 +41,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -53,6 +55,7 @@ import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -79,8 +82,10 @@ class InternalTransferViewModelTest {
         var result: ExternalSendResult = ExternalSendResult.Sent(null)
         val transfers = mutableListOf<InternalTransferRequest>()
         var walletId: String? = WALLET_A
+        /** When set, every balance observation reads this instead (e.g. a flow that has not emitted yet). */
+        var balanceOverride: Flow<Dash?>? = null
 
-        override fun observeBalance(balance: SendBalance): Flow<Dash?> = balances.getValue(balance)
+        override fun observeBalance(balance: SendBalance): Flow<Dash?> = balanceOverride ?: balances.getValue(balance)
         override fun observeHasIdentity(): Flow<Boolean?> = hasIdentity
         override fun observeShieldedEnabled(): Flow<Boolean?> = shielded
         override fun currentWalletIdOrNull(): String? = walletId
@@ -578,6 +583,83 @@ class InternalTransferViewModelTest {
         assertEquals(twoDash, viewModel.state.maxSendable)
         assertTrue(viewModel.submit(request))
         assertEquals(listOf(request), service.transfers)
+    }
+
+    @Test
+    fun `a sheet dismissed after authentication, before the re-read, drops the retained balance and Max`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to SHIELDED] = twoDash
+        val viewModel = buildViewModel()
+        viewModel.type("1")
+        viewModel.onContinue()
+        assertNotNull(viewModel.state.confirm)
+
+        // Authentication pauses the page with the sheet open; the page shows again but the
+        // re-read has not answered yet.
+        viewModel.onPageVisible(false)
+        val pending = MutableSharedFlow<Dash?>()
+        service.balanceOverride = pending
+        viewModel.onPageVisible(true)
+        assertEquals(twoDash, viewModel.state.balance)
+
+        // Cancelled: the retained values go, so Continue and Max wait for the re-read.
+        viewModel.onDismissConfirm()
+        assertNull(viewModel.state.confirm)
+        assertNull(viewModel.state.balance)
+        assertNull(viewModel.state.maxSendable)
+        assertFalse(viewModel.state.canContinue)
+        viewModel.onContinue()
+        assertNull(viewModel.state.confirm)
+        viewModel.onMaxClick()
+        assertFalse(viewModel.state.isMax)
+        // The typed amount is kept.
+        assertEquals("1", viewModel.state.amountText)
+
+        // The re-read arrives: enabled again.
+        runBlocking { pending.emit(twoDash) }
+        assertEquals(twoDash, viewModel.state.balance)
+        assertEquals(twoDash, viewModel.state.maxSendable)
+        assertTrue(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `a sheet dismissed after the re-read keeps the fresh balance and Max`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to SHIELDED] = twoDash
+        val viewModel = buildViewModel()
+        viewModel.type("1")
+        viewModel.onContinue()
+
+        viewModel.onPageVisible(false)
+        service.balances.getValue(CORE).value = oneDash
+        service.max[CORE to SHIELDED] = oneDash
+        viewModel.onPageVisible(true)
+        assertEquals(oneDash, viewModel.state.balance)
+
+        viewModel.onDismissConfirm()
+        assertEquals(oneDash, viewModel.state.balance)
+        assertEquals(oneDash, viewModel.state.maxSendable)
+        assertTrue(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `a sheet closed by a refused re-validation drops the retained balance and Max`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to SHIELDED] = twoDash
+        val viewModel = buildViewModel()
+        viewModel.type("1")
+        viewModel.onContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+
+        viewModel.onPageVisible(false)
+        // Another wallet bound meanwhile: the captured request no longer validates.
+        service.walletId = "wallet-b"
+        assertFalse(viewModel.submit(request))
+        assertNull(viewModel.state.confirm)
+        assertTrue(viewModel.state.confirmRefused)
+        assertNull(viewModel.state.balance)
+        assertNull(viewModel.state.maxSendable)
+        assertTrue(service.transfers.isEmpty())
     }
 
     @Test

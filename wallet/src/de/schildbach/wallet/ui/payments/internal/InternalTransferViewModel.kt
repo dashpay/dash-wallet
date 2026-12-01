@@ -255,6 +255,15 @@ class InternalTransferViewModel @Inject constructor(
      * identity balances by polling) only then. The transfer itself is app-scoped and unaffected.
      */
     private var pageVisible = false
+
+    /**
+     * The balance / Max on show were read before the page was last hidden and kept only for an
+     * open confirm sheet ([onPageVisible]); each flag clears on that value's first emission
+     * after the page shows again. A sheet closed without a submission while one is still set
+     * drops that value ([dropRetainedValues]), so Continue and Max wait for the re-read.
+     */
+    private var balanceRetained = false
+    private var maxRetained = false
     private var feeJob: Job? = null
 
     init {
@@ -310,6 +319,7 @@ class InternalTransferViewModel @Inject constructor(
      * a confirm sheet is open: authentication (biometric, device credential) can pause the page,
      * and [submit] re-validates the captured request against these values as soon as it returns;
      * they are re-read on resume all the same, and the service re-checks every transfer anyway.
+     * Kept values are dropped if the sheet closes before they are re-read ([dropRetainedValues]).
      */
     fun onPageVisible(visible: Boolean) {
         if (pageVisible == visible) return
@@ -320,6 +330,9 @@ class InternalTransferViewModel @Inject constructor(
             balanceJob?.cancel()
             balanceJob = null
             ++balanceGeneration
+            val keep = _uiState.value.confirm != null
+            balanceRetained = keep
+            maxRetained = keep
             _uiState.update { if (it.confirm != null) it else it.copy(balance = null, maxSendable = null) }
         }
     }
@@ -450,7 +463,10 @@ class InternalTransferViewModel @Inject constructor(
         val generation = ++balanceGeneration
         balanceJob = service.observeBalance(from)
             .onEach { balance ->
-                if (generation == balanceGeneration) _uiState.update { it.copy(balance = balance) }
+                if (generation == balanceGeneration) {
+                    balanceRetained = false
+                    _uiState.update { it.copy(balance = balance) }
+                }
             }
             .transformLatest { balance ->
                 if (balance == null) {
@@ -469,7 +485,10 @@ class InternalTransferViewModel @Inject constructor(
                 }
             }
             .onEach { max: Dash? ->
-                if (generation == balanceGeneration) _uiState.update { it.copy(maxSendable = max) }
+                if (generation == balanceGeneration) {
+                    maxRetained = false
+                    _uiState.update { it.copy(maxSendable = max) }
+                }
             }
             .launchIn(viewModelScope)
     }
@@ -553,6 +572,26 @@ class InternalTransferViewModel @Inject constructor(
     fun onDismissConfirm() {
         feeJob?.cancel()
         _uiState.update { it.copy(confirm = null) }
+        dropRetainedValues()
+    }
+
+    /**
+     * The confirm sheet closed: a balance or Max still [balanceRetained] / [maxRetained] (read
+     * before the page was hidden, not yet re-read) is dropped, so a new Continue or Max waits for
+     * the re-read. The typed amount and a chosen Max are kept.
+     */
+    private fun dropRetainedValues() {
+        if (!balanceRetained && !maxRetained) return
+        val dropBalance = balanceRetained
+        val dropMax = maxRetained
+        balanceRetained = false
+        maxRetained = false
+        _uiState.update {
+            it.copy(
+                balance = if (dropBalance) null else it.balance,
+                maxSendable = if (dropMax) null else it.maxSendable
+            )
+        }
     }
 
     /**
@@ -574,6 +613,7 @@ class InternalTransferViewModel @Inject constructor(
         if (!stillValid(request)) return false
         if (!executor.submit(request)) return false
         _uiState.update { it.copy(confirm = null) }
+        dropRetainedValues()
         return true
     }
 
@@ -599,6 +639,7 @@ class InternalTransferViewModel @Inject constructor(
         if (!valid) {
             feeJob?.cancel()
             _uiState.update { if (it.confirm?.request == request) it.copy(confirm = null, confirmRefused = true) else it }
+            if (_uiState.value.confirm == null) dropRetainedValues()
         }
         return valid
     }
