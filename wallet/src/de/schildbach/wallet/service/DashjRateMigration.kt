@@ -40,11 +40,15 @@ import javax.inject.Singleton
  * transactions into the `transaction_metadata` table.
  *
  * The metadata table is where the history reads a transaction's historical rate
- * from, and what is synced to Platform. A rate reached it only as a side effect
- * of the dashj engine handling the transaction
- * ([WalletTransactionMetadataProvider.syncTransaction]). That engine is held
- * after the cutover, so a rate it never copied would stay in the dashj wallet
- * file alone: shown from the upgrade seed, but not synced and lost on a restore.
+ * from. A rate reached it only as a side effect of the dashj engine handling the
+ * transaction ([WalletTransactionMetadataProvider.syncTransaction]). That engine
+ * is held after the cutover, so a rate it never copied would stay in the dashj
+ * wallet file alone.
+ *
+ * The copy is local: it writes the rate columns and queues nothing for Platform
+ * ([WalletTransactionMetadataProvider.copyRateIfMissing]). These are past
+ * transactions, and uploading them is the user's "Past" save, which reads the
+ * table this pass fills.
  *
  * The pass runs once per install: on the launch that commits the cutover, or,
  * for an install that cut over in an earlier version, on its first launch with
@@ -133,10 +137,9 @@ class DashjRateMigration @Inject constructor(
             // A cancelled pass (wallet wipe) stops between transactions too.
             currentCoroutineContext().ensureActive()
             try {
-                // Creates the metadata row when there is none, or fills in the rate
-                // of one that has none, and queues it for Platform, as the dashj
-                // engine did when it handled the transaction.
-                metadataProvider.syncTransaction(tx)
+                // Fills in the rate of a row that has none, or creates the row.
+                // Nothing else of the row is touched and nothing is queued.
+                metadataProvider.copyRateIfMissing(tx)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

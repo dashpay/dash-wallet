@@ -273,31 +273,44 @@ class WalletTransactionMetadataProviderSdkStoreTest {
     }
 
     @Test
-    fun syncTransaction_copiesTheRate_queuedForPlatformBeforeTheTable() = runTest {
-        val tx = ratedTx()
+    fun copyRateIfMissing_setsOnlyTheRateOfAnExistingRow_andQueuesNothing() = runTest {
+        val tx = ratedTx().apply { memo = "old memo the user cleared" }
         val id = TxId.wrap(tx.txId.toString())
-        store[id] = sdkRow.copy(txId = id)
+        // The user cleared the memo: the row has none.
+        store[id] = sdkRow.copy(txId = id, memo = "")
 
-        provider.syncTransaction(tx)
+        assertEquals(true, provider.copyRateIfMissing(tx))
 
-        // Queue first: a process death between the two leaves the rate missing
-        // from the table, so the one-time copy redoes it rather than skipping it.
-        io.mockk.coVerifyOrder {
-            changeCacheDao.insertExchangeRate(id, "USD", "28.15", any())
-            metadataDao.updateExchangeRate(id, "USD", "28.15")
-        }
+        coVerify(exactly = 1) { metadataDao.updateExchangeRate(id, "USD", "28.15") }
+        // Rate only: the memo on the dashj transaction is not written back.
+        coVerify(exactly = 0) { metadataDao.updateMemo(any(), any()) }
+        // Nothing of a past transaction is queued for Platform.
+        coVerify(exactly = 0) { changeCacheDao.insertExchangeRate(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { changeCacheDao.insertMemo(any(), any(), any()) }
+        coVerify(exactly = 0) { changeCacheDao.insert(any()) }
     }
 
     @Test
-    fun syncTransaction_aRowHoldingTheNullText_takesTheTransactionsRate() = runTest {
+    fun copyRateIfMissing_aRowHoldingTheNullText_takesTheTransactionsRate() = runTest {
         val tx = ratedTx()
         val id = TxId.wrap(tx.txId.toString())
         // What an older Platform re-merge left for a transaction whose documents had no rate.
         store[id] = sdkRow.copy(txId = id, currencyCode = null, rate = "null")
 
-        provider.syncTransaction(tx)
+        assertEquals(true, provider.copyRateIfMissing(tx))
 
         coVerify(exactly = 1) { metadataDao.updateExchangeRate(id, "USD", "28.15") }
+    }
+
+    @Test
+    fun copyRateIfMissing_leavesAStoredRateAlone() = runTest {
+        val tx = ratedTx()
+        val id = TxId.wrap(tx.txId.toString())
+        store[id] = sdkRow.copy(txId = id, currencyCode = "USD", rate = "24.50")
+
+        assertEquals(false, provider.copyRateIfMissing(tx))
+
+        coVerify(exactly = 0) { metadataDao.updateExchangeRate(any(), any(), any()) }
     }
 
     @Test

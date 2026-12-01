@@ -85,8 +85,8 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
         /**
          * Serializes every read-then-write of a `transaction_metadata` row
-         * ([updateAndInsertIfNotExist], [syncTransaction], the insert in
-         * [getTransactionMetadata]). Several writers read a row, suspend, then write
+         * ([updateAndInsertIfNotExist], [copyRateIfMissing], the insert in
+         * [getTransactionMetadata]) and the icon id write. Several writers read a row, suspend, then write
          * the whole row back ([syncPlatformMetadata], [markGiftCardTransaction]); one
          * interleaved with a targeted write of another column erased that column.
          * One for the process, not per instance: this class is injected unscoped,
@@ -180,22 +180,23 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 memo = myMemo,
                 service = platformService
             )
+            transactionMetadataDao.insert(metadata)
             // only add to the change cache if some metadata exists and this is not a CoinJoin tx
             val isCoinJoinTx = when (CoinJoinTransactionType.fromTx(this, walletData.wallet!!)) {
                 CoinJoinTransactionType.None, CoinJoinTransactionType.Send -> false
                 else -> true
             }
 
-            // Queue for Platform BEFORE the row is written. A caller that retries
-            // what the table lacks (DashjRateMigration) reads the row as "done": a
-            // process death between the two writes must leave the row missing, to
-            // be redone, never the row present and its upload never queued. A
-            // second queue entry from the retry carries the same values.
+            // only save Transaction metadata to
             if (!isCoinJoinTx && metadata.isNotEmpty() && !isSyncingPlatform && hasChanges && shouldSaveToCache()) {
                 transactionMetadataChangeCacheDao.insert(TransactionMetadataCacheItem(metadata))
             }
-            transactionMetadataDao.insert(metadata)
-            log.info("txmetadata: inserting $metadata")
+            // Never the row itself: it holds the private memo, and the log is what a
+            // user sends to support.
+            log.info(
+                "txmetadata: inserting row for {} (rate: {}, memo: {} chars, service: {})",
+                txId, rate != null, myMemo.length, platformService != null
+            )
 
             importPlatformIconAndGiftCard(txId)
 
@@ -635,54 +636,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
     suspend fun syncTransaction(tx: Transaction) {
         log.info("sync transaction metadata: ${tx.txId}")
-        // The row read, the rate copy and the insert under the row lock; the memo
-        // and service parts below take it themselves.
-        val metadata = rowWrites.withLock { syncRateOrInsert(tx) } ?: return
-
-        // sync transaction memo
-        if (metadata.memo.isNotBlank() && tx.memo == null) {
-            tx.memo = metadata.memo
-            // Same reasoning as the rate: a memo that was published
-            // but never reaches the transaction is invisible in a support
-            // log unless the apply itself is recorded. Length only — the
-            // memo is private user text and never goes in the log.
-            log.info(
-                "metadata APPLIED memo ({} chars) to tx {}",
-                metadata.memo.length, tx.txId
-            )
-        } else if (metadata.memo.isNotBlank() && tx.memo != null) {
-            log.info("metadata memo SKIPPED for tx {} — transaction already has one", tx.txId)
-        } else if (metadata.memo.isBlank() && tx.memo != null) {
-            setTransactionMemo(tx.txId.toTxId(), tx.memo!!)
-        }
-
-        // sync service name
-        if (metadata.service == null) {
-            val addressMetadata = getAddressMetadata(tx.txId.toTxId())
-            if (addressMetadata?.service != null) {
-                setTransactionService(tx.txId.toTxId(), addressMetadata.service)
-            }
-        }
-    }
-
-    /**
-     * The rate half of [syncTransaction], or the insert of a missing row. Returns
-     * the row as it was read when there was one, null after inserting it. Caller
-     * holds [rowWrites].
-     */
-    private suspend fun syncRateOrInsert(tx: Transaction): TransactionMetadata? {
         val metadata = transactionMetadataDao.load(tx.txId.toTxId())
         if (metadata != null) {
             // it does exist.  Check what is missing in the table vs the transaction
             log.info("sync transaction metadata exists: ${tx.txId}")
             val exchangeRate = tx.exchangeRate
-            // A stored rate counts only as a usable pair (hasStoredRate): a row
-            // holding the "null" text or no currency has no rate to apply and
-            // takes the transaction's.
-            val stored = hasStoredRate(metadata.currencyCode, metadata.rate)
             // sync exchange rates
             val storedRate = metadata.rate
-            if (stored && storedRate != null && tx.exchangeRate == null) {
+            if (storedRate != null && tx.exchangeRate == null) {
                 try {
                     tx.exchangeRate = org.bitcoinj.utils.ExchangeRate(
                         Fiat.parseFiat(
@@ -703,34 +664,86 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 } catch (e: Exception) {
                     log.error("Failed to parse exchange rate for metadata: {}. Error: {}", metadata, e.message, e)
                 }
-            } else if (stored && tx.exchangeRate != null) {
+            } else if (metadata.rate != null && tx.exchangeRate != null) {
                 // Not a defect — the transaction already carried a local rate
                 // (this device sent it). Logged so "no apply" is never
                 // ambiguous between "already had one" and "nothing stored".
                 log.info("metadata rate SKIPPED for tx {} — transaction already has one", tx.txId)
-            } else if (!stored && exchangeRate != null) {
+            } else if (metadata.rate == null && exchangeRate != null) {
                 // The decimal form, like every other writer of this column. This path
                 // used to store the fiat value in its smallest unit ("2815000000" for
                 // 28.15), which reads back as a rate of billions, and published it.
                 val rate = storedRateString(exchangeRate.fiat)
-                // Queued for Platform first, then the table: see insertTransactionMetadata.
-                transactionMetadataChangeCacheDao.insertExchangeRate(
-                    tx.txId.toTxId(),
-                    exchangeRate.fiat.currencyCode,
-                    rate
-                )
                 transactionMetadataDao.updateExchangeRate(
                     tx.txId.toTxId(),
                     exchangeRate.fiat.currencyCode,
                     rate
                 )
+                transactionMetadataChangeCacheDao.insertExchangeRate(
+                    tx.txId.toTxId(),
+                    exchangeRate.fiat.currencyCode,
+                    rate
+                )
             }
-            return metadata
+
+            // sync transaction memo
+            if (metadata.memo.isNotBlank() && tx.memo == null) {
+                tx.memo = metadata.memo
+                // Same reasoning as the rate above: a memo that was published
+                // but never reaches the transaction is invisible in a support
+                // log unless the apply itself is recorded. Length only — the
+                // memo is private user text and never goes in the log.
+                log.info(
+                    "metadata APPLIED memo ({} chars) to tx {}",
+                    metadata.memo.length, tx.txId
+                )
+            } else if (metadata.memo.isNotBlank() && tx.memo != null) {
+                log.info("metadata memo SKIPPED for tx {} — transaction already has one", tx.txId)
+            } else if (metadata.memo.isBlank() && tx.memo != null) {
+                setTransactionMemo(tx.txId.toTxId(), tx.memo!!)
+            }
+
+            // sync service name
+            if (metadata.service == null) {
+                val addressMetadata = getAddressMetadata(tx.txId.toTxId())
+                if (addressMetadata?.service != null) {
+                    setTransactionService(tx.txId.toTxId(), addressMetadata.service)
+                }
+            }
+        } else {
+            // it does not exist, so import everything from the transaction
+            log.info("sync transaction metadata not exists: ${tx.txId}")
+            insertTransactionMetadata(tx.txId.toTxId(), false)
         }
-        // it does not exist, so import everything from the transaction
-        log.info("sync transaction metadata not exists: ${tx.txId}")
-        insertTransactionMetadata(tx.txId.toTxId(), false)
-        return null
+    }
+
+    /**
+     * Give the row of [tx] the transaction's exchange rate when the table holds
+     * none for it; true when a rate was written. The one-time copy of the dashj
+     * wallet's rates ([DashjRateMigration]) uses it, and it does only that:
+     *
+     * - A row that exists gets its two rate columns set. Its memo, service and
+     *   other columns are not read from the transaction, so a memo the user
+     *   cleared stays cleared.
+     * - A missing row is created from the transaction, as a Platform import
+     *   creates one.
+     * - Nothing is queued for Platform. These are past transactions: the "Past"
+     *   save compares every stored row with what Platform holds and uploads the
+     *   difference, under the user's own settings.
+     */
+    suspend fun copyRateIfMissing(tx: Transaction): Boolean = rowWrites.withLock {
+        val fiat = tx.exchangeRate?.fiat ?: return@withLock false
+        val txId = tx.txId.toTxId()
+        val row = transactionMetadataDao.load(txId)
+        when {
+            // isSyncingPlatform = true is what keeps the new row out of the upload queue.
+            row == null -> insertTransactionMetadata(txId, isSyncingPlatform = true) != null
+            hasStoredRate(row.currencyCode, row.rate) -> false
+            else -> {
+                transactionMetadataDao.updateExchangeRate(txId, fiat.currencyCode, storedRateString(fiat))
+                true
+            }
+        }
     }
 
     override suspend fun getTransactionMetadata(txId: TxId): TransactionMetadata? {
@@ -944,7 +957,9 @@ class WalletTransactionMetadataProvider @Inject constructor(
                             val resizedImageData = getBitmapData(icon)
 
                             iconBitmapDao.addBitmap(IconBitmap(imageHash, resizedImageData, iconUrl, icon.height, icon.width))
-                            transactionMetadataDao.updateIconId(txId, imageHash)
+                            // Under the row lock: a whole-row writer that read the row
+                            // before this would write the old icon id back.
+                            rowWrites.withLock { transactionMetadataDao.updateIconId(txId, imageHash) }
                         } catch (ex: Exception) {
                             log.error("Failed to resize and save the icon for url: $iconUrl", ex)
                         }
@@ -1017,14 +1032,6 @@ class WalletTransactionMetadataProvider @Inject constructor(
 }
 
 /**
- * The text a transaction's exchange rate is stored as in `transaction_metadata`:
- * the fiat amount per DASH as a decimal ("28.15"), always with a decimal point,
- * never the smallest-unit integer. Single-sourced so the writers of that column
- * cannot disagree on its unit. All eight decimals a fiat amount holds are kept
- * (the display format rounds to four), trimmed to at least two: "28.00",
- * "0.00031245". Pure.
- */
-/**
  * Whether a metadata row's [currencyCode] and [rate] are a rate at all: both
  * present, and the rate not the "null" text an older Platform merge stored when
  * the documents carried none. Mirrors [TransactionMetadataDao.loadHistoricalRates].
@@ -1033,6 +1040,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
 internal fun hasStoredRate(currencyCode: String?, rate: String?): Boolean =
     currencyCode != null && rate != null && rate != "null"
 
+/**
+ * The text a transaction's exchange rate is stored as in `transaction_metadata`:
+ * the fiat amount per DASH as a decimal ("28.15"), always with a decimal point,
+ * never the smallest-unit integer. Single-sourced so the writers of that column
+ * cannot disagree on its unit. All eight decimals a fiat amount holds are kept
+ * (the display format rounds to four), trimmed to at least two: "28.00",
+ * "0.00031245". Pure.
+ */
 internal fun storedRateString(fiat: Fiat): String =
     java.math.BigDecimal.valueOf(fiat.value, Fiat.SMALLEST_UNIT_EXPONENT).stripTrailingZeros().let {
         if (it.scale() < 2) it.setScale(2) else it

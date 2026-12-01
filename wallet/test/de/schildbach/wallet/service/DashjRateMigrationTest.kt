@@ -75,14 +75,14 @@ class DashjRateMigrationTest {
         notDoneYet()
         every { wallet.getTransactions(true) } returns setOf(inTable, missing, noRate)
         coEvery { dao.loadHistoricalRates(any()) } returns listOf(stored(inTable))
-        coEvery { provider.syncTransaction(any()) } returns Unit
+        coEvery { provider.copyRateIfMissing(any()) } returns true
 
         assertEquals(1, migration(this).runOnce())
 
-        coVerify(exactly = 1) { provider.syncTransaction(missing) }
+        coVerify(exactly = 1) { provider.copyRateIfMissing(missing) }
         // A rate the table already has is left alone; a transaction without one has nothing to copy.
-        coVerify(exactly = 0) { provider.syncTransaction(inTable) }
-        coVerify(exactly = 0) { provider.syncTransaction(noRate) }
+        coVerify(exactly = 0) { provider.copyRateIfMissing(inTable) }
+        coVerify(exactly = 0) { provider.copyRateIfMissing(noRate) }
         coVerify(exactly = 1) { config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, true) }
     }
 
@@ -95,7 +95,7 @@ class DashjRateMigrationTest {
 
         assertEquals(0, migration(this).runOnce())
 
-        coVerify(exactly = 0) { provider.syncTransaction(any()) }
+        coVerify(exactly = 0) { provider.copyRateIfMissing(any()) }
         coVerify(exactly = 1) { config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, true) }
     }
 
@@ -107,7 +107,7 @@ class DashjRateMigrationTest {
         assertNull(migration(this).runOnce())
 
         coVerify(exactly = 0) { dao.loadHistoricalRates(any()) }
-        coVerify(exactly = 0) { provider.syncTransaction(any()) }
+        coVerify(exactly = 0) { provider.copyRateIfMissing(any()) }
         coVerify(exactly = 0) { config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, any()) }
     }
 
@@ -118,12 +118,12 @@ class DashjRateMigrationTest {
         notDoneYet()
         every { wallet.getTransactions(true) } returns setOf(failing, fine)
         coEvery { dao.loadHistoricalRates(any()) } returns emptyList()
-        coEvery { provider.syncTransaction(failing) } throws IllegalStateException("injected")
-        coEvery { provider.syncTransaction(fine) } returns Unit
+        coEvery { provider.copyRateIfMissing(failing) } throws IllegalStateException("injected")
+        coEvery { provider.copyRateIfMissing(fine) } returns true
 
         assertEquals(1, migration(this).runOnce())
 
-        coVerify(exactly = 1) { provider.syncTransaction(fine) }
+        coVerify(exactly = 1) { provider.copyRateIfMissing(fine) }
         // Not recorded: the next launch runs it again, and skips the one now in the table.
         coVerify(exactly = 0) { config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, any()) }
     }
@@ -148,7 +148,7 @@ class DashjRateMigrationTest {
         val result = runCatching { migration(this).runOnce() }
 
         assert(result.exceptionOrNull() is IOException)
-        coVerify(exactly = 0) { provider.syncTransaction(any()) }
+        coVerify(exactly = 0) { provider.copyRateIfMissing(any()) }
         coVerify(exactly = 0) { config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, any()) }
     }
 
@@ -166,7 +166,7 @@ class DashjRateMigrationTest {
         notDoneYet()
         every { wallet.getTransactions(true) } returns setOf(missing)
         coEvery { dao.loadHistoricalRates(any()) } returns emptyList()
-        coEvery { provider.syncTransaction(any()) } returns Unit
+        coEvery { provider.copyRateIfMissing(any()) } returns true
         val migration = migration(this)
 
         migration.stopForWalletWipe()
@@ -175,7 +175,7 @@ class DashjRateMigrationTest {
         testScheduler.advanceUntilIdle()
 
         // Neither a row of the wiped wallet nor its done-flag is written.
-        coVerify(exactly = 0) { provider.syncTransaction(any()) }
+        coVerify(exactly = 0) { provider.copyRateIfMissing(any()) }
         coVerify(exactly = 0) { config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, any()) }
 
         migration.resumeAfterWalletWipe()
@@ -190,7 +190,7 @@ class DashjRateMigrationTest {
         every { wallet.getTransactions(true) } returns linkedSetOf(first, second)
         coEvery { dao.loadHistoricalRates(any()) } returns emptyList()
         val reachedFirst = kotlinx.coroutines.CompletableDeferred<Unit>()
-        coEvery { provider.syncTransaction(any()) } coAnswers {
+        coEvery { provider.copyRateIfMissing(any()) } coAnswers {
             reachedFirst.complete(Unit)
             kotlinx.coroutines.awaitCancellation()
         }
@@ -200,7 +200,7 @@ class DashjRateMigrationTest {
         reachedFirst.await()
         migration.stopForWalletWipe()
 
-        coVerify(exactly = 1) { provider.syncTransaction(any()) }
+        coVerify(exactly = 1) { provider.copyRateIfMissing(any()) }
         coVerify(exactly = 0) { config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, any()) }
     }
 

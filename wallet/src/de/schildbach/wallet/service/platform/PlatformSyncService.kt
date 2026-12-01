@@ -2235,7 +2235,9 @@ class PlatformSynchronizationService @Inject constructor(
                 it.memo,
                 // Decimal form first: a rate an older writer stored in the smallest
                 // unit would be published as billions per DASH (decimalRateString).
-                it.rate?.let { rate -> de.schildbach.wallet.service.decimalRateString(rate).toDouble() },
+                // Not a number (the "null" text an older merge stored): no rate is
+                // published for this item, and the rest of the batch still goes out.
+                it.rate?.let { rate -> de.schildbach.wallet.service.decimalRateString(rate).toDoubleOrNull() },
                 it.currencyCode,
                 it.taxCategory?.name?.lowercase(),
                 it.service,
@@ -2463,8 +2465,12 @@ class PlatformSynchronizationService @Inject constructor(
                         val saved = mergeTransactionMetadataDocuments(txHash, previouslySaved)
                         log.info("publish: merged saved: {}", saved)
 
+                        // A row holding the "null" text an older merge stored has no
+                        // rate. Compared as it is, it would differ from the saved
+                        // documents (a real null) and be queued as a rate.
+                        val hasRate = de.schildbach.wallet.service.hasStoredRate(metadata.currencyCode, metadata.rate)
                         val metadataItem = TransactionMetadataCacheItem(
-                            metadata,
+                            if (hasRate) metadata else metadata.copy(currencyCode = null, rate = null),
                             giftCard.firstOrNull()
                         )
                         log.info("publish: item: {}", metadataItem)
