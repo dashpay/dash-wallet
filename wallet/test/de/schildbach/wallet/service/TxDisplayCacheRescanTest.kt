@@ -100,6 +100,9 @@ class TxDisplayCacheRescanTest {
     private val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
     private val cutoverUi = mockk<CutoverUiDataService>(relaxed = true)
     private val dashPayConfig = mockk<DashPayConfig>(relaxed = true)
+
+    /** Set by a test that stubs its own cutover state before [serviceWithWallet]. */
+    private var cutoverStateStubbed = false
     private var service: TxDisplayCacheService? = null
 
     /**
@@ -107,7 +110,7 @@ class TxDisplayCacheRescanTest {
      * dashj reset event ([walletReset]) empty, so only the rescan paths act.
      */
     private fun service(cutover: CutoverState): TxDisplayCacheService {
-        coEvery { dashPayConfig.get(DashPayConfig.CUTOVER_STATE) } returns cutover.name
+        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } returns cutover.name
         coEvery { displayDao.getAll() } returns emptyList()
         coEvery { displayDao.getCount() } returns 3_272
         val walletData = mockk<WalletData>(relaxed = true) {
@@ -167,6 +170,14 @@ class TxDisplayCacheRescanTest {
         txStream: Flow<Transaction>? = null
     ): TxDisplayCacheService {
         coEvery { displayDao.getAll() } returns emptyList()
+        // Before the cutover unless the test says otherwise (stubbed after this call
+        // would race construction): these tests exercise the dashj rebuild and
+        // collector, which write display rows only then.
+        if (!cutoverStateStubbed) {
+            coEvery {
+                dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE)
+            } returns CutoverState.DUAL_RUNNING.name
+        }
         if (firstCountReadThrows) {
             // Stubbed BEFORE the service exists: its combine pipeline starts at
             // construction, so restubbing afterwards would race the in-flight first
@@ -281,6 +292,7 @@ class TxDisplayCacheRescanTest {
         // Both clears asked for a reconcile walk in place of the wipe; the
         // second one runs on the service's own worker, so wait for it.
         verify(timeout = 5_000, exactly = 2) { cutoverUi.requestFullReconcile() }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(emptyList(), emptyList()) }
         coVerify(exactly = 0) { displayDao.deleteAll() }
         coVerify(exactly = 0) { groupDao.deleteAll() }
     }
@@ -290,11 +302,11 @@ class TxDisplayCacheRescanTest {
         val cache = service(CutoverState.DUAL_RUNNING)
 
         cache.clearDatabaseForRescan()
-        coVerify(exactly = 1) { displayDao.deleteAll() }
+        coVerify(exactly = 1) { displayDao.replaceAllWithMemberships(emptyList(), emptyList()) }
 
         walletReset.emit(Unit)
-        coVerify(timeout = 5_000, exactly = 2) { displayDao.deleteAll() }
-        coVerify(exactly = 2) { groupDao.deleteAll() }
+        // Both tables in one transaction on both paths.
+        coVerify(timeout = 5_000, exactly = 2) { displayDao.replaceAllWithMemberships(emptyList(), emptyList()) }
         verify(exactly = 0) { cutoverUi.requestFullReconcile() }
     }
 
@@ -304,8 +316,7 @@ class TxDisplayCacheRescanTest {
 
         cache.clearDatabase()
 
-        coVerify(exactly = 1) { displayDao.deleteAll() }
-        coVerify(exactly = 1) { groupDao.deleteAll() }
+        coVerify(exactly = 1) { displayDao.replaceAllWithMemberships(emptyList(), emptyList()) }
     }
 
     /**
@@ -359,7 +370,7 @@ class TxDisplayCacheRescanTest {
         // CopyOnWriteArrayList: the capture appends on the service's worker thread and the
         // assertions read on the test thread.
         val replacedRows = CopyOnWriteArrayList<List<TxDisplayCacheEntry>>()
-        coEvery { displayDao.replaceAll(capture(replacedRows)) } just Runs
+        coEvery { displayDao.replaceAllWithMemberships(capture(replacedRows), any()) } just Runs
         val cache = serviceWithWallet(MutableStateFlow(wallet), rebuildWraps = listOf(singleTxWrapper(tx, params)))
 
         collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
@@ -370,7 +381,7 @@ class TxDisplayCacheRescanTest {
         coEvery { displayDao.getCount() } returns 0
         cache.setFilter(TxFilterType.SENT)
 
-        coVerify(timeout = 5_000) { displayDao.replaceAll(any()) }
+        coVerify(timeout = 5_000) { displayDao.replaceAllWithMemberships(any(), any()) }
         // coVerify returns once the call is RECORDED, which does not order with the
         // capture-append on the worker thread — await the captured rows before reading them.
         awaitTrue { replacedRows.isNotEmpty() }
@@ -421,7 +432,7 @@ class TxDisplayCacheRescanTest {
 
         // Neither pick re-hydrated or rebuilt: the unreadable count stayed on the fast path.
         coVerify(exactly = 1) { groupDao.getActiveGroups(any()) }
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
     }
 
     /**
@@ -448,7 +459,7 @@ class TxDisplayCacheRescanTest {
         coVerify(exactly = 1) { groupDao.getActiveGroups(any()) }
         // Asserted only after awaiting the warm-branch effects above, so a rebuild
         // in flight could not slip in after the check.
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
 
         // A later direction change still works: the second count read succeeds and the
         // now-RoomLive fast path invalidates the Pager.
@@ -457,7 +468,7 @@ class TxDisplayCacheRescanTest {
         awaitTrue { createdPagingSources.size >= 2 }
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, createdPagingSources[1].filterFlag)
         coVerify(exactly = 1) { groupDao.getActiveGroups(any()) }
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
     }
 
     /**
@@ -516,7 +527,7 @@ class TxDisplayCacheRescanTest {
         awaitTrue { createdPagingSources.size >= 2 }
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, createdPagingSources[1].filterFlag)
         assertTrue(cache.transactionsLoaded.value)
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
 
         // So did the filter subscription: a later pick (RECEIVED — _currentFilter is a
         // StateFlow, so re-picking SENT would not re-emit) still reaches the Pager, and
@@ -528,7 +539,104 @@ class TxDisplayCacheRescanTest {
         assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, createdPagingSources[2].filterFlag)
         coVerify(timeout = 5_000, exactly = 3) { groupDao.getActiveGroups(any()) }
         awaitTrue { cache.coinJoinWrapperFactory()?.wallet === wallet }
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
+    }
+
+    /**
+     * After the cutover an empty cache is never filled from the held dashj wallet,
+     * which holds every bridged SDK send: the rebuild still publishes the live list,
+     * writes no rows and asks the SDK to reconcile.
+     */
+    @Test
+    fun emptyCacheAfterTheCutoverIsLeftToTheSdkReconcile() = runBlocking {
+        val wallet = mockk<WalletEx>(relaxed = true)
+        cutoverStateStubbed = true
+        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } returns CutoverState.CUT_OVER.name
+        // The SDK's first full sync has finished: seeding from dashj is over.
+        coEvery {
+            dashPayConfig.getPreservingErrors(DashPayConfig.POST_CUTOVER_COMPLETENESS_CHECKED)
+        } returns true
+        val cache = serviceWithWallet(MutableStateFlow(wallet), countReads = { 0 })
+        collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
+
+        awaitTrue { cache.transactionsLoaded.value }
+        verify(timeout = 5_000) { cutoverUi.requestFullReconcile() }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
+        coVerify(exactly = 0) { displayDao.seedMissing(any(), any()) }
+        // No membership without its row: the group cache is not written either.
+        coVerify(exactly = 0) { groupDao.replaceAll(any()) }
+        coVerify(exactly = 0) { groupDao.insertAll(any()) }
+    }
+
+    /**
+     * The upgrade launch: the cutover is committed, the history table is new and
+     * empty and the SDK has not finished its first sync. dashj fills the history
+     * once, adding rows and memberships without replacing any.
+     */
+    @Test
+    fun emptyCacheOnTheUpgradeLaunchIsSeededFromDashjWithoutReplacing() = runBlocking {
+        val wallet = mockk<WalletEx>(relaxed = true)
+        cutoverStateStubbed = true
+        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } returns CutoverState.CUT_OVER.name
+        coEvery {
+            dashPayConfig.getPreservingErrors(DashPayConfig.POST_CUTOVER_COMPLETENESS_CHECKED)
+        } returns null
+        val cache = serviceWithWallet(MutableStateFlow(wallet), countReads = { 0 })
+        collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
+
+        awaitTrue { cache.transactionsLoaded.value }
+        // Rows and memberships in one transaction, through one DAO call.
+        coVerify(timeout = 5_000) { displayDao.seedMissing(any(), any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
+        coVerify(exactly = 0) { groupDao.replaceAll(any()) }
+        coVerify(exactly = 0) { groupDao.insertAll(any()) }
+    }
+
+    /**
+     * After the cutover a transaction dashj reports (an SDK send bridged into the held
+     * wallet) still updates the in-memory wrapper list, for the row click-through,
+     * but writes no display row and no group membership: the SDK store owns those, and dashj's
+     * valuation of a payment whose input it never saw is its change, received
+     * (dashpay/dash-wallet#1745).
+     */
+    @Test
+    fun dashjCollectorWritesNoDisplayRowAfterTheCutover() = runBlocking {
+        val wallet = mockk<WalletEx>(relaxed = true)
+        val params = TestNet3Params.get()
+        Context.getOrCreate(params)
+        val txStream = MutableSharedFlow<Transaction>()
+        cutoverStateStubbed = true
+        coEvery {
+            dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE)
+        } returns CutoverState.CUT_OVER.name
+        val cache = serviceWithWallet(
+            MutableStateFlow(wallet),
+            groupReads = { emptyList() },
+            txStream = txStream
+        )
+        collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
+        // The shared flow drops an emission with no registered subscriber.
+        withTimeout(5_000) { txStream.subscriptionCount.first { it > 0 } }
+
+        fun payment(amount: String) = Transaction(params).apply {
+            addOutput(Coin.parseCoin(amount), Address.fromBase58(params, "yMY5bqWcknGy5xYBHSsh2xvHZiJsRucjuy"))
+        }
+        val first = payment("0.5")
+        txStream.emit(first)
+        // The wrapper list still follows dashj, for the row click-through.
+        awaitTrue { cache.getTransactionWrapper(first.txId.toString()) != null }
+
+        // A second transaction, emitted once the first batch is under way, is a later
+        // batch. The collector handles batches one after another, so when the second
+        // one's wrapper is visible the first batch has finished, writes included.
+        val second = payment("0.25")
+        txStream.emit(second)
+        awaitTrue { cache.getTransactionWrapper(second.txId.toString()) != null }
+
+        // Neither the display row nor its group membership was written: a membership
+        // without its row would hide the transaction from the SDK pass.
+        coVerify(exactly = 0) { displayDao.insertAll(any()) }
+        coVerify(exactly = 0) { groupDao.insertAll(any()) }
     }
 
     /**
@@ -604,7 +712,7 @@ class TxDisplayCacheRescanTest {
         assertEquals(tx.txId.toString(), insertedRows.last().first().rowId)
         // ...and nothing was ever persisted from the failed emission's window.
         assertTrue(insertedRows.flatten().all { it.rowId == tx.txId.toString() })
-        coVerify(exactly = 0) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
     }
 
     /**
@@ -736,7 +844,7 @@ class TxDisplayCacheRescanTest {
         val replaceAllEntered = CompletableDeferred<Unit>()
         val replaceAllCancelled = CompletableDeferred<Unit>()
         val letReplaceAllReturn = CompletableDeferred<Unit>()
-        coEvery { displayDao.replaceAll(any()) } coAnswers {
+        coEvery { displayDao.replaceAllWithMemberships(any(), any()) } coAnswers {
             replaceAllEntered.complete(Unit)
             // A suspend @Transaction DAO method is rolled back when a cancellation
             // lands inside its body (the count then stays a KNOWN zero, so the next
@@ -771,7 +879,7 @@ class TxDisplayCacheRescanTest {
         awaitTrue { createdPagingSources.size >= 2 }
         assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, createdPagingSources[1].filterFlag)
         coVerify(exactly = 1) { groupDao.getActiveGroups(any()) }
-        coVerify(exactly = 1) { displayDao.replaceAll(any()) }
+        coVerify(exactly = 1) { displayDao.replaceAllWithMemberships(any(), any()) }
         assertEquals(1, wrapAllCoinJoinFactories.size)
     }
 
