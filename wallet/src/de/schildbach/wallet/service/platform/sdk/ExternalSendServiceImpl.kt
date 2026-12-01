@@ -613,8 +613,9 @@ internal interface ExternalSendSource {
     /**
      * A P2PKH address of [walletIdHex]'s own Platform payment account
      * ([EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX]) other than [excludeHash], for the remainder:
-     * never the address Receive advertises ([unadvertisedOwnRowOrNull], the selection the
-     * wallet's other self-payments use). Null when there is none; throws when unreadable.
+     * never the address Receive advertises and never a used one ([unadvertisedOwnRowOrNull], the
+     * selection the wallet's other self-payments use). Null when there is none; throws when
+     * unreadable.
      */
     suspend fun ownPlatformRemainderAddress(walletIdHex: String, excludeHash: ByteArray): PlatformAddressBytes?
 

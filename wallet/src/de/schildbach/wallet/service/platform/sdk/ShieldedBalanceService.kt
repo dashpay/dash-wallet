@@ -376,12 +376,12 @@ interface ShieldedBalanceService {
 
     /**
      * An own Platform (DIP-17) address of the SDK wallet [walletIdHex] for self-payments — never
-     * the row [platformReceiveAddress] advertises ([unadvertisedOwnRowOrNull]: another unused row,
-     * else a used one) — read straight from the SDK's address store. Unlike
+     * the row [platformReceiveAddress] advertises and never a used one ([unadvertisedOwnRowOrNull]:
+     * another unused row) — read straight from the SDK's address store. Unlike
      * [platformReceiveAddress] it needs only the SDK started, NOT the shielded flag or runtime,
      * and it is pinned to the given wallet. Null when [walletIdHex] is malformed, the store has
-     * no row for it, or the read fails (fail closed). Never throws (except cancellation); the
-     * address is never logged.
+     * no such row for it, or the read fails (fail closed): callers refuse, nothing submitted.
+     * Never throws (except cancellation); the address is never logged.
      */
     suspend fun ownPlatformAddressOf(walletIdHex: String): String?
 

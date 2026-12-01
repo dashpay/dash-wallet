@@ -1641,7 +1641,7 @@ class ShieldedBalanceServiceTest {
 
     @Test
     fun platformReceiveAddress_nullWhenNoUnusedAddress_neverTheUsedFallback() = runBlocking {
-        // The self-unshield lookup still has a (used) address; Receive must not show it.
+        // The self-payment lookup still has an address; Receive must not show it.
         val source = readySource().apply {
             platformAddress = { "tdash1qownused" }
             unusedPlatformAddress = { null }
@@ -1671,21 +1671,30 @@ class ShieldedBalanceServiceTest {
         val rows = listOf(Row(0, true), Row(1, false), Row(2, false), Row(3, false))
         assertEquals(Row(1, false), advertised(rows))
         assertEquals(Row(2, false), pick(rows))
-        // Only the advertised row is unused: an own used row, never the advertised one.
-        val oneUnused = listOf(Row(0, true), Row(1, false), Row(2, true))
-        assertEquals(Row(0, true), pick(oneUnused))
         // Nothing but the advertised row: none.
         assertNull(pick(listOf(Row(4, false))))
         assertNull(pick(emptyList()))
-        // Every row used (nothing advertised): the lowest-index own row.
-        assertEquals(Row(0, true), pick(listOf(Row(2, true), Row(0, true))))
         // The advertised row is computed over ALL rows, before the caller's filter: a filter
         // that drops a lower unused row must not promote the advertised one.
         val filtered = pick(rows) { it.index != 2 }
         assertEquals(Row(3, false), filtered)
-        for (r in listOf(rows, oneUnused)) {
-            assertTrue(pick(r) !== advertised(r))
-        }
+        // The filter drops every other unused row: none, never the advertised or a used row.
+        assertNull(pick(rows) { it.index != 2 && it.index != 3 })
+        assertTrue(pick(rows) !== advertised(rows))
+    }
+
+    @Test
+    fun unadvertisedOwnRowOrNull_neverFallsBackToAUsedRow() {
+        // A used row was advertised and paid before: a payer who had it could link the
+        // self-payment to the wallet, so with no other unused row there is no address at all.
+        data class Row(val index: Int, val used: Boolean)
+        fun pick(rows: List<Row>) = unadvertisedOwnRowOrNull(rows, isUsed = { it.used }, index = { it.index })
+
+        // Only the advertised row is unused, the rest are used.
+        assertNull(pick(listOf(Row(0, true), Row(1, false), Row(2, true))))
+        assertNull(pick(listOf(Row(3, true), Row(1, true), Row(0, false))))
+        // Every row used (nothing advertised).
+        assertNull(pick(listOf(Row(2, true), Row(0, true))))
     }
 
     @Test

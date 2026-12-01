@@ -643,8 +643,9 @@ internal fun <T, K : Comparable<K>> lowestUnusedOrNull(rows: List<T>, isUsed: (T
  * target, asset-lock remainder) that Receive never advertises (checklist 4.15): never the row
  * [lowestUnusedOrNull] picks over ALL of [rows] (the one [ShieldedBalanceService.platformReceiveAddress]
  * shows), so pass the wallet's whole address list, not a pre-filtered one. Among the other rows
- * that are [eligible]: the lowest-index unused one, else the lowest-index used one (reusing an
- * own address that is no longer shown is harmless for a self-payment). Null when there is none.
+ * that are [eligible]: the lowest-index UNUSED one. Never a used row either: a used address was
+ * advertised and paid before, so a payer who had it could link the self-payment to the wallet.
+ * Null when there is no such row; every caller then refuses before submitting anything.
  * Pure — host-testable.
  */
 internal fun <T, K : Comparable<K>> unadvertisedOwnRowOrNull(
@@ -654,8 +655,7 @@ internal fun <T, K : Comparable<K>> unadvertisedOwnRowOrNull(
     eligible: (T) -> Boolean = { true }
 ): T? {
     val advertised = lowestUnusedOrNull(rows, isUsed, index)
-    val candidates = rows.filter { it !== advertised && eligible(it) }
-    return candidates.filter { !isUsed(it) }.minByOrNull(index) ?: candidates.minByOrNull(index)
+    return rows.filter { it !== advertised && !isUsed(it) && eligible(it) }.minByOrNull(index)
 }
 
 /**
@@ -757,15 +757,15 @@ interface ShieldedSource {
      * An own DIP-17 Platform address (bech32m) for self-payments — the
      * unshield-to-self target and the internal transfers' Platform
      * destination — that is never the one Receive advertises
-     * ([unadvertisedOwnRowOrNull]). Null when the SDK's address store has no
-     * such row for the wallet.
+     * ([unadvertisedOwnRowOrNull]) and never a used one. Null when the SDK's
+     * address store has no such row for the wallet.
      */
     suspend fun ownPlatformAddressOrNull(walletId: ByteArray): String?
 
     /**
      * The wallet's lowest-index UNUSED DIP-17 Platform address (bech32m), or null when the SDK's
-     * address store has no unused row for the wallet. Unlike [ownPlatformAddressOrNull] it never
-     * falls back to a used address: this one is shown to payers, and reusing an address would
+     * address store has no unused row for the wallet. Neither this nor [ownPlatformAddressOrNull]
+     * ever returns a used address: this one is shown to payers, and reusing an address would
      * link their payments.
      */
     suspend fun unusedPlatformAddressOrNull(walletId: ByteArray): String?
