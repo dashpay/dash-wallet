@@ -368,17 +368,19 @@ interface ShieldedBalanceService {
      * lowest-index UNUSED address the SDK has stored — or null when the flag
      * is off, the runtime is not ready, or the store has no unused row for the
      * wallet (every row used, or none yet). Never a used address, so payments
-     * cannot be linked through it. Self-payments never land on it
-     * ([ownPlatformAddressOf]). Null is retryable: Receive shows "unavailable" and
-     * reads again on its next resume. Never throws (except cancellation).
+     * cannot be linked through it. Never an address a pending Core → Platform
+     * funding holds (its destination or remainder, [reservedPlatformAddressHashes]):
+     * the sweep is about to credit it; null when that record is unreadable.
+     * Self-payments never land on it ([ownPlatformAddressOf]). Null is retryable:
+     * Receive shows "unavailable" and reads again on its next resume. Never throws (except cancellation).
      */
     suspend fun platformReceiveAddress(): String?
 
     /**
      * An own Platform (DIP-17) address of the SDK wallet [walletIdHex] for self-payments — never
-     * the row [platformReceiveAddress] advertises and never a used one ([unadvertisedOwnRowOrNull]:
-     * another unused row) — read straight from the SDK's address store. Unlike
-     * [platformReceiveAddress] it needs only the SDK started, NOT the shielded flag or runtime,
+     * the row [platformReceiveAddress] advertises, never a used one and never one a pending
+     * Core → Platform funding holds ([unadvertisedOwnRowOrNull]: another unused row) — read
+     * straight from the SDK's address store. Unlike [platformReceiveAddress] it needs only the SDK started, NOT the shielded flag or runtime,
      * and it is pinned to the given wallet. Null when [walletIdHex] is malformed, the store has
      * no such row for it, or the read fails (fail closed): callers refuse, nothing submitted.
      * Never throws (except cancellation); the address is never logged.

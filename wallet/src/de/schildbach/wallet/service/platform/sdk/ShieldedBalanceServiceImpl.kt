@@ -639,23 +639,39 @@ internal fun <T, K : Comparable<K>> lowestUnusedOrNull(rows: List<T>, isUsed: (T
     rows.filter { !isUsed(it) }.minByOrNull(index)
 
 /**
+ * The row Receive advertises ([ShieldedBalanceService.platformReceiveAddress]): [lowestUnusedOrNull]
+ * over the rows that are not [isReserved] — held by a pending Core → Platform funding
+ * ([reservedPlatformAddressHashes]), whose sweep is about to credit them, so they are never shown
+ * to payers (checklist 4.15). The one rule both Receive and [unadvertisedOwnRowOrNull] use, so the
+ * row a self-payment avoids is the row Receive actually shows. Pure — host-testable.
+ */
+internal fun <T, K : Comparable<K>> advertisedRowOrNull(
+    rows: List<T>,
+    isUsed: (T) -> Boolean,
+    isReserved: (T) -> Boolean,
+    index: (T) -> K
+): T? = lowestUnusedOrNull(rows.filterNot(isReserved), isUsed, index)
+
+/**
  * An own Platform address row for a SELF-payment (internal transfer destination, self-unshield
  * target, asset-lock remainder) that Receive never advertises (checklist 4.15): never the row
- * [lowestUnusedOrNull] picks over ALL of [rows] (the one [ShieldedBalanceService.platformReceiveAddress]
- * shows), so pass the wallet's whole address list, not a pre-filtered one. Among the other rows
- * that are [eligible]: the lowest-index UNUSED one. Never a used row either: a used address was
- * advertised and paid before, so a payer who had it could link the self-payment to the wallet.
- * Null when there is no such row; every caller then refuses before submitting anything.
- * Pure — host-testable.
+ * [advertisedRowOrNull] picks over ALL of [rows] with the same [isReserved] (the one
+ * [ShieldedBalanceService.platformReceiveAddress] shows), so pass the wallet's whole address list,
+ * not a pre-filtered one. Never an [isReserved] row either: a pending Core → Platform funding is
+ * still to credit it. Among the other rows that are [eligible]: the lowest-index UNUSED one. Never
+ * a used row: a used address was advertised and paid before, so a payer who had it could link the
+ * self-payment to the wallet. Null when there is no such row; every caller then refuses before
+ * submitting anything. Pure — host-testable.
  */
 internal fun <T, K : Comparable<K>> unadvertisedOwnRowOrNull(
     rows: List<T>,
     isUsed: (T) -> Boolean,
+    isReserved: (T) -> Boolean,
     index: (T) -> K,
     eligible: (T) -> Boolean = { true }
 ): T? {
-    val advertised = lowestUnusedOrNull(rows, isUsed, index)
-    return rows.filter { it !== advertised && !isUsed(it) && eligible(it) }.minByOrNull(index)
+    val advertised = advertisedRowOrNull(rows, isUsed, isReserved, index)
+    return rows.filter { it !== advertised && !isUsed(it) && !isReserved(it) && eligible(it) }.minByOrNull(index)
 }
 
 /**
@@ -757,18 +773,19 @@ interface ShieldedSource {
      * An own DIP-17 Platform address (bech32m) for self-payments — the
      * unshield-to-self target and the internal transfers' Platform
      * destination — that is never the one Receive advertises
-     * ([unadvertisedOwnRowOrNull]) and never a used one. Null when the SDK's
+     * ([unadvertisedOwnRowOrNull]), never a used one and never one held by
+     * [reservedHashes] ([reservedPlatformAddressHashes]). Null when the SDK's
      * address store has no such row for the wallet.
      */
-    suspend fun ownPlatformAddressOrNull(walletId: ByteArray): String?
+    suspend fun ownPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String?
 
     /**
-     * The wallet's lowest-index UNUSED DIP-17 Platform address (bech32m), or null when the SDK's
-     * address store has no unused row for the wallet. Neither this nor [ownPlatformAddressOrNull]
-     * ever returns a used address: this one is shown to payers, and reusing an address would
-     * link their payments.
+     * The wallet's lowest-index UNUSED DIP-17 Platform address (bech32m) not held by
+     * [reservedHashes] ([advertisedRowOrNull]), or null when the SDK's address store has no such
+     * row for the wallet. Neither this nor [ownPlatformAddressOrNull] ever returns a used address:
+     * this one is shown to payers, and reusing an address would link their payments.
      */
-    suspend fun unusedPlatformAddressOrNull(walletId: ByteArray): String?
+    suspend fun unusedPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String?
 
     /** Type 15: shield credits into the wallet's own pool. Blocks for the proof. */
     suspend fun shield(walletId: ByteArray, amountCredits: Long)
@@ -961,16 +978,26 @@ internal class DashSdkShieldedSource(
     override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? =
         manager().shieldedDefaultAddress(walletId, account = 0)
 
-    override suspend fun ownPlatformAddressOrNull(walletId: ByteArray): String? {
+    override suspend fun ownPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String? {
         // Never the row Receive advertises (unusedPlatformAddressOrNull): a self-payment must
         // not land on the address shown to payers (checklist 4.15).
         val rows = database().platformAddressDao().observeByWallet(walletId).first()
-        return unadvertisedOwnRowOrNull(rows, isUsed = { it.isUsed }, index = { it.addressIndex })?.address
+        return unadvertisedOwnRowOrNull(
+            rows,
+            isUsed = { it.isUsed },
+            isReserved = { isReservedPlatformRow(reservedHashes, it.addressType, it.addressHash) },
+            index = { it.addressIndex }
+        )?.address
     }
 
-    override suspend fun unusedPlatformAddressOrNull(walletId: ByteArray): String? {
+    override suspend fun unusedPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String? {
         val rows = database().platformAddressDao().observeByWallet(walletId).first()
-        return lowestUnusedOrNull(rows, isUsed = { it.isUsed }, index = { it.addressIndex })?.address
+        return advertisedRowOrNull(
+            rows,
+            isUsed = { it.isUsed },
+            isReserved = { isReservedPlatformRow(reservedHashes, it.addressType, it.addressHash) },
+            index = { it.addressIndex }
+        )?.address
     }
 
     override suspend fun shield(walletId: ByteArray, amountCredits: Long) =
@@ -1321,7 +1348,13 @@ class ShieldedBalanceServiceImpl internal constructor(
      * was read, before the readiness-coverage decision — where a stopped
      * session's collector can still be running. No-op in production.
      */
-    private val afterCoverageRead: suspend () -> Unit = {}
+    private val afterCoverageRead: suspend () -> Unit = {},
+    /**
+     * The Core → Platform funding store ([ExternalSendServiceImpl]'s, over the same
+     * [DashPayConfig] keys): its pending addresses are never advertised nor picked for a
+     * self-payment ([reservedPlatformAddressHashes]).
+     */
+    private val platformFundingStore: PlatformFundingStore = DashPayConfigPlatformFundingStore(dashPayConfig)
 ) : ShieldedBalanceService {
 
     @Inject
@@ -2326,7 +2359,8 @@ class ShieldedBalanceServiceImpl internal constructor(
         if (!ensureShieldedReady()) return null
         val walletId = readyWalletIdHex.value?.let(::walletIdFromHex) ?: return null
         return try {
-            source.unusedPlatformAddressOrNull(walletId)
+            // A pending Core → Platform funding's own addresses are skipped; unreadable → null.
+            source.unusedPlatformAddressOrNull(walletId, platformFundingStore.reservedPlatformAddressHashes())
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("failed to read the platform receive address", t)
@@ -2337,7 +2371,7 @@ class ShieldedBalanceServiceImpl internal constructor(
     override suspend fun ownPlatformAddressOf(walletIdHex: String): String? {
         val walletId = walletIdFromHex(walletIdHex) ?: return null
         return try {
-            source.ownPlatformAddressOrNull(walletId)
+            source.ownPlatformAddressOrNull(walletId, platformFundingStore.reservedPlatformAddressHashes())
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("failed to read the wallet's own platform address", t)
@@ -3116,7 +3150,7 @@ class ShieldedBalanceServiceImpl internal constructor(
     private suspend fun unshieldToCreditsInternal(amount: Dash, expectedWalletIdHex: String?): SdkWriteResult<Unit> =
         runShieldedWrite("unshieldToCredits", amount, expectedWalletIdHex) { walletId, credits ->
             val target = try {
-                source.ownPlatformAddressOrNull(walletId)
+                source.ownPlatformAddressOrNull(walletId, platformFundingStore.reservedPlatformAddressHashes())
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 throw PreBroadcastRejection("platform address lookup failed", t)

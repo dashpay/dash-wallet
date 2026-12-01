@@ -120,6 +120,8 @@ class ShieldedBalanceServiceTest {
         var defaultAddress: ByteArray? = ByteArray(43) { 7 }
         var platformAddress: () -> String? = { "tdash1ownplatformaddress" }
         var unusedPlatformAddress: () -> String? = { "tdash1unusedplatformaddress" }
+        /** The reserved hashes the last Platform address lookup was given. */
+        var lastReservedHashes: Set<String>? = null
 
         val notesFlow = MutableStateFlow<List<ShieldedNoteEntity>>(emptyList())
         val activityFlow = MutableStateFlow<List<ShieldedActivityEntity>>(emptyList())
@@ -274,9 +276,15 @@ class ShieldedBalanceServiceTest {
 
         override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? = defaultAddress
 
-        override suspend fun ownPlatformAddressOrNull(walletId: ByteArray): String? = platformAddress()
+        override suspend fun ownPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String? {
+            lastReservedHashes = reservedHashes
+            return platformAddress()
+        }
 
-        override suspend fun unusedPlatformAddressOrNull(walletId: ByteArray): String? = unusedPlatformAddress()
+        override suspend fun unusedPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String? {
+            lastReservedHashes = reservedHashes
+            return unusedPlatformAddress()
+        }
 
         override suspend fun shield(walletId: ByteArray, amountCredits: Long) {
             broadcastCalls++
@@ -495,7 +503,8 @@ class ShieldedBalanceServiceTest {
         afterReadyCommitted: suspend () -> Unit = {},
         afterStopFallbackBump: suspend () -> Unit = {},
         freshFundingBlocked: suspend () -> Boolean = { false },
-        seedAssetLockKind: (String, AssetLockKind) -> Unit = { _, _ -> }
+        seedAssetLockKind: (String, AssetLockKind) -> Unit = { _, _ -> },
+        fundingStore: PlatformFundingStore = FundingStore()
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = config(enabled, l1ShadowEnabled, lastBalanceDuffs, consumed),
@@ -512,8 +521,42 @@ class ShieldedBalanceServiceTest {
         afterStopFallbackBump = afterStopFallbackBump,
         freshFundingBlocked = freshFundingBlocked,
         seedAssetLockKind = seedAssetLockKind,
-        fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
+        fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock(),
+        platformFundingStore = fundingStore
     )
+
+    /** In-memory [PlatformFundingStore]: a pending record, a completion-unconfirmed set, or a read failure. */
+    private class FundingStore(
+        var record: PendingPlatformFunding? = null,
+        var unconfirmed: List<PendingPlatformFunding> = emptyList(),
+        var readFailure: Throwable? = null,
+        var unconfirmedFailure: Throwable? = null
+    ) : PlatformFundingStore {
+        override suspend fun read(): PendingPlatformFunding? {
+            readFailure?.let { throw it }
+            return record
+        }
+        override suspend fun write(record: PendingPlatformFunding) = error("not used")
+        override fun writeBlocking(record: PendingPlatformFunding) = error("not used")
+        override suspend fun clear(id: String) = error("not used")
+        override suspend fun markCompletionUnconfirmed(id: String) = error("not used")
+        override suspend fun readCompletionUnconfirmed(): List<PendingPlatformFunding> {
+            unconfirmedFailure?.let { throw it }
+            return unconfirmed
+        }
+    }
+
+    private fun fundingRecord(destination: Byte, remainder: Byte, outPointHex: String? = null) = PendingPlatformFunding(
+        id = "f$destination",
+        walletIdHex = walletIdHex,
+        lockDuffs = 162_000L,
+        destination = PlatformAddressBytes(0, ByteArray(20) { destination }),
+        explicitCredits = 100_000_000L,
+        remainder = PlatformAddressBytes(0, ByteArray(20) { remainder }),
+        outPointHex = outPointHex
+    )
+
+    private fun hex20(b: Byte) = org.bitcoinj.core.Utils.HEX.encode(ByteArray(20) { b })
 
     // ── Plan §37: stop() must not wait forever on a bring-up parked in the native bind ──
 
@@ -1665,7 +1708,7 @@ class ShieldedBalanceServiceTest {
         data class Row(val index: Int, val used: Boolean, val account: Int = 0)
         fun advertised(rows: List<Row>) = lowestUnusedOrNull(rows, isUsed = { it.used }, index = { it.index })
         fun pick(rows: List<Row>, eligible: (Row) -> Boolean = { true }) =
-            unadvertisedOwnRowOrNull(rows, isUsed = { it.used }, index = { it.index }, eligible = eligible)
+            unadvertisedOwnRowOrNull(rows, isUsed = { it.used }, isReserved = { false }, index = { it.index }, eligible = eligible)
 
         // The next unused row above the advertised one.
         val rows = listOf(Row(0, true), Row(1, false), Row(2, false), Row(3, false))
@@ -1688,13 +1731,113 @@ class ShieldedBalanceServiceTest {
         // A used row was advertised and paid before: a payer who had it could link the
         // self-payment to the wallet, so with no other unused row there is no address at all.
         data class Row(val index: Int, val used: Boolean)
-        fun pick(rows: List<Row>) = unadvertisedOwnRowOrNull(rows, isUsed = { it.used }, index = { it.index })
+        fun pick(rows: List<Row>) =
+            unadvertisedOwnRowOrNull(rows, isUsed = { it.used }, isReserved = { false }, index = { it.index })
 
         // Only the advertised row is unused, the rest are used.
         assertNull(pick(listOf(Row(0, true), Row(1, false), Row(2, true))))
         assertNull(pick(listOf(Row(3, true), Row(1, true), Row(0, false))))
         // Every row used (nothing advertised).
         assertNull(pick(listOf(Row(2, true), Row(0, true))))
+    }
+
+    @Test
+    fun advertisedRowOrNull_skipsReservedRows_noReservation_isLowestUnused() {
+        data class Row(val index: Int, val used: Boolean)
+        fun shown(rows: List<Row>, reserved: Set<Int>) =
+            advertisedRowOrNull(rows, isUsed = { it.used }, isReserved = { it.index in reserved }, index = { it.index })
+
+        val rows = listOf(Row(0, true), Row(1, false), Row(2, false), Row(3, false), Row(4, false))
+        // No pending funding: unchanged, the lowest unused row.
+        assertEquals(Row(1, false), shown(rows, emptySet()))
+        assertEquals(lowestUnusedOrNull(rows, isUsed = { it.used }, index = { it.index }), shown(rows, emptySet()))
+        // The advertised row was paid while a Core -> Platform funding holds the next two (its
+        // destination and remainder): Receive moves past both, never onto either.
+        val paid = listOf(Row(0, true), Row(1, true), Row(2, false), Row(3, false), Row(4, false))
+        assertEquals(Row(4, false), shown(paid, setOf(2, 3)))
+        // Every unused row reserved: nothing shown, never a used or reserved row.
+        assertNull(shown(paid.take(4), setOf(2, 3)))
+    }
+
+    @Test
+    fun unadvertisedOwnRowOrNull_neverPicksAReservedRow_norTheRowReceiveNowShows() {
+        data class Row(val index: Int, val used: Boolean)
+        val rows = listOf(Row(0, true), Row(1, false), Row(2, false), Row(3, false), Row(4, false))
+        for (reserved in listOf(emptySet(), setOf(1), setOf(2), setOf(1, 2), setOf(2, 3), setOf(1, 2, 3))) {
+            val isReserved = { r: Row -> r.index in reserved }
+            val shown = advertisedRowOrNull(rows, isUsed = { it.used }, isReserved = isReserved, index = { it.index })
+            val picked = unadvertisedOwnRowOrNull(rows, isUsed = { it.used }, isReserved = isReserved, index = { it.index })
+            assertTrue("reserved $reserved: picked $picked", picked == null || (picked.index !in reserved && picked != shown))
+            assertTrue(picked == null || !picked.used)
+        }
+        // Receive skips reserved row 1 and shows 2, so the self-payment takes 3, not 2.
+        assertEquals(
+            Row(3, false),
+            unadvertisedOwnRowOrNull(rows, isUsed = { it.used }, isReserved = { it.index == 1 }, index = { it.index })
+        )
+        // Only reserved rows and the shown one left: none.
+        assertNull(
+            unadvertisedOwnRowOrNull(rows.take(4), isUsed = { it.used }, isReserved = { it.index in setOf(1, 2) }, index = { it.index })
+        )
+    }
+
+    @Test
+    fun reservedPlatformAddressHashes_areThePendingAndUnconfirmedDestinationsAndRemainders() {
+        assertEquals(emptySet<String>(), reservedPlatformAddressHashes(null, emptyList()))
+        assertEquals(
+            setOf(hex20(1), hex20(2), hex20(3), hex20(4)),
+            reservedPlatformAddressHashes(
+                fundingRecord(1, 2),
+                listOf(fundingRecord(3, 4, outPointHex = "${"cd".repeat(32)}:0").asCompletionUnconfirmed())
+            )
+        )
+        val reserved = setOf(hex20(1))
+        assertTrue(isReservedPlatformRow(reserved, 0, ByteArray(20) { 1 }))
+        assertFalse(isReservedPlatformRow(reserved, 0, ByteArray(20) { 2 }))
+        assertFalse(isReservedPlatformRow(reserved, 1, ByteArray(20) { 1 }))
+    }
+
+    @Test
+    fun platformReceiveAddress_skipsThePendingFundingsAddresses() = runBlocking {
+        val source = readySource()
+        val store = FundingStore(
+            record = fundingRecord(1, 2),
+            unconfirmed = listOf(fundingRecord(3, 4, outPointHex = "${"cd".repeat(32)}:0").asCompletionUnconfirmed())
+        )
+        assertEquals("tdash1unusedplatformaddress", service(source, fundingStore = store).platformReceiveAddress())
+        assertEquals(setOf(hex20(1), hex20(2), hex20(3), hex20(4)), source.lastReservedHashes)
+
+        // No pending funding: nothing reserved, unchanged.
+        val plain = readySource()
+        assertEquals("tdash1unusedplatformaddress", service(plain).platformReceiveAddress())
+        assertEquals(emptySet<String>(), plain.lastReservedHashes)
+    }
+
+    @Test
+    fun platformReceiveAddress_fundingStoreUnreadable_isNull_withoutALookup() = runBlocking {
+        for (store in listOf(
+            FundingStore(readFailure = java.io.IOException("datastore")),
+            FundingStore(unconfirmedFailure = IllegalStateException("malformed pending platform funding"))
+        )) {
+            val source = readySource()
+            assertNull(service(source, fundingStore = store).platformReceiveAddress())
+            assertNull(source.lastReservedHashes)
+        }
+    }
+
+    @Test
+    fun selfPaymentAddress_skipsThePendingFundingsAddresses_unreadable_refuses() = runBlocking {
+        val source = readySource()
+        val store = FundingStore(record = fundingRecord(1, 2))
+        assertEquals("tdash1ownplatformaddress", service(source, fundingStore = store).ownPlatformAddressOf(walletIdHex))
+        assertEquals(setOf(hex20(1), hex20(2)), source.lastReservedHashes)
+
+        val failing = FundingStore(readFailure = java.io.IOException("datastore"))
+        val refused = readySource()
+        assertNull(service(refused, fundingStore = failing).ownPlatformAddressOf(walletIdHex))
+        assertTrue(service(refused, fundingStore = failing).unshieldToCredits(Dash.COIN) is SdkWriteResult.NotBroadcast)
+        assertNull(refused.lastReservedHashes)
+        assertEquals(0, refused.broadcastCalls)
     }
 
     @Test

@@ -252,6 +252,36 @@ internal interface PlatformFundingStore {
 }
 
 /**
+ * The P2PKH hashes (hex) a Core → Platform funding still holds: the [pending] record's destination
+ * and remainder, and those of every [unconfirmed] record (its lock is not terminal in the SDK, so
+ * an explicit retry can still credit them). Neither Receive nor another self-payment may hand one
+ * out ([advertisedRowOrNull], [unadvertisedOwnRowOrNull]): Receive would advertise an address the
+ * sweep is about to credit (checklist 4.15). Not scoped to a wallet on purpose: a hash of another
+ * wallet matches none of this wallet's rows, so excluding it costs nothing, while a wallet-id
+ * mismatch must never drop a reservation. A third party's destination is included the same way
+ * and matches no own row. Pure — host-testable.
+ */
+internal fun reservedPlatformAddressHashes(
+    pending: PendingPlatformFunding?,
+    unconfirmed: List<PendingPlatformFunding>
+): Set<String> =
+    (listOfNotNull(pending) + unconfirmed)
+        .flatMap { listOf(it.destination, it.remainder) }
+        .filter { it.addressType == 0 }
+        .mapTo(HashSet()) { Utils.HEX.encode(it.hash) }
+
+/**
+ * [reservedPlatformAddressHashes] of this store's pending record and completion-unconfirmed set.
+ * Throws when either is unreadable or malformed: callers then show or pick no address (fail closed).
+ */
+internal suspend fun PlatformFundingStore.reservedPlatformAddressHashes(): Set<String> =
+    reservedPlatformAddressHashes(read(), readCompletionUnconfirmed())
+
+/** Whether an own Platform address row of [addressType] / [hash] is held by [reservedHashes]. */
+internal fun isReservedPlatformRow(reservedHashes: Set<String>, addressType: Int, hash: ByteArray): Boolean =
+    addressType == 0 && Utils.HEX.encode(hash) in reservedHashes
+
+/**
  * [PlatformFundingStore] over [DashPayConfig.EXTERNAL_PLATFORM_FUNDING_PENDING] and
  * [DashPayConfig.EXTERNAL_PLATFORM_FUNDING_UNCONFIRMED]; a wallet wipe clears both
  * (DashPayConfig's default `clearAll`).

@@ -613,11 +613,16 @@ internal interface ExternalSendSource {
     /**
      * A P2PKH address of [walletIdHex]'s own Platform payment account
      * ([EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX]) other than [excludeHash], for the remainder:
-     * never the address Receive advertises and never a used one ([unadvertisedOwnRowOrNull], the
-     * selection the wallet's other self-payments use). Null when there is none; throws when
-     * unreadable.
+     * never the address Receive advertises, never a used one and never one held by
+     * [reservedHashes] ([unadvertisedOwnRowOrNull], the selection the wallet's other
+     * self-payments use; Receive skips the same [reservedHashes]). Null when there is none;
+     * throws when unreadable.
      */
-    suspend fun ownPlatformRemainderAddress(walletIdHex: String, excludeHash: ByteArray): PlatformAddressBytes?
+    suspend fun ownPlatformRemainderAddress(
+        walletIdHex: String,
+        excludeHash: ByteArray,
+        reservedHashes: Set<String>
+    ): PlatformAddressBytes?
 
     /**
      * `fundFromAssetLockExternal` of [record] from its wallet (BIP44 account
@@ -908,11 +913,20 @@ internal class DashSdkExternalSendSource(
     private fun walletIdBytes(walletIdHex: String): ByteArray =
         checkNotNull(walletIdFromHex(walletIdHex)) { "malformed SDK wallet id" }
 
-    override suspend fun ownPlatformRemainderAddress(walletIdHex: String, excludeHash: ByteArray): PlatformAddressBytes? {
+    override suspend fun ownPlatformRemainderAddress(
+        walletIdHex: String,
+        excludeHash: ByteArray,
+        reservedHashes: Set<String>
+    ): PlatformAddressBytes? {
         // The advertised row is computed over ALL the wallet's rows, as Receive does, before
         // the remainder's own filter.
         val rows = database().platformAddressDao().observeByWallet(walletIdBytes(walletIdHex)).first()
-        val row = unadvertisedOwnRowOrNull(rows, isUsed = { it.isUsed }, index = { it.addressIndex }) {
+        val row = unadvertisedOwnRowOrNull(
+            rows,
+            isUsed = { it.isUsed },
+            isReserved = { isReservedPlatformRow(reservedHashes, it.addressType, it.addressHash) },
+            index = { it.addressIndex }
+        ) {
             it.accountIndex == EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX &&
                 it.addressType == 0 &&
                 it.addressHash.size == 20 &&
@@ -1550,8 +1564,11 @@ class ExternalSendServiceImpl internal constructor(
         }
         val gateOpen = readOrNull("L1 funding gate") { this.source.coreFundingGateOpen() }
         if (gateOpen != true) return notSent(pair, NotSentReason.NOT_SYNCED, "L1 funding gate closed")
+        // The completion-unconfirmed records' addresses can still be credited by a retry: never
+        // the remainder, and Receive skips them the same way. The pending slot is empty here.
         val remainder = readOrNull("own platform address") {
-            this.source.ownPlatformRemainderAddress(walletIdHex, to.hash)
+            val reserved = reservedPlatformAddressHashes(null, platformFundingStore.readCompletionUnconfirmed())
+            this.source.ownPlatformRemainderAddress(walletIdHex, to.hash, reserved)
         } ?: return notSent(pair, NotSentReason.GENERIC, "no own platform address for the remainder")
         val record = try {
             PendingPlatformFunding(newFundingId(), walletIdHex, lockDuffs, to, amountCredits, remainder, outPointHex = null)

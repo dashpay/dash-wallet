@@ -274,6 +274,7 @@ class ExternalSendServiceImplTest {
         var freshFundingAllowed = true
         var remainder: PlatformAddressBytes? = PlatformAddressBytes(0, remainderHash)
         var lastRemainderExclude: ByteArray? = null
+        var lastRemainderReserved: Set<String>? = null
         var fund: (PendingPlatformFunding, (String) -> Unit) -> Unit = { _, built -> built(OUT_POINT) }
         var resume: (PendingPlatformFunding) -> Unit = {}
         var lockStatus: () -> Int? = { 2 }
@@ -286,8 +287,13 @@ class ExternalSendServiceImplTest {
         override suspend fun <T> withFreshCoreFunding(build: suspend () -> T): T? =
             if (freshFundingAllowed) build() else null
 
-        override suspend fun ownPlatformRemainderAddress(walletIdHex: String, excludeHash: ByteArray): PlatformAddressBytes? {
+        override suspend fun ownPlatformRemainderAddress(
+            walletIdHex: String,
+            excludeHash: ByteArray,
+            reservedHashes: Set<String>
+        ): PlatformAddressBytes? {
             lastRemainderExclude = excludeHash
+            lastRemainderReserved = reservedHashes
             return remainder
         }
 
@@ -1719,6 +1725,30 @@ class ExternalSendServiceImplTest {
         assertArrayEquals(hash20, source.lastRemainderExclude)
         // Success clears the record.
         assertNull(store.record)
+    }
+
+    @Test
+    fun coreToPlatform_remainderPick_skipsTheCompletionUnconfirmedAddresses_unreadable_isNotSent() = runBlocking {
+        // A completion-unconfirmed lock can still credit its addresses on a retry: the new
+        // remainder must not be one of them (Receive skips the same set).
+        val store = FakeStore()
+        store.record = pendingRecord()
+        store.markCompletionUnconfirmed("earlier")
+        assertNull(store.record)
+        val source = source()
+        val result = service(source, store).send(SendBalance.CORE, platform, amount, false)
+        assertEquals(ExternalSendResult.Sent(OUT_POINT.substringBefore(':')), result)
+        assertEquals(
+            setOf(org.bitcoinj.core.Utils.HEX.encode(hash20), org.bitcoinj.core.Utils.HEX.encode(remainderHash)),
+            source.lastRemainderReserved
+        )
+
+        // The set unreadable: no remainder is picked, nothing built.
+        val failing = FakeStore().apply { failReadUnconfirmed = true }
+        val refused = source()
+        assertTrue(service(refused, failing).send(SendBalance.CORE, platform, amount, false) is ExternalSendResult.NotSent)
+        assertNull(refused.lastRemainderReserved)
+        assertTrue(refused.funded.isEmpty())
     }
 
     @Test
