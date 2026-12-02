@@ -919,12 +919,14 @@ internal class DashSdkExternalSendSource(
         reservedHashes: Set<String>
     ): PlatformAddressBytes? {
         // The advertised row is computed over ALL the wallet's rows, as Receive does, before
-        // the remainder's own filter.
+        // the remainder's own filter. An in-flight self-unshield's destination is held as well:
+        // Receive skips it too, so the advertised row is computed over the same reservations.
+        val held = reservedHashes + shieldedBalanceService.heldSelfPaymentAddressHashes()
         val rows = database().platformAddressDao().observeByWallet(walletIdBytes(walletIdHex)).first()
         val row = unadvertisedOwnRowOrNull(
             rows,
             isUsed = { it.isUsed },
-            isReserved = { isReservedPlatformRow(reservedHashes, it.addressType, it.addressHash) },
+            isReserved = { isReservedPlatformRow(held, it.addressType, it.addressHash) },
             index = { it.addressIndex }
         ) {
             it.accountIndex == EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX &&

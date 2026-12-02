@@ -119,6 +119,22 @@ class ShieldedBalanceServiceTest {
 
         var defaultAddress: ByteArray? = ByteArray(43) { 7 }
         var platformAddress: () -> String? = { "tdash1ownplatformaddress" }
+        /** The reservation hash the fake's [platformAddress] row carries (not P2PKH when null). */
+        var platformAddressHashHex: () -> String? = { "11".repeat(20) }
+
+        /** One own Platform address row; [used] flips when a sync marks it used. */
+        class Row(val address: String, val index: Int, val hashHex: String, @Volatile var used: Boolean = false)
+
+        /**
+         * When set, both Platform address lookups pick from these rows with the production rules
+         * ([unadvertisedOwnRowOrNull] / [advertisedRowOrNull]) instead of [platformAddress] /
+         * [unusedPlatformAddress].
+         */
+        @Volatile
+        var platformRows: List<Row>? = null
+
+        /** Suspending hook inside [unshield] — the ~30-second proof and broadcast. */
+        var onUnshieldSuspend: suspend () -> Unit = {}
         var unusedPlatformAddress: () -> String? = { "tdash1unusedplatformaddress" }
         /** The reserved hashes the last Platform address lookup was given. */
         var lastReservedHashes: Set<String>? = null
@@ -276,13 +292,23 @@ class ShieldedBalanceServiceTest {
 
         override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? = defaultAddress
 
-        override suspend fun ownPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String? {
+        override suspend fun ownPlatformAddressOrNull(
+            walletId: ByteArray,
+            reservedHashes: Set<String>
+        ): OwnPlatformAddress? {
             lastReservedHashes = reservedHashes
-            return platformAddress()
+            platformRows?.let { rows ->
+                return unadvertisedOwnRowOrNull(rows, { it.used }, { it.hashHex in reservedHashes }, { it.index })
+                    ?.let { OwnPlatformAddress(it.address, it.hashHex) }
+            }
+            return platformAddress()?.let { OwnPlatformAddress(it, platformAddressHashHex()) }
         }
 
         override suspend fun unusedPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String? {
             lastReservedHashes = reservedHashes
+            platformRows?.let { rows ->
+                return advertisedRowOrNull(rows, { it.used }, { it.hashHex in reservedHashes }, { it.index })?.address
+            }
             return unusedPlatformAddress()
         }
 
@@ -344,6 +370,7 @@ class ShieldedBalanceServiceTest {
             lastPlatformTarget = toPlatformAddress
             lastAmountCredits = amountCredits
             onUnshield()
+            onUnshieldSuspend()
         }
 
         override suspend fun withdraw(
@@ -1970,6 +1997,174 @@ class ShieldedBalanceServiceTest {
 
         assertTrue(result is SdkWriteResult.NotBroadcast)
         assertEquals(0, source.broadcastCalls)
+    }
+
+    // ── Self-unshield destination reservation (PR #1683 review) ──────────
+
+    /** Rows A (index 0, advertised), B (1) and C (2), all unused. */
+    private fun threeRows() = listOf(
+        FakeSource.Row("tdash1rowa", 0, hex20(0xA)),
+        FakeSource.Row("tdash1rowb", 1, hex20(0xB)),
+        FakeSource.Row("tdash1rowc", 2, hex20(0xC))
+    )
+
+    /** Starts an unshield parked inside the proof; returns it with its gates. */
+    private fun CoroutineScope.parkedUnshield(
+        service: ShieldedBalanceServiceImpl,
+        source: FakeSource,
+        outcome: suspend () -> Unit = {}
+    ): Triple<kotlinx.coroutines.Deferred<SdkWriteResult<Unit>>, CompletableDeferred<Unit>, CompletableDeferred<Unit>> {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        source.onUnshieldSuspend = {
+            entered.complete(Unit)
+            release.await()
+            outcome()
+        }
+        val write = async(Dispatchers.Default) { service.unshieldToCredits(Dash.COIN) }
+        return Triple(write, entered, release)
+    }
+
+    @Test
+    fun unshieldInFlight_advertisedRowMarkedUsed_receiveSkipsTheUnshieldDestination() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        assertEquals("tdash1rowa", service.platformReceiveAddress())
+
+        val (write, entered, release) = parkedUnshield(service, source)
+        withTimeout(5_000) { entered.await() }
+        assertEquals("tdash1rowb", source.lastPlatformTarget)
+        // An incoming payment to A lands during the proof: sync marks A used.
+        rows[0].used = true
+        assertEquals("tdash1rowc", service.platformReceiveAddress())
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+
+        release.complete(Unit)
+        assertTrue(withTimeout(5_000) { write.await() } is SdkWriteResult.Broadcast)
+        // Broadcast: held for the process until the sync marks B used.
+        assertEquals("tdash1rowc", service.platformReceiveAddress())
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+    }
+
+    @Test
+    fun unshieldInFlight_concurrentSelfPaymentPick_neverReturnsTheHeldRow() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+
+        val (write, entered, release) = parkedUnshield(service, source)
+        withTimeout(5_000) { entered.await() }
+        assertEquals("tdash1rowb", source.lastPlatformTarget)
+        // Another self-payment (internal transfer) while the proof runs: not B, not advertised A.
+        assertEquals("tdash1rowc", service.ownPlatformAddressOf(walletIdHex))
+        rows[0].used = true
+        // A used: Receive shows C, so a self-payment has no row left either.
+        assertNull(service.ownPlatformAddressOf(walletIdHex))
+        assertTrue(hex20(0xB) in (source.lastReservedHashes ?: emptySet()))
+
+        release.complete(Unit)
+        assertTrue(withTimeout(5_000) { write.await() } is SdkWriteResult.Broadcast)
+    }
+
+    @Test
+    fun twoConcurrentUnshields_pickDifferentRows() = runBlocking {
+        val rows = threeRows() + FakeSource.Row("tdash1rowd", 3, hex20(0xD))
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        val targets = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val bothIn = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        source.onUnshieldSuspend = {
+            synchronized(targets) {
+                targets += source.lastPlatformTarget.orEmpty()
+                if (targets.size == 2) bothIn.complete(Unit)
+            }
+            release.await()
+        }
+        val first = async(Dispatchers.Default) { service.unshieldToCredits(Dash.COIN) }
+        val second = async(Dispatchers.Default) { service.unshieldToCredits(Dash.COIN) }
+        withTimeout(5_000) { bothIn.await() }
+        release.complete(Unit)
+        withTimeout(5_000) { first.await() }
+        withTimeout(5_000) { second.await() }
+        assertEquals(2, service.heldSelfPaymentAddressHashes().size)
+        assertFalse("tdash1rowa" in service.heldSelfPaymentAddressHashes())
+        assertEquals(setOf(hex20(0xB), hex20(0xC)), service.heldSelfPaymentAddressHashes())
+        Unit
+    }
+
+    @Test
+    fun unshieldRefusedBeforeBroadcast_releasesTheReservation() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply {
+            platformRows = rows
+            onUnshieldSuspend = { throw DashSdkError.PlatformWallet.ShieldedBroadcastFailed("rejected") }
+        }
+        val service = service(source)
+        assertTrue(service.unshieldToCredits(Dash.COIN) is SdkWriteResult.NotBroadcast)
+        assertTrue(service.heldSelfPaymentAddressHashes().isEmpty())
+        rows[0].used = true
+        assertEquals("tdash1rowb", service.platformReceiveAddress())
+    }
+
+    @Test
+    fun unshieldAmbiguous_keepsTheReservation() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply {
+            platformRows = rows
+            onUnshieldSuspend = { throw DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("timeout") }
+        }
+        val service = service(source)
+        assertTrue(service.unshieldToCredits(Dash.COIN) is SdkWriteResult.Ambiguous)
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+        rows[0].used = true
+        assertEquals("tdash1rowc", service.platformReceiveAddress())
+    }
+
+    @Test
+    fun unshieldCancelledDuringTheProof_keepsTheReservation() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        val (write, entered, _) = parkedUnshield(service, source)
+        withTimeout(5_000) { entered.await() }
+        write.cancel()
+        try {
+            write.await()
+            fail("expected cancellation")
+        } catch (e: CancellationException) {
+            // expected
+        }
+        // The SDK call had started: it may have broadcast, so B stays held.
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+        rows[0].used = true
+        assertEquals("tdash1rowc", service.platformReceiveAddress())
+    }
+
+    @Test
+    fun unshieldNoDestination_orNotP2pkh_holdsNothing_andSubmitsNothing() = runBlocking {
+        val none = readySource().apply { platformRows = listOf(FakeSource.Row("tdash1rowa", 0, hex20(0xA))) }
+        val noneService = service(none)
+        assertTrue(noneService.unshieldToCredits(Dash.COIN) is SdkWriteResult.NotBroadcast)
+        assertTrue(noneService.heldSelfPaymentAddressHashes().isEmpty())
+
+        val p2sh = readySource().apply { platformAddressHashHex = { null } }
+        val p2shService = service(p2sh)
+        assertTrue(p2shService.unshieldToCredits(Dash.COIN) is SdkWriteResult.NotBroadcast)
+        assertEquals(0, p2sh.broadcastCalls)
+        assertTrue(p2shService.heldSelfPaymentAddressHashes().isEmpty())
+    }
+
+    @Test
+    fun noUnshieldInFlight_receiveAndSelfPaymentUnchanged() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        assertEquals("tdash1rowa", service.platformReceiveAddress())
+        assertEquals("tdash1rowb", service.ownPlatformAddressOf(walletIdHex))
+        assertEquals(emptySet<String>(), source.lastReservedHashes)
+        assertTrue(service.heldSelfPaymentAddressHashes().isEmpty())
     }
 
     @Test

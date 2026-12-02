@@ -388,6 +388,15 @@ interface ShieldedBalanceService {
     suspend fun ownPlatformAddressOf(walletIdHex: String): String?
 
     /**
+     * Hex P2PKH hashes of own Platform addresses an in-flight (or possibly landed) self-unshield
+     * holds as its destination, in the [reservedPlatformAddressHashes] format: in memory, for
+     * this process. [platformReceiveAddress] and [ownPlatformAddressOf] already skip them; a
+     * self-payment picked elsewhere (the external send's remainder) must skip them too. A
+     * snapshot; never throws. Default empty for fakes.
+     */
+    fun heldSelfPaymentAddressHashes(): Set<String> = emptySet()
+
+    /**
      * Shield [amount] from the wallet's own Platform credit balance into
      * its own shielded pool (Type 15). Self-shield only — Rust always
      * targets this wallet's default Orchard address. Blocks for the ~30s
