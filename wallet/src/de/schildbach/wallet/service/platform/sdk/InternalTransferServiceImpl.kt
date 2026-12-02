@@ -70,12 +70,11 @@ internal interface InternalTransferSource {
     /**
      * [ShieldedBalanceService.withHeldOwnPlatformAddress]: runs [block] with an own Platform
      * address of [walletIdHex] from the SDK's address store that Receive never advertises (no
-     * shielded flag or runtime needed), or null, held from Receive while [block] runs and,
-     * unless [submittedNothing] is true of its result, for the rest of the process.
+     * shielded flag or runtime needed), or null, held from Receive for the rest of the process,
+     * whatever [block]'s outcome.
      */
     suspend fun <T> withHeldOwnPlatformAddress(
         walletIdHex: String,
-        submittedNothing: (T) -> Boolean,
         block: suspend (address: String?) -> T
     ): T
 
@@ -120,9 +119,8 @@ internal class DashSdkInternalTransferSource(
 
     override suspend fun <T> withHeldOwnPlatformAddress(
         walletIdHex: String,
-        submittedNothing: (T) -> Boolean,
         block: suspend (address: String?) -> T
-    ): T = shieldedBalanceService.withHeldOwnPlatformAddress(walletIdHex, submittedNothing, block)
+    ): T = shieldedBalanceService.withHeldOwnPlatformAddress(walletIdHex, block)
 
     override suspend fun managedIdentityIds(walletIdHex: String): List<ByteArray> {
         // The PINNED wallet, never "whichever is current" (as the External Send's source).
@@ -177,7 +175,7 @@ internal class DashSdkInternalTransferSource(
  * - Core → Platform, Identity → Platform: [ExternalSendService.send] to an own Platform address
  *   of the confirmed wallet that Receive never advertises
  *   ([ShieldedBalanceService.withHeldOwnPlatformAddress], no shielded flag needed), held from
- *   Receive from the pick on and released only on Not sent ([toOwnPlatformAddress]);
+ *   Receive from the pick on for the rest of the process ([toOwnPlatformAddress]);
  *   unavailable = Not sent. Core → Platform is the External Send's `fundFromAssetLockExternal`:
  *   the own address receives [amount] exactly, the fee is paid on top, the Platform-fee margin's
  *   remainder goes to another own Platform address, and an earlier lock still pending refuses it
@@ -388,11 +386,10 @@ class InternalTransferServiceImpl internal constructor(
      * Core → Platform, Identity → Platform: [delegate] to an own Platform address held from
      * Receive ([InternalTransferSource.withHeldOwnPlatformAddress]) from the pick on, so a sync
      * marking the advertised row used while the send runs cannot move Receive onto it. The hold
-     * is released only on Not sent — [ExternalSendResult.NotSent] is "provably nothing was
-     * spent", including every refusal after the pick (wallet changed, stale balance, a lock still
-     * confirming). Sent, may have gone through, an exception (mapped to may have gone through)
-     * or a cancellation keep it held for the process. For Core → Platform the funding's durable
-     * record holds the same address once written; the two only add up.
+     * is kept for the process whatever the outcome, Not sent included: Receive may have shown the
+     * next row meanwhile, and a release would let a retry pick that row (see
+     * [ShieldedBalanceService.withHeldOwnPlatformAddress]). For Core → Platform the funding's
+     * durable record holds the same address once written; the two only add up.
      */
     private suspend fun toOwnPlatformAddress(
         pair: String,
@@ -400,10 +397,7 @@ class InternalTransferServiceImpl internal constructor(
         from: SendBalance,
         amount: Dash,
         isMax: Boolean
-    ): ExternalSendResult = source.withHeldOwnPlatformAddress(
-        walletIdHex,
-        submittedNothing = { result: ExternalSendResult -> result is ExternalSendResult.NotSent }
-    ) { address ->
+    ): ExternalSendResult = source.withHeldOwnPlatformAddress(walletIdHex) { address ->
         if (address == null) {
             notSent(pair, NotSentReason.GENERIC, "own platform address unavailable")
         } else {

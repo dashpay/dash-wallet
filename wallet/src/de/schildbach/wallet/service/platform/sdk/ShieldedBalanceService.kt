@@ -391,25 +391,24 @@ interface ShieldedBalanceService {
      * the store has no such row, the row is not P2PKH (no reservation can hold it), or the read
      * fails (fail closed): the caller refuses, nothing submitted.
      *
-     * Release policy (as the self-unshield's): the hold is dropped when [block] returns a result
-     * for which [submittedNothing] is true — the caller's provable "nothing was submitted",
-     * including a refusal after the pick for any pre-submission reason. A result for which it is
-     * false (submitted, or an ambiguous outcome), an exception or a cancellation out of [block]
-     * keeps the row held for the life of the process: it may have been credited, and until the
-     * sync marks it used nothing else keeps Receive off it. Only for a path that submits: a
-     * preview must not call this. Never throws itself (except cancellation); exceptions from
-     * [block] propagate. The address is never logged.
+     * The hold is never released (as the self-unshield's): the row stays held for the life of
+     * the process whatever [block] returns or throws, a refusal that submitted nothing included.
+     * While it was held, Receive may have advanced past it and shown the next row to a payer;
+     * releasing it would put it back in front of Receive, and a retry's pick would then take
+     * that next row, which a payer has seen. The cost is one skipped row per refused attempt,
+     * until restart. Only for a path that submits: a preview must not call this. Never throws
+     * itself (except cancellation); exceptions from [block] propagate. The address is never logged.
      */
     suspend fun <T> withHeldOwnPlatformAddress(
         walletIdHex: String,
-        submittedNothing: (T) -> Boolean,
         block: suspend (address: String?) -> T
     ): T
 
     /**
-     * Hex P2PKH hashes of own Platform addresses an in-flight (or possibly landed) self-payment
-     * (a self-unshield, or an internal transfer via [withHeldOwnPlatformAddress]) holds as its
-     * destination, in the [reservedPlatformAddressHashes] format: in memory, for this process.
+     * Hex P2PKH hashes of own Platform addresses a self-payment of this process (a self-unshield,
+     * or an internal transfer via [withHeldOwnPlatformAddress]) picked as its destination — held
+     * for the process lifetime, whatever its outcome — in the [reservedPlatformAddressHashes]
+     * format: in memory, for this process.
      * [platformReceiveAddress] and [withHeldOwnPlatformAddress] already skip them; a
      * self-payment picked elsewhere (the external send's remainder) must skip them too. A
      * snapshot; never throws. Default empty for fakes.

@@ -2387,14 +2387,9 @@ class ShieldedBalanceServiceImpl internal constructor(
         }
     }
 
-    /**
-     * Scoped rather than a handle the caller releases: the release decision ([submittedNothing]
-     * on [block]'s result) is taken here, so no caller path — an early return, an exception, a
-     * cancellation — can forget it, and every path it cannot classify keeps the hold.
-     */
+    /** The hold is never released: see [heldSelfPaymentHashes]. */
     override suspend fun <T> withHeldOwnPlatformAddress(
         walletIdHex: String,
-        submittedNothing: (T) -> Boolean,
         block: suspend (address: String?) -> T
     ): T {
         val held = walletIdFromHex(walletIdHex)?.let { walletId ->
@@ -2408,10 +2403,8 @@ class ShieldedBalanceServiceImpl internal constructor(
         }
         // A row that is not P2PKH cannot be held: refused like no row at all.
         val hashHex = held?.reservationHashHex
-        // An exception or cancellation out of [block] skips the release: the row stays held.
-        val result = block(held?.address?.takeIf { hashHex != null })
-        if (hashHex != null && submittedNothing(result)) releaseSelfPaymentHash(hashHex)
-        return result
+        // Held for the process lifetime, whatever [block] returns or throws.
+        return block(held?.address?.takeIf { hashHex != null })
     }
 
     override suspend fun shieldFromCredits(amount: Dash, expectedWalletIdHex: String?): SdkWriteResult<Unit> =
@@ -3184,17 +3177,9 @@ class ShieldedBalanceServiceImpl internal constructor(
 
     private suspend fun unshieldToCreditsInternal(amount: Dash, expectedWalletIdHex: String?): SdkWriteResult<Unit> =
         runShieldedWrite("unshieldToCredits", amount, expectedWalletIdHex) { walletId, credits ->
-            val (target, hashHex) = reserveSelfUnshieldDestination(walletId)
-            try {
-                source.unshield(walletId, target, credits)
-            } catch (t: Throwable) {
-                // Released only when nothing was submitted. A cancellation or an ambiguous
-                // outcome may have credited the row: keep it held (see [heldSelfPaymentHashes]).
-                if (t !is CancellationException && classifyBroadcastFailure(t) is SdkWriteResult.NotBroadcast) {
-                    releaseSelfPaymentHash(hashHex)
-                }
-                throw t
-            }
+            // Held for the process lifetime, whatever the outcome (see [heldSelfPaymentHashes]).
+            val (target, _) = reserveSelfUnshieldDestination(walletId)
+            source.unshield(walletId, target, credits)
         }
 
     // ── Self-payment destination reservations (in memory) ──────────────
@@ -3214,30 +3199,27 @@ class ShieldedBalanceServiceImpl internal constructor(
      * every own-row pick here skip them ([reservedOwnPlatformHashes]), so while the payment runs
      * (the unshield's ~30-second proof), a sync marking the advertised row used cannot move
      * Receive onto the address it is about to credit. Added under [selfPaymentAddressLock]; read
-     * and removed under its own monitor (a release needs no suspension, so it cannot be lost to
-     * cancellation). A hash also in a Core → Platform funding's durable record is fine: both
-     * sets are only ever unioned.
+     * under its own monitor. A hash also in a Core → Platform funding's durable record is fine:
+     * both sets are only ever unioned.
      *
-     * Release policy: removed only when the payment provably submitted nothing (the unshield's
-     * NotBroadcast, the internal transfer's Not sent). After a submission, an ambiguous outcome,
-     * an exception or a cancellation the row stays held for the life of the process: until the
-     * sync marks the row used, nothing else keeps Receive off it, and holding an unused row
-     * costs only one skipped address. In memory only: after a restart the row is skipped once
-     * the sync has marked it used.
+     * Never removed: a hash stays held for the life of the process whatever the payment's
+     * outcome — submitted, ambiguous, cancelled, or definitively refused with nothing submitted.
+     * While it was held, Receive may have advanced past the held row and shown the next one to
+     * a payer; releasing the hold would put the held row back in front of Receive, and a retry's
+     * pick (the lowest unused row that is neither advertised nor held) would then take the row a
+     * payer has seen. A submitted payment also needs the hold until the sync marks the row used.
+     * The cost is one skipped unused row per refused attempt, until restart. In memory only:
+     * after a restart a credited row is skipped once the sync has marked it used.
      */
     private val heldSelfPaymentHashes = HashSet<String>()
 
     override fun heldSelfPaymentAddressHashes(): Set<String> =
         synchronized(heldSelfPaymentHashes) { HashSet(heldSelfPaymentHashes) }
 
-    private fun releaseSelfPaymentHash(hashHex: String) {
-        synchronized(heldSelfPaymentHashes) { heldSelfPaymentHashes.remove(hashHex) }
-    }
-
     /**
      * Every own Platform address hash no self-payment may pick and Receive may not show: the
-     * pending Core → Platform fundings' ([reservedPlatformAddressHashes]) and the in-flight
-     * self-unshields' ([heldSelfPaymentHashes]). Throws when the funding store is unreadable
+     * pending Core → Platform fundings' ([reservedPlatformAddressHashes]) and the self-payments'
+     * held destinations ([heldSelfPaymentHashes]). Throws when the funding store is unreadable
      * (callers fail closed). The one set every own-row read here uses; the caller holds
      * [selfPaymentAddressLock].
      */
