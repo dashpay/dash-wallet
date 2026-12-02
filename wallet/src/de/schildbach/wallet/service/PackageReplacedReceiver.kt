@@ -16,8 +16,6 @@
  */
 package de.schildbach.wallet.service
 
-import android.app.AlarmManager
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -38,15 +36,14 @@ import java.util.concurrent.Executors
 import javax.inject.Inject
 
 /**
- * Handles `MY_PACKAGE_REPLACED` (an app update): upgrades the wallet and starts syncing.
+ * Handles `MY_PACKAGE_REPLACED` (an app update): upgrades the wallet, and may show the
+ * inactivity reminder. It does not start syncing; that resumes when the app is opened.
  *
  * This is deliberately a separate receiver from [BootstrapReceiver], which handles
- * `BOOT_COMPLETED`. Apps targeting Android 15+ must not start a `dataSync` foreground
- * service (the type [BlockchainServiceImpl] declares) from a `BOOT_COMPLETED` receiver,
- * and Play checks this per receiver class: while both actions shared one class, the
- * update path's foreground-service start was reported as a boot-time start.
- * `MY_PACKAGE_REPLACED` is exempt from the background foreground-service-start
- * restrictions, so starting the service here is allowed.
+ * `BOOT_COMPLETED`, so that the update-time wallet work stays out of the boot receiver.
+ * Apps targeting Android 15+ must not start a `dataSync` foreground service (the type
+ * [BlockchainServiceImpl] declares) from a `BOOT_COMPLETED` receiver, and Play checks
+ * this per receiver class.
  */
 @AndroidEntryPoint
 class PackageReplacedReceiver : BroadcastReceiver() {
@@ -84,23 +81,12 @@ class PackageReplacedReceiver : BroadcastReceiver() {
         application.awaitWalletReadyForMutation()
         maybeUpgradeWallet(walletData.wallet)
 
-        if (application.wallet != null && !application.mayActOnWalletInBackground()) {
-            // The same guard as the fallback start: a Reset Wallet confirmed while the upgrade
-            // ran (or one that stopped and needs recovery) must not get a sync service. An
-            // ineligible start schedules no fallback either.
-            log.info("not starting the blockchain service: wallet reset in progress, needs recovery or no wallet file")
-        } else if (application.wallet != null) {
-            // An UPGRADE must actually start syncing. startBlockchainService() silently
-            // no-ops here — this process runs at receiver importance, below the
-            // IMPORTANCE_FOREGROUND its guard demands — so the 2026-09-16 emulator upgrade
-            // test committed the cutover, bound the wallet and then scanned nothing at all,
-            // with no foreground service to start the SDK L1 engine from.
-            // MY_PACKAGE_REPLACED is exempt from the background FGS-start restrictions, so
-            // start one directly, and fall back to the alarm if the platform still refuses.
-            if (!application.startBlockchainServiceAfterUpgrade()) {
-                scheduleDelayedBlockchainServiceStart(context)
-            }
-        }
+        // DELIBERATELY DOES NOT START SYNCING. An update's foreground-service start
+        // allowance is short (about 20 s) and the wallet load and maintenance above can use it
+        // up, and a plain alarm gets no allowance of its own, so a start here could not be made
+        // reliable. Syncing resumes when the user opens the app, as after a reboot
+        // (see BootstrapReceiver).
+        log.info("sync not started after the app update: syncing resumes when the app is opened")
 
         // if the app hasn't been used for a while and contains coins, maybe show reminder
         BootstrapReceiver.maybeShowInactivityNotification(application, config, walletData)
@@ -142,27 +128,8 @@ class PackageReplacedReceiver : BroadcastReceiver() {
         }
     }
 
-    @WorkerThread
-    private fun scheduleDelayedBlockchainServiceStart(context: Context) {
-        log.info("scheduling delayed blockchain service start after the package replacement")
-        val alarmManager = context.getSystemService(AlarmManager::class.java)
-        val serviceIntent = Intent(context, DelayedServiceStartReceiver::class.java)
-        val pendingIntent = PendingIntent.getBroadcast(
-            context,
-            0,
-            serviceIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        alarmManager.set(
-            AlarmManager.RTC_WAKEUP,
-            System.currentTimeMillis() + DELAYED_START_MS,
-            pendingIntent
-        )
-    }
-
     companion object {
         private val log: Logger = LoggerFactory.getLogger(PackageReplacedReceiver::class.java)
-        private const val DELAYED_START_MS = 5000L
         private val executor: Executor =
             Executors.newSingleThreadExecutor(ContextPropagatingThreadFactory("package-replaced"))
     }

@@ -55,8 +55,8 @@ import javax.inject.Inject;
  * <p>This receiver must never start {@link BlockchainServiceImpl}, directly or through a
  * helper. Apps targeting Android 15+ cannot start a {@code dataSync} foreground service from
  * a {@code BOOT_COMPLETED} receiver, and Play reports any path from this class to
- * {@code startForeground}. App updates ({@code MY_PACKAGE_REPLACED}), which must start
- * syncing, are handled by {@link PackageReplacedReceiver}.
+ * {@code startForeground}. App updates ({@code MY_PACKAGE_REPLACED}) are handled by
+ * {@link PackageReplacedReceiver}, which starts no service either.
  *
  * @author Andreas Schildbach
  */
