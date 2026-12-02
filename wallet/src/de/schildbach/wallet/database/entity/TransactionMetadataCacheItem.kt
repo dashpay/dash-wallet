@@ -90,13 +90,16 @@ data class TransactionMetadataCacheItem(
         if (other.txId != txId) {
             throw IllegalArgumentException("other has a different txId ${other.txId} (other) != $txId (this)")
         }
+        // The currency and the rate are one value: a rate without its currency is
+        // not applied when the documents are read back. Both, or neither.
+        val sameRate = currencyCode == other.currencyCode && rate == other.rate
         return TransactionMetadataCacheItem(
             System.currentTimeMillis(),
             txId,
             sentTimestamp = if (sentTimestamp == other.sentTimestamp) null else sentTimestamp,
             taxCategory = if (taxCategory == other.taxCategory) null else taxCategory,
-            currencyCode = if (currencyCode == other.currencyCode) null else currencyCode,
-            rate = if (rate == other.rate) null else rate,
+            currencyCode = if (sameRate) null else currencyCode,
+            rate = if (sameRate) null else rate,
             memo = if (memo == other.memo) null else memo,
             service = if (service == other.service) null else service,
             customIconUrl = if (customIconUrl == other.customIconUrl) null else customIconUrl,

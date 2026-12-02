@@ -259,4 +259,125 @@ class WalletTransactionMetadataProviderSdkStoreTest {
         assertEquals(1, singleLookups)
         assertEquals(emptyList<Set<TxId>>(), batchLookups)
     }
+
+    private fun ratedTx(): org.bitcoinj.core.Transaction {
+        val params = org.bitcoinj.params.TestNet3Params.get()
+        org.bitcoinj.core.Context.getOrCreate(params)
+        return org.bitcoinj.core.Transaction(params).apply {
+            addOutput(
+                org.bitcoinj.core.Coin.parseCoin("0.5"),
+                org.bitcoinj.core.Address.fromBase58(params, "yMY5bqWcknGy5xYBHSsh2xvHZiJsRucjuy")
+            )
+            exchangeRate = org.bitcoinj.utils.ExchangeRate(org.bitcoinj.utils.Fiat.parseFiat("USD", "28.15"))
+        }
+    }
+
+    @Test
+    fun copyRateIfMissing_setsOnlyTheRateOfAnExistingRow_andQueuesNothing() = runTest {
+        val tx = ratedTx().apply { memo = "old memo the user cleared" }
+        val id = TxId.wrap(tx.txId.toString())
+        // The user cleared the memo: the row has none.
+        store[id] = sdkRow.copy(txId = id, memo = "")
+
+        assertEquals(true, provider.copyRateIfMissing(tx))
+
+        coVerify(exactly = 1) { metadataDao.updateExchangeRate(id, "USD", "28.15") }
+        // Rate only: the memo on the dashj transaction is not written back.
+        coVerify(exactly = 0) { metadataDao.updateMemo(any(), any()) }
+        // Nothing of a past transaction is queued for Platform.
+        coVerify(exactly = 0) { changeCacheDao.insertExchangeRate(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { changeCacheDao.insertMemo(any(), any(), any()) }
+        coVerify(exactly = 0) { changeCacheDao.insert(any()) }
+    }
+
+    @Test
+    fun syncTransaction_writesTheTransactionsMemoToARowWithoutOne_inOneLockHold() = runTest {
+        val tx = ratedTx().apply { memo = "from the wallet file" }
+        val id = TxId.wrap(tx.txId.toString())
+        store[id] = sdkRow.copy(txId = id, memo = "", currencyCode = "USD", rate = "28.15")
+
+        // Completes: the memo write does not take the row lock a second time.
+        provider.syncTransaction(tx)
+
+        assertEquals("from the wallet file", store[id]?.memo)
+        coVerify(exactly = 1) { metadataDao.updateMemo(id, "from the wallet file") }
+    }
+
+    @Test
+    fun syncTransaction_leavesARowsOwnMemoAlone() = runTest {
+        val tx = ratedTx().apply { memo = "from the wallet file" }
+        val id = TxId.wrap(tx.txId.toString())
+        store[id] = sdkRow.copy(txId = id, memo = "the user's memo", currencyCode = "USD", rate = "28.15")
+
+        provider.syncTransaction(tx)
+
+        assertEquals("the user's memo", store[id]?.memo)
+        coVerify(exactly = 0) { metadataDao.updateMemo(any(), any()) }
+    }
+
+    @Test
+    fun copyRateIfMissing_aRowHoldingTheNullText_takesTheTransactionsRate() = runTest {
+        val tx = ratedTx()
+        val id = TxId.wrap(tx.txId.toString())
+        // What an older Platform re-merge left for a transaction whose documents had no rate.
+        store[id] = sdkRow.copy(txId = id, currencyCode = null, rate = "null")
+
+        assertEquals(true, provider.copyRateIfMissing(tx))
+
+        coVerify(exactly = 1) { metadataDao.updateExchangeRate(id, "USD", "28.15") }
+    }
+
+    @Test
+    fun copyRateIfMissing_aRowCreatedWithoutTheRate_getsTheCapturedRate() = runTest {
+        // The loaded wallet does not hold the transaction (it was replaced since the
+        // copy listed it), so the row comes from the SDK store, which has no rate.
+        coEvery { documentDao.getTransactionExchangeRate(sdkOnlyTxId) } returns null
+        val tx = mockk<org.bitcoinj.core.Transaction>()
+        every { tx.txId } returns org.bitcoinj.core.Sha256Hash.wrap(sdkOnlyTxId.toString())
+        every { tx.exchangeRate } returns
+            org.bitcoinj.utils.ExchangeRate(org.bitcoinj.utils.Fiat.parseFiat("USD", "28.15"))
+
+        assertEquals(true, provider.copyRateIfMissing(tx))
+
+        assertNotNull(store[sdkOnlyTxId])
+        coVerify(exactly = 1) { metadataDao.updateExchangeRate(sdkOnlyTxId, "USD", "28.15") }
+    }
+
+    @Test
+    fun copyRateIfMissing_noRowCanBeCreated_throws() = runTest {
+        // Neither the loaded wallet nor the SDK store holds it: not a copied rate.
+        val tx = ratedTx()
+
+        val thrown = runCatching { provider.copyRateIfMissing(tx) }.exceptionOrNull()
+
+        assertEquals(IllegalStateException::class.java, thrown?.javaClass)
+        coVerify(exactly = 0) { metadataDao.updateExchangeRate(any(), any(), any()) }
+    }
+
+    @Test
+    fun copyRateIfMissing_leavesAStoredRateAlone() = runTest {
+        val tx = ratedTx()
+        val id = TxId.wrap(tx.txId.toString())
+        store[id] = sdkRow.copy(txId = id, currencyCode = "USD", rate = "24.50")
+
+        assertEquals(false, provider.copyRateIfMissing(tx))
+
+        coVerify(exactly = 0) { metadataDao.updateExchangeRate(any(), any(), any()) }
+    }
+
+    @Test
+    fun platformMetadataWithoutARate_keepsTheStoredRate() = runTest {
+        store[sdkOnlyTxId] = sdkRow.copy(currencyCode = "USD", rate = "24.50")
+
+        provider.syncPlatformMetadata(
+            sdkOnlyTxId,
+            sdkRow.copy(currencyCode = null, rate = "null", memo = "rent share"),
+            null,
+            null
+        )
+
+        assertEquals("24.50", store[sdkOnlyTxId]!!.rate)
+        assertEquals("USD", store[sdkOnlyTxId]!!.currencyCode)
+        assertEquals("rent share", store[sdkOnlyTxId]!!.memo)
+    }
 }

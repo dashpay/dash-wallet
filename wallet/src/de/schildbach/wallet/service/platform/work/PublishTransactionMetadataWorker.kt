@@ -23,6 +23,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
+import de.schildbach.wallet.service.DashjRateMigration
 import de.schildbach.wallet.service.platform.PlatformSynchronizationService
 import de.schildbach.wallet.service.platform.TxMetadataSaveInfo
 import de.schildbach.wallet.service.work.BaseWorker
@@ -43,7 +44,8 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
     private val platformSynchronizationService: PlatformSynchronizationService,
     private val walletDataProvider: WalletData,
     private val dashPayConfig: DashPayConfig,
-    private val saveQueue: TransactionMetadataSaveQueue
+    private val saveQueue: TransactionMetadataSaveQueue,
+    private val dashjRateMigration: DashjRateMigration
 ) : BaseWorker(context, parameters) {
     companion object {
         private val log = LoggerFactory.getLogger(PublishTransactionMetadataWorker::class.java)
@@ -56,12 +58,21 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
          * WorkManager persisted can start again in a process that is about to
          * resume an interrupted wipe.
          *
+         * The save is not recorded either when [scanSawCopiedRates] is false: the
+         * one-time copy of the dashj exchange rates ([DashjRateMigration]) was not
+         * complete when the scan started (the worker waits for it first, so this is
+         * a copy that failed or was refused), and the scan can have passed a
+         * transaction whose rate is not in the table. Recording the save would put
+         * that rate behind the mark, where no later Past save looks. Left
+         * unrecorded, the next Past save scans the whole history again.
+         *
          * @return what was published, or null when a reset stopped it
          */
         internal suspend fun publishUnlessWalletReset(
             walletResetInProgress: () -> Boolean,
             publish: suspend () -> TxMetadataSaveInfo,
-            recordSave: suspend () -> Unit
+            recordSave: suspend () -> Unit,
+            scanSawCopiedRates: Boolean = true
         ): TxMetadataSaveInfo? {
             if (walletResetInProgress()) {
                 return null
@@ -71,7 +82,11 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
                 if (walletResetInProgress()) {
                     return null
                 }
-                recordSave()
+                if (scanSawCopiedRates) {
+                    recordSave()
+                } else {
+                    log.info("publish txmetadata: save not recorded, the dashj rate copy is not complete")
+                }
             }
             return saveInfo
         }
@@ -82,11 +97,26 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
         WalletWipeState.inspect(applicationContext.filesDir, applicationContext.noBackupFilesDir) !=
         WalletWipeState.State.NONE
 
+    // An unreadable flag counts as not copied: the save is then not recorded.
+    private suspend fun dashjRatesCopied(): Boolean = try {
+        dashPayConfig.getPreservingErrors(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA) == true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("could not read whether the dashj rates were copied", e)
+        false
+    }
+
     override suspend fun doWorkWithBaseProgress(): Result {
 
         return try {
             org.bitcoinj.core.Context.propagate(walletDataProvider.wallet!!.context)
             val now = System.currentTimeMillis()
+            // The scan reads the metadata table, so the dashj rates must be in it
+            // first: a save reported as complete is what "Save and Reset" wipes on.
+            // The flag is read before the scan starts, never after it.
+            dashjRateMigration.runOnceAndAwait()
+            val scanSawCopiedRates = dashjRatesCopied()
             setProgress(0)
             val saveInfo = publishUnlessWalletReset(
                 ::walletResetInProgress,
@@ -97,7 +127,8 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
                         setProgress(progress)
                     }
                 },
-                recordSave = { dashPayConfig.set(TRANSACTION_METADATA_LAST_PAST_SAVE, now) }
+                recordSave = { dashPayConfig.set(TRANSACTION_METADATA_LAST_PAST_SAVE, now) },
+                scanSawCopiedRates = scanSawCopiedRates
             )
             if (saveInfo == null) {
                 log.info("publish txmetadata skipped: $WALLET_RESET")

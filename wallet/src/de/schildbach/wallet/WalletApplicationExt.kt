@@ -151,6 +151,7 @@ object WalletApplicationExt {
                     // Configs are cleared: the next wallet may migrate (the wiped one's steps stay refused).
                     runCatching { coinJoinFundsMigrationService.get().resumeAfterWalletWipe() }
                         .onFailure { log.warn("mixed-funds migration resume after wipe failed", it) }
+                    dashjRateMigration.resumeAfterWalletWipe()
                 }
                 // Before the flag drops: onboarding re-routes on it, and an
                 // unfinished wipe must route to the degraded screen, not to
@@ -228,6 +229,10 @@ object WalletApplicationExt {
         // through beginWalletWipe().
         runCatching { transactionMetadataSaveQueue.pauseAndJoin() }
             .onFailure { rethrowCancellation(it); log.warn("tx-metadata save queue pause failed during wipe", it) }
+        // Likewise the one-time copy of the dashj wallet's exchange rates: it writes
+        // metadata rows and its done-flag, so it is stopped before either is cleared.
+        runCatching { dashjRateMigration.stopForWalletWipe() }
+            .onFailure { rethrowCancellation(it); log.warn("exchange-rate copy stop failed during wipe", it) }
         // Before the configs are cleared, so nothing of this wallet is written after.
         resetInMemoryWalletState(
             seamOutputLockRegistry,

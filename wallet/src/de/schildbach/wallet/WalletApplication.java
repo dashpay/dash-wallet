@@ -361,6 +361,8 @@ public class WalletApplication extends MultiDexApplication
     @Inject
     CutoverCoordinator cutoverCoordinator;
     @Inject
+    de.schildbach.wallet.service.DashjRateMigration dashjRateMigration;
+    @Inject
     CutoverEvidenceCollector cutoverEvidenceCollector;
     @Inject
     de.schildbach.wallet.service.platform.sdk.CutoverUiDataService cutoverUiDataService;
@@ -1578,6 +1580,10 @@ public class WalletApplication extends MultiDexApplication
             blockchainStateDataProvider.markReplayStartedForSdkTakeover();
             return kotlin.Unit.INSTANCE;
         });
+        // Copy the exchange rates the dashj wallet carries into the metadata table,
+        // once: on this launch if it commits the cutover, or on the first launch
+        // with this code for an install that cut over earlier. A no-op afterwards.
+        dashjRateMigration.runOnceAsync();
     }
 
     private void deleteBlockchainFiles() {

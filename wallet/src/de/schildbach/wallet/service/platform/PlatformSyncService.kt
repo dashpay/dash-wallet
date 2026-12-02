@@ -2227,7 +2227,8 @@ class PlatformSynchronizationService @Inject constructor(
             return 0
         }
         progressListener?.invoke(0)
-        log.info(PUBLISH, txMetadataItems.joinToString("\n") { it.toString() })
+        // Ids only: an item holds the memo and the gift card number, PIN and barcode.
+        log.info(PUBLISH, "{} item(s): {}", txMetadataItems.size, txMetadataItems.joinToString { it.txId.toString() })
         val metadataList = txMetadataItems.map {
             TxMetadataItem(
                 it.txId.bytes.reversedArray(), // tx hash is stored in LE
@@ -2235,7 +2236,9 @@ class PlatformSynchronizationService @Inject constructor(
                 it.memo,
                 // Decimal form first: a rate an older writer stored in the smallest
                 // unit would be published as billions per DASH (decimalRateString).
-                it.rate?.let { rate -> de.schildbach.wallet.service.decimalRateString(rate).toDouble() },
+                // Not a number (the "null" text an older merge stored): no rate is
+                // published for this item, and the rest of the batch still goes out.
+                it.rate?.let { rate -> de.schildbach.wallet.service.decimalRateString(rate).toDoubleOrNull() },
                 it.currencyCode,
                 it.taxCategory?.name?.lowercase(),
                 it.service,
@@ -2282,7 +2285,8 @@ class PlatformSynchronizationService @Inject constructor(
             sentTimestamp = docs.lastOrNull { it.sentTimestamp != null }?.sentTimestamp,
             taxCategory = docs.lastOrNull { it.taxCategory != null }?.taxCategory,
             currencyCode = docs.lastOrNull { it.currencyCode != null }?.currencyCode,
-            rate = docs.lastOrNull { it.rate != null }?.rate.toString(),
+            // `?.` on toString too: a missing rate is null, never the text "null".
+            rate = docs.lastOrNull { it.rate != null }?.rate?.toString(),
             memo = docs.lastOrNull { it.memo != null }?.memo,
             service = docs.lastOrNull { it.service != null }?.service,
             customIconUrl = docs.lastOrNull { it.customIconUrl != null }?.customIconUrl,
@@ -2457,18 +2461,26 @@ class PlatformSynchronizationService @Inject constructor(
                         // make sure it is not already saved?
 
                         val previouslySaved = transactionMetadataDocumentDao.getTransactionMetadata(txHash.toTxId())
-                        log.info("publish: previously saved: {}", previouslySaved)
 
                         val saved = mergeTransactionMetadataDocuments(txHash, previouslySaved)
-                        log.info("publish: merged saved: {}", saved)
 
+                        // A row holding the "null" text an older merge stored has no
+                        // rate. Compared as it is, it would differ from the saved
+                        // documents (a real null) and be queued as a rate.
+                        val hasRate = de.schildbach.wallet.service.hasStoredRate(metadata.currencyCode, metadata.rate)
                         val metadataItem = TransactionMetadataCacheItem(
-                            metadata,
+                            if (hasRate) metadata else metadata.copy(currencyCode = null, rate = null),
                             giftCard.firstOrNull()
                         )
-                        log.info("publish: item: {}", metadataItem)
                         val diff = metadataItem - saved
-                        log.info("publish: diff: {}", diff)
+                        // No record contents: they hold the memo and the gift card
+                        // number, PIN and barcode, and this log can go to support.
+                        log.info(
+                            "publish: {}: {} saved document(s), {}",
+                            txHash,
+                            previouslySaved.size,
+                            if (diff.isNotEmpty()) "changes to save" else "nothing to save"
+                        )
                         if (diff.isNotEmpty() && !transactionMetadataChangeCacheDao.has(diff)) {
                             transactionMetadataChangeCacheDao.insert(diff)
                         }

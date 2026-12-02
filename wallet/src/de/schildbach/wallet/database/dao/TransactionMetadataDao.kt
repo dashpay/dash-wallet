@@ -66,10 +66,11 @@ interface TransactionMetadataDao {
      * The stored historical exchange rate of each of [txIds] that has one (callers
      * chunk below SQLite's 999-variable cap). A plain column read: it needs no
      * loaded wallet, unlike [load]'s callers that fill in a default tax category.
+     * The "null" text an older Platform merge stored for "no rate" is not a rate.
      */
     @Query(
         """SELECT txId, currencyCode, rate, timestamp FROM transaction_metadata
-        WHERE txId IN (:txIds) AND currencyCode IS NOT NULL AND rate IS NOT NULL"""
+        WHERE txId IN (:txIds) AND currencyCode IS NOT NULL AND rate IS NOT NULL AND rate != 'null'"""
     )
     suspend fun loadHistoricalRates(txIds: List<TxId>): List<TxHistoricalRate>
 
