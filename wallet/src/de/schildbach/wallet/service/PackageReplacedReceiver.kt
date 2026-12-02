@@ -29,6 +29,7 @@ import org.bitcoinj.utils.ContextPropagatingThreadFactory
 import org.bitcoinj.wallet.Wallet
 import org.bitcoinj.wallet.authentication.AuthenticationGroupExtension
 import org.dash.wallet.common.Configuration
+import org.dash.wallet.common.data.WalletUIConfig
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import java.util.concurrent.Executor
@@ -55,6 +56,9 @@ class PackageReplacedReceiver : BroadcastReceiver() {
 
     @Inject
     lateinit var walletData: WalletData
+
+    @Inject
+    lateinit var walletUIConfig: WalletUIConfig
 
     override fun onReceive(context: Context, intent: Intent) {
         log.info("got broadcast: {}", intent)
@@ -89,7 +93,7 @@ class PackageReplacedReceiver : BroadcastReceiver() {
         log.info("sync not started after the app update: syncing resumes when the app is opened")
 
         // if the app hasn't been used for a while and contains coins, maybe show reminder
-        BootstrapReceiver.maybeShowInactivityNotification(application, config, walletData)
+        BootstrapReceiver.maybeShowInactivityNotification(application, config, walletData, walletUIConfig)
         application.myPackageReplaced = true
 
         // reset the notification explainer flag
