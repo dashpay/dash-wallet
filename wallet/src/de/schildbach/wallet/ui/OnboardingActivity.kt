@@ -224,8 +224,13 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
             return
         }
 
+        // Inflated here, attached (setContentView) only by a branch below that
+        // keeps this screen: a launch that routes on to the wallet finishes
+        // in this onCreate and must never show the Create / Recover page. A
+        // screen created again after waiting for the wallet load can keep its
+        // visible window, so a layout attached here could be drawn, and its
+        // buttons tapped, before MainActivity covers it.
         binding = ActivityOnboardingBinding.inflate(layoutInflater)
-        setContentView(binding.root)
         binding.slogan.setPadding(
             binding.slogan.paddingLeft,
             binding.slogan.paddingTop,
@@ -242,6 +247,7 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
         // may still be on disk, the wallet object may still be in memory, and
         // both are on their way out. Show the reset and wait for it.
         if (walletApplication.isWipeInProgress) {
+            setContentView(binding.root)
             showWipeInProgressScreen()
             return
         }
@@ -254,6 +260,8 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
         // file) and never touch `wallet!!`.
         var degraded = walletApplication.isWalletLoadDegraded ||
             (walletApplication.walletFileExists() && walletApplication.wallet == null)
+        // Both degraded branches below stay on this screen.
+        if (degraded) setContentView(binding.root)
 
         // NEVER TRAP THE USER. Safe mode is decided once per PROCESS, in
         // Application.onCreate; a warm start (home + re-open, activity
@@ -312,13 +320,6 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
             }
         }
 
-        // Welcome Page View
-        binding.viewpager.adapter = WelcomePagerAdapter(this)
-        binding.pageIndicator.setViewPager2(binding.viewpager)
-
-
-        binding.viewpager.registerOnPageChangeCallback(onPageChanged)
-
         // during an upgrade, for some reason the previous screen is still in the recent app list
         // this will find it and close it
         if (intent.extras?.getBoolean(EXTRA_UPGRADE) == true) {
@@ -331,6 +332,18 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
                 inviteHandlerViewModel.receiveInvite(it, true)
             }
         }
+
+        // Routed on to the wallet (startMainActivity finished this screen):
+        // there is no welcome page to show. The upgrade routes
+        // (AppUpgradeActivity, SetPinActivity) do not finish it and keep the
+        // page underneath, as before: it is what a cancelled upgrade returns to.
+        if (isFinishing) return
+        setContentView(binding.root)
+
+        // Welcome Page View
+        binding.viewpager.adapter = WelcomePagerAdapter(this)
+        binding.pageIndicator.setViewPager2(binding.viewpager)
+        binding.viewpager.registerOnPageChangeCallback(onPageChanged)
 
         binding.composeContainer.setContent {
             Column(
