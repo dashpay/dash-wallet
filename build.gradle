@@ -89,9 +89,23 @@ plugins {
 def githubPackagesUser = System.getenv('GITHUB_ACTOR') ?: findProperty('gpr.user')
 def githubPackagesToken = System.getenv('GITHUB_TOKEN') ?: findProperty('gpr.token')
 
+// org.dashj.platform (dashj-platform, dppVersion above) is a release on Maven
+// Central. It is NOT taken from ~/.m2 unless asked for: a copy published
+// locally under the same version would otherwise win on every build made on
+// that machine, a Play bundle included, and ship different bytes from the
+// release this file names. To build against a local dashj-platform:
+//   ./gradlew ... -PdashjPlatformFromMavenLocal=true
+ext.dashjPlatformFromMavenLocal = findProperty('dashjPlatformFromMavenLocal') == 'true'
+
 allprojects {
     repositories {
-        mavenLocal()
+        mavenLocal {
+            content {
+                if (!rootProject.ext.dashjPlatformFromMavenLocal) {
+                    excludeGroup 'org.dashj.platform'
+                }
+            }
+        }
         // org.dashj:dash-sdk-android pre-release snapshots are published to GitHub
         // Packages on dashpay/platform; they are deliberately not on Maven Central
         // until the SDK cutover ships. mavenLocal() above is declared first, so a

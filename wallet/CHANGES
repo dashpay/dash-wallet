@@ -11,6 +11,7 @@ v12.0.3
   - Restart SPV after a teardown that outlived its stop (#1725)
   - Ask for quorum keys again when the SDK had not started yet (#1730)
   - Load the wallet off the main thread on every launch; screens stay responsive while a large wallet loads (#1765, #1772)
+  - The Create / Recover welcome page no longer flashes on a launch that opens the wallet (#1785)
   - The dashj wallet no longer writes transaction history rows after the cutover (#1762)
   - The history reconcile check runs only while the app is on screen, never back to back (#1766)
 
@@ -24,6 +25,7 @@ v12.0.3
   - Updated to Dash Platform Kotlin SDK 5.1.0-int43 and dashj-platform 5.1.0 for Platform 5.1 (#1742, #1782)
   - Removed Conscrypt, clearing the Google Play 16 KB page size warning (#1712)
   - Release builds write native debug symbols for Play Console (#1686)
+  - dashj-platform is taken from Maven Central, not from a local Maven copy, unless a build asks for it (#1782)
 
 v12.0.2
   Includes everything in v11.9.2: DashConnect on mainnet with the v2 one-QR flow, the redesigned approve sheet and Connections page, and the removal of the CrowdNode integration (#1604, #1662, #1664, #1670, #1674)

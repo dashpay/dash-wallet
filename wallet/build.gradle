@@ -39,7 +39,15 @@ ext {
     ]
 }
 repositories {
-    mavenLocal()
+    // Same filter as the root build.gradle: dashj-platform comes from Maven
+    // Central unless -PdashjPlatformFromMavenLocal=true.
+    mavenLocal {
+        content {
+            if (!rootProject.ext.dashjPlatformFromMavenLocal) {
+                excludeGroup 'org.dashj.platform'
+            }
+        }
+    }
     mavenCentral()
     maven {
         url 'https://maven.google.com/'
@@ -305,7 +313,7 @@ android {
         minSdkVersion 29
         targetSdkVersion 36
         // version code: MMmmppbb; MM = Major Version, mm = minor version, pp == patch version, bb = build
-        versionCode project.hasProperty('versionCode') ? project.property('versionCode') as int : 12000303
+        versionCode project.hasProperty('versionCode') ? project.property('versionCode') as int : 12000304
         versionName project.hasProperty('versionName') ? project.property('versionName') : "12.0.3"
         multiDexEnabled true
         generatedDensities = ['hdpi', 'xhdpi']
