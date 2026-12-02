@@ -362,8 +362,10 @@ android {
         }
         release {
             minifyEnabled true
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard.cfg'
-            testProguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard.cfg', 'proguardTest-rules.txt'
+            // MO-1133: the -optimize defaults let R8 optimize and obfuscate
+            // (proguard-android.txt has -dontoptimize). Play flagged 0%/0%.
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard.cfg'
+            testProguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard.cfg', 'proguardTest-rules.txt'
             // Write native-debug-symbols.zip (the prebuilt libraries' symbol tables)
             // for Play Console, so native crashes in Android vitals show function names
             // while the APK ships stripped. The SDK libraries carry no DWARF, so FULL
@@ -843,4 +845,29 @@ android.applicationVariants.all { variant ->
     // (e.g. package<Variant>) fails, so a stale APK left over from a failed build
     // is never checksummed as if it were the new artifact.
     variant.assembleProvider.configure { finalizedBy(sha256Task) }
+
+    // Keep a copy of R8's mapping.txt next to the release APK (and AAB) it belongs to,
+    // named by flavor and version, e.g. dash-wallet-prod-12.0.2-12000205-mapping.txt.
+    // Each minified build has its own mapping, and it is the only way to retrace
+    // support logs and stack traces from APKs handed out outside Play/Crashlytics.
+    if (variant.buildType.minifyEnabled) {
+        def mappingFile = layout.buildDirectory.file("outputs/mapping/${variantName}/mapping.txt").get().asFile
+        def archiveName = "dash-wallet-${variant.flavorName}-${variant.versionName}-${variant.versionCode}-mapping.txt"
+        def apkDir = apkFiles.first().parentFile
+        def bundleDir = layout.buildDirectory.dir("outputs/bundle/${variantName}").get().asFile
+        def mappingTask = tasks.register("archive${variantName.capitalize()}Mapping") {
+            description = "Copies the ${variantName} R8 mapping.txt next to its APK/AAB as ${archiveName}"
+            onlyIf { mappingFile.exists() }
+            doLast {
+                [apkDir, bundleDir].findAll { it.exists() }.each { dir ->
+                    def target = new File(dir, archiveName)
+                    java.nio.file.Files.copy(mappingFile.toPath(), target.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    logger.lifecycle("Archived R8 mapping to ${target}")
+                }
+            }
+        }
+        variant.assembleProvider.configure { finalizedBy(mappingTask) }
+        tasks.matching { it.name == "bundle${variantName.capitalize()}" }.configureEach { finalizedBy(mappingTask) }
+    }
 }
