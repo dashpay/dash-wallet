@@ -291,6 +291,31 @@ class WalletTransactionMetadataProviderSdkStoreTest {
     }
 
     @Test
+    fun syncTransaction_writesTheTransactionsMemoToARowWithoutOne_inOneLockHold() = runTest {
+        val tx = ratedTx().apply { memo = "from the wallet file" }
+        val id = TxId.wrap(tx.txId.toString())
+        store[id] = sdkRow.copy(txId = id, memo = "", currencyCode = "USD", rate = "28.15")
+
+        // Completes: the memo write does not take the row lock a second time.
+        provider.syncTransaction(tx)
+
+        assertEquals("from the wallet file", store[id]?.memo)
+        coVerify(exactly = 1) { metadataDao.updateMemo(id, "from the wallet file") }
+    }
+
+    @Test
+    fun syncTransaction_leavesARowsOwnMemoAlone() = runTest {
+        val tx = ratedTx().apply { memo = "from the wallet file" }
+        val id = TxId.wrap(tx.txId.toString())
+        store[id] = sdkRow.copy(txId = id, memo = "the user's memo", currencyCode = "USD", rate = "28.15")
+
+        provider.syncTransaction(tx)
+
+        assertEquals("the user's memo", store[id]?.memo)
+        coVerify(exactly = 0) { metadataDao.updateMemo(any(), any()) }
+    }
+
+    @Test
     fun copyRateIfMissing_aRowHoldingTheNullText_takesTheTransactionsRate() = runTest {
         val tx = ratedTx()
         val id = TxId.wrap(tx.txId.toString())

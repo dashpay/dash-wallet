@@ -99,6 +99,18 @@ class DashjRateMigration @Inject constructor(
     }
 
     /**
+     * Request the pass and wait until it has ended, whichever way: done, failed,
+     * refused or cancelled. For a "Past" save, which must not scan before the
+     * rates are in the table. The pass stays this class's own job, so a wallet
+     * wipe still cancels and joins it. The caller reads
+     * [DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA] afterwards for the outcome.
+     */
+    suspend fun runOnceAndAwait() {
+        runOnceAsync()
+        synchronized(this) { job }?.join()
+    }
+
+    /**
      * Reset Wallet: cancel the pass and wait until it has stopped, before the
      * tables and configs of this wallet are cleared. A pass left running would
      * write a row of the wiped wallet into the cleared table, or set the

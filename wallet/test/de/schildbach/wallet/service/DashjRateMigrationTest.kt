@@ -95,6 +95,21 @@ class DashjRateMigrationTest {
     }
 
     @Test
+    fun runOnceAndAwait_returnsOnlyAfterThePassHasEnded() = runTest {
+        val missing = tx("0.25", "31.40")
+        notDoneYet()
+        every { wallet.getTransactions(true) } returns setOf(missing)
+        coEvery { dao.loadHistoricalRates(any()) } returns emptyList()
+        coEvery { provider.copyRateIfMissing(any()) } returns true
+
+        migration(this).runOnceAndAwait()
+
+        // What a Past save relies on: the rate is in the table and the pass recorded.
+        coVerify(exactly = 1) { provider.copyRateIfMissing(missing) }
+        coVerify(exactly = 1) { config.set(DashPayConfig.DASHJ_RATES_COPIED_TO_METADATA, true) }
+    }
+
+    @Test
     fun nothingMissing_isStillRecordedAsDone() = runTest {
         val inTable = tx("0.5", "28.15")
         notDoneYet()

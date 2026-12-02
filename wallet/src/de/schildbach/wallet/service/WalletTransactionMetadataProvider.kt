@@ -486,19 +486,29 @@ class WalletTransactionMetadataProvider @Inject constructor(
         fallbackMetadata: TransactionMetadata?
     ) {
         updateAndInsertIfNotExist(txId, isSyncingPlatform, fallbackMetadata) {
-            transactionMetadataDao.updateMemo(txId, memo)
-            if (!isSyncingPlatform && shouldSaveToCache()) {
-                transactionMetadataChangeCacheDao.insertMemo(txId, memo)
-            }
+            writeMemo(txId, memo, isSyncingPlatform)
+        }
+    }
+
+    /** The memo write of an existing row. Caller holds [rowWrites]. */
+    private suspend fun writeMemo(txId: TxId, memo: String, isSyncingPlatform: Boolean) {
+        transactionMetadataDao.updateMemo(txId, memo)
+        if (!isSyncingPlatform && shouldSaveToCache()) {
+            transactionMetadataChangeCacheDao.insertMemo(txId, memo)
+        }
+    }
+
+    /** The service write of an existing row. Caller holds [rowWrites]. */
+    private suspend fun writeService(txId: TxId, service: String, isSyncingPlatform: Boolean) {
+        transactionMetadataDao.updateService(txId, service)
+        if (!isSyncingPlatform && shouldSaveToCache()) {
+            transactionMetadataChangeCacheDao.insertService(txId, service)
         }
     }
 
     override suspend fun setTransactionService(txId: TxId, service: String, isSyncingPlatform: Boolean) {
         updateAndInsertIfNotExist(txId, isSyncingPlatform) {
-            transactionMetadataDao.updateService(txId, service)
-            if (!isSyncingPlatform && shouldSaveToCache()) {
-                transactionMetadataChangeCacheDao.insertService(txId, service)
-            }
+            writeService(txId, service, isSyncingPlatform)
         }
     }
 
@@ -636,9 +646,15 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
     suspend fun syncTransaction(tx: Transaction) {
         log.info("sync transaction metadata: ${tx.txId}")
-        // The row read, the rate copy and the insert under the row lock; the memo
-        // and service parts below take it themselves.
-        val metadata = rowWrites.withLock { syncRateOrInsert(tx) } ?: return
+        // One hold of the row lock for the whole sync: the memo and service
+        // decisions below are made on the row as it is read here, so a memo the
+        // user saves meanwhile waits and is not overwritten by an older one.
+        rowWrites.withLock { syncExistingOrInsert(tx) }
+    }
+
+    /** [syncTransaction] under the row lock. Caller holds [rowWrites]. */
+    private suspend fun syncExistingOrInsert(tx: Transaction) {
+        val metadata = syncRateOrInsert(tx) ?: return
 
         // sync transaction memo
         if (metadata.memo.isNotBlank() && tx.memo == null) {
@@ -654,14 +670,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
         } else if (metadata.memo.isNotBlank() && tx.memo != null) {
             log.info("metadata memo SKIPPED for tx {} — transaction already has one", tx.txId)
         } else if (metadata.memo.isBlank() && tx.memo != null) {
-            setTransactionMemo(tx.txId.toTxId(), tx.memo!!)
+            writeMemo(tx.txId.toTxId(), tx.memo!!, isSyncingPlatform = false)
         }
 
         // sync service name
         if (metadata.service == null) {
             val addressMetadata = getAddressMetadata(tx.txId.toTxId())
             if (addressMetadata?.service != null) {
-                setTransactionService(tx.txId.toTxId(), addressMetadata.service)
+                writeService(tx.txId.toTxId(), addressMetadata.service, isSyncingPlatform = false)
             }
         }
     }

@@ -23,6 +23,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
+import de.schildbach.wallet.service.DashjRateMigration
 import de.schildbach.wallet.service.platform.PlatformSynchronizationService
 import de.schildbach.wallet.service.platform.TxMetadataSaveInfo
 import de.schildbach.wallet.service.work.BaseWorker
@@ -43,7 +44,8 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
     private val platformSynchronizationService: PlatformSynchronizationService,
     private val walletDataProvider: WalletData,
     private val dashPayConfig: DashPayConfig,
-    private val saveQueue: TransactionMetadataSaveQueue
+    private val saveQueue: TransactionMetadataSaveQueue,
+    private val dashjRateMigration: DashjRateMigration
 ) : BaseWorker(context, parameters) {
     companion object {
         private val log = LoggerFactory.getLogger(PublishTransactionMetadataWorker::class.java)
@@ -57,12 +59,12 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
          * resume an interrupted wipe.
          *
          * The save is not recorded either when [scanSawCopiedRates] is false: the
-         * one-time copy of the dashj exchange rates
-         * ([de.schildbach.wallet.service.DashjRateMigration]) had not finished when
-         * this worker started, so the scan can have passed a transaction before its
-         * rate was copied. Recording the save would put that rate behind the mark,
-         * where no later Past save looks. Left unrecorded, the next Past save scans
-         * the whole history again.
+         * one-time copy of the dashj exchange rates ([DashjRateMigration]) was not
+         * complete when the scan started (the worker waits for it first, so this is
+         * a copy that failed or was refused), and the scan can have passed a
+         * transaction whose rate is not in the table. Recording the save would put
+         * that rate behind the mark, where no later Past save looks. Left
+         * unrecorded, the next Past save scans the whole history again.
          *
          * @return what was published, or null when a reset stopped it
          */
@@ -83,7 +85,7 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
                 if (scanSawCopiedRates) {
                     recordSave()
                 } else {
-                    log.info("publish txmetadata: save not recorded, the dashj rate copy was unfinished at the start")
+                    log.info("publish txmetadata: save not recorded, the dashj rate copy is not complete")
                 }
             }
             return saveInfo
@@ -110,7 +112,10 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
         return try {
             org.bitcoinj.core.Context.propagate(walletDataProvider.wallet!!.context)
             val now = System.currentTimeMillis()
-            // Read before the scan starts, never after it.
+            // The scan reads the metadata table, so the dashj rates must be in it
+            // first: a save reported as complete is what "Save and Reset" wipes on.
+            // The flag is read before the scan starts, never after it.
+            dashjRateMigration.runOnceAndAwait()
             val scanSawCopiedRates = dashjRatesCopied()
             setProgress(0)
             val saveInfo = publishUnlessWalletReset(
