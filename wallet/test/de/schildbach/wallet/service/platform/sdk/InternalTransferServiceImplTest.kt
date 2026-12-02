@@ -91,8 +91,12 @@ class InternalTransferServiceImplTest {
             coreMaxFee: Dash?
         ): ExternalSendResult {
             sends += Send(source, destination, amount, isMax, expectedWalletIdHex)
+            duringSend()
             return result
         }
+
+        /** Runs inside every send, after it is recorded. */
+        var duringSend: suspend () -> Unit = {}
         override suspend fun resumePendingPlatformFunding(): Int = 0
     }
 
@@ -128,10 +132,30 @@ class InternalTransferServiceImplTest {
         override suspend fun ownIdentityIdOrThrow(): String? = identity.getOrThrow()
         override fun unadvertisedCoreAddress(): String = coreAddress()
         val platformAddressReads = mutableListOf<String>()
-        override suspend fun ownPlatformAddress(walletIdHex: String): String? {
+
+        /** Own Platform addresses held now, per [ShieldedBalanceService.withHeldOwnPlatformAddress]'s contract. */
+        val heldPlatformAddresses = mutableSetOf<String>()
+
+        /** The [withHeldOwnPlatformAddress] decisions, in order: true = released. */
+        val platformReleases = mutableListOf<Boolean>()
+
+        // Mirrors ShieldedBalanceServiceImpl: a failed lookup is null (fail closed), the hold is
+        // dropped only when submittedNothing is true of the result; an exception keeps it.
+        override suspend fun <T> withHeldOwnPlatformAddress(
+            walletIdHex: String,
+            submittedNothing: (T) -> Boolean,
+            block: suspend (address: String?) -> T
+        ): T {
             platformAddressReads += walletIdHex
-            platformAddressThrows?.let { throw it }
-            return platformAddress
+            val address = if (platformAddressThrows != null) null else platformAddress
+            address?.let { heldPlatformAddresses += it }
+            val result = block(address)
+            if (address != null) {
+                val release = submittedNothing(result)
+                platformReleases += release
+                if (release) heldPlatformAddresses -= address
+            }
+            return result
         }
         var managedIdentities: List<ByteArray> = listOf(checkNotNull(decodeIdentityId(ownIdentity)))
         var managedIdentitiesThrows: Throwable? = null
@@ -285,6 +309,75 @@ class InternalTransferServiceImplTest {
         source.platformAddressThrows = IOException("address store unreadable")
         assertEquals(ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(CORE, PLATFORM, isMax = true))
         assertNothingSubmitted()
+    }
+
+    // ── own Platform destination hold ────────────────────────────────────────
+
+    @Test
+    fun `identity and Core to Platform send while the own Platform address is held, and keep it after a submission`() {
+        for (from in listOf(IDENTITY, CORE)) {
+            for (outcome in listOf(
+                ExternalSendResult.Sent("txid"),
+                ExternalSendResult.MayHaveGoneThrough,
+                ExternalSendResult.CompletesAutomatically
+            )) {
+                source.heldPlatformAddresses.clear()
+                source.platformReleases.clear()
+                val heldDuringSend = mutableListOf<Set<String>>()
+                external.duringSend = { heldDuringSend += source.heldPlatformAddresses.toSet() }
+                external.result = outcome
+                assertEquals(outcome, transfer(from, PLATFORM))
+                assertEquals(listOf(setOf(ownPlatform)), heldDuringSend)
+                // Submitted or ambiguous: held for the process.
+                assertEquals(listOf(false), source.platformReleases)
+                assertEquals(setOf(ownPlatform), source.heldPlatformAddresses)
+            }
+        }
+    }
+
+    @Test
+    fun `identity and Core to Platform release the own Platform address on Not sent`() {
+        for (from in listOf(IDENTITY, CORE)) {
+            for (reason in listOf(
+                NotSentReason.GENERIC,
+                NotSentReason.INSUFFICIENT_FUNDS,
+                NotSentReason.PAYMENT_STILL_CONFIRMING
+            )) {
+                source.platformReleases.clear()
+                external.result = ExternalSendResult.NotSent(reason)
+                assertEquals(ExternalSendResult.NotSent(reason), transfer(from, PLATFORM))
+                assertEquals(listOf(true), source.platformReleases)
+                assertTrue(source.heldPlatformAddresses.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun `a wallet change after the own Platform pick is Not sent and releases it`() {
+        // Bound at confirmation, then another wallet at delegate's re-check.
+        source.boundWallets.addAll(listOf(WALLET_A, WALLET_B))
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(IDENTITY, PLATFORM))
+        assertEquals(listOf(true), source.platformReleases)
+        assertTrue(source.heldPlatformAddresses.isEmpty())
+        assertNothingSubmitted()
+    }
+
+    @Test
+    fun `an exception out of the send keeps the own Platform address held`() {
+        external.duringSend = { throw IllegalStateException("unclassified") }
+        assertEquals(ExternalSendResult.MayHaveGoneThrough, transfer(CORE, PLATFORM))
+        assertTrue(source.platformReleases.isEmpty())
+        assertEquals(setOf(ownPlatform), source.heldPlatformAddresses)
+    }
+
+    @Test
+    fun `fee and max previews never pick or hold an own Platform address`() = runBlocking {
+        for (from in listOf(IDENTITY, CORE)) {
+            service.estimateFee(from, PLATFORM)
+            service.maxSendable(from, PLATFORM)
+        }
+        assertTrue(source.platformAddressReads.isEmpty())
+        assertTrue(source.heldPlatformAddresses.isEmpty())
     }
 
     @Test

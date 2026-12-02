@@ -371,26 +371,46 @@ interface ShieldedBalanceService {
      * cannot be linked through it. Never an address a pending Core → Platform
      * funding holds (its destination or remainder, [reservedPlatformAddressHashes]):
      * the sweep is about to credit it; null when that record is unreadable.
-     * Self-payments never land on it ([ownPlatformAddressOf]). Null is retryable:
+     * Self-payments never land on it ([withHeldOwnPlatformAddress]). Null is retryable:
      * Receive shows "unavailable" and reads again on its next resume. Never throws (except cancellation).
      */
     suspend fun platformReceiveAddress(): String?
 
     /**
-     * An own Platform (DIP-17) address of the SDK wallet [walletIdHex] for self-payments — never
-     * the row [platformReceiveAddress] advertises, never a used one and never one a pending
-     * Core → Platform funding holds ([unadvertisedOwnRowOrNull]: another unused row) — read
-     * straight from the SDK's address store. Unlike [platformReceiveAddress] it needs only the SDK started, NOT the shielded flag or runtime,
-     * and it is pinned to the given wallet. Null when [walletIdHex] is malformed, the store has
-     * no such row for it, or the read fails (fail closed): callers refuse, nothing submitted.
-     * Never throws (except cancellation); the address is never logged.
+     * Runs the self-payment [block] with an own Platform (DIP-17) address of the SDK wallet
+     * [walletIdHex] as its destination, HELD for it ([heldSelfPaymentAddressHashes]) — the
+     * internal transfer's Identity → Platform and Core → Platform. The address is never the row
+     * [platformReceiveAddress] advertises, never a used one, never one a pending Core → Platform
+     * funding or another self-payment holds ([unadvertisedOwnRowOrNull]: another unused row),
+     * read straight from the SDK's address store. Unlike [platformReceiveAddress] it needs only
+     * the SDK started, NOT the shielded flag or runtime, and it is pinned to the given wallet.
+     *
+     * Picking and holding are one step against [platformReceiveAddress] and every other own-row
+     * pick, so while [block] runs, a sync marking the advertised row used cannot move Receive
+     * onto this destination. [block] gets null — nothing held — when [walletIdHex] is malformed,
+     * the store has no such row, the row is not P2PKH (no reservation can hold it), or the read
+     * fails (fail closed): the caller refuses, nothing submitted.
+     *
+     * Release policy (as the self-unshield's): the hold is dropped when [block] returns a result
+     * for which [submittedNothing] is true — the caller's provable "nothing was submitted",
+     * including a refusal after the pick for any pre-submission reason. A result for which it is
+     * false (submitted, or an ambiguous outcome), an exception or a cancellation out of [block]
+     * keeps the row held for the life of the process: it may have been credited, and until the
+     * sync marks it used nothing else keeps Receive off it. Only for a path that submits: a
+     * preview must not call this. Never throws itself (except cancellation); exceptions from
+     * [block] propagate. The address is never logged.
      */
-    suspend fun ownPlatformAddressOf(walletIdHex: String): String?
+    suspend fun <T> withHeldOwnPlatformAddress(
+        walletIdHex: String,
+        submittedNothing: (T) -> Boolean,
+        block: suspend (address: String?) -> T
+    ): T
 
     /**
-     * Hex P2PKH hashes of own Platform addresses an in-flight (or possibly landed) self-unshield
-     * holds as its destination, in the [reservedPlatformAddressHashes] format: in memory, for
-     * this process. [platformReceiveAddress] and [ownPlatformAddressOf] already skip them; a
+     * Hex P2PKH hashes of own Platform addresses an in-flight (or possibly landed) self-payment
+     * (a self-unshield, or an internal transfer via [withHeldOwnPlatformAddress]) holds as its
+     * destination, in the [reservedPlatformAddressHashes] format: in memory, for this process.
+     * [platformReceiveAddress] and [withHeldOwnPlatformAddress] already skip them; a
      * self-payment picked elsewhere (the external send's remainder) must skip them too. A
      * snapshot; never throws. Default empty for fakes.
      */
