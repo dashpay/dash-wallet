@@ -26,6 +26,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -47,9 +48,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.bitcoinj.wallet.Wallet.BalanceType
 import de.schildbach.wallet.data.WalletData
+import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.wallet.SpvSyncProgressData
 import org.dashfoundation.dashsdk.wallet.SpvSyncState
 import org.slf4j.LoggerFactory
@@ -151,7 +154,14 @@ data class ShadowSyncProgress(
      */
     val sessionHeaderStart: Long = 0,
     /** The lowest filter cursor this engine session has reported; see [sessionHeaderStart]. */
-    val sessionFilterStart: Long = 0
+    val sessionFilterStart: Long = 0,
+    /**
+     * The wallet this snapshot is for has finished its first scan
+     * ([de.schildbach.wallet.ui.dashpay.utils.DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET]).
+     * [evaluateWalletFundingGate] then lets a send through while the engine is merely catching
+     * up. False when not known.
+     */
+    val firstSyncDone: Boolean = false
 ) {
     /** The shadow chain is fully synced — parity mismatches count as real from here. */
     val synced: Boolean get() = phase == ShadowSyncPhase.SYNCED
@@ -1887,6 +1897,14 @@ interface L1ShadowSource {
     suspend fun stopSpv()
 
     /**
+     * Whether [t], thrown by [startSpv] or [stopSpv], is the SDK reporting
+     * that an earlier SPV teardown has not finished. A stop that times out
+     * leaves the teardown tracked inside the SDK, and every start is then
+     * refused until a later [stopSpv] sees it through.
+     */
+    fun isSpvTeardownIncomplete(t: Throwable): Boolean = false
+
+    /**
      * Ordered DashPay bring-up (identity → contacts → contact-account
      * drain) for one wallet, run immediately before [startSpv] so a
      * contact's DIP-15 receiving addresses are watched from the first
@@ -2062,6 +2080,9 @@ internal class DashSdkL1ShadowSource(
         manager().startSpv(dataDir = dataDir)
 
     override suspend fun stopSpv() = manager().stopSpv()
+
+    override fun isSpvTeardownIncomplete(t: Throwable): Boolean =
+        t is DashSdkError.PlatformWallet.ShutdownIncomplete
 
     override suspend fun startWalletSubsystems(walletIdHex: String): String? {
         val walletId = walletIdFromHex(walletIdHex) ?: return null
@@ -2455,6 +2476,15 @@ class L1ShadowSyncService internal constructor(
     private val scanGateRetryInitialMs: Long = SCAN_GATE_RETRY_INITIAL_MS,
     private val scanGateRetryMaxMs: Long = SCAN_GATE_RETRY_MAX_MS,
     /**
+     * How many times a start refused over an unfinished SPV teardown stops
+     * the client again and retries, and how long it waits when that stop
+     * reports the teardown still running — see [startSpvFinishingTeardown].
+     */
+    private val spvTeardownRetryRounds: Int = SPV_TEARDOWN_RETRY_ROUNDS,
+    private val spvTeardownRetryDelayMs: Long = SPV_TEARDOWN_RETRY_DELAY_MS,
+    /** The wallet wipe's own, longer budget of such stops — see [clearForWalletWipe]. */
+    private val spvTeardownWipeRetryRounds: Int = SPV_TEARDOWN_WIPE_RETRY_ROUNDS,
+    /**
      * Where the latest [ParityBreakdown] is kept across restarts, for a report
      * to fall back on; null (tests' default) keeps it in memory only. See
      * [parityBreakdownForReport].
@@ -2661,6 +2691,73 @@ class L1ShadowSyncService internal constructor(
     fun engineStartingSinceMs(): Long = engineStartingSinceMs
 
     /**
+     * Start the SPV client, first finishing an earlier teardown the SDK is
+     * still tracking. Call only while holding [mutex].
+     *
+     * `stopSpv` waits a bounded time for the native teardown. When that runs
+     * out it throws, the SDK keeps the teardown tracked, and it refuses every
+     * `startSpv` until another `stopSpv` has seen the teardown through. A
+     * start that only logged the refusal left the engine down for the rest
+     * of the process (field report, 2026-11-18: a filter-stall restart whose
+     * stop timed out; each start over the next two days was refused, though
+     * the native teardown had finished within a minute).
+     *
+     * So a refused start stops the client again and retries, at most
+     * [spvTeardownRetryRounds] times, waiting [spvTeardownRetryDelayMs] after
+     * a stop that reports the teardown still running. Past that the refusal
+     * is thrown to [startIfEnabled], which schedules another start. Any
+     * other failure, of the start or of the stop, is thrown at once.
+     *
+     * Returns false, having started nothing more, once an external stop has
+     * moved [externalStopGeneration] past [startGeneration]: that stop is
+     * queued on [mutex] behind this start and must not wait through further
+     * rounds for an engine it will tear down.
+     *
+     * The native start is not cancellable. The SDK runs it on another
+     * dispatcher, and a caller cancelled meanwhile (the scheduled retry is
+     * cancelled by [stop]) would lose the result of a start that succeeded:
+     * [runningWalletIdHex] would stay null and the queued stop would skip
+     * `stopSpv`, leaving native SPV running. A true return is followed by
+     * the caller setting that latch with no suspension point in between.
+     *
+     * Only [startIfEnabled] uses this. The restart inside [resetShadowState]
+     * and the in-place one in [ensureSpvRunning] start the client as they
+     * did before, so a reset whose own stop times out is still refused at
+     * its start and leaves the engine stopped but marked running. That
+     * reset has deleted SPV state by then; waiting its teardown out there
+     * would start a scan on state the teardown may still be writing.
+     */
+    private suspend fun startSpvFinishingTeardown(dataDirPath: String, startGeneration: Long): Boolean {
+        var round = 0
+        while (true) {
+            if (externalStopGeneration != startGeneration) return false
+            try {
+                withContext(NonCancellable) { source.startSpv(dataDirPath) }
+                if (round > 0) {
+                    log.info("L1 shadow SPV started once the earlier teardown finished (stop retries: {})", round)
+                }
+                return true
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                if (!source.isSpvTeardownIncomplete(t) || round >= spvTeardownRetryRounds) throw t
+            }
+            round++
+            log.warn(
+                "L1 shadow SPV start refused: an earlier teardown has not finished — stopping the client " +
+                    "again before retrying (round {} of {})",
+                round, spvTeardownRetryRounds
+            )
+            try {
+                source.stopSpv()
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                if (!source.isSpvTeardownIncomplete(t)) throw t
+                delay(spvTeardownRetryDelayMs)
+            }
+        }
+    }
+
+    /**
      * Runs [block], an engine start, with [engineStartingSinceMs] set. Call
      * only while holding [mutex]: the marker is set and cleared inside the
      * same critical section, so a start queued on the lock can never have its
@@ -2825,6 +2922,29 @@ class L1ShadowSyncService internal constructor(
      */
     @Volatile private var sessionHeaderStart = 0L
     @Volatile private var sessionFilterStart = 0L
+
+    /**
+     * [DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET] as this process knows it: read when a
+     * session starts, set when the record is written, cleared with it.
+     */
+    @Volatile private var firstSyncDoneWalletIdHex: String? = null
+
+    /**
+     * Whether the running session may write the first-sync record. Set when a session
+     * starts ([startIfEnabled], under [mutex]), cleared by [forgetFirstSyncDone]: the monitor
+     * keeps running
+     * through a reset, and a caught-up sample of the scan being torn down must not put back
+     * the record that was just removed for the rows about to be deleted (pre-review,
+     * 2026-11-19). Read and written under [firstSyncRecordMutex], with the record itself.
+     */
+    private var firstSyncRecordingAllowed = false
+    private val firstSyncRecordMutex = Mutex()
+
+    /** Serializes [publishProgress]; taken before [firstSyncRecordMutex], never after it. */
+    private val progressPublishMutex = Mutex()
+
+    /** This session's latest SPV snapshot, as received; under [progressPublishMutex]. */
+    private var latestSpvSnapshot: ShadowSyncProgress? = null
 
     /** Live shadow SPV progress ([ShadowSyncProgress.IDLE] while stopped). */
     val progress: StateFlow<ShadowSyncProgress> = _progress.asStateFlow()
@@ -3105,7 +3225,6 @@ class L1ShadowSyncService internal constructor(
                     )
                     return false
                 }
-                scanGateRefusals = 0
                 currentCoroutineContext()[Job].let { self -> scanGateRetryJob?.takeIf { it !== self }?.cancel() }
 
                 holdingEngineStart {
@@ -3225,9 +3344,36 @@ class L1ShadowSyncService internal constructor(
                                 }
                             }
                         }
-                        source.startSpv(dataDir.absolutePath)
+                        try {
+                            if (!startSpvFinishingTeardown(dataDir.absolutePath, startGeneration)) {
+                                log.info("L1 shadow sync not started: an external stop() arrived during the start")
+                                return false
+                            }
+                        } catch (t: Throwable) {
+                            if (t is CancellationException) throw t
+                            if (!source.isSpvTeardownIncomplete(t)) throw t
+                            // Still refused after every round. A filter-stall
+                            // restart has already torn its loops down, so
+                            // nothing else would start the engine again: this
+                            // refusal carries its own retry, as the scan
+                            // gate's does.
+                            if (externalStopGeneration != startGeneration) {
+                                log.info("L1 shadow sync not started: an external stop() arrived during the start")
+                                return false
+                            }
+                            val retryInMs = scheduleScanGateRetry(startGeneration)
+                            log.warn(
+                                "L1 shadow sync not started: an earlier SPV teardown has still not finished; " +
+                                    "retrying in {}s",
+                                retryInMs / 1000
+                            )
+                            return false
+                        }
                     }
                     runningWalletIdHex.value = walletIdHex
+                    // Only now: a start still refused over an unfinished
+                    // teardown shares this backoff, and it gets past the gate.
+                    scanGateRefusals = 0
                     // Seed the committed-cursor tracker from the durable
                     // watermark so the drain predicate has evidence before the
                     // session's first SyncHeightAdvanced event; a failed read
@@ -3245,7 +3391,19 @@ class L1ShadowSyncService internal constructor(
                     lastProbeHeartbeatMs = nowMs()
                     logEngineDowntimeIfResuming()
                     startedAtMs = nowMs()
-                    monitorJob = scope.launch { monitorProgress() }.logCompletion("progress monitor")
+                    // Here, under [mutex], and not in the monitor: a reset holds [mutex] from
+                    // the record's removal to the rows' deletion, so a monitor that only gets
+                    // to run then cannot switch recording back on (pre-review, 2026-11-19).
+                    // Not cancellable: the scanner is already published as running above, and
+                    // a cancellation in this read would leave it so without the jobs below, for
+                    // the next start to find "already running" (thepastaclaw on #1721).
+                    withContext(NonCancellable) {
+                        firstSyncRecordMutex.withLock {
+                            firstSyncDoneWalletIdHex = readFirstSyncDone()
+                            firstSyncRecordingAllowed = true
+                        }
+                    }
+                    monitorJob =scope.launch { monitorProgress() }.logCompletion("progress monitor")
                     parityJob = scope.launch { parityLoop(walletIdHex) }.logCompletion("parity probe loop")
                     watchdogJob = scope.launch { watchdogLoop() }.logCompletion("probe watchdog")
                     eventTapJob = scope.launch { tapWalletEvents() }.logCompletion("wallet-event tap")
@@ -3293,7 +3451,8 @@ class L1ShadowSyncService internal constructor(
     }
 
     /**
-     * Schedule the start again after a scan-gate refusal, with backoff; one
+     * Schedule the start again after a scan-gate refusal, or a start still
+     * refused over an unfinished SPV teardown, with backoff; one
      * retry in flight at a time. Returns the delay. The retry carries the
      * ORIGINATING start's external-stop generation, so any stop after that
      * start began, including one that landed while it was inside the gate,
@@ -3366,9 +3525,7 @@ class L1ShadowSyncService internal constructor(
             runCatching { source.stopSpv() }
                 .onFailure { log.warn("failed to stop the shadow SPV client", it) }
             logWatermarkAtStop(walletIdHex, committedAtStop, filterAtStop)
-            _progress.value = ShadowSyncProgress.IDLE
-            sessionHeaderStart = 0L // the next session measures its own work
-            sessionFilterStart = 0L
+            clearPublishedProgress() // the next session measures its own work
             _engineWalletSyncedHeight.value = 0L // re-seeded on the next start
             synchronized(durableHeightLock) {
                 durableHeightGeneration++
@@ -3509,6 +3666,119 @@ class L1ShadowSyncService internal constructor(
         }
     }
 
+    /** The saved record, or null when there is none or it cannot be read (strict gate). */
+    private suspend fun readFirstSyncDone(): String? = try {
+        dashPayConfig.get(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        log.warn("could not read the first-sync record; sends keep the strict gate", t)
+        null
+    }
+
+    /**
+     * Saves that [walletIdHex] finished its first scan. False when nothing was saved: the write
+     * failed, or the SDK does not own L1 yet (before the cutover this scan is a shadow next to
+     * dashj, whose own replay still blocks the send screens).
+     */
+    private suspend fun recordFirstSyncDone(walletIdHex: String): Boolean = try {
+        firstSyncRecordMutex.withLock {
+            if (!firstSyncRecordingAllowed || !readCutoverCommitted()) {
+                false
+            } else {
+                dashPayConfig.set(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET, walletIdHex)
+                firstSyncDoneWalletIdHex = walletIdHex
+                log.info(
+                    "L1 first scan finished for SDK wallet {}…: a catch-up no longer blocks sending",
+                    walletIdHex.take(8)
+                )
+                true
+            }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        log.warn("could not save the first-sync record; sends keep the strict gate", t)
+        false
+    }
+
+    /**
+     * The one place [progress] is written while the scanner runs. Its two inputs arrive on
+     * different feeds: the SPV snapshot from the monitor, the wallet cursor from the event tap.
+     * Each used to act on its own copy of the other, so a snapshot and a cursor event that
+     * overlapped could both see the other's old value, and a cursor that caught up after the last
+     * snapshot never reached the funding gate (thepastaclaw on #1721). Under
+     * [progressPublishMutex] the latest of both is combined, the first-sync record is written
+     * the first time the strict gate passes, and the result is published.
+     *
+     * [snapshot] is a new SPV snapshot, or null for a cursor move, which republishes the latest
+     * one. Null back when there is no snapshot of this session yet.
+     */
+    private suspend fun publishProgress(snapshot: ShadowSyncProgress?): ShadowSyncProgress? =
+        progressPublishMutex.withLock {
+            val raw = snapshot ?: latestSpvSnapshot ?: return@withLock null
+            latestSpvSnapshot = raw
+            // The session's work floor: a running MINIMUM, because
+            // the first snapshot reads the wallet's stored height and
+            // the DashPay backfill rewinds the filter cursor below it
+            // a few seconds later (§38.2). Zeros carry no position.
+            if (raw.headerHeight > 0 && (sessionHeaderStart == 0L || raw.headerHeight < sessionHeaderStart)) {
+                sessionHeaderStart = raw.headerHeight
+            }
+            if (raw.filterHeight > 0 && (sessionFilterStart == 0L || raw.filterHeight < sessionFilterStart)) {
+                sessionFilterStart = raw.filterHeight
+            }
+            val sessionWalletIdHex = runningWalletIdHex.value
+            var mapped = raw.copy(
+                walletSyncedHeight = _engineWalletSyncedHeight.value,
+                sessionHeaderStart = sessionHeaderStart,
+                sessionFilterStart = sessionFilterStart,
+                firstSyncDone = sessionWalletIdHex != null && firstSyncDoneWalletIdHex == sessionWalletIdHex
+            )
+            // The first time the strict gate passes for this wallet, its first scan
+            // is over: saved, so later catch-ups do not block sending.
+            if (!mapped.firstSyncDone && sessionWalletIdHex != null &&
+                evaluateWalletFundingGate(mapped).allowed &&
+                recordFirstSyncDone(sessionWalletIdHex)
+            ) {
+                mapped = mapped.copy(firstSyncDone = true)
+            }
+            _progress.value = mapped
+            mapped
+        }
+
+    /**
+     * Back to [ShadowSyncProgress.IDLE] for a stop or a reset, and the latest snapshot forgotten,
+     * so a cursor event that arrives afterwards cannot publish the ended scan again.
+     */
+    private suspend fun clearPublishedProgress() = progressPublishMutex.withLock {
+        latestSpvSnapshot = null
+        _progress.value = ShadowSyncProgress.IDLE
+        sessionHeaderStart = 0L
+        sessionFilterStart = 0L
+    }
+
+    /**
+     * Removes the first-sync record before the SDK wallet's rows, or the wallet, are deleted:
+     * the scan that rebuilds them is a first scan again. False when it could not be removed,
+     * in which case nothing may be deleted. The session running now does not write the record
+     * again ([firstSyncRecordingAllowed]); the next one may.
+     */
+    private suspend fun forgetFirstSyncDone(what: String): Boolean = try {
+        firstSyncRecordMutex.withLock {
+            // First, and kept even if the removal fails: only the next session writes it again.
+            firstSyncRecordingAllowed = false
+            dashPayConfig.remove(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET)
+            firstSyncDoneWalletIdHex = null
+        }
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        log.warn("{}: could not remove the first-sync record; nothing deleted", what, t)
+        false
+    }
+
     /**
      * Mirror the manager's 1 Hz progress feed into [progress], logging the
      * one-line summary at most every [progressLogIntervalMs] — except the
@@ -3533,23 +3803,7 @@ class L1ShadowSyncService internal constructor(
                     // caught-up predicate can see block/tx-pipeline churn
                     // the typed SPV progress hides (fed at ≤1s staleness —
                     // this feed ticks at 1 Hz while SPV runs).
-                    val raw = toShadowSyncProgress(data)
-                    // The session's work floor: a running MINIMUM, because
-                    // the first snapshot reads the wallet's stored height and
-                    // the DashPay backfill rewinds the filter cursor below it
-                    // a few seconds later (§38.2). Zeros carry no position.
-                    if (raw.headerHeight > 0 && (sessionHeaderStart == 0L || raw.headerHeight < sessionHeaderStart)) {
-                        sessionHeaderStart = raw.headerHeight
-                    }
-                    if (raw.filterHeight > 0 && (sessionFilterStart == 0L || raw.filterHeight < sessionFilterStart)) {
-                        sessionFilterStart = raw.filterHeight
-                    }
-                    val mapped = raw.copy(
-                        walletSyncedHeight = _engineWalletSyncedHeight.value,
-                        sessionHeaderStart = sessionHeaderStart,
-                        sessionFilterStart = sessionFilterStart
-                    )
-                    _progress.value = mapped
+                    val mapped = checkNotNull(publishProgress(toShadowSyncProgress(data)))
                     filterStallDecider.onFilterProgress(mapped.filterHeight)
                     // Verification verdict from the chain state: still
                     // scanning until SYNCED, then "probing" until a parity
@@ -3700,6 +3954,7 @@ class L1ShadowSyncService internal constructor(
                     // the tracked value and must replace it.
                     parseL1SyncHeightAdvanced(debug)?.let { height ->
                         _engineWalletSyncedHeight.value = height
+                        publishProgress(snapshot = null)
                     }
                     // A block that stored or confirmed a wallet transaction, or
                     // a sweep that removed one, changes the history the
@@ -4851,8 +5106,11 @@ class L1ShadowSyncService internal constructor(
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            log.warn("ParityBreakdown failed", t)
-            ParityBreakdownRunResult.Failed("${t.javaClass.simpleName}: ${t.message}")
+            // The class only, in the log and the result: wallet.log and the
+            // parity attachment (parityBreakdownForReport) both go out with the
+            // support report, and a message can carry a path.
+            log.warn("ParityBreakdown failed ({})", t.javaClass.simpleName)
+            ParityBreakdownRunResult.Failed(t.javaClass.simpleName)
         }
         synchronized(breakdownLock) {
             // A wipe (epoch) or a new transaction (generation) since the start:
@@ -4933,6 +5191,56 @@ class L1ShadowSyncService internal constructor(
                 }
             }
         }
+
+    /**
+     * Under [mutex], after the caller's stop. That stop only logs a
+     * `stopSpv` whose native teardown outlived its wait, and the teardown's
+     * last persist can write the old client's files back into an SPV dataDir
+     * deleted meanwhile; the next start, which waits such a teardown out
+     * ([startSpvFinishingTeardown]), would then open them. So the callers
+     * that delete stop the client again here until the SDK reports the
+     * teardown through, and delete only after that.
+     *
+     * Only a stop that returns is that report. One that fails for any other
+     * reason proves nothing about the client's writers — after a native
+     * panic the SDK answers every stop with `SpvProcessRestartRequired` for
+     * the rest of the process — so it is not retried and refuses the caller.
+     *
+     * @param rounds how many more stops to try, [spvTeardownRetryDelayMs]
+     *   apart, while the SDK reports the teardown still running.
+     * @return whether the caller may delete. False means no stop succeeded:
+     *   the caller must leave the SDK wallet and the dataDir alone.
+     */
+    private suspend fun confirmSpvTeardownForDestruction(what: String, rounds: Int): Boolean {
+        var round = 0
+        while (true) {
+            try {
+                source.stopSpv()
+                return true
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                if (!source.isSpvTeardownIncomplete(t)) {
+                    log.error(
+                        "{}: the SPV stop failed, so its teardown is unconfirmed — refusing to remove the " +
+                            "SDK wallet or the SPV dataDir underneath it; nothing was touched",
+                        what, t
+                    )
+                    return false
+                }
+            }
+            if (round >= rounds) {
+                log.error(
+                    "{}: the SPV teardown is still running after {} more stops — refusing to remove the " +
+                        "SDK wallet or the SPV dataDir underneath it; nothing was touched",
+                    what, round
+                )
+                return false
+            }
+            round++
+            log.warn("{}: the SPV teardown has not finished — waiting before stopping again (round {})", what, round)
+            delay(spvTeardownRetryDelayMs)
+        }
+    }
 
     /**
      * Under [mutex]. A bring-up that [stopInternal] cancelled but could not
@@ -5063,11 +5371,10 @@ class L1ShadowSyncService internal constructor(
                     if (!beginPaidHistoryInvalidation(walletIdHex, "shadow reset")) {
                         return false
                     }
+                    if (!forgetFirstSyncDone("shadow reset")) return false
                     runCatching { source.stopSpv() }
                         .onFailure { log.warn("shadow reset: SPV stop failed; continuing", it) }
-                    _progress.value = ShadowSyncProgress.IDLE
-                    sessionHeaderStart = 0L // the rescan is a new session's work
-                    sessionFilterStart = 0L
+                    clearPublishedProgress() // the rescan is a new session's work
                     // Pre-reset parity evidence must never count toward a cutover.
                     parityStreakRecorder.clear()
                     if (hard) {
@@ -5290,6 +5597,10 @@ class L1ShadowSyncService internal constructor(
                     if (!quiesceBringUpForDestruction("wallet re-creation", destructiveBringUpJoinMs)) {
                         return false
                     }
+                    // …and the same for an SPV teardown that outlived the stop.
+                    if (!confirmSpvTeardownForDestruction("wallet re-creation", spvTeardownRetryRounds)) {
+                        return false
+                    }
                     // The re-created wallet has the same id, so a paid-history
                     // marker would vouch for the empty store that replaces this
                     // one. Dropped first, and not recorded again until the
@@ -5299,6 +5610,7 @@ class L1ShadowSyncService internal constructor(
                         if (!beginPaidHistoryInvalidation(walletIdHex, "wallet re-creation")) {
                             return false
                         }
+                        if (!forgetFirstSyncDone("wallet re-creation")) return false
                         recreator.removeSdkWallet(walletIdHex)
                         deleteSpvDataDir()
                         runCatching { dashPayConfig.set(DashPayConfig.L1_SHADOW_LAST_RESET, nowMs()) }
@@ -5370,28 +5682,34 @@ class L1ShadowSyncService internal constructor(
      * dashj wallet, which the wipe removes separately). Never throws;
      * every step is failure-contained so one failure cannot abort the
      * rest (a partial clear is exactly the resurrection bug).
+     *
+     * @return false only when the SPV client's stop could not be confirmed
+     *   ([confirmSpvTeardownForDestruction]): the SDK wallet, the SPV
+     *   dataDir and the binder latch were then left in place, and the
+     *   caller must keep the wipe pending so a fresh process finishes it.
+     *   A cleanup that fails before reaching the stop still returns true.
      */
-    suspend fun clearForWalletWipe() {
+    suspend fun clearForWalletWipe(): Boolean {
         // Closed until the SDK wallet is gone, or a run started before the
         // stop() below could keep this wallet's txids after the discard.
         closeParityBreakdown()
-        try {
+        return try {
             clearForWalletWipeWithBreakdownClosed()
         } finally {
             reopenParityBreakdown()
         }
     }
 
-    private suspend fun clearForWalletWipeWithBreakdownClosed() {
+    private suspend fun clearForWalletWipeWithBreakdownClosed(): Boolean {
         // First and unconditionally: the stored parity breakdown carries this
         // wallet's txids and amounts, and must never reach the next wallet's
         // support report.
         discardParityBreakdown("the wallet wipe")
         val recreator = this.recreator ?: run {
             log.info("wallet-wipe SDK cleanup skipped: no recreator wired (test construction?)")
-            return
+            return true
         }
-        try {
+        return try {
             recoveryMutex.withLock {
                 val walletIdHex = runningWalletIdHex.value ?: source.boundWalletIdOrNull()
                 log.warn(
@@ -5417,6 +5735,16 @@ class L1ShadowSyncService internal constructor(
                     // returns is the process's problem, not a reason to delete
                     // underneath it.
                     quiesceBringUpForDestruction("wallet-wipe SDK cleanup", budgetMs = null)
+                    // An SPV teardown that outlived the stop gets a budget
+                    // instead: the SDK bounds one stop, not the teardown, and
+                    // the reset screen is waiting on this call. Unconfirmed,
+                    // nothing below runs and the caller keeps the wipe marker,
+                    // so the next launch finishes the wipe in a process whose
+                    // SPV client never started.
+                    val wipeWhat = "wallet-wipe SDK cleanup"
+                    if (!confirmSpvTeardownForDestruction(wipeWhat, spvTeardownWipeRetryRounds)) {
+                        return false
+                    }
                     if (walletIdHex != null) {
                         runCatching { recreator.removeSdkWallet(walletIdHex) }
                             .onFailure { log.warn("wipe cleanup: removeSdkWallet failed; continuing", it) }
@@ -5430,6 +5758,7 @@ class L1ShadowSyncService internal constructor(
                     "wallet-wipe SDK cleanup complete for wallet {}: the next wallet binds fresh",
                     walletIdHex?.take(8) ?: "none"
                 )
+                true
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
@@ -5439,6 +5768,12 @@ class L1ShadowSyncService internal constructor(
                     "identity could linger until then",
                 t
             )
+            // Not a reason to keep the wipe pending, as before: this is
+            // thrown ahead of the stop (every later step contains its own
+            // failure), typically by an SDK that cannot load its database,
+            // and a relaunch would fail the same way with no wallet to
+            // create or restore into.
+            true
         }
     }
 
@@ -5630,6 +5965,22 @@ class L1ShadowSyncService internal constructor(
 
         /** How long a stop waits for a cancelled DashPay bring-up to actually end before moving on. */
         internal const val BRING_UP_STOP_JOIN_MS = 5_000L
+
+        /**
+         * See [startSpvFinishingTeardown]. Each round is one `stopSpv`, which
+         * the SDK bounds itself (15 s observed), plus the delay; the teardown
+         * in the field report took 68 s.
+         */
+        internal const val SPV_TEARDOWN_RETRY_ROUNDS = 4
+        internal const val SPV_TEARDOWN_RETRY_DELAY_MS = 5_000L
+
+        /**
+         * The wallet wipe's budget for the same wait. Longer than a start's,
+         * because the wipe is the user's one request to erase and the next
+         * chance is the next launch; bounded, because the reset screen waits
+         * on it and a teardown that never ends must not hold it for ever.
+         */
+        internal const val SPV_TEARDOWN_WIPE_RETRY_ROUNDS = 12
 
         /**
          * How long a refusable destructive step waits for that bring-up to
