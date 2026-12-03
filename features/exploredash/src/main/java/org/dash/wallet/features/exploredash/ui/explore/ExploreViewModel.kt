@@ -364,7 +364,7 @@ class ExploreViewModel @Inject constructor(
         ) { filters, _, _, _ -> filters }
             .flatMapLatest { filters ->
                 _filterMode
-                    .filter { screenState.value == ScreenState.SearchResults }
+                    .flatMapLatest { mode -> onceResultsAreShown().map { mode } }
                     .flatMapLatest { mode ->
                         clearSearchResults()
                         _searchBounds
@@ -387,11 +387,13 @@ class ExploreViewModel @Inject constructor(
             catalogGeneration
         ) { mode, filters, bounds, _, _ ->
             Triple(mode, filters, bounds)
-        }.filter { (_, _, _) ->
-            screenState.value == ScreenState.SearchResults
         }.flatMapLatest { (mode, filters, bounds) ->
-            getBoundedFlow(filters, mode, bounds)
+            onceResultsAreShown().flatMapLatest { getBoundedFlow(filters, mode, bounds) }
         }
+
+    // A change made while details are open is applied when the results are shown again, not dropped
+    private fun onceResultsAreShown(): Flow<ScreenState> =
+        _screenState.asFlow().filter { it == ScreenState.SearchResults }.take(1)
 
     fun init(exploreTopic: ExploreTopic) {
         if (this.exploreTopic != exploreTopic) {
