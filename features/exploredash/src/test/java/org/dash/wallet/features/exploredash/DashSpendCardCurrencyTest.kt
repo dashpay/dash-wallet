@@ -219,6 +219,9 @@ class DashSpendCardCurrencyTest {
     private var sendableBalance: Dash? = null
     private var isSendableBalanceKnown = true
 
+    // set: the sendable balance can change while a test runs
+    private var liveSendableBalance: MutableStateFlow<Dash?>? = null
+
     private fun viewModel(): DashSpendViewModel {
         val config = mock<CTXSpendConfig> {
             on { observeSecureData(any()) } doReturn emptyFlow()
@@ -261,8 +264,10 @@ class DashSpendCardCurrencyTest {
         return DashSpendViewModel(
             mock<WalletDataProvider> {
                 on { observeTotalBalance() } doReturn flowOf(walletBalance)
-                on { observeMaxSendableBalance() } doReturn
-                    flowOf(if (isSendableBalanceKnown) sendableBalance ?: walletBalance else null)
+                on { observeMaxSendableBalance() } doReturn (
+                    liveSendableBalance
+                        ?: flowOf(if (isSendableBalanceKnown) sendableBalance ?: walletBalance else null)
+                    )
             },
             exchangeRates,
             mock<Configuration>(),
@@ -680,6 +685,33 @@ class DashSpendCardCurrencyTest {
         assertFalse(viewModel.exceedsBalance())
         val refusal = assertThrows(CTXSpendException::class.java) { runBlocking { viewModel.buy() } }
 
+        assertEquals(R.string.insufficient_money_msg, refusal.resourceString?.resourceId)
+        verifyBlocking(api, never()) { purchaseGiftCard(any()) }
+    }
+
+    @Test
+    fun aBalanceDropDuringTheLastLookup_isRefusedBeforeTheOrder() = runBlocking {
+        ctxSells("USD", listOf("5", "500"))
+        setRate("USD", "50")
+        walletBalance = Dash.COIN
+        val sendable = MutableStateFlow<Dash?>(Dash.COIN)
+        liveSendableBalance = sendable
+        val viewModel = viewModel()
+        viewModel.openCtxMerchant()
+        viewModel.enter("25.00")
+        var lookups = 0
+        duringProviderLookup = {
+            lookups++
+            // the first lookup precedes the first check; the second follows it
+            if (lookups == 2) {
+                sendable.value = Dash.valueOf(1_000L)
+                Thread.sleep(200)
+            }
+        }
+
+        val refusal = assertThrows(CTXSpendException::class.java) { runBlocking { viewModel.buy() } }
+
+        assertEquals(2, lookups)
         assertEquals(R.string.insufficient_money_msg, refusal.resourceString?.resourceId)
         verifyBlocking(api, never()) { purchaseGiftCard(any()) }
     }
