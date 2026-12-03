@@ -57,7 +57,8 @@ class ImgurService @Inject constructor(
                     val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
                     val jsonAdapter = moshi.adapter(ImgurUploadResponse::class.java)
                     val imgurUploadResponse = jsonAdapter.fromJson(responseBody.string())
-                    log.info("imgur: response: $imgurUploadResponse")
+                    // Not the response itself: its data carries the delete hash, which deletes the avatar.
+                    log.info("imgur: response success={}", imgurUploadResponse?.success)
                     if (imgurUploadResponse?.success == true && imgurUploadResponse.data != null) {
                         config.imgurDeleteHash = imgurUploadResponse.data.deletehash
                         val avatarUrl = imgurUploadResponse.data.link
