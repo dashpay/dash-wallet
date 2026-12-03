@@ -123,6 +123,11 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
         setupCountryFilter()
 
         binding.applyButton.setOnClickListener {
+            // A restored pick cannot be checked against the catalog yet: stay open rather than
+            // close having silently skipped it
+            if (pickedCountry != null && !viewModel.isCountryReadSettled) {
+                return@setOnClickListener
+            }
             applyFilters()
             dismiss()
         }

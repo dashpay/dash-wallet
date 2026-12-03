@@ -54,7 +54,9 @@ import org.dash.wallet.features.exploredash.ui.explore.FilterMode
 import org.dash.wallet.features.exploredash.ui.explore.ScreenState
 import org.dash.wallet.features.exploredash.utils.ExploreConfig
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestRule
@@ -1202,6 +1204,31 @@ class ExploreViewModelTest {
         on { getSyncProgressFlow() } doReturn progress
         on { getCatalogGeneration() } doReturn catalogGeneration
         on { hasObservedLastError() } doReturn flow { emit(false) }
+    }
+
+    @Test
+    fun countryRead_isNotSettledUntilTheFirstReadEnds() {
+        runBlocking {
+            val read = kotlinx.coroutines.CompletableDeferred<List<String>>()
+            val dataSource = mock<ExploreDataSource> {
+                onBlocking { getMerchantCountries() } doSuspendableAnswer { read.await() }
+            }
+            val viewModel = ExploreViewModel(
+                dataSource,
+                mock<UserLocationStateInt>(),
+                syncStatusOf(MutableStateFlow(Resource.success(100.0))),
+                networkState,
+                configWithChosenCountry("GB"),
+                mock<AnalyticsService>()
+            ).also { it.init(ExploreTopic.Merchants) }
+            kotlinx.coroutines.delay(100)
+            assertFalse(viewModel.isCountryReadSettled)
+
+            read.complete(listOf("US", "GB"))
+            kotlinx.coroutines.delay(100)
+
+            assertTrue(viewModel.isCountryReadSettled)
+        }
     }
 
     @Test
