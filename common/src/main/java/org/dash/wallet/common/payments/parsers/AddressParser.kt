@@ -50,7 +50,6 @@ open class AddressParser(pattern: String, val params: AddressNetwork?, private v
 
         for (match in matches) {
             val addressCandidate = match.value
-            println("candidate ${match.value}")
 
             try {
                 verifyAddress(addressCandidate)
@@ -58,8 +57,7 @@ open class AddressParser(pattern: String, val params: AddressNetwork?, private v
                 val endIndex = match.range.last + 1
                 validRanges.add(startIndex..endIndex)
             } catch (e: Exception) {
-                // Invalid address, skipping
-                println(e)
+                // Invalid address, skipping. Not printed: a candidate can be part of a key.
             }
         }
 

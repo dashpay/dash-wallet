@@ -43,7 +43,7 @@ open class TronPaymentIntentParser(
                 val address = input.substring(uriPrefix.length + 1)
                 return@withContext createPaymentIntent(address)
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got invalid uri of {} chars: {}", input.length, ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(R.string.error, listOf(input))
@@ -53,16 +53,16 @@ open class TronPaymentIntentParser(
             try {
                 return@withContext createPaymentIntent(input)
             } catch (ex: AddressFormatException) {
-                log.info("got invalid address", ex)
+                log.info("got invalid address: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(R.string.error, listOf())
                 )
             }
         }
-        log.info("cannot classify as TRON address: '{}'", input)
+        log.info("cannot classify as TRON address: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(R.string.error, listOf(input))
         )
     }

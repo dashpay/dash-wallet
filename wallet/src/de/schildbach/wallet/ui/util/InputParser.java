@@ -63,6 +63,7 @@ import java.util.regex.Pattern;
 
 
 import de.schildbach.wallet.Constants;
+import de.schildbach.wallet.data.InvitationLinkData;
 import static org.dash.wallet.common.util.Constants.DASH_SCHEME;
 import static org.dash.wallet.common.util.Constants.ANYPAY_SCHEME;
 import org.dash.wallet.common.util.AddressUtil;
@@ -124,7 +125,7 @@ public abstract class InputParser {
                     handlePaymentIntent(PaymentIntent.fromPaymentUri(bitcoinUri));
                 } catch (final PaymentURI.ParseException x) {
                     if (!tryFindAnyMatch(input)) {
-                        log.info("got invalid bitcoin uri: '" + input + "'", x);
+                        log.info("got invalid bitcoin uri of {} chars: {}", input.length(), x.getClass().getSimpleName());
                         error(x, R.string.input_parser_invalid_bitcoin_uri, input);
                     }
                 }
@@ -134,7 +135,7 @@ public abstract class InputParser {
 
                     handlePaymentIntent(PaymentIntent.fromAddress(address.toBase58(), null));
                 } catch (final AddressFormatException x) {
-                    log.info("got invalid address", x);
+                    log.info("got invalid address: {}", x.getClass().getSimpleName());
 
                     error(x, R.string.input_parser_invalid_address);
                 }
@@ -142,7 +143,7 @@ public abstract class InputParser {
                 try {
                     handlePaymentIntent(PaymentIntent.fromUserId(input));
                 } catch (final AddressFormatException x) {
-                    log.info("got invalid dash identity", x);
+                    log.info("got invalid dash identity: {}", x.getClass().getSimpleName());
 
                     error(x, R.string.input_parser_invalid_address);
                 }
@@ -154,7 +155,7 @@ public abstract class InputParser {
 
                     handlePrivateKey(key);
                 } catch (final AddressFormatException x) {
-                    log.info("got invalid address", x);
+                    log.info("got invalid address: {}", x.getClass().getSimpleName());
 
                     error(x, R.string.input_parser_invalid_address);
                 }
@@ -165,7 +166,7 @@ public abstract class InputParser {
 
                     handlePrivateKey(key);
                 } catch (final AddressFormatException x) {
-                    log.info("got invalid address", x);
+                    log.info("got invalid address: {}", x.getClass().getSimpleName());
 
                     error(x, R.string.input_parser_invalid_address);
                 }
@@ -202,7 +203,7 @@ public abstract class InputParser {
 
                     handlePaymentIntent(intent);
                 } catch (final AddressFormatException x) {
-                    log.info("got invalid address", x);
+                    log.info("got invalid address: {}", x.getClass().getSimpleName());
                     error(x, R.string.input_parser_invalid_address);
                 }
 
@@ -332,7 +333,7 @@ public abstract class InputParser {
             try {
                 walletUri = WalletUri.parse(input);
             } catch (PaymentURI.ParseException x) {
-                log.info("got invalid dashwallet uri: '" + input + "'", x);
+                log.info("got invalid dashwallet uri {}: {}", InvitationLinkData.describeForLog(input), x.getClass().getSimpleName());
 
                 error(x, R.string.input_parser_invalid_bitcoin_uri, input);
                 return;
@@ -344,7 +345,7 @@ public abstract class InputParser {
                     bitcoinUri = walletUri.toBitcoinUri();
                     handlePaymentIntent(PaymentIntent.fromPaymentUri(bitcoinUri), walletUri.forceInstantSend());
                 } catch (PaymentURI.ParseException x) {
-                    log.info("got invalid dashwallet uri: '" + input + "'", x);
+                    log.info("got invalid dashwallet uri {}: {}", InvitationLinkData.describeForLog(input), x.getClass().getSimpleName());
 
                     error(x, R.string.input_parser_invalid_bitcoin_uri, input);
                 }
@@ -462,7 +463,8 @@ public abstract class InputParser {
     protected abstract void error(Exception x, int messageResId, Object... messageArgs);
 
     protected void cannotClassify(final String input) {
-        log.info("cannot classify: '{}'", input);
+        // Never the input: an unrecognised scan or paste can be an invite link or a private key.
+        log.info("cannot classify input ({} chars)", input != null ? input.length() : 0);
 
         error(null, R.string.input_parser_cannot_classify, input);
     }
