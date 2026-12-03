@@ -380,6 +380,6 @@ data class InvitationLinkData(
 
     /** Never prints [link]: its query carries the key that spends the invite (see [describeForLog]). */
     override fun toString(): String =
-        "InvitationLinkData(link=${describeForLog(link)}, shielded=$isShielded, isValid=$isValid, " +
-            "validationState=$validationState, validationTimestamp=$validationTimestamp)"
+        "InvitationLinkData(link=${describeForLog(link)}, shielded=${if (link.isHierarchical) isShielded else "n/a"}, " +
+            "isValid=$isValid, validationState=$validationState, validationTimestamp=$validationTimestamp)"
 }

@@ -92,7 +92,7 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
 
                 return@withContext PaymentIntent.fromPaymentUri(paymentUri)
             } catch (ex: PaymentURI.ParseException) {
-                log.info("got invalid bitcoin uri: '$inputStr'", ex)
+                log.info("got invalid bitcoin uri of {} chars: {}", inputStr.length, ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(
@@ -106,7 +106,7 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
                 AddressUtils.verify(params!!, inputStr)
                 return@withContext PaymentIntent.fromAddress(inputStr, null)
             } catch (ex: AddressFormatException) {
-                log.info("got invalid address", ex)
+                log.info("got invalid address: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(

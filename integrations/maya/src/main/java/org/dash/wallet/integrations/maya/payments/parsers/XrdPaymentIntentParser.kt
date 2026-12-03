@@ -40,11 +40,11 @@ class XrdPaymentIntentParser : MayaPaymentIntentParser("XRD", "radix", "XRD.XRD"
                 // the swap memo; bech32 may be scanned all-caps, lowercase is canonical.
                 val address = input.substring(uriPrefix.length + 1)
                 if (!addressParser.exactMatch(address)) {
-                    throw AddressFormatException("not a valid XRD address: $address")
+                    throw AddressFormatException("not a valid XRD address")
                 }
                 return@withContext createPaymentIntent(address.lowercase())
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got invalid uri of {} chars: {}", input.length, ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(R.string.error, listOf(input))

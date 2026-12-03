@@ -255,4 +255,14 @@ class InvitationLinkDataTest {
         assertEquals("https://dashpay.onelink.me", InvitationLinkData.describeForLog(short))
         assertEquals("null", InvitationLinkData.describeForLog(null))
     }
+
+    @Test
+    fun `toString of an opaque stored link does not throw`() {
+        val data = InvitationLinkData("dashpay:opaque-osk-value".toUri())
+
+        val text = data.toString()
+
+        assertTrue(text, text.contains("shielded=n/a"))
+        assertFalse(text, text.contains("opaque-osk-value"))
+    }
 }

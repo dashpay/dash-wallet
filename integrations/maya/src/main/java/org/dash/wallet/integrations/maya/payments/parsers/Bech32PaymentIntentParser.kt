@@ -44,7 +44,7 @@ open class Bech32PaymentIntentParser(
                 val address = validate(input.substring(uriPrefix.length + 1))
                 return@withContext createPaymentIntent(address)
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got invalid uri of {} chars: {}", input.length, ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(
@@ -58,7 +58,7 @@ open class Bech32PaymentIntentParser(
                 val address = validate(input.substring(currency.length + 1))
                 return@withContext createPaymentIntent(address)
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got invalid uri of {} chars: {}", input.length, ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(
@@ -71,7 +71,7 @@ open class Bech32PaymentIntentParser(
             try {
                 return@withContext createPaymentIntent(input.lowercase())
             } catch (ex: Exception) {
-                log.info("got invalid address", ex)
+                log.info("got invalid address: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(
@@ -100,7 +100,7 @@ open class Bech32PaymentIntentParser(
      */
     private fun validate(address: String): String {
         if (!addressParser.exactMatch(address)) {
-            throw AddressFormatException("not a valid $currency address: $address")
+            throw AddressFormatException("not a valid $currency address")
         }
         return address.lowercase()
     }

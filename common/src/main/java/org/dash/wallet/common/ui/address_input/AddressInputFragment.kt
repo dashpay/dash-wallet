@@ -206,7 +206,8 @@ abstract class AddressInputFragment : Fragment(R.layout.fragment_address_input) 
                 binding.inputWrapper.isErrorEnabled = false
                 binding.errorText.isVisible = false
             } catch (ex: Exception) {
-                log.error("problem processing input of {} chars", input.length, ex)
+                // Not the exception: its message or cause can carry the input.
+                log.error("problem processing input of {} chars: {}", input.length, ex.javaClass.simpleName)
                 // Reset to the address-format error: continueAction() (a subclass) may have replaced
                 // errorText with a swap-specific message on a previous, valid-format attempt, so an
                 // unparseable address must restore the correct "not a valid address" copy.

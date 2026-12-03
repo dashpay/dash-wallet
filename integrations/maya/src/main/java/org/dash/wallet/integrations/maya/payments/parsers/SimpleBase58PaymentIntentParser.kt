@@ -47,7 +47,7 @@ open class SimpleBase58PaymentIntentParser(
                 val address = input.substring(uriPrefix.length + 1)
                 return@withContext createPaymentIntent(address)
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got invalid uri of {} chars: {}", input.length, ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(R.string.error, listOf(input))
@@ -57,7 +57,7 @@ open class SimpleBase58PaymentIntentParser(
             try {
                 return@withContext createPaymentIntent(input)
             } catch (ex: AddressFormatException) {
-                log.info("got invalid address", ex)
+                log.info("got invalid address: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(R.string.error, listOf())
