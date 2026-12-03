@@ -37,12 +37,13 @@ object CredentialRedactor {
      * JSON, form and query keys whose value is a credential. Matched ignoring
      * case. `code` is the OAuth authorization code (`code=` in a form or query)
      * and CTX's email login code (a JSON string); a numeric JSON `code`, such
-     * as a status, is not a string value and stays readable.
+     * as a status, is not a string value and stays readable. `deletehash` is
+     * Imgur's credential for deleting the uploaded avatar.
      */
     private val SECRET_KEYS = listOf(
         "access_token", "accessToken", "refresh_token", "refreshToken", "id_token", "idToken", "token",
         "client_secret", "clientSecret", "password", "generatedPassword", "otp", "code", "api_key", "apiKey",
-        "x-api-key", "authorization"
+        "x-api-key", "authorization", "deletehash"
     )
 
     /** Headers that carry a credential. [HttpLoggingInterceptor.redactHeader] takes each of them. */
@@ -72,7 +73,7 @@ object CredentialRedactor {
 
     /** Cheap first pass: most log lines name none of these and skip the patterns. */
     private val mayContainSecret = Regex(
-        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code",
+        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash",
         RegexOption.IGNORE_CASE
     )
 

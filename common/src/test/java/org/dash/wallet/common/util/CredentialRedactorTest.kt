@@ -81,6 +81,15 @@ class CredentialRedactorTest {
     }
 
     @Test
+    fun imgurDeleteHash_isMasked_asJsonAndInADataClassString() {
+        assertEquals("{\"deletehash\":\"$MASK\"}", redact("{\"deletehash\":\"dh1\"}"))
+        assertEquals(
+            "imgur: response: ImgurImg(id=i1, deletehash=$MASK, link=https://i.imgur.com/i1.png)",
+            redact("imgur: response: ImgurImg(id=i1, deletehash=dh1, link=https://i.imgur.com/i1.png)")
+        )
+    }
+
+    @Test
     fun credentialHeaders_areMasked() {
         assertEquals("Authorization: $MASK", redact("Authorization: Bearer abc.def"))
         assertEquals("OTP-Token: $MASK", redact("OTP-Token: 123456"))
