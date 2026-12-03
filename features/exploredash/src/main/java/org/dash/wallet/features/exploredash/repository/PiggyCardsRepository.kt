@@ -68,7 +68,7 @@ class PiggyCardsRepository @Inject constructor(
         private const val DASH_DASH_KEY = "DASH.DASH"
     }
     private val giftCardMap = hashMapOf<String, List<Giftcard>>()
-    private val latestMerchantRequest = hashMapOf<String, Long>()
+    private val storedMerchantRequest = hashMapOf<String, Long>()
     private var merchantRequests = 0L
     private val exchangeRateMap = hashMapOf<String, ExchangeRateResult>()
 
@@ -156,7 +156,7 @@ class PiggyCardsRepository @Inject constructor(
     }
 
     override suspend fun getMerchant(merchantId: String): UpdatedMerchantDetails? {
-        val ticket = startMerchantRequest(merchantId)
+        val ticket = startMerchantRequest()
         val brandList = api.getBrands(DEFAULT_COUNTRY)
         val brandWithMerchantId = brandList.find { it.id == merchantId }
         brandWithMerchantId?.let { it ->
@@ -250,7 +250,7 @@ class PiggyCardsRepository @Inject constructor(
     }
 
     suspend fun getMerchant(merchantId: String, type: DenominationType): UpdatedMerchantDetails? {
-        val ticket = startMerchantRequest(merchantId)
+        val ticket = startMerchantRequest()
         val brandList = api.getBrands(DEFAULT_COUNTRY)
         val brandWithMerchantId = brandList.find { it.id == merchantId }
         brandWithMerchantId?.let { it ->
@@ -343,16 +343,16 @@ class PiggyCardsRepository @Inject constructor(
     }
 
     @Synchronized
-    private fun startMerchantRequest(merchantId: String): Long {
+    private fun startMerchantRequest(): Long {
         merchantRequests++
-        latestMerchantRequest[merchantId] = merchantRequests
         return merchantRequests
     }
 
-    /** A reply that a newer request for the merchant has overtaken must not replace its products. */
+    /** A reply never replaces products stored from a newer request for the merchant. */
     @Synchronized
     private fun storeGiftCards(merchantId: String, giftCards: List<Giftcard>, ticket: Long) {
-        if (latestMerchantRequest[merchantId] == ticket) {
+        if (ticket > (storedMerchantRequest[merchantId] ?: 0L)) {
+            storedMerchantRequest[merchantId] = ticket
             giftCardMap[merchantId] = giftCards
         }
     }
