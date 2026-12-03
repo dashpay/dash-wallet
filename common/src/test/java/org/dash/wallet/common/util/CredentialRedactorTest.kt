@@ -1,0 +1,141 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package org.dash.wallet.common.util
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.logging.HttpLoggingInterceptor
+import org.dash.wallet.common.util.CredentialRedactor.MASK
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CredentialRedactorTest {
+    private fun redact(text: String) = CredentialRedactor.redact(text)
+
+    @Test
+    fun jsonTokens_areMasked_forEveryServicesSpelling() {
+        // CTX refresh, Coinbase OAuth, PiggyCards login.
+        assertEquals(
+            "{\"accessToken\":\"$MASK\",\"refreshToken\":\"$MASK\"}",
+            redact("{\"accessToken\":\"eyJhbGciOi.abc\",\"refreshToken\":\"r-123\"}")
+        )
+        assertEquals(
+            "{\"access_token\":\"$MASK\", \"token_type\":\"Bearer\", \"refresh_token\":\"$MASK\"}",
+            redact("{\"access_token\":\"a1\", \"token_type\":\"Bearer\", \"refresh_token\" : \"r1\"}")
+        )
+        assertEquals(
+            "{\"email\":\"a@b.c\",\"password\":\"$MASK\"}",
+            redact("{\"email\":\"a@b.c\",\"password\":\"hunter2\"}")
+        )
+    }
+
+    @Test
+    fun jsonValue_withEscapedQuotes_isMaskedWhole() {
+        assertEquals("{\"password\":\"$MASK\",\"x\":1}", redact("{\"password\":\"a\\\"b\",\"x\":1}"))
+    }
+
+    @Test
+    fun oneTimeCodes_andClientSecrets_areMasked() {
+        assertEquals("{\"otp\":\"$MASK\"}", redact("{\"otp\":\"123456\"}"))
+        assertEquals("{\"generatedPassword\":\"$MASK\"}", redact("{\"generatedPassword\":\"gp\"}"))
+        assertEquals(
+            "grant_type=refresh_token&refresh_token=$MASK&client_secret=$MASK",
+            redact("grant_type=refresh_token&refresh_token=r1&client_secret=s1")
+        )
+    }
+
+    @Test
+    fun oauthCode_isMasked_inFormAndQuery_butNotAsAJsonKey() {
+        assertEquals("code=$MASK&grant_type=authorization_code", redact("code=c1&grant_type=authorization_code"))
+        assertEquals("--> GET https://x.test/cb?code=$MASK&state=9", redact("--> GET https://x.test/cb?code=c1&state=9"))
+        // A currency or error code is not a credential.
+        val currency = "{\"code\":\"UMA\",\"name\":\"UMA\"}"
+        assertEquals(currency, redact(currency))
+    }
+
+    @Test
+    fun credentialHeaders_areMasked() {
+        assertEquals("Authorization: $MASK", redact("Authorization: Bearer abc.def"))
+        assertEquals("OTP-Token: $MASK", redact("OTP-Token: 123456"))
+        assertEquals("x-api-key: $MASK", redact("x-api-key: k-1"))
+        assertEquals(
+            "12-03 10:00:00.000 I/UpholdClient( 123): Cookie: $MASK",
+            redact("12-03 10:00:00.000 I/UpholdClient( 123): Cookie: session=s1")
+        )
+    }
+
+    @Test
+    fun bearerValue_isMasked_anywhere() {
+        assertEquals("retrying with Bearer $MASK now", redact("retrying with Bearer abc-123_x now"))
+    }
+
+    @Test
+    fun textWithoutCredentials_isUnchanged() {
+        val lines = listOf(
+            "--> POST https://api.ctx.com/api/gift-cards (120-byte body)",
+            "{\"tokens\":[{\"symbol\":\"DASH\"}],\"token_type\":\"Bearer\"}",
+            "SDK balance 12345 duffs, source=sdk",
+            ""
+        )
+        lines.forEach { assertEquals(it, redact(it)) }
+    }
+
+    @Test
+    fun httpLoggingInterceptor_masksBodiesAndHeaders_beforeTheSinkSeesThem() {
+        val logged = mutableListOf<String>()
+        val client = OkHttpClient.Builder()
+            .addInterceptor(CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY) { logged += it })
+            .addInterceptor { chain ->
+                // Stands in for the server: answers a refresh with new tokens.
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Set-Cookie", "sid=s1")
+                    .body(
+                        "{\"accessToken\":\"new-a\",\"refreshToken\":\"new-r\"}"
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }
+            .build()
+
+        client.newCall(
+            Request.Builder()
+                .url("https://api.example.test/refresh-token")
+                .header("Authorization", "Bearer old-a")
+                .header("x-api-key", "k-1")
+                .post("{\"refreshToken\":\"old-r\"}".toRequestBody("application/json".toMediaType()))
+                .build()
+        ).execute().use { it.body?.string() }
+
+        val text = logged.joinToString("\n")
+        listOf("old-a", "old-r", "new-a", "new-r", "k-1", "sid=s1").forEach {
+            assertFalse("$it reached the log:\n$text", text.contains(it))
+        }
+        assertTrue(text, text.contains("/refresh-token"))
+    }
+}

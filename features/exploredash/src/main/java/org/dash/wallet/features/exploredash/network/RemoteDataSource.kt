@@ -22,6 +22,7 @@ import okhttp3.logging.HttpLoggingInterceptor
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.money.DashNetworks
+import org.dash.wallet.common.util.CredentialRedactor
 import org.dash.wallet.features.exploredash.network.authenticator.TokenAuthenticator
 import org.dash.wallet.features.exploredash.network.interceptor.ErrorHandlingInterceptor
 import org.dash.wallet.features.exploredash.network.interceptor.HeadersInterceptor
@@ -86,9 +87,9 @@ class RemoteDataSource @Inject constructor(
             .also { client ->
                 authenticator?.let { client.authenticator(it) }
                 //                if (BuildConfig.DEBUG) { TODO
-                val logging = HttpLoggingInterceptor { message -> log.info(message) }
-                logging.redactHeader("Authorization")
-                logging.level = HttpLoggingInterceptor.Level.BODY
+                val logging = CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY) { message ->
+                    log.info(message)
+                }
                 client.addInterceptor(logging)
                 //                }
             }
