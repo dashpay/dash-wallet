@@ -3958,6 +3958,16 @@ class CutoverUiDataService internal constructor(
         }
 
     /**
+     * What one payment can draw on, for a check made before something is ordered. Unlike
+     * [overlayMaxSendableBalance] it never substitutes the wallet-wide total: after the
+     * cutover an unavailable account figure is null, so the caller can refuse.
+     */
+    fun overlayPaymentSendableBalance(dashjBalance: Flow<Coin>): Flow<Coin?> =
+        combine(_sdkMaxSendable, cutoverUiActive(), dashjBalance) { maxSendable, sdkOwnsFunds, dashj ->
+            maxSendable ?: if (sdkOwnsFunds) null else dashj
+        }
+
+    /**
      * The UI cutover gate: persisted [DashPayConfig.CUTOVER_STATE] mapped
      * through the SAME predicate as [SdkL1SendService.cutoverCommitted]
      * (`!dashjEngineMayStart`), observed reactively. Fails closed (dashj)
