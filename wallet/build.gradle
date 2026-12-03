@@ -803,6 +803,19 @@ configurations.configureEach { conf ->
 
 apply from: file("../gradle/google-services.gradle")
 
+// org.json:json (from dashj-core) duplicates the framework's org.json, and the
+// framework copy always wins at runtime. Under R8 optimization the duplicate is
+// harmful: R8 compiles against it (JSONException extends RuntimeException there,
+// Exception in the framework; members get renamed), and the code it emits fails
+// on the device (NoSuchMethodError / VerifyError in Firebase at launch). Keep it
+// out of the release APK so R8 sees the framework's org.json. Unit tests, which
+// have no framework copy, keep the jar.
+configurations.configureEach { conf ->
+    if (conf.name.endsWith('ReleaseRuntimeClasspath')) {
+        conf.exclude group: 'org.json', module: 'json'
+    }
+}
+
 // Generate a SHA-256 checksum file next to each assembled APK.
 // For every APK output, a "<apk-name>.sha256" file is written in the same folder,
 // in sha256sum format ("<hex>  <apk-name>"), so it can be verified with:
