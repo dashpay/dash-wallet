@@ -613,6 +613,21 @@ class DashSpendCardCurrencyTest {
     }
 
     @Test
+    fun continueRefusesWhatConfirmWouldRefuse() = runBlocking {
+        ctxSells("USD", listOf("5", "500"))
+        setRate("USD", "25")
+        // 25 USD is 1 DASH, paid as 0.95 DASH after the 5% discount. With 20 fees (0.0002 DASH)
+        // kept back, this balance leaves 0.949995 DASH: 500 duffs short of the payment.
+        walletBalance = Dash.valueOf(95_019_500L)
+        val viewModel = viewModel()
+        viewModel.openCtxMerchant()
+
+        viewModel.enter("25")
+
+        assertTrue(viewModel.exceedsBalance())
+    }
+
+    @Test
     fun usdMerchant_behavesAsBefore() = runBlocking {
         ctxSells("USD", listOf("5", "500"))
         setRate("USD", "25")
@@ -1688,7 +1703,7 @@ class DashSpendCardCurrencyTest {
         viewModel.declinePriceChange()
 
         assertEquals(GiftCardSubmissionState.IDLE, viewModel.submissionState.value)
-        verifyBlocking(giftCardDao, never()) { insertGiftCard(any()) }
+        verifyBlocking(giftCardDao, never()) { insertGiftCards(any()) }
         assertPaid(0)
     }
 

@@ -316,11 +316,13 @@ class DashSpendViewModel @Inject constructor(
     private val _reportedBalance = MutableStateFlow<Dash?>(null)
     val reportedBalance: StateFlow<Dash?> = _reportedBalance.asStateFlow()
 
+    // the same spendable amount Confirm judges against, as the face value it pays for
     val balanceWithDiscount: Dash?
-        get() = _balance.value?.let { balance ->
+        get() = _reportedBalance.value?.let { balance ->
             _giftCardMerchant.value?.let { merchant ->
                 val d = merchant.savingsFraction
-                Dash.valueOf((balance.duffs / (1.0 - d)).toLong()).minus(Constants.DEFAULT_TX_FEE.multiply(20))
+                val spendable = balance.minus(Constants.DEFAULT_TX_FEE.multiply(20))
+                Dash.valueOf((spendable.duffs / (1.0 - d)).toLong())
             }
         }
 
