@@ -1307,6 +1307,24 @@ class DashSpendCardCurrencyTest {
     }
 
     @Test
+    fun piggyCardsRefreshThatEndsAfterANewerOne_isNotApplied() = runBlocking {
+        val details = UpdatedMerchantDetails("piggycards-source", listOf(10.0, 20.0), "fixed")
+        piggyCards.stub {
+            onBlocking { getMerchant(any()) } doReturn details
+            onBlocking { getMerchant(any(), any()) } doReturn details
+        }
+        val viewModel = viewModel()
+        viewModel.selectedProvider = GiftCardProviderType.PiggyCards
+        viewModel.setGiftCardMerchant(merchant())
+
+        val older = viewModel.refreshMerchantDetails(merchant())!!
+        val newer = viewModel.refreshMerchantDetails(merchant())!!
+
+        assertFalse(viewModel.applyMerchantRefresh(older))
+        assertTrue(viewModel.applyMerchantRefresh(newer))
+    }
+
+    @Test
     fun screenRebuiltWithTheCatalogueRow_keepsTheConfirmedDetailsWhenTheRefreshFails() = runBlocking {
         ctxSells("GBP", listOf("10", "20", "50"), denominationsType = "fixed")
         setRate("GBP", "20")

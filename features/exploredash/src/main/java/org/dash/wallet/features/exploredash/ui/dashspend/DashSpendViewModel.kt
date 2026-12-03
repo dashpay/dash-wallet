@@ -226,7 +226,8 @@ data class PaidOrder(val txId: String, val isMultipleCards: Boolean)
 class MerchantRefresh internal constructor(
     val merchant: Merchant,
     internal val load: Int?,
-    internal val provider: GiftCardProviderType?
+    internal val provider: GiftCardProviderType?,
+    internal val generation: Int
 )
 
 /** The Dash rate for the card currency. A lookup that found nothing is not the same as one still running. */
@@ -364,6 +365,7 @@ class DashSpendViewModel @Inject constructor(
 
     private fun Merchant.sellsWholeAmountsOnly() = denominationsType == DenominationType.MinMaxMajor.value
     private var currencyLoad = 0
+    private var merchantRefreshes = 0
 
     @Volatile
     private var isNothingOffered = false
@@ -1210,12 +1212,14 @@ class DashSpendViewModel @Inject constructor(
     suspend fun refreshMerchantDetails(merchant: Merchant): MerchantRefresh? {
         val provider = selectedProvider
         val load = if (provider == GiftCardProviderType.CTX) beginCurrencyLoad(merchant.merchantId) else null
-        return loadMerchantDetails(merchant, provider, load)?.let { MerchantRefresh(it, load, provider) }
+        val generation = beginMerchantRefresh()
+        return loadMerchantDetails(merchant, provider, load)?.let { MerchantRefresh(it, load, provider, generation) }
     }
 
     /** Applies [refresh] unless a newer load, another merchant or another provider has taken over since. */
     fun applyMerchantRefresh(refresh: MerchantRefresh): Boolean {
         val isCurrent = refresh.provider == selectedProvider && isCurrentLoad(refresh.load) &&
+            isLatestMerchantRefresh(refresh.generation) &&
             _giftCardMerchant.value?.merchantId == refresh.merchant.merchantId
         if (isCurrent) {
             setGiftCardMerchant(refresh.merchant)
@@ -1358,6 +1362,12 @@ class DashSpendViewModel @Inject constructor(
 
     @Synchronized
     private fun isCurrentLoad(load: Int?) = load == null || load == currencyLoad
+
+    @Synchronized
+    private fun beginMerchantRefresh(): Int = ++merchantRefreshes
+
+    @Synchronized
+    private fun isLatestMerchantRefresh(generation: Int) = generation == merchantRefreshes
 
     @Synchronized
     private fun confirmedDetailsOf(merchant: Merchant?): Merchant? = confirmedMerchant?.takeIf {
