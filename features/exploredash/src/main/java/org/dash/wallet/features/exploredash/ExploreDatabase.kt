@@ -25,6 +25,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
 import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -139,9 +140,10 @@ abstract class ExploreDatabase : RoomDatabase() {
         private suspend fun openOrDiscard(context: Context, exploreConfig: ExploreConfig): ExploreDatabase? {
             fixObsoleteName(context, exploreConfig)
 
+            var database: ExploreDatabase? = null
             return try {
                 val wasOlderVersion = storedVersion(context)?.let { it < VERSION } ?: false
-                val database = buildAndProbe(context)
+                database = buildAndProbe(context)
                 // Neither an empty database (first run, or wiped by a downgrade) nor rows migrated
                 // from an older schema's file are the current remote data, whatever the timestamp
                 // says. The version check is what catches upgrade, downgrade, upgrade: the older
@@ -150,6 +152,9 @@ abstract class ExploreDatabase : RoomDatabase() {
                     clearLocalTimestamp(exploreConfig)
                 }
                 database
+            } catch (ex: CancellationException) {
+                database?.close()
+                throw ex
             } catch (ex: RuntimeException) {
                 // RoomOpenHelper.checkIdentity throws IllegalStateException when the on-disk
                 // file is missing room_master_table or has a schema that doesn't match the
@@ -157,6 +162,7 @@ abstract class ExploreDatabase : RoomDatabase() {
                 // this state with no way to self-heal (no version delta = no destructive
                 // fallback).
                 log.error("explore DB failed to open, recovering", ex)
+                database?.close()
                 cleanupPreviousDatabases(context)
                 clearLocalTimestamp(exploreConfig)
                 null
