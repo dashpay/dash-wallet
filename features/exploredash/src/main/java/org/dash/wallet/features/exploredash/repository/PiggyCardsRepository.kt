@@ -155,8 +155,11 @@ class PiggyCardsRepository @Inject constructor(
         return performAutoLogin()
     }
 
-    override suspend fun getMerchant(merchantId: String): UpdatedMerchantDetails? {
-        val ticket = startMerchantRequest()
+    override suspend fun getMerchant(merchantId: String): UpdatedMerchantDetails? =
+        getMerchant(merchantId, reserveMerchantRequest())
+
+    /** [ticket] from [reserveMerchantRequest], taken when the caller's refresh began. */
+    suspend fun getMerchant(merchantId: String, ticket: Long): UpdatedMerchantDetails? {
         val brandList = api.getBrands(DEFAULT_COUNTRY)
         val brandWithMerchantId = brandList.find { it.id == merchantId }
         brandWithMerchantId?.let { it ->
@@ -249,8 +252,10 @@ class PiggyCardsRepository @Inject constructor(
         )
     }
 
-    suspend fun getMerchant(merchantId: String, type: DenominationType): UpdatedMerchantDetails? {
-        val ticket = startMerchantRequest()
+    suspend fun getMerchant(merchantId: String, type: DenominationType): UpdatedMerchantDetails? =
+        getMerchant(merchantId, type, reserveMerchantRequest())
+
+    suspend fun getMerchant(merchantId: String, type: DenominationType, ticket: Long): UpdatedMerchantDetails? {
         val brandList = api.getBrands(DEFAULT_COUNTRY)
         val brandWithMerchantId = brandList.find { it.id == merchantId }
         brandWithMerchantId?.let { it ->
@@ -342,8 +347,9 @@ class PiggyCardsRepository @Inject constructor(
         )
     }
 
+    /** Orders replies by when their refresh began: a reply never replaces a later refresh's products. */
     @Synchronized
-    private fun startMerchantRequest(): Long {
+    fun reserveMerchantRequest(): Long {
         merchantRequests++
         return merchantRequests
     }

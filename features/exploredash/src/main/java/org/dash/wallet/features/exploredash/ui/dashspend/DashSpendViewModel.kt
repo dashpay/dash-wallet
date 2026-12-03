@@ -1214,7 +1214,10 @@ class DashSpendViewModel @Inject constructor(
         val provider = selectedProvider
         val load = if (provider == GiftCardProviderType.CTX) beginCurrencyLoad(merchant.merchantId) else null
         val generation = beginMerchantRefresh()
-        return loadMerchantDetails(merchant, provider, load)?.let { MerchantRefresh(it, load, provider, generation) }
+        val ticket = (piggyCardsRepository as? PiggyCardsRepository)?.reserveMerchantRequest()
+        return loadMerchantDetails(merchant, provider, load, ticket)?.let {
+            MerchantRefresh(it, load, provider, generation)
+        }
     }
 
     /** False once a newer merchant refresh has started. */
@@ -1239,7 +1242,8 @@ class DashSpendViewModel @Inject constructor(
     private suspend fun loadMerchantDetails(
         merchant: Merchant,
         provider: GiftCardProviderType?,
-        load: Int?
+        load: Int?,
+        piggyCardsTicket: Long? = null
     ): Merchant? = withContext(Dispatchers.IO) {
         if (provider == null) {
             return@withContext null
@@ -1252,7 +1256,7 @@ class DashSpendViewModel @Inject constructor(
         // but now we need to call this every time to get an updated savings percentage and to see if
         // the merchant is enabled
         val response = try {
-            getMerchant(merchant, provider.name) { answeredSourceId = it }
+            getMerchant(merchant, provider.name, piggyCardsTicket) { answeredSourceId = it }
         } catch (ex: CancellationException) {
             throw ex
         } catch (ex: UnusableMerchantDetailsException) {
@@ -1468,6 +1472,7 @@ class DashSpendViewModel @Inject constructor(
     private suspend fun getMerchant(
         merchant: Merchant,
         provider: String,
+        piggyCardsTicket: Long? = null,
         onSourceId: (String) -> Unit
     ): UpdatedMerchantDetails? {
         val giftCardProvider = giftCardProviderDao.getProviderByMerchantId(merchant.merchantId!!, provider)
@@ -1478,11 +1483,18 @@ class DashSpendViewModel @Inject constructor(
                 val sourceId = merchant.sourceId!!
                 // if (sourceId == PiggyCardsConstants.PIGGY_CARDS_TEST_BRAND_ID) {
                 PiggyCardsTestMerchants.ALL.find { it.merchantId == merchant.merchantId }?.let {
-                    return (piggyCardsRepository as PiggyCardsRepository).getMerchant(
-                        sourceId,
-                        DenominationType.fromString(it.providerDenominationsType)
-                    )
+                    val type = DenominationType.fromString(it.providerDenominationsType)
+                    val piggyCards = piggyCardsRepository as PiggyCardsRepository
+                    return if (piggyCardsTicket != null) {
+                        piggyCards.getMerchant(sourceId, type, piggyCardsTicket)
+                    } else {
+                        piggyCards.getMerchant(sourceId, type)
+                    }
                 }
+            }
+            val piggyCards = piggyCardsRepository as? PiggyCardsRepository
+            if (piggyCardsTicket != null && piggyCards != null && it.provider == GiftCardProviderType.PiggyCards.name) {
+                return piggyCards.getMerchant(giftCardProvider.sourceId, piggyCardsTicket)
             }
             providers[GiftCardProviderType.fromProviderName(it.provider)]?.getMerchant(
                 giftCardProvider.sourceId
