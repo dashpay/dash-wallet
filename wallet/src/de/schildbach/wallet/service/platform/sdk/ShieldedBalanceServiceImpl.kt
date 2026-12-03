@@ -639,6 +639,52 @@ internal fun <T, K : Comparable<K>> lowestUnusedOrNull(rows: List<T>, isUsed: (T
     rows.filter { !isUsed(it) }.minByOrNull(index)
 
 /**
+ * The row Receive advertises ([ShieldedBalanceService.platformReceiveAddress]): [lowestUnusedOrNull]
+ * over the rows that are not [isReserved] — held by a pending Core → Platform funding
+ * ([reservedPlatformAddressHashes]), whose sweep is about to credit them, so they are never shown
+ * to payers (checklist 4.15). The one rule both Receive and [unadvertisedOwnRowOrNull] use, so the
+ * row a self-payment avoids is the row Receive actually shows. Pure — host-testable.
+ */
+internal fun <T, K : Comparable<K>> advertisedRowOrNull(
+    rows: List<T>,
+    isUsed: (T) -> Boolean,
+    isReserved: (T) -> Boolean,
+    index: (T) -> K
+): T? = lowestUnusedOrNull(rows.filterNot(isReserved), isUsed, index)
+
+/**
+ * An own Platform address row for a SELF-payment (internal transfer destination, self-unshield
+ * target, asset-lock remainder) that Receive never advertises (checklist 4.15): never the row
+ * [advertisedRowOrNull] picks over ALL of [rows] with the same [isReserved] (the one
+ * [ShieldedBalanceService.platformReceiveAddress] shows), so pass the wallet's whole address list,
+ * not a pre-filtered one. Never an [isReserved] row either: a pending Core → Platform funding is
+ * still to credit it. Among the other rows that are [eligible]: the lowest-index UNUSED one. Never
+ * a used row: a used address was advertised and paid before, so a payer who had it could link the
+ * self-payment to the wallet. Null when there is no such row; every caller then refuses before
+ * submitting anything. Pure — host-testable.
+ */
+internal fun <T, K : Comparable<K>> unadvertisedOwnRowOrNull(
+    rows: List<T>,
+    isUsed: (T) -> Boolean,
+    isReserved: (T) -> Boolean,
+    index: (T) -> K,
+    eligible: (T) -> Boolean = { true }
+): T? {
+    val advertised = advertisedRowOrNull(rows, isUsed, isReserved, index)
+    return rows.filter { it !== advertised && !isUsed(it) && !isReserved(it) && eligible(it) }.minByOrNull(index)
+}
+
+/**
+ * An own Platform address row picked for a self-payment ([ShieldedSource.ownPlatformAddressOrNull]):
+ * its bech32m [address] and [reservationHashHex], the hex P2PKH hash the reservation sets
+ * ([reservedPlatformAddressHashes], [isReservedPlatformRow]) key it on — null for a row that is
+ * not P2PKH, which no reservation can hold. Never logged: [toString] is redacted.
+ */
+class OwnPlatformAddress(val address: String, val reservationHashHex: String?) {
+    override fun toString(): String = "OwnPlatformAddress(<redacted>)"
+}
+
+/**
  * Seam over the Kotlin SDK's shielded surface
  * ([org.dashfoundation.dashsdk.wallet.PlatformWalletManager]'s shielded
  * section + the shielded Room DAOs + [ShieldedProver]), so the
@@ -734,19 +780,22 @@ interface ShieldedSource {
     suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray?
 
     /**
-     * The wallet's own DIP-17 Platform receive address (bech32m) — the
-     * unshield-to-self target. Null when the SDK's address store has no
-     * row for the wallet yet.
+     * An own DIP-17 Platform address (bech32m) for self-payments — the
+     * unshield-to-self target and the internal transfers' Platform
+     * destination — that is never the one Receive advertises
+     * ([unadvertisedOwnRowOrNull]), never a used one and never one held by
+     * [reservedHashes] ([reservedPlatformAddressHashes]). Null when the SDK's
+     * address store has no such row for the wallet.
      */
-    suspend fun ownPlatformAddressOrNull(walletId: ByteArray): String?
+    suspend fun ownPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): OwnPlatformAddress?
 
     /**
-     * The wallet's lowest-index UNUSED DIP-17 Platform address (bech32m), or null when the SDK's
-     * address store has no unused row for the wallet. Unlike [ownPlatformAddressOrNull] it never
-     * falls back to a used address: this one is shown to payers, and reusing an address would
-     * link their payments.
+     * The wallet's lowest-index UNUSED DIP-17 Platform address (bech32m) not held by
+     * [reservedHashes] ([advertisedRowOrNull]), or null when the SDK's address store has no such
+     * row for the wallet. Neither this nor [ownPlatformAddressOrNull] ever returns a used address:
+     * this one is shown to payers, and reusing an address would link their payments.
      */
-    suspend fun unusedPlatformAddressOrNull(walletId: ByteArray): String?
+    suspend fun unusedPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String?
 
     /** Type 15: shield credits into the wallet's own pool. Blocks for the proof. */
     suspend fun shield(walletId: ByteArray, amountCredits: Long)
@@ -771,6 +820,16 @@ interface ShieldedSource {
         recipientRaw43: ByteArray,
         amountCredits: Long
     ): Unit = throw UnsupportedOperationException("identity shield to a recipient not supported by this source")
+
+    /**
+     * Type 21 self-shield: shield credits from the managed identity [identityId] (32 bytes)
+     * into this wallet's OWN shielded pool (account 0's default Orchard address; the SDK has no
+     * recipient parameter here and refuses an own address on the to-recipient entry point).
+     * Blocks for the proof. Default throws: only the production source (and fakes that
+     * exercise it) need it.
+     */
+    suspend fun shieldFromIdentity(walletId: ByteArray, identityId: ByteArray, amountCredits: Long): Unit =
+        throw UnsupportedOperationException("identity self-shield not supported by this source")
 
     /**
      * Type 18: build an L1 asset lock of [amountDuffs] from the SDK
@@ -929,20 +988,31 @@ internal class DashSdkShieldedSource(
     override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? =
         manager().shieldedDefaultAddress(walletId, account = 0)
 
-    override suspend fun ownPlatformAddressOrNull(walletId: ByteArray): String? {
-        // Mirror the example app's nextPlatformReceiveAddress: lowest
-        // unused DIP-17 index; fall back to the lowest-index row of any
-        // state (reusing our OWN used address is harmless for a
-        // self-unshield, and better than failing).
+    override suspend fun ownPlatformAddressOrNull(
+        walletId: ByteArray,
+        reservedHashes: Set<String>
+    ): OwnPlatformAddress? {
+        // Never the row Receive advertises (unusedPlatformAddressOrNull): a self-payment must
+        // not land on the address shown to payers (checklist 4.15).
         val rows = database().platformAddressDao().observeByWallet(walletId).first()
-        val row = rows.filter { !it.isUsed }.minByOrNull { it.addressIndex }
-            ?: rows.minByOrNull { it.addressIndex }
-        return row?.address
+        return unadvertisedOwnRowOrNull(
+            rows,
+            isUsed = { it.isUsed },
+            isReserved = { isReservedPlatformRow(reservedHashes, it.addressType, it.addressHash) },
+            index = { it.addressIndex }
+        )?.let { row ->
+            OwnPlatformAddress(row.address, Utils.HEX.encode(row.addressHash).takeIf { row.addressType == 0 })
+        }
     }
 
-    override suspend fun unusedPlatformAddressOrNull(walletId: ByteArray): String? {
+    override suspend fun unusedPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String? {
         val rows = database().platformAddressDao().observeByWallet(walletId).first()
-        return lowestUnusedOrNull(rows, isUsed = { it.isUsed }, index = { it.addressIndex })?.address
+        return advertisedRowOrNull(
+            rows,
+            isUsed = { it.isUsed },
+            isReserved = { isReservedPlatformRow(reservedHashes, it.addressType, it.addressHash) },
+            index = { it.addressIndex }
+        )?.address
     }
 
     override suspend fun shield(walletId: ByteArray, amountCredits: Long) =
@@ -967,6 +1037,17 @@ internal class DashSdkShieldedSource(
             walletId = walletId,
             identityId = identityId,
             recipientRaw43 = recipientRaw43,
+            amount = amountCredits
+        )
+    }
+
+    override suspend fun shieldFromIdentity(walletId: ByteArray, identityId: ByteArray, amountCredits: Long) {
+        // As [shieldFromIdentityToRecipient]: the proven post-debit identity balance is not
+        // needed, the identity balance reads re-fetch it. Account 0 (the SDK default), the
+        // account [shieldedDefaultAddress] and every other shielded write here use.
+        manager().shieldedShieldFromIdentity(
+            walletId = walletId,
+            identityId = identityId,
             amount = amountCredits
         )
     }
@@ -1282,7 +1363,13 @@ class ShieldedBalanceServiceImpl internal constructor(
      * was read, before the readiness-coverage decision — where a stopped
      * session's collector can still be running. No-op in production.
      */
-    private val afterCoverageRead: suspend () -> Unit = {}
+    private val afterCoverageRead: suspend () -> Unit = {},
+    /**
+     * The Core → Platform funding store ([ExternalSendServiceImpl]'s, over the same
+     * [DashPayConfig] keys): its pending addresses are never advertised nor picked for a
+     * self-payment ([reservedPlatformAddressHashes]).
+     */
+    private val platformFundingStore: PlatformFundingStore = DashPayConfigPlatformFundingStore(dashPayConfig)
 ) : ShieldedBalanceService {
 
     @Inject
@@ -2287,7 +2374,12 @@ class ShieldedBalanceServiceImpl internal constructor(
         if (!ensureShieldedReady()) return null
         val walletId = readyWalletIdHex.value?.let(::walletIdFromHex) ?: return null
         return try {
-            source.unusedPlatformAddressOrNull(walletId)
+            // A pending Core → Platform funding's own addresses and an in-flight self-unshield's
+            // destination are skipped; unreadable → null. Under the selection lock, so it never
+            // reads the reservations before an unshield's pick and the rows after it.
+            selfPaymentAddressLock.withLock {
+                source.unusedPlatformAddressOrNull(walletId, reservedOwnPlatformHashes())
+            }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("failed to read the platform receive address", t)
@@ -2295,8 +2387,31 @@ class ShieldedBalanceServiceImpl internal constructor(
         }
     }
 
-    override suspend fun shieldFromCredits(amount: Dash): SdkWriteResult<Unit> =
-        runShieldedWrite("shieldFromCredits", amount) { walletId, credits ->
+    /** The hold is never released: see [heldSelfPaymentHashes]. */
+    override suspend fun <T> withHeldOwnPlatformAddress(
+        walletIdHex: String,
+        block: suspend (address: String?) -> T
+    ): T {
+        val held = walletIdFromHex(walletIdHex)?.let { walletId ->
+            try {
+                pickAndHoldOwnPlatformAddress(walletId)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                log.warn("failed to read the wallet's own platform address", t)
+                null
+            }
+        }
+        // A row that is not P2PKH cannot be held: refused like no row at all.
+        val hashHex = held?.reservationHashHex
+        // Held for the process lifetime, whatever [block] returns or throws.
+        return block(held?.address?.takeIf { hashHex != null })
+    }
+
+    override suspend fun shieldFromCredits(amount: Dash, expectedWalletIdHex: String?): SdkWriteResult<Unit> =
+        shieldFromCreditsInternal(amount, expectedWalletIdHex)
+
+    private suspend fun shieldFromCreditsInternal(amount: Dash, expectedWalletIdHex: String?): SdkWriteResult<Unit> =
+        runShieldedWrite("shieldFromCredits", amount, expectedWalletIdHex) { walletId, credits ->
             source.shield(walletId, credits)
         }
 
@@ -2342,8 +2457,11 @@ class ShieldedBalanceServiceImpl internal constructor(
             }
             .distinctUntilChanged()
 
-    override suspend fun shieldFromWallet(amount: Dash): SdkWriteResult<ShieldFromWalletOutcome> =
-        shieldFromWalletInternal(amount, fundingPath = null)
+    override suspend fun shieldFromWallet(
+        amount: Dash,
+        expectedWalletIdHex: String?
+    ): SdkWriteResult<ShieldFromWalletOutcome> =
+        shieldFromWalletInternal(amount, fundingPath = null, expectedWalletIdHex = expectedWalletIdHex)
 
     /** Tracked locks with [PendingWalletShieldLock.platformConsumed] applied; unreadable → none (fail closed). */
     private suspend fun trackedShieldLocks(walletId: ByteArray): List<PendingWalletShieldLock> {
@@ -2945,7 +3063,7 @@ class ShieldedBalanceServiceImpl internal constructor(
         amount: Dash,
         expectedWalletIdHex: String
     ): SdkWriteResult<Unit> {
-        if (identityId.size != 32) {
+        if (identityId.size != IDENTITY_ID_LENGTH) {
             return notBroadcast("topUpIdentityFromShielded", "identity id is not 32 bytes", null)
         }
         val target = identityId.copyOf()
@@ -2972,7 +3090,7 @@ class ShieldedBalanceServiceImpl internal constructor(
         amount: Dash,
         expectedWalletIdHex: String
     ): SdkWriteResult<Unit> {
-        if (identityId.size != 32) {
+        if (identityId.size != IDENTITY_ID_LENGTH) {
             return notBroadcast("shieldFromIdentityToAddress", "identity id is not 32 bytes", null)
         }
         val recipientRaw43 = decodeOrchardAddress(toShieldedAddress, displayHrpSafe())
@@ -2980,6 +3098,20 @@ class ShieldedBalanceServiceImpl internal constructor(
         val fromId = identityId.copyOf()
         return runShieldedWrite("shieldFromIdentityToAddress", amount, expectedWalletIdHex) { walletId, credits ->
             source.shieldFromIdentityToRecipient(walletId, fromId, recipientRaw43, credits)
+        }
+    }
+
+    override suspend fun shieldFromIdentity(
+        identityId: ByteArray,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> {
+        if (identityId.size != IDENTITY_ID_LENGTH) {
+            return notBroadcast("shieldFromIdentity", "identity id is not 32 bytes", null)
+        }
+        val fromId = identityId.copyOf()
+        return runShieldedWrite("shieldFromIdentity", amount, expectedWalletIdHex) { walletId, credits ->
+            source.shieldFromIdentity(walletId, fromId, credits)
         }
     }
 
@@ -3040,15 +3172,149 @@ class ShieldedBalanceServiceImpl internal constructor(
         }
     }
 
-    override suspend fun unshieldToCredits(amount: Dash): SdkWriteResult<Unit> =
-        runShieldedWrite("unshieldToCredits", amount) { walletId, credits ->
-            val target = try {
-                source.ownPlatformAddressOrNull(walletId)
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                throw PreBroadcastRejection("platform address lookup failed", t)
-            } ?: throw PreBroadcastRejection("no platform receive address in the SDK store yet")
+    override suspend fun unshieldToCredits(amount: Dash, expectedWalletIdHex: String?): SdkWriteResult<Unit> =
+        unshieldToCreditsInternal(amount, expectedWalletIdHex)
+
+    private suspend fun unshieldToCreditsInternal(
+        amount: Dash,
+        expectedWalletIdHex: String?,
+        scope: SelfUnshieldScope? = null
+    ): SdkWriteResult<Unit> =
+        runShieldedWrite("unshieldToCredits", amount, expectedWalletIdHex) { walletId, credits ->
+            // Held for the process lifetime, whatever the outcome (see [heldSelfPaymentHashes]).
+            val target = scope?.destination?.let { held ->
+                if (!held.walletId.contentEquals(walletId)) {
+                    throw PreBroadcastRejection("the held unshield destination belongs to another wallet")
+                }
+                held.address
+            } ?: reserveSelfUnshieldDestination(walletId).first.also { picked ->
+                scope?.destination = HeldUnshieldDestination(walletId.copyOf(), picked)
+            }
             source.unshield(walletId, target, credits)
+        }
+
+    /** The hold is never released: see [heldSelfPaymentHashes]. */
+    override suspend fun <T> withSelfUnshieldDestination(
+        expectedWalletIdHex: String?,
+        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
+    ): T {
+        val scope = SelfUnshieldScope()
+        return block { amount ->
+            scope.lock.withLock {
+                if (scope.closed) {
+                    notBroadcast("unshieldToCredits", "an earlier unshield in this scope may have gone through", null)
+                } else {
+                    unshieldToCreditsInternal(amount, expectedWalletIdHex, scope).also { result ->
+                        // Only a definitive refusal may be retried to the same destination.
+                        if (result !is SdkWriteResult.NotBroadcast) scope.closed = true
+                    }
+                }
+            }
+        }
+    }
+
+    /** A self-unshield destination held for a [withSelfUnshieldDestination] scope. Never logged. */
+    private class HeldUnshieldDestination(val walletId: ByteArray, val address: String) {
+        override fun toString(): String = "HeldUnshieldDestination(<redacted>)"
+    }
+
+    /** [withSelfUnshieldDestination]'s state; read and written under [lock]. */
+    private class SelfUnshieldScope {
+        val lock = Mutex()
+        var destination: HeldUnshieldDestination? = null
+        var closed = false
+    }
+
+    // ── Self-payment destination reservations (in memory) ──────────────
+
+    /**
+     * Makes picking a self-payment destination and holding it ([heldSelfPaymentHashes]) one step
+     * ([pickAndHoldOwnPlatformAddress]) with respect to [platformReceiveAddress] and every other
+     * pick: they read the reservations and the address rows under it, so none of them can see
+     * the reservations from before a pick and the rows from after it.
+     */
+    private val selfPaymentAddressLock = Mutex()
+
+    /**
+     * Hex P2PKH hashes of own Platform rows a self-payment picked as its destination — a
+     * self-unshield, an internal transfer's Identity / Core → Platform
+     * ([withHeldOwnPlatformAddress]), or a Core → Platform funding's remainder
+     * ([pickAndHoldOwnPlatformRow]) — in the [reservedPlatformAddressHashes] format. Receive and
+     * every own-row pick here skip them ([reservedOwnPlatformHashes]), so while the payment runs
+     * (the unshield's ~30-second proof), a sync marking the advertised row used cannot move
+     * Receive onto the address it is about to credit. Added under [selfPaymentAddressLock]; read
+     * under its own monitor. A hash also in a Core → Platform funding's durable record is fine:
+     * both sets are only ever unioned.
+     *
+     * Never removed: a hash stays held for the life of the process whatever the payment's
+     * outcome — submitted, ambiguous, cancelled, or definitively refused with nothing submitted.
+     * While it was held, Receive may have advanced past the held row and shown the next one to
+     * a payer; releasing the hold would put the held row back in front of Receive, and a retry's
+     * pick (the lowest unused row that is neither advertised nor held) would then take the row a
+     * payer has seen. A submitted payment also needs the hold until the sync marks the row used.
+     * The cost is one skipped unused row per refused attempt, until restart. In memory only:
+     * after a restart a credited row is skipped once the sync has marked it used.
+     */
+    private val heldSelfPaymentHashes = HashSet<String>()
+
+    override fun heldSelfPaymentAddressHashes(): Set<String> =
+        synchronized(heldSelfPaymentHashes) { HashSet(heldSelfPaymentHashes) }
+
+    /** The hold is never released: see [heldSelfPaymentHashes]. */
+    override suspend fun <T : Any> pickAndHoldOwnPlatformRow(
+        reservedHashes: Set<String>,
+        holdHashHex: (T) -> String,
+        pick: suspend (reservedHashes: Set<String>) -> T?
+    ): T? = selfPaymentAddressLock.withLock {
+        pick(reservedHashes + reservedOwnPlatformHashes())?.also { picked ->
+            val hash = holdHashHex(picked)
+            check(hash.length == 40 && hash == hash.lowercase()) { "own platform row cannot be held" }
+            synchronized(heldSelfPaymentHashes) { heldSelfPaymentHashes.add(hash) }
+        }
+    }
+
+    /**
+     * Every own Platform address hash no self-payment may pick and Receive may not show: the
+     * pending Core → Platform fundings' ([reservedPlatformAddressHashes]) and the self-payments'
+     * held destinations ([heldSelfPaymentHashes]). Throws when the funding store is unreadable
+     * (callers fail closed). The one set every own-row read here uses; the caller holds
+     * [selfPaymentAddressLock].
+     */
+    private suspend fun reservedOwnPlatformHashes(): Set<String> =
+        platformFundingStore.reservedPlatformAddressHashes() + heldSelfPaymentAddressHashes()
+
+    /**
+     * The self-unshield destination (bech32m address, reservation hash), already held in
+     * [heldSelfPaymentHashes] when this returns. Throws [PreBroadcastRejection] when there is
+     * none, the lookup fails, or the row cannot be held (not P2PKH).
+     */
+    private suspend fun reserveSelfUnshieldDestination(walletId: ByteArray): Pair<String, String> {
+        val picked = try {
+            pickAndHoldOwnPlatformAddress(walletId)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw PreBroadcastRejection("platform address lookup failed", t)
+        } ?: throw PreBroadcastRejection("no platform receive address in the SDK store yet")
+        val hashHex = picked.reservationHashHex
+            ?: throw PreBroadcastRejection("own platform address cannot be reserved")
+        return picked.address to hashHex
+    }
+
+    /**
+     * Picks an own self-payment row of [walletId] ([ShieldedSource.ownPlatformAddressOrNull] over
+     * [reservedOwnPlatformHashes]) and, when it is P2PKH, adds it to [heldSelfPaymentHashes] — in
+     * one step under [selfPaymentAddressLock]. A non-P2PKH pick is returned with a null
+     * [OwnPlatformAddress.reservationHashHex] and NOT held: the caller must refuse it. Null when
+     * there is no such row; throws when the lookup fails. The one pick every self-payment
+     * destination here goes through (the self-unshield's and [withHeldOwnPlatformAddress]).
+     */
+    private suspend fun pickAndHoldOwnPlatformAddress(walletId: ByteArray): OwnPlatformAddress? =
+        selfPaymentAddressLock.withLock {
+            source.ownPlatformAddressOrNull(walletId, reservedOwnPlatformHashes())?.also { picked ->
+                picked.reservationHashHex?.let { hash ->
+                    synchronized(heldSelfPaymentHashes) { heldSelfPaymentHashes.add(hash) }
+                }
+            }
         }
 
     override suspend fun withdrawToCore(addressBase58: String, amount: Dash): SdkWriteResult<Unit> =

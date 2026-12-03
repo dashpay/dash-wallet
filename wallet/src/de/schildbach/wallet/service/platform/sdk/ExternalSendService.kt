@@ -91,6 +91,14 @@ sealed class ExternalSendResult {
      * payee. Terminal; no retry (sending again would pay twice).
      */
     object InterruptedCompletesAutomatically : ExternalSendResult()
+
+    /**
+     * Internal transfer Core → own Shielded only ([InternalTransferService]): the L1 asset lock
+     * went out and the wallet's pending-shield sweep finishes the shield to the user's own
+     * shielded balance ([ShieldFromWalletOutcome.SHIELD_PENDING_RETRY]). Funds are not lost
+     * and nothing must be sent again. Terminal; no retry.
+     */
+    object CompletesAutomatically : ExternalSendResult()
 }
 
 /**

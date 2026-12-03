@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import org.bitcoinj.core.Utils
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.services.InsufficientFundsException
@@ -410,6 +411,38 @@ internal fun logReadRetry(
     retryLog.warn("external send: {} unreadable; unknown, retrying in {} ms ({})", what, retryDelayMs(attempt), safeErrorSummary(cause))
 }
 
+/**
+ * The user's registered identity id from the identity record ([id] and its creation [state]),
+ * null when there is none yet; an unknown creation state throws (unknown, not "none").
+ */
+internal fun ownRegisteredIdentity(id: String?, state: String?): String? {
+    val creation = IdentityCreationState.valueOf(state ?: IdentityCreationState.NONE.name)
+    return id?.takeIf { it.isNotBlank() && creation >= IdentityCreationState.IDENTITY_REGISTERED }
+}
+
+/**
+ * [ownRegisteredIdentity] of the stored identity record, error-preserving: throws when it is
+ * unreadable. Shared by the External Send and the internal transfer sources.
+ */
+internal suspend fun BlockchainIdentityConfig.ownIdentityIdOrThrow(): String? = ownRegisteredIdentity(
+    getPreservingErrors(BlockchainIdentityConfig.IDENTITY_ID),
+    getPreservingErrors(BlockchainIdentityConfig.CREATION_STATE)
+)
+
+/** `USE_KOTLIN_SDK_SHIELDED`, error-preserving (absent = off): throws when unreadable. */
+internal suspend fun DashPayConfig.shieldedEnabledOrThrow(): Boolean =
+    getPreservingErrors(DashPayConfig.USE_KOTLIN_SDK_SHIELDED) == true
+
+/** The started SDK's wallet manager (starts the SDK first); throws when it is missing. */
+internal suspend fun DashSdkService.startedWalletManager(): org.dashfoundation.dashsdk.wallet.PlatformWalletManager {
+    ensureStarted()
+    return checkNotNull(walletManagerOrNull()) { "SDK wallet manager missing after ensureStarted()" }
+}
+
+/** The SDK wallet bound now: the single loaded one, null when none (or not exactly one) is. */
+internal suspend fun DashSdkService.boundWalletIdOrNull(): String? =
+    startedWalletManager().wallets.value.keys.singleOrNull()
+
 private val retryLog = LoggerFactory.getLogger("de.schildbach.wallet.service.platform.sdk.ExternalSendRetry")
 
 /**
@@ -581,10 +614,17 @@ internal interface ExternalSendSource {
     /**
      * A P2PKH address of [walletIdHex]'s own Platform payment account
      * ([EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX]) other than [excludeHash], for the remainder:
-     * the lowest unused index, else the lowest index (the selection the wallet's other
-     * self-payments use). Null when there is none; throws when unreadable.
+     * never the address Receive advertises, never a used one and never one held by
+     * [reservedHashes] ([unadvertisedOwnRowOrNull], the selection the wallet's other
+     * self-payments use; Receive skips the same [reservedHashes]). The pick is HELD for the
+     * process lifetime ([ShieldedBalanceService.pickAndHoldOwnPlatformRow]), whatever the
+     * funding's outcome. Null when there is none; throws when unreadable.
      */
-    suspend fun ownPlatformRemainderAddress(walletIdHex: String, excludeHash: ByteArray): PlatformAddressBytes?
+    suspend fun ownPlatformRemainderAddress(
+        walletIdHex: String,
+        excludeHash: ByteArray,
+        reservedHashes: Set<String>
+    ): PlatformAddressBytes?
 
     /**
      * `fundFromAssetLockExternal` of [record] from its wallet (BIP44 account
@@ -633,10 +673,8 @@ internal class DashSdkExternalSendSource(
     private val fundingGate: PendingPaymentFundingGate
 ) : ExternalSendSource {
 
-    private suspend fun manager(): org.dashfoundation.dashsdk.wallet.PlatformWalletManager {
-        sdkService.ensureStarted()
-        return checkNotNull(sdkService.walletManagerOrNull()) { "SDK wallet manager missing after ensureStarted()" }
-    }
+    private suspend fun manager(): org.dashfoundation.dashsdk.wallet.PlatformWalletManager =
+        sdkService.startedWalletManager()
 
     /** The PINNED wallet — never "whichever is current". */
     private suspend fun wallet(walletIdHex: String): org.dashfoundation.dashsdk.wallet.ManagedPlatformWallet =
@@ -644,35 +682,25 @@ internal class DashSdkExternalSendSource(
 
     override fun currentCoreSession(): WalletSession? = sendPaymentService.currentWalletSession()
 
-    override suspend fun boundWalletIdOrNull(): String? = manager().wallets.value.keys.singleOrNull()
+    override suspend fun boundWalletIdOrNull(): String? = sdkService.boundWalletIdOrNull()
 
     override fun currentBoundWalletIdOrNull(): String? = sdkService.loadedWalletIds().singleOrNull()
 
     override suspend fun cutoverCommittedOrThrow(): Boolean = sdkL1SendService.cutoverCommittedOrThrow()
 
-    override suspend fun shieldedEnabledOrThrow(): Boolean =
-        dashPayConfig.getPreservingErrors(DashPayConfig.USE_KOTLIN_SDK_SHIELDED) == true
+    override suspend fun shieldedEnabledOrThrow(): Boolean = dashPayConfig.shieldedEnabledOrThrow()
 
-    override suspend fun ownIdentityIdOrThrow(): String? = ownIdentity(
-        identityConfig.getPreservingErrors(BlockchainIdentityConfig.IDENTITY_ID),
-        identityConfig.getPreservingErrors(BlockchainIdentityConfig.CREATION_STATE)
-    )
+    override suspend fun ownIdentityIdOrThrow(): String? = identityConfig.ownIdentityIdOrThrow()
 
     override fun observeOwnIdentityId(): Flow<Result<String?>> =
         combine(
             identityConfig.observePreservingErrors(BlockchainIdentityConfig.IDENTITY_ID),
             identityConfig.observePreservingErrors(BlockchainIdentityConfig.CREATION_STATE)
-        ) { id, state -> Result.success(ownIdentity(id, state)) }
+        ) { id, state -> Result.success(ownRegisteredIdentity(id, state)) }
             .retryReadErrors(
                 Result.failure(IllegalStateException("identity record unreadable")),
                 onError = logReadRetry("identity record")
             )
-
-    /** A registered identity; an unknown creation state throws (unknown, not "none"). */
-    private fun ownIdentity(id: String?, state: String?): String? {
-        val creation = IdentityCreationState.valueOf(state ?: IdentityCreationState.NONE.name)
-        return id?.takeIf { it.isNotBlank() && creation >= IdentityCreationState.IDENTITY_REGISTERED }
-    }
 
     override suspend fun managedIdentityIds(walletIdHex: String): List<ByteArray> =
         wallet(walletIdHex).inMemoryIdentityStates().filter { !it.watched }.map { it.identityId }
@@ -887,16 +915,36 @@ internal class DashSdkExternalSendSource(
     private fun walletIdBytes(walletIdHex: String): ByteArray =
         checkNotNull(walletIdFromHex(walletIdHex)) { "malformed SDK wallet id" }
 
-    override suspend fun ownPlatformRemainderAddress(walletIdHex: String, excludeHash: ByteArray): PlatformAddressBytes? {
-        val rows = database().platformAddressDao().observeByWallet(walletIdBytes(walletIdHex)).first()
-            .filter {
+    override suspend fun ownPlatformRemainderAddress(
+        walletIdHex: String,
+        excludeHash: ByteArray,
+        reservedHashes: Set<String>
+    ): PlatformAddressBytes? {
+        val walletId = walletIdBytes(walletIdHex)
+        val dao = database().platformAddressDao()
+        // Picked and HELD for the process lifetime in one step under the self-payment selection
+        // lock, like an internal transfer's destination: the durable funding record alone does
+        // not protect the row once a sweep clears it, and Receive may have advanced past it by
+        // then. [held] adds the pending fundings' and the held self-payment rows to
+        // [reservedHashes]; the advertised row is computed over ALL the wallet's rows with the
+        // same reservations, as Receive does, before the remainder's own filter.
+        return shieldedBalanceService.pickAndHoldOwnPlatformRow(
+            reservedHashes,
+            holdHashHex = { Utils.HEX.encode(it.hash) }
+        ) { held ->
+            val rows = dao.observeByWallet(walletId).first()
+            unadvertisedOwnRowOrNull(
+                rows,
+                isUsed = { it.isUsed },
+                isReserved = { isReservedPlatformRow(held, it.addressType, it.addressHash) },
+                index = { it.addressIndex }
+            ) {
                 it.accountIndex == EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX &&
                     it.addressType == 0 &&
                     it.addressHash.size == 20 &&
                     !it.addressHash.contentEquals(excludeHash)
-            }
-        val row = rows.filter { !it.isUsed }.minByOrNull { it.addressIndex } ?: rows.minByOrNull { it.addressIndex }
-        return row?.let { PlatformAddressBytes(0, it.addressHash.copyOf()) }
+            }?.let { PlatformAddressBytes(0, it.addressHash.copyOf()) }
+        }
     }
 
     override suspend fun fundPlatformExternal(record: PendingPlatformFunding, onAssetLockBuilt: (String) -> Unit) {
@@ -1528,8 +1576,11 @@ class ExternalSendServiceImpl internal constructor(
         }
         val gateOpen = readOrNull("L1 funding gate") { this.source.coreFundingGateOpen() }
         if (gateOpen != true) return notSent(pair, NotSentReason.NOT_SYNCED, "L1 funding gate closed")
+        // The completion-unconfirmed records' addresses can still be credited by a retry: never
+        // the remainder, and Receive skips them the same way. The pending slot is empty here.
         val remainder = readOrNull("own platform address") {
-            this.source.ownPlatformRemainderAddress(walletIdHex, to.hash)
+            val reserved = reservedPlatformAddressHashes(null, platformFundingStore.readCompletionUnconfirmed())
+            this.source.ownPlatformRemainderAddress(walletIdHex, to.hash, reserved)
         } ?: return notSent(pair, NotSentReason.GENERIC, "no own platform address for the remainder")
         val record = try {
             PendingPlatformFunding(newFundingId(), walletIdHex, lockDuffs, to, amountCredits, remainder, outPointHex = null)

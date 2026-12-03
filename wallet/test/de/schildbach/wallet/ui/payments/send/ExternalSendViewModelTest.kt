@@ -969,6 +969,30 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun amountLimit_typedShieldedToCore_isMaxMinusTheCoreFee_aMaxIsMaxItself() {
+        val typed = ExternalSendUIState(
+            step = ExternalSendStep.AMOUNT,
+            destination = SendDestination.Core(coreAddress),
+            source = SendBalance.SHIELDED,
+            amountText = "1",
+            balance = Dash.COIN * 2L,
+            maxSendable = oneDash
+        )
+        // The Core fee is withdrawn on top of a typed amount: the Max figure itself does not fit.
+        assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), typed.limit)
+        assertTrue(typed.exceedsBalance)
+        assertFalse(typed.canContinueAmount)
+        // A Max withdraws it itself.
+        val max = typed.copy(maxAmount = oneDash)
+        assertTrue(max.isMax)
+        assertEquals(oneDash, max.limit)
+        assertFalse(max.exceedsBalance)
+        // Other destinations keep Max as the bound.
+        val toShielded = typed.copy(destination = SendDestination.Shielded(shieldedAddress))
+        assertEquals(oneDash, toShielded.limit)
+    }
+
+    @Test
     fun confirm_withdrawalsToCore_payTheRecipientTheAmount_exceptAShieldedMax_whichCarriesTheCoreFee() {
         val toCore = SendDestination.Core(coreAddress)
         // Shielded → Core, not Max: the Core fee is withdrawn on top (and is part of the fee).
