@@ -120,7 +120,7 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
         // Never the input: an unrecognised scan or paste can be an invite link or a private key.
         log.info("cannot classify input ({} chars)", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(
                 R.string.input_parser_cannot_classify,
                 listOf(input)

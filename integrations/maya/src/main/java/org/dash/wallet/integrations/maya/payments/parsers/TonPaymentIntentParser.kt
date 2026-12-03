@@ -60,9 +60,9 @@ open class TonPaymentIntentParser(
                 )
             }
         }
-        log.info("cannot classify as TON address: '{}'", input)
+        log.info("cannot classify as TON address: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(R.string.error, listOf(input))
         )
     }

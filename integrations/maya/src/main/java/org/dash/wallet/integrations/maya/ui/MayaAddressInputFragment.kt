@@ -245,7 +245,7 @@ class MayaAddressInputFragment : Fragment() {
                 viewModel.parsePaymentIntent(input)
                 viewModel.setAddressResult(input)
             } catch (ex: Exception) {
-                log.error("problem processing $input", ex)
+                log.error("problem processing input of {} chars", input.length, ex)
                 // Address-format error: also restores the correct copy after a previous,
                 // valid-format attempt replaced it with a swap-specific message.
                 setInlineError(getString(CommonR.string.not_valid_address, viewModel.currency))

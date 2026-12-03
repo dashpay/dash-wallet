@@ -60,9 +60,9 @@ open class XrpPaymentIntentParser(
                 )
             }
         }
-        log.info("cannot classify as XRP address: '{}'", input)
+        log.info("cannot classify as XRP address: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(R.string.error, listOf(input))
         )
     }

@@ -65,9 +65,9 @@ open class SolanaPaymentIntentParser(
                 )
             }
         }
-        log.info("cannot classify as SOL address: '{}'", input)
+        log.info("cannot classify as SOL address: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(R.string.error, listOf(input))
         )
     }

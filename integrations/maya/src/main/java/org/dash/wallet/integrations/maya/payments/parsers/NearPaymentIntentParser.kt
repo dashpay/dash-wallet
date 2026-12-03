@@ -60,9 +60,9 @@ open class NearPaymentIntentParser(
                 )
             }
         }
-        log.info("cannot classify as NEAR address: '{}'", input)
+        log.info("cannot classify as NEAR address: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(R.string.error, listOf(input))
         )
     }

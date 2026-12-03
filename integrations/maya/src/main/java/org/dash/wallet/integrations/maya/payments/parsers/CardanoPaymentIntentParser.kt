@@ -60,9 +60,9 @@ open class CardanoPaymentIntentParser(
                 )
             }
         }
-        log.info("cannot classify as ADA address: '{}'", input)
+        log.info("cannot classify as ADA address: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(R.string.error, listOf(input))
         )
     }

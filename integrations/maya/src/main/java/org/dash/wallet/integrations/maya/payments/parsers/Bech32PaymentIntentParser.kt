@@ -82,9 +82,9 @@ open class Bech32PaymentIntentParser(
             }
         }
 
-        log.info("cannot classify: '{}'", input)
+        log.info("cannot classify: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(
                 R.string.error,
                 listOf(input)

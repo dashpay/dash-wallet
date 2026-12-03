@@ -56,7 +56,7 @@ class BitcoinPaymentIntentParser : MayaPaymentIntentParser("BTC", "bitcoin", "BT
             } else {
                 log.info("got invalid address: '{}'", input)
                 throw PaymentIntentParserException(
-                    IllegalArgumentException(input),
+                    IllegalArgumentException("unrecognised input"),
                     ResourceString(
                         R.string.error,
                         listOf()
@@ -65,9 +65,9 @@ class BitcoinPaymentIntentParser : MayaPaymentIntentParser("BTC", "bitcoin", "BT
             }
         }
 
-        log.info("cannot classify: '{}'", input)
+        log.info("cannot classify: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(
                 R.string.error,
                 listOf(input)

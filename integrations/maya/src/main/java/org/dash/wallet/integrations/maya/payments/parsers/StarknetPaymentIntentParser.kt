@@ -57,9 +57,9 @@ open class StarknetPaymentIntentParser(
                 )
             }
         }
-        log.info("cannot classify as STRK address: '{}'", input)
+        log.info("cannot classify as STRK address: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(R.string.error, listOf(input))
         )
     }

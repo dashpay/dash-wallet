@@ -60,9 +60,9 @@ open class TronPaymentIntentParser(
                 )
             }
         }
-        log.info("cannot classify as TRON address: '{}'", input)
+        log.info("cannot classify as TRON address: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(R.string.error, listOf(input))
         )
     }

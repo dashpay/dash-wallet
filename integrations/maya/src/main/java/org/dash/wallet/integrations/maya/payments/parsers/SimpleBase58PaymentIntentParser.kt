@@ -64,9 +64,9 @@ open class SimpleBase58PaymentIntentParser(
                 )
             }
         }
-        log.info("cannot classify as $currency address: '{}'", input)
+        log.info("cannot classify as $currency address: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(R.string.error, listOf(input))
         )
     }
