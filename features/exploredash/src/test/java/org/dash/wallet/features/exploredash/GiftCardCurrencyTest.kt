@@ -20,7 +20,9 @@ package org.dash.wallet.features.exploredash
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.dash.wallet.features.exploredash.data.dashspend.piggycards.model.Brand
 import org.dash.wallet.features.exploredash.data.dashspend.piggycards.model.Giftcard
 import org.dash.wallet.features.exploredash.data.dashspend.piggycards.model.GiftcardResponse
@@ -222,23 +224,23 @@ class GiftCardCurrencyTest {
         assertEquals("95.90", total.toPlainString())
     }
 
-    @Test
-    fun piggyCards_anOvertakenRequestDoesNotReplaceTheNewerProducts() = runBlocking {
-        fun card(discount: Double) = Giftcard(
-            id = 7,
-            name = "Acme",
-            description = "",
-            image = "",
-            priceType = "range",
-            currency = "USD",
-            discountPercentage = discount,
-            minDenomination = 10.0,
-            maxDenomination = 500.0,
-            denomination = "",
-            fee = 0,
-            quantity = 1,
-            brandId = 42
-        )
+    private fun piggyCard(discount: Double) = Giftcard(
+        id = 7,
+        name = "Acme",
+        description = "",
+        image = "",
+        priceType = "range",
+        currency = "USD",
+        discountPercentage = discount,
+        minDenomination = 10.0,
+        maxDenomination = 500.0,
+        denomination = "",
+        fee = 0,
+        quantity = 1,
+        brandId = 42
+    )
+
+    private suspend fun overlappingMerchantRequests(newer: suspend () -> GiftcardResponse): PiggyCardsRepository {
         val olderStarted = CompletableDeferred<Unit>()
         val olderMayFinish = CompletableDeferred<Unit>()
         var calls = 0
@@ -249,21 +251,36 @@ class GiftCardCurrencyTest {
                 if (calls == 1) {
                     olderStarted.complete(Unit)
                     olderMayFinish.await()
-                    GiftcardResponse(200, "", listOf(card(10.0)))
+                    GiftcardResponse(200, "", listOf(piggyCard(10.0)))
                 } else {
-                    GiftcardResponse(200, "", listOf(card(5.6)))
+                    newer()
                 }
             }
         }
         val piggyCards = PiggyCardsRepository(api, mock())
 
-        val older = async(Dispatchers.Default) { piggyCards.getMerchant("42") }
-        olderStarted.await()
-        piggyCards.getMerchant("42")
-        olderMayFinish.complete(Unit)
-        older.await()
+        coroutineScope {
+            val older = async(Dispatchers.Default) { piggyCards.getMerchant("42") }
+            withTimeout(10_000) { olderStarted.await() }
+            runCatching { piggyCards.getMerchant("42") }
+            olderMayFinish.complete(Unit)
+            withTimeout(10_000) { older.await() }
+        }
+        return piggyCards
+    }
 
-        assertTrue(piggyCards.getGiftCardDiscount("42", 100.0) < 0.041)
+    @Test
+    fun piggyCards_anOvertakenRequestDoesNotReplaceTheNewerProducts() = runBlocking {
+        val piggyCards = overlappingMerchantRequests { GiftcardResponse(200, "", listOf(piggyCard(5.6))) }
+
+        assertEquals(0.041, piggyCards.getGiftCardDiscount("42", 100.0), 0.0005)
+    }
+
+    @Test
+    fun piggyCards_anOlderReplyIsKeptWhenTheNewerRequestFails() = runBlocking {
+        val piggyCards = overlappingMerchantRequests { throw IllegalStateException("offline") }
+
+        assertEquals(0.085, piggyCards.getGiftCardDiscount("42", 100.0), 0.0005)
     }
 
     @Test
