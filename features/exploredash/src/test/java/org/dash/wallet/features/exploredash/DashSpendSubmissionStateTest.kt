@@ -93,6 +93,7 @@ class DashSpendSubmissionStateTest {
     private fun createViewModel(): DashSpendViewModel {
         walletDataProvider = mockk(relaxed = true)
         every { walletDataProvider.observeTotalBalance() } returns MutableStateFlow(Dash.valueOf(100_000_000L))
+        every { walletDataProvider.observeMaxSendableBalance() } returns MutableStateFlow(Dash.valueOf(100_000_000L))
 
         val exchangeRates = mockk<ExchangeRatesProvider>(relaxed = true)
         every { exchangeRates.observeExchangeRate(any()) } returns emptyFlow()

@@ -317,6 +317,9 @@ class DashSpendViewModel @Inject constructor(
     private val _reportedBalance = MutableStateFlow<Dash?>(null)
     val reportedBalance: StateFlow<Dash?> = _reportedBalance.asStateFlow()
 
+    // What a payment can draw on. The shown balance can count funds a send does not select.
+    private val _sendableBalance = MutableStateFlow<Dash?>(null)
+
     // the same spendable amount Confirm judges against, as the face value it pays for
     val balanceWithDiscount: Dash?
         get() = _reportedBalance.value?.let { balance ->
@@ -522,6 +525,12 @@ class DashSpendViewModel @Inject constructor(
                 _reportedBalance.value = it
                 _balance.postValue(it)
             }
+            .launchIn(viewModelScope)
+
+        walletDataProvider
+            .observeMaxSendableBalance()
+            .distinctUntilChanged()
+            .onEach { _sendableBalance.value = it }
             .launchIn(viewModelScope)
 
         // Save balance changes to SavedStateHandle
@@ -860,8 +869,12 @@ class DashSpendViewModel @Inject constructor(
      * just read can be lower than the one Continue was judged at.
      */
     private fun refuseUnlessAffordable(amount: Coin) {
-        val spendable = _reportedBalance.value?.minus(Constants.DEFAULT_TX_FEE.multiply(20))
-        if (spendable == null || amount.toDash().isGreaterThan(spendable)) {
+        val reserve = Constants.DEFAULT_TX_FEE.multiply(20)
+        val shown = _reportedBalance.value?.minus(reserve)
+        // unknown is refused: the shown balance alone can include funds the payment cannot use
+        val sendable = _sendableBalance.value?.minus(reserve)
+        val price = amount.toDash()
+        if (shown == null || sendable == null || price.isGreaterThan(shown) || price.isGreaterThan(sendable)) {
             log.error("purchaseGiftCard error: the price at the rate now is above the balance")
             throw CTXSpendException(ResourceString(R.string.insufficient_money_msg))
         }
