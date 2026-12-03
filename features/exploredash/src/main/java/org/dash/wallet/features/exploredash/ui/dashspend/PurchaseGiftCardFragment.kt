@@ -86,6 +86,7 @@ fun GiftCardPurchaseBlock.message(context: Context, cardCurrency: String?): Stri
         GiftCardPurchaseBlock.AMOUNT_NOT_OFFERED -> context.getString(R.string.gift_card_error)
         GiftCardPurchaseBlock.AMOUNT_NOT_REPRESENTABLE ->
             context.getString(R.string.gift_card_amount_too_precise, currency)
+        GiftCardPurchaseBlock.AMOUNT_NOT_WHOLE -> context.getString(R.string.gift_card_amount_whole_only)
     }
 }
 
