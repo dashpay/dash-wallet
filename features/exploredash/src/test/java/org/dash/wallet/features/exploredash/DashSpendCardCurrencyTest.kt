@@ -1320,6 +1320,8 @@ class DashSpendCardCurrencyTest {
         val older = viewModel.refreshMerchantDetails(merchant())!!
         val newer = viewModel.refreshMerchantDetails(merchant())!!
 
+        assertFalse(viewModel.isLatest(older))
+        assertTrue(viewModel.isLatest(newer))
         assertFalse(viewModel.applyMerchantRefresh(older))
         assertTrue(viewModel.applyMerchantRefresh(newer))
     }

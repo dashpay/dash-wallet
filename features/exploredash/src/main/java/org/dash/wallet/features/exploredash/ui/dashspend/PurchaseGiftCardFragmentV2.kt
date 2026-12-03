@@ -391,7 +391,11 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
             }
         }
 
-        val updated = viewModel.updateMerchantDetails(merchant)
+        val refresh = viewModel.refreshMerchantDetails(merchant)
+        if (refresh != null && !viewModel.isLatest(refresh)) {
+            return
+        }
+        val updated = refresh?.merchant ?: merchant
         if (updated.active != true) {
             findNavController().popBackStack()
             return
