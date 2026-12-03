@@ -77,7 +77,7 @@ object Constants {
         .writeTimeout(20, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .addInterceptor(
-            HttpLoggingInterceptor { log.info(it) }.setLevel(HttpLoggingInterceptor.Level.BASIC)
+            CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BASIC) { log.info(it) }
         )
         .build()
     @JvmField

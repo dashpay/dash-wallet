@@ -36,8 +36,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.bitcoinj.wallet.Wallet
+import org.dash.wallet.common.util.CredentialRedactor.MASK
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -46,11 +48,13 @@ import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.Executors
 import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 /**
  * The support report's wallet acquisition. The recovery screen opens the report
@@ -394,12 +398,24 @@ class ContactSupportViewModelTest {
     }
 
     @Test
-    fun copyTail_keepsTheNewestBytes() {
-        val source = tmp.newFile("run.log").apply { writeText("0123456789") }
+    fun copyTail_keepsTheNewestWholeLines() {
+        val source = tmp.newFile("run.log").apply { writeText("line1\nline2\n") }
         val dest = File(tmp.root, "sdk-run.log")
 
-        assertEquals(dest, copyTail(source, dest, maxBytes = 4))
-        assertEquals("6789", dest.readText())
+        // The cut lands inside line1, whose remainder is dropped.
+        assertEquals(dest, copyTail(source, dest, maxBytes = 8))
+        assertEquals("line2\n", dest.readText())
+    }
+
+    @Test
+    fun copyTail_dropsACredentialCutFromItsKey() {
+        val source = tmp.newFile("cut.log").apply { writeText("{\"refreshToken\":\"live-token-value\"}\nok\n") }
+        val dest = File(tmp.root, "sdk-cut.log")
+
+        // The cut lands inside the value, after its key.
+        copyTail(source, dest, maxBytes = 15)
+
+        assertEquals("ok\n", dest.readText())
     }
 
     @Test
@@ -431,5 +447,99 @@ class ContactSupportViewModelTest {
 
         assertThrows(IOException::class.java) { writingTo(dest) { fail("never opened") } }
         assertTrue(File(dest, "earlier").exists())
+    }
+
+    @Test
+    fun newReportDir_givesEachReportItsOwnDirectory() {
+        val root = File(tmp.root, "report")
+
+        val first = newReportDir(root)
+        val second = newReportDir(root)
+
+        assertNotEquals(first, second)
+        assertTrue(first.isDirectory && second.isDirectory)
+        assertEquals(root, first.parentFile)
+    }
+
+    @Test
+    fun newReportDir_removesOnlyExpiredReports() {
+        val root = File(tmp.root, "report")
+        val now = System.currentTimeMillis()
+        val expired = newReportDir(root).also { File(it, "logcat.txt").writeText("old") }
+        expired.setLastModified(now - REPORT_RETENTION_MS - 1_000)
+        // A fixed-name file left directly under report/ by an older version.
+        val legacy = File(root, "logcat.txt").apply { writeText("legacy") }
+        legacy.setLastModified(now - REPORT_RETENTION_MS - 1_000)
+        val recent = newReportDir(root)
+
+        newReportDir(root, now)
+
+        assertFalse(expired.exists())
+        assertFalse(legacy.exists())
+        assertTrue(recent.exists())
+    }
+
+    @Test
+    fun redactingCopy_masksCredentials_andKeepsOtherBytes() {
+        val text = "plain line\n{\"accessToken\":\"a1\"}\r\nAuthorization: Bearer b1\nno newline at end"
+        val out = ByteArrayOutputStream()
+
+        redactingCopy(text.byteInputStream(), out)
+
+        assertEquals(
+            "plain line\n{\"accessToken\":\"$MASK\"}\r\nAuthorization: $MASK\nno newline at end",
+            out.toString(Charsets.UTF_8.name())
+        )
+    }
+
+    @Test
+    fun redactingCopy_stopsAtMaxBytes() {
+        val out = ByteArrayOutputStream()
+
+        assertEquals(6L, redactingCopy("abc\ndef\nghi\n".byteInputStream(), out, maxBytes = 6))
+        assertEquals("abc\nde", out.toString(Charsets.UTF_8.name()))
+    }
+
+    @Test
+    fun copyLogRedacted_masksAPlainLog() {
+        val source = tmp.newFile("wallet.log").apply { writeText("refresh_token=r1&x=1\nok\n") }
+        val dest = File(tmp.newFolder("report-1"), "wallet.log")
+
+        assertEquals(dest, copyLogRedacted(source, dest))
+        assertEquals("refresh_token=$MASK&x=1\nok\n", dest.readText())
+    }
+
+    @Test
+    fun copyLogRedacted_masksARotatedArchive_andKeepsItCompressed() {
+        val source = File(tmp.root, "wallet.0.2026-12-01.log.gz")
+        GZIPOutputStream(source.outputStream()).use { it.write("{\"password\":\"p1\"}\n".toByteArray()) }
+        val dest = File(tmp.newFolder("report-2"), source.name)
+
+        copyLogRedacted(source, dest)
+
+        assertEquals(
+            "{\"password\":\"$MASK\"}\n",
+            GZIPInputStream(dest.inputStream()).use { it.readBytes().decodeToString() }
+        )
+    }
+
+    @Test
+    fun gzipTo_andCopyTail_redact() {
+        val source = tmp.newFile("big.log").apply { writeText("x-api-key: k1\n") }
+
+        val gz = gzipTo(source, File(tmp.root, "big.log.gz"))
+        val tail = copyTail(source, File(tmp.root, "tail.log"), maxBytes = 1_000)
+
+        assertEquals("x-api-key: $MASK\n", GZIPInputStream(gz.inputStream()).use { it.readBytes().decodeToString() })
+        assertEquals("x-api-key: $MASK\n", tail?.readText())
+    }
+
+    @Test
+    fun redactingCopy_masksJsonSplitAcrossLines() {
+        val out = ByteArrayOutputStream()
+
+        redactingCopy("{\"refreshToken\":\n\"live-refresh-token\"}\n".byteInputStream(), out)
+
+        assertEquals("{\"refreshToken\":\n\"$MASK\"}\n", out.toString(Charsets.UTF_8.name()))
     }
 }

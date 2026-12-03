@@ -23,6 +23,7 @@ import okhttp3.Cache
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import org.dash.wallet.common.BuildConfig
+import org.dash.wallet.common.util.CredentialRedactor
 import org.dash.wallet.integrations.coinbase.CoinbaseConstants
 import org.dash.wallet.integrations.coinbase.repository.remote.CustomCacheInterceptor
 import org.dash.wallet.integrations.coinbase.repository.remote.HeadersInterceptor
@@ -73,8 +74,7 @@ class RemoteDataSource @Inject constructor(
             .also { client ->
                 authenticator?.let { client.authenticator(it) }
                 if (BuildConfig.DEBUG) {
-                    val logging = HttpLoggingInterceptor()
-                    logging.level = HttpLoggingInterceptor.Level.BODY
+                    val logging = CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY)
                     client.addInterceptor(logging)
                 }
             }.build()
