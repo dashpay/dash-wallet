@@ -24,8 +24,110 @@ FIREBASE_APP_IDS = {
   "devnet"    => "1:1039839682638:android:fdff563e24b69c5fea631f"
 }.freeze
 
+# Version codes every Google Play release carries next to the build being
+# shipped. 12.x needs Android 10 (minSdk 29); the 11.9.x line (minSdk 24) is
+# what older devices still install, and Play only keeps serving it while its
+# version code is part of the active release. 11090301 is 11.9.3, already
+# uploaded to Play. Play refuses a release whose only artifact has a lower
+# version code than the one it replaces, so this code can never ship alone.
+#
+# UPDATE THIS when a new 11.9.x build replaces 11.9.3 on Play.
+#
+# Override for one run with retain:<codes> on the command line or the
+# PLAY_RETAINED_VERSION_CODES environment variable (comma separated), and
+# switch it off with retain:none. See retained_version_codes.
+PLAY_RETAINED_VERSION_CODES = [11090301].freeze
+
 def repo_root
   ENV['PWD']
+end
+
+# The version codes to keep in the Play release for this run: retain: on the
+# command line wins, then PLAY_RETAINED_VERSION_CODES in the environment, then
+# the constant above. "none" (or false/off/0) means carry nothing.
+def retained_version_codes(options)
+  # key? rather than ||: fastlane turns retain:false into the boolean false.
+  raw = (options.key?(:retain) ? options[:retain] : ENV['PLAY_RETAINED_VERSION_CODES']).to_s.strip
+  return PLAY_RETAINED_VERSION_CODES.dup if raw.empty?
+  return [] if %w[none false off 0].include?(raw.downcase)
+
+  codes = raw.split(/[,\s]+/)
+  bad = codes.reject { |code| code.match?(/\A[1-9]\d*\z/) }
+  unless bad.empty?
+    UI.user_error!("retain: takes comma separated version codes or 'none', got '#{raw}'")
+  end
+  codes.map(&:to_i).uniq
+end
+
+# The build being shipped is the highest code on the internal track. The
+# track's release also lists the retained 11.9.x code once 'upload' has put it
+# there, and the order Play returns them in is not ours to rely on.
+def newest_internal_version_code
+  version_code = google_play_track_version_codes(track: "internal").max
+  UI.user_error!("No version codes on the internal track, nothing to promote") if version_code.nil?
+  version_code
+end
+
+# Promotes the release holding version_code from one track to another, with
+# the release's version codes set to exactly [version_code] + retain.
+#
+# supply's own promote (track_promote_to) copies the source release as it is
+# and ignores version_codes_to_retain, so it can neither add a retained code
+# the source release lacks nor drop one for a retain:none run. This is the same
+# edit as Supply::Uploader#promote_track with the version codes made explicit.
+def promote_play_release(from:, to:, version_code:, rollout:, retain:)
+  require 'supply'
+  require 'supply/options'
+
+  # Credentials and package name come from the Appfile through the defaults.
+  Supply.config = FastlaneCore::Configuration.create(
+    Supply::Options.available_options,
+    { track: from, track_promote_to: to, rollout: rollout.to_s, version_code: version_code }
+  )
+  version_codes = ([version_code] + retain).uniq
+
+  client = Supply::Client.make_from_config
+  client.begin_edit(package_name: Supply.config[:package_name])
+  begin
+    track_from = client.tracks(from).first
+    UI.user_error!("Cannot promote from track '#{from}' - track doesn't exist") unless track_from
+
+    releases = (track_from.releases || []).select do |release|
+      (release.version_codes || []).map(&:to_i).include?(version_code)
+    end
+    if releases.size != 1
+      UI.user_error!("Expected one release with version code #{version_code} on track '#{from}', found #{releases.size}")
+    end
+
+    release = releases.first
+    release.version_codes = version_codes
+    fraction = rollout.to_f
+    if fraction > 0 && fraction < 1
+      release.status = Supply::ReleaseStatus::IN_PROGRESS
+      release.user_fraction = fraction
+    else
+      release.status = Supply::ReleaseStatus::COMPLETED
+      release.user_fraction = nil
+    end
+
+    # Naming only the new release is enough: Play keeps the fully rolled out
+    # release in place while this one is a partial rollout.
+    track_to = client.tracks(to).first || AndroidPublisher::Track.new(track: to)
+    track_to.releases = [release]
+
+    UI.message("Promoting #{version_codes.join(', ')} from '#{from}' to '#{to}' at rollout #{rollout}...")
+    client.update_track(to, track_to)
+    client.commit_current_edit!
+  rescue StandardError
+    # Nothing reaches Play until the commit, so drop the edit and report.
+    begin
+      client.abort_current_edit
+    rescue StandardError => abort_error
+      UI.important("Could not discard the Play edit: #{abort_error.message}")
+    end
+    raise
+  end
+  UI.success("Promoted #{version_codes.join(', ')} to '#{to}'")
 end
 
 def ci_keystore_path
@@ -95,6 +197,14 @@ end
 platform :android do
 
   # For Google Play
+  #
+  # 'publish', 'upload' and 'promote' put PLAY_RETAINED_VERSION_CODES (the
+  # 11.9.x build for devices below Android 10) in the release next to the
+  # build being shipped. For a release that should carry something else:
+  #
+  #   fastlane promote retain:11090301,11090401
+  #   fastlane promote retain:none
+  #   PLAY_RETAINED_VERSION_CODES=none fastlane publish storepass:... keypass:...
 
   desc "Build and upload for pre-launch report"
   lane :publish do |options|
@@ -132,7 +242,15 @@ platform :android do
 
 	# Upload only the bundle: an apk built in the same run is left in the lane
 	# context, and supply refuses to send both.
-	supply(aab: filename, mapping: mapping, track: 'internal', skip_upload_apk: true)
+	upload_options = { aab: filename, mapping: mapping, track: 'internal', skip_upload_apk: true }
+
+	# The internal release lists the retained 11.9.x code too, so it has the
+	# same shape as the production release it becomes, whether it is promoted
+	# by the 'promote' lane or by hand in Play Console.
+	retain = retained_version_codes(options)
+	upload_options[:version_codes_to_retain] = retain unless retain.empty?
+
+	supply(upload_options)
   end
 
   desc "Promote to production track with 0.2 rollout by default"
@@ -143,14 +261,12 @@ platform :android do
 		rollout='0.2'
 	end
 
-    versions = google_play_track_version_codes(track: "internal")
-    version_code = versions[0]
-
-	supply(
-		track: 'internal',
-		track_promote_to: "production",
+	promote_play_release(
+		from: 'internal',
+		to: 'production',
+		version_code: newest_internal_version_code,
 		rollout: rollout,
-		version_code: version_code
+		retain: retained_version_codes(options)
 	)
   end
 
@@ -162,13 +278,12 @@ platform :android do
 		UI.user_error!("Rollout must be specified")
 	end
 
-	versions = google_play_track_version_codes(track: "internal")
-    version_code = versions[0]
-
+	# Changing the rollout edits the production release in place, so the
+	# retained code it was promoted with stays in it.
 	supply(
 		track: 'production',
 		rollout: rollout,
-		version_code: version_code
+		version_code: newest_internal_version_code
 	)
   end
 
