@@ -317,6 +317,10 @@ class ExploreViewModel @Inject constructor(
         chosen?.takeIf { it in available }.orEmpty()
     }.stateIn(viewModelScope, SharingStarted.Eagerly, "")
 
+    /** False until a first read of the countries has ended: an empty list before that is not an answer. */
+    var isCountryReadSettled = false
+        private set
+
     private suspend fun reloadCountries() {
         try {
             _countries.value = exploreData.getMerchantCountries()
@@ -326,6 +330,7 @@ class ExploreViewModel @Inject constructor(
             // The previous list stays; this collector also restarts the lists and must survive
             log.error("failed to read the merchant countries", ex)
         }
+        isCountryReadSettled = true
     }
 
     // Nearby is scoped by the user's location instead
