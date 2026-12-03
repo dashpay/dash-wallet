@@ -47,6 +47,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.lang.ref.WeakReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -80,8 +81,9 @@ abstract class ExploreDatabase : RoomDatabase() {
         private var instance: ExploreDatabase? = null
 
         // Injected DAOs keep the instance they came from for the whole session, and a query on
-        // a closed one reopens it. Each is closed again before a swap so none stays on the old file.
-        private val handedOut = mutableListOf<ExploreDatabase>()
+        // a closed one reopens it. Each is closed again around a swap so none stays on the old file.
+        // Weak: an instance nobody holds any more has no DAO left to reopen it.
+        private val handedOut = mutableListOf<WeakReference<ExploreDatabase>>()
 
         // Held only to close, rename and open: a caller on the main thread may be waiting for it,
         // so the download and the rebuild from the bundled asset stay outside.
@@ -103,8 +105,11 @@ abstract class ExploreDatabase : RoomDatabase() {
                 // Cleared before the close and the swap: if either throws, nobody is handed a
                 // closed database. Under the lock nobody opens the file that is being replaced.
                 instance = null
-                handedOut.forEach { it.close() }
+                closeHandedOut()
                 promoteStagingToProduction(context, EXPLORE_DB_STAGING_NAME)
+                // DAO queries do not wait for this lock: one that ran between the close and the
+                // rename reopened its instance on the replaced file, and would stay there
+                closeHandedOut()
                 // Told before the timestamp is recorded: the file is replaced even if that write fails
                 onReplaced()
                 // Recorded only once the new data is the production database, so a failed update
@@ -134,13 +139,18 @@ abstract class ExploreDatabase : RoomDatabase() {
 
         private fun track(database: ExploreDatabase) {
             instance = database
-            handedOut.add(database)
+            handedOut.add(WeakReference(database))
+        }
+
+        private fun closeHandedOut() {
+            handedOut.removeAll { it.get() == null }
+            handedOut.forEach { it.get()?.close() }
         }
 
         @VisibleForTesting
         internal fun resetInstanceForTest() {
             instance = null
-            handedOut.forEach { it.close() }
+            closeHandedOut()
             handedOut.clear()
         }
 
