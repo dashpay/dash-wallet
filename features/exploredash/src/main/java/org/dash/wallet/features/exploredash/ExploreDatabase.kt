@@ -79,6 +79,10 @@ abstract class ExploreDatabase : RoomDatabase() {
         private val log = LoggerFactory.getLogger(ExploreDatabase::class.java)
         private var instance: ExploreDatabase? = null
 
+        // Injected DAOs keep the instance they came from for the whole session, and a query on
+        // a closed one reopens it. Each is closed again before a swap so none stays on the old file.
+        private val handedOut = mutableListOf<ExploreDatabase>()
+
         // Held only to close, rename and open: a caller on the main thread may be waiting for it,
         // so the download and the rebuild from the bundled asset stay outside.
         private val swapMutex = Mutex()
@@ -98,9 +102,8 @@ abstract class ExploreDatabase : RoomDatabase() {
             openTracked(context, exploreConfig) {
                 // Cleared before the close and the swap: if either throws, nobody is handed a
                 // closed database. Under the lock nobody opens the file that is being replaced.
-                val previous = instance
                 instance = null
-                previous?.close()
+                handedOut.forEach { it.close() }
                 promoteStagingToProduction(context, EXPLORE_DB_STAGING_NAME)
                 // Told before the timestamp is recorded: the file is replaced even if that write fails
                 onReplaced()
@@ -117,7 +120,7 @@ abstract class ExploreDatabase : RoomDatabase() {
         ): ExploreDatabase {
             val opened = swapMutex.withLock {
                 swap()
-                instance ?: openOrDiscard(context, exploreConfig)?.also { instance = it }
+                instance ?: openOrDiscard(context, exploreConfig)?.also { track(it) }
             }
             if (opened != null) {
                 return opened
@@ -125,15 +128,20 @@ abstract class ExploreDatabase : RoomDatabase() {
 
             val isAssetStaged = stageAsset(context, exploreConfig)
             return swapMutex.withLock {
-                instance ?: openRecovered(context, isAssetStaged).also { instance = it }
+                instance ?: openRecovered(context, isAssetStaged).also { track(it) }
             }
+        }
+
+        private fun track(database: ExploreDatabase) {
+            instance = database
+            handedOut.add(database)
         }
 
         @VisibleForTesting
         internal fun resetInstanceForTest() {
-            val previous = instance
             instance = null
-            previous?.close()
+            handedOut.forEach { it.close() }
+            handedOut.clear()
         }
 
         /** Opens the production file; one that cannot be opened is deleted and null is returned. */

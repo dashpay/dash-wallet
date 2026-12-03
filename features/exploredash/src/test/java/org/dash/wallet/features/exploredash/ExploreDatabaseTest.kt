@@ -444,6 +444,25 @@ class ExploreDatabaseTest {
     }
 
     @Test
+    fun daoQueriedDuringTheDownload_readsTheSecondFileAfterTheSync() = runBlocking {
+        val config = updateConfig()
+        val files = GCExploreDatabase(appContext, config, mock(), mock())
+        val asset = updateZipWithCountries(files, "asset.zip", "US")
+        val remote = updateZipWithCountries(files, "remote.zip", "US", "GB")
+        val dao = ExploreDatabase.getAppDatabase(appContext, config).merchantDao()
+        val duringDownload = CopyOnWriteArrayList<List<String>>()
+        // a search while the catalog downloads reopens the session's first instance on the bundled file
+        val repository = TwoSwapRepository(files, asset, remote) {
+            duringDownload.add(withContext(Dispatchers.IO) { dao.getCountries() }.sorted())
+        }
+
+        syncWorker(repository, ExploreDataSyncStatus(), config).doWork()
+
+        assertEquals(listOf(listOf("US")), duringDownload.toList())
+        assertEquals(listOf("GB", "US"), withContext(Dispatchers.IO) { dao.getCountries() }.sorted())
+    }
+
+    @Test
     fun updateWithSeveralCountries_listsThemAll() = runTest {
         val config = updateConfig()
         val repository = GCExploreDatabase(appContext, config, mock(), mock())

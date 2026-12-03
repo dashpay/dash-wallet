@@ -421,7 +421,9 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
             binding.countryLabel.isVisible = isShown
             binding.countryBtn.isVisible = isShown
             countryNames = ExploreViewModel.countryNames(countries)
-            if (pickedCountry != null && pickedCountry !in countries) {
+            // An empty list is the catalog not read yet (a restored dialog starts before the
+            // first read), not proof that the pick is gone
+            if (countries.isNotEmpty() && pickedCountry != null && pickedCountry !in countries) {
                 pickedCountry = null
             }
             showCountry()
@@ -438,8 +440,9 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
                 useCheckMark = true
             ) { item, _, dialog ->
                 dialog.dismiss()
-                // The picker's index counts within its search results, so the name identifies the pick
-                val country = names[item.title]
+                // The picker's index counts within its search results, so the name identifies the pick.
+                // Read now: the catalog may have dropped a country since the picker opened.
+                val country = countryNames[item.title]
                 if (country != null || item.title == allCountries) {
                     pickedCountry = country
                     isCountryReset = country == null
