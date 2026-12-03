@@ -16,51 +16,70 @@
  */
 package de.schildbach.wallet.service
 
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.preferencesOf
+import de.schildbach.wallet.service.InactivityReminderBalance.Reminder
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.mockk
 import org.bitcoinj.core.Coin
 import org.dash.wallet.common.data.WalletUIConfig
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 
 class InactivityReminderBalanceTest {
-    private val walletUIConfig = mockk<WalletUIConfig>()
+    private val balance = Coin.valueOf(150_000_000L)
+    private val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
 
     @Test
-    fun `reminds about the stored balance`() {
-        coEvery { walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) } returns 150_000_000L
+    fun `reminds about the stored balance, with the amount while autohide is off`() {
+        assertEquals(Reminder(balance, hideAmount = false), InactivityReminderBalance.decide(balance.value, false))
+        assertEquals("never set", Reminder(balance, hideAmount = false), InactivityReminderBalance.decide(balance.value, null))
+    }
 
-        assertEquals(Coin.valueOf(150_000_000L), InactivityReminderBalance.read(walletUIConfig))
+    @Test
+    fun `autohide leaves the amount out`() {
+        assertEquals(Reminder(balance, hideAmount = true), InactivityReminderBalance.decide(balance.value, true))
     }
 
     @Test
     fun `no reminder when nothing is stored or the stored balance is zero`() {
-        assertNull(InactivityReminderBalance.toRemind(null))
-        assertNull(InactivityReminderBalance.toRemind(0L))
+        assertNull(InactivityReminderBalance.decide(null, false))
+        assertNull(InactivityReminderBalance.decide(0L, false))
     }
 
     @Test
-    fun `the amount is shown only when autohide is off`() {
-        coEvery { walletUIConfig.getPreservingErrors(WalletUIConfig.AUTO_HIDE_BALANCE) } returns false
-        assertFalse(InactivityReminderBalance.hideAmount(walletUIConfig))
+    fun `the balance and autohide come from one read`() {
+        coEvery { walletUIConfig.snapshotPreservingErrors() } returns preferencesOf(
+            WalletUIConfig.LAST_TOTAL_BALANCE to balance.value,
+            WalletUIConfig.AUTO_HIDE_BALANCE to true
+        )
 
-        coEvery { walletUIConfig.getPreservingErrors(WalletUIConfig.AUTO_HIDE_BALANCE) } returns null
-        assertFalse("never set", InactivityReminderBalance.hideAmount(walletUIConfig))
+        assertEquals(Reminder(balance, hideAmount = true), InactivityReminderBalance.read(walletUIConfig))
+        coVerify(exactly = 1) { walletUIConfig.snapshotPreservingErrors() }
+    }
 
-        coEvery { walletUIConfig.getPreservingErrors(WalletUIConfig.AUTO_HIDE_BALANCE) } returns true
-        assertTrue(InactivityReminderBalance.hideAmount(walletUIConfig))
+    /** Reset Wallet cleared the store: the balance is gone with the setting, so nothing to show. */
+    @Test
+    fun `a cleared store means no reminder`() {
+        coEvery { walletUIConfig.snapshotPreservingErrors() } returns emptyPreferences()
+
+        assertNull(InactivityReminderBalance.read(walletUIConfig))
     }
 
     @Test
-    fun `an unreadable autohide setting hides the amount`() {
-        coEvery {
-            walletUIConfig.getPreservingErrors(WalletUIConfig.AUTO_HIDE_BALANCE)
-        } throws IOException("unreadable")
+    fun `an unreadable store means no reminder`() {
+        coEvery { walletUIConfig.snapshotPreservingErrors() } throws IOException("unreadable")
 
-        assertTrue(InactivityReminderBalance.hideAmount(walletUIConfig))
+        assertNull(InactivityReminderBalance.read(walletUIConfig))
+    }
+
+    @Test
+    fun `installing a wallet removes the previous wallet's stored balance`() {
+        InactivityReminderBalance.forgetOnWalletInstall(walletUIConfig)
+
+        coVerify(timeout = 5_000) { walletUIConfig.remove(WalletUIConfig.LAST_TOTAL_BALANCE) }
     }
 }

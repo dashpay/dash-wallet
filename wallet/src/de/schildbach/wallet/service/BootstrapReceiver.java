@@ -17,7 +17,6 @@
 
 package de.schildbach.wallet.service;
 
-import org.bitcoinj.core.Coin;
 import org.bitcoinj.utils.ContextPropagatingThreadFactory;
 import org.dash.wallet.common.money.MonetaryFormat;
 import org.bitcoinj.wallet.Wallet;
@@ -142,18 +141,18 @@ public class BootstrapReceiver extends BroadcastReceiver {
         }
         // The stored last-known balance, as on the home header: the dashj wallet's own
         // balance is frozen after the cutover to the SDK.
-        final Coin balance = InactivityReminderBalance.read(walletUIConfig);
-        if (balance == null)
+        final InactivityReminderBalance.Reminder reminder = InactivityReminderBalance.read(walletUIConfig);
+        if (reminder == null)
             return;
 
         log.info("detected balance, showing inactivity notification");
 
         final MonetaryFormat btcFormat = config.getFormat();
         final String title = application.getString(R.string.notification_inactivity_title);
-        final String text = InactivityReminderBalance.hideAmount(walletUIConfig)
+        final String text = reminder.getHideAmount()
                 ? application.getString(R.string.notification_inactivity_message_hidden)
                 : application.getString(R.string.notification_inactivity_message,
-                        btcFormat.format(org.dash.wallet.common.money.Coin.valueOf(balance.getValue())));
+                        btcFormat.format(org.dash.wallet.common.money.Coin.valueOf(reminder.getBalance().getValue())));
 
         final NotificationCompat.Builder notification = new NotificationCompat.Builder(application,
                 Constants.NOTIFICATION_CHANNEL_ID_TRANSACTIONS);
