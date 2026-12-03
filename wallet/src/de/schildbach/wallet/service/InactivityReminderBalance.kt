@@ -18,6 +18,10 @@ package de.schildbach.wallet.service
 
 import androidx.annotation.WorkerThread
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Coin
 import org.dash.wallet.common.data.WalletUIConfig
@@ -30,29 +34,52 @@ import org.slf4j.LoggerFactory
  */
 object InactivityReminderBalance {
     private val log = LoggerFactory.getLogger(InactivityReminderBalance::class.java)
-
-    /** The amount to remind about: null (no reminder) when nothing is stored or it is zero. */
-    @JvmStatic
-    fun toRemind(storedDuffs: Long?): Coin? = storedDuffs?.let(Coin::valueOf)?.takeIf { it.isPositive }
-
-    /** [toRemind] for the stored balance. An unreadable store reads as nothing stored. */
-    @WorkerThread
-    @JvmStatic
-    fun read(walletUIConfig: WalletUIConfig): Coin? =
-        toRemind(runBlocking { walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) })
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     /**
-     * Whether the amount stays out of the notification text: Autohide Balance is on, or it
-     * cannot be read. The text reaches notification listeners and the lock screen.
+     * What the reminder shows. [hideAmount]: Autohide Balance is on, so the amount stays
+     * out of the text, which reaches notification listeners and the lock screen.
+     */
+    data class Reminder(val balance: Coin, val hideAmount: Boolean)
+
+    /** Null (no reminder) when nothing is stored or it is zero. */
+    @JvmStatic
+    fun decide(storedDuffs: Long?, autohide: Boolean?): Reminder? =
+        storedDuffs?.let(Coin::valueOf)?.takeIf { it.isPositive }?.let { Reminder(it, autohide ?: false) }
+
+    /**
+     * [decide] for the stored balance and Autohide, from one read of the store: a Reset
+     * Wallet clearing it cannot pair the old balance with the cleared (absent, so off)
+     * setting. An unreadable store means no reminder.
      */
     @WorkerThread
     @JvmStatic
-    fun hideAmount(walletUIConfig: WalletUIConfig): Boolean = try {
-        runBlocking { walletUIConfig.getPreservingErrors(WalletUIConfig.AUTO_HIDE_BALANCE) } ?: false
+    fun read(walletUIConfig: WalletUIConfig): Reminder? = try {
+        val stored = runBlocking { walletUIConfig.snapshotPreservingErrors() }
+        decide(stored[WalletUIConfig.LAST_TOTAL_BALANCE], stored[WalletUIConfig.AUTO_HIDE_BALANCE])
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        log.warn("cannot read the autohide balance setting, hiding the amount", e)
-        true
+        log.warn("cannot read the stored balance, not showing the inactivity reminder", e)
+        null
+    }
+
+    /**
+     * Removes the stored balance when a created or restored wallet is installed: it is the
+     * previous wallet's (a restore from the recovery screen does not reset settings), and
+     * the new wallet stores its own once it syncs. In the background: an install may run on
+     * the main thread. A failure is logged, and the old value stays until the new wallet's.
+     */
+    @JvmStatic
+    fun forgetOnWalletInstall(walletUIConfig: WalletUIConfig) {
+        scope.launch {
+            try {
+                walletUIConfig.remove(WalletUIConfig.LAST_TOTAL_BALANCE)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("could not remove the previous wallet's stored balance", e)
+            }
+        }
     }
 }
