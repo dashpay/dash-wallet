@@ -1301,6 +1301,13 @@ public class WalletApplication extends MultiDexApplication
                 log.warn("refusing to install a created or restored wallet: a saved wallet is already installed");
                 return WalletInstallResult.ALREADY_INSTALLED;
             }
+            // A created or restored wallet: the stored last-known balance is the previous
+            // wallet's (a restore from the recovery screen keeps settings). Removed before the
+            // new wallet is published, so nothing reads it as this one's. Forgot-PIN recovery
+            // restores the same seed, so its stored balance stays.
+            if (!replaceInstalled) {
+                InactivityReminderBalance.forgetStoredBalance(walletUIConfig);
+            }
             return setWallet(newWallet) ? WalletInstallResult.INSTALLED : WalletInstallResult.REFUSED;
         }
     }
@@ -1341,9 +1348,6 @@ public class WalletApplication extends MultiDexApplication
         // what the previous wallet file held durably is not in this one.
         reportWalletChangedToContactPayments();
         walletStateFlow.setValue(newWallet);
-        // The stored last-known balance is the replaced wallet's: the inactivity reminder
-        // and the header seed must not show it as this one's.
-        InactivityReminderBalance.forgetOnWalletInstall(walletUIConfig);
         // TODO: move to a wallet creation class
         if (!wallet.hasKeyChain(Constants.BIP44_PATH)) {
             wallet.addKeyChain(Constants.BIP44_PATH);
@@ -1695,7 +1699,7 @@ public class WalletApplication extends MultiDexApplication
         }, "wallet-startup-maintenance").start();
 
         // setup WalletBalanceObserver
-        walletBalanceObserver = new WalletBalanceObserver(wallet, walletUIConfig, dashPayConfig);
+        walletBalanceObserver = new WalletBalanceObserver(wallet, walletUIConfig);
 
         // Parity-free cutover (QA directive): make the SDK L1-primary from the FIRST
         // launch for EVERY wallet — UPGRADES included, not just fresh create/restore

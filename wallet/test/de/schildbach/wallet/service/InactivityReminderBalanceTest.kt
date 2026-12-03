@@ -77,9 +77,16 @@ class InactivityReminderBalanceTest {
     }
 
     @Test
-    fun `installing a wallet removes the previous wallet's stored balance`() {
-        InactivityReminderBalance.forgetOnWalletInstall(walletUIConfig)
+    fun `installing a wallet removes the previous wallet's stored balance before returning`() {
+        InactivityReminderBalance.forgetStoredBalance(walletUIConfig)
 
-        coVerify(timeout = 5_000) { walletUIConfig.remove(WalletUIConfig.LAST_TOTAL_BALANCE) }
+        coVerify(exactly = 1) { walletUIConfig.remove(WalletUIConfig.LAST_TOTAL_BALANCE) }
+    }
+
+    @Test
+    fun `a failed removal does not stop the install`() {
+        coEvery { walletUIConfig.remove(WalletUIConfig.LAST_TOTAL_BALANCE) } throws IOException("unwritable")
+
+        InactivityReminderBalance.forgetStoredBalance(walletUIConfig)
     }
 }
