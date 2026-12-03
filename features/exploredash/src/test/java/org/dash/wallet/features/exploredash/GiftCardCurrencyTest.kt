@@ -17,6 +17,9 @@
 
 package org.dash.wallet.features.exploredash
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.features.exploredash.data.dashspend.piggycards.model.Brand
 import org.dash.wallet.features.exploredash.data.dashspend.piggycards.model.Giftcard
@@ -34,6 +37,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.doReturn
+import org.mockito.kotlin.doSuspendableAnswer
 import org.mockito.kotlin.mock
 import java.math.BigDecimal
 import java.math.MathContext
@@ -216,6 +220,50 @@ class GiftCardCurrencyTest {
         val total = GiftCardCurrency.discountedTotal(mapOf(100.0 to 1), "USD") { discount }
 
         assertEquals("95.90", total.toPlainString())
+    }
+
+    @Test
+    fun piggyCards_anOvertakenRequestDoesNotReplaceTheNewerProducts() = runBlocking {
+        fun card(discount: Double) = Giftcard(
+            id = 7,
+            name = "Acme",
+            description = "",
+            image = "",
+            priceType = "range",
+            currency = "USD",
+            discountPercentage = discount,
+            minDenomination = 10.0,
+            maxDenomination = 500.0,
+            denomination = "",
+            fee = 0,
+            quantity = 1,
+            brandId = 42
+        )
+        val olderStarted = CompletableDeferred<Unit>()
+        val olderMayFinish = CompletableDeferred<Unit>()
+        var calls = 0
+        val api = mock<PiggyCardsApi> {
+            onBlocking { getBrands(any()) } doReturn listOf(Brand("42", "Acme"))
+            onBlocking { getGiftCards(any(), any()) } doSuspendableAnswer {
+                calls++
+                if (calls == 1) {
+                    olderStarted.complete(Unit)
+                    olderMayFinish.await()
+                    GiftcardResponse(200, "", listOf(card(10.0)))
+                } else {
+                    GiftcardResponse(200, "", listOf(card(5.6)))
+                }
+            }
+        }
+        val piggyCards = PiggyCardsRepository(api, mock())
+
+        val older = async(Dispatchers.Default) { piggyCards.getMerchant("42") }
+        olderStarted.await()
+        piggyCards.getMerchant("42")
+        olderMayFinish.complete(Unit)
+        older.await()
+
+        assertTrue(piggyCards.getGiftCardDiscount("42", 100.0) < 0.041)
     }
 
     @Test
