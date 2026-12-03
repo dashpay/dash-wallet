@@ -151,7 +151,6 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
         // force the sheet to expand (full height + scrollable body with pinned buttons).
         // Tune this value if clipping is still observed.
         private const val SMALL_SCREEN_HEIGHT_DP = 720
-        private val currencyFormatNoSymbol = NumberFormat.getInstance()
     }
 
     private val viewModel by exploreViewModels<DashSpendViewModel>()
@@ -208,6 +207,9 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
         val shownOrder = quote.order
         val noCentsFormat = GiftCardCurrency.displayFormat(cardCurrency, trimZeroDecimals = true)
         val currencyFormat = GiftCardCurrency.displayFormat(cardCurrency)
+        val currencyFormatNoSymbol = NumberFormat.getInstance().apply {
+            maximumFractionDigits = currencyFormat.maximumFractionDigits
+        }
 
         val orderEntries = shownOrder.entries
         val orderTotalAmount = orderEntries.sumOf { it.key * it.value }
