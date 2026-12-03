@@ -75,16 +75,28 @@ end
 # and ignores version_codes_to_retain, so it can neither add a retained code
 # the source release lacks nor drop one for a retain:none run. This is the same
 # edit as Supply::Uploader#promote_track with the version codes made explicit.
-def promote_play_release(from:, to:, version_code:, rollout:, retain:)
+def promote_play_release(**args)
+  # fastlane runs lane code inside fastlane/ and only its actions from the
+  # repository root, which is what the Appfile's credentials path is relative to.
+  Dir.chdir(repo_root) { promote_play_release_from_repo_root(**args) }
+end
+
+def promote_play_release_from_repo_root(from:, to:, version_code:, rollout:, retain:)
   require 'supply'
   require 'supply/options'
 
-  # Credentials and package name come from the Appfile through the defaults.
+  # Credentials and package name come from the Appfile through the defaults,
+  # and supply's own SUPPLY_* environment settings apply as they do to supply.
   Supply.config = FastlaneCore::Configuration.create(
     Supply::Options.available_options,
     { track: from, track_promote_to: to, rollout: rollout.to_s, version_code: version_code }
   )
   version_codes = ([version_code] + retain).uniq
+  validate_only = Supply.config[:validate_only]
+  promoted_status = Supply.config[:track_promote_release_status]
+  if promoted_status == Supply::ReleaseStatus::DRAFT
+    UI.user_error!("Cannot specify rollout percentage when the track promote release status is set to 'draft'")
+  end
 
   client = Supply::Client.make_from_config
   client.begin_edit(package_name: Supply.config[:package_name])
@@ -106,7 +118,7 @@ def promote_play_release(from:, to:, version_code:, rollout:, retain:)
       release.status = Supply::ReleaseStatus::IN_PROGRESS
       release.user_fraction = fraction
     else
-      release.status = Supply::ReleaseStatus::COMPLETED
+      release.status = promoted_status
       release.user_fraction = nil
     end
 
@@ -117,7 +129,11 @@ def promote_play_release(from:, to:, version_code:, rollout:, retain:)
 
     UI.message("Promoting #{version_codes.join(', ')} from '#{from}' to '#{to}' at rollout #{rollout}...")
     client.update_track(to, track_to)
-    client.commit_current_edit!
+    if validate_only
+      client.validate_current_edit!
+    else
+      client.commit_current_edit!
+    end
   rescue StandardError
     # Nothing reaches Play until the commit, so drop the edit and report.
     begin
@@ -127,7 +143,11 @@ def promote_play_release(from:, to:, version_code:, rollout:, retain:)
     end
     raise
   end
-  UI.success("Promoted #{version_codes.join(', ')} to '#{to}'")
+  if validate_only
+    UI.success("Validated the promotion of #{version_codes.join(', ')} to '#{to}' with Google Play, nothing was changed")
+  else
+    UI.success("Promoted #{version_codes.join(', ')} to '#{to}'")
+  end
 end
 
 def ci_keystore_path
