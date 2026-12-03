@@ -25,7 +25,7 @@ v12.0.3
   - Updated to Dash Platform Kotlin SDK 5.1.0-int43 and dashj-platform 5.1.0 for Platform 5.1 (#1742, #1782)
   - Removed Conscrypt, clearing the Google Play 16 KB page size warning (#1712)
   - Release builds write native debug symbols for Play Console (#1686)
-  - dashj-platform is taken from Maven Central, not from a local Maven copy, unless a build asks for it (#1782)
+  - A release version of dashj-platform is always taken from Maven Central, never from a local Maven copy (#1782)
 
 v12.0.2
   Includes everything in v11.9.2: DashConnect on mainnet with the v2 one-QR flow, the redesigned approve sheet and Connections page, and the removal of the CrowdNode integration (#1604, #1662, #1664, #1670, #1674)

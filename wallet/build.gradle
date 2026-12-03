@@ -39,13 +39,11 @@ ext {
     ]
 }
 repositories {
-    // Same filter as the root build.gradle: dashj-platform comes from Maven
-    // Central unless -PdashjPlatformFromMavenLocal=true.
+    // Same filter as the root build.gradle: a release version of
+    // dashj-platform never comes from ~/.m2, a -SNAPSHOT version may.
     mavenLocal {
         content {
-            if (!rootProject.ext.dashjPlatformFromMavenLocal) {
-                excludeGroup 'org.dashj.platform'
-            }
+            excludeVersionByRegex('org\\.dashj\\.platform', '.*', rootProject.ext.dashjPlatformReleaseVersions)
         }
     }
     mavenCentral()

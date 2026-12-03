@@ -89,21 +89,19 @@ plugins {
 def githubPackagesUser = System.getenv('GITHUB_ACTOR') ?: findProperty('gpr.user')
 def githubPackagesToken = System.getenv('GITHUB_TOKEN') ?: findProperty('gpr.token')
 
-// org.dashj.platform (dashj-platform, dppVersion above) is a release on Maven
-// Central. It is NOT taken from ~/.m2 unless asked for: a copy published
-// locally under the same version would otherwise win on every build made on
-// that machine, a Play bundle included, and ship different bytes from the
-// release this file names. To build against a local dashj-platform:
-//   ./gradlew ... -PdashjPlatformFromMavenLocal=true
-ext.dashjPlatformFromMavenLocal = findProperty('dashjPlatformFromMavenLocal') == 'true'
+// org.dashj.platform (dashj-platform, dppVersion above): only a -SNAPSHOT
+// version may come from ~/.m2. A release version always resolves from Maven
+// Central, so a copy published locally under the same version cannot replace
+// the release in a build made on that machine, a Play bundle included. To
+// build against a local dashj-platform, publish it as a -SNAPSHOT and pin
+// that version in dppVersion.
+ext.dashjPlatformReleaseVersions = '^(?!.*-SNAPSHOT$).*$'
 
 allprojects {
     repositories {
         mavenLocal {
             content {
-                if (!rootProject.ext.dashjPlatformFromMavenLocal) {
-                    excludeGroup 'org.dashj.platform'
-                }
+                excludeVersionByRegex('org\\.dashj\\.platform', '.*', rootProject.ext.dashjPlatformReleaseVersions)
             }
         }
         // org.dashj:dash-sdk-android pre-release snapshots are published to GitHub
