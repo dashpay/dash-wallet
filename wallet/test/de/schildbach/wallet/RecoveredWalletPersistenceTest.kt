@@ -8,6 +8,8 @@ import de.schildbach.wallet.ui.WalletUriHandlerActivity
 import de.schildbach.wallet.ui.degradedScreenActions
 import de.schildbach.wallet.ui.redirectDegradedWallet
 import de.schildbach.wallet.util.SafeModeRetryWaiters
+import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
@@ -1266,6 +1268,31 @@ class RecoveredWalletPersistenceTest {
         assertSame(first, setupApp.wallet)
         assertEquals(WalletApplication.WalletInstallResult.INSTALLED, setupApp.installWallet(second, true))
         assertSame(second, setupApp.wallet)
+    }
+
+    /**
+     * The stored last-known balance is the previous wallet's: an onboarding install removes
+     * it before the new wallet is published. Forgot-PIN recovery restores the same seed, so
+     * it keeps it.
+     */
+    @Test
+    fun `an onboarding install removes the stored balance before publishing, a forgot-PIN install keeps it`() {
+        ReflectionHelpers.setField(app, "wallet", null)
+        ReflectionHelpers.setField(app, "committedWallet", null)
+        val setupApp = setupCapableApp()
+        val walletUIConfig = getField("walletUIConfig") as org.dash.wallet.common.data.WalletUIConfig
+        val first = replacementWallet()
+        var publishedAtRemoval: Wallet? = first
+        coEvery { walletUIConfig.remove(org.dash.wallet.common.data.WalletUIConfig.LAST_TOTAL_BALANCE) } answers {
+            publishedAtRemoval = setupApp.wallet
+        }
+
+        assertEquals(WalletApplication.WalletInstallResult.INSTALLED, setupApp.installWallet(first, false))
+        assertNull("removed before the new wallet is published", publishedAtRemoval)
+        setupApp.saveWalletAndFinalizeInitialization()
+
+        assertEquals(WalletApplication.WalletInstallResult.INSTALLED, setupApp.installWallet(replacementWallet(), true))
+        coVerify(exactly = 1) { walletUIConfig.remove(org.dash.wallet.common.data.WalletUIConfig.LAST_TOTAL_BALANCE) }
     }
 
     /**

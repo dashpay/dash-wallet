@@ -18,10 +18,6 @@ package de.schildbach.wallet.service
 
 import androidx.annotation.WorkerThread
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Coin
 import org.dash.wallet.common.data.WalletUIConfig
@@ -34,7 +30,6 @@ import org.slf4j.LoggerFactory
  */
 object InactivityReminderBalance {
     private val log = LoggerFactory.getLogger(InactivityReminderBalance::class.java)
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     /**
      * What the reminder shows. [hideAmount]: Autohide Balance is on, so the amount stays
@@ -65,21 +60,21 @@ object InactivityReminderBalance {
     }
 
     /**
-     * Removes the stored balance when a created or restored wallet is installed: it is the
-     * previous wallet's (a restore from the recovery screen does not reset settings), and
-     * the new wallet stores its own once it syncs. In the background: an install may run on
-     * the main thread. A failure is logged, and the old value stays until the new wallet's.
+     * Removes the stored balance before a created or restored wallet is installed: it is the
+     * previous wallet's, and the new wallet stores its own once it syncs. Blocks, so the caller
+     * publishes the new wallet only after the removal. A failure is logged and the install goes
+     * on: a store that cannot be written is unlikely to be read, and an unreadable one shows no
+     * reminder.
      */
+    @WorkerThread
     @JvmStatic
-    fun forgetOnWalletInstall(walletUIConfig: WalletUIConfig) {
-        scope.launch {
-            try {
-                walletUIConfig.remove(WalletUIConfig.LAST_TOTAL_BALANCE)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                log.warn("could not remove the previous wallet's stored balance", e)
-            }
+    fun forgetStoredBalance(walletUIConfig: WalletUIConfig) {
+        try {
+            runBlocking { walletUIConfig.remove(WalletUIConfig.LAST_TOTAL_BALANCE) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("could not remove the previous wallet's stored balance", e)
         }
     }
 }

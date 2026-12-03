@@ -17,8 +17,6 @@
 package de.schildbach.wallet.transactions
 
 import android.app.Application
-import de.schildbach.wallet.service.platform.sdk.CutoverState
-import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -34,9 +32,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import java.io.IOException
 
-/** The dashj observer stores the balance only while dashj owns L1. */
+/** The SDK owns the stored last-known balance; the dashj observer only shows its own. */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [29], manifest = Config.NONE)
 class WalletBalanceObserverPersistTest {
@@ -49,44 +46,15 @@ class WalletBalanceObserverPersistTest {
     private val walletUIConfig = mockk<WalletUIConfig>(relaxed = true) {
         coEvery { get(WalletUIConfig.LAST_TOTAL_BALANCE) } returns seeded.value
     }
-    private val dashPayConfig = mockk<DashPayConfig>(relaxed = true)
-
-    /**
-     * Waits for the startup emission ([seeded]), then runs the live path and waits for its
-     * [balance], which is published only after its persist decision.
-     */
-    private fun emitLive(): WalletBalanceObserver =
-        WalletBalanceObserver(wallet, walletUIConfig, dashPayConfig).also { observer ->
-            runBlocking { withTimeout(5_000) { observer.totalBalance.first { it == seeded } } }
-            observer.emitBalances()
-            runBlocking { withTimeout(5_000) { observer.totalBalance.first { it == balance } } }
-        }
-
-    private fun emitWithState(state: String?): WalletBalanceObserver {
-        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } returns state
-        return emitLive()
-    }
 
     @Test
-    fun `before the cutover the dashj balance is stored`() {
-        emitWithState(CutoverState.DUAL_RUNNING.name)
+    fun `a dashj balance is shown but never stored`() {
+        val observer = WalletBalanceObserver(wallet, walletUIConfig)
+        runBlocking { withTimeout(5_000) { observer.totalBalance.first { it == seeded } } }
+        observer.emitBalances()
+        runBlocking { withTimeout(5_000) { observer.totalBalance.first { it == balance } } }
 
-        coVerify(exactly = 1) { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, balance.value) }
-    }
-
-    @Test
-    fun `after the cutover a dashj diagnostic estimate is not stored`() {
-        val observer = emitWithState(CutoverState.CUT_OVER.name)
-
-        assertEquals("still shown live", balance, observer.totalBalance.value)
-        coVerify(exactly = 0) { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, any<Long>()) }
-    }
-
-    @Test
-    fun `an unreadable cutover state stores nothing`() {
-        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } throws IOException("unreadable")
-        emitLive()
-
+        assertEquals(balance, observer.totalBalance.value)
         coVerify(exactly = 0) { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, any<Long>()) }
     }
 }
