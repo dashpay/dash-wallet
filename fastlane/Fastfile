@@ -53,7 +53,8 @@ def retained_version_codes(options)
 
   codes = raw.split(/[,\s]+/)
   bad = codes.reject { |code| code.match?(/\A[1-9]\d*\z/) }
-  unless bad.empty?
+  # A value of only separators parses to nothing; that is a typo, not retain:none.
+  if codes.empty? || !bad.empty?
     UI.user_error!("retain: takes comma separated version codes or 'none', got '#{raw}'")
   end
   codes.map(&:to_i).uniq
