@@ -104,6 +104,8 @@ platform :android do
 		File.readlines(f).each_with_index do |line, idx|
 			# Comments can name a SNAPSHOT version; only a declaration is a hit.
 			next if line.lstrip.start_with?("//", "/*", "*", "#")
+			# The mavenLocal filter regex names SNAPSHOT but declares no dependency.
+			next if line.include?("dashjPlatformReleaseVersions")
 			snapshot_hits << "#{f}:#{idx + 1}: #{line.strip}" if line.include?("SNAPSHOT")
 		end
 	end
