@@ -877,8 +877,15 @@ android.applicationVariants.all { variant ->
             def outDir = target.dir
             def mappingTask = tasks.register("archive${variantName.capitalize()}${kind}Mapping") {
                 description = "Copies the ${variantName} R8 mapping.txt next to its ${kind} as ${archiveName}"
-                onlyIf { mappingFile.exists() && outDir.exists() }
                 doLast {
+                    if (!mappingFile.exists()) {
+                        logger.warn("Skipping R8 mapping archive for ${variantName} ${kind}: ${mappingFile} not found")
+                        return
+                    }
+                    if (!outDir.exists()) {
+                        logger.warn("Skipping R8 mapping archive for ${variantName} ${kind}: ${outDir} not found")
+                        return
+                    }
                     def archived = new File(outDir, archiveName)
                     java.nio.file.Files.copy(mappingFile.toPath(), archived.toPath(),
                             java.nio.file.StandardCopyOption.REPLACE_EXISTING)
