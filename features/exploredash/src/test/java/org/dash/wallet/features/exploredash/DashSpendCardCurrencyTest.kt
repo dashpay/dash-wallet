@@ -50,6 +50,7 @@ import org.dash.wallet.common.services.WalletSession
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.transactions.TxInfo
 import org.dash.wallet.common.ui.enter_amount.AmountInputRules
+import org.dash.wallet.common.util.Constants
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderDao
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
@@ -211,6 +212,9 @@ class DashSpendCardCurrencyTest {
         rateFlow(currency).value = ExchangeRate(currency, dashPrice)
     }
 
+    // More than any test orders, unless the test is about the balance.
+    private var walletBalance: Dash = Dash.valueOf(100_000_000_000L)
+
     private fun viewModel(): DashSpendViewModel {
         val config = mock<CTXSpendConfig> {
             on { observeSecureData(any()) } doReturn emptyFlow()
@@ -252,7 +256,7 @@ class DashSpendCardCurrencyTest {
 
         return DashSpendViewModel(
             mock<WalletDataProvider> {
-                on { observeTotalBalance() } doReturn flowOf(Dash.COIN)
+                on { observeTotalBalance() } doReturn flowOf(walletBalance)
             },
             exchangeRates,
             mock<Configuration>(),
@@ -572,9 +576,89 @@ class DashSpendCardCurrencyTest {
     }
 
     @Test
+    fun rateFallingWhileTheConfirmationIsOpen_ordersNothing() = runBlocking {
+        ctxSells("USD", listOf("5", "500"))
+        setRate("USD", "25")
+        walletBalance = Dash.COIN
+        val viewModel = viewModel()
+        viewModel.openCtxMerchant()
+        viewModel.enter("25")
+        val shown = checkNotNull(viewModel.currentQuote())
+
+        // 25 USD is now 2.5 DASH against a 1 DASH balance
+        setRate("USD", "10")
+
+        val refusal = assertThrows(CTXSpendException::class.java) { runBlocking { viewModel.purchaseGiftCard(shown) } }
+        assertEquals(R.string.insufficient_money_msg, refusal.resourceString?.resourceId)
+        verifyBlocking(api, never()) { purchaseGiftCard(any()) }
+    }
+
+    // Invariant: no confirmation, and so no order, for a Dash amount the wallet cannot cover.
+    @Test
+    fun rateFallingBelowTheBalance_closesTheWayToTheConfirmation() = runBlocking {
+        ctxSells("USD", listOf("5", "500"))
+        setRate("USD", "25")
+        walletBalance = Dash.COIN
+        val viewModel = viewModel()
+        viewModel.openCtxMerchant()
+        viewModel.enter("25")
+        assertTrue(viewModel.canOpenConfirmation())
+
+        // 25 USD is now 2.5 DASH against a 1 DASH balance
+        setRate("USD", "10")
+
+        assertNull(viewModel.purchaseBlock)
+        assertFalse(viewModel.canOpenConfirmation())
+
+        setRate("USD", "25")
+        assertTrue(viewModel.canOpenConfirmation())
+    }
+
+    @Test
+    fun continueRefusesWhatConfirmWouldRefuse() = runBlocking {
+        ctxSells("USD", listOf("5", "500"))
+        setRate("USD", "25")
+        // 25 USD is 1 DASH, paid as 0.95 DASH after the 5% discount. With 20 fees (0.0002 DASH)
+        // kept back, this balance leaves 0.949995 DASH: 500 duffs short of the payment.
+        walletBalance = Dash.valueOf(95_019_500L)
+        val viewModel = viewModel()
+        viewModel.openCtxMerchant()
+
+        viewModel.enter("25")
+
+        assertTrue(viewModel.exceedsBalance())
+    }
+
+    @Test
+    fun continueAgreesWithConfirmOnAnOddCentAmount() = runBlocking {
+        ctxSells("USD", listOf("5", "500"))
+        setRate("USD", "25")
+        walletBalance = Dash.COIN
+        val probe = viewModel()
+        probe.openCtxMerchant()
+        probe.enter("25.01")
+        val quote = probe.currentQuote()!!
+        val price = GiftCardPaymentGuard.approvedAmount(quote.total, quote.currency, probe.cardExchangeRate!!)!!
+        val reserve = Constants.DEFAULT_TX_FEE.multiply(20)
+
+        walletBalance = price.toDash().plus(reserve)
+        val enough = viewModel()
+        enough.openCtxMerchant()
+        enough.enter("25.01")
+        walletBalance = price.toDash().plus(reserve).minus(Dash.valueOf(1L))
+        val short = viewModel()
+        short.openCtxMerchant()
+        short.enter("25.01")
+
+        assertFalse(enough.exceedsBalance())
+        assertTrue(short.exceedsBalance())
+    }
+
+    @Test
     fun usdMerchant_behavesAsBefore() = runBlocking {
         ctxSells("USD", listOf("5", "500"))
         setRate("USD", "25")
+        walletBalance = Dash.COIN
         val viewModel = viewModel()
 
         viewModel.openCtxMerchant()

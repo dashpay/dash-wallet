@@ -312,11 +312,18 @@ class DashSpendViewModel @Inject constructor(
     val balance: LiveData<Dash>
         get() = _balance
 
+    // What the wallet has reported in this run. The balance restored with the screen can be
+    // from before a spend, so it is shown but never judged against.
+    private val _reportedBalance = MutableStateFlow<Dash?>(null)
+    val reportedBalance: StateFlow<Dash?> = _reportedBalance.asStateFlow()
+
+    // the same spendable amount Confirm judges against, as the face value it pays for
     val balanceWithDiscount: Dash?
-        get() = _balance.value?.let { balance ->
+        get() = _reportedBalance.value?.let { balance ->
             _giftCardMerchant.value?.let { merchant ->
                 val d = merchant.savingsFraction
-                Dash.valueOf((balance.duffs / (1.0 - d)).toLong()).minus(Constants.DEFAULT_TX_FEE.multiply(20))
+                val spendable = balance.minus(Constants.DEFAULT_TX_FEE.multiply(20))
+                Dash.valueOf((spendable.duffs / (1.0 - d)).toLong())
             }
         }
 
@@ -511,7 +518,10 @@ class DashSpendViewModel @Inject constructor(
         walletDataProvider
             .observeTotalDashBalance()
             .distinctUntilChanged()
-            .onEach(_balance::postValue)
+            .onEach {
+                _reportedBalance.value = it
+                _balance.postValue(it)
+            }
             .launchIn(viewModelScope)
 
         // Save balance changes to SavedStateHandle
@@ -602,7 +612,9 @@ class DashSpendViewModel @Inject constructor(
                             throw CTXSpendException(ResourceString(R.string.gift_card_order_changed))
                         }
                         // before the order exists: without a usable rate none is left behind unpaid
-                        confirmedPrice = shown to acceptedPrice(shown)
+                        val accepted = acceptedPrice(shown)
+                        refuseUnlessAffordable(accepted.amount)
+                        confirmedPrice = shown to accepted
                         // read again after the last wait: a catalog sync can repoint the row during it
                         val orderedFrom = quotedSourceId(shown, quotedMerchantId, quotedProvider)
                         if (purchaseBlock != null) {
@@ -842,6 +854,18 @@ class DashSpendViewModel @Inject constructor(
 
     // CTX quotes at the rate of the moment, so a rate from when the screen opened would see a
     // market move as a price change
+    /**
+     * Before the order exists: one the wallet cannot pay would be left behind unpaid. The rate
+     * just read can be lower than the one Continue was judged at.
+     */
+    private fun refuseUnlessAffordable(amount: Coin) {
+        val spendable = _reportedBalance.value?.minus(Constants.DEFAULT_TX_FEE.multiply(20))
+        if (spendable == null || amount.toDash().isGreaterThan(spendable)) {
+            log.error("purchaseGiftCard error: the price at the rate now is above the balance")
+            throw CTXSpendException(ResourceString(R.string.insufficient_money_msg))
+        }
+    }
+
     private suspend fun acceptedPrice(shown: GiftCardQuote): AcceptedPrice {
         val rate = exchangeRates.getFreshExchangeRate(shown.currency, RATE_REFRESH_WAIT_MS)
             ?.takeIf { it.currencyCode == shown.currency }
@@ -1851,11 +1875,23 @@ class DashSpendViewModel @Inject constructor(
     /** True when the wallet cannot cover the selected card, or cannot tell because there is no rate. */
     fun exceedsBalance(): Boolean {
         val rate = cardExchangeRate ?: return true
-        val paymentValue = getFirstCardValueAsFiat() ?: return true
-        val payment = rate.coinFor(paymentValue.toFiat())?.toDash() ?: return true
-        val balanceWithDiscount = balanceWithDiscount ?: return false
-        return payment.isGreaterThan(balanceWithDiscount)
+        val quote = currentQuote() ?: return true
+        if (quote.order.isEmpty()) {
+            return false
+        }
+        // priced and judged exactly as Confirm will: the rounded total against the same reserve
+        val price = GiftCardPaymentGuard.approvedAmount(quote.total, quote.currency, rate) ?: return true
+        val spendable = _reportedBalance.value?.minus(Constants.DEFAULT_TX_FEE.multiply(20)) ?: return false
+        return price.toDash().isGreaterThan(spendable)
     }
+
+    /**
+     * Whether Continue may open the confirmation. The balance is judged at the rate now: it can
+     * have fallen since the amount was entered, and Confirm creates the order. A balance not
+     * reported yet cannot be judged.
+     */
+    fun canOpenConfirmation(): Boolean =
+        purchaseBlock == null && _reportedBalance.value != null && !exceedsBalance()
 
     fun logError(ctxSpendException: Throwable, message: String) {
         analytics.logError(ctxSpendException, message)
