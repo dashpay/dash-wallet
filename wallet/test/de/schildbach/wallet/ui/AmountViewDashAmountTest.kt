@@ -24,12 +24,15 @@ import org.dash.wallet.common.money.Coin
 import org.dash.wallet.common.money.ExchangeRate
 import org.dash.wallet.common.money.Fiat
 import org.dash.wallet.common.ui.enter_amount.AmountView
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.Locale
 
 /**
  * Send and Receive request the Dash amount this view holds. Showing it in fiat, or putting a
@@ -38,6 +41,17 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = android.app.Application::class, sdk = [29])
 class AmountViewDashAmountTest {
+    private val defaultLocale = Locale.getDefault()
+
+    @Before
+    fun useAPointDecimalSeparator() {
+        Locale.setDefault(Locale.US)
+    }
+
+    @After
+    fun restoreLocale() {
+        Locale.setDefault(defaultLocale)
+    }
     private fun amountView(dashPrice: Fiat): AmountView {
         val context = ContextThemeWrapper(ApplicationProvider.getApplicationContext(), R.style.My_Theme)
         return AmountView(context, Robolectric.buildAttributeSet().build()).apply {
