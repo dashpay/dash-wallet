@@ -277,6 +277,26 @@ class GiftCardCurrencyTest {
     }
 
     @Test
+    fun piggyCards_aRefreshThatBeganEarlierNeverReplacesALaterOnesProducts() = runBlocking {
+        var discount = 5.6
+        val api = mock<PiggyCardsApi> {
+            onBlocking { getBrands(any()) } doReturn listOf(Brand("42", "Acme"))
+            onBlocking { getGiftCards(any(), any()) } doSuspendableAnswer {
+                GiftcardResponse(200, "", listOf(piggyCard(discount)))
+            }
+        }
+        val piggyCards = PiggyCardsRepository(api, mock())
+        val earlier = piggyCards.reserveMerchantRequest()
+        val later = piggyCards.reserveMerchantRequest()
+
+        piggyCards.getMerchant("42", later)
+        discount = 10.0
+        piggyCards.getMerchant("42", earlier)
+
+        assertEquals(0.041, piggyCards.getGiftCardDiscount("42", 100.0), 0.0005)
+    }
+
+    @Test
     fun piggyCards_anOlderReplyIsKeptWhenTheNewerRequestFails() = runBlocking {
         val piggyCards = overlappingMerchantRequests { throw IllegalStateException("offline") }
 

@@ -54,6 +54,7 @@ import org.dash.wallet.common.util.Constants
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderDao
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.DenominationType
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GetMerchantResponse
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GiftCardResponse
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.PurchaseGiftCardRequest
@@ -1344,7 +1345,9 @@ class DashSpendCardCurrencyTest {
         val details = UpdatedMerchantDetails("piggycards-source", listOf(10.0, 20.0), "fixed")
         piggyCards.stub {
             onBlocking { getMerchant(any()) } doReturn details
-            onBlocking { getMerchant(any(), any()) } doReturn details
+            onBlocking { getMerchant(any<String>(), any<Long>()) } doReturn details
+            onBlocking { getMerchant(any<String>(), any<DenominationType>()) } doReturn details
+            onBlocking { getMerchant(any<String>(), any<DenominationType>(), any<Long>()) } doReturn details
         }
         val viewModel = viewModel()
         viewModel.selectedProvider = GiftCardProviderType.PiggyCards
@@ -1954,7 +1957,11 @@ class DashSpendCardCurrencyTest {
             onBlocking { isUserSignedIn() } doReturn true
             onBlocking { getMerchant(eq("piggycards-source")) } doReturn piggyCardsAnswer
             // debug builds only ask PiggyCards about its test merchants, and this way
-            onBlocking { getMerchant(eq("piggycards-source"), any()) } doReturn piggyCardsAnswer
+            onBlocking { getMerchant(eq("piggycards-source"), any<Long>()) } doReturn piggyCardsAnswer
+            onBlocking { getMerchant(eq("piggycards-source"), any<DenominationType>()) } doReturn piggyCardsAnswer
+            onBlocking {
+                getMerchant(eq("piggycards-source"), any<DenominationType>(), any<Long>())
+            } doReturn piggyCardsAnswer
         }
         val viewModel = viewModel()
         val testMerchant = merchant().apply { merchantId = PiggyCardsTestMerchants.ALL.first().merchantId }
@@ -1972,7 +1979,7 @@ class DashSpendCardCurrencyTest {
         var discount = 0.10
         piggyCards.stub {
             on { getGiftCardDiscount(any(), any()) } doAnswer { discount }
-            onBlocking { getMerchant(any()) } doAnswer {
+            onBlocking { getMerchant(any<String>(), any<Long>()) } doAnswer {
                 discount = 0.05
                 null
             }
@@ -2820,7 +2827,7 @@ class DashSpendCardCurrencyTest {
     fun piggyCardsRowRepointedAfterTheQuote_isNotOrderedFrom() = runBlocking {
         piggyCards.stub {
             onBlocking { orderGiftcard(any(), any(), any(), any()) } doReturn emptyList()
-            onBlocking { getMerchant(eq("piggycards-source")) } doReturn UpdatedMerchantDetails(
+            onBlocking { getMerchant(eq("piggycards-source"), any<Long>()) } doReturn UpdatedMerchantDetails(
                 id = "piggycards-source",
                 denominations = listOf(10.0, 200.0),
                 denominationsType = "min-max",
