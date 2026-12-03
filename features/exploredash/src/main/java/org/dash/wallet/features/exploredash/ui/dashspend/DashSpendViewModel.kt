@@ -621,6 +621,7 @@ class DashSpendViewModel @Inject constructor(
                             log.error("purchaseGiftCard error: the offer was withdrawn while the rate was looked up")
                             throw CTXSpendException(ResourceString(R.string.gift_card_order_changed))
                         }
+                        refuseUnlessAffordable(accepted.amount)
                         val requestedAt = elapsedRealtime()
                         ctxSpendRepository.orderGiftcard(
                             merchantId = orderedFrom,

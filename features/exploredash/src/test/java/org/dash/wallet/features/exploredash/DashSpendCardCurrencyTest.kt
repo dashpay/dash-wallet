@@ -651,6 +651,12 @@ class DashSpendCardCurrencyTest {
 
         assertFalse(enough.exceedsBalance())
         assertTrue(short.exceedsBalance())
+
+        val refusal = assertThrows(CTXSpendException::class.java) { runBlocking { short.buy() } }
+        assertEquals(R.string.insufficient_money_msg, refusal.resourceString?.resourceId)
+        verifyBlocking(api, never()) { purchaseGiftCard(any()) }
+        enough.buy()
+        verifyBlocking(api) { purchaseGiftCard(any()) }
     }
 
     @Test
