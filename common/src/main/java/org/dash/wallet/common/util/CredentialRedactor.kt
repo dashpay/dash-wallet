@@ -33,22 +33,21 @@ import okhttp3.logging.HttpLoggingInterceptor
 object CredentialRedactor {
     const val MASK = "██"
 
-    /** JSON, form and query keys whose value is a credential. Matched ignoring case. */
+    /**
+     * JSON, form and query keys whose value is a credential. Matched ignoring
+     * case. `code` is the OAuth authorization code (`code=` in a form or query)
+     * and CTX's email login code (a JSON string); a numeric JSON `code`, such
+     * as a status, is not a string value and stays readable.
+     */
     private val SECRET_KEYS = listOf(
         "access_token", "accessToken", "refresh_token", "refreshToken", "id_token", "idToken", "token",
-        "client_secret", "clientSecret", "password", "generatedPassword", "otp", "api_key", "apiKey",
+        "client_secret", "clientSecret", "password", "generatedPassword", "otp", "code", "api_key", "apiKey",
         "x-api-key", "authorization"
     )
 
-    /**
-     * The OAuth authorization code. Only masked as `code=` in a form body or a
-     * query string: as a JSON key, `code` is a currency or an error code.
-     */
-    private val FORM_ONLY_KEYS = listOf("code")
-
     /** Headers that carry a credential. [HttpLoggingInterceptor.redactHeader] takes each of them. */
     private val SECRET_HEADERS = listOf(
-        "Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "x-api-key", "OTP-Token"
+        "Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "x-api-key", "OTP-Token", "CB-2FA-TOKEN"
     )
 
     private fun alternation(names: List<String>) = names.joinToString("|") { Regex.escape(it) }
@@ -58,7 +57,7 @@ object CredentialRedactor {
         RegexOption.IGNORE_CASE
     )
     private val formValue = Regex(
-        "(?<![A-Za-z0-9_-])(${alternation(SECRET_KEYS + FORM_ONLY_KEYS)})=[^&\\s\"',;]+",
+        "(?<![A-Za-z0-9_-])(${alternation(SECRET_KEYS)})=[^&\\s\"',;]+",
         RegexOption.IGNORE_CASE
     )
     private val headerValue = Regex(
@@ -69,7 +68,7 @@ object CredentialRedactor {
 
     /** Cheap first pass: most log lines name none of these and skip the patterns. */
     private val mayContainSecret = Regex(
-        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|code=",
+        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code",
         RegexOption.IGNORE_CASE
     )
 

@@ -67,12 +67,17 @@ class CredentialRedactorTest {
     }
 
     @Test
-    fun oauthCode_isMasked_inFormAndQuery_butNotAsAJsonKey() {
+    fun loginCodes_areMasked_inFormQueryAndJson_butANumericStatusIsNot() {
         assertEquals("code=$MASK&grant_type=authorization_code", redact("code=c1&grant_type=authorization_code"))
         assertEquals("--> GET https://x.test/cb?code=$MASK&state=9", redact("--> GET https://x.test/cb?code=c1&state=9"))
-        // A currency or error code is not a credential.
-        val currency = "{\"code\":\"UMA\",\"name\":\"UMA\"}"
-        assertEquals(currency, redact(currency))
+        // CTX's email verification.
+        assertEquals(
+            "{\"email\":\"a@b.c\",\"code\":\"$MASK\"}",
+            redact("{\"email\":\"a@b.c\",\"code\":\"123456\"}")
+        )
+        // PiggyCards' order status: a number, not a credential.
+        val status = "{\"code\":200,\"message\":\"ok\"}"
+        assertEquals(status, redact(status))
     }
 
     @Test
@@ -80,6 +85,7 @@ class CredentialRedactorTest {
         assertEquals("Authorization: $MASK", redact("Authorization: Bearer abc.def"))
         assertEquals("OTP-Token: $MASK", redact("OTP-Token: 123456"))
         assertEquals("x-api-key: $MASK", redact("x-api-key: k-1"))
+        assertEquals("CB-2FA-TOKEN: $MASK", redact("CB-2FA-TOKEN: 123456"))
         assertEquals(
             "12-03 10:00:00.000 I/UpholdClient( 123): Cookie: $MASK",
             redact("12-03 10:00:00.000 I/UpholdClient( 123): Cookie: session=s1")
