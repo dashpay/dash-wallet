@@ -64,12 +64,15 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -820,6 +823,9 @@ private fun RedeemLinkScreen(
     }
 }
 
+// a long code scrolls instead of taking the height the claim form needs
+private val CHALLENGE_MAX_HEIGHT = 72.dp
+
 @Composable
 private fun ChallengeBanner(challenge: String, onCopy: () -> Unit) {
     val colors = LocalDashColors.current
@@ -846,6 +852,8 @@ private fun ChallengeBanner(challenge: String, onCopy: () -> Unit) {
             modifier = Modifier
                 .weight(1f)
                 .padding(start = 8.dp)
+                .heightIn(max = CHALLENGE_MAX_HEIGHT)
+                .verticalScroll(rememberScrollState())
         )
         Box(
             modifier = Modifier
