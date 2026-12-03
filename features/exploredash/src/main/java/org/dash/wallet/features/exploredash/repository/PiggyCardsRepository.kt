@@ -68,6 +68,8 @@ class PiggyCardsRepository @Inject constructor(
         private const val DASH_DASH_KEY = "DASH.DASH"
     }
     private val giftCardMap = hashMapOf<String, List<Giftcard>>()
+    private val latestMerchantRequest = hashMapOf<String, Long>()
+    private var merchantRequests = 0L
     private val exchangeRateMap = hashMapOf<String, ExchangeRateResult>()
 
     override val userEmail: Flow<String?> = config.observeSecureData(PiggyCardsConfig.PREFS_KEY_EMAIL)
@@ -154,6 +156,7 @@ class PiggyCardsRepository @Inject constructor(
     }
 
     override suspend fun getMerchant(merchantId: String): UpdatedMerchantDetails? {
+        val ticket = startMerchantRequest(merchantId)
         val brandList = api.getBrands(DEFAULT_COUNTRY)
         val brandWithMerchantId = brandList.find { it.id == merchantId }
         brandWithMerchantId?.let { it ->
@@ -187,7 +190,7 @@ class PiggyCardsRepository @Inject constructor(
             // 3. Fixed value cards
             if (!immediateDeliveryCards.isNullOrEmpty()) {
                 val allFixedCards = immediateDeliveryCards.plus(nonImmediateDeliveryFixedCards)
-                return updatedMerchantDetails(allFixedCards, brandWithMerchantId)
+                return updatedMerchantDetails(allFixedCards, brandWithMerchantId, ticket)
             } else if (rangeGiftCard != null) {
                 val denominations = listOf(
                     rangeGiftCard.minDenomination,
@@ -195,7 +198,7 @@ class PiggyCardsRepository @Inject constructor(
                 )
                 val denominationsType = "min-max"
                 val discountPercentage = (rangeGiftCard.discountPercentage * 100).toInt() - SERVICE_FEE
-                giftCardMap[it.id] = listOf(rangeGiftCard)
+                storeGiftCards(it.id, listOf(rangeGiftCard), ticket)
                 return UpdatedMerchantDetails(
                     rangeGiftCard.brandId.toString(),
                     denominations,
@@ -209,7 +212,7 @@ class PiggyCardsRepository @Inject constructor(
                 val denominations = optionCard.denomination.split(",").map { it.toDouble() }
                 val denominationsType = "fixed"
                 val discountPercentage = (optionCard.discountPercentage * 100).toInt() - SERVICE_FEE
-                giftCardMap[it.id] = listOf(optionCard)
+                storeGiftCards(it.id, listOf(optionCard), ticket)
                 return UpdatedMerchantDetails(
                     optionCard.brandId.toString(),
                     denominations,
@@ -222,7 +225,8 @@ class PiggyCardsRepository @Inject constructor(
             } else if (!giftcards.isNullOrEmpty()) {
                 return updatedMerchantDetails(
                     nonImmediateDeliveryFixedCards,
-                    it
+                    it,
+                    ticket
                 )
             } else {
                 return UpdatedMerchantDetails(
@@ -246,6 +250,7 @@ class PiggyCardsRepository @Inject constructor(
     }
 
     suspend fun getMerchant(merchantId: String, type: DenominationType): UpdatedMerchantDetails? {
+        val ticket = startMerchantRequest(merchantId)
         val brandList = api.getBrands(DEFAULT_COUNTRY)
         val brandWithMerchantId = brandList.find { it.id == merchantId }
         brandWithMerchantId?.let { it ->
@@ -272,7 +277,7 @@ class PiggyCardsRepository @Inject constructor(
                     val allFixedCards = immediateDeliveryCards.plus(nonImmediateDeliveryFixedCards)
 
                     if (allFixedCards.isNotEmpty()) {
-                        return updatedMerchantDetails(allFixedCards, brandWithMerchantId)
+                        return updatedMerchantDetails(allFixedCards, brandWithMerchantId, ticket)
                     }
 
                     // is this an option card, if not fixed
@@ -281,7 +286,7 @@ class PiggyCardsRepository @Inject constructor(
                         val denominations = optionCard.denomination.split(",").map { it.toDouble() }
                         val denominationsType = "fixed"
                         val discountPercentage = (optionCard.discountPercentage * 100).toInt() - SERVICE_FEE
-                        giftCardMap[it.id] = listOf(optionCard)
+                        storeGiftCards(it.id, listOf(optionCard), ticket)
                         return UpdatedMerchantDetails(
                             optionCard.brandId.toString(),
                             denominations,
@@ -302,7 +307,7 @@ class PiggyCardsRepository @Inject constructor(
                         )
                         val denominationsType = "min-max"
                         val discountPercentage = (rangeGiftCard.discountPercentage * 100).toInt() - SERVICE_FEE
-                        giftCardMap[it.id] = listOf(rangeGiftCard)
+                        storeGiftCards(it.id, listOf(rangeGiftCard), ticket)
                         return UpdatedMerchantDetails(
                             rangeGiftCard.brandId.toString(),
                             denominations,
@@ -337,9 +342,25 @@ class PiggyCardsRepository @Inject constructor(
         )
     }
 
+    @Synchronized
+    private fun startMerchantRequest(merchantId: String): Long {
+        merchantRequests++
+        latestMerchantRequest[merchantId] = merchantRequests
+        return merchantRequests
+    }
+
+    /** A reply that a newer request for the merchant has overtaken must not replace its products. */
+    @Synchronized
+    private fun storeGiftCards(merchantId: String, giftCards: List<Giftcard>, ticket: Long) {
+        if (latestMerchantRequest[merchantId] == ticket) {
+            giftCardMap[merchantId] = giftCards
+        }
+    }
+
     private fun updatedMerchantDetails(
         data: List<Giftcard>,
-        it: Brand
+        it: Brand,
+        ticket: Long
     ): UpdatedMerchantDetails {
         val denominations = arrayListOf<Double>()
         var discountPercentage = -100.0 // very low number for max
@@ -355,7 +376,7 @@ class PiggyCardsRepository @Inject constructor(
             }
         }
         val denominationsType = "fixed"
-        giftCardMap[it.id] = activeGiftCards
+        storeGiftCards(it.id, activeGiftCards, ticket)
 
         return UpdatedMerchantDetails(
             it.id,
