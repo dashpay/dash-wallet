@@ -364,7 +364,7 @@ class TxDisplayCacheService @Inject constructor(
                 val allFilter = TxDirectionFilter(TxDirection.ALL, wallet)
                 walletData.observeTransactions(true, allFilter)
                     .batchAndFilterUpdates(BATCHING_PERIOD)
-                    .onEach { txs -> updateWrappedListForTransactions(txs) }
+                    .onEachSurviving("wallet transactions") { txs -> updateWrappedListForTransactions(txs) }
             }
             .catch { e -> log.error("transaction filter flow error", e) }
             .launchIn(serviceScope)
@@ -377,8 +377,11 @@ class TxDisplayCacheService @Inject constructor(
             .catch { e -> log.error("legacy filter re-flag flow error", e) }
             .launchIn(serviceScope)
 
+        // Each collector below takes its emissions through [onEachSurviving]: one that
+        // throws is logged and the next is still handled. A terminal catch alone ends
+        // the collection for the rest of the process.
         metadataProvider.observePresentableMetadata()
-            .onEach { newMetadata ->
+            .onEachSurviving("metadata") { newMetadata ->
                 val oldMetadata = this.metadata
                 this.metadata = newMetadata
 
@@ -403,7 +406,7 @@ class TxDisplayCacheService @Inject constructor(
                     // so cached gift card rows pick up the now-available bitmap from the
                     // refreshed in-memory metadata, without rewriting any rows.
                     _currentPagingSource.value?.invalidate()
-                    return@onEach
+                    return@onEachSurviving
                 }
 
                 // After the cutover dashj writes no rows ([dashjMayWriteDisplayRows]):
@@ -579,7 +582,7 @@ class TxDisplayCacheService @Inject constructor(
             de.schildbach.wallet.data.UsernameSortOrderBy.LAST_ACTIVITY,
             false
         ).distinctUntilChanged()
-            .onEach { contacts ->
+            .onEachSurviving("contacts") { contacts ->
                 this.minContactCreatedDate = contacts.minOfOrNull { it.dashPayProfile.createdAt }?.let {
                     Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
                 } ?: LocalDate.MIN
@@ -617,7 +620,7 @@ class TxDisplayCacheService @Inject constructor(
             .launchIn(serviceScope)
 
         walletData.observeWalletReset()
-            .onEach {
+            .onEachSurviving("wallet reset") {
                 // A rescan deletes the blockstore, so the next service start
                 // takes the missing-blockstore branch, which resets the held
                 // (empty) dashj wallet — and dashj fires this event even for
@@ -625,7 +628,7 @@ class TxDisplayCacheService @Inject constructor(
                 // rescan's keep-the-history policy applies here too (MO-1054).
                 // A wallet wipe does not depend on this listener: it clears
                 // the caches itself (clearDatabase).
-                if (keptHistoryAcrossReset("dashj wallet reset")) return@onEach
+                if (keptHistoryAcrossReset("dashj wallet reset")) return@onEachSurviving
                 wrappedTransactionList = emptyList()
                 contactsByTxId = mapOf()
                 _cachedRows.value = emptyList()
@@ -638,7 +641,7 @@ class TxDisplayCacheService @Inject constructor(
             .launchIn(serviceScope)
 
         blockchainStateProvider.observeState()
-            .onEach { state ->
+            .onEachSurviving("blockchain state") { state ->
                 if (state != null) {
                     chainLockBlockHeight = state.chainlockHeight
                     val prev = wasReplaying
@@ -670,7 +673,7 @@ class TxDisplayCacheService @Inject constructor(
         // and no more disruptive to scroll than any normal data change. Pre-cutover nothing
         // writes the cache, so the bus never fires and this is inert.
         displayCacheRefreshBus.changes
-            .onEach {
+            .onEachSurviving("display cache refresh") {
                 // The SDK writer authors rows with no notion of swap orders, so a row it
                 // just inserted or re-stamped may have lost (or never had) its swap
                 // decoration. Re-derive it from the swap orders before refreshing the
@@ -2249,6 +2252,31 @@ internal fun mergeDisplayEntryPreservingSdkStamped(
  * committed (see `cutoverCommittedOrUnknown`).
  */
 internal fun dashjMayWriteDisplayRows(cutoverCommitted: Boolean): Boolean = !cutoverCommitted
+
+private val collectorLog = LoggerFactory.getLogger("TxDisplayCacheService.collectors")
+
+/**
+ * [onEach] for a collector that has to outlive a failed emission: an exception
+ * from [action] is logged and the next emission is still handled. Cancellation is
+ * rethrown.
+ *
+ * With `onEach { … }.catch { … }` the first exception ends the collection, and
+ * these collectors are launched once per process. A wallet wipe made the metadata
+ * collector throw ("Wallet is null"), after which no gift-card title, memo or
+ * service icon reached a history row until the app was restarted.
+ *
+ * The work of the failed emission is not repeated: the caller's next emission, or
+ * its own periodic reconcile, has to cover it.
+ */
+internal fun <T> Flow<T>.onEachSurviving(what: String, action: suspend (T) -> Unit): Flow<T> = onEach { value ->
+    try {
+        action(value)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        collectorLog.error("{} emission failed; the collector keeps running", what, e)
+    }
+}
 
 /** What a full rebuild of the history caches from the dashj wallet may write. */
 internal enum class DashjRebuildMode {
