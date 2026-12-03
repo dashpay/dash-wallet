@@ -1265,6 +1265,7 @@ class DashSpendCardCurrencyTest {
 
         assertFalse(viewModel.isLatest(older))
         assertTrue(viewModel.isLatest(newer))
+        assertEquals(2, viewModel.merchantRefreshCount())
         assertFalse(viewModel.applyMerchantRefresh(older))
         assertTrue(viewModel.applyMerchantRefresh(newer))
     }
