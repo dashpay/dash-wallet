@@ -103,6 +103,22 @@ class CredentialRedactorTest {
     }
 
     @Test
+    fun inviteKeys_areMasked_plainAndInsideAnAppsFlyerLink() {
+        assertEquals(
+            "received direct invite link: dashpay://invite?du=bob&osk=$MASK&bh=12",
+            redact("received direct invite link: dashpay://invite?du=bob&osk=00aa11bb&bh=12")
+        )
+        assertEquals(
+            "dashpay://invite?du=alice&assetlocktx=abc&pk=$MASK&islock=dead",
+            redact("dashpay://invite?du=alice&assetlocktx=abc&pk=cP5WIf9Key&islock=dead")
+        )
+        assertEquals(
+            "https://x.onelink.me/a?af_dp=dashpay%3A%2F%2Finvite%3Fdu%3Dbob%26osk%3D$MASK%26bh%3D12",
+            redact("https://x.onelink.me/a?af_dp=dashpay%3A%2F%2Finvite%3Fdu%3Dbob%26osk%3D00aa11bb%26bh%3D12")
+        )
+    }
+
+    @Test
     fun credentialHeaders_areMasked() {
         assertEquals("Authorization: $MASK", redact("Authorization: Bearer abc.def"))
         assertEquals("OTP-Token: $MASK", redact("OTP-Token: 123456"))

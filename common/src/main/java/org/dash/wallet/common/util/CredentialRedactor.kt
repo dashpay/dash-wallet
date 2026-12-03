@@ -38,12 +38,13 @@ object CredentialRedactor {
      * case. `code` is the OAuth authorization code (`code=` in a form or query)
      * and CTX's email login code (a JSON string); a numeric JSON `code`, such
      * as a status, is not a string value and stays readable. `deletehash` is
-     * Imgur's credential for deleting the uploaded avatar.
+     * Imgur's credential for deleting the uploaded avatar. `osk` and `pk` are
+     * the keys an invite link carries to spend its funds (shielded and L1).
      */
     private val SECRET_KEYS = listOf(
         "access_token", "accessToken", "refresh_token", "refreshToken", "id_token", "idToken", "token",
         "client_secret", "clientSecret", "password", "generatedPassword", "otp", "code", "api_key", "apiKey",
-        "x-api-key", "authorization", "deletehash"
+        "x-api-key", "authorization", "deletehash", "osk", "pk"
     )
 
     /** Headers that carry a credential. [HttpLoggingInterceptor.redactHeader] takes each of them. */
@@ -65,6 +66,15 @@ object CredentialRedactor {
         "(?<![A-Za-z0-9_-])(${alternation(SECRET_HEADERS)})\\s*:\\s*[^\\r\\n]+",
         RegexOption.IGNORE_CASE
     )
+    /**
+     * A credential key and value percent-encoded inside another parameter, as
+     * in an AppsFlyer link's `af_dp=dashpay%3A%2F%2Finvite%3F...%26osk%3D<key>`.
+     */
+    private val encodedFormValue = Regex(
+        "(?:(?<=%26|%3F)|(?<![A-Za-z0-9_-]))(${alternation(SECRET_KEYS)})%3D[^&%\\s\"']+",
+        RegexOption.IGNORE_CASE
+    )
+
     /** An Imgur image URL whose last segment is the delete hash: `DELETE /3/image/<deletehash>`. */
     private val imgurImageUrl = Regex("(api\\.imgur\\.com/3/image/)[A-Za-z0-9]+", RegexOption.IGNORE_CASE)
     private val bearerValue = Regex("\\bBearer\\s+[A-Za-z0-9._~+/=-]+", RegexOption.IGNORE_CASE)
@@ -75,7 +85,7 @@ object CredentialRedactor {
 
     /** Cheap first pass: most log lines name none of these and skip the patterns. */
     private val mayContainSecret = Regex(
-        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash|imgur",
+        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash|imgur|osk|pk=",
         RegexOption.IGNORE_CASE
     )
 
@@ -88,6 +98,7 @@ object CredentialRedactor {
         var result = jsonValue.replace(text) { "\"${it.groupValues[1]}\":\"$MASK\"" }
         result = headerValue.replace(result) { "${it.groupValues[1]}: $MASK" }
         result = formValue.replace(result) { "${it.groupValues[1]}=$MASK" }
+        result = encodedFormValue.replace(result) { "${it.groupValues[1]}%3D$MASK" }
         result = imgurImageUrl.replace(result) { "${it.groupValues[1]}$MASK" }
         return bearerValue.replace(result) { "Bearer $MASK" }
     }
