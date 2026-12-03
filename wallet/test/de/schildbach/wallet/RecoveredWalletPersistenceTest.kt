@@ -1138,6 +1138,7 @@ class RecoveredWalletPersistenceTest {
     private fun setupCapableApp(): WalletApplication {
         setField("config", mockk<org.dash.wallet.common.Configuration>(relaxed = true))
         setField("cutoverCoordinator", mockk<CutoverCoordinator>(relaxed = true))
+        setField("walletUIConfig", mockk<org.dash.wallet.common.data.WalletUIConfig>(relaxed = true))
         val setupApp = backupWritingApp()
         every { setupApp.finalizeInitialization() } returns Unit
         return setupApp
