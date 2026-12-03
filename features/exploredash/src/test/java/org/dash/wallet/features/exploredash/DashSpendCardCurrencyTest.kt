@@ -1646,7 +1646,7 @@ class DashSpendCardCurrencyTest {
         viewModel.declinePriceChange()
 
         assertEquals(GiftCardSubmissionState.IDLE, viewModel.submissionState.value)
-        verifyBlocking(giftCardDao, never()) { insertGiftCard(any()) }
+        verifyBlocking(giftCardDao, never()) { insertGiftCards(any()) }
         assertPaid(0)
     }
 

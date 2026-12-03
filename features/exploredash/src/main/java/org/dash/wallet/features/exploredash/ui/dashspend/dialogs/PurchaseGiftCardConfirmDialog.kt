@@ -344,8 +344,11 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
 
         viewLifecycleOwner.lifecycleScope.launch {
             viewModel.priceChange.collect { change ->
-                if (change != null && isAdded) {
-                    showPriceChange(change)
+                when {
+                    !isAdded -> Unit
+                    change != null -> showPriceChange(change)
+                    // restored after process death with no question left to answer
+                    else -> dismissRestoredPriceChange()
                 }
             }
         }
@@ -650,12 +653,16 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
 
     private fun showPriceChangeUnpaid() = requireActivity().showPriceChangeUnpaid()
 
+    // one restored with the activity has lost its listener, and its buttons would do nothing
+    private fun dismissRestoredPriceChange() {
+        (requireActivity().supportFragmentManager.findFragmentByTag(PRICE_CHANGE_DIALOG_TAG) as? DialogFragment)
+            ?.dismissAllowingStateLoss()
+    }
+
     private fun showPriceChange(change: GiftCardPriceChange) {
         hideLoading()
         val activity = requireActivity()
-        // one restored with the activity has lost its listener, and its buttons would do nothing
-        (activity.supportFragmentManager.findFragmentByTag(PRICE_CHANGE_DIALOG_TAG) as? DialogFragment)
-            ?.dismissAllowingStateLoss()
+        dismissRestoredPriceChange()
         val fiatFormat = GiftCardCurrency.displayFormat(change.currency)
         val dashFormat = viewModel.dashFormat.noCode()
         AdaptiveDialog.create(
