@@ -26,9 +26,8 @@ import javax.inject.Singleton
 
 /**
  * Fee headroom, in duffs, required ON TOP of the asset-lock amount for the
- * funding-eligibility preflight to report "fundable". Same sizing rationale
- * as [SEND_ALL_FEE_RESERVE_DUFFS]: at the asset-lock builder's
- * default rate (`DEFAULT_FEE_PER_KB` = 1000 duffs/kB) the fee is
+ * funding-eligibility preflight to report "fundable". At the asset-lock
+ * builder's own rate (`DEFAULT_FEE_PER_KB` = 1000 duffs/kB) the fee is
  * `~44 + 148·n_inputs` duffs, so 10 000 covers ~67 inputs — far beyond a
  * typical wallet. A wallet that exceeds it anyway fails the REAL build
  * pre-broadcast exactly as before; the preflight is advisory-conservative,

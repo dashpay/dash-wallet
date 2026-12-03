@@ -1359,7 +1359,8 @@ class SdkL1SendServiceTest {
 
     @Test
     fun sendAllFloor_isSpendableMinusReserve_clampedToOne() {
-        assertEquals(4_990_000L, sendAllFloorDuffs(5_000_000L))
+        assertEquals(5_000_000L - SEND_ALL_FEE_RESERVE_DUFFS, sendAllFloorDuffs(5_000_000L))
+        assertEquals(4_000_000L, sendAllFloorDuffs(5_000_000L))
         assertEquals(1L, sendAllFloorDuffs(SEND_ALL_FEE_RESERVE_DUFFS))
         assertEquals(1L, sendAllFloorDuffs(SEND_ALL_FEE_RESERVE_DUFFS - 1))
         assertEquals(1L, sendAllFloorDuffs(0L))
@@ -1434,17 +1435,37 @@ class SdkL1SendServiceTest {
 
     @Test
     fun sendAllFeeReserve_isSizeBased_withTheFlatFallback() {
-        // Model: (10 + n·148 + 68) bytes at 1 duff/byte, +50%.
-        assertEquals((10L + 0L * 148L + 68L) * 3L / 2L, sendAllFeeReserveDuffs(0))
-        assertEquals((10L + 1L * 148L + 68L) * 3L / 2L, sendAllFeeReserveDuffs(1))
-        assertEquals((10L + 10L * 148L + 68L) * 3L / 2L, sendAllFeeReserveDuffs(10))
+        // Model: the fee of (10 + n·148 + 68) bytes at the send fee rate.
+        assertEquals(100_000L, L1_FEE_RATE_DUFFS_PER_KB)
+        assertEquals((10L + 0L * 148L + 68L) * 100L, sendAllFeeReserveDuffs(0))
+        assertEquals((10L + 1L * 148L + 68L) * 100L, sendAllFeeReserveDuffs(1))
+        assertEquals((10L + 10L * 148L + 68L) * 100L, sendAllFeeReserveDuffs(10))
         // A 200-input wallet needs far more than the old flat reserve —
         // the exact case dashwallet-ios#928 fixed.
-        assertEquals((10L + 200L * 148L + 68L) * 3L / 2L, sendAllFeeReserveDuffs(200))
+        assertEquals((10L + 200L * 148L + 68L) * 100L, sendAllFeeReserveDuffs(200))
         assertTrue(sendAllFeeReserveDuffs(200) > SEND_ALL_FEE_RESERVE_DUFFS)
         // Enumeration unavailable → the flat fallback, never a failure.
         assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(null))
         assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(-1))
+    }
+
+    @Test
+    fun l1Fee_isTheEnginesRoundedUpFeeAtTheSendRate() {
+        // key-wallet FeeRate::calculate_fee: rate × size / 1000, rounded up.
+        assertEquals(0L, l1FeeDuffs(0))
+        assertEquals(100L, l1FeeDuffs(1))
+        // One input, two outputs: 10 + 148 + 68 bytes.
+        assertEquals(22_600L, l1FeeDuffs(226))
+        assertEquals(0L, l1FeeDuffs(-5))
+        // The reserve bounds the fee of a payment that spends every pooled coin and
+        // leaves change (n inputs, 2 outputs), and so any payment spending fewer.
+        for (inputs in listOf(1, 2, 7, 64, 300)) {
+            val allInputsWithChange = l1FeeDuffs(10L + inputs * 148L + 2L * 34L)
+            assertTrue(sendAllFeeReserveDuffs(inputs) >= allInputsWithChange)
+            assertTrue(sendAllFeeReserveDuffs(inputs) >= l1FeeDuffs(10L + 148L + 68L))
+        }
+        // The flat fallback is the fee of a 10 000-byte transaction.
+        assertEquals(l1FeeDuffs(10_000L), SEND_ALL_FEE_RESERVE_DUFFS)
     }
 
     // ── Step B: send-all (drain) — post-cutover orchestration ────────────
@@ -1856,7 +1877,7 @@ class SdkL1SendServiceTest {
     fun maxMayaDepositReservesForTheWorstCaseMemoByDefault() = runBlocking {
         // The default sizes the data carrier at the 80-byte ceiling, so a
         // shorter real memo only over-reserves -- the safe direction. Needs a
-        // wallet big enough that the 1000-duff floor is not what decides the
+        // wallet big enough that the reserve's floor is not what decides the
         // reserve; see the floor test below.
         val source = mayaSource(spendable = 10_000_000L, feeDuffs = 500L)
         val worstCase = service(source, utxoCount = { 40 }).maxMayaDepositDuffs()
@@ -1866,14 +1887,20 @@ class SdkL1SendServiceTest {
 
     @Test
     fun theReserveFloorDominatesASmallWallet() = runBlocking {
-        // Sized purely by bytes, a one-input deposit would reserve only a few
-        // hundred duffs, so the 1000-duff floor is what actually applies -- and
-        // it makes the memo size irrelevant at that scale. Pinned so the floor
-        // is not mistaken for a bug when a small wallet quotes identically for
-        // any memo length.
-        assertEquals(1000L, mayaMaxFeeReserveDuffs(1, SdkL1SendService.MAX_MAYA_MEMO_BYTES))
-        assertEquals(1000L, mayaMaxFeeReserveDuffs(1, 10))
-        assertTrue(mayaMaxFeeReserveDuffs(40, SdkL1SendService.MAX_MAYA_MEMO_BYTES) > 1000L)
+        // Sized purely by bytes, a one-input deposit would reserve less than the
+        // fee of 1000 bytes, so that floor is what actually applies -- and it
+        // makes the memo size irrelevant at that scale. Pinned so the floor is
+        // not mistaken for a bug when a small wallet quotes identically for any
+        // memo length.
+        val floor = l1FeeDuffs(1000L)
+        assertEquals(floor, mayaMaxFeeReserveDuffs(1, SdkL1SendService.MAX_MAYA_MEMO_BYTES))
+        assertEquals(floor, mayaMaxFeeReserveDuffs(1, 10))
+        assertTrue(mayaMaxFeeReserveDuffs(40, SdkL1SendService.MAX_MAYA_MEMO_BYTES) > floor)
+        // Above the floor it is the fee of twice the estimated size.
+        assertEquals(
+            l1FeeDuffs((40L * 148L + 34L + 80L + 11L + 34L + 10L) * 2L),
+            mayaMaxFeeReserveDuffs(40, SdkL1SendService.MAX_MAYA_MEMO_BYTES)
+        )
     }
 
     @Test

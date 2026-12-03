@@ -966,6 +966,12 @@ class SendCoinsTaskRunner @Inject constructor(
     suspend fun isCutoverCommitted(): Boolean = sdkL1SendService.cutoverCommitted()
 
     /**
+     * The fee reserve of a post-cutover send, for the send screen's dry run: what it holds
+     * back from the balance and shows as the fee ([SdkL1SendService.sendFeeReserveDuffs]).
+     */
+    suspend fun sdkSendFeeReserve(): Coin = Coin.valueOf(sdkL1SendService.sendFeeReserveDuffs())
+
+    /**
      * [isCutoverCommitted] as it changes: the current value, then each change;
      * `null` while the state cannot be read (retried until it can — see
      * [SdkL1SendService.cutoverCommittedFlow]). Fail closed on `null`.

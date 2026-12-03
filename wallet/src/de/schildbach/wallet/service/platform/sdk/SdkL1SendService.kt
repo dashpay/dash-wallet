@@ -240,37 +240,55 @@ internal fun classifyDeferredBroadcastFailure(t: Throwable): SdkWriteResult<Noth
     else -> classifyCoreSendFailure(t)
 }
 
+// ── Fee rate and the reserves sized from it ───────────────────────────
+
+/**
+ * The fee rate of every Core transaction the app builds through the SDK's
+ * builder, in duffs/kB: the plain send, the send-all and CoinJoin drains, and
+ * the deferred BIP70 / Maya builds ([CoreSendAllNative.FEE_RATE_DUFFS_PER_KB]
+ * has the reason). Asset-lock transactions are priced inside the engine, at
+ * 1000 duffs/kB, and their reserves do not use this.
+ */
+internal const val L1_FEE_RATE_DUFFS_PER_KB = CoreSendAllNative.FEE_RATE_DUFFS_PER_KB
+
+/**
+ * The fee the engine charges a transaction it estimates at [sizeBytes], at
+ * [L1_FEE_RATE_DUFFS_PER_KB]: key-wallet's `FeeRate::calculate_fee`, rounded up.
+ */
+internal fun l1FeeDuffs(sizeBytes: Long): Long =
+    (sizeBytes.coerceAtLeast(0L) * L1_FEE_RATE_DUFFS_PER_KB + 999L) / 1000L
+
 // ── Send-all (drain) — pure pieces of the iOS-validated max pattern ───
 
 /**
  * FALLBACK fee reserve backing the send-all floor, in duffs — used only
  * when the pooled-UTXO enumeration behind [sendAllFeeReserveDuffs] is
- * unavailable. The drain's fee at the builder's default rate
- * (1000 duffs/kB, `FeeRate::normal()`) is `~44 + 148·n_inputs` duffs, so
- * 10 000 covers a drain of ~67 inputs. When a wallet exceeds what the
- * reserve covers, the floor attempt fails pre-broadcast with the engine's
- * insufficient-at-fee shortfall and [SdkL1SendService] retries once
- * engine-authoritatively (floor 1) — the adjust-down half of the pattern.
+ * unavailable: the fee of a 10 000-byte transaction, about 67 inputs. When a
+ * wallet exceeds what the reserve covers, the floor attempt fails
+ * pre-broadcast with the engine's insufficient-at-fee shortfall and
+ * [SdkL1SendService] retries once engine-authoritatively (floor 1) — the
+ * adjust-down half of the pattern.
  */
-internal const val SEND_ALL_FEE_RESERVE_DUFFS = 10_000L
+internal const val SEND_ALL_FEE_RESERVE_DUFFS = 10_000L * L1_FEE_RATE_DUFFS_PER_KB / 1000L
 
 /**
  * Size-based fee reserve for the send-all floor, in duffs — the iOS max-send
- * model (dashwallet-ios#928), replacing the flat [SEND_ALL_FEE_RESERVE_DUFFS]
- * that under-reserved for many-input wallets (a pooled `ALL_SPENDABLE` drain
- * selects EVERY spendable UTXO across BIP44 + BIP32 + the DashPay receival
- * accounts, so the input count — not a constant — drives the fee).
+ * model (dashwallet-ios#928): a pooled `ALL_SPENDABLE` drain selects EVERY
+ * spendable UTXO across BIP44 + BIP32 + the DashPay receival accounts, so
+ * the input count — not a constant — drives the fee.
  *
- * Model: `10 + n·148 + 68` bytes (tx skeleton + per-P2PKH-input + the single
- * drain output) at 1 duff/byte, plus a 50% safety margin. [pooledUtxoCount]
- * is the UNSPENT output count over exactly the accounts `ALL_SPENDABLE`
- * pools ([SdkL1SendSource.pooledSpendableUtxoCount]); null (enumeration
+ * Model: the fee of `10 + n·148 + 68` bytes. That is the engine's own size
+ * estimate (key-wallet `estimate_tx_size`: 10 + 148 per input + 34 per output)
+ * for [pooledUtxoCount] inputs and TWO outputs, so it is an upper bound on the
+ * fee of a drain (one output) and of a payment with change, whichever inputs
+ * the engine selects. [pooledUtxoCount] is the UNSPENT output count over
+ * exactly the accounts `ALL_SPENDABLE` pools
+ * ([SdkL1SendSource.pooledSpendableUtxoCount]); null (enumeration
  * unavailable/failed) falls back to the flat constant.
  */
 internal fun sendAllFeeReserveDuffs(pooledUtxoCount: Int?): Long {
     if (pooledUtxoCount == null || pooledUtxoCount < 0) return SEND_ALL_FEE_RESERVE_DUFFS
-    val sizeBytes = 10L + pooledUtxoCount.toLong() * 148L + 68L
-    return sizeBytes * 3L / 2L
+    return l1FeeDuffs(10L + pooledUtxoCount.toLong() * 148L + 68L)
 }
 
 /**
@@ -336,7 +354,8 @@ internal fun sendAllFloorDuffs(
  * A max deposit selects (essentially) every spendable UTXO, so the fee is
  * bounded by transaction size: ~148 vbytes per input, plus the deposit's own
  * outputs — vault (~34) + the OP_RETURN carrying [memoSizeBytes] + change
- * (~34) + overhead — doubled as a safety margin. Unlike the shielded
+ * (~34) + overhead — priced at [L1_FEE_RATE_DUFFS_PER_KB] and doubled as a
+ * safety margin. Unlike the shielded
  * formula's flat 300-byte allowance this can size the data carrier exactly,
  * because a Maya quote always knows its memo length.
  *
@@ -345,7 +364,7 @@ internal fun sendAllFloorDuffs(
  * failing direction — the build comes up short at fee and is refused — so
  * [spendableUtxoCount] must be the POST-CUTOVER overlaid count
  * (`CutoverUiDataService`), never the held dashj wallet's frozen one, and the
- * result is clamped to a 1000-duff minimum so a degenerate count still
+ * result is clamped to the fee of 1000 bytes so a degenerate count still
  * reserves something meaningful.
  *
  * ## Why a reserve rather than a drain
@@ -370,7 +389,7 @@ internal const val MAYA_MAX_RESERVE_MIN_INPUTS = 64
 internal fun mayaMaxFeeReserveDuffs(spendableUtxoCount: Int, memoSizeBytes: Int): Long {
     val inputBytes = spendableUtxoCount.coerceAtLeast(0).toLong() * 148L
     val outputBytes = 34L + memoSizeBytes.coerceAtLeast(0).toLong() + 11L + 34L + 10L
-    return ((inputBytes + outputBytes) * 2L).coerceAtLeast(1000L)
+    return l1FeeDuffs((inputBytes + outputBytes) * 2L).coerceAtLeast(l1FeeDuffs(1000L))
 }
 
 /**
@@ -923,22 +942,28 @@ internal class DashSdkL1SendSource(
     ): String {
         val manager = manager()
         val wallet = checkNotNull(manager.wallets.value[walletIdHex]) { "SDK wallet not loaded" }
-        // Example-app call shape (SendTransactionScreen's CORE_TO_CORE flow):
-        // builder defaults for fee rate / selection / change handling, signed
-        // via the manager's mnemonic resolver — no private key crosses the
-        // boundary. Since v41int19 (dashpay/platform#4329) sendToAddresses
-        // defaults to the POOLED `ALL_SPENDABLE` funding set — BIP44 + BIP32
-        // + every DashPay receival account co-spent in ONE transaction, change
-        // to BIP44 — so the old N+1 receival-sweep fallback (sweep each
-        // contact account into BIP44, then resend) is gone: a shortfall now
-        // means the WHOLE pooled set cannot cover the payment, and the typed
-        // CoreInsufficientFunds propagates to classifyCoreSendFailure
-        // (NotBroadcast — the usual insufficient-funds surface).
-        return wallet.sendToAddresses(
-            recipients = listOf(addressBase58 to amountDuffs),
-            network = toSdkNetwork(Constants.NETWORK_PARAMETERS),
-            coreSignerHandle = manager.mnemonicResolverHandle
-        )
+        // The builder sequence of the SDK's own sendToAddresses, through the
+        // bridge so the fee rate can be set (the public call takes none):
+        // POOLED `ALL_SPENDABLE` funding — BIP44 + BIP32 + every DashPay
+        // receival account co-spent in ONE transaction, change to BIP44 —
+        // signed via the manager's mnemonic resolver, so no private key crosses
+        // the boundary. A shortfall means the WHOLE pooled set cannot cover the
+        // payment and its fee: the typed CoreInsufficientFunds propagates to
+        // classifyCoreSendFailure (NotBroadcast).
+        // Under the manager's teardown fence, as that SDK call is: it runs the
+        // block on Dispatchers.IO and keeps the resolver alive across it.
+        require(amountDuffs > 0) { "every recipient amount must be positive" }
+        return CoreSendAllNative.teardownGate(manager).withOp {
+            mapNativeErrors {
+                CoreSendAllNative.buildSignBroadcastPayment(
+                    wallet,
+                    toSdkNetwork(Constants.NETWORK_PARAMETERS),
+                    addressBase58,
+                    amountDuffs,
+                    manager.mnemonicResolverHandle
+                )
+            }
+        }
     }
 
     override suspend fun spendableBalanceDuffs(walletIdHex: String): Long {
@@ -1007,18 +1032,46 @@ internal class DashSdkL1SendSource(
     ): SdkDeferredPayment {
         val manager = manager()
         val wallet = checkNotNull(manager.wallets.value[walletIdHex]) { "SDK wallet not loaded" }
-        // Same call shape as sendToAddresses (builder defaults, mnemonic-
-        // resolver signing) minus the broadcast: the SDK returns the signed
-        // bytes with the inputs reserved behind the object's token. Like the
-        // immediate send, the accountType default is the POOLED ALL_SPENDABLE
-        // set since v41int19 — a BIP70 payment funds from BIP44 + BIP32 +
+        // The immediate send minus the broadcast: the signed bytes come back
+        // with the inputs reserved behind the object's token. Funded from the
+        // POOLED ALL_SPENDABLE set — a BIP70 payment spends BIP44 + BIP32 +
         // the DashPay receival accounts in ONE reserved transaction.
-        val signed = wallet.buildSignedPayment(
-            recipients = recipients,
-            network = toSdkNetwork(Constants.NETWORK_PARAMETERS),
-            coreSignerHandle = manager.mnemonicResolverHandle
-        )
+        val signed = buildSignedAtFeeRate(manager, wallet, recipients)
         return SdkDeferredPayment(signed.txidHex, signed.rawTxBytes, signed.feeDuffs, signed)
+    }
+
+    /**
+     * [CoreSendAllNative.buildSignedPayment] on [Dispatchers.IO], under the manager's teardown
+     * fence as the SDK's own `buildSignedPayment` is. The native build mints the reservation
+     * token before it returns, so a caller cancelled while it ran would drop the only
+     * reference: the result is closed here instead, which releases the reservation at once
+     * (that SDK call does the same on its side).
+     */
+    private suspend fun buildSignedAtFeeRate(
+        manager: org.dashfoundation.dashsdk.wallet.PlatformWalletManager,
+        wallet: org.dashfoundation.dashsdk.wallet.ManagedPlatformWallet,
+        recipients: List<Pair<String, Long>>,
+        opReturnData: ByteArray? = null,
+        mayaShape: Boolean = false
+    ): org.dashfoundation.dashsdk.wallet.ManagedPlatformWallet.SignedCoreTransaction {
+        var built: org.dashfoundation.dashsdk.wallet.ManagedPlatformWallet.SignedCoreTransaction? = null
+        try {
+            return CoreSendAllNative.teardownGate(manager).withOp {
+                mapNativeErrors {
+                    CoreSendAllNative.buildSignedPayment(
+                        wallet,
+                        toSdkNetwork(Constants.NETWORK_PARAMETERS),
+                        recipients,
+                        manager.mnemonicResolverHandle,
+                        opReturnData,
+                        mayaShape
+                    )
+                }.also { built = it }
+            }
+        } catch (e: CancellationException) {
+            built?.close()
+            throw e
+        }
     }
 
     override suspend fun buildDeferredMayaDeposit(
@@ -1041,13 +1094,12 @@ internal class DashSdkL1SendSource(
         // and the transaction settle (see [mayaMaxFeeReserveDuffs] for why a
         // changeless drain could not). Reinstate the drain only when the SDK
         // computes MAX internally in the wallet engine.
-        val signed = wallet.buildSignedPayment(
-            recipients = listOf(vaultAddressBase58 to vaultDuffs),
-            network = toSdkNetwork(Constants.NETWORK_PARAMETERS),
-            coreSignerHandle = manager.mnemonicResolverHandle,
+        val signed = buildSignedAtFeeRate(
+            manager,
+            wallet,
+            listOf(vaultAddressBase58 to vaultDuffs),
             opReturnData = memo,
-            preserveOutputOrder = true,
-            changeToFirstInput = true
+            mayaShape = true
         )
         return SdkDeferredPayment(
             signed.txidHex,
@@ -1488,6 +1540,25 @@ class SdkL1SendService internal constructor(
      * those pass", not a guarantee.
      */
     internal fun probeSendGate(): WalletFundingGate = evaluateWalletFundingGate(safeProgress())
+
+    /**
+     * The fee reserve the send screen holds back from a payment, and shows as its fee before
+     * the engine has built anything: the fee of a transaction that spends every pooled UTXO
+     * the SDK's database lists ([sendAllFeeReserveDuffs]), which is the most the engine charges
+     * a payment from those coins. The count is read from the database, not the engine, so a
+     * coin the engine holds and has not stored yet is not in it; the engine's own build
+     * decides, and reports a shortfall as not sent. The flat fallback when the wallet is not
+     * bound or the count cannot be read. Reads only; throws nothing but a cancellation.
+     */
+    suspend fun sendFeeReserveDuffs(): Long = sendAllFeeReserveDuffs(
+        try {
+            source.boundWalletIdOrNull()?.let { source.pooledSpendableUtxoCount(it) }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("SDK send fee reserve: pooled UTXO count read failed; using the flat reserve", t)
+            null
+        }
+    )
 
     /**
      * [probeSendGate] without the first-scan relaxation: the scan must be at the chain tip now,
