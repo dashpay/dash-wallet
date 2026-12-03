@@ -221,4 +221,35 @@ class InvitationLinkDataTest {
         assertEquals("", data.avatarUrl)
         assertEquals("Test Wallet (CoinJoin)", data.displayName)
     }
+
+    // ── Logging never carries the key ─────────────────────────────────
+
+    @Test
+    fun `toString never prints the shielded one-time key`() {
+        val data = InvitationLinkData.createShielded("bob", "Bob", "", ONE_TIME_KEY_HEX, FUNDING_HEIGHT)
+
+        val text = data.toString()
+
+        assertFalse(text, text.contains(ONE_TIME_KEY_HEX))
+        assertFalse(text, text.contains("osk"))
+        assertTrue(text, text.contains("shielded=true"))
+    }
+
+    @Test
+    fun `toString never prints the L1 private key`() {
+        val data = InvitationLinkData(l1Link())
+
+        val text = data.toString()
+
+        assertFalse(text, text.contains("cP5WIf9ExampleWifKeyValue"))
+        assertTrue(text, text.contains("dashpay://invite"))
+    }
+
+    @Test
+    fun `describeForLog drops the query, including a wrapped AppsFlyer link`() {
+        assertEquals("dashpay://invite", InvitationLinkData.describeForLog(l1Link()))
+        val wrapped = "https://dashpay.onelink.me/abc?af_dp=dashpay%3A%2F%2Finvite%3Fosk%3D$ONE_TIME_KEY_HEX".toUri()
+        assertEquals("https://dashpay.onelink.me/abc", InvitationLinkData.describeForLog(wrapped))
+        assertEquals("null", InvitationLinkData.describeForLog(null))
+    }
 }
