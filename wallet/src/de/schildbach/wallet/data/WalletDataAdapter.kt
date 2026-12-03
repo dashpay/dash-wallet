@@ -177,6 +177,8 @@ class WalletDataAdapter @Inject constructor(
 
     override fun observeTotalBalance(): Flow<Dash> = walletData.observeTotalBalance().map { it.toDash() }
 
+    override fun observeMaxSendableBalance(): Flow<Dash> = walletData.observeMaxOutputBalance().map { it.toDash() }
+
     override suspend fun waitUntilLocked(txId: String) {
         // Post-cutover seam path FIRST: a bridged self-authored tx (an SDK send) also
         // exists in the held dashj wallet, but its confidence is FROZEN there — no

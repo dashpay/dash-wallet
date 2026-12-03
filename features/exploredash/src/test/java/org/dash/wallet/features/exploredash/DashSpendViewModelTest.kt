@@ -130,7 +130,10 @@ class DashSpendViewModelTest {
         }
 
         return DashSpendViewModel(
-            mock<WalletDataProvider> { on { observeTotalBalance() } doReturn flowOf(Dash.ZERO) },
+            mock<WalletDataProvider> {
+                on { observeTotalBalance() } doReturn flowOf(Dash.ZERO)
+                on { observeMaxSendableBalance() } doReturn flowOf(Dash.ZERO)
+            },
             mock<ExchangeRatesProvider> { on { observeExchangeRate(any()) } doReturn emptyFlow() },
             mock<Configuration>(),
             mock<SendPaymentService>(),
