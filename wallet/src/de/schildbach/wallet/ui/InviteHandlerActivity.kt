@@ -22,25 +22,29 @@ import android.os.Bundle
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import dagger.hilt.android.AndroidEntryPoint
+import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.data.InvitationLinkData
 import de.schildbach.wallet.ui.invite.InviteHandler
 import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet_test.databinding.ActivityTransparentBinding
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.Configuration
-import org.dash.wallet.common.WalletDataProvider
+import de.schildbach.wallet.data.WalletData
 import org.dash.wallet.common.data.OnboardingState
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
+import org.dash.wallet.common.afterLaunchWalletLoad
+import org.dash.wallet.common.WalletLoadAware
 
 /** forward invitation to MainActivity if there is a wallet, otherwise Onboarding.
  * If onboarding is underway, then only save the invitation
  */
 
 @AndroidEntryPoint
-class InviteHandlerActivity : AppCompatActivity() {
+class InviteHandlerActivity : AppCompatActivity(), WalletLoadAware {
     companion object {
         private val log = LoggerFactory.getLogger(InviteHandlerActivity::class.java)
     }
@@ -50,7 +54,9 @@ class InviteHandlerActivity : AppCompatActivity() {
     @Inject
     lateinit var analytics: AnalyticsService
     @Inject
-    lateinit var walletDataProvider: WalletDataProvider
+    lateinit var walletDataProvider: WalletData
+    @Inject
+    lateinit var walletApplication: WalletApplication
     @Inject
     lateinit var configuration: Configuration
 
@@ -63,7 +69,10 @@ class InviteHandlerActivity : AppCompatActivity() {
         binding = ActivityTransparentBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        handleInvite(intent)
+        // The launch's wallet load may still be running (an invite link that
+        // started the app): this screen skipped the main-thread wait for it
+        // (WalletLoadAware) and waits here instead.
+        afterLaunchWalletLoad(walletApplication) { handleInvite(intent) }
     }
 
     private fun onboardingInProgress(): Boolean {
@@ -73,18 +82,23 @@ class InviteHandlerActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        handleInvite(intent)
+        afterLaunchWalletLoad(walletApplication) { handleInvite(intent) }
     }
 
     private fun handleInvite(intent: Intent?) {
+        if (redirectDegradedWallet(walletApplication)) return
         if (intent != null) {
             lifecycleScope.launch {
                 val invitation = viewModel.handleInvite(intent)
-                if (invitation != null) {
-                    handleInvite(invitation)
-                } else {
-                    log.info("No valid invitation found in intent, finishing activity")
-                    finish()
+                // Navigates on: only with this screen in front, not over an
+                // app the user switched to while the invite was read.
+                withResumed {
+                    if (invitation != null) {
+                        handleInvite(invitation)
+                    } else {
+                        log.info("No valid invitation found in intent, finishing activity")
+                        finish()
+                    }
                 }
             }
         } else {
@@ -94,16 +108,21 @@ class InviteHandlerActivity : AppCompatActivity() {
     }
 
     private fun handleInvite(invite: InvitationLinkData) {
+        if (redirectDegradedWallet(walletApplication)) return
         val mainTask = inviteHandler.getMainTask()
         log.info("mainTask: $mainTask")
         when {
             onboardingInProgress() -> {
                 lifecycleScope.launch {
-                    viewModel.setInvitationLink(invite, true)
+                    viewModel.receiveInvite(invite, true)
                     finish()
                 }
             }
-            walletDataProvider.wallet != null -> {
+            // Degraded first (see LockScreenActivity.onCreate): during a
+            // safe-mode retry reading the wallet would wait on the main thread
+            // for the retry's parse. Degraded goes to onboarding, which owns
+            // the recovery screen.
+            !walletApplication.isWalletLoadDegraded && walletDataProvider.wallet != null -> {
                 log.info("the invite will be forwarded, starting MainActivity with invite: ${invite.link}, mainTask: {}", mainTask != null)
                 val intent = MainActivity.createIntent(this, invite)
                 mainTask?.startActivity(applicationContext, intent, null)

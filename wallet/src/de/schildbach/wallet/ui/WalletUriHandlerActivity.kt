@@ -23,9 +23,12 @@ import android.os.Bundle
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.WalletApplication
+import de.schildbach.wallet.data.freshReceiveAddressOffMain
+import kotlinx.coroutines.launch
 import de.schildbach.wallet.integration.android.BitcoinIntegration
 import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.send.SendCoinsActivity
@@ -38,6 +41,9 @@ import org.dash.wallet.common.ui.BaseAlertDialogBuilder
 import org.dash.wallet.common.ui.formatString
 import org.dash.wallet.integrations.coinbase.CoinbaseConstants
 import org.dash.wallet.integrations.uphold.ui.UpholdPortalFragment
+import org.dash.wallet.common.services.ReceiveAddressUnavailableException
+import org.dash.wallet.common.afterLaunchWalletLoad
+import org.dash.wallet.common.WalletLoadAware
 
 /**
  * The only purpose of this Activity is to handle all so called Wallet Uris
@@ -45,7 +51,7 @@ import org.dash.wallet.integrations.uphold.ui.UpholdPortalFragment
  * It could not be handled directly by WalletActivity, since it is configured
  * as a singleTask and doesn't support startActivityForResult(...) pattern.
  */
-class WalletUriHandlerActivity : AppCompatActivity() {
+class WalletUriHandlerActivity : AppCompatActivity(), WalletLoadAware {
     companion object {
         private const val REQUEST_CODE_SEND_FROM_WALLET_URI = 1
     }
@@ -55,7 +61,6 @@ class WalletUriHandlerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        wallet = (application as WalletApplication).wallet
         walletUriResultLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             var resultIntent: Intent? = null
             if (result.resultCode == Activity.RESULT_OK) {
@@ -67,15 +72,36 @@ class WalletUriHandlerActivity : AppCompatActivity() {
             setResult(result.resultCode, resultIntent)
             finish()
         }
-        handleIntent(intent)
+        // The launch's wallet load may still be running (a link that started
+        // the app): this screen skipped the main-thread wait for it
+        // (WalletLoadAware) and waits here instead, keeping its caller's result.
+        val walletApplication = application as WalletApplication
+        afterLaunchWalletLoad(walletApplication) {
+            // Degraded first (see LockScreenActivity.onCreate): during a safe-mode
+            // retry reading the wallet would wait on the main thread for the
+            // retry's parse. A degraded launch has no usable wallet either way.
+            wallet = if (walletApplication.isWalletLoadDegraded) null else walletApplication.wallet
+            handleIntent(intent)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // The first request is handled again, as before the wallet-load wait:
+        // the result callbacks read getIntent().data, and a request still in
+        // flight (an address being generated) must be answered with its own
+        // data, never a later one's. Until the waiter onCreate registered has
+        // run (it sets the wallet just before it handles the request: the
+        // load is still running, or it waits for this screen to be in front),
+        // that waiter handles it, once: handling it here too would open it
+        // twice (two send screens for one payment request). A degraded launch
+        // has no wallet either, and this screen is finishing then.
+        if (wallet == null) return
         handleIntent(getIntent())
     }
 
     private fun handleIntent(intent: Intent) {
+        if (redirectDegradedWallet(application as WalletApplication)) return
         if (wallet == null) {
             setResult(RESULT_CANCELED)
             finish()
@@ -172,11 +198,24 @@ class WalletUriHandlerActivity : AppCompatActivity() {
     }
 
     private val positiveBtnClickCreateAddress = {
-        val address = wallet!!.freshReceiveAddress()
-        val requestData = intent.data
-        val result = WalletUri.createAddressResult(requestData, address.toString(), appName)
-        setResult(RESULT_OK, result)
-        finish()
+        // OFF THE MAIN THREAD: this runs from a dialog click on Main, and
+        // dashj's freshReceiveAddress() forces a synchronous full-wallet
+        // save (measured 1.2s at 215 friend chains) — see
+        // freshReceiveAddressOffMain.
+        lifecycleScope.launch {
+            try {
+                val address = (application as WalletApplication).freshReceiveAddressOffMain()
+                val requestData = intent.data
+                val result = WalletUri.createAddressResult(requestData, address.toString(), appName)
+                setResult(RESULT_OK, result)
+            } catch (ex: ReceiveAddressUnavailableException) {
+                // Handing the calling app the held dashj chain's frozen address
+                // would have it advertise an already-paid address on our behalf
+                // (SR-03). Decline instead; the caller can ask again.
+                setResult(RESULT_CANCELED)
+            }
+            finish()
+        }
+        Unit
     }
 }
-

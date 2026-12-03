@@ -37,27 +37,39 @@ import org.bitcoinj.core.VerificationException
 import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.util.Qr
 import org.slf4j.LoggerFactory
+import org.dash.wallet.common.afterLaunchWalletLoad
+import org.dash.wallet.common.WalletLoadAware
 
 /**
  * The only purpose of this Activity is to handle images shared with the App
  * It search for the QR codes inside the image, decode them and try to parse
  * the decoded URI
  */
-class ImportSharedImageActivity : AppCompatActivity() {
+class ImportSharedImageActivity : AppCompatActivity(), WalletLoadAware {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         title = null
-        handleIntent(intent)
+        // The launch's wallet load may still be running (a share that started
+        // the app): this screen skipped the main-thread wait for it
+        // (WalletLoadAware) and waits here instead, keeping the share's grant.
+        afterLaunchWalletLoad(application as WalletApplication) { handleIntent(intent) }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIntent(getIntent())
+        // The delivered intent, not getIntent(), which is still the first
+        // one: a share that arrives while the wallet loads is handled after it.
+        afterLaunchWalletLoad(application as WalletApplication) { handleIntent(intent) }
     }
 
     private fun handleIntent(intent: Intent) {
-        if ((application as WalletApplication).wallet == null) {
+        // Degraded first (see LockScreenActivity.onCreate): during a safe-mode
+        // retry reading the wallet would wait on the main thread for the
+        // retry's parse.
+        val walletApplication = application as WalletApplication
+        if (redirectDegradedWallet(walletApplication)) return
+        if (walletApplication.wallet == null) {
             setResult(RESULT_CANCELED)
             finish()
             return
