@@ -1219,6 +1219,10 @@ class DashSpendViewModel @Inject constructor(
     /** False once a newer merchant refresh has started. */
     fun isLatest(refresh: MerchantRefresh): Boolean = isLatestMerchantRefresh(refresh.generation)
 
+    /** How many merchant refreshes have started; a failed refresh carries no generation to compare. */
+    @Synchronized
+    fun merchantRefreshCount(): Int = merchantRefreshes
+
     /** Applies [refresh] unless a newer load, another merchant or another provider has taken over since. */
     fun applyMerchantRefresh(refresh: MerchantRefresh): Boolean {
         val isCurrent = refresh.provider == selectedProvider && isCurrentLoad(refresh.load) &&

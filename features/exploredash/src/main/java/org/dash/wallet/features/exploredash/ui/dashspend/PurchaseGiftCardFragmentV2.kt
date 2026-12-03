@@ -391,8 +391,14 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
             }
         }
 
+        val refreshesBefore = viewModel.merchantRefreshCount()
         val refresh = viewModel.refreshMerchantDetails(merchant)
-        if (refresh != null && !viewModel.isLatest(refresh)) {
+        val superseded = if (refresh != null) {
+            !viewModel.isLatest(refresh)
+        } else {
+            viewModel.merchantRefreshCount() != refreshesBefore + 1
+        }
+        if (superseded) {
             return
         }
         val updated = refresh?.merchant ?: merchant
