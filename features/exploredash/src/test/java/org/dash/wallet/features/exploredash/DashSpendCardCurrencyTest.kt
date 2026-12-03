@@ -50,6 +50,7 @@ import org.dash.wallet.common.services.WalletSession
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.transactions.TxInfo
 import org.dash.wallet.common.ui.enter_amount.AmountInputRules
+import org.dash.wallet.common.util.Constants
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderDao
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
@@ -625,6 +626,31 @@ class DashSpendCardCurrencyTest {
         viewModel.enter("25")
 
         assertTrue(viewModel.exceedsBalance())
+    }
+
+    @Test
+    fun continueAgreesWithConfirmOnAnOddCentAmount() = runBlocking {
+        ctxSells("USD", listOf("5", "500"))
+        setRate("USD", "25")
+        walletBalance = Dash.COIN
+        val probe = viewModel()
+        probe.openCtxMerchant()
+        probe.enter("25.01")
+        val quote = probe.currentQuote()!!
+        val price = GiftCardPaymentGuard.approvedAmount(quote.total, quote.currency, probe.cardExchangeRate!!)!!
+        val reserve = Constants.DEFAULT_TX_FEE.multiply(20)
+
+        walletBalance = price.toDash().plus(reserve)
+        val enough = viewModel()
+        enough.openCtxMerchant()
+        enough.enter("25.01")
+        walletBalance = price.toDash().plus(reserve).minus(Dash.valueOf(1L))
+        val short = viewModel()
+        short.openCtxMerchant()
+        short.enter("25.01")
+
+        assertFalse(enough.exceedsBalance())
+        assertTrue(short.exceedsBalance())
     }
 
     @Test

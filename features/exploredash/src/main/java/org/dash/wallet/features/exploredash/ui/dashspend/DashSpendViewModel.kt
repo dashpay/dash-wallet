@@ -1875,10 +1875,14 @@ class DashSpendViewModel @Inject constructor(
     /** True when the wallet cannot cover the selected card, or cannot tell because there is no rate. */
     fun exceedsBalance(): Boolean {
         val rate = cardExchangeRate ?: return true
-        val paymentValue = getFirstCardValueAsFiat() ?: return true
-        val payment = rate.coinFor(paymentValue.toFiat())?.toDash() ?: return true
-        val balanceWithDiscount = balanceWithDiscount ?: return false
-        return payment.isGreaterThan(balanceWithDiscount)
+        val quote = currentQuote() ?: return true
+        if (quote.order.isEmpty()) {
+            return false
+        }
+        // priced and judged exactly as Confirm will: the rounded total against the same reserve
+        val price = GiftCardPaymentGuard.approvedAmount(quote.total, quote.currency, rate) ?: return true
+        val spendable = _reportedBalance.value?.minus(Constants.DEFAULT_TX_FEE.multiply(20)) ?: return false
+        return price.toDash().isGreaterThan(spendable)
     }
 
     /**
