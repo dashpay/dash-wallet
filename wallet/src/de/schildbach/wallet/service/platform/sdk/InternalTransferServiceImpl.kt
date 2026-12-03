@@ -91,7 +91,16 @@ internal interface InternalTransferSource {
 
     /** [ShieldedBalanceService.shieldFromIdentity]: the Type 21 self-shield from [identityId]. */
     suspend fun shieldFromIdentity(identityId: ByteArray, amount: Dash, walletIdHex: String): SdkWriteResult<Unit>
-    suspend fun unshieldToCredits(amount: Dash, walletIdHex: String): SdkWriteResult<Unit>
+
+    /**
+     * [ShieldedBalanceService.withSelfUnshieldDestination]: runs [block] with an `unshield`
+     * pinned to [walletIdHex] whose calls all credit one held own Platform destination, so a
+     * Max's fee-adjusted retry reuses the first attempt's row instead of holding another.
+     */
+    suspend fun <T> withSelfUnshieldDestination(
+        walletIdHex: String,
+        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
+    ): T
 }
 
 /** Production [InternalTransferSource]. */
@@ -142,8 +151,10 @@ internal class DashSdkInternalTransferSource(
     override suspend fun shieldFromIdentity(identityId: ByteArray, amount: Dash, walletIdHex: String) =
         shieldedBalanceService.shieldFromIdentity(identityId, amount, walletIdHex)
 
-    override suspend fun unshieldToCredits(amount: Dash, walletIdHex: String) =
-        shieldedBalanceService.unshieldToCredits(amount, walletIdHex)
+    override suspend fun <T> withSelfUnshieldDestination(
+        walletIdHex: String,
+        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
+    ): T = shieldedBalanceService.withSelfUnshieldDestination(walletIdHex, block)
 }
 
 /**
@@ -164,7 +175,7 @@ internal class DashSdkInternalTransferSource(
  *   Not sent. Platform → Core is the External Send's partial withdrawal: [amount] is the gross
  *   withdrawal (the asset unlock's Core fee comes out of it) and one below the withdrawal
  *   minimum is refused there before anything is signed.
- * - Shielded → Platform: [ShieldedBalanceService.unshieldToCredits] (pinned; own Platform address),
+ * - Shielded → Platform: [ShieldedBalanceService.withSelfUnshieldDestination] (pinned; own Platform address),
  *   with the shielded Max fee retry.
  * - Platform → Shielded: [ShieldedBalanceService.shieldFromCredits] (pinned).
  * - Identity → Shielded: [ShieldedBalanceService.shieldFromIdentity] (pinned), the Type 21
@@ -477,16 +488,20 @@ class InternalTransferServiceImpl internal constructor(
         return ManagedIdentity.Managed(id, bytes)
     }
 
-    /** Unshield to the own Platform address; a Max retries once with the reported fee deficit. */
+    /**
+     * Unshield to the own Platform address; a Max retries once with the reported fee deficit, to
+     * the same held destination as the first attempt
+     * ([InternalTransferSource.withSelfUnshieldDestination]).
+     */
     private suspend fun unshieldToOwnPlatform(
         pair: String,
         walletIdHex: String,
         amount: Dash,
         isMax: Boolean
-    ): ExternalSendResult {
+    ): ExternalSendResult = source.withSelfUnshieldDestination(walletIdHex) { unshield ->
         suspend fun attempt(value: Dash): SdkWriteResult<Unit> = submitUnderWipeBarrier(pair, walletIdHex) { mark ->
             mark.submitting()
-            source.unshieldToCredits(value, walletIdHex)
+            unshield(value)
         }
         var result = attempt(amount)
         val first = result
@@ -497,7 +512,7 @@ class InternalTransferServiceImpl internal constructor(
                 result = attempt(adjustment.adjustedAmount)
             }
         }
-        return mapWrite(pair, result)
+        mapWrite(pair, result)
     }
 
     private fun mapWrite(pair: String, result: SdkWriteResult<*>): ExternalSendResult = when (result) {

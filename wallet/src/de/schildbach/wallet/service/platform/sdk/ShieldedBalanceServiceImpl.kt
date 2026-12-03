@@ -3175,12 +3175,55 @@ class ShieldedBalanceServiceImpl internal constructor(
     override suspend fun unshieldToCredits(amount: Dash, expectedWalletIdHex: String?): SdkWriteResult<Unit> =
         unshieldToCreditsInternal(amount, expectedWalletIdHex)
 
-    private suspend fun unshieldToCreditsInternal(amount: Dash, expectedWalletIdHex: String?): SdkWriteResult<Unit> =
+    private suspend fun unshieldToCreditsInternal(
+        amount: Dash,
+        expectedWalletIdHex: String?,
+        scope: SelfUnshieldScope? = null
+    ): SdkWriteResult<Unit> =
         runShieldedWrite("unshieldToCredits", amount, expectedWalletIdHex) { walletId, credits ->
             // Held for the process lifetime, whatever the outcome (see [heldSelfPaymentHashes]).
-            val (target, _) = reserveSelfUnshieldDestination(walletId)
+            val target = scope?.destination?.let { held ->
+                if (!held.walletId.contentEquals(walletId)) {
+                    throw PreBroadcastRejection("the held unshield destination belongs to another wallet")
+                }
+                held.address
+            } ?: reserveSelfUnshieldDestination(walletId).first.also { picked ->
+                scope?.destination = HeldUnshieldDestination(walletId.copyOf(), picked)
+            }
             source.unshield(walletId, target, credits)
         }
+
+    /** The hold is never released: see [heldSelfPaymentHashes]. */
+    override suspend fun <T> withSelfUnshieldDestination(
+        expectedWalletIdHex: String?,
+        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
+    ): T {
+        val scope = SelfUnshieldScope()
+        return block { amount ->
+            scope.lock.withLock {
+                if (scope.closed) {
+                    notBroadcast("unshieldToCredits", "an earlier unshield in this scope may have gone through", null)
+                } else {
+                    unshieldToCreditsInternal(amount, expectedWalletIdHex, scope).also { result ->
+                        // Only a definitive refusal may be retried to the same destination.
+                        if (result !is SdkWriteResult.NotBroadcast) scope.closed = true
+                    }
+                }
+            }
+        }
+    }
+
+    /** A self-unshield destination held for a [withSelfUnshieldDestination] scope. Never logged. */
+    private class HeldUnshieldDestination(val walletId: ByteArray, val address: String) {
+        override fun toString(): String = "HeldUnshieldDestination(<redacted>)"
+    }
+
+    /** [withSelfUnshieldDestination]'s state; read and written under [lock]. */
+    private class SelfUnshieldScope {
+        val lock = Mutex()
+        var destination: HeldUnshieldDestination? = null
+        var closed = false
+    }
 
     // ── Self-payment destination reservations (in memory) ──────────────
 
@@ -3194,8 +3237,9 @@ class ShieldedBalanceServiceImpl internal constructor(
 
     /**
      * Hex P2PKH hashes of own Platform rows a self-payment picked as its destination — a
-     * self-unshield, or an internal transfer's Identity / Core → Platform
-     * ([withHeldOwnPlatformAddress]) — in the [reservedPlatformAddressHashes] format. Receive and
+     * self-unshield, an internal transfer's Identity / Core → Platform
+     * ([withHeldOwnPlatformAddress]), or a Core → Platform funding's remainder
+     * ([pickAndHoldOwnPlatformRow]) — in the [reservedPlatformAddressHashes] format. Receive and
      * every own-row pick here skip them ([reservedOwnPlatformHashes]), so while the payment runs
      * (the unshield's ~30-second proof), a sync marking the advertised row used cannot move
      * Receive onto the address it is about to credit. Added under [selfPaymentAddressLock]; read
@@ -3215,6 +3259,19 @@ class ShieldedBalanceServiceImpl internal constructor(
 
     override fun heldSelfPaymentAddressHashes(): Set<String> =
         synchronized(heldSelfPaymentHashes) { HashSet(heldSelfPaymentHashes) }
+
+    /** The hold is never released: see [heldSelfPaymentHashes]. */
+    override suspend fun <T : Any> pickAndHoldOwnPlatformRow(
+        reservedHashes: Set<String>,
+        holdHashHex: (T) -> String,
+        pick: suspend (reservedHashes: Set<String>) -> T?
+    ): T? = selfPaymentAddressLock.withLock {
+        pick(reservedHashes + reservedOwnPlatformHashes())?.also { picked ->
+            val hash = holdHashHex(picked)
+            check(hash.length == 40 && hash == hash.lowercase()) { "own platform row cannot be held" }
+            synchronized(heldSelfPaymentHashes) { heldSelfPaymentHashes.add(hash) }
+        }
+    }
 
     /**
      * Every own Platform address hash no self-payment may pick and Receive may not show: the

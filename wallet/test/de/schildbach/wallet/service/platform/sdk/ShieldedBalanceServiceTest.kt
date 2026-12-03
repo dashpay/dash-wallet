@@ -2352,6 +2352,171 @@ class ShieldedBalanceServiceTest {
         assertEquals(setOf(hex20(0xB), hex20(0xD)), source.lastReservedHashes)
     }
 
+    // ── Core → Platform remainder hold (PR #1683 review) ─────────────────
+
+    /**
+     * The External Send source's remainder pick ([DashSdkExternalSendSource.ownPlatformRemainderAddress]'s
+     * selection over the fake's rows): picked and held through [ShieldedBalanceServiceImpl.pickAndHoldOwnPlatformRow].
+     * [beforeReturn] runs inside the selection lock, after the row is chosen.
+     */
+    private suspend fun ShieldedBalanceServiceImpl.remainderPick(
+        rows: List<FakeSource.Row>,
+        excludeHashHex: String,
+        reservedHashes: Set<String> = emptySet(),
+        beforeReturn: suspend () -> Unit = {}
+    ): String? = pickAndHoldOwnPlatformRow(reservedHashes, holdHashHex = { it.hashHex }) { held ->
+        unadvertisedOwnRowOrNull(rows, { it.used }, { it.hashHex in held }, { it.index }) {
+            it.hashHex != excludeHashHex
+        }.also { beforeReturn() }
+    }?.address
+
+    /**
+     * The PR #1683 review scenario: A is advertised; an Internal Core → Platform transfer holds B
+     * and records C as the remainder; the funding fails ambiguously before an outpoint exists,
+     * so the record stays; A is paid and Receive shows D. Once a sweep clears the record, Receive
+     * must not go back to C, and the next Internal pick must not take D, the row a payer has seen.
+     */
+    @Test
+    fun remainderHeld_afterTheFundingRecordClears_receiveNeverReturnsToIt_nextPickSkipsTheShownRow() = runBlocking {
+        val rows = threeRows() + listOf(
+            FakeSource.Row("tdash1rowd", 3, hex20(0xD)),
+            FakeSource.Row("tdash1rowe", 4, hex20(0xE))
+        )
+        val store = FundingStore()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source, fundingStore = store)
+        assertEquals("tdash1rowa", service.platformReceiveAddress())
+
+        assertEquals("tdash1rowb", service.pick())
+        assertEquals("tdash1rowc", service.remainderPick(rows, excludeHashHex = hex20(0xB)))
+        store.record = fundingRecord(0xB, 0xC)
+        rows[0].used = true
+        val shownToPayer = service.platformReceiveAddress()
+        assertEquals("tdash1rowd", shownToPayer)
+
+        // A sweep clears the record: C stays held for the process, so nothing moves.
+        store.record = null
+        assertEquals(setOf(hex20(0xB), hex20(0xC)), service.heldSelfPaymentAddressHashes())
+        assertEquals(shownToPayer, service.platformReceiveAddress())
+        assertEquals("tdash1rowe", service.pick())
+    }
+
+    @Test
+    fun remainderPick_skipsHeldAndDurablyReservedRows_andFailsClosedOnAnUnreadableStore() = runBlocking {
+        val rows = threeRows() + FakeSource.Row("tdash1rowd", 3, hex20(0xD))
+        val store = FundingStore(unconfirmed = listOf(fundingRecord(0xC, 0x9)))
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source, fundingStore = store)
+        assertEquals("tdash1rowb", service.pick())
+        // B held, C durably reserved: the remainder takes D (the destination is excluded anyway).
+        assertEquals("tdash1rowd", service.remainderPick(rows, excludeHashHex = hex20(0xE)))
+        assertNull(service.remainderPick(rows, excludeHashHex = hex20(0xE)))
+
+        val failing = service(
+            readySource().apply { platformRows = threeRows() },
+            fundingStore = FundingStore(readFailure = java.io.IOException("unreadable"))
+        )
+        try {
+            failing.remainderPick(threeRows(), excludeHashHex = hex20(0xE))
+            fail("expected the unreadable store to propagate")
+        } catch (e: java.io.IOException) {
+            // expected: the caller fails closed
+        }
+        assertTrue(failing.heldSelfPaymentAddressHashes().isEmpty())
+    }
+
+    @Test
+    fun remainderPickInFlight_concurrentPrimaryPick_neverReturnsTheSameRow() = runBlocking {
+        val rows = threeRows() + FakeSource.Row("tdash1rowd", 3, hex20(0xD))
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val remainder = async(Dispatchers.Default) {
+            service.remainderPick(rows, excludeHashHex = hex20(0xE)) {
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+        withTimeout(5_000) { entered.await() }
+        // Undispatched: the primary pick runs up to the selection lock before the release, then
+        // waits for the remainder's pick-and-hold and takes another row.
+        val primary = async(Dispatchers.Default, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            service.pick()
+        }
+        try {
+            release.complete(Unit)
+            assertEquals("tdash1rowb", withTimeout(5_000) { remainder.await() })
+            assertEquals("tdash1rowc", withTimeout(5_000) { primary.await() })
+        } finally {
+            release.complete(Unit)
+        }
+        assertEquals(setOf(hex20(0xB), hex20(0xC)), service.heldSelfPaymentAddressHashes())
+    }
+
+    // ── Shielded → Platform Max fee retry reuses the held destination (PR #1683 review) ──
+
+    @Test
+    fun selfUnshieldScope_feeRetryWithOneEligibleRow_reusesTheHeldDestination_andReachesTheSdk() = runBlocking {
+        // A is advertised; B is the only row a self-payment may take.
+        val rows = listOf(FakeSource.Row("tdash1rowa", 0, hex20(0xA)), FakeSource.Row("tdash1rowb", 1, hex20(0xB)))
+        val source = readySource().apply { platformRows = rows }
+        val targets = mutableListOf<String?>()
+        source.onUnshieldSuspend = {
+            targets += source.lastPlatformTarget
+            if (targets.size == 1) throw DashSdkError.PlatformWallet.ShieldedBroadcastFailed("pool fee short")
+        }
+        val service = service(source)
+        val (first, retry) = service.withSelfUnshieldDestination(walletIdHex) { unshield ->
+            unshield(Dash.COIN) to unshield(Dash(Dash.COIN.duffs - 1))
+        }
+        assertTrue(first is SdkWriteResult.NotBroadcast)
+        assertTrue(retry is SdkWriteResult.Broadcast)
+        assertEquals(listOf<String?>("tdash1rowb", "tdash1rowb"), targets)
+        assertEquals(2, source.broadcastCalls)
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+        assertEquals("tdash1rowa", service.platformReceiveAddress())
+    }
+
+    @Test
+    fun selfUnshieldScope_unpinned_feeRetryReusesTheHeldDestination() = runBlocking {
+        // The invite overage's unpinned scope (null: whichever wallet is bound).
+        val rows = listOf(FakeSource.Row("tdash1rowa", 0, hex20(0xA)), FakeSource.Row("tdash1rowb", 1, hex20(0xB)))
+        val source = readySource().apply { platformRows = rows }
+        val targets = mutableListOf<String?>()
+        source.onUnshieldSuspend = {
+            targets += source.lastPlatformTarget
+            if (targets.size == 1) throw DashSdkError.PlatformWallet.ShieldedBroadcastFailed("pool fee short")
+        }
+        val service = service(source)
+        val retry = service.withSelfUnshieldDestination(null) { unshield ->
+            assertTrue(unshield(Dash.COIN) is SdkWriteResult.NotBroadcast)
+            unshield(Dash(Dash.COIN.duffs - 1))
+        }
+        assertTrue(retry is SdkWriteResult.Broadcast)
+        assertEquals(listOf<String?>("tdash1rowb", "tdash1rowb"), targets)
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+    }
+
+    @Test
+    fun selfUnshieldScope_afterABroadcast_refusesAnotherCall_andItsPinnedWalletIsEnforced() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        val (first, second) = service.withSelfUnshieldDestination(walletIdHex) { unshield ->
+            unshield(Dash.COIN) to unshield(Dash.COIN)
+        }
+        assertTrue(first is SdkWriteResult.Broadcast)
+        assertTrue(second is SdkWriteResult.NotBroadcast)
+        assertEquals(1, source.broadcastCalls)
+
+        // Another wallet bound: refused before anything is picked or submitted.
+        val other = service.withSelfUnshieldDestination("cd".repeat(32)) { unshield -> unshield(Dash.COIN) }
+        assertTrue(other is SdkWriteResult.NotBroadcast)
+        assertEquals(1, source.broadcastCalls)
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+    }
+
     @Test
     fun withdraw_emptyAddress_isNotBroadcast_withoutSourceCalls() = runBlocking {
         val source = readySource()

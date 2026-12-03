@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import org.bitcoinj.core.Utils
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.services.InsufficientFundsException
@@ -615,8 +616,9 @@ internal interface ExternalSendSource {
      * ([EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX]) other than [excludeHash], for the remainder:
      * never the address Receive advertises, never a used one and never one held by
      * [reservedHashes] ([unadvertisedOwnRowOrNull], the selection the wallet's other
-     * self-payments use; Receive skips the same [reservedHashes]). Null when there is none;
-     * throws when unreadable.
+     * self-payments use; Receive skips the same [reservedHashes]). The pick is HELD for the
+     * process lifetime ([ShieldedBalanceService.pickAndHoldOwnPlatformRow]), whatever the
+     * funding's outcome. Null when there is none; throws when unreadable.
      */
     suspend fun ownPlatformRemainderAddress(
         walletIdHex: String,
@@ -918,23 +920,31 @@ internal class DashSdkExternalSendSource(
         excludeHash: ByteArray,
         reservedHashes: Set<String>
     ): PlatformAddressBytes? {
-        // The advertised row is computed over ALL the wallet's rows, as Receive does, before
-        // the remainder's own filter. An in-flight self-unshield's destination is held as well:
-        // Receive skips it too, so the advertised row is computed over the same reservations.
-        val held = reservedHashes + shieldedBalanceService.heldSelfPaymentAddressHashes()
-        val rows = database().platformAddressDao().observeByWallet(walletIdBytes(walletIdHex)).first()
-        val row = unadvertisedOwnRowOrNull(
-            rows,
-            isUsed = { it.isUsed },
-            isReserved = { isReservedPlatformRow(held, it.addressType, it.addressHash) },
-            index = { it.addressIndex }
-        ) {
-            it.accountIndex == EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX &&
-                it.addressType == 0 &&
-                it.addressHash.size == 20 &&
-                !it.addressHash.contentEquals(excludeHash)
+        val walletId = walletIdBytes(walletIdHex)
+        val dao = database().platformAddressDao()
+        // Picked and HELD for the process lifetime in one step under the self-payment selection
+        // lock, like an internal transfer's destination: the durable funding record alone does
+        // not protect the row once a sweep clears it, and Receive may have advanced past it by
+        // then. [held] adds the pending fundings' and the held self-payment rows to
+        // [reservedHashes]; the advertised row is computed over ALL the wallet's rows with the
+        // same reservations, as Receive does, before the remainder's own filter.
+        return shieldedBalanceService.pickAndHoldOwnPlatformRow(
+            reservedHashes,
+            holdHashHex = { Utils.HEX.encode(it.hash) }
+        ) { held ->
+            val rows = dao.observeByWallet(walletId).first()
+            unadvertisedOwnRowOrNull(
+                rows,
+                isUsed = { it.isUsed },
+                isReserved = { isReservedPlatformRow(held, it.addressType, it.addressHash) },
+                index = { it.addressIndex }
+            ) {
+                it.accountIndex == EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX &&
+                    it.addressType == 0 &&
+                    it.addressHash.size == 20 &&
+                    !it.addressHash.contentEquals(excludeHash)
+            }?.let { PlatformAddressBytes(0, it.addressHash.copyOf()) }
         }
-        return row?.let { PlatformAddressBytes(0, it.addressHash.copyOf()) }
     }
 
     override suspend fun fundPlatformExternal(record: PendingPlatformFunding, onAssetLockBuilt: (String) -> Unit) {

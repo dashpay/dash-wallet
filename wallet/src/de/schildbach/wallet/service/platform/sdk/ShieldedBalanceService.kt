@@ -406,14 +406,33 @@ interface ShieldedBalanceService {
 
     /**
      * Hex P2PKH hashes of own Platform addresses a self-payment of this process (a self-unshield,
-     * or an internal transfer via [withHeldOwnPlatformAddress]) picked as its destination — held
+     * an internal transfer via [withHeldOwnPlatformAddress], or a Core → Platform funding's
+     * remainder via [pickAndHoldOwnPlatformRow]) picked as its destination — held
      * for the process lifetime, whatever its outcome — in the [reservedPlatformAddressHashes]
      * format: in memory, for this process.
-     * [platformReceiveAddress] and [withHeldOwnPlatformAddress] already skip them; a
-     * self-payment picked elsewhere (the external send's remainder) must skip them too. A
-     * snapshot; never throws. Default empty for fakes.
+     * [platformReceiveAddress], [withHeldOwnPlatformAddress] and [pickAndHoldOwnPlatformRow]
+     * already skip them. A snapshot; never throws. Default empty for fakes.
      */
     fun heldSelfPaymentAddressHashes(): Set<String> = emptySet()
+
+    /**
+     * Picks an own Platform row for a self-payment whose rows are read outside this service (the
+     * Core → Platform funding's remainder) and HOLDS it ([heldSelfPaymentAddressHashes]) for the
+     * life of the process, whatever the payment's outcome — in one step under the selection lock
+     * [platformReceiveAddress] and [withHeldOwnPlatformAddress] use, so no other pick can return
+     * the same row and Receive never shows it, even after a durable funding record that also
+     * names it is cleared. [pick] reads the rows itself and gets every hash it must skip:
+     * [reservedHashes], the pending Core → Platform fundings' ([reservedPlatformAddressHashes])
+     * and the held ones; it returns the row and its hex P2PKH hash ([holdHashHex], in the
+     * [reservedPlatformAddressHashes] format), or null for none (nothing held). Throws when the
+     * funding store or [pick] throws (callers fail closed). The default (for fakes) runs [pick]
+     * over [reservedHashes] and [heldSelfPaymentAddressHashes] and holds nothing.
+     */
+    suspend fun <T : Any> pickAndHoldOwnPlatformRow(
+        reservedHashes: Set<String>,
+        holdHashHex: (T) -> String,
+        pick: suspend (reservedHashes: Set<String>) -> T?
+    ): T? = pick(reservedHashes + heldSelfPaymentAddressHashes())
 
     /**
      * Shield [amount] from the wallet's own Platform credit balance into
@@ -598,6 +617,23 @@ interface ShieldedBalanceService {
      * submitted. Null (the default) uses whichever wallet is bound.
      */
     suspend fun unshieldToCredits(amount: Dash, expectedWalletIdHex: String? = null): SdkWriteResult<Unit>
+
+    /**
+     * Runs [block] with an `unshield` that is [unshieldToCredits] pinned to [expectedWalletIdHex]
+     * (null: whichever wallet is bound, as [unshieldToCredits]), except that every call in the
+     * scope credits ONE own Platform destination: the first call that reaches the pick picks and
+     * holds it (never released, as [unshieldToCredits]'s), and a
+     * later call — a Max's single fee-adjusted retry of the same confirmed transfer after a
+     * [SdkWriteResult.NotBroadcast] — reuses it instead of holding another row, so a wallet with
+     * one eligible row left can still retry. A call after one that was not NotBroadcast, or once
+     * the runtime is bound to another wallet (than [expectedWalletIdHex], or than the wallet the
+     * destination was picked for), is NotBroadcast with nothing submitted. Calls are
+     * serialized. The default (for fakes) calls [unshieldToCredits] each time.
+     */
+    suspend fun <T> withSelfUnshieldDestination(
+        expectedWalletIdHex: String?,
+        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
+    ): T = block { amount -> unshieldToCredits(amount, expectedWalletIdHex) }
 
     /**
      * Withdraw [amount] from the shielded pool to the Core L1 address

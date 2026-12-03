@@ -182,10 +182,20 @@ class InternalTransferServiceImplTest {
             return identityShieldResult
         }
 
-        override suspend fun unshieldToCredits(amount: Dash, walletIdHex: String): SdkWriteResult<Unit> {
-            writes += "unshieldToCredits(${amount.duffs}, $walletIdHex)"
-            duringWrite()
-            return unshieldResults.removeFirstOrNull() ?: creditsResult
+        /** One entry per [withSelfUnshieldDestination] scope: the unshields it ran, in order. */
+        val unshieldScopes = mutableListOf<MutableList<Long>>()
+
+        override suspend fun <T> withSelfUnshieldDestination(
+            walletIdHex: String,
+            block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
+        ): T {
+            val scope = mutableListOf<Long>().also { unshieldScopes += it }
+            return block { amount ->
+                scope += amount.duffs
+                writes += "unshieldToCredits(${amount.duffs}, $walletIdHex)"
+                duringWrite()
+                unshieldResults.removeFirstOrNull() ?: creditsResult
+            }
         }
     }
 
@@ -508,6 +518,8 @@ class InternalTransferServiceImplTest {
         )
         transfer(SHIELDED, PLATFORM, isMax = true)
         assertEquals(2, source.writes.size)
+        // Both attempts in ONE held-destination scope: the retry reuses the first attempt's row.
+        assertEquals(listOf(listOf(amount.duffs, amount.duffs - 1)), source.unshieldScopes)
     }
 
     // ── gating ───────────────────────────────────────────────────────────────
