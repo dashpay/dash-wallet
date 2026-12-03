@@ -20,6 +20,7 @@ package org.dash.wallet.features.exploredash.ui.dashspend
 import android.os.Build
 import android.os.Bundle
 import android.util.Patterns
+import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import androidx.annotation.StringRes
@@ -50,11 +51,30 @@ import retrofit2.HttpException
 class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_auth) {
     companion object {
         private val log = LoggerFactory.getLogger(DashSpendUserAuthFragment::class.java)
+
+        /**
+         * Whether an editor action submits the form. The on-screen keyboard's action key calls the
+         * listener once, with no event. A hardware Enter calls it with IME_ACTION_NEXT for
+         * ACTION_DOWN, again for each auto-repeat while the key is held, and for ACTION_UP, and
+         * the ACTION_UP is not delivered for every press, so submit on the first ACTION_DOWN only.
+         */
+        internal fun isSubmitEditorAction(actionId: Int, event: KeyEvent?): Boolean {
+            if (actionId != EditorInfo.IME_ACTION_NEXT) {
+                return false
+            }
+            return event == null || (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0)
+        }
     }
 
     private val binding by viewBinding(FragmentDashSpendUserAuthBinding::bind)
     private val viewModel by exploreViewModels<DashSpendViewModel>()
     private val args by navArgs<DashSpendUserAuthFragmentArgs>()
+
+    // Set from continueAction() until a request fails, so overlapping submissions (the Continue
+    // button and the keyboard's action key) send one request. A success leaves it set: this view
+    // is being replaced, and a second sign-in would stack a second code screen (safeNavigate
+    // can't tell them apart, both are this fragment class). onViewCreated() clears it.
+    private var requestInFlight = false
 
     enum class AuthType(
         @StringRes val screenTitle: Int,
@@ -67,6 +87,9 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        // A new view starts idle: a success left the flag set, and a request cancelled with the
+        // previous view never cleared it.
+        requestInFlight = false
         binding.titleBar.setNavigationOnClickListener {
             hideKeyboard()
             findNavController().popBackStack()
@@ -94,10 +117,12 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
             }
         }
 
-        binding.input.setOnEditorActionListener { _, actionId, _ ->
+        binding.input.setOnEditorActionListener { _, actionId, event ->
             when (actionId) {
                 EditorInfo.IME_ACTION_NEXT -> {
-                    continueAction()
+                    if (isSubmitEditorAction(actionId, event)) {
+                        continueAction()
+                    }
                     true
                 }
                 else -> false
@@ -173,6 +198,10 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
     }
 
     private fun continueAction() {
+        if (requestInFlight) {
+            return
+        }
+        requestInFlight = true
         showLoading()
         val input = binding.input.text.toString()
         when (args.authType) {
@@ -193,6 +222,7 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
         binding.continueButton.setText(R.string.button_continue)
         binding.continueButtonLoading.isGone = true
         binding.continueButton.isClickable = true
+        requestInFlight = false
     }
 
     private fun authUser(provider: GiftCardProviderType, email: String, isSignIn: Boolean) {
@@ -215,8 +245,7 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                             provider
                         )
                     )
-
-                    hideLoading()
+                    // Stay busy: this screen is being replaced (see requestInFlight).
                     return@launch
                 } else {
                     errorMessage = getString(R.string.login_error_title, provider.name)
@@ -264,6 +293,8 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                             DashSpendUserAuthFragmentDirections.authToPurchaseGiftCardFragmentV2()
                         )
                     }
+                    // Stay busy: this screen is being replaced (see requestInFlight).
+                    return@launch
                 } else {
                     // A non-exception failure means the code was accepted but the backend returned
                     // no usable tokens - a server anomaly, not a wrong code.
