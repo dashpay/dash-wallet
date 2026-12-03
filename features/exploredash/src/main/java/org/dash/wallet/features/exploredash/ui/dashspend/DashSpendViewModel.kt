@@ -39,6 +39,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
@@ -179,7 +180,10 @@ enum class GiftCardPurchaseBlock {
     AMOUNT_NOT_OFFERED,
 
     /** The amount has more decimals than the card currency has. */
-    AMOUNT_NOT_REPRESENTABLE
+    AMOUNT_NOT_REPRESENTABLE,
+
+    /** The amount has a fraction and the merchant sells whole amounts only. */
+    AMOUNT_NOT_WHOLE
 }
 
 /** What is known about the currency the selected CTX merchant sells its cards in. */
@@ -426,7 +430,7 @@ class DashSpendViewModel @Inject constructor(
                 !GiftCardCurrency.isRepresentable(card.key, currency) ->
                     GiftCardPurchaseBlock.AMOUNT_NOT_REPRESENTABLE
                 // CTX refuses an order with a fractional amount at such a merchant
-                isWholeAmountOnly && card.key % 1.0 != 0.0 -> GiftCardPurchaseBlock.AMOUNT_NOT_REPRESENTABLE
+                isWholeAmountOnly && card.key % 1.0 != 0.0 -> GiftCardPurchaseBlock.AMOUNT_NOT_WHOLE
                 confirmedDetailsOf(giftCardMerchant.value)?.offers(card.key) != true ->
                     GiftCardPurchaseBlock.AMOUNT_NOT_OFFERED
                 else -> null
@@ -499,6 +503,12 @@ class DashSpendViewModel @Inject constructor(
                 }
             }
             .onEach { _cardRateState.value = it }
+            .launchIn(viewModelScope)
+
+        // a rate the database did not have is not fetched again by itself once the network is back
+        networkState.isConnected
+            .filter { it && _cardRateState.value == CardRateState.Missing }
+            .onEach { rateLookup.value++ }
             .launchIn(viewModelScope)
 
         walletDataProvider
@@ -1217,6 +1227,9 @@ class DashSpendViewModel @Inject constructor(
         provider: GiftCardProviderType?,
         load: Int?
     ): Merchant? = withContext(Dispatchers.IO) {
+        if (provider == null) {
+            return@withContext null
+        }
         var isAnswered = false
         var isNothingOffered = false
         var isSignedOut = false
@@ -1225,7 +1238,7 @@ class DashSpendViewModel @Inject constructor(
         // but now we need to call this every time to get an updated savings percentage and to see if
         // the merchant is enabled
         val response = try {
-            getMerchant(merchant, selectedProvider!!.name) { answeredSourceId = it }
+            getMerchant(merchant, provider.name) { answeredSourceId = it }
         } catch (ex: CancellationException) {
             throw ex
         } catch (ex: UnusableMerchantDetailsException) {
@@ -1261,7 +1274,7 @@ class DashSpendViewModel @Inject constructor(
                 // cards and a min-max range card), so it must be replaced here — the
                 // purchase screen decides the Fixed/Flexible mode from this row.
                 val updatedProviders = merchant.giftCardProviders.map { giftCardProvider ->
-                    if (giftCardProvider.provider == selectedProvider?.name) {
+                    if (giftCardProvider.provider == provider.name) {
                         giftCardProvider.copy(
                             savingsPercentage = apiResponse.savingsPercentage,
                             active = apiResponse.enabled,
@@ -1542,8 +1555,10 @@ class DashSpendViewModel @Inject constructor(
                 maxCardPurchaseDash = Dash.ZERO
                 return
             }
-            val minCardPurchase = merchant.minCardPurchase ?: 0.0
-            val maximumCardPurchase = merchant.maxCardPurchase ?: 0.0
+            // Merchant.equals ignores the limits, so new ones may only be in the accepted details
+            val limits = confirmedDetailsOf(merchant) ?: merchant
+            val minCardPurchase = limits.minCardPurchase ?: 0.0
+            val maximumCardPurchase = limits.maxCardPurchase ?: 0.0
             minCardPurchaseFiat = GiftCardCurrency.toFiat(minCardPurchase, currency).toFiatValue()
             maxCardPurchaseFiat = GiftCardCurrency.toFiat(maximumCardPurchase, currency).toFiatValue()
             updatePurchaseLimits()

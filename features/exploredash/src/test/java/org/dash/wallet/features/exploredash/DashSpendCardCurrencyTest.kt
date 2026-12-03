@@ -148,6 +148,7 @@ class DashSpendCardCurrencyTest {
     private val rates = mutableMapOf<String, MutableStateFlow<ExchangeRate?>>()
     private val rateLookups = mutableMapOf<String, Flow<ExchangeRate?>>()
     private val rateLookupsStarted = mutableListOf<String>()
+    private val isConnected = MutableStateFlow(true)
     private val api = mock<CTXSpendApi>()
     private val piggyCards = mock<PiggyCardsRepository>()
     private val giftCardDao = mock<GiftCardDao>()
@@ -262,7 +263,7 @@ class DashSpendCardCurrencyTest {
             mock<TransactionMetadataProvider>(),
             giftCardDao,
             providerDao,
-            mock<NetworkStateInt> { on { isConnected } doReturn MutableStateFlow(true) },
+            mock<NetworkStateInt> { on { isConnected } doReturn this@DashSpendCardCurrencyTest.isConnected },
             mock<AnalyticsService>(),
             SavedStateHandle(),
             mock<MerchantDao>(),
@@ -1086,6 +1087,36 @@ class DashSpendCardCurrencyTest {
     }
 
     @Test
+    fun absentRate_isLookedUpAgainWhenTheNetworkComesBack() = runBlocking {
+        ctxSells("GBP", listOf("5", "500"))
+        isConnected.value = false
+        val viewModel = viewModel()
+        viewModel.openCtxMerchant()
+        assertEquals(CardRateState.Missing, viewModel.cardRateState.value)
+
+        isConnected.value = true
+
+        assertEquals(listOf("GBP", "GBP"), rateLookupsStarted.filter { it == "GBP" })
+        setRate("GBP", "20")
+        assertTrue(viewModel.cardRateState.value is CardRateState.Available)
+    }
+
+    @Test
+    fun newLimitsOfTheSameMerchant_areApplied() = runBlocking {
+        ctxSells("GBP", listOf("5", "200"))
+        setRate("GBP", "20")
+        val viewModel = viewModel()
+        val merchant = viewModel.openCtxMerchant()
+        assertEquals(FiatValue.parseFiat("GBP", "200"), viewModel.maxCardPurchaseFiat)
+
+        ctxSells("GBP", listOf("5", "500"))
+        assertTrue(viewModel.applyMerchantRefresh(viewModel.refreshMerchantDetails(merchant)!!))
+        viewModel.refreshMinMaxCardPurchaseValues()
+
+        assertEquals(FiatValue.parseFiat("GBP", "500"), viewModel.maxCardPurchaseFiat)
+    }
+
+    @Test
     fun failedRateLookup_isStartedAgainByARefreshOfTheSameMerchant() = runBlocking {
         ctxSells("GBP", listOf("5", "500"))
         rateLookups["GBP"] = flow { throw IOException("database closed") }
@@ -1497,7 +1528,7 @@ class DashSpendCardCurrencyTest {
         assertTrue(viewModel.isWholeAmountOnly)
 
         viewModel.enter("25.50")
-        assertEquals(GiftCardPurchaseBlock.AMOUNT_NOT_REPRESENTABLE, viewModel.purchaseBlock)
+        assertEquals(GiftCardPurchaseBlock.AMOUNT_NOT_WHOLE, viewModel.purchaseBlock)
         assertPurchaseRefused(viewModel)
 
         viewModel.enter("25")
