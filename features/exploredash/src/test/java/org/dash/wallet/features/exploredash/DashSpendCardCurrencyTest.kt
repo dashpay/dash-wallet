@@ -217,6 +217,7 @@ class DashSpendCardCurrencyTest {
 
     // null: everything shown can be sent
     private var sendableBalance: Dash? = null
+    private var isSendableBalanceKnown = true
 
     private fun viewModel(): DashSpendViewModel {
         val config = mock<CTXSpendConfig> {
@@ -260,7 +261,8 @@ class DashSpendCardCurrencyTest {
         return DashSpendViewModel(
             mock<WalletDataProvider> {
                 on { observeTotalBalance() } doReturn flowOf(walletBalance)
-                on { observeMaxSendableBalance() } doReturn flowOf(sendableBalance ?: walletBalance)
+                on { observeMaxSendableBalance() } doReturn
+                    flowOf(if (isSendableBalanceKnown) sendableBalance ?: walletBalance else null)
             },
             exchangeRates,
             mock<Configuration>(),
@@ -676,6 +678,22 @@ class DashSpendCardCurrencyTest {
         viewModel.enter("25.00")
 
         assertFalse(viewModel.exceedsBalance())
+        val refusal = assertThrows(CTXSpendException::class.java) { runBlocking { viewModel.buy() } }
+
+        assertEquals(R.string.insufficient_money_msg, refusal.resourceString?.resourceId)
+        verifyBlocking(api, never()) { purchaseGiftCard(any()) }
+    }
+
+    @Test
+    fun anUnknownSendableBalance_isRefusedBeforeTheOrder() = runBlocking {
+        ctxSells("USD", listOf("5", "500"))
+        setRate("USD", "50")
+        walletBalance = Dash.COIN
+        isSendableBalanceKnown = false
+        val viewModel = viewModel()
+        viewModel.openCtxMerchant()
+        viewModel.enter("25.00")
+
         val refusal = assertThrows(CTXSpendException::class.java) { runBlocking { viewModel.buy() } }
 
         assertEquals(R.string.insufficient_money_msg, refusal.resourceString?.resourceId)

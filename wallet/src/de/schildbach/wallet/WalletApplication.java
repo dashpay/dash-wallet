@@ -3629,6 +3629,21 @@ public class WalletApplication extends MultiDexApplication
         return maxOutput;
     }
 
+    @NonNull
+    @Override
+    public Flow<Coin> observePaymentSendableBalance() {
+        awaitDeferredWalletLoad();
+        if (wallet == null || walletBalanceObserver == null) {
+            return FlowKt.emptyFlow();
+        }
+        final Flow<Coin> maxOutput =
+                walletBalanceObserver.observe(Wallet.BalanceType.ESTIMATED, new MaxOutputAmountCoinSelector());
+        if (cutoverUiDataService != null) {
+            return cutoverUiDataService.overlayPaymentSendableBalance(maxOutput);
+        }
+        return maxOutput;
+    }
+
 
     @NonNull
     @Override
