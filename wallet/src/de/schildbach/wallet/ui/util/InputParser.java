@@ -63,6 +63,7 @@ import java.util.regex.Pattern;
 
 
 import de.schildbach.wallet.Constants;
+import de.schildbach.wallet.data.InvitationLinkData;
 import static org.dash.wallet.common.util.Constants.DASH_SCHEME;
 import static org.dash.wallet.common.util.Constants.ANYPAY_SCHEME;
 import org.dash.wallet.common.util.AddressUtil;
@@ -332,7 +333,7 @@ public abstract class InputParser {
             try {
                 walletUri = WalletUri.parse(input);
             } catch (PaymentURI.ParseException x) {
-                log.info("got invalid dashwallet uri: '" + input + "'", x);
+                log.info("got invalid dashwallet uri: {}", InvitationLinkData.describeForLog(input), x);
 
                 error(x, R.string.input_parser_invalid_bitcoin_uri, input);
                 return;
@@ -344,7 +345,7 @@ public abstract class InputParser {
                     bitcoinUri = walletUri.toBitcoinUri();
                     handlePaymentIntent(PaymentIntent.fromPaymentUri(bitcoinUri), walletUri.forceInstantSend());
                 } catch (PaymentURI.ParseException x) {
-                    log.info("got invalid dashwallet uri: '" + input + "'", x);
+                    log.info("got invalid dashwallet uri: {}", InvitationLinkData.describeForLog(input), x);
 
                     error(x, R.string.input_parser_invalid_bitcoin_uri, input);
                 }
@@ -462,7 +463,8 @@ public abstract class InputParser {
     protected abstract void error(Exception x, int messageResId, Object... messageArgs);
 
     protected void cannotClassify(final String input) {
-        log.info("cannot classify: '{}'", input);
+        // Never the input: an unrecognised scan or paste can be an invite link or a private key.
+        log.info("cannot classify input ({} chars)", input != null ? input.length() : 0);
 
         error(null, R.string.input_parser_cannot_classify, input);
     }

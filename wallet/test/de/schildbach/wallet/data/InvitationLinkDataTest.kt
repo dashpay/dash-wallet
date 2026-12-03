@@ -246,10 +246,13 @@ class InvitationLinkDataTest {
     }
 
     @Test
-    fun `describeForLog drops the query, including a wrapped AppsFlyer link`() {
+    fun `describeForLog keeps only scheme and host`() {
         assertEquals("dashpay://invite", InvitationLinkData.describeForLog(l1Link()))
         val wrapped = "https://dashpay.onelink.me/abc?af_dp=dashpay%3A%2F%2Finvite%3Fosk%3D$ONE_TIME_KEY_HEX".toUri()
-        assertEquals("https://dashpay.onelink.me/abc", InvitationLinkData.describeForLog(wrapped))
+        assertEquals("https://dashpay.onelink.me", InvitationLinkData.describeForLog(wrapped))
+        // A short OneLink's path resolves to the full link.
+        val short = "https://dashpay.onelink.me/tmpl/short-secret".toUri()
+        assertEquals("https://dashpay.onelink.me", InvitationLinkData.describeForLog(short))
         assertEquals("null", InvitationLinkData.describeForLog(null))
     }
 }
