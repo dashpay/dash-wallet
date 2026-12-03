@@ -60,6 +60,7 @@ import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.DenominationType
 import org.dash.wallet.features.exploredash.data.explore.model.Merchant
 import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.PurchaseGiftCardConfirmDialog
+import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.observePurchaseWithoutSheet
 import org.dash.wallet.features.exploredash.ui.explore.ExploreViewModel
 import org.dash.wallet.features.exploredash.ui.explore.dialogs.ExploreDashInfoDialog
 import org.dash.wallet.features.exploredash.utils.PiggyCardsConstants
@@ -327,6 +328,7 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        observePurchaseWithoutSheet(viewModel)
         setupMerchant()
     }
 
@@ -389,7 +391,17 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
             }
         }
 
-        val updated = viewModel.updateMerchantDetails(merchant)
+        val refreshesBefore = viewModel.merchantRefreshCount()
+        val refresh = viewModel.refreshMerchantDetails(merchant)
+        val superseded = if (refresh != null) {
+            !viewModel.isLatest(refresh)
+        } else {
+            viewModel.merchantRefreshCount() != refreshesBefore + 1
+        }
+        if (superseded) {
+            return
+        }
+        val updated = refresh?.merchant ?: merchant
         if (updated.active != true) {
             findNavController().popBackStack()
             return
