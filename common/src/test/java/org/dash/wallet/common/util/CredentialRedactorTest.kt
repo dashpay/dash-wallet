@@ -84,9 +84,22 @@ class CredentialRedactorTest {
     fun imgurDeleteHash_isMasked_asJsonAndInADataClassString() {
         assertEquals("{\"deletehash\":\"$MASK\"}", redact("{\"deletehash\":\"dh1\"}"))
         assertEquals(
-            "imgur: response: ImgurImg(id=i1, deletehash=$MASK, link=https://i.imgur.com/i1.png)",
+            "imgur: response: ImgurImg(id=i1, deletehash=$MASK link=https://i.imgur.com/i1.png)",
             redact("imgur: response: ImgurImg(id=i1, deletehash=dh1, link=https://i.imgur.com/i1.png)")
         )
+    }
+
+    @Test
+    fun imgurDeleteUrl_isMasked() {
+        assertEquals(
+            "imgur: delete failed (https://api.imgur.com/3/image/$MASK): timeout",
+            redact("imgur: delete failed (https://api.imgur.com/3/image/dh1AbC): timeout")
+        )
+    }
+
+    @Test
+    fun formValue_isMaskedWhole_whateverItsCharacters() {
+        assertEquals("password=$MASK&state=9", redact("password=alpha;omega,x&state=9"))
     }
 
     @Test
@@ -162,6 +175,18 @@ class CredentialRedactorTest {
         val out = lines.joinToString("") { redactor.redact(it) }
 
         assertEquals("{\n  \"refreshToken\":\n\n    \"$MASK\",\n  \"name\": \"x\"\n}\n", out)
+    }
+
+    @Test
+    fun lineRedactor_masksTheValue_afterALogPrefix() {
+        val redactor = CredentialRedactor.LineRedactor()
+
+        redactor.redact("12-03 10:00:00.000 I/okhttp( 1): {\"refreshToken\":\n")
+
+        assertEquals(
+            "12-03 10:00:00.000 I/okhttp( 1): \"$MASK\"}\n",
+            redactor.redact("12-03 10:00:00.000 I/okhttp( 1): \"live-refresh-token\"}\n")
+        )
     }
 
     @Test

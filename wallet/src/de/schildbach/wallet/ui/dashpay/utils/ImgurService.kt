@@ -11,6 +11,7 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.services.analytics.AnalyticsService
+import org.dash.wallet.common.util.CredentialRedactor
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.io.IOException
@@ -102,7 +103,7 @@ class ImgurService @Inject constructor(
                     config.imgurDeleteHash = ""
                     throw Exception(deleteResponse.message)
                 } else {
-                    log.info("imgur: delete successful ($imgurDeleteUrl)")
+                    log.info("imgur: delete successful")
                     config.imgurDeleteHash = ""
                 }
             }
@@ -110,11 +111,11 @@ class ImgurService @Inject constructor(
             var canceled = false
             if (e is IOException) {
                 canceled = "Canceled".equals(e.message, true)
-                log.info("imgur: delete canceled ($imgurDeleteUrl)")
+                log.info("imgur: delete canceled")
             }
             if (!canceled) {
                 analytics.logError(e, "Failed to delete profile picture: ImgUr")
-                log.error("imgur: delete failed ($imgurDeleteUrl): ${e.message}")
+                log.error("imgur: delete failed: {}", CredentialRedactor.redact(e.message.orEmpty()))
             }
             throw e
         }

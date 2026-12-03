@@ -75,8 +75,8 @@ class PiggyCardsRemoteDataSource @Inject constructor(
     }
 
     private fun getOkHttpClient(authenticator: Authenticator? = null): OkHttpClient {
-        val loggingInterceptor = CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY) { message ->
-            log.info(message)
+        val loggingInterceptor = CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY) {
+            log.info(it)
         }
 
         return OkHttpClient.Builder()

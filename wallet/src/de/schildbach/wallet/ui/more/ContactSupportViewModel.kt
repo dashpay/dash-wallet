@@ -244,6 +244,12 @@ internal fun copyTail(source: File, dest: File, maxBytes: Long): File? {
                 if (skipped <= 0) break
                 toSkip -= skipped
             }
+            // Start at a whole line: a cut inside a credential would leave its
+            // value without the key the redactor needs to recognise it.
+            var b: Int
+            do {
+                b = fis.read()
+            } while (b != -1 && b != '\n'.code)
         }
         writingTo(dest) { fos -> redactingCopy(fis, fos) }
     }

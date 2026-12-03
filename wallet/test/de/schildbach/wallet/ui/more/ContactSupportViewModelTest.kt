@@ -398,12 +398,24 @@ class ContactSupportViewModelTest {
     }
 
     @Test
-    fun copyTail_keepsTheNewestBytes() {
-        val source = tmp.newFile("run.log").apply { writeText("0123456789") }
+    fun copyTail_keepsTheNewestWholeLines() {
+        val source = tmp.newFile("run.log").apply { writeText("line1\nline2\n") }
         val dest = File(tmp.root, "sdk-run.log")
 
-        assertEquals(dest, copyTail(source, dest, maxBytes = 4))
-        assertEquals("6789", dest.readText())
+        // The cut lands inside line1, whose remainder is dropped.
+        assertEquals(dest, copyTail(source, dest, maxBytes = 8))
+        assertEquals("line2\n", dest.readText())
+    }
+
+    @Test
+    fun copyTail_dropsACredentialCutFromItsKey() {
+        val source = tmp.newFile("cut.log").apply { writeText("{\"refreshToken\":\"live-token-value\"}\nok\n") }
+        val dest = File(tmp.root, "sdk-cut.log")
+
+        // The cut lands inside the value, after its key.
+        copyTail(source, dest, maxBytes = 15)
+
+        assertEquals("ok\n", dest.readText())
     }
 
     @Test

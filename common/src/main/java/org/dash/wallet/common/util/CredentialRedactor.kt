@@ -58,22 +58,24 @@ object CredentialRedactor {
         RegexOption.IGNORE_CASE
     )
     private val formValue = Regex(
-        "(?<![A-Za-z0-9_-])(${alternation(SECRET_KEYS)})=[^&\\s\"',;]+",
+        "(?<![A-Za-z0-9_-])(${alternation(SECRET_KEYS)})=[^&\\s\"']+",
         RegexOption.IGNORE_CASE
     )
     private val headerValue = Regex(
         "(?<![A-Za-z0-9_-])(${alternation(SECRET_HEADERS)})\\s*:\\s*[^\\r\\n]+",
         RegexOption.IGNORE_CASE
     )
+    /** An Imgur image URL whose last segment is the delete hash: `DELETE /3/image/<deletehash>`. */
+    private val imgurImageUrl = Regex("(api\\.imgur\\.com/3/image/)[A-Za-z0-9]+", RegexOption.IGNORE_CASE)
     private val bearerValue = Regex("\\bBearer\\s+[A-Za-z0-9._~+/=-]+", RegexOption.IGNORE_CASE)
 
     /** A credential's JSON key ending a line, its value on the next. */
     private val danglingJsonKey = Regex("\"(${alternation(SECRET_KEYS)})\"\\s*:\\s*$", RegexOption.IGNORE_CASE)
-    private val leadingJsonString = Regex("^(\\s*)\"(?:[^\"\\\\]|\\\\.)*\"")
+    private val firstJsonString = Regex("\"(?:[^\"\\\\]|\\\\.)*\"")
 
     /** Cheap first pass: most log lines name none of these and skip the patterns. */
     private val mayContainSecret = Regex(
-        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash",
+        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash|imgur",
         RegexOption.IGNORE_CASE
     )
 
@@ -86,6 +88,7 @@ object CredentialRedactor {
         var result = jsonValue.replace(text) { "\"${it.groupValues[1]}\":\"$MASK\"" }
         result = headerValue.replace(result) { "${it.groupValues[1]}: $MASK" }
         result = formValue.replace(result) { "${it.groupValues[1]}=$MASK" }
+        result = imgurImageUrl.replace(result) { "${it.groupValues[1]}$MASK" }
         return bearerValue.replace(result) { "Bearer $MASK" }
     }
 
@@ -93,9 +96,9 @@ object CredentialRedactor {
      * Redacts a log one line at a time, for text written before the HTTP
      * loggers masked it. A line-by-line [redact] would miss a credential in
      * JSON split across lines, `"refreshToken":` ending one line and its value
-     * starting the next, so a key left without its value masks the string that
-     * opens the next non-blank line. One instance per log: it remembers the
-     * previous line.
+     * starting the next, so a key left without its value masks the first
+     * string on the next non-blank line, after any timestamp or tag prefix.
+     * One instance per log: it remembers the previous line.
      */
     class LineRedactor {
         private var valueExpected = false
@@ -104,7 +107,7 @@ object CredentialRedactor {
         fun redact(line: String): String {
             var text = line
             if (valueExpected && text.isNotBlank()) {
-                text = leadingJsonString.replaceFirst(text, "\$1\"$MASK\"")
+                text = firstJsonString.replaceFirst(text, "\"$MASK\"")
             }
             text = CredentialRedactor.redact(text)
             if (text.isNotBlank()) {
