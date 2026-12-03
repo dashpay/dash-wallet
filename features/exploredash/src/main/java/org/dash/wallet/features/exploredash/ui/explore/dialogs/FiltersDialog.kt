@@ -421,6 +421,9 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
             binding.countryLabel.isVisible = isShown
             binding.countryBtn.isVisible = isShown
             countryNames = ExploreViewModel.countryNames(countries)
+            if (pickedCountry != null && pickedCountry !in countries) {
+                pickedCountry = null
+            }
             showCountry()
             checkResetButton()
         }
