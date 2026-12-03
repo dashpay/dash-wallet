@@ -66,6 +66,10 @@ object CredentialRedactor {
     )
     private val bearerValue = Regex("\\bBearer\\s+[A-Za-z0-9._~+/=-]+", RegexOption.IGNORE_CASE)
 
+    /** A credential's JSON key ending a line, its value on the next. */
+    private val danglingJsonKey = Regex("\"(${alternation(SECRET_KEYS)})\"\\s*:\\s*$", RegexOption.IGNORE_CASE)
+    private val leadingJsonString = Regex("^(\\s*)\"(?:[^\"\\\\]|\\\\.)*\"")
+
     /** Cheap first pass: most log lines name none of these and skip the patterns. */
     private val mayContainSecret = Regex(
         "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code",
@@ -82,6 +86,31 @@ object CredentialRedactor {
         result = headerValue.replace(result) { "${it.groupValues[1]}: $MASK" }
         result = formValue.replace(result) { "${it.groupValues[1]}=$MASK" }
         return bearerValue.replace(result) { "Bearer $MASK" }
+    }
+
+    /**
+     * Redacts a log one line at a time, for text written before the HTTP
+     * loggers masked it. A line-by-line [redact] would miss a credential in
+     * JSON split across lines, `"refreshToken":` ending one line and its value
+     * starting the next, so a key left without its value masks the string that
+     * opens the next non-blank line. One instance per log: it remembers the
+     * previous line.
+     */
+    class LineRedactor {
+        private var valueExpected = false
+
+        /** Returns [line], which may end with its terminator, redacted. */
+        fun redact(line: String): String {
+            var text = line
+            if (valueExpected && text.isNotBlank()) {
+                text = leadingJsonString.replaceFirst(text, "\$1\"$MASK\"")
+            }
+            text = CredentialRedactor.redact(text)
+            if (text.isNotBlank()) {
+                valueExpected = danglingJsonKey.containsMatchIn(text)
+            }
+            return text
+        }
     }
 
     /**

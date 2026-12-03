@@ -204,11 +204,12 @@ internal fun newReportDir(
 internal fun redactingCopy(input: InputStream, out: OutputStream, maxBytes: Long = Long.MAX_VALUE): Long {
     val reader = input.bufferedReader(Charsets.UTF_8)
     val sink = BufferedOutputStream(out)
+    val redactor = CredentialRedactor.LineRedactor()
     val line = StringBuilder()
     var written = 0L
     // Each line keeps its own terminator, so text with nothing to mask is copied unchanged.
     fun emit() {
-        val bytes = CredentialRedactor.redact(line.toString()).toByteArray(Charsets.UTF_8)
+        val bytes = redactor.redact(line.toString()).toByteArray(Charsets.UTF_8)
         val take = minOf(bytes.size.toLong(), maxBytes - written).toInt()
         sink.write(bytes, 0, take)
         written += take

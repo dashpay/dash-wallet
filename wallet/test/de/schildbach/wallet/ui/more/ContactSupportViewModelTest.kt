@@ -521,4 +521,13 @@ class ContactSupportViewModelTest {
         assertEquals("x-api-key: $MASK\n", GZIPInputStream(gz.inputStream()).use { it.readBytes().decodeToString() })
         assertEquals("x-api-key: $MASK\n", tail?.readText())
     }
+
+    @Test
+    fun redactingCopy_masksJsonSplitAcrossLines() {
+        val out = ByteArrayOutputStream()
+
+        redactingCopy("{\"refreshToken\":\n\"live-refresh-token\"}\n".byteInputStream(), out)
+
+        assertEquals("{\"refreshToken\":\n\"$MASK\"}\n", out.toString(Charsets.UTF_8.name()))
+    }
 }

@@ -144,4 +144,22 @@ class CredentialRedactorTest {
         }
         assertTrue(text, text.contains("/refresh-token"))
     }
+
+    @Test
+    fun lineRedactor_masksAJsonValue_onTheLineAfterItsKey() {
+        val redactor = CredentialRedactor.LineRedactor()
+        val lines = listOf("{\n", "  \"refreshToken\":\n", "\n", "    \"live-refresh-token\",\n", "  \"name\": \"x\"\n", "}\n")
+
+        val out = lines.joinToString("") { redactor.redact(it) }
+
+        assertEquals("{\n  \"refreshToken\":\n\n    \"$MASK\",\n  \"name\": \"x\"\n}\n", out)
+    }
+
+    @Test
+    fun lineRedactor_leavesTheNextLine_whenTheKeyHadItsValue() {
+        val redactor = CredentialRedactor.LineRedactor()
+
+        assertEquals("{\"otp\":\"$MASK\"}\n", redactor.redact("{\"otp\":\"1\"}\n"))
+        assertEquals("\"not a secret\"\n", redactor.redact("\"not a secret\"\n"))
+    }
 }
