@@ -258,12 +258,16 @@ platform :android do
 	end
 
 	# Changing the rollout edits the production release in place, so the
-	# retained code it was promoted with stays in it. Supply picks the one
-	# release being rolled out; version_code: names it when there are several.
-	# The internal track is not consulted, it can already hold the next build.
-	increase_options = { track: 'production', rollout: rollout }
-	increase_options[:version_code] = options[:version_code].to_i if options[:version_code]
-	supply(increase_options)
+	# retained code it was promoted with stays in it. The release is the one
+	# holding the newest internal build; pass version_code: when the internal
+	# track has already moved on to the next build.
+	version_code = options[:version_code] ? options[:version_code].to_i : newest_internal_version_code
+
+	supply(
+		track: 'production',
+		rollout: rollout,
+		version_code: version_code
+	)
   end
 
   # For CI
