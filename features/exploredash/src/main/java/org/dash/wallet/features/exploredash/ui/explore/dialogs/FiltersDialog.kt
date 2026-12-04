@@ -559,8 +559,9 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
         }
 
         // A pick the loaded catalog does not offer is not saved: its picker is hidden, so the
-        // user could not see or change what would later narrow the results
-        val isPickOffered = pickedCountry != null && pickedCountry in countryNames.values
+        // user could not see or change what would later narrow the results. Read from the view
+        // model, which has the list before this dialog's observer has rebuilt its own copy
+        val isPickOffered = pickedCountry != null && pickedCountry in viewModel.countries.value
         if (isPickOffered || isCountryReset) {
             viewModel.setCountry(pickedCountry)
         }
