@@ -36,6 +36,7 @@ import de.schildbach.wallet_test.BuildConfig
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.util.AnrException
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import okhttp3.CacheControl
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -225,6 +226,32 @@ fun sdkSendNotAttemptedException(reason: String): IllegalStateException =
                 "dashj cannot broadcast while held"
         )
     }
+
+/** A fee estimate for a payment the SDK sends, in duffs. */
+data class SdkFeeEstimate(val feeDuffs: Long, val amountToSendDuffs: Long, val totalDuffs: Long)
+
+/**
+ * The fee estimate for a payment the SDK will send, by the rule the send screen's post-cutover
+ * dry run uses: the fee shown is the SDK's flat reserve
+ * ([de.schildbach.wallet.service.platform.sdk.SEND_ALL_FEE_RESERVE_DUFFS]), not the far
+ * smaller fee the engine charges once it has built the transaction, and a payment must leave
+ * that reserve in [spendableDuffs]. A send-all delivers the amount less the fee. Nothing is
+ * built, signed or reserved.
+ *
+ * @throws InsufficientMoneyException when the payment and the reserve exceed [spendableDuffs],
+ *  or a send-all would deliver nothing — the failure the dashj dry run reports.
+ */
+@Throws(InsufficientMoneyException::class)
+fun sdkFeeEstimate(amountDuffs: Long, emptyWallet: Boolean, spendableDuffs: Long): SdkFeeEstimate {
+    val fee = de.schildbach.wallet.service.platform.sdk.SEND_ALL_FEE_RESERVE_DUFFS
+    if (emptyWallet) {
+        if (amountDuffs <= fee) throw InsufficientMoneyException(Coin.valueOf(fee - amountDuffs + 1))
+        return SdkFeeEstimate(fee, amountDuffs - fee, amountDuffs)
+    }
+    val total = Math.addExact(amountDuffs, fee)
+    if (total > spendableDuffs) throw InsufficientMoneyException(Coin.valueOf(total - spendableDuffs))
+    return SdkFeeEstimate(fee, amountDuffs, total)
+}
 
 /** The pure routing decision — see [CutoverSendRoute]. */
 fun cutoverSendRoute(
@@ -898,7 +925,7 @@ class SendCoinsTaskRunner @Inject constructor(
      * Debug-probe-only; throws propagate to the probe's containment.
      */
     private suspend fun dashjDryRunFeeDuffs(address: String, amount: Dash, emptyWallet: Boolean): Long? {
-        val details = estimateNetworkFee(
+        val details = dashjEstimateNetworkFee(
             Address.fromString(walletData.networkParameters, address),
             amount.toCoin(),
             emptyWallet
@@ -917,6 +944,18 @@ class SendCoinsTaskRunner @Inject constructor(
     }
 
     override suspend fun estimateNetworkFee(
+        address: Address,
+        amount: Coin,
+        emptyWallet: Boolean
+    ): WalletSendPaymentService.TransactionDetails =
+        if (sdkL1SendService.attemptsSendsViaSdk()) {
+            sdkEstimateNetworkFee(amount, emptyWallet, walletData.observeMaxOutputBalance().first())
+        } else {
+            dashjEstimateNetworkFee(address, amount, emptyWallet)
+        }
+
+    /** The dashj dry run: `completeTx` on the dashj wallet at dashj's fee rate. */
+    private suspend fun dashjEstimateNetworkFee(
         address: Address,
         amount: Coin,
         emptyWallet: Boolean
@@ -952,6 +991,20 @@ class SendCoinsTaskRunner @Inject constructor(
         return WalletSendPaymentService.TransactionDetails(txFee?.toPlainString() ?: "", amountToSend, totalAmount)
     }
 
+    /** [sdkFeeEstimate] as the neutral estimate's result. */
+    private fun sdkEstimateNetworkFee(
+        amount: Coin,
+        emptyWallet: Boolean,
+        spendable: Coin
+    ): WalletSendPaymentService.TransactionDetails {
+        val estimate = sdkFeeEstimate(amount.value, emptyWallet, spendable.value)
+        return WalletSendPaymentService.TransactionDetails(
+            Coin.valueOf(estimate.feeDuffs).toPlainString(),
+            Coin.valueOf(estimate.amountToSendDuffs),
+            Coin.valueOf(estimate.totalDuffs).toPlainString()
+        )
+    }
+
     /**
      * Phase 5d: exposes the SDK cutover-commit state to the send UI's dry-run
      * via the already-injected [SdkL1SendService] — no direct SdkL1SendService
@@ -964,12 +1017,6 @@ class SendCoinsTaskRunner @Inject constructor(
      * false and the dry-run keeps its unchanged dashj `completeTx` path.
      */
     suspend fun isCutoverCommitted(): Boolean = sdkL1SendService.cutoverCommitted()
-
-    /**
-     * The fee reserve of a post-cutover send, for the send screen's dry run: what it holds
-     * back from the balance and shows as the fee ([SdkL1SendService.sendFeeReserveDuffs]).
-     */
-    suspend fun sdkSendFeeReserve(): Coin = Coin.valueOf(sdkL1SendService.sendFeeReserveDuffs())
 
     /**
      * [isCutoverCommitted] as it changes: the current value, then each change;

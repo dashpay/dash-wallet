@@ -243,11 +243,13 @@ internal fun classifyDeferredBroadcastFailure(t: Throwable): SdkWriteResult<Noth
 // ── Fee rate and the reserves sized from it ───────────────────────────
 
 /**
- * The fee rate of every Core transaction the app builds through the SDK's
- * builder, in duffs/kB: the plain send, the send-all and CoinJoin drains, and
- * the deferred BIP70 / Maya builds ([CoreSendAllNative.FEE_RATE_DUFFS_PER_KB]
- * has the reason). Asset-lock transactions are priced inside the engine, at
- * 1000 duffs/kB, and their reserves do not use this.
+ * The fee rate of the payments the app builds through the SDK's builder, in
+ * duffs/kB: the plain send, the send-all drain and the deferred BIP70 / Maya
+ * builds ([CoreSendAllNative.FEE_RATE_DUFFS_PER_KB] has the reason).
+ * Transactions out of the CoinJoin account pay
+ * [CoreSendAllNative.COINJOIN_FEE_RATE_DUFFS_PER_KB], and asset-lock
+ * transactions are priced inside the engine at 1000 duffs/kB: neither's
+ * reserve uses this.
  */
 internal const val L1_FEE_RATE_DUFFS_PER_KB = CoreSendAllNative.FEE_RATE_DUFFS_PER_KB
 
@@ -261,9 +263,13 @@ internal fun l1FeeDuffs(sizeBytes: Long): Long =
 // ── Send-all (drain) — pure pieces of the iOS-validated max pattern ───
 
 /**
- * FALLBACK fee reserve backing the send-all floor, in duffs — used only
- * when the pooled-UTXO enumeration behind [sendAllFeeReserveDuffs] is
- * unavailable: the fee of a 10 000-byte transaction, about 67 inputs. When a
+ * The flat fee reserve, in duffs: the fee of a 10 000-byte transaction, about
+ * 67 inputs. Two uses. The send screen holds it back from a payment and shows
+ * it as the fee before the engine has built anything (the engine charges the
+ * real, usually far smaller, fee); the neutral fee estimate does the same for
+ * a payment the SDK will send. And it is the FALLBACK behind the send-all
+ * floor when the pooled-UTXO enumeration behind [sendAllFeeReserveDuffs] is
+ * unavailable. When a
  * wallet exceeds what the reserve covers, the floor attempt fails
  * pre-broadcast with the engine's insufficient-at-fee shortfall and
  * [SdkL1SendService] retries once engine-authoritatively (floor 1) — the
@@ -1542,25 +1548,6 @@ class SdkL1SendService internal constructor(
     internal fun probeSendGate(): WalletFundingGate = evaluateWalletFundingGate(safeProgress())
 
     /**
-     * The fee reserve the send screen holds back from a payment, and shows as its fee before
-     * the engine has built anything: the fee of a transaction that spends every pooled UTXO
-     * the SDK's database lists ([sendAllFeeReserveDuffs]), which is the most the engine charges
-     * a payment from those coins. The count is read from the database, not the engine, so a
-     * coin the engine holds and has not stored yet is not in it; the engine's own build
-     * decides, and reports a shortfall as not sent. The flat fallback when the wallet is not
-     * bound or the count cannot be read. Reads only; throws nothing but a cancellation.
-     */
-    suspend fun sendFeeReserveDuffs(): Long = sendAllFeeReserveDuffs(
-        try {
-            source.boundWalletIdOrNull()?.let { source.pooledSpendableUtxoCount(it) }
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            log.warn("SDK send fee reserve: pooled UTXO count read failed; using the flat reserve", t)
-            null
-        }
-    )
-
-    /**
      * [probeSendGate] without the first-scan relaxation: the scan must be at the chain tip now,
      * whether or not the wallet has finished its first scan
      * ([ShadowSyncProgress.firstSyncDone]). For everything that takes or quotes ALL of the
@@ -2461,6 +2448,13 @@ class SdkL1SendService internal constructor(
         log.info("SDK {} not attempted ({}); using dashj", operation, reason, cause)
         return SdkWriteResult.NotBroadcast(reason, cause)
     }
+
+    /**
+     * Whether [sendToAddress] attempts a payment through the SDK now: the soak flag is on or
+     * the cutover is committed. A fee quoted for such a payment must use the SDK's fee policy
+     * ([L1_FEE_RATE_DUFFS_PER_KB]), not dashj's. Fails to false, as [sendToAddress] does.
+     */
+    suspend fun attemptsSendsViaSdk(): Boolean = isEnabled()
 
     private suspend fun isEnabled(): Boolean = try {
         dashPayConfig.get(DashPayConfig.USE_KOTLIN_SDK_L1_SEND) == true || cutoverCommitted()

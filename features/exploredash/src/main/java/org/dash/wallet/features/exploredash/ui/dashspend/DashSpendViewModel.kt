@@ -209,7 +209,7 @@ class DashSpendViewModel @Inject constructor(
         get() = _balance.value?.let { balance ->
             _giftCardMerchant.value?.let { merchant ->
                 val d = merchant.savingsFraction
-                Dash.valueOf((balance.duffs / (1.0 - d)).toLong()).minus(Constants.DEFAULT_TX_FEE.multiply(20))
+                Dash.valueOf((balance.duffs / (1.0 - d)).toLong()).minus(Constants.SEND_FEE_RESERVE)
             }
         }
 

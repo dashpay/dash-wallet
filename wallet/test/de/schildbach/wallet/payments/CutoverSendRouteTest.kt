@@ -435,4 +435,37 @@ class SdkSendNotAttemptedExceptionTest {
             assertFalse(message, message.contains("ROLLBACK_CUTOVER"))
         }
     }
+
+    // ── the fee estimate of a payment the SDK sends ─────────────────────
+
+    private val reserve = de.schildbach.wallet.service.platform.sdk.SEND_ALL_FEE_RESERVE_DUFFS
+
+    @Test
+    fun sdkFeeEstimate_showsTheFlatReserve_andAddsItToAFixedPayment() {
+        val estimate = sdkFeeEstimate(amountDuffs = 50_000_000L, emptyWallet = false, spendableDuffs = 100_000_000L)
+        assertEquals(SdkFeeEstimate(reserve, 50_000_000L, 50_000_000L + reserve), estimate)
+        // Exactly affordable: the payment and the reserve are the whole balance.
+        assertEquals(
+            SdkFeeEstimate(reserve, 50_000_000L, 50_000_000L + reserve),
+            sdkFeeEstimate(50_000_000L, emptyWallet = false, spendableDuffs = 50_000_000L + reserve)
+        )
+    }
+
+    @Test
+    fun sdkFeeEstimate_refusesAPaymentThatDoesNotLeaveTheReserve() {
+        val refused = org.junit.Assert.assertThrows(org.bitcoinj.core.InsufficientMoneyException::class.java) {
+            sdkFeeEstimate(50_000_000L, emptyWallet = false, spendableDuffs = 50_000_000L + reserve - 1)
+        }
+        assertEquals(Coin.valueOf(1), refused.missing)
+    }
+
+    @Test
+    fun sdkFeeEstimate_aSendAllDeliversTheAmountLessTheFee() {
+        // The amount of a send-all is the balance; the balance argument does not gate it.
+        val estimate = sdkFeeEstimate(amountDuffs = 80_000_000L, emptyWallet = true, spendableDuffs = 0L)
+        assertEquals(SdkFeeEstimate(reserve, 80_000_000L - reserve, 80_000_000L), estimate)
+        org.junit.Assert.assertThrows(org.bitcoinj.core.InsufficientMoneyException::class.java) {
+            sdkFeeEstimate(reserve, emptyWallet = true, spendableDuffs = reserve)
+        }
+    }
 }

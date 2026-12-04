@@ -29,6 +29,7 @@ import de.schildbach.wallet.database.dao.BlockchainStateDao
 import de.schildbach.wallet.database.dao.DashPayContactRequestDao
 import de.schildbach.wallet.payments.SendCoinsTaskRunner
 import de.schildbach.wallet.security.BiometricHelper
+import de.schildbach.wallet.service.platform.sdk.SEND_ALL_FEE_RESERVE_DUFFS
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.ContactAddressAlreadyPaidException
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
@@ -1251,15 +1252,15 @@ class SendCoinsViewModel @Inject constructor(
             // and the dashj completeTx path below is byte-identical to before.
             val maxOutput = checkedBalance
             if (maxOutput != null) {
-                // Reserve = the SDK's own fee reserve: the fee, at the send fee
-                // rate, of spending every pooled UTXO (sendFeeReserveDuffs,
-                // SdkL1SendService.kt), the most the engine charges a payment from
-                // these coins. So the gate is no looser than the SDK plain-send
-                // precondition (amount + actual fee <= spendable); the real send
-                // still decides, and fails closed on a shortfall. It doubles as
-                // the fee preview shown in the confirm dialog, which a payment
-                // spending few of its coins undercuts.
-                val feeReserve = sendCoinsTaskRunner.sdkSendFeeReserve()
+                // Reserve = the SDK's flat fee reserve (SEND_ALL_FEE_RESERVE_DUFFS,
+                // SdkL1SendService.kt): the fee of a 10 000-byte transaction at the
+                // send fee rate, ~40x a typical 1-in/2-out fee, so the gate is
+                // no looser than the SDK plain-send precondition (amount + actual
+                // fee <= spendable) for a payment of up to about 67 inputs; the
+                // real send decides, and fails closed on a shortfall. It doubles
+                // as the deterministic, display-only fee preview shown in the
+                // confirm dialog.
+                val feeReserve = Coin.valueOf(SEND_ALL_FEE_RESERVE_DUFFS)
 
                 // Send-max (drain) detection. An editable amount equal to the
                 // full SDK-overlaid balance is a send-all: mirrors the

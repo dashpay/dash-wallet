@@ -1466,6 +1466,8 @@ class SdkL1SendServiceTest {
         }
         // The flat fallback is the fee of a 10 000-byte transaction.
         assertEquals(l1FeeDuffs(10_000L), SEND_ALL_FEE_RESERVE_DUFFS)
+        // The neutral copy other modules quote a maximum with (DashSpend).
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, org.dash.wallet.common.util.Constants.SEND_FEE_RESERVE.duffs)
     }
 
     // ── Step B: send-all (drain) — post-cutover orchestration ────────────

@@ -599,13 +599,15 @@ Rounding / conversion rules seen in code:
   `SendCoinsTaskRunner.kt:1167`, `:1187`); `MaxOutputAmountCoinSelector` estimates `DEFAULT_TX_FEE * size / 1000`
   (`payments/MaxOutputAmountCoinSelector.kt:41`); BIP70 preview hard-codes a 261-byte estimate
   (`ui/send/PaymentProtocolViewModel.kt:60`); static fee file loader `data/StaticFeeLoader.java`.
-- SDK path: every transaction the app builds through the SDK's builder — plain send, send-all and CoinJoin
-  drains, deferred BIP70 / Maya builds — pays `L1_FEE_RATE_DUFFS_PER_KB` = 100,000 duffs/kB (100 duffs/byte), set
-  through `CoreSendAllNative` because the SDK's public send calls take no rate. The fee reserves and the send
-  screen's fee preview are sized from it (`l1FeeDuffs`, `sendAllFeeReserveDuffs`, `sendFeeReserveDuffs`,
-  `mayaMaxFeeReserveDuffs` in `SdkL1SendService.kt`). Asset locks are priced inside Rust at 1,000 duffs/kB and
-  keep their own reserves. The two engines' fee policies differ — the probe `L1SendProbeService` exists to
-  measure that.
+- SDK path: the payments the app builds through the SDK's builder — plain send, send-all drain, deferred BIP70 /
+  Maya builds — pay `L1_FEE_RATE_DUFFS_PER_KB` = 100,000 duffs/kB (100 duffs/byte), set through
+  `CoreSendAllNative` because the SDK's public send calls take no rate. Transactions out of the CoinJoin account
+  stay at 2,000 duffs/kB (`COINJOIN_FEE_RATE_DUFFS_PER_KB`, which `CoinJoinConsolidationSnapshot.batchAmount`
+  budgets). Reserves sized from the payment rate (`SdkL1SendService.kt`): `SEND_ALL_FEE_RESERVE_DUFFS` (flat; the
+  send screen's gate and fee preview, `sdkFeeEstimate` for the neutral estimate, mirrored for other modules as
+  `Constants.SEND_FEE_RESERVE`), `sendAllFeeReserveDuffs`, `mayaMaxFeeReserveDuffs`. Asset locks are priced
+  inside Rust at 1,000 duffs/kB and keep their own reserves. The two engines' fee policies differ — the probe
+  `L1SendProbeService` exists to measure that.
 - Send-all semantics (SDK): one output whose value the engine overwrites to `total − fee`; the passed amount is a
   **deliver-at-least floor**; shortfall triggers an adjust-down retry under the same lock (`CoreSendAllNative.java`
   KDoc). The drain cannot see dashj output locks, so the Kotlin caller must refuse it while any exist.

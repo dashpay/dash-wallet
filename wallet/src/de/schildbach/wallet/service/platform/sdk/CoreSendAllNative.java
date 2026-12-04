@@ -114,16 +114,17 @@ import org.dashfoundation.dashsdk.wallet.TeardownGate;
 final class CoreSendAllNative {
 
     /**
-     * Fee rate for every Core transaction this bridge builds, in duffs/kB:
-     * 100 duffs per byte, 100x the network's 1000 duffs/kB relay minimum.
+     * Fee rate of the payments this bridge builds, in duffs/kB: 100 duffs per
+     * byte, 100x the network's 1000 duffs/kB relay minimum. It applies to the
+     * plain send, the send-all drain and the deferred (BIP70 / Maya) build;
+     * transactions out of the CoinJoin account pay
+     * {@link #COINJOIN_FEE_RATE_DUFFS_PER_KB}.
      *
      * <p>The builder's default rate is that minimum exactly. A node whose
      * mempool is full raises its own minimum above it and drops such a
      * transaction without any signal the wallet can see (Dash Core sends no
      * {@code reject}), so the send comes back "outcome unknown" and its inputs
-     * stay held. Mainnet was in that state on 2026-12-03. A drain priced at the
-     * minimum has failed the same way on a size-estimate difference of a few
-     * bytes, which is why drains already paid twice the minimum.
+     * stay held. Mainnet was in that state on 2026-12-03.
      *
      * <p>The SDK's public send calls take no rate, so the plain send and the
      * deferred (BIP70 / Maya) build go through this bridge too. Asset-lock
@@ -133,6 +134,23 @@ final class CoreSendAllNative {
      * ({@code L1_FEE_RATE_DUFFS_PER_KB} in SdkL1SendService.kt).
      */
     static final long FEE_RATE_DUFFS_PER_KB = 100_000L;
+
+    /**
+     * Fee rate for transactions out of the CoinJoin account (the drain and the
+     * batched consolidation), in duffs/kB: twice the relay minimum, as before
+     * {@link #FEE_RATE_DUFFS_PER_KB} existed. These move the user's own mixed
+     * coins to the user's own address, many small inputs at a time; at the
+     * payment rate one input would cost about 14,800 duffs, some 15% of a
+     * 0.001 DASH denomination. The batch planner
+     * ({@code CoinJoinConsolidationSnapshot.batchAmount}) budgets this rate.
+     *
+     * <p>Why not the minimum itself: a drain can be very large (a field case:
+     * ~80 inputs, ~12 kB), and at the minimum the signed size only has to come
+     * out slightly above the builder's estimate for the effective rate to dip
+     * below some nodes' floor. That produced a committed-but-never-mined
+     * transaction in the field.
+     */
+    static final long COINJOIN_FEE_RATE_DUFFS_PER_KB = 2_000L;
 
     private CoreSendAllNative() {}
 
@@ -156,7 +174,7 @@ final class CoreSendAllNative {
             builder.setSelectionStrategy$sdk_release(drain
                     ? CoreTransactionBuilder.SelectionStrategy.ALL
                     : CoreTransactionBuilder.SelectionStrategy.LARGEST_FIRST);
-            builder.setFeeRate$sdk_release(FEE_RATE_DUFFS_PER_KB);
+            builder.setFeeRate$sdk_release(COINJOIN_FEE_RATE_DUFFS_PER_KB);
             return builder.finalizeAtomic$sdk_release(
                     wallet, CoreTransactionBuilder.AccountType.COIN_JOIN, 0, signer);
         }
@@ -357,8 +375,10 @@ final class CoreSendAllNative {
         try {
             builder.addOutput$sdk_release(addressBase58, floorDuffs);
             builder.setSelectionStrategy$sdk_release(CoreTransactionBuilder.SelectionStrategy.ALL);
-            // See FEE_RATE_DUFFS_PER_KB.
-            builder.setFeeRate$sdk_release(FEE_RATE_DUFFS_PER_KB);
+            builder.setFeeRate$sdk_release(
+                    accountType == CoreTransactionBuilder.AccountType.COIN_JOIN
+                            ? COINJOIN_FEE_RATE_DUFFS_PER_KB
+                            : FEE_RATE_DUFFS_PER_KB);
             // ONE indivisible native operation: select + reserve the inputs
             // under the wallet-manager lock, then sign via the resolver.
             finalized = builder.finalizeAtomic$sdk_release(
