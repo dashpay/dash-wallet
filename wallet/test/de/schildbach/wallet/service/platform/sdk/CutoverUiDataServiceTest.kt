@@ -2874,6 +2874,16 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun paymentBalance_ignoresACachedAccountFigureWhileOwnershipIsUnknown() {
+        val cached = Coin.valueOf(850_000)
+
+        assertEquals(null, CutoverUiDataService.paymentSendable(cached, null, Coin.COIN))
+        assertEquals(cached, CutoverUiDataService.paymentSendable(cached, true, Coin.COIN))
+        assertEquals(null, CutoverUiDataService.paymentSendable(null, true, Coin.COIN))
+        assertEquals(Coin.COIN, CutoverUiDataService.paymentSendable(null, false, Coin.COIN))
+    }
+
+    @Test
     fun paymentBalance_isUnknownAfterTheCutoverUntilTheAccountFigureArrives() = runTest {
         val service = buildService(FakeSource(), configWithState("CUT_OVER"), backgroundScope)
 
