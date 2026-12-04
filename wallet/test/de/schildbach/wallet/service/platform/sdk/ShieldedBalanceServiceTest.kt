@@ -5600,7 +5600,8 @@ class ShieldedBalanceServiceTest {
         foreground: MutableStateFlow<Boolean> = MutableStateFlow(false),
         elapsedRealtime: () -> Long = { 0L },
         watchdogIntervalMs: Long = 60_000L,
-        stopLockTimeoutMs: Long = ShieldedBalanceServiceImpl.STOP_LOCK_TIMEOUT_MS
+        stopLockTimeoutMs: Long = ShieldedBalanceServiceImpl.STOP_LOCK_TIMEOUT_MS,
+        forcedSyncDrainSliceMs: Long = ShieldedBalanceServiceImpl.FORCED_SYNC_DRAIN_SLICE_MS
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = cfg,
@@ -5613,7 +5614,8 @@ class ShieldedBalanceServiceTest {
         watchdogIntervalMs = watchdogIntervalMs,
         displayHoldWindowMs = windowMs,
         displayReadRetryDelayMs = { 10L },
-        stopLockTimeoutMs = stopLockTimeoutMs
+        stopLockTimeoutMs = stopLockTimeoutMs,
+        forcedSyncDrainSliceMs = forcedSyncDrainSliceMs
     )
 
     private suspend fun ShieldedBalanceServiceImpl.awaitDisplayed(expected: Dash) {
@@ -6150,53 +6152,131 @@ class ShieldedBalanceServiceTest {
     }
 
     /**
-     * B5: the SDK's stop quiesces only a pass that holds its pass slot, and a forced
-     * `syncShieldedNow()` takes the slot on a worker after it entered JNI. A request
-     * dispatched but not yet admitted when stop() runs would scan the still-open manager
-     * after the stop. Modeled with a non-cancellable gate (a JNI call ignores coroutine
-     * cancellation): the native stop runs only after the forced call returned.
+     * A model of the SDK's shielded pass slot, as `ShieldedSyncManager::sync_now` and
+     * `quiesce` behave in 5.2.0-int01: a forced call enters JNI ("dispatched"), is admitted
+     * only when the test opens [admit] (the worker picking it up), and then runs a pass under
+     * a token that only a LATER native stop cancels. A stop cancels the running pass and
+     * returns with admission open again, so a request admitted after it runs a fresh pass.
+     * JNI ignores coroutine cancellation, hence NonCancellable.
+     */
+    private class SdkPassModel(source: FakeSource, private val admitFirstAtOnce: Boolean = false) {
+        val dispatched = CompletableDeferred<Unit>()
+        val admit = CompletableDeferred<Unit>()
+        val returned = CompletableDeferred<Unit>()
+
+        @Volatile
+        private var running: CompletableDeferred<Unit>? = null
+        private val calls = java.util.concurrent.atomic.AtomicInteger()
+
+        init {
+            source.onSyncNowSuspend = {
+                if (calls.incrementAndGet() == 1) {
+                    withContext(NonCancellable) {
+                        dispatched.complete(Unit)
+                        if (!admitFirstAtOnce) admit.await()
+                        val cancel = CompletableDeferred<Unit>()
+                        running = cancel
+                        source.events += "scanStart"
+                        cancel.await()
+                        source.events += "scanEnd"
+                        running = null
+                    }
+                    returned.complete(Unit)
+                }
+            }
+            source.onStopSuspend = { running?.complete(Unit) }
+        }
+
+        val scanning: Boolean get() = running != null
+    }
+
+    /**
+     * thepastaclaw (#1724, blocking): the SDK's quiesce fences only a pass that holds its slot.
+     * A forced `syncShieldedNow()` dispatched to a runtime worker but not yet admitted when the
+     * stop runs finds admission reopened afterwards and scans the still-open manager after the
+     * stop. The stop must not return while that request is in flight, and must cancel the pass
+     * it starts: after stop() returns no forced pass is left to be admitted.
      */
     @Test
-    fun stop_runsTheNativeStop_onlyAfterADispatchedForcedPassReturned() = runBlocking {
+    fun stop_aForcedPassDispatchedButNotAdmitted_cannotScanAfterTheStopReturns() = runBlocking {
         val source = readySource()
-        val gate = CompletableDeferred<Unit>()
-        val entered = CompletableDeferred<Unit>()
-        source.onSyncNowSuspend = {
-            entered.complete(Unit)
-            withContext(NonCancellable) { gate.await() }
-            source.events += "syncNowReturned"
-        }
+        val sdk = SdkPassModel(source)
         val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
         val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         try {
             val service = holdingService(
                 source, config(true), sweepScope,
-                foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L
+                foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L,
+                forcedSyncDrainSliceMs = 300L
             )
             assertTrue(service.ensureShieldedReady())
             now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
-            withTimeout(5_000) { entered.await() }
+            withTimeout(5_000) { sdk.dispatched.await() }
 
             val stopping = async(Dispatchers.Default) { service.stop() }
-            delay(300)
-            assertFalse("no native stop while the request is inside the SDK", source.events.contains("stop"))
-            assertFalse(stopping.isCompleted)
+            // The first native stop runs with the request still unadmitted: it sees no pass.
+            withTimeout(5_000) { while (!source.events.contains("stop")) delay(5) }
+            assertFalse(source.events.contains("scanStart"))
 
-            gate.complete(Unit)
+            // The worker admits it after that stop: a fresh pass starts on the open manager.
+            sdk.admit.complete(Unit)
+            withTimeout(5_000) { while (!source.events.contains("scanStart")) delay(5) }
+            assertFalse("the stop does not report completion with the pass running", stopping.isCompleted)
+
             withTimeout(5_000) { stopping.await() }
+            assertTrue("the request returned before stop() did", sdk.returned.isCompleted)
+            assertFalse(sdk.scanning)
             val events = source.events.toList()
-            assertTrue(events.contains("stop"))
-            assertTrue(events.indexOf("syncNowReturned") < events.indexOf("stop"))
+            val stops = events.withIndex().filter { it.value == "stop" }.map { it.index }
+            assertTrue("a second native stop cancelled the late pass", stops.size >= 2)
+            assertTrue("the late pass started after the first stop", events.indexOf("scanStart") > stops[0])
+            assertTrue("and ended only after the second", events.indexOf("scanEnd") > stops[1])
             assertEquals("no forced pass is admitted after the teardown", 1, source.syncNowCalls.get())
+            delay(100)
+            assertEquals(1, source.syncNowCalls.get())
         } finally {
-            gate.complete(Unit)
+            sdk.admit.complete(Unit)
             sweepScope.cancel()
         }
     }
 
-    /** B5: the wait is bounded by the stop timeout; a request that never returns does not block the stop. */
+    /**
+     * Stop first, then wait: a forced pass that already holds the slot is cancelled by the
+     * first native stop and returns at once — the stop does not wait out a whole pass first.
+     */
     @Test
-    fun stop_aForcedPassThatNeverReturns_doesNotBlockTheNativeStopPastTheBound() = runBlocking {
+    fun stop_aForcedPassHoldingTheSlot_isCancelledByTheFirstNativeStop() = runBlocking {
+        val source = readySource()
+        val sdk = SdkPassModel(source, admitFirstAtOnce = true)
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(
+                source, config(true), sweepScope,
+                foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L,
+                forcedSyncDrainSliceMs = 10_000L
+            )
+            assertTrue(service.ensureShieldedReady())
+            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
+            withTimeout(5_000) { while (!sdk.scanning) delay(5) }
+
+            val started = System.currentTimeMillis()
+            withTimeout(5_000) { service.stop() }
+            assertTrue("no slice was waited out", System.currentTimeMillis() - started < 5_000)
+            assertTrue(sdk.returned.isCompleted)
+            assertEquals("one native stop", 1, source.stopCalls)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * Bounded: a forced call that never returns (parked before the SDK) cannot hold the teardown
+     * forever. The stop re-stops [ShieldedBalanceServiceImpl.FORCED_SYNC_DRAIN_ROUNDS] times,
+     * one slice apart, then returns with the loop stopped.
+     */
+    @Test
+    fun stop_aForcedCallThatNeverReturns_isBoundedByTheDrainRounds() = runBlocking {
         val source = readySource()
         val gate = CompletableDeferred<Unit>()
         val entered = CompletableDeferred<Unit>()
@@ -6210,14 +6290,52 @@ class ShieldedBalanceServiceTest {
             val service = holdingService(
                 source, config(true), sweepScope,
                 foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L,
-                stopLockTimeoutMs = 200L
+                forcedSyncDrainSliceMs = 100L
             )
             assertTrue(service.ensureShieldedReady())
             now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
             withTimeout(5_000) { entered.await() }
 
             withTimeout(5_000) { service.stop() }
-            assertTrue(source.events.contains("stop"))
+            assertEquals(1 + ShieldedBalanceServiceImpl.FORCED_SYNC_DRAIN_ROUNDS, source.stopCalls)
+            assertFalse(source.nativeLoopRunning)
+            // The loop counts as stopped: a later stop() has nothing left to stop.
+            service.stop()
+            assertEquals(1 + ShieldedBalanceServiceImpl.FORCED_SYNC_DRAIN_ROUNDS, source.stopCalls)
+        } finally {
+            gate.complete(Unit)
+            sweepScope.cancel()
+        }
+    }
+
+    /** A native stop that fails ends the rounds at once and keeps the ownership for a retry. */
+    @Test
+    fun stop_aFailedNativeStopWithAForcedCallInFlight_doesNotWaitAndIsRetried() = runBlocking {
+        val source = readySource()
+        val gate = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
+        source.onSyncNowSuspend = {
+            entered.complete(Unit)
+            withContext(NonCancellable) { gate.await() }
+        }
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(
+                source, config(true), sweepScope,
+                foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L,
+                forcedSyncDrainSliceMs = 10_000L
+            )
+            assertTrue(service.ensureShieldedReady())
+            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
+            withTimeout(5_000) { entered.await() }
+
+            source.stopTimeoutsRemaining = 1
+            withTimeout(5_000) { service.stop() }
+            assertEquals(1, source.stopCalls)
+            gate.complete(Unit)
+            withTimeout(5_000) { service.stop() }
+            assertEquals("the failed stop is retried", 2, source.stopCalls)
         } finally {
             gate.complete(Unit)
             sweepScope.cancel()

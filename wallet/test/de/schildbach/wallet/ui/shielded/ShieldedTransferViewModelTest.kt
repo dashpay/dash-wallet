@@ -534,6 +534,56 @@ class ShieldedTransferViewModelTest {
         assertEquals(Dash.parse("15.5"), vm.uiState.value.amount)
     }
 
+    /**
+     * thepastaclaw (#1724): a Max selected while READY stayed continuable when a reconciliation
+     * started afterwards, with [ShieldedTransferUIState.amount] still resolving to the raw pool
+     * balance. The active proposal is gated live: not continuable while reconciling (Continue
+     * opens no confirm sheet), continuable again once it settles.
+     */
+    @Test
+    fun maxFromShielded_selectedWhileReady_cannotContinueOnceASpendReconciles() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onSwapDirection()
+        vm.onMaxClick()
+        assertTrue(vm.uiState.value.maxSelected)
+        assertTrue(vm.uiState.value.canContinue)
+
+        spendReconciling.value = true
+        assertTrue("the selection itself is kept", vm.uiState.value.maxSelected)
+        assertFalse(vm.uiState.value.sourceBalanceSendable)
+        assertFalse(vm.uiState.value.canContinue)
+        vm.onContinue()
+        assertFalse("the raw balance is not offered for confirmation", vm.uiState.value.showConfirm)
+
+        spendReconciling.value = false
+        assertTrue(vm.uiState.value.canContinue)
+        vm.onContinue()
+        assertTrue(vm.uiState.value.showConfirm)
+    }
+
+    /** The External Send rule: an unknown shielded balance blocks a typed amount from the pool too. */
+    @Test
+    fun typedAmountFromShielded_cannotContinueWhileASpendReconciles() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onSwapDirection()
+        vm.onKeyInput("1")
+        assertTrue(vm.uiState.value.canContinue)
+
+        spendReconciling.value = true
+        assertFalse(vm.uiState.value.canContinue)
+
+        spendReconciling.value = false
+        assertTrue(vm.uiState.value.canContinue)
+    }
+
+    @Test
+    fun typedAmountToShielded_isNotGatedByAShieldedReconciliation() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onKeyInput("1")
+        spendReconciling.value = true
+        assertTrue(vm.uiState.value.canContinue)
+    }
+
     @Test
     fun maxToShielded_isNotGatedByAShieldedReconciliation() = runTest(dispatcher) {
         val vm = viewModel()
