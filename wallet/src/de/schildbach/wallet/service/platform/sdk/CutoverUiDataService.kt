@@ -63,6 +63,7 @@ import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -4211,6 +4212,40 @@ class CutoverUiDataService internal constructor(
         }
 
     /**
+     * What one payment can draw on, for a check made before something is ordered. Unlike
+     * [overlayMaxSendableBalance] it never substitutes the wallet-wide total: after the
+     * cutover an unavailable account figure is null, so the caller can refuse. The dashj
+     * figure is used only while the cutover state reads as not committed; while that state
+     * cannot be read the result is null as well.
+     */
+    fun overlayPaymentSendableBalance(dashjBalance: Flow<Coin>): Flow<Coin?> =
+        combine(_sdkMaxSendable, paymentOwnership(), dashjBalance, ::paymentSendable)
+
+    /**
+     * Whether the SDK owns the funds, for a payment check: null while the cutover state
+     * cannot be read. A failed read is observed again after a backoff, so the answer
+     * recovers once the store does.
+     */
+    private fun paymentOwnership(): Flow<Boolean?> = flow {
+        var failures = 0
+        emitAll(
+            flow { emitAll(cutoverOwnershipCommitted()) }
+                .map<Boolean, Boolean?> { it }
+                .onEach { failures = 0 }
+                .retryWhen { cause, _ ->
+                    if (cause is CancellationException || cause !is Exception) {
+                        false
+                    } else {
+                        log.warn("failed to read the cutover state; payment balance unknown", cause)
+                        emit(null)
+                        delay(SdkL1SendService.cutoverObserveRetryDelayMs(failures++))
+                        true
+                    }
+                }
+        )
+    }
+
+    /**
      * The UI cutover gate: persisted [DashPayConfig.CUTOVER_STATE] mapped
      * through the SAME predicate as [SdkL1SendService.cutoverCommitted]
      * (`!dashjEngineMayStart`), observed reactively. Fails closed (dashj)
@@ -6394,6 +6429,18 @@ class CutoverUiDataService internal constructor(
     }
 
     companion object {
+        /**
+         * The figure one payment may rely on. Unknown ownership (null) gives null whatever
+         * is cached, because a cached SDK figure may be stale too; the dashj balance is
+         * used only before the cutover.
+         */
+        internal fun paymentSendable(sdkMaxSendable: Coin?, sdkOwnsFunds: Boolean?, dashjBalance: Coin): Coin? =
+            when (sdkOwnsFunds) {
+                null -> null
+                true -> sdkMaxSendable
+                false -> sdkMaxSendable ?: dashjBalance
+            }
+
         /**
          * How long a LIVE receive-address read waits for the SDK wallet to bind
          * before giving up and letting the caller fail closed. Covers a normal

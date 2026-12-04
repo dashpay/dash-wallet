@@ -3246,6 +3246,49 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun paymentBalance_isUnknownWhileTheCutoverStateCannotBeRead_andRecovers() = runTest {
+        var reads = 0
+        val config: DashPayConfig = mockk {
+            every { observePreservingErrors(DashPayConfig.CUTOVER_STATE) } answers {
+                if (reads++ == 0) {
+                    kotlinx.coroutines.flow.flow { throw IllegalStateException("the cutover state could not be read") }
+                } else {
+                    flowOf(null)
+                }
+            }
+        }
+        val service = buildService(FakeSource(), config, backgroundScope)
+        val seen = mutableListOf<Coin?>()
+        backgroundScope.launch {
+            service.overlayPaymentSendableBalance(flowOf(Coin.COIN)).collect { seen += it }
+        }
+
+        runCurrent()
+        assertEquals("the frozen dashj balance must not stand in for an unread state", listOf<Coin?>(null), seen)
+
+        testScheduler.advanceTimeBy(SdkL1SendService.cutoverObserveRetryDelayMs(0) + 1)
+        runCurrent()
+        assertEquals("a readable pre-cutover state uses the dashj balance", Coin.COIN, seen.last())
+    }
+
+    @Test
+    fun paymentBalance_ignoresACachedAccountFigureWhileOwnershipIsUnknown() {
+        val cached = Coin.valueOf(850_000)
+
+        assertEquals(null, CutoverUiDataService.paymentSendable(cached, null, Coin.COIN))
+        assertEquals(cached, CutoverUiDataService.paymentSendable(cached, true, Coin.COIN))
+        assertEquals(null, CutoverUiDataService.paymentSendable(null, true, Coin.COIN))
+        assertEquals(Coin.COIN, CutoverUiDataService.paymentSendable(null, false, Coin.COIN))
+    }
+
+    @Test
+    fun paymentBalance_isUnknownAfterTheCutoverUntilTheAccountFigureArrives() = runTest {
+        val service = buildService(FakeSource(), configWithState("CUT_OVER"), backgroundScope)
+
+        assertEquals(null, service.overlayPaymentSendableBalance(flowOf(Coin.COIN)).first())
+    }
+
+    @Test
     fun aDeactivationAppliedLateCannotRevokeANewerActivation() = runTest {
         // The independent deactivation collector exists so that a revocation
         // never waits behind a pipeline parked in an uncancellable FFI read —

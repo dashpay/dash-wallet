@@ -130,6 +130,12 @@ interface WalletDataProvider {
     fun observeTotalBalance(): Flow<Dash>
 
     /**
+     * What one payment can draw on. Unlike [observeTotalBalance] it leaves out funds a send
+     * does not select, such as CoinJoin funds after the SDK cutover. Null while it is not known.
+     */
+    fun observeMaxSendableBalance(): Flow<Dash?>
+
+    /**
      * Suspends until the wallet transaction [txId] is locked (IS-lock, mined, or seen by
      * more than one broadcast peer) — the same condition as the `LockedTransaction` filter.
      * Returns immediately when the transaction already satisfies it.
