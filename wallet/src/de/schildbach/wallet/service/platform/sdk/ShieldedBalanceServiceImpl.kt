@@ -1471,6 +1471,11 @@ class ShieldedBalanceServiceImpl internal constructor(
      */
     private val stopLockTimeoutMs: Long = STOP_LOCK_TIMEOUT_MS,
     /**
+     * How long [stopNativeLoop] waits for a forced pass to return after a native stop before
+     * stopping again; see [stopNativeLoop]. Injectable so a test can run the rounds quickly.
+     */
+    private val forcedSyncDrainSliceMs: Long = FORCED_SYNC_DRAIN_SLICE_MS,
+    /**
      * Test seam: runs inside the bring-up, holding [lock], after ready is
      * published and verified — the window where the thread can stall (a slow
      * log write) with no generation check left. No-op in production.
@@ -1714,7 +1719,7 @@ class ShieldedBalanceServiceImpl internal constructor(
      * Forced passes ([forcedShieldedSync]) that were admitted for a published runtime and
      * whose `syncShieldedNow()` has not returned yet. Incremented only under [readyMonitor]
      * while that runtime is current, so once [tearDownReadyState] has run the count can only
-     * fall; [stopNativeLoop] waits for it before the native stop.
+     * fall; [stopNativeLoop] does not return while it is above zero (bounded).
      */
     private val forcedSyncsInFlight = MutableStateFlow(0)
 
@@ -2177,48 +2182,68 @@ class ShieldedBalanceServiceImpl internal constructor(
      * recording it. A failed stop keeps the ownership, so the next [stop]
      * tries again instead of returning early, and the next bring-up retries it
      * before starting a loop ([retryFailedNativeStopLocked]). Callers hold [lock].
+     *
+     * Forced passes ([forcedShieldedSync]) are fenced through the stop: it does not return
+     * while one is still inside the SDK, so once it has returned no forced pass can be
+     * admitted on the stopped manager. The SDK's quiesce fences only a pass that already
+     * holds its pass slot. A forced `syncShieldedNow()` takes its cancellation token and the
+     * slot on the runtime worker it was dispatched to
+     * (`platform_wallet_manager_shielded_sync_sync_now` → `block_on_worker` →
+     * `ShieldedSyncManager::sync_now` → `SyncLoop::admit`), so a request dispatched but not
+     * yet admitted when the quiesce runs finds the gate reopened afterwards and runs a whole
+     * pass under a fresh, uncancelled token. Every caller has taken this runtime's ready latch
+     * down first (or none is published), so no new forced pass is admitted while this runs;
+     * the count can only fall.
+     *
+     * Order: stop FIRST, then wait. The stop cancels and drains a forced pass that already
+     * holds the slot, so it returns at once; waiting before the stop would instead wait out a
+     * whole pass (tens of seconds). Nothing in the SDK makes a forced call wait for the slot
+     * (a busy slot returns an empty summary at once), so the wait cannot deadlock on the loop
+     * pass. A request admitted after the stop is cancelled by the next one: each round waits
+     * [forcedSyncDrainSliceMs] for the count to reach zero and stops again if it has not.
+     *
+     * Bounded at [FORCED_SYNC_DRAIN_ROUNDS] extra stops, so a call that never returns cannot
+     * hold the teardown forever (`BlockchainServiceImpl.onCreate` gives a previous instance's
+     * cleanup 15 s). The rounds end on a successful stop, which drained the slot, so a call
+     * still out after them is not running a pass: it has not been admitted yet (parked on the
+     * IO dispatcher, the manager lookup or a runtime worker).
+     * The loop is stopped, so the ownership is cleared as usual; a warning records that such
+     * a call could still run one pass when it reaches the SDK. A failed native stop ends the
+     * rounds at once (the SDK reports a pass it could not drain; the gate stays latched).
      */
     private suspend fun stopNativeLoop() {
-        awaitForcedSyncsReturned()
         val owner = loopOwnerGeneration.get()
         val stopped = withContext(NonCancellable) {
-            runCatching { source.stopShieldedSync() }
-                .onFailure { log.warn("failed to stop the shielded sync loop; the next stop() or bring-up retries it", it) }
-                .isSuccess
+            var stopped = nativeStopOnce()
+            var stops = 1
+            while (stopped && forcedSyncsInFlight.value > 0) {
+                val returned = withTimeoutOrNull(forcedSyncDrainSliceMs) {
+                    forcedSyncsInFlight.first { it == 0 }
+                } != null
+                if (returned) break
+                // Cancels and drains whatever pass a late-admitted forced call started.
+                stopped = nativeStopOnce()
+                if (++stops > FORCED_SYNC_DRAIN_ROUNDS && stopped && forcedSyncsInFlight.value > 0) {
+                    log.warn(
+                        "shielded stop: a forced pass has not returned after {} native stops; if it has not " +
+                            "reached the SDK yet it can still run one pass there",
+                        stops
+                    )
+                    break
+                }
+            }
+            stopped
         }
         if (stopped) loopOwnerGeneration.compareAndSet(owner, NO_GENERATION)
     }
 
-    /**
-     * Before a native stop: wait (non-cancellably, at most [stopLockTimeoutMs]) until every
-     * admitted forced pass ([forcedShieldedSync]) has returned from the SDK.
-     *
-     * The SDK's stop quiesces only passes that already hold its pass slot. A forced
-     * `syncShieldedNow()` reaches the slot on a runtime worker it was dispatched to
-     * (`platform_wallet_manager_shielded_sync_sync_now` → `block_on_worker` → `sync_now`,
-     * which takes its cancellation token and the slot there), so a stop that lands between
-     * the dispatch and the slot sees no pass, reopens admission and returns; the queued
-     * worker then runs a whole pass on the still-open manager after the stop. Cancelling the
-     * Kotlin job cannot reach a call already inside JNI (its `withContext(Dispatchers.IO)`
-     * completes only when the native call returns). Every caller has taken this runtime's
-     * ready latch down first (or none is published), so no new forced pass is admitted while
-     * this waits; once the count is zero every dispatched request has either run and returned
-     * or bailed, and the stop below cannot be overtaken by one.
-     *
-     * On timeout the stop runs anyway: a call still in flight after the bound is, in the
-     * SDK, almost always a pass that already holds the slot (a full scan takes tens of
-     * seconds), which that stop's quiesce cancels and drains — waiting longer would only
-     * keep it running.
-     */
-    private suspend fun awaitForcedSyncsReturned() = withContext(NonCancellable) {
-        if (forcedSyncsInFlight.value == 0) return@withContext
-        val returned = withTimeoutOrNull(stopLockTimeoutMs) { forcedSyncsInFlight.first { it == 0 } } != null
-        if (!returned) {
-            log.warn(
-                "shielded stop: a forced pass is still inside the SDK after {}s; stopping the loop anyway",
-                stopLockTimeoutMs / 1000
-            )
-        }
+    /** One native stop (the SDK's quiesce); false, logged, when it failed. The caller is non-cancellable. */
+    private suspend fun nativeStopOnce(): Boolean = try {
+        source.stopShieldedSync()
+        true
+    } catch (t: Throwable) {
+        log.warn("failed to stop the shielded sync loop; the next stop() or bring-up retries it ({})", safeErrorSummary(t))
+        false
     }
 
     /**
@@ -2226,7 +2251,7 @@ class ShieldedBalanceServiceImpl internal constructor(
      * sync, the freshness watchdog): calls `syncShieldedNow()` only while the runtime it
      * belongs to is still the published one — [sessionGeneration], or any published runtime
      * when null — and registers the call in [forcedSyncsInFlight] under [readyMonitor], so
-     * [stopNativeLoop] can wait for it (see [awaitForcedSyncsReturned]). Returns false, with
+     * [stopNativeLoop] can fence it. Returns false, with
      * nothing called, when that runtime is gone. Failures propagate to the caller.
      */
     private suspend fun forcedShieldedSync(sessionGeneration: Int?): Boolean {
@@ -4275,6 +4300,12 @@ class ShieldedBalanceServiceImpl internal constructor(
          * this one in that cleanup took 8 s on 2026-09-22.
          */
         internal const val STOP_LOCK_TIMEOUT_MS = 5_000L
+
+        /** [stopNativeLoop]'s wait for a forced pass between two native stops. */
+        internal const val FORCED_SYNC_DRAIN_SLICE_MS = 1_000L
+
+        /** How many extra native stops [stopNativeLoop] issues for a forced pass that has not returned. */
+        internal const val FORCED_SYNC_DRAIN_ROUNDS = 3
 
         /** Poll interval of [tryLockWithin]. */
         internal const val STOP_LOCK_POLL_MS = 25L

@@ -243,7 +243,8 @@ data class ShieldedTransferUIState(
     /**
      * [ShieldedBalanceService.shieldedSpendReconciling], mirrored. While set the
      * note store can still count a spend's reserved inputs, so Max FROM the shielded
-     * pool is unavailable ([sendableShieldedBalance], the External Send rule).
+     * pool is unavailable and no amount from it can continue ([sourceBalanceSendable],
+     * the External Send rule).
      */
     val shieldedSpendReconciling: Boolean = false,
     val readyCheckDone: Boolean = false,
@@ -469,8 +470,22 @@ data class ShieldedTransferUIState(
             // NotSent is provably pre-broadcast, so retrying is safe
             (submitState == ShieldedSubmitState.Idle || submitState is ShieldedSubmitState.NotSent)
 
+    /**
+     * Whether the source balance may be spent from now: always for Dash Wallet → Shielded; for
+     * Shielded → Dash Wallet only while [sendableShieldedBalance] knows it (READY and no spend
+     * reconciling) — the External Send rule, where an unknown shielded balance blocks Continue
+     * for any amount. Checked live, so a Max selected while READY stops being continuable the
+     * moment a reconciliation starts (its [amount] still resolves to the raw [availableBalance],
+     * which then can count a spend's reserved inputs) and becomes continuable again once it
+     * settles. Part of [canContinue] only: a submit already confirmed keeps its captured amount.
+     */
+    val sourceBalanceSendable: Boolean
+        get() = direction != ShieldedTransferDirection.FromShielded ||
+            sendableShieldedBalance(shieldedBalance, shieldedSyncStatus, shieldedSpendReconciling) != null
+
     val canContinue: Boolean
-        get() = canSubmit && amount.isPositive && !insufficientFunds && (dashMode || rate != null)
+        get() = canSubmit && sourceBalanceSendable && amount.isPositive && !insufficientFunds &&
+            (dashMode || rate != null)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -725,11 +740,7 @@ class ShieldedTransferViewModel @Inject constructor(
     fun onMaxClick() {
         val state = _uiState.value
         // From the pool, Max is unknown while not READY or while a spend reconciles.
-        if (state.direction == ShieldedTransferDirection.FromShielded &&
-            sendableShieldedBalance(state.shieldedBalance, state.shieldedSyncStatus, state.shieldedSpendReconciling) == null
-        ) {
-            return
-        }
+        if (!state.sourceBalanceSendable) return
         val text = maxAmountText(state) ?: return
         _uiState.value = state.copy(amountText = text, maxSelected = true, pinnedAmount = null)
         transferExecutor.clearRetryableResult()
