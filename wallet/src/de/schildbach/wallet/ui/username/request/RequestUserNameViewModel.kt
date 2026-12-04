@@ -1245,16 +1245,12 @@ class RequestUserNameViewModel @Inject constructor(
             if (existingIdentityId == null) {
                 log.warn("username submit refused: the identity to retry has no identity id")
             }
-            if (requestedName != null && existingIdentityId != null) {
-                withContext(Dispatchers.IO) {
-                    identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, submission.link ?: "")
-                }
-            }
             val accepted = requestedName != null && existingIdentityId != null &&
                 transparentUsernameCreation.retryNameForExistingIdentity(
                     existingIdentityId,
                     requestedName,
-                    submission.secondary
+                    submission.secondary,
+                    submission.link ?: ""
                 )
             // A refusal changes nothing; the request is recorded only once the retry runs.
             // The retry is already running, so a failed config write must not hide that.

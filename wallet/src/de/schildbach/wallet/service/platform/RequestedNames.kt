@@ -24,7 +24,8 @@ import de.schildbach.wallet.database.entity.IdentityCreationState
 data class RequestedNameContext(
     val identityIdBase58: String,
     val username: String,
-    val secondaryUsername: String?
+    val secondaryUsername: String?,
+    val verificationLink: String? = null
 )
 
 /** A name-only retry that was started and has not yet handed its outcome to a durable owner. */

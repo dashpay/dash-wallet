@@ -327,6 +327,7 @@ open class BlockchainIdentityConfig @Inject constructor(
          */
         internal fun writeNameOnlyRetryStart(prefs: MutablePreferences, request: RequestedNameContext) {
             putRequestedNames(prefs, request)
+            request.verificationLink?.let { prefs[REQUESTED_USERNAME_LINK] = it }
             prefs[IDENTITY_ID] = request.identityIdBase58
             prefs[USERNAME] = request.username
             // a secondary only when one is requested: a registered secondary stays

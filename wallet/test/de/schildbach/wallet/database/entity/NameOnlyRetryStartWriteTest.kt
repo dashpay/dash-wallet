@@ -58,6 +58,31 @@ class NameOnlyRetryStartWriteTest {
     }
 
     @Test
+    fun `the submitted link or its removal is written with the start`() {
+        val prefs = lostVoteRecord()
+        prefs[BlockchainIdentityConfig.REQUESTED_USERNAME_LINK] = "https://x.com/alice2"
+
+        BlockchainIdentityConfig.writeNameOnlyRetryStart(prefs, RequestedNameContext(identityId, "alice3", null, ""))
+        assertEquals("", prefs[BlockchainIdentityConfig.REQUESTED_USERNAME_LINK])
+
+        BlockchainIdentityConfig.writeNameOnlyRetryStart(
+            prefs,
+            RequestedNameContext(identityId, "alice3", null, "https://x.com/alice3")
+        )
+        assertEquals("https://x.com/alice3", prefs[BlockchainIdentityConfig.REQUESTED_USERNAME_LINK])
+    }
+
+    @Test
+    fun `a retry without a link choice keeps the saved link`() {
+        val prefs = lostVoteRecord()
+        prefs[BlockchainIdentityConfig.REQUESTED_USERNAME_LINK] = "https://x.com/alice2"
+
+        BlockchainIdentityConfig.writeNameOnlyRetryStart(prefs, RequestedNameContext(identityId, "alice3", null))
+
+        assertEquals("https://x.com/alice2", prefs[BlockchainIdentityConfig.REQUESTED_USERNAME_LINK])
+    }
+
+    @Test
     fun `with no requested secondary the registered one stays`() {
         val prefs = lostVoteRecord()
 

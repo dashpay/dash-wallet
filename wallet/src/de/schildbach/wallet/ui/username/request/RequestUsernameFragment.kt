@@ -683,14 +683,18 @@ open class RequestUsernameFragment : Fragment(R.layout.fragment_request_username
                         )
                     )
                 } else {
-                    requestUserNameViewModel.skipVerification()
+                    if (it == false && usernameType == UsernameType.Primary) {
+                        requestUserNameViewModel.skipVerification()
+                    }
                     lifecycleScope.launch {
                         checkViewConfirmDialog()
                     }
                 }
             }
         } else {
-            requestUserNameViewModel.skipVerification()
+            if (usernameType == UsernameType.Primary) {
+                requestUserNameViewModel.skipVerification()
+            }
             lifecycleScope.launch {
                 setUsernameInViewModel(binding.usernameInput.text.toString())
                 checkViewConfirmDialog()

@@ -1896,7 +1896,12 @@ class SdkTransparentUsernameCreation internal constructor(
      * (a context write, a name that does not register or whose outcome is unknown) stamps a
      * [NAME_ONLY_RETRY_ERROR], which the home tile sends back here.
      */
-    suspend fun retryNameForExistingIdentity(identityIdBase58: String, username: String, secondaryUsername: String?): Boolean {
+    suspend fun retryNameForExistingIdentity(
+        identityIdBase58: String,
+        username: String,
+        secondaryUsername: String?,
+        verificationLink: String? = null
+    ): Boolean {
         val scope = executorScope
         if (scope == null) {
             log.warn("name-only retry refused: no executor scope")
@@ -1923,7 +1928,7 @@ class SdkTransparentUsernameCreation internal constructor(
         // after the job started (see [launchNameRetry]), and must not free the slot it holds.
         val handedToJob = AtomicBoolean(false)
         try {
-            return launchNameRetry(scope, identityIdBase58, username, secondaryUsername, release, handedToJob)
+            return launchNameRetry(scope, identityIdBase58, username, secondaryUsername, verificationLink, release, handedToJob)
         } finally {
             if (!handedToJob.get()) release()
         }
@@ -1939,6 +1944,7 @@ class SdkTransparentUsernameCreation internal constructor(
         identityIdBase58: String,
         username: String,
         secondaryUsername: String?,
+        verificationLink: String?,
         release: () -> Unit,
         handedToJob: AtomicBoolean
     ): Boolean {
@@ -1980,7 +1986,9 @@ class SdkTransparentUsernameCreation internal constructor(
                 withContext(ioDispatcher) {
                     // not after a wipe started: the write would outlive the wallet it belongs to
                     secretWriteFence.withSecretWritePermit("name-only retry record") {
-                        nameJournal.beginNameOnlyRetry(RequestedNameContext(identityIdBase58, username, secondaryUsername))
+                        nameJournal.beginNameOnlyRetry(
+                            RequestedNameContext(identityIdBase58, username, secondaryUsername, verificationLink)
+                        )
                     }
                 }
             } catch (e: CancellationException) {
