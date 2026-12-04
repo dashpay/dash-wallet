@@ -1674,6 +1674,12 @@ class CreateIdentityService : LifecycleService() {
         }
 
         if (blockchainIdentityData.creationState <= preorderRegistering) {
+            val salt = blockchainIdentity.saltForUsername(username, false)
+            when (usernameType) {
+                UsernameType.Primary -> blockchainIdentityData.preorderSalt = salt
+                UsernameType.Secondary -> blockchainIdentityData.preorderSaltSecondary = salt
+            }
+            identityRepository.updateBlockchainIdentityData(blockchainIdentityData)
             identityRepository.updateIdentityCreationState(blockchainIdentityData, preorderRegistering)
             //
             // Step 4: Preorder the username

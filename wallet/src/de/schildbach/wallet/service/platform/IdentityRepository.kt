@@ -418,9 +418,15 @@ class IdentityRepositoryImpl @Inject constructor(
             blockchainIdentityData.usernameSecondary?.let {
                 addUsername(it)
             }
+            blockchainIdentityData.username?.let { name ->
+                blockchainIdentityData.preorderSalt?.let { usernameSalts[name] = it }
+            }
+            blockchainIdentityData.usernameSecondary?.let { name ->
+                blockchainIdentityData.preorderSaltSecondary?.let { usernameSalts[name] = it }
+            }
 
             registrationStatus = blockchainIdentityData.registrationStatus ?: IdentityStatus.NOT_REGISTERED
-            // usernameStatus, usernameSalts are not set if preorder hasn't started
+            // usernameStatus is not set if preorder hasn't started
             if (blockchainIdentityData.creationState >= IdentityCreationState.PREORDER_REGISTERING) {
                 val usernameStatus = UsernameInfo(
                     blockchainIdentityData.preorderSalt,

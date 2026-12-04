@@ -430,6 +430,9 @@ open class BlockchainIdentityConfig @Inject constructor(
         }
         prefs[USING_INVITE] = blockchainIdentityData.usingInvite
         blockchainIdentityData.invite?.let { prefs[INVITE_LINK] = it.link.toString() }
+        blockchainIdentityData.preorderSalt?.let { prefs[PREORDER_SALT] = it.toHex() } ?: prefs.remove(PREORDER_SALT)
+        blockchainIdentityData.preorderSaltSecondary?.let { prefs[PREORDER_SALT_SECONDARY] = it.toHex() }
+            ?: prefs.remove(PREORDER_SALT_SECONDARY)
         blockchainIdentityData.registrationStatus?.let { prefs[IDENTITY_REGISTRATION_STATUS] = it.name }
         blockchainIdentityData.usernameStatus?.let { prefs[USERNAME_REGISTRATION_STATUS] = it.name }
         blockchainIdentityData.usernameSecondaryStatus?.let { prefs[USERNAME_SECONDARY_REGISTRATION_STATUS] = it.name }
