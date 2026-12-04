@@ -264,12 +264,11 @@ internal fun l1FeeDuffs(sizeBytes: Long): Long =
 
 /**
  * The flat fee reserve, in duffs: the fee of a 10 000-byte transaction, about
- * 67 inputs. Two uses. The send screen holds it back from a payment and shows
- * it as the fee before the engine has built anything (the engine charges the
- * real, usually far smaller, fee); the neutral fee estimate does the same for
- * a payment the SDK will send. And it is the FALLBACK behind the send-all
- * floor when the pooled-UTXO enumeration behind [sendAllFeeReserveDuffs] is
- * unavailable. When a
+ * 67 inputs. Two uses. It caps the reserve the send screen and the neutral fee
+ * estimate hold back from a payment and show as its fee
+ * ([SdkL1SendService.sendFeeReserveDuffs]). And it is the FALLBACK behind the
+ * send-all floor when the pooled-UTXO enumeration behind
+ * [sendAllFeeReserveDuffs] is unavailable. When a
  * wallet exceeds what the reserve covers, the floor attempt fails
  * pre-broadcast with the engine's insufficient-at-fee shortfall and
  * [SdkL1SendService] retries once engine-authoritatively (floor 1) — the
@@ -1546,6 +1545,26 @@ class SdkL1SendService internal constructor(
      * those pass", not a guarantee.
      */
     internal fun probeSendGate(): WalletFundingGate = evaluateWalletFundingGate(safeProgress())
+
+    /**
+     * The fee reserve to hold back from a payment before the engine has built it, and to show
+     * as its fee: the smaller of the flat reserve ([SEND_ALL_FEE_RESERVE_DUFFS]) and the fee of
+     * spending every pooled UTXO the SDK's database lists ([sendAllFeeReserveDuffs]). The second
+     * keeps a wallet of a few coins from holding back far more than any payment of its can
+     * cost; the first keeps a wallet of many small coins from holding back the cost of spending
+     * them all. The flat reserve when the wallet is not bound or the count cannot be read.
+     * Reads only; throws nothing but a cancellation.
+     */
+    suspend fun sendFeeReserveDuffs(): Long {
+        val pooledUtxoCount = try {
+            source.boundWalletIdOrNull()?.let { source.pooledSpendableUtxoCount(it) }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("SDK send fee reserve: pooled UTXO count read failed; using the flat reserve", t)
+            null
+        }
+        return minOf(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(pooledUtxoCount))
+    }
 
     /**
      * [probeSendGate] without the first-scan relaxation: the scan must be at the chain tip now,

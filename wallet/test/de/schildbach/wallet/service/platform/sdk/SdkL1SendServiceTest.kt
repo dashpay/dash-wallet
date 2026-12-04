@@ -1533,6 +1533,23 @@ class SdkL1SendServiceTest {
         assertEquals(listOf(5_000_000L - SEND_ALL_FEE_RESERVE_DUFFS), source.sendAllFloors)
     }
 
+    @Test
+    fun sendFeeReserve_isTheCostOfSpendingEveryCoin_cappedAtTheFlatReserve() = runBlocking {
+        val source = drainReadySource(spendable = 5_000_000L)
+        val service = service(source, enabled = false, cutoverState = "CUT_OVER")
+        // One coin: the fee of one input and two outputs, not the flat reserve.
+        source.onPooledUtxoCount = { 1 }
+        assertEquals(22_600L, service.sendFeeReserveDuffs())
+        // Many small coins: no more than the flat reserve.
+        source.onPooledUtxoCount = { 500 }
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendFeeReserveDuffs())
+        // Count unavailable, or its read throws: the flat reserve, never a failure.
+        source.onPooledUtxoCount = { null }
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendFeeReserveDuffs())
+        source.onPooledUtxoCount = { throw IllegalStateException("room unavailable") }
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendFeeReserveDuffs())
+    }
+
     // ── Step B fix round: the app-locked-output drain guard ──────────────
 
     @Test

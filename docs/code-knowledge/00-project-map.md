@@ -603,9 +603,10 @@ Rounding / conversion rules seen in code:
   Maya builds — pay `L1_FEE_RATE_DUFFS_PER_KB` = 100,000 duffs/kB (100 duffs/byte), set through
   `CoreSendAllNative` because the SDK's public send calls take no rate. Transactions out of the CoinJoin account
   stay at 2,000 duffs/kB (`COINJOIN_FEE_RATE_DUFFS_PER_KB`, which `CoinJoinConsolidationSnapshot.batchAmount`
-  budgets). Reserves sized from the payment rate (`SdkL1SendService.kt`): `SEND_ALL_FEE_RESERVE_DUFFS` (flat; the
-  send screen's gate and fee preview, `sdkFeeEstimate` for the neutral estimate, mirrored for other modules as
-  `Constants.SEND_FEE_RESERVE`), `sendAllFeeReserveDuffs`, `mayaMaxFeeReserveDuffs`. Asset locks are priced
+  budgets). Reserves sized from the payment rate (`SdkL1SendService.kt`): `SEND_ALL_FEE_RESERVE_DUFFS` (flat;
+  mirrored for other modules as `Constants.SEND_FEE_RESERVE`), `sendFeeReserveDuffs` (the send screen's gate and
+  fee preview and `sdkFeeEstimate` for the neutral estimate: the cost of spending every coin, capped at the flat
+  reserve), `sendAllFeeReserveDuffs`, `mayaMaxFeeReserveDuffs`. Asset locks are priced
   inside Rust at 1,000 duffs/kB and keep their own reserves. The two engines' fee policies differ — the probe
   `L1SendProbeService` exists to measure that.
 - Send-all semantics (SDK): one output whose value the engine overwrites to `total − fee`; the passed amount is a

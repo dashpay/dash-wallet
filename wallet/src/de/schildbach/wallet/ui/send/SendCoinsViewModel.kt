@@ -29,7 +29,6 @@ import de.schildbach.wallet.database.dao.BlockchainStateDao
 import de.schildbach.wallet.database.dao.DashPayContactRequestDao
 import de.schildbach.wallet.payments.SendCoinsTaskRunner
 import de.schildbach.wallet.security.BiometricHelper
-import de.schildbach.wallet.service.platform.sdk.SEND_ALL_FEE_RESERVE_DUFFS
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.ContactAddressAlreadyPaidException
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
@@ -1252,15 +1251,15 @@ class SendCoinsViewModel @Inject constructor(
             // and the dashj completeTx path below is byte-identical to before.
             val maxOutput = checkedBalance
             if (maxOutput != null) {
-                // Reserve = the SDK's flat fee reserve (SEND_ALL_FEE_RESERVE_DUFFS,
-                // SdkL1SendService.kt): the fee of a 10 000-byte transaction at the
-                // send fee rate, ~40x a typical 1-in/2-out fee, so the gate is
-                // no looser than the SDK plain-send precondition (amount + actual
-                // fee <= spendable) for a payment of up to about 67 inputs; the
-                // real send decides, and fails closed on a shortfall. It doubles
-                // as the deterministic, display-only fee preview shown in the
-                // confirm dialog.
-                val feeReserve = Coin.valueOf(SEND_ALL_FEE_RESERVE_DUFFS)
+                // Reserve = the SDK's fee reserve (sendFeeReserveDuffs,
+                // SdkL1SendService.kt): at the send fee rate, the fee of spending
+                // every coin of the wallet, capped at the flat reserve (a
+                // 10 000-byte transaction, about 67 inputs). So the gate is no
+                // looser than the SDK plain-send precondition (amount + actual
+                // fee <= spendable) up to that size; the real send decides, and
+                // fails closed on a shortfall. It doubles as the display-only fee
+                // preview shown in the confirm dialog.
+                val feeReserve = sendCoinsTaskRunner.sdkSendFeeReserve()
 
                 // Send-max (drain) detection. An editable amount equal to the
                 // full SDK-overlaid balance is a send-all: mirrors the
@@ -1282,6 +1281,11 @@ class SendCoinsViewModel @Inject constructor(
                     maxOutput.isPositive &&
                     amount == maxOutput
 
+                if (isSendAll && !maxOutput.isGreaterThan(feeReserve)) {
+                    // The whole balance does not cover the fee of sending it:
+                    // nothing would arrive, and the preview would be negative.
+                    throw InsufficientMoneyException(feeReserve.subtract(maxOutput).add(Coin.SATOSHI))
+                }
                 if (isSendAll) {
                     // Flag the UNSIGNED dry-run request as emptyWallet so both the
                     // confirm dialog (gross/delivered split) and the real send

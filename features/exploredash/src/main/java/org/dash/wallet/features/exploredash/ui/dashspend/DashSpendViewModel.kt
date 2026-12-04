@@ -209,7 +209,10 @@ class DashSpendViewModel @Inject constructor(
         get() = _balance.value?.let { balance ->
             _giftCardMerchant.value?.let { merchant ->
                 val d = merchant.savingsFraction
-                Dash.valueOf((balance.duffs / (1.0 - d)).toLong()).minus(Constants.SEND_FEE_RESERVE)
+                // The reserve comes off the balance before the discount is applied: the
+                // discounted payment and its fee both come out of the balance.
+                val payable = (balance.duffs - Constants.SEND_FEE_RESERVE.duffs).coerceAtLeast(0L)
+                Dash.valueOf((payable / (1.0 - d)).toLong())
             }
         }
 

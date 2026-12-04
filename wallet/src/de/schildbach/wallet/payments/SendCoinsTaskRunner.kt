@@ -232,25 +232,31 @@ data class SdkFeeEstimate(val feeDuffs: Long, val amountToSendDuffs: Long, val t
 
 /**
  * The fee estimate for a payment the SDK will send, by the rule the send screen's post-cutover
- * dry run uses: the fee shown is the SDK's flat reserve
- * ([de.schildbach.wallet.service.platform.sdk.SEND_ALL_FEE_RESERVE_DUFFS]), not the far
- * smaller fee the engine charges once it has built the transaction, and a payment must leave
- * that reserve in [spendableDuffs]. A send-all delivers the amount less the fee. Nothing is
- * built, signed or reserved.
+ * dry run uses: the fee shown is [reserveDuffs]
+ * ([de.schildbach.wallet.service.platform.sdk.SdkL1SendService.sendFeeReserveDuffs]), not the
+ * usually smaller fee the engine charges once it has built the transaction, and a payment must
+ * leave that reserve in [spendableDuffs]. A send-all spends what the SDK can fund — never more
+ * than [spendableDuffs], whatever amount the caller's own balance figure gave — and delivers
+ * it less the fee. Nothing is built, signed or reserved.
  *
  * @throws InsufficientMoneyException when the payment and the reserve exceed [spendableDuffs],
  *  or a send-all would deliver nothing — the failure the dashj dry run reports.
  */
 @Throws(InsufficientMoneyException::class)
-fun sdkFeeEstimate(amountDuffs: Long, emptyWallet: Boolean, spendableDuffs: Long): SdkFeeEstimate {
-    val fee = de.schildbach.wallet.service.platform.sdk.SEND_ALL_FEE_RESERVE_DUFFS
+fun sdkFeeEstimate(
+    amountDuffs: Long,
+    emptyWallet: Boolean,
+    spendableDuffs: Long,
+    reserveDuffs: Long
+): SdkFeeEstimate {
     if (emptyWallet) {
-        if (amountDuffs <= fee) throw InsufficientMoneyException(Coin.valueOf(fee - amountDuffs + 1))
-        return SdkFeeEstimate(fee, amountDuffs - fee, amountDuffs)
+        val total = minOf(amountDuffs, spendableDuffs)
+        if (total <= reserveDuffs) throw InsufficientMoneyException(Coin.valueOf(reserveDuffs - total + 1))
+        return SdkFeeEstimate(reserveDuffs, total - reserveDuffs, total)
     }
-    val total = Math.addExact(amountDuffs, fee)
+    val total = Math.addExact(amountDuffs, reserveDuffs)
     if (total > spendableDuffs) throw InsufficientMoneyException(Coin.valueOf(total - spendableDuffs))
-    return SdkFeeEstimate(fee, amountDuffs, total)
+    return SdkFeeEstimate(reserveDuffs, amountDuffs, total)
 }
 
 /** The pure routing decision — see [CutoverSendRoute]. */
@@ -949,7 +955,12 @@ class SendCoinsTaskRunner @Inject constructor(
         emptyWallet: Boolean
     ): WalletSendPaymentService.TransactionDetails =
         if (sdkL1SendService.attemptsSendsViaSdk()) {
-            sdkEstimateNetworkFee(amount, emptyWallet, walletData.observeMaxOutputBalance().first())
+            sdkEstimateNetworkFee(
+                amount,
+                emptyWallet,
+                spendable = walletData.observeMaxOutputBalance().first(),
+                reserve = sdkSendFeeReserve()
+            )
         } else {
             dashjEstimateNetworkFee(address, amount, emptyWallet)
         }
@@ -991,13 +1002,21 @@ class SendCoinsTaskRunner @Inject constructor(
         return WalletSendPaymentService.TransactionDetails(txFee?.toPlainString() ?: "", amountToSend, totalAmount)
     }
 
+    /**
+     * The fee reserve of a payment the SDK sends: what the send screen's dry run and the
+     * neutral fee estimate hold back from the balance and show as the fee
+     * ([SdkL1SendService.sendFeeReserveDuffs]).
+     */
+    suspend fun sdkSendFeeReserve(): Coin = Coin.valueOf(sdkL1SendService.sendFeeReserveDuffs())
+
     /** [sdkFeeEstimate] as the neutral estimate's result. */
     private fun sdkEstimateNetworkFee(
         amount: Coin,
         emptyWallet: Boolean,
-        spendable: Coin
+        spendable: Coin,
+        reserve: Coin
     ): WalletSendPaymentService.TransactionDetails {
-        val estimate = sdkFeeEstimate(amount.value, emptyWallet, spendable.value)
+        val estimate = sdkFeeEstimate(amount.value, emptyWallet, spendable.value, reserve.value)
         return WalletSendPaymentService.TransactionDetails(
             Coin.valueOf(estimate.feeDuffs).toPlainString(),
             Coin.valueOf(estimate.amountToSendDuffs),
