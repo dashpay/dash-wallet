@@ -373,6 +373,13 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
 
         viewModel.balance.observe(viewLifecycleOwner) { balance ->
             updateBalanceLabel(balance, viewModel.usdExchangeRate.value)
+            // The ceiling follows the balance and the fee reserve read with it, which arrives
+            // after the first limits were set from a restored balance.
+            if (viewModel.usdExchangeRate.value != null) {
+                enterAmountViewModel.setMaxAmount(
+                    min(viewModel.maxCardPurchaseDash, viewModel.balanceWithDiscount)
+                )
+            }
         }
     }
 

@@ -1283,14 +1283,12 @@ class SendCoinsViewModel @Inject constructor(
 
                 if (isSendAll) {
                     // A send-all spends every coin into one output, so its fee is
-                    // known from the coin count; the capped reserve of a fixed
-                    // payment would understate it for a wallet of many coins.
-                    val sendAllFee = sendCoinsTaskRunner.sdkSendAllFee()
-                    if (!maxOutput.isGreaterThan(sendAllFee)) {
-                        // The whole balance does not cover the fee of sending it:
-                        // nothing would arrive, and the preview would be negative.
-                        throw InsufficientMoneyException(sendAllFee.subtract(maxOutput).add(Coin.SATOSHI))
-                    }
+                    // estimated from the coin count; the capped reserve of a fixed
+                    // payment would understate it for a wallet of many coins. Null:
+                    // the balance does not cover the fee of sending even one coin,
+                    // so nothing would arrive.
+                    val sendAllFee = sendCoinsTaskRunner.sdkSendAllFee(maxOutput)
+                        ?: throw InsufficientMoneyException(Coin.SATOSHI)
                     // Flag the UNSIGNED dry-run request as emptyWallet so both the
                     // confirm dialog (gross/delivered split) and the real send
                     // (which carries this decision — see signAndSendPayment) route
@@ -1302,7 +1300,7 @@ class SendCoinsViewModel @Inject constructor(
                     publishDryRun(
                         generation,
                         outcome(
-                            // feeEstimate: the drain's fee for the coins counted now
+                            // feeEstimate: an estimate of the drain's fee; the engine charges the real one
                             DryRunResult(
                                 amount,
                                 sendRequest,

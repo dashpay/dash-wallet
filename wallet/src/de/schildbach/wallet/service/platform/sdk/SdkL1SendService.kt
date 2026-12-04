@@ -370,8 +370,7 @@ internal fun sendAllFloorDuffs(
  * bounded by transaction size: ~148 vbytes per input, plus the deposit's own
  * outputs — vault (~34) + the OP_RETURN carrying [memoSizeBytes] + change
  * (~34) + overhead — priced at [L1_FEE_RATE_DUFFS_PER_KB] and doubled as a
- * safety margin. [spendableUtxoCount] is the count of the POOLED coins the
- * deposit funds from ([SdkL1SendSource.pooledSpendableUtxoCount]). Unlike the shielded
+ * safety margin. Unlike the shielded
  * formula's flat 300-byte allowance this can size the data carrier exactly,
  * because a Maya quote always knows its memo length.
  *
@@ -1560,21 +1559,34 @@ class SdkL1SendService internal constructor(
     /**
      * The fee reserve to hold back from a fixed payment before the engine has built it, and to
      * show as its fee: the smaller of the flat reserve ([SEND_ALL_FEE_RESERVE_DUFFS]) and the
-     * fee of spending every pooled UTXO the SDK's database lists ([sendAllFeeReserveDuffs]).
-     * The second keeps a wallet of a few coins from holding back far more than any payment of
-     * its can cost; the first keeps a wallet of many small coins from holding back the cost of
-     * spending them all. The flat reserve when the wallet is not bound or the count cannot be
-     * read. Reads only; throws nothing but a cancellation.
+     * fee of spending every UTXO the SDK's database lists ([sendAllFeeReserveDuffs]). The second
+     * keeps a wallet of a few coins from holding back far more than any payment of its can
+     * cost; the first keeps a wallet of many small coins from holding back the cost of spending
+     * them all. The count can be too high (see [sendAllFeePreviewDuffs]), which only moves this
+     * toward the flat reserve. The flat reserve when the wallet is not bound or the count
+     * cannot be read. Reads only; throws nothing but a cancellation.
      */
     suspend fun sendFeeReserveDuffs(): Long =
         minOf(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(pooledUtxoCountOrNull()))
 
     /**
-     * The fee of a send-all of the wallet as the SDK's database lists it now ([sendAllFeeDuffs]):
-     * what a Max preview shows. Not capped, since a send-all spends every coin. Reads only;
-     * throws nothing but a cancellation.
+     * The fee a Max preview shows for a send-all of [spendableDuffs], or null when no send-all
+     * of it can deliver anything.
+     *
+     * An ESTIMATE, never a gate. It is [sendAllFeeDuffs] for the coins the SDK's database lists,
+     * not capped, since a send-all spends every coin. That count can only be too high: the
+     * database does not attribute a coin to its account (`txos.accountId` is NULL on Android),
+     * so it includes coins the pooled send-all cannot spend, CoinJoin and watch-only contact
+     * outputs among them. The preview then understates what arrives; the engine charges the
+     * real fee. When the estimate is not below the balance it cannot be right, and the fee of
+     * the smallest send-all, one coin, is shown instead. Only a balance that does not cover
+     * even that is refused: no coin set can deliver from it.
      */
-    suspend fun sendAllFeePreviewDuffs(): Long = sendAllFeeDuffs(pooledUtxoCountOrNull())
+    suspend fun sendAllFeePreviewDuffs(spendableDuffs: Long): Long? {
+        val oneCoin = sendAllFeeDuffs(1)
+        if (spendableDuffs <= oneCoin) return null
+        return sendAllFeeDuffs(pooledUtxoCountOrNull()).takeIf { it < spendableDuffs } ?: oneCoin
+    }
 
     /**
      * [probeSendGate] without the first-scan relaxation: the scan must be at the chain tip now,
@@ -2219,9 +2231,7 @@ class SdkL1SendService internal constructor(
             "wallet has app-locked outputs (CrowdNode); a max swap deposit would spend them"
         }
         val spendable = source.spendableBalanceDuffs(walletIdHex)
-        // The coins the deposit can spend: the pooled set its build funds from, which leaves
-        // CoinJoin out, as [spendable] does. The wallet-wide count only when that is unavailable.
-        val utxoCount = source.pooledSpendableUtxoCount(walletIdHex) ?: spendableUtxoCount(walletIdHex)
+        val utxoCount = spendableUtxoCount(walletIdHex)
         val reserve = mayaMaxFeeReserveDuffs(utxoCount, memoSizeBytes)
         val max = (spendable - reserve).coerceAtLeast(0L)
         log.info(

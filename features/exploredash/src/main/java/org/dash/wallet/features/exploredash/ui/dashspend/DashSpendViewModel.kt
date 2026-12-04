@@ -214,8 +214,10 @@ class DashSpendViewModel @Inject constructor(
             _giftCardMerchant.value?.let { merchant ->
                 val d = merchant.savingsFraction
                 // The reserve comes off the balance before the discount is applied: the
-                // discounted payment and its fee both come out of the balance.
-                val payable = (balance.duffs - feeReserve.duffs).coerceAtLeast(0L)
+                // discounted payment and its fee both come out of the balance. Negative when
+                // the balance is below the reserve, and left so: the amount screen reads a
+                // zero ceiling as "no limit".
+                val payable = balance.duffs - feeReserve.duffs
                 Dash.valueOf((payable / (1.0 - d)).toLong())
             }
         }

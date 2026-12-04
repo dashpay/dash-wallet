@@ -548,7 +548,11 @@ class ShieldedTransferExecutor @Inject constructor(
                                 )
                                 null
                             }
+                            // The count includes coins an asset lock cannot spend (not yet
+                            // final), so its reserve can exceed the whole amount; the reserve
+                            // of an empty count, the minimum, is tried then.
                             val reserve = utxoCount?.let(::assetLockMaxFeeReserve)
+                                ?.takeIf { amount > it } ?: utxoCount?.let { assetLockMaxFeeReserve(0) }
                             val adjusted = reserve?.let { amount - it }
                             if (reserve != null && adjusted != null && adjusted.isPositive) {
                                 log.info(
