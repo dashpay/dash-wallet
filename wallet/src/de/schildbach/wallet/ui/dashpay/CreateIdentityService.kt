@@ -174,10 +174,7 @@ internal fun isDualPrimaryClobbered(primary: String?, secondary: String?): Boole
             }.getOrDefault(false)
         )
 
-/**
- * A creation failure that a plain retry would only repeat: the invite was already used, or the name
- * has to change. Its error notification offers no Retry and opens the app, where the tile routes it.
- */
+/** A missing domain document is not terminal: a retry rewinds it to the preorder. */
 internal fun isTerminalIdentityCreationError(creationStateErrorMessage: String?): Boolean =
     isInviteAlreadyUsedError(creationStateErrorMessage) || (
         needsNewName(creationStateErrorMessage) &&

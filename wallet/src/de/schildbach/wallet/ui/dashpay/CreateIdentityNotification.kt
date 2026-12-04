@@ -5,7 +5,6 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
-import android.os.Build
 import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
@@ -65,21 +64,17 @@ class CreateIdentityNotification(
                 val openApp = MainActivity.createIntent(service)
                 setContentIntent(PendingIntent.getActivity(service, 0, openApp, PendingIntent.FLAG_IMMUTABLE))
             } else {
-                val actionIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    val serviceRetryIntent = if (isInvite) {
-                        CreateIdentityService.createIntentForRetryFromInvite(service, true)
-                    } else {
-                        CreateIdentityService.createIntentForRetry(service, true)
-                    }
-                    PendingIntent.getForegroundService(service, 0, serviceRetryIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                val serviceRetryIntent = if (isInvite) {
+                    CreateIdentityService.createIntentForRetryFromInvite(service, true)
                 } else {
-                    val serviceRetryIntent = if (isInvite) {
-                        CreateIdentityService.createIntentForRetryFromInvite(service)
-                    } else {
-                        CreateIdentityService.createIntentForRetry(service)
-                    }
-                    PendingIntent.getService(service, 0, serviceRetryIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                    CreateIdentityService.createIntentForRetry(service, true)
                 }
+                val actionIntent = PendingIntent.getForegroundService(
+                    service,
+                    0,
+                    serviceRetryIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
                 addAction(R.drawable.ic_retry, service.getString(R.string.button_retry), actionIntent)
             }
             build()
