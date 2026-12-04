@@ -142,6 +142,9 @@ interface WalletData {
     fun observeMaxOutputBalance(): Flow<Coin> =
         observeBalance(Wallet.BalanceType.ESTIMATED, MaxOutputAmountCoinSelector())
 
+    /** What one payment can draw on; null while that is not known. Never the wallet-wide total. */
+    fun observePaymentSendableBalance(): Flow<Coin?> = observeMaxOutputBalance()
+
     fun canAffordIdentityCreation(): Boolean
 
     // Treat @withConfidence with care - it may produce a lot of events and affect performance.
