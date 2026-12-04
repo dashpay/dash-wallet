@@ -174,7 +174,10 @@ internal fun isDualPrimaryClobbered(primary: String?, secondary: String?): Boole
             }.getOrDefault(false)
         )
 
-/** A missing domain document is not terminal: a retry rewinds it to the preorder. */
+/**
+ * The invite was used or the name has to change, so a retry would only repeat the failure. A missing
+ * domain document is not terminal: a retry rewinds it to the preorder.
+ */
 internal fun isTerminalIdentityCreationError(creationStateErrorMessage: String?): Boolean =
     isInviteAlreadyUsedError(creationStateErrorMessage) || (
         needsNewName(creationStateErrorMessage) &&

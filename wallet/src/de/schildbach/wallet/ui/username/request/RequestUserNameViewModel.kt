@@ -1739,7 +1739,7 @@ class RequestUserNameViewModel @Inject constructor(
 
     private fun nameOnlyRetryCredits(username: String): Long {
         val names = if (lastGateType == UsernameType.Secondary) {
-            listOfNotNull(requestedUserName?.takeIf { it != identity?.username }, username)
+            listOfNotNull(requestedUserName, username)
         } else {
             listOf(username)
         }

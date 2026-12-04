@@ -22,7 +22,7 @@ import de.schildbach.wallet.database.entity.IdentityCreationState
 
 /**
  * The name(s) a creation or a name-only retry requested for one identity. [verificationLink] is
- * written with a retry's start: null keeps the saved link, an empty one removes it.
+ * written with a retry's start: null keeps the saved link, an empty one clears it.
  */
 data class RequestedNameContext(
     val identityIdBase58: String,

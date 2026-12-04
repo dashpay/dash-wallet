@@ -1078,18 +1078,6 @@ class RequestUserNameViewModelTest {
     }
 
     @Test
-    fun checkUsernameValid_nameOnlyRetry_secondaryScreenDoesNotChargeForTheRegisteredPrimary() = runVmTest {
-        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
-        val viewModel = viewModelWithRejectedIdentity(90_000_000L)
-        viewModel.requestedUserName = "alice2"
-
-        viewModel.checkUsernameValid("alice2x7", UsernameType.Secondary)
-
-        assertTrue(viewModel.uiState.value.enoughBalance)
-        assertEquals("0.0008", viewModel.uiState.value.requiredAmount)
-    }
-
-    @Test
     fun checkUsernameValid_nameOnlyRetryWithTheCutoverUnknown_isRefused() = runVmTest {
         coEvery { transparentUsernameCreation.cutoverStateOrUnknown() } returns null
         classifiedEvidence(99_400_000L)

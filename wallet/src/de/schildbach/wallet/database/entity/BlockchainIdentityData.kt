@@ -198,7 +198,10 @@ class BlockchainIdentityData(
     }
 }
 
-/** Keeps an unregistered invite's repeat: see [de.schildbach.wallet.ui.dashpay.isDualPrimaryClobbered]. */
+/**
+ * Drops a stored secondary that repeats the primary, left by older builds' dashj reload. An unregistered
+ * invite keeps it: see [de.schildbach.wallet.ui.dashpay.isDualPrimaryClobbered].
+ */
 internal object DuplicateSecondaryUsernameMigration : DataMigration<Preferences> {
     override suspend fun shouldMigrate(currentData: Preferences): Boolean {
         val primary = currentData[BlockchainIdentityConfig.USERNAME] ?: return false
