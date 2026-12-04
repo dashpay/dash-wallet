@@ -23,6 +23,7 @@ import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.money.DashNetworks
 import org.dash.wallet.common.util.CredentialRedactor
+import org.dash.wallet.common.util.LogPrivacy
 import org.dash.wallet.features.exploredash.network.authenticator.TokenAuthenticator
 import org.dash.wallet.features.exploredash.network.interceptor.ErrorHandlingInterceptor
 import org.dash.wallet.features.exploredash.network.interceptor.HeadersInterceptor
@@ -87,9 +88,11 @@ class RemoteDataSource @Inject constructor(
             .also { client ->
                 authenticator?.let { client.authenticator(it) }
                 //                if (BuildConfig.DEBUG) { TODO
-                val logging = CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY) { message ->
-                    log.info(message)
-                }
+                // Card numbers, PINs and redeem links are logged in full only on a test network (rule 6.1).
+                val logging = CredentialRedactor.httpLoggingInterceptor(
+                    HttpLoggingInterceptor.Level.BODY,
+                    maskRedemptionValues = !LogPrivacy.fullDetail(walletData.networkId)
+                ) { message -> log.info(message) }
                 client.addInterceptor(logging)
                 //                }
             }

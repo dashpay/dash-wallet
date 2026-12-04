@@ -119,6 +119,50 @@ class CredentialRedactorTest {
     }
 
     @Test
+    fun inviteKey_pk_isMasked_encodedAndAsJson() {
+        assertEquals(
+            "af_dp=dashpay%3A%2F%2Finvite%3Fdu%3Dalice%26pk%3D$MASK%26islock%3Ddead",
+            redact("af_dp=dashpay%3A%2F%2Finvite%3Fdu%3Dalice%26pk%3DcP5WIf9Key%26islock%3Ddead")
+        )
+        assertEquals("{\"pk\":\"$MASK\"}", redact("{\"pk\":\"cP5WIf9Key\"}"))
+    }
+
+    @Test
+    fun zenLedgerSignupLink_isMasked() {
+        assertEquals(
+            "{\"signup_url\":\"$MASK\",\"aggcode\":\"$MASK\"}",
+            redact("{\"signup_url\":\"https://app.zenledger.io/signup?agg=a1\",\"aggcode\":\"a1\"}")
+        )
+    }
+
+    @Test
+    fun giftCardValues_areMaskedByDefault_andKeptOnlyWhenAskedTo() {
+        val ctx = "{\"id\":\"g1\",\"number\":\"6006-1234\",\"pin\":\"4321\",\"redeemUrl\":\"https://r.example/x\"}"
+        assertEquals(
+            "{\"id\":\"g1\",\"number\":\"$MASK\",\"pin\":\"$MASK\",\"redeemUrl\":\"$MASK\"}",
+            redact(ctx)
+        )
+        val piggy = "{\"claimCode\":\"C1\",\"claimPin\":\"P1\",\"claimLink\":\"https://c.example\",\"barcodelink\":\"b\"}"
+        assertEquals(
+            "{\"claimCode\":\"$MASK\",\"claimPin\":\"$MASK\",\"claimLink\":\"$MASK\",\"barcodelink\":\"$MASK\"}",
+            redact(piggy)
+        )
+        // A test network's live log keeps them, but never a credential.
+        assertEquals(
+            "{\"number\":\"6006-1234\",\"accessToken\":\"$MASK\"}",
+            CredentialRedactor.redact("{\"number\":\"6006-1234\",\"accessToken\":\"a1\"}", maskRedemptionValues = false)
+        )
+    }
+
+    @Test
+    fun lineRedactor_masksASplitGiftCardValue() {
+        val redactor = CredentialRedactor.LineRedactor()
+        redactor.redact("  \"pin\":\n")
+
+        assertEquals("    \"$MASK\"\n", redactor.redact("    \"4321\"\n"))
+    }
+
+    @Test
     fun credentialHeaders_areMasked() {
         assertEquals("Authorization: $MASK", redact("Authorization: Bearer abc.def"))
         assertEquals("OTP-Token: $MASK", redact("OTP-Token: 123456"))
@@ -181,6 +225,37 @@ class CredentialRedactorTest {
             assertFalse("$it reached the log:\n$text", text.contains(it))
         }
         assertTrue(text, text.contains("/refresh-token"))
+    }
+
+    @Test
+    fun httpLoggingInterceptor_onATestNetwork_keepsGiftCardValues_butNotCredentials() {
+        val logged = mutableListOf<String>()
+        val client = OkHttpClient.Builder()
+            .addInterceptor(
+                CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY, maskRedemptionValues = false) {
+                    logged += it
+                }
+            )
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        "{\"number\":\"6006-1234\",\"pin\":\"4321\",\"accessToken\":\"a1\"}"
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }
+            .build()
+
+        client.newCall(Request.Builder().url("https://staging.example.test/gift-cards/g1").build())
+            .execute().use { it.body?.string() }
+
+        val text = logged.joinToString("\n")
+        assertTrue(text, text.contains("6006-1234") && text.contains("4321"))
+        assertFalse(text, text.contains("\"a1\""))
     }
 
     @Test

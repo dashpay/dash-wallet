@@ -45,6 +45,7 @@ import org.dash.wallet.common.services.getTransactionMetadata
 import org.dash.wallet.common.services.observeTransactionMetadata
 import org.dash.wallet.common.services.updateGiftCardBarcode
 import org.dash.wallet.common.util.*
+import org.dash.wallet.common.util.LogPrivacy
 import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.Barcode
@@ -89,6 +90,10 @@ class GiftCardDetailsViewModel @Inject constructor(
     private val walletData: WalletDataProvider,
     private val ctxSpendConfig: CTXSpendConfig
 ) : ViewModel() {
+    /** Card numbers and barcode URLs may be logged in full only on a test network (rule 6.1). */
+    private val logFullDetail: Boolean
+        get() = LogPrivacy.fullDetail(walletData.networkId)
+
     companion object {
         private val log = LoggerFactory.getLogger(GiftCardDetailsViewModel::class.java)
     }
@@ -238,7 +243,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                             GiftCardStatus.FULFILLED -> {
                                 if (!giftCard.cardNumber.isNullOrEmpty()) {
                                     updateGiftCard(0, giftCard.cardNumber, giftCard.cardPin)
-                                    log.info("CTXSpend: saving barcode for: ${giftCard.barcodeUrl}")
+                                    val barcodeForLog = LogPrivacy.url(giftCard.barcodeUrl, logFullDetail)
+                                    log.info("CTXSpend: saving barcode for: {}", barcodeForLog)
                                     saveBarcode(giftCard.cardNumber, 0)
                                     val startPurchaseTime =
                                         ctxSpendConfig.get(CTXSpendConfig.PREFS_LAST_PURCHASE_START) ?: -1
@@ -477,7 +483,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                                     }
                                     if (!giftCard.cardNumber.isNullOrEmpty()) {
                                         updateGiftCard(cardIndex, giftCard.cardNumber, giftCard.cardPin)
-                                        log.info("PiggyCards: saving barcode for: ${giftCard.barcodeUrl}")
+                                        val barcodeForLog = LogPrivacy.url(giftCard.barcodeUrl, logFullDetail)
+                                        log.info("PiggyCards: saving barcode for: {}", barcodeForLog)
                                         giftCard.barcodeUrl?.let {
                                             if (!saveBarcodeUrl(it, cardIndex)) {
                                                 saveBarcode(giftCard.cardNumber, BarcodeFormat.CODE_128, cardIndex)
@@ -609,7 +616,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 )
             }.join()
         } catch (ex: Exception) {
-            log.error("Failed to save barcode for $giftCardNumber", ex)
+            log.error("Failed to save barcode for {}", LogPrivacy.value(giftCardNumber, logFullDetail), ex)
         }
     }
 
@@ -624,7 +631,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 )
             }.join()
         } catch (ex: Exception) {
-            log.error("Failed to save barcode for $giftCardNumber", ex)
+            log.error("Failed to save barcode for {}", LogPrivacy.value(giftCardNumber, logFullDetail), ex)
         }
     }
 
@@ -674,11 +681,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                 }.join()
                 true
             } else {
-                log.error("ScanBarcode returned null: $barcodeUrl")
+                log.error("ScanBarcode returned null: {}", LogPrivacy.url(barcodeUrl, logFullDetail))
                 false
             }
         } catch (ex: Exception) {
-            log.error("Failed to resize and decode barcode: $barcodeUrl", ex)
+            log.error("Failed to resize and decode barcode: {}", LogPrivacy.url(barcodeUrl, logFullDetail), ex)
             false
         }
     }

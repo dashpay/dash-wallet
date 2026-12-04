@@ -23,12 +23,15 @@ import okhttp3.logging.HttpLoggingInterceptor
  * Masks service credentials in text bound for a log: access and refresh
  * tokens, passwords, one-time codes, OAuth authorization codes, client secrets
  * and API keys, in JSON bodies, form bodies and query strings, HTTP headers
- * and `Bearer` values.
+ * and `Bearer` values. It also masks gift card redemption values (card number,
+ * PIN, claim code and links), which may be logged in full only on a test
+ * network (rule 6.1, [LogPrivacy]).
  *
  * Logs leave the device in support reports, so no service credential may be
  * written to one. Every HTTP client that logs traffic does so through
  * [httpLoggingInterceptor], and the report redacts the files it attaches as a
- * second line of defence for logs written before this existed.
+ * second line of defence for logs written before this existed. The report
+ * masks redemption values on every network.
  */
 object CredentialRedactor {
     const val MASK = "██"
@@ -40,11 +43,24 @@ object CredentialRedactor {
      * as a status, is not a string value and stays readable. `deletehash` is
      * Imgur's credential for deleting the uploaded avatar. `osk` and `pk` are
      * the keys an invite link carries to spend its funds (shielded and L1).
+     * ZenLedger's signup link and `aggcode` import the user's addresses into
+     * whoever opens them.
      */
     private val SECRET_KEYS = listOf(
         "access_token", "accessToken", "refresh_token", "refreshToken", "id_token", "idToken", "token",
         "client_secret", "clientSecret", "password", "generatedPassword", "otp", "code", "api_key", "apiKey",
-        "x-api-key", "authorization", "deletehash", "osk", "pk"
+        "x-api-key", "authorization", "deletehash", "osk", "pk", "signup_url", "signupUrl", "aggcode"
+    )
+
+    /**
+     * JSON keys whose string value redeems a gift card: CTX's `number`, `pin`,
+     * `barcodeUrl` and `redeemUrl`, PiggyCards' `claimCode`, `claimPin`,
+     * `claimLink` and `barcodelink`. JSON only: as `key=` these names are too
+     * common in ordinary log lines.
+     */
+    private val REDEMPTION_KEYS = listOf(
+        "number", "pin", "barcodeUrl", "barcodelink", "redeemUrl", "redeemUrlChallenge",
+        "claimCode", "claimPin", "claimLink"
     )
 
     /** Headers that carry a credential. [HttpLoggingInterceptor.redactHeader] takes each of them. */
@@ -54,10 +70,12 @@ object CredentialRedactor {
 
     private fun alternation(names: List<String>) = names.joinToString("|") { Regex.escape(it) }
 
-    private val jsonValue = Regex(
-        "\"(${alternation(SECRET_KEYS)})\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"",
+    private fun jsonValue(keys: List<String>) = Regex(
+        "\"(${alternation(keys)})\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"",
         RegexOption.IGNORE_CASE
     )
+    private val jsonValue = jsonValue(SECRET_KEYS)
+    private val redemptionJsonValue = jsonValue(REDEMPTION_KEYS)
     private val formValue = Regex(
         "(?<![A-Za-z0-9_-])(${alternation(SECRET_KEYS)})=[^&\\s\"']+",
         RegexOption.IGNORE_CASE
@@ -80,22 +98,32 @@ object CredentialRedactor {
     private val bearerValue = Regex("\\bBearer\\s+[A-Za-z0-9._~+/=-]+", RegexOption.IGNORE_CASE)
 
     /** A credential's JSON key ending a line, its value on the next. */
-    private val danglingJsonKey = Regex("\"(${alternation(SECRET_KEYS)})\"\\s*:\\s*$", RegexOption.IGNORE_CASE)
+    private val danglingJsonKey =
+        Regex("\"(${alternation(SECRET_KEYS + REDEMPTION_KEYS)})\"\\s*:\\s*$", RegexOption.IGNORE_CASE)
     private val firstJsonString = Regex("\"(?:[^\"\\\\]|\\\\.)*\"")
 
     /** Cheap first pass: most log lines name none of these and skip the patterns. */
     private val mayContainSecret = Regex(
-        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash|imgur|osk|pk=",
+        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash|imgur|osk|pk|signup|aggcode|" +
+            "number|pin|claim|barcode|redeem",
         RegexOption.IGNORE_CASE
     )
 
-    /** Returns [text] with every credential value replaced by [MASK]. */
+    /**
+     * Returns [text] with every credential value replaced by [MASK], and every
+     * gift card redemption value too unless [maskRedemptionValues] is false
+     * (a live log on a test network, see [LogPrivacy.fullDetail]).
+     */
     @JvmStatic
-    fun redact(text: String): String {
+    @JvmOverloads
+    fun redact(text: String, maskRedemptionValues: Boolean = true): String {
         if (!mayContainSecret.containsMatchIn(text)) {
             return text
         }
         var result = jsonValue.replace(text) { "\"${it.groupValues[1]}\":\"$MASK\"" }
+        if (maskRedemptionValues) {
+            result = redemptionJsonValue.replace(result) { "\"${it.groupValues[1]}\":\"$MASK\"" }
+        }
         result = headerValue.replace(result) { "${it.groupValues[1]}: $MASK" }
         result = formValue.replace(result) { "${it.groupValues[1]}=$MASK" }
         result = encodedFormValue.replace(result) { "${it.groupValues[1]}%3D$MASK" }
@@ -131,15 +159,17 @@ object CredentialRedactor {
     /**
      * An [HttpLoggingInterceptor] at [level] that masks the credential headers
      * and passes every line through [redact] before [sink] sees it. The only
-     * way an HTTP client in this app may log its traffic.
+     * way an HTTP client in this app may log its traffic. Pass
+     * [maskRedemptionValues] false only on a test network ([LogPrivacy.fullDetail]).
      */
     @JvmStatic
     @JvmOverloads
     fun httpLoggingInterceptor(
         level: HttpLoggingInterceptor.Level,
+        maskRedemptionValues: Boolean = true,
         sink: HttpLoggingInterceptor.Logger = HttpLoggingInterceptor.Logger.DEFAULT
     ): HttpLoggingInterceptor =
-        HttpLoggingInterceptor { message -> sink.log(redact(message)) }.apply {
+        HttpLoggingInterceptor { message -> sink.log(redact(message, maskRedemptionValues)) }.apply {
             this.level = level
             SECRET_HEADERS.forEach { redactHeader(it) }
         }
