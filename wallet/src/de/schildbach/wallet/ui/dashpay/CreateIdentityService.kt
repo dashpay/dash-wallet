@@ -41,6 +41,8 @@ import de.schildbach.wallet.service.platform.work.contestedNameListsCanMatch
 import de.schildbach.wallet.service.platform.work.isOwnContestedCandidate
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.INVITE_ALREADY_USED_MESSAGE
+import de.schildbach.wallet.ui.isInviteAlreadyUsedError
+import de.schildbach.wallet.ui.main.needsNewName
 import de.schildbach.wallet.ui.dashpay.UserAlert.Companion.INVITATION_NOTIFICATION_ICON
 import de.schildbach.wallet.ui.dashpay.UserAlert.Companion.INVITATION_NOTIFICATION_TEXT
 import de.schildbach.wallet.ui.dashpay.work.GetUsernameVotingResultOperation
@@ -170,6 +172,16 @@ internal fun isDualPrimaryClobbered(primary: String?, secondary: String?): Boole
             runCatching {
                 Names.normalizeString(primary) == Names.normalizeString(secondary)
             }.getOrDefault(false)
+        )
+
+/**
+ * A creation failure that a plain retry would only repeat: the invite was already used, or the name
+ * has to change. Its error notification offers no Retry and opens the app, where the tile routes it.
+ */
+internal fun isTerminalIdentityCreationError(creationStateErrorMessage: String?): Boolean =
+    isInviteAlreadyUsedError(creationStateErrorMessage) || (
+        needsNewName(creationStateErrorMessage) &&
+            creationStateErrorMessage?.contains("missing domain document for") != true
         )
 
 /**
@@ -422,15 +434,18 @@ class CreateIdentityService : LifecycleService() {
 
         GlobalScope.launch {
             var isInvite = false
+            var errorMessage = exception.message
             if (this@CreateIdentityService::blockchainIdentityData.isInitialized) {
                 log.error("[${blockchainIdentityData.creationState}(error)]", exception)
                 identityRepository.updateIdentityCreationState(blockchainIdentityData, blockchainIdentityData.creationState, exception)
+                errorMessage = blockchainIdentityData.creationStateErrorMessage
                 if (this@CreateIdentityService::blockchainIdentity.isInitialized) {
                     identityRepository.updateBlockchainIdentityData(blockchainIdentityData, blockchainIdentity)
                 }
                 isInvite = blockchainIdentityData.usingInvite
             }
-            createIdentityNotification.displayErrorAndStopService(isInvite)
+            val terminal = isTerminalIdentityCreationError(errorMessage)
+            createIdentityNotification.displayErrorAndStopService(isInvite, terminal)
         }
         workInProgress = false
     }
