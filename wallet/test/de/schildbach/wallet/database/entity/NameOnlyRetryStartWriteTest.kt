@@ -83,6 +83,18 @@ class NameOnlyRetryStartWriteTest {
     }
 
     @Test
+    fun `a replaced name drops its preorder salt and an unchanged one keeps it`() {
+        val prefs = lostVoteRecord()
+        prefs[BlockchainIdentityConfig.PREORDER_SALT] = "0102"
+        prefs[BlockchainIdentityConfig.PREORDER_SALT_SECONDARY] = "0304"
+
+        BlockchainIdentityConfig.writeNameOnlyRetryStart(prefs, RequestedNameContext(identityId, "alice3", "alice2instant"))
+
+        assertNull(prefs[BlockchainIdentityConfig.PREORDER_SALT])
+        assertEquals("0304", prefs[BlockchainIdentityConfig.PREORDER_SALT_SECONDARY])
+    }
+
+    @Test
     fun `with no requested secondary the registered one stays`() {
         val prefs = lostVoteRecord()
 

@@ -648,8 +648,8 @@ class RequestUserNameViewModel @Inject constructor(
     private val _contestedFees = MutableStateFlow(ContestedUsernameFees.LEGACY)
     val contestedFees: StateFlow<ContestedUsernameFees> get() = _contestedFees
 
-    private val _identityBalance = MutableStateFlow(0L)
     private val _cutoverCommitted = MutableStateFlow<Boolean?>(null)
+    private val _identityBalance = MutableStateFlow(0L)
     val identityBalance: StateFlow<Long>
         get() = _identityBalance
 
@@ -1000,8 +1000,11 @@ class RequestUserNameViewModel @Inject constructor(
      */
     fun refreshContestedFees() {
         viewModelScope.launch {
-            _contestedFees.value = ContestedUsernameFees.current(dashSdkService)
             _cutoverCommitted.value = transparentUsernameCreation.cutoverStateOrUnknown()
+            recomputeBalanceGate()
+        }
+        viewModelScope.launch {
+            _contestedFees.value = ContestedUsernameFees.current(dashSdkService)
             recomputeBalanceGate()
         }
     }
@@ -1178,18 +1181,10 @@ class RequestUserNameViewModel @Inject constructor(
         // master's reuse rule (#1567): an identity whose name lost its vote or was locked, or
         // that is registered but whose name step failed, keeps the identity and only registers
         // the new name
-        val lockedOrLost = identity?.let {
-            it.usernameRequested == UsernameRequestStatus.LOCKED ||
-                it.usernameRequested == UsernameRequestStatus.LOST_VOTE
-        } ?: false
-        val rejectedAfterRegistration = identity?.let {
-            it.creationStateErrorMessage != null && it.creationState >= IdentityCreationState.IDENTITY_REGISTERED
-        } ?: false
+        val reusesIdentity = identity?.reusesIdentity() == true
         // after the cutover also a failed name-only retry, whatever state the record shows: only
         // an identity that exists on chain is ever given that error
-        val nameOnlyRetryFailed = identity?.let {
-            SdkTransparentUsernameCreation.isNameOnlyRetryError(it.creationStateErrorMessage)
-        } ?: false
+        val nameOnlyRetryFailed = SdkTransparentUsernameCreation.isNameOnlyRetryError(identity?.creationStateErrorMessage)
         // Post-cutover the dashj L1 engine is HELD (0 UTXOs), so the
         // dashj asset-lock funding CreateIdentityService drives fails
         // InsufficientMoneyException — the funds live in the SDK. Route
@@ -1217,7 +1212,7 @@ class RequestUserNameViewModel @Inject constructor(
         val cutover: Boolean? = if (
             !isUsingInvite() &&
             (
-                lockedOrLost || rejectedAfterRegistration || nameOnlyRetryFailed ||
+                reusesIdentity || nameOnlyRetryFailed ||
                     submitSource != UsernamePaymentSource.SHIELDED_BALANCE
                 )
         ) {
@@ -1230,7 +1225,7 @@ class RequestUserNameViewModel @Inject constructor(
             _uiState.update { it.copy(usernameSubmittedError = true) }
             return
         }
-        val reuseTransaction = lockedOrLost || rejectedAfterRegistration || (nameOnlyRetryFailed && cutover)
+        val reuseTransaction = reusesIdentity || (nameOnlyRetryFailed && cutover)
         if (reuseTransaction && !isUsingInvite() && cutover) {
             // After the cutover a reuse submission is a name-only retry or nothing: the legacy
             // path below resets the record and can fund a new identity. A record with no
@@ -1254,7 +1249,7 @@ class RequestUserNameViewModel @Inject constructor(
             // The retry is already running, so a failed config write must not hide that.
             if (accepted) {
                 try {
-                    withContext(Dispatchers.IO) { updateConfig(submission) }
+                    withContext(Dispatchers.IO) { updateConfig(submission, writeLink = false) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -1410,12 +1405,12 @@ class RequestUserNameViewModel @Inject constructor(
         _requestedUserNameLink.value = null
     }
 
-    private suspend fun updateConfig(submission: UsernameSubmission) {
+    private suspend fun updateConfig(submission: UsernameSubmission, writeLink: Boolean = true) {
         submission.username?.let { name ->
             identityConfig.set(USERNAME, name)
         }
-        submission.link.let { link ->
-            identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, link ?: "")
+        if (writeLink) {
+            identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, submission.link ?: "")
         }
     }
 
@@ -1726,22 +1721,25 @@ class RequestUserNameViewModel @Inject constructor(
     fun effectivePaymentSourceFor(contestable: Boolean): UsernamePaymentSource =
         effectivePaymentSource(contestable)
 
+    private fun BlockchainIdentityData.reusesIdentity(): Boolean =
+        usernameRequested == UsernameRequestStatus.LOCKED ||
+            usernameRequested == UsernameRequestStatus.LOST_VOTE ||
+            (creationStateErrorMessage != null && creationState >= IdentityCreationState.IDENTITY_REGISTERED)
+
     private fun retriesNameOnly(): Boolean? {
         val identity = identity ?: return false
         if (isUsingInvite() || identity.userId == null) return false
-        val lockedOrLost = identity.usernameRequested == UsernameRequestStatus.LOCKED ||
-            identity.usernameRequested == UsernameRequestStatus.LOST_VOTE
-        val rejectedAfterRegistration = identity.creationStateErrorMessage != null &&
-            identity.creationState >= IdentityCreationState.IDENTITY_REGISTERED
-        val needsNewName = lockedOrLost || rejectedAfterRegistration ||
-            SdkTransparentUsernameCreation.isNameOnlyRetryError(identity.creationStateErrorMessage)
-        if (!needsNewName) return false
+        if (!identity.reusesIdentity() &&
+            !SdkTransparentUsernameCreation.isNameOnlyRetryError(identity.creationStateErrorMessage)
+        ) {
+            return false
+        }
         return _cutoverCommitted.value
     }
 
     private fun nameOnlyRetryCredits(username: String): Long {
         val names = if (lastGateType == UsernameType.Secondary) {
-            listOfNotNull(requestedUserName, username)
+            listOfNotNull(requestedUserName?.takeIf { it != identity?.username }, username)
         } else {
             listOf(username)
         }

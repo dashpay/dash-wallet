@@ -198,12 +198,7 @@ class BlockchainIdentityData(
     }
 }
 
-/**
- * Drops a stored secondary username that repeats the primary, with its status and salt: older builds
- * saved dashj's reload of a one-name identity, which put the only name in both slots. An invite record
- * whose primary is not registered yet keeps it: there a repeat is the lost-primary record the invite
- * flow repairs ([de.schildbach.wallet.ui.dashpay.isDualPrimaryClobbered]).
- */
+/** Keeps an unregistered invite's repeat: see [de.schildbach.wallet.ui.dashpay.isDualPrimaryClobbered]. */
 internal object DuplicateSecondaryUsernameMigration : DataMigration<Preferences> {
     override suspend fun shouldMigrate(currentData: Preferences): Boolean {
         val primary = currentData[BlockchainIdentityConfig.USERNAME] ?: return false
@@ -329,9 +324,13 @@ open class BlockchainIdentityConfig @Inject constructor(
             putRequestedNames(prefs, request)
             request.verificationLink?.let { prefs[REQUESTED_USERNAME_LINK] = it }
             prefs[IDENTITY_ID] = request.identityIdBase58
+            if (prefs[USERNAME] != request.username) prefs.remove(PREORDER_SALT)
             prefs[USERNAME] = request.username
             // a secondary only when one is requested: a registered secondary stays
-            request.secondaryUsername?.let { prefs[USERNAME_SECONDARY] = it }
+            request.secondaryUsername?.let {
+                if (prefs[USERNAME_SECONDARY] != it) prefs.remove(PREORDER_SALT_SECONDARY)
+                prefs[USERNAME_SECONDARY] = it
+            }
             prefs[RESTORING] = false
             // the lost or locked status belonged to the old name
             prefs.remove(USERNAME_REQUESTED)

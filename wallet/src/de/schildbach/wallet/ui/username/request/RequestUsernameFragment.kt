@@ -673,6 +673,7 @@ open class RequestUsernameFragment : Fragment(R.layout.fragment_request_username
                     R.string.verify
                 )
             ).show(requireActivity()) {
+                if (it == null) return@show
                 setUsernameInViewModel(binding.usernameInput.text.toString())
                 if (it == true) {
                     // Use primary directions for both types - verify fragment will handle both
@@ -683,7 +684,7 @@ open class RequestUsernameFragment : Fragment(R.layout.fragment_request_username
                         )
                     )
                 } else {
-                    if (it == false && usernameType == UsernameType.Primary) {
+                    if (usernameType == UsernameType.Primary) {
                         requestUserNameViewModel.skipVerification()
                     }
                     lifecycleScope.launch {

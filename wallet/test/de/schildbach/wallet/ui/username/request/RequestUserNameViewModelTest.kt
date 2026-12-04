@@ -555,6 +555,7 @@ class RequestUserNameViewModelTest {
 
         awaitReal("the error state") { viewModel.uiState.value.usernameSubmittedError }
         coVerify(exactly = 0) { identityConfig.set(BlockchainIdentityConfig.USERNAME, any()) }
+        coVerify(exactly = 0) { identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, any()) }
         verify(exactly = 0) { walletApplication.startService(any()) }
     }
 
@@ -1066,7 +1067,7 @@ class RequestUserNameViewModelTest {
     fun checkUsernameValid_nameOnlyRetry_secondaryScreenNeedsCreditsForBothNames() = runVmTest {
         coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
         val viewModel = viewModelWithRejectedIdentity(120_000_000L)
-        viewModel.requestedUserName = "alice2"
+        viewModel.requestedUserName = "alice5"
 
         viewModel.checkUsernameValid("alice2x7", UsernameType.Primary)
         assertTrue(viewModel.uiState.value.enoughBalance)
@@ -1074,6 +1075,18 @@ class RequestUserNameViewModelTest {
         viewModel.checkUsernameValid("alice2x7", UsernameType.Secondary)
         assertFalse(viewModel.uiState.value.enoughBalance)
         assertEquals("0.0016", viewModel.uiState.value.requiredAmount)
+    }
+
+    @Test
+    fun checkUsernameValid_nameOnlyRetry_secondaryScreenDoesNotChargeForTheRegisteredPrimary() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        val viewModel = viewModelWithRejectedIdentity(90_000_000L)
+        viewModel.requestedUserName = "alice2"
+
+        viewModel.checkUsernameValid("alice2x7", UsernameType.Secondary)
+
+        assertTrue(viewModel.uiState.value.enoughBalance)
+        assertEquals("0.0008", viewModel.uiState.value.requiredAmount)
     }
 
     @Test

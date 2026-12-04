@@ -1107,6 +1107,30 @@ class SdkTransparentUsernameCreationTest {
 
     // ── a name-only retry the process lost ───────────────────────────────
 
+    @Test
+    fun `a name-only retry records its verification link in the write that starts it`() = runTest {
+        val source = source(lockAfterFailure = null)
+        coEvery { source.registerDpnsName(walletIdHex, identityId, "alice3") } returns "alice3.dash"
+        val journal = de.schildbach.wallet.service.platform.InMemoryRequestedNameJournal()
+        val started = mutableListOf<de.schildbach.wallet.service.platform.RequestedNameContext>()
+        val recording = object : de.schildbach.wallet.service.platform.RequestedNameJournal by journal {
+            override suspend fun beginNameOnlyRetry(request: de.schildbach.wallet.service.platform.RequestedNameContext) {
+                started += request
+                journal.beginNameOnlyRetry(request)
+            }
+        }
+        val appScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+        try {
+            assertTrue(
+                instance(source, recording, RetryRun(), appScope)
+                    .retryNameForExistingIdentity(identityIdBase58, "alice3", null, "https://x.com/alice3")
+            )
+            assertEquals(listOf("https://x.com/alice3"), started.map { it.verificationLink })
+        } finally {
+            appScope.cancel()
+        }
+    }
+
     /** One process's instance, sharing [journal] (the durable store) with the others. */
     private fun TestScope.instance(
         source: TransparentUsernameSource,
