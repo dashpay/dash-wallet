@@ -1050,6 +1050,44 @@ class RequestUserNameViewModelTest {
         assertTrue(viewModel.uiState.value.enoughBalance)
     }
 
+    @Test
+    fun checkUsernameValid_nameOnlyRetry_contestedNameAlsoNeedsTheNameFees() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        val contestedNameCredits = ContestedUsernameFees.LEGACY.contestedName.value * 1000
+        val viewModel = viewModelWithRejectedIdentity(contestedNameCredits + 50_000_000L)
+
+        viewModel.checkUsernameValid("alice", UsernameType.Primary)
+
+        assertTrue(viewModel.uiState.value.usernameContestable)
+        assertFalse(viewModel.uiState.value.enoughBalance)
+    }
+
+    @Test
+    fun checkUsernameValid_nameOnlyRetry_secondaryScreenNeedsCreditsForBothNames() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        val viewModel = viewModelWithRejectedIdentity(120_000_000L)
+        viewModel.requestedUserName = "alice2"
+
+        viewModel.checkUsernameValid("alice2x7", UsernameType.Primary)
+        assertTrue(viewModel.uiState.value.enoughBalance)
+
+        viewModel.checkUsernameValid("alice2x7", UsernameType.Secondary)
+        assertFalse(viewModel.uiState.value.enoughBalance)
+        assertEquals("0.0016", viewModel.uiState.value.requiredAmount)
+    }
+
+    @Test
+    fun checkUsernameValid_nameOnlyRetryWithTheCutoverUnknown_isRefused() = runVmTest {
+        coEvery { transparentUsernameCreation.cutoverStateOrUnknown() } returns null
+        classifiedEvidence(99_400_000L)
+        walletBalanceFlow.value = org.bitcoinj.core.Coin.valueOf(99_400_000L)
+        val viewModel = viewModelWithRejectedIdentity(500_000_000L)
+
+        viewModel.checkUsernameValid("alice2", UsernameType.Primary)
+
+        assertFalse(viewModel.uiState.value.enoughBalance)
+    }
+
     private suspend fun viewModelWithL1Invite(valueDuffs: Long): RequestUserNameViewModel {
         val key = ECKey()
         val output = mockk<TransactionOutput> {
