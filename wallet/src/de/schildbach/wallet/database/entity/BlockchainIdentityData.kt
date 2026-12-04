@@ -19,6 +19,7 @@ package de.schildbach.wallet.database.entity
 
 import android.content.Context
 import android.net.Uri
+import androidx.datastore.core.DataMigration
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -197,6 +198,36 @@ class BlockchainIdentityData(
     }
 }
 
+/**
+ * Drops a stored secondary username that repeats the primary, with its status and salt: older builds
+ * saved dashj's reload of a one-name identity, which put the only name in both slots. An invite record
+ * whose primary is not registered yet keeps it: there a repeat is the lost-primary record the invite
+ * flow repairs ([de.schildbach.wallet.ui.dashpay.isDualPrimaryClobbered]).
+ */
+internal object DuplicateSecondaryUsernameMigration : DataMigration<Preferences> {
+    override suspend fun shouldMigrate(currentData: Preferences): Boolean {
+        val primary = currentData[BlockchainIdentityConfig.USERNAME] ?: return false
+        val secondary = currentData[BlockchainIdentityConfig.USERNAME_SECONDARY] ?: return false
+        val repeated = secondary == primary ||
+            runCatching { Names.normalizeString(secondary) == Names.normalizeString(primary) }.getOrDefault(false)
+        if (!repeated) return false
+        if (currentData[BlockchainIdentityConfig.USING_INVITE] != true) return true
+        val state = IdentityCreationState.entries.firstOrNull {
+            it.name == currentData[BlockchainIdentityConfig.CREATION_STATE]
+        }
+        return state != null && state >= IdentityCreationState.USERNAME_REGISTERED
+    }
+
+    override suspend fun migrate(currentData: Preferences): Preferences =
+        currentData.toMutablePreferences().apply {
+            remove(BlockchainIdentityConfig.USERNAME_SECONDARY)
+            remove(BlockchainIdentityConfig.USERNAME_SECONDARY_REGISTRATION_STATUS)
+            remove(BlockchainIdentityConfig.PREORDER_SALT_SECONDARY)
+        }.toPreferences()
+
+    override suspend fun cleanUp() = Unit
+}
+
 /** The fields a name-only retry changes when it replaces the name or records its error. */
 data class IdentityRecordKey(
     val userId: String?,
@@ -219,7 +250,7 @@ open class BlockchainIdentityConfig @Inject constructor(
     context,
     PREFERENCES_NAME,
     walletDataProvider,
-    migrations = listOf()
+    migrations = listOf(DuplicateSecondaryUsernameMigration)
 ), RequestedNameJournal, VerifyLinkObligationStore {
     companion object {
         const val PREFERENCES_NAME = "platform-identity"

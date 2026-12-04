@@ -29,8 +29,11 @@ import org.bitcoinj.params.TestNet3Params
 import org.bitcoinj.wallet.WalletEx
 import org.bitcoinj.wallet.authentication.AuthenticationGroupExtension
 import org.dashj.platform.dashpay.BlockchainIdentity
+import org.dashj.platform.dashpay.UsernameStatus
 import org.dashj.platform.sdk.platform.Platform
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -86,5 +89,16 @@ class IdentityHydrationTest {
 
         assertArrayEquals(salt, identity.saltForUsername("alice", false))
         assertArrayEquals(secondarySalt, identity.saltForUsername("alice2", false))
+    }
+
+    @Test
+    fun `a one-name identity reloads without a secondary`() {
+        val record = record(IdentityCreationState.DONE).apply { usernameStatus = UsernameStatus.CONFIRMED }
+
+        val identity = hydrate(record)
+
+        assertEquals("alice", identity.primaryUsername)
+        assertNull(identity.secondaryUsername)
+        assertEquals(UsernameStatus.CONFIRMED, identity.usernameStatuses["alice"]?.usernameStatus)
     }
 }

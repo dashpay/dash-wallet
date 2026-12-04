@@ -410,14 +410,15 @@ class IdentityRepositoryImpl @Inject constructor(
         // Syncing complete
         log.info("loading identity ${blockchainIdentityData.userId} == ${_blockchainIdentity?.uniqueIdStringOrNull()}: {}", watch)
         return blockchainIdentity.apply {
-            primaryUsername = blockchainIdentityData.username
-            secondaryUsername = blockchainIdentityData.usernameSecondary
             blockchainIdentityData.username?.let {
                 addUsername(it)
             }
             blockchainIdentityData.usernameSecondary?.let {
                 addUsername(it)
             }
+            // addUsername fills whichever slot is empty: a one-name record must not gain a secondary
+            primaryUsername = blockchainIdentityData.username
+            secondaryUsername = blockchainIdentityData.usernameSecondary
             blockchainIdentityData.username?.let { name ->
                 blockchainIdentityData.preorderSalt?.let { usernameSalts[name] = it }
             }
