@@ -383,7 +383,7 @@ public final class Constants {
     public static final Coin SHIELDED_USERNAME_FUND_MIN = Coin.parseCoin("0.035");
     public static final Coin SHIELDED_USERNAME_FUND_MIN_CONTESTED = Coin.parseCoin("0.26");
 
-    // 150,000,000
+    // 300,000,000 credits: identity creation plus one non-contested username
     public static final Coin DASH_PAY_INVITE_MIN = DASH_PAY_FEE.div(10);
 
     public static boolean IS_TESTNET_BUILD = Constants.NETWORK_PARAMETERS.getId().equals(NetworkParameters.ID_TESTNET);

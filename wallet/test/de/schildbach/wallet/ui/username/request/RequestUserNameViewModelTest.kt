@@ -68,6 +68,16 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import de.schildbach.wallet.data.CreditBalanceInfo
+import de.schildbach.wallet.data.InvitationLinkData
+import de.schildbach.wallet.ui.username.CreateUsernameArgs
+import org.bitcoinj.core.ECKey
+import org.bitcoinj.core.TransactionOutput
+import org.bitcoinj.evolution.AssetLockTransaction
+import org.bitcoinj.script.ScriptBuilder
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -204,7 +214,8 @@ class RequestUserNameViewModelTest {
 
     private fun viewModel(
         platformRepo: PlatformRepo = mockk<PlatformRepo>(relaxed = true),
-        transparentCreation: SdkTransparentUsernameCreation = transparentUsernameCreation
+        transparentCreation: SdkTransparentUsernameCreation = transparentUsernameCreation,
+        topUpRepository: TopUpRepository = mockk<TopUpRepository>(relaxed = true)
     ) = RequestUserNameViewModel(
         walletApplication = walletApplication,
         identityConfig = identityConfig,
@@ -212,7 +223,7 @@ class RequestUserNameViewModelTest {
         platformRepo = platformRepo,
         usernameRequestDao = mockk<UsernameRequestDao>(relaxed = true),
         analytics = mockk<AnalyticsService>(relaxed = true),
-        topUpRepository = mockk<TopUpRepository>(relaxed = true),
+        topUpRepository = topUpRepository,
         shieldedUsernameCreation = shieldedUsernameCreation,
         transparentUsernameCreation = transparentCreation,
         shieldedBalanceService = shieldedBalanceService,
@@ -990,6 +1001,102 @@ class RequestUserNameViewModelTest {
         viewModel.checkUsernameValid("alice2", de.schildbach.wallet.ui.username.UsernameType.Primary)
 
         assertFalse(viewModel.uiState.value.enoughBalance)
+    }
+
+    // ── small L1 invites and name-only retries ──────────────────────────────
+
+    @Test
+    fun checkUsernameValid_l1InviteAboveTheInviteMinimum_allowsANonContestedName() = runVmTest {
+        val viewModel = viewModelWithL1Invite(500_000L)
+
+        viewModel.checkUsernameValid("alice2", UsernameType.Primary)
+
+        val state = viewModel.uiState.value
+        assertTrue(state.enoughBalance)
+        assertEquals("0.003", state.requiredAmount)
+    }
+
+    @Test
+    fun checkUsernameValid_l1InviteBelowTheInviteMinimum_isRefused() = runVmTest {
+        val viewModel = viewModelWithL1Invite(200_000L)
+
+        viewModel.checkUsernameValid("alice2", UsernameType.Primary)
+
+        assertFalse(viewModel.uiState.value.enoughBalance)
+    }
+
+    @Test
+    fun checkUsernameValid_nameOnlyRetry_passesOnIdentityCreditsWithAnEmptyWallet() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        val viewModel = viewModelWithRejectedIdentity(90_000_000L)
+
+        viewModel.checkUsernameValid("alice2", UsernameType.Primary)
+
+        assertTrue(viewModel.uiState.value.enoughBalance)
+        assertFalse(viewModel.uiState.value.fundsSettling)
+    }
+
+    @Test
+    fun checkUsernameValid_nameOnlyRetry_doesNotCountTheWalletTowardsTheCredits() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        classifiedEvidence(99_400_000L)
+        walletBalanceFlow.value = org.bitcoinj.core.Coin.valueOf(99_400_000L)
+        val viewModel = viewModelWithRejectedIdentity(50_000_000L)
+
+        viewModel.checkUsernameValid("alice2", UsernameType.Primary)
+
+        assertFalse(viewModel.uiState.value.enoughBalance)
+        assertEquals("0.0008", viewModel.uiState.value.requiredAmount)
+    }
+
+    @Test
+    fun checkUsernameValid_beforeTheCutover_rejectedIdentityKeepsTheWalletRule() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns false
+        classifiedEvidence(99_400_000L)
+        walletBalanceFlow.value = org.bitcoinj.core.Coin.valueOf(99_400_000L)
+        val viewModel = viewModelWithRejectedIdentity(50_000_000L)
+
+        viewModel.checkUsernameValid("alice2", UsernameType.Primary)
+
+        assertTrue(viewModel.uiState.value.enoughBalance)
+    }
+
+    private suspend fun viewModelWithL1Invite(valueDuffs: Long): RequestUserNameViewModel {
+        val key = ECKey()
+        val output = mockk<TransactionOutput> {
+            every { scriptPubKey } returns ScriptBuilder.createP2PKHOutputScript(key)
+            every { value } returns org.bitcoinj.core.Coin.valueOf(valueDuffs)
+        }
+        val assetLock = mockk<AssetLockTransaction> {
+            every { assetLockPayload.creditOutputs } returns listOf(output)
+            every { assetLockPublicKey } returns key
+        }
+        val invite = mockk<InvitationLinkData> { every { isShielded } returns false }
+        val topUpRepository = mockk<TopUpRepository>(relaxed = true) {
+            coEvery { getAssetLockTransaction(invite) } returns assetLock
+        }
+        val viewModel = viewModel(topUpRepository = topUpRepository)
+        viewModel.setCreateUsernameArgs(CreateUsernameArgs(invite = invite))
+        withContext(Dispatchers.Default) {
+            withTimeout(5_000) { viewModel.inviteBalance.first { it.value == valueDuffs } }
+        }
+        return viewModel
+    }
+
+    private suspend fun viewModelWithRejectedIdentity(credits: Long): RequestUserNameViewModel {
+        val identityId = "6XqBkTZTUnDMcgGvKzs5NRotZbAMBjKhJ4bQzKzXcCwr"
+        val rejected = identity(IdentityCreationState.IDENTITY_REGISTERED, "DuplicatedDocumentException: taken")
+        every { identityConfig.observe(BlockchainIdentityConfig.IDENTITY_ID) } returns flowOf(identityId)
+        coEvery { identityConfig.load() } returns rejected
+        val platformRepo = mockk<PlatformRepo>(relaxed = true) {
+            coEvery { getIdentityBalance(any()) } returns CreditBalanceInfo(credits)
+        }
+        val viewModel = viewModel(platformRepo)
+        withContext(Dispatchers.Default) {
+            withTimeout(5_000) { viewModel.identityBalance.first { it == credits } }
+        }
+        viewModel.identity = rejected
+        return viewModel
     }
 
     // ── asset-lock funding preflight (the S22 settling-funds gate) ──────────
