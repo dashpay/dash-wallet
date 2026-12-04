@@ -2538,13 +2538,11 @@ class CoinJoinFundsMigrationService @Inject constructor(
         private val log = LoggerFactory.getLogger(CoinJoinFundsMigrationService::class.java)
 
         /**
-         * Fee headroom taken off the UI's shield ESTIMATE only. The SDK drains
-         * the whole account into the lock with no change, so nothing is left on
-         * `m/9'`. An asset lock is priced inside the engine at 1000 duffs/kB,
-         * so this covers about 67 inputs and does not follow
-         * [L1_FEE_RATE_DUFFS_PER_KB].
+         * Fee headroom taken off the UI's shield ESTIMATE only (same figure
+         * as [SEND_ALL_FEE_RESERVE_DUFFS]). The SDK drains the whole account
+         * into the lock with no change, so nothing is left on `m/9'`.
          */
-        const val L1_FEE_RESERVE_DUFFS = 10_000L
+        const val L1_FEE_RESERVE_DUFFS = SEND_ALL_FEE_RESERVE_DUFFS
 
         /** Keeps each persisted IS-lock lookup under SQLite's 999-variable cap. */
         private const val PERSISTED_LOCK_QUERY_CHUNK = 500

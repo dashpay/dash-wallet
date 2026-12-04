@@ -599,16 +599,17 @@ Rounding / conversion rules seen in code:
   `SendCoinsTaskRunner.kt:1167`, `:1187`); `MaxOutputAmountCoinSelector` estimates `DEFAULT_TX_FEE * size / 1000`
   (`payments/MaxOutputAmountCoinSelector.kt:41`); BIP70 preview hard-codes a 261-byte estimate
   (`ui/send/PaymentProtocolViewModel.kt:60`); static fee file loader `data/StaticFeeLoader.java`.
-- SDK path: the payments the app builds through the SDK's builder — plain send, send-all drain, deferred BIP70 /
-  Maya builds — pay `L1_FEE_RATE_DUFFS_PER_KB` = 100,000 duffs/kB (100 duffs/byte), set through
-  `CoreSendAllNative` because the SDK's public send calls take no rate. Transactions out of the CoinJoin account
-  stay at 2,000 duffs/kB (`COINJOIN_FEE_RATE_DUFFS_PER_KB`, which `CoinJoinConsolidationSnapshot.batchAmount`
-  budgets). Reserves sized from the payment rate (`SdkL1SendService.kt`): `SEND_ALL_FEE_RESERVE_DUFFS` (flat;
-  mirrored for other modules as `Constants.SEND_FEE_RESERVE`), `sendFeeReserveDuffs` (the send screen's gate and
-  fee preview and `sdkFeeEstimate` for the neutral estimate: the cost of spending every coin, capped at the flat
-  reserve), `sendAllFeeReserveDuffs`, `mayaMaxFeeReserveDuffs`. Asset locks are priced
-  inside Rust at 1,000 duffs/kB and keep their own reserves. The two engines' fee policies differ — the probe
-  `L1SendProbeService` exists to measure that.
+- SDK path: the SDK charges every Core transaction 100 duffs/byte since dashpay/platform#6499 (SDK
+  5.2.0-int02): payments, send-all, deferred BIP70 / Maya builds and asset locks. The app sets no rate on them.
+  Only transactions out of the CoinJoin account set one, 2,000 duffs/kB (`COINJOIN_FEE_RATE_DUFFS_PER_KB` in
+  `CoreSendAllNative`, which `CoinJoinConsolidationSnapshot.batchAmount` budgets). The app's copy of the rate,
+  `L1_FEE_RATE_DUFFS_PER_KB` (`SdkL1SendService.kt`), sizes the reserves and fee previews and is compared with
+  the SDK's `CoreTransactionBuilder.defaultFeeRateSatPerKb` at engine start: **when the SDK pin moves, check
+  it**. Sized from it: `SEND_ALL_FEE_RESERVE_DUFFS` (flat; mirrored as `Constants.SEND_FEE_RESERVE`),
+  `sendFeeReserveDuffs` (a fixed payment's gate and fee preview; also `SendPaymentService.sendFeeReserve` for
+  DashSpend), `sendAllFeeDuffs` (a Max preview), `sendAllFeeReserveDuffs`, `mayaMaxFeeReserveDuffs`,
+  `assetLockMaxFeeReserve`, `ASSET_LOCK_PREFLIGHT_FEE_HEADROOM_DUFFS`. The probe `L1SendProbeService` measures
+  the dashj-vs-SDK fee difference.
 - Send-all semantics (SDK): one output whose value the engine overwrites to `total − fee`; the passed amount is a
   **deliver-at-least floor**; shortfall triggers an adjust-down retry under the same lock (`CoreSendAllNative.java`
   KDoc). The drain cannot see dashj output locks, so the Kotlin caller must refuse it while any exist.

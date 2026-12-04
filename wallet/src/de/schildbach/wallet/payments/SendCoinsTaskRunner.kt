@@ -36,7 +36,6 @@ import de.schildbach.wallet_test.BuildConfig
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.util.AnrException
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.first
 import okhttp3.CacheControl
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -226,38 +225,6 @@ fun sdkSendNotAttemptedException(reason: String): IllegalStateException =
                 "dashj cannot broadcast while held"
         )
     }
-
-/** A fee estimate for a payment the SDK sends, in duffs. */
-data class SdkFeeEstimate(val feeDuffs: Long, val amountToSendDuffs: Long, val totalDuffs: Long)
-
-/**
- * The fee estimate for a payment the SDK will send, by the rule the send screen's post-cutover
- * dry run uses: the fee shown is [reserveDuffs]
- * ([de.schildbach.wallet.service.platform.sdk.SdkL1SendService.sendFeeReserveDuffs]), not the
- * usually smaller fee the engine charges once it has built the transaction, and a payment must
- * leave that reserve in [spendableDuffs]. A send-all spends what the SDK can fund — never more
- * than [spendableDuffs], whatever amount the caller's own balance figure gave — and delivers
- * it less the fee. Nothing is built, signed or reserved.
- *
- * @throws InsufficientMoneyException when the payment and the reserve exceed [spendableDuffs],
- *  or a send-all would deliver nothing — the failure the dashj dry run reports.
- */
-@Throws(InsufficientMoneyException::class)
-fun sdkFeeEstimate(
-    amountDuffs: Long,
-    emptyWallet: Boolean,
-    spendableDuffs: Long,
-    reserveDuffs: Long
-): SdkFeeEstimate {
-    if (emptyWallet) {
-        val total = minOf(amountDuffs, spendableDuffs)
-        if (total <= reserveDuffs) throw InsufficientMoneyException(Coin.valueOf(reserveDuffs - total + 1))
-        return SdkFeeEstimate(reserveDuffs, total - reserveDuffs, total)
-    }
-    val total = Math.addExact(amountDuffs, reserveDuffs)
-    if (total > spendableDuffs) throw InsufficientMoneyException(Coin.valueOf(total - spendableDuffs))
-    return SdkFeeEstimate(reserveDuffs, amountDuffs, total)
-}
 
 /** The pure routing decision — see [CutoverSendRoute]. */
 fun cutoverSendRoute(
@@ -931,7 +898,7 @@ class SendCoinsTaskRunner @Inject constructor(
      * Debug-probe-only; throws propagate to the probe's containment.
      */
     private suspend fun dashjDryRunFeeDuffs(address: String, amount: Dash, emptyWallet: Boolean): Long? {
-        val details = dashjEstimateNetworkFee(
+        val details = estimateNetworkFee(
             Address.fromString(walletData.networkParameters, address),
             amount.toCoin(),
             emptyWallet
@@ -950,23 +917,6 @@ class SendCoinsTaskRunner @Inject constructor(
     }
 
     override suspend fun estimateNetworkFee(
-        address: Address,
-        amount: Coin,
-        emptyWallet: Boolean
-    ): WalletSendPaymentService.TransactionDetails =
-        if (sdkL1SendService.attemptsSendsViaSdk()) {
-            sdkEstimateNetworkFee(
-                amount,
-                emptyWallet,
-                spendable = walletData.observeMaxOutputBalance().first(),
-                reserve = sdkSendFeeReserve()
-            )
-        } else {
-            dashjEstimateNetworkFee(address, amount, emptyWallet)
-        }
-
-    /** The dashj dry run: `completeTx` on the dashj wallet at dashj's fee rate. */
-    private suspend fun dashjEstimateNetworkFee(
         address: Address,
         amount: Coin,
         emptyWallet: Boolean
@@ -1003,28 +953,6 @@ class SendCoinsTaskRunner @Inject constructor(
     }
 
     /**
-     * The fee reserve of a payment the SDK sends: what the send screen's dry run and the
-     * neutral fee estimate hold back from the balance and show as the fee
-     * ([SdkL1SendService.sendFeeReserveDuffs]).
-     */
-    suspend fun sdkSendFeeReserve(): Coin = Coin.valueOf(sdkL1SendService.sendFeeReserveDuffs())
-
-    /** [sdkFeeEstimate] as the neutral estimate's result. */
-    private fun sdkEstimateNetworkFee(
-        amount: Coin,
-        emptyWallet: Boolean,
-        spendable: Coin,
-        reserve: Coin
-    ): WalletSendPaymentService.TransactionDetails {
-        val estimate = sdkFeeEstimate(amount.value, emptyWallet, spendable.value, reserve.value)
-        return WalletSendPaymentService.TransactionDetails(
-            Coin.valueOf(estimate.feeDuffs).toPlainString(),
-            Coin.valueOf(estimate.amountToSendDuffs),
-            Coin.valueOf(estimate.totalDuffs).toPlainString()
-        )
-    }
-
-    /**
      * Phase 5d: exposes the SDK cutover-commit state to the send UI's dry-run
      * via the already-injected [SdkL1SendService] — no direct SdkL1SendService
      * dependency needed in the ViewModel. Read-only, commits/broadcasts nothing.
@@ -1036,6 +964,26 @@ class SendCoinsTaskRunner @Inject constructor(
      * false and the dry-run keeps its unchanged dashj `completeTx` path.
      */
     suspend fun isCutoverCommitted(): Boolean = sdkL1SendService.cutoverCommitted()
+
+    /**
+     * The fee reserve of a fixed payment the SDK sends: what the send screen's dry run holds
+     * back from the balance and shows as the fee ([SdkL1SendService.sendFeeReserveDuffs]).
+     */
+    suspend fun sdkSendFeeReserve(): Coin = Coin.valueOf(sdkL1SendService.sendFeeReserveDuffs())
+
+    /**
+     * [sdkSendFeeReserve] for callers outside the wallet module, once the cutover is committed;
+     * before it dashj builds the payment, and the flat reserve stands.
+     */
+    override suspend fun sendFeeReserve(): Dash =
+        if (sdkL1SendService.cutoverCommitted()) {
+            Dash.valueOf(sdkL1SendService.sendFeeReserveDuffs())
+        } else {
+            org.dash.wallet.common.util.Constants.SEND_FEE_RESERVE
+        }
+
+    /** The fee of a send-all, for the dry run's Max preview ([SdkL1SendService.sendAllFeePreviewDuffs]). */
+    suspend fun sdkSendAllFee(): Coin = Coin.valueOf(sdkL1SendService.sendAllFeePreviewDuffs())
 
     /**
      * [isCutoverCommitted] as it changes: the current value, then each change;

@@ -435,42 +435,4 @@ class SdkSendNotAttemptedExceptionTest {
             assertFalse(message, message.contains("ROLLBACK_CUTOVER"))
         }
     }
-
-    // ── the fee estimate of a payment the SDK sends ─────────────────────
-
-    private val reserve = 22_600L
-
-    @Test
-    fun sdkFeeEstimate_showsTheReserve_andAddsItToAFixedPayment() {
-        val estimate = sdkFeeEstimate(50_000_000L, emptyWallet = false, spendableDuffs = 100_000_000L, reserve)
-        assertEquals(SdkFeeEstimate(reserve, 50_000_000L, 50_000_000L + reserve), estimate)
-        // Exactly affordable: the payment and the reserve are the whole balance.
-        assertEquals(
-            SdkFeeEstimate(reserve, 50_000_000L, 50_000_000L + reserve),
-            sdkFeeEstimate(50_000_000L, emptyWallet = false, spendableDuffs = 50_000_000L + reserve, reserve)
-        )
-    }
-
-    @Test
-    fun sdkFeeEstimate_refusesAPaymentThatDoesNotLeaveTheReserve() {
-        val refused = org.junit.Assert.assertThrows(org.bitcoinj.core.InsufficientMoneyException::class.java) {
-            sdkFeeEstimate(50_000_000L, emptyWallet = false, spendableDuffs = 50_000_000L + reserve - 1, reserve)
-        }
-        assertEquals(Coin.valueOf(1), refused.missing)
-    }
-
-    @Test
-    fun sdkFeeEstimate_aSendAllDeliversWhatTheSdkCanFund_lessTheFee() {
-        val estimate = sdkFeeEstimate(80_000_000L, emptyWallet = true, spendableDuffs = 80_000_000L, reserve)
-        assertEquals(SdkFeeEstimate(reserve, 80_000_000L - reserve, 80_000_000L), estimate)
-        // The caller's balance counts coins the SDK's pool does not hold: quoted from the pool.
-        assertEquals(
-            SdkFeeEstimate(reserve, 50_000_000L - reserve, 50_000_000L),
-            sdkFeeEstimate(100_000_000L, emptyWallet = true, spendableDuffs = 50_000_000L, reserve)
-        )
-        // Nothing would arrive.
-        org.junit.Assert.assertThrows(org.bitcoinj.core.InsufficientMoneyException::class.java) {
-            sdkFeeEstimate(reserve, emptyWallet = true, spendableDuffs = reserve, reserve)
-        }
-    }
 }

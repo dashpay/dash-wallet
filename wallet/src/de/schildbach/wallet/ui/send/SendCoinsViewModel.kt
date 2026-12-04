@@ -1281,12 +1281,16 @@ class SendCoinsViewModel @Inject constructor(
                     maxOutput.isPositive &&
                     amount == maxOutput
 
-                if (isSendAll && !maxOutput.isGreaterThan(feeReserve)) {
-                    // The whole balance does not cover the fee of sending it:
-                    // nothing would arrive, and the preview would be negative.
-                    throw InsufficientMoneyException(feeReserve.subtract(maxOutput).add(Coin.SATOSHI))
-                }
                 if (isSendAll) {
+                    // A send-all spends every coin into one output, so its fee is
+                    // known from the coin count; the capped reserve of a fixed
+                    // payment would understate it for a wallet of many coins.
+                    val sendAllFee = sendCoinsTaskRunner.sdkSendAllFee()
+                    if (!maxOutput.isGreaterThan(sendAllFee)) {
+                        // The whole balance does not cover the fee of sending it:
+                        // nothing would arrive, and the preview would be negative.
+                        throw InsufficientMoneyException(sendAllFee.subtract(maxOutput).add(Coin.SATOSHI))
+                    }
                     // Flag the UNSIGNED dry-run request as emptyWallet so both the
                     // confirm dialog (gross/delivered split) and the real send
                     // (which carries this decision — see signAndSendPayment) route
@@ -1298,12 +1302,12 @@ class SendCoinsViewModel @Inject constructor(
                     publishDryRun(
                         generation,
                         outcome(
-                            // feeEstimate: display-only floor; the drain pays the smaller real fee
+                            // feeEstimate: the drain's fee for the coins counted now
                             DryRunResult(
                                 amount,
                                 sendRequest,
                                 emptyWallet = true,
-                                feeEstimate = feeReserve,
+                                feeEstimate = sendAllFee,
                                 payee = resolved
                             ),
                             exception = null,

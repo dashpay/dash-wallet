@@ -1550,6 +1550,34 @@ class SdkL1SendServiceTest {
         assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendFeeReserveDuffs())
     }
 
+    @Test
+    fun sendAllFeePreview_isTheDrainsOwnFee_notCapped() = runBlocking {
+        val source = drainReadySource(spendable = 5_000_000L)
+        val service = service(source, enabled = false, cutoverState = "CUT_OVER")
+        // One coin, one output: 10 + 148 + 34 bytes. Below the two-output reserve of a payment,
+        // so a coin worth a little more than this can still be sent in full.
+        source.onPooledUtxoCount = { 1 }
+        assertEquals(19_200L, service.sendAllFeePreviewDuffs())
+        assertTrue(service.sendAllFeePreviewDuffs() < service.sendFeeReserveDuffs())
+        // 200 coins: far above the flat reserve, which would understate what the drain pays.
+        source.onPooledUtxoCount = { 200 }
+        assertEquals((10L + 200L * 148L + 34L) * 100L, service.sendAllFeePreviewDuffs())
+        assertTrue(service.sendAllFeePreviewDuffs() > SEND_ALL_FEE_RESERVE_DUFFS)
+        // Count unavailable: the flat reserve.
+        source.onPooledUtxoCount = { null }
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendAllFeePreviewDuffs())
+    }
+
+    @Test
+    fun maxMayaDeposit_sizesItsReserveFromThePooledCoins() = runBlocking {
+        // The deposit funds from the pooled set, so mixed coins it cannot spend must not grow
+        // the reserve: the pooled count wins over the wallet-wide one.
+        val source = mayaSource(spendable = 50_000_000L, feeDuffs = 500L)
+        source.onPooledUtxoCount = { 1 }
+        val quoted = service(source, utxoCount = { 1_000 }).maxMayaDepositDuffs()
+        assertEquals(50_000_000L - mayaMaxFeeReserveDuffs(1, SdkL1SendService.MAX_MAYA_MEMO_BYTES), quoted)
+    }
+
     // ── Step B fix round: the app-locked-output drain guard ──────────────
 
     @Test

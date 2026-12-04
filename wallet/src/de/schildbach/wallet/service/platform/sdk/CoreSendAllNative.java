@@ -16,17 +16,11 @@
  */
 package de.schildbach.wallet.service.platform.sdk;
 
-import java.util.List;
-
-import kotlin.Pair;
-
 import org.dashfoundation.dashsdk.Network;
 import org.dashfoundation.dashsdk.wallet.CoreTransactionBuilder;
 import org.dashfoundation.dashsdk.wallet.FinalizedCoreTransaction;
 import org.dashfoundation.dashsdk.wallet.ManagedCoreWallet;
 import org.dashfoundation.dashsdk.wallet.ManagedPlatformWallet;
-import org.dashfoundation.dashsdk.wallet.PlatformWalletManager;
-import org.dashfoundation.dashsdk.wallet.TeardownGate;
 
 /**
  * The SDK send-all (drain) bridge — Step B of the dashj kill-list, closing
@@ -114,35 +108,18 @@ import org.dashfoundation.dashsdk.wallet.TeardownGate;
 final class CoreSendAllNative {
 
     /**
-     * Fee rate of the payments this bridge builds, in duffs/kB: 100 duffs per
-     * byte, 100x the network's 1000 duffs/kB relay minimum. It applies to the
-     * plain send, the send-all drain and the deferred (BIP70 / Maya) build;
-     * transactions out of the CoinJoin account pay
-     * {@link #COINJOIN_FEE_RATE_DUFFS_PER_KB}.
-     *
-     * <p>The builder's default rate is that minimum exactly. A node whose
-     * mempool is full raises its own minimum above it and drops such a
-     * transaction without any signal the wallet can see (Dash Core sends no
-     * {@code reject}), so the send comes back "outcome unknown" and its inputs
-     * stay held. Mainnet was in that state on 2026-12-03.
-     *
-     * <p>The SDK's public send calls take no rate, so the plain send and the
-     * deferred (BIP70 / Maya) build go through this bridge too. Asset-lock
-     * transactions are priced inside the engine and are not affected.
-     *
-     * <p>The Kotlin side sizes every fee reserve and quote from this value
-     * ({@code L1_FEE_RATE_DUFFS_PER_KB} in SdkL1SendService.kt).
-     */
-    static final long FEE_RATE_DUFFS_PER_KB = 100_000L;
-
-    /**
      * Fee rate for transactions out of the CoinJoin account (the drain and the
-     * batched consolidation), in duffs/kB: twice the relay minimum, as before
-     * {@link #FEE_RATE_DUFFS_PER_KB} existed. These move the user's own mixed
-     * coins to the user's own address, many small inputs at a time; at the
-     * payment rate one input would cost about 14,800 duffs, some 15% of a
-     * 0.001 DASH denomination. The batch planner
+     * batched consolidation), in duffs/kB: twice the 1000 duffs/kB relay
+     * minimum. Everything else this bridge builds pays the SDK's own rate
+     * ({@code CoreTransactionBuilder.defaultFeeRateSatPerKb}, 100 duffs per
+     * byte since dashpay/platform#6499) by setting none.
+     *
+     * <p>These move the user's own mixed coins to the user's own address, many
+     * small inputs at a time: at the SDK's rate one input costs about 14,800
+     * duffs, some 15% of a 0.001 DASH denomination. The batch planner
      * ({@code CoinJoinConsolidationSnapshot.batchAmount}) budgets this rate.
+     * The cost is that such a transaction may get its InstantSend lock only
+     * once it is mined while masternodes ask more for one (Dash Core 24.0.5).
      *
      * <p>Why not the minimum itself: a drain can be very large (a field case:
      * ~80 inputs, ~12 kB), and at the minimum the signed size only has to come
@@ -153,16 +130,6 @@ final class CoreSendAllNative {
     static final long COINJOIN_FEE_RATE_DUFFS_PER_KB = 2_000L;
 
     private CoreSendAllNative() {}
-
-    /**
-     * The manager's teardown fence, which the SDK's own send calls run under:
-     * it keeps the manager from freeing the mnemonic resolver a native build is
-     * still using. The plain send and the deferred build replace SDK calls that
-     * held it, so they hold it too.
-     */
-    static TeardownGate teardownGate(PlatformWalletManager manager) {
-        return manager.getTeardownGate$sdk_release();
-    }
 
     static FinalizedCoreTransaction buildCoinJoinConsolidation(
             ManagedPlatformWallet wallet, Network network, String destination,
@@ -177,102 +144,6 @@ final class CoreSendAllNative {
             builder.setFeeRate$sdk_release(COINJOIN_FEE_RATE_DUFFS_PER_KB);
             return builder.finalizeAtomic$sdk_release(
                     wallet, CoreTransactionBuilder.AccountType.COIN_JOIN, 0, signer);
-        }
-    }
-
-    /**
-     * Build, sign and broadcast a payment of {@code amountDuffs} to
-     * {@code addressBase58} from the POOLED {@code ALL_SPENDABLE} funding set,
-     * change to BIP44: the same builder sequence as
-     * {@code ManagedPlatformWallet.sendToAddresses} ({@code new → addOutput →
-     * finalizeAtomic → broadcast}) plus the fee rate, which that call cannot
-     * set.
-     *
-     * <p>Same failure classification as {@link #buildSignBroadcastSendAll}:
-     * the Kotlin caller wraps this in {@code mapNativeErrors}.
-     *
-     * @return the broadcast txid as lowercase hex.
-     */
-    static String buildSignBroadcastPayment(
-            ManagedPlatformWallet wallet,
-            Network network,
-            String addressBase58,
-            long amountDuffs,
-            long coreSignerHandle
-    ) {
-        FinalizedCoreTransaction finalized = null;
-        CoreTransactionBuilder builder = new CoreTransactionBuilder(network);
-        try {
-            builder.addOutput$sdk_release(addressBase58, amountDuffs);
-            builder.setFeeRate$sdk_release(FEE_RATE_DUFFS_PER_KB);
-            finalized = builder.finalizeAtomic$sdk_release(
-                    wallet,
-                    CoreTransactionBuilder.AccountType.ALL_SPENDABLE,
-                    0,
-                    coreSignerHandle
-            );
-            try (ManagedCoreWallet core = wallet.coreWallet()) {
-                return core.broadcastTransaction(finalized);
-            }
-        } finally {
-            if (finalized != null) {
-                finalized.close();
-            }
-            builder.close();
-        }
-    }
-
-    /**
-     * Build and sign a payment WITHOUT broadcasting, reserving its inputs
-     * behind the returned object's token: the same builder sequence as
-     * {@code ManagedPlatformWallet.buildSignedPayment} over the POOLED
-     * {@code ALL_SPENDABLE} set, plus the fee rate, which that call cannot set.
-     *
-     * <p>{@code finalizeSignedPayment} consumes the builder and, in one native
-     * operation, selects, reserves, signs and registers the transaction. The
-     * caller owns the result: it must reach {@code broadcastSigned},
-     * {@code releaseReservation} or {@code close()}.
-     *
-     * @param recipients address and amount in duffs of each output, in order.
-     * @param opReturnData a zero-value OP_RETURN payload appended after the
-     *     recipients, or null (the MAYACHAIN memo).
-     * @param mayaShape keep the output order and send change to the first
-     *     input's address (the MAYACHAIN deposit shape).
-     */
-    static ManagedPlatformWallet.SignedCoreTransaction buildSignedPayment(
-            ManagedPlatformWallet wallet,
-            Network network,
-            List<Pair<String, Long>> recipients,
-            long coreSignerHandle,
-            byte[] opReturnData,
-            boolean mayaShape
-    ) {
-        if (recipients.isEmpty()) {
-            throw new IllegalArgumentException("recipients must not be empty");
-        }
-        for (Pair<String, Long> recipient : recipients) {
-            if (recipient.getSecond() <= 0) {
-                throw new IllegalArgumentException("every recipient amount must be positive");
-            }
-        }
-        try (CoreTransactionBuilder builder = new CoreTransactionBuilder(network)) {
-            for (Pair<String, Long> recipient : recipients) {
-                builder.addOutput$sdk_release(recipient.getFirst(), recipient.getSecond());
-            }
-            if (opReturnData != null) {
-                builder.addOpReturn$sdk_release(opReturnData);
-            }
-            if (mayaShape) {
-                builder.preserveOutputOrder$sdk_release();
-                builder.changeToFirstInput$sdk_release();
-            }
-            builder.setFeeRate$sdk_release(FEE_RATE_DUFFS_PER_KB);
-            return builder.finalizeSignedPayment$sdk_release(
-                    wallet,
-                    CoreTransactionBuilder.AccountType.ALL_SPENDABLE,
-                    0,
-                    coreSignerHandle
-            );
         }
     }
 
@@ -375,10 +246,10 @@ final class CoreSendAllNative {
         try {
             builder.addOutput$sdk_release(addressBase58, floorDuffs);
             builder.setSelectionStrategy$sdk_release(CoreTransactionBuilder.SelectionStrategy.ALL);
-            builder.setFeeRate$sdk_release(
-                    accountType == CoreTransactionBuilder.AccountType.COIN_JOIN
-                            ? COINJOIN_FEE_RATE_DUFFS_PER_KB
-                            : FEE_RATE_DUFFS_PER_KB);
+            // The pooled send-all pays the SDK's rate, as every payment does.
+            if (accountType == CoreTransactionBuilder.AccountType.COIN_JOIN) {
+                builder.setFeeRate$sdk_release(COINJOIN_FEE_RATE_DUFFS_PER_KB);
+            }
             // ONE indivisible native operation: select + reserve the inputs
             // under the wallet-manager lock, then sign via the resolver.
             finalized = builder.finalizeAtomic$sdk_release(

@@ -205,13 +205,17 @@ class DashSpendViewModel @Inject constructor(
     val balance: LiveData<Dash>
         get() = _balance
 
+    /** Fee headroom [balanceWithDiscount] takes off the balance ([SendPaymentService.sendFeeReserve]). */
+    @Volatile
+    private var feeReserve: Dash = Constants.SEND_FEE_RESERVE
+
     val balanceWithDiscount: Dash?
         get() = _balance.value?.let { balance ->
             _giftCardMerchant.value?.let { merchant ->
                 val d = merchant.savingsFraction
                 // The reserve comes off the balance before the discount is applied: the
                 // discounted payment and its fee both come out of the balance.
-                val payable = (balance.duffs - Constants.SEND_FEE_RESERVE.duffs).coerceAtLeast(0L)
+                val payable = (balance.duffs - feeReserve.duffs).coerceAtLeast(0L)
                 Dash.valueOf((payable / (1.0 - d)).toLong())
             }
         }
@@ -266,7 +270,18 @@ class DashSpendViewModel @Inject constructor(
         walletDataProvider
             .observeTotalDashBalance()
             .distinctUntilChanged()
-            .onEach(_balance::postValue)
+            .onEach { balance ->
+                // The reserve follows the coins the balance is made of. A failed read keeps the
+                // last one; the flat reserve until the first succeeds.
+                try {
+                    feeReserve = sendPaymentService.sendFeeReserve()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("could not read the send fee reserve; keeping {}", feeReserve, e)
+                }
+                _balance.postValue(balance)
+            }
             .launchIn(viewModelScope)
 
         // Save balance changes to SavedStateHandle
