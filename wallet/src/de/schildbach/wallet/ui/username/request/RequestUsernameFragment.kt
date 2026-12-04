@@ -683,12 +683,14 @@ open class RequestUsernameFragment : Fragment(R.layout.fragment_request_username
                         )
                     )
                 } else {
+                    requestUserNameViewModel.skipVerification()
                     lifecycleScope.launch {
                         checkViewConfirmDialog()
                     }
                 }
             }
         } else {
+            requestUserNameViewModel.skipVerification()
             lifecycleScope.launch {
                 setUsernameInViewModel(binding.usernameInput.text.toString())
                 checkViewConfirmDialog()

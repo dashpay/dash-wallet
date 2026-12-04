@@ -52,6 +52,7 @@ import de.schildbach.wallet.ui.username.UsernameType
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
@@ -428,6 +429,66 @@ class RequestUserNameViewModelTest {
         }
         verify(exactly = 0) { walletApplication.startService(any()) }
         verify(exactly = 0) { transparentUsernameCreation.submit(any(), any()) }
+    }
+
+    @Test
+    fun submit_nameOnlyRetryAfterVerifyThenSkip_clearsTheLinkBeforeTheRetry() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) } returns true
+        val viewModel = viewModel()
+        viewModel.requestedUserName = "alice3"
+        viewModel.identity = BlockchainIdentityData(
+            IdentityCreationState.VOTING,
+            null,
+            "alice2",
+            null,
+            "6XqBkTZTUnDMcgGvKzs5NRotZbAMBjKhJ4bQzKzXcCwr",
+            false,
+            usernameRequested = UsernameRequestStatus.LOST_VOTE
+        )
+        viewModel.setRequestedUserNameLink("https://x.com/alice2")
+        viewModel.skipVerification()
+
+        viewModel.submit()
+
+        coVerify(exactly = 1, timeout = 5_000) {
+            transparentUsernameCreation.retryNameForExistingIdentity(any(), "alice3", null)
+        }
+        coVerifyOrder {
+            identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, "")
+            transparentUsernameCreation.retryNameForExistingIdentity(any(), "alice3", null)
+        }
+        coVerify(exactly = 0) {
+            identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, "https://x.com/alice2")
+        }
+    }
+
+    @Test
+    fun submit_nameOnlyRetryWithAVerifiedLink_savesTheLinkBeforeTheRetry() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) } returns true
+        val viewModel = viewModel()
+        viewModel.requestedUserName = "alice3"
+        viewModel.identity = BlockchainIdentityData(
+            IdentityCreationState.VOTING,
+            null,
+            "alice2",
+            null,
+            "6XqBkTZTUnDMcgGvKzs5NRotZbAMBjKhJ4bQzKzXcCwr",
+            false,
+            usernameRequested = UsernameRequestStatus.LOST_VOTE
+        )
+        viewModel.setRequestedUserNameLink("https://x.com/alice3")
+
+        viewModel.submit()
+
+        coVerify(exactly = 1, timeout = 5_000) {
+            transparentUsernameCreation.retryNameForExistingIdentity(any(), "alice3", null)
+        }
+        coVerifyOrder {
+            identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, "https://x.com/alice3")
+            transparentUsernameCreation.retryNameForExistingIdentity(any(), "alice3", null)
+        }
     }
 
     @Test
