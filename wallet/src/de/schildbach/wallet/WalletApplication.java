@@ -106,6 +106,7 @@ import org.dash.wallet.integrations.coinbase.service.CoinBaseClientConstants;
 import ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy;
 import ch.qos.logback.core.util.FileSize;
 import de.schildbach.wallet.security.SecurityInitializer;
+import de.schildbach.wallet.service.InactivityReminderBalance;
 import de.schildbach.wallet.service.PeriodicAlarmTier;
 import de.schildbach.wallet.service.BlockchainStateDataProvider;
 import de.schildbach.wallet.service.TxDisplayCacheService;
@@ -1296,6 +1297,13 @@ public class WalletApplication extends MultiDexApplication
             if (!replaceInstalled && hasInstalledWallet()) {
                 log.warn("refusing to install a created or restored wallet: a saved wallet is already installed");
                 return WalletInstallResult.ALREADY_INSTALLED;
+            }
+            // A created or restored wallet: the stored last-known balance is the previous
+            // wallet's (a restore from the recovery screen keeps settings). Removed before the
+            // new wallet is published, so nothing reads it as this one's. Forgot-PIN recovery
+            // restores the same seed, so its stored balance stays.
+            if (!replaceInstalled) {
+                InactivityReminderBalance.forgetStoredBalance(walletUIConfig);
             }
             return setWallet(newWallet) ? WalletInstallResult.INSTALLED : WalletInstallResult.REFUSED;
         }

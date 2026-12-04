@@ -17,7 +17,6 @@
 
 package de.schildbach.wallet.service;
 
-import org.bitcoinj.core.Coin;
 import org.bitcoinj.utils.ContextPropagatingThreadFactory;
 import org.dash.wallet.common.money.MonetaryFormat;
 import org.bitcoinj.wallet.Wallet;
@@ -26,6 +25,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.dash.wallet.common.Configuration;
+import org.dash.wallet.common.data.WalletUIConfig;
 
 import dagger.hilt.android.AndroidEntryPoint;
 import de.schildbach.wallet.Constants;
@@ -77,6 +77,8 @@ public class BootstrapReceiver extends BroadcastReceiver {
     protected WalletData walletDataProvider;
     @Inject
     protected WalletApplication application;
+    @Inject
+    protected WalletUIConfig walletUIConfig;
 
     @Override
     public void onReceive(final Context context, final Intent intent) {
@@ -111,7 +113,7 @@ public class BootstrapReceiver extends BroadcastReceiver {
                     + "BOOT_COMPLETED. Syncing resumes when the app is opened.");
 
             // if the app hasn't been used for a while and contains coins, maybe show reminder
-            maybeShowInactivityNotification(application, config, walletDataProvider);
+            maybeShowInactivityNotification(application, config, walletDataProvider, walletUIConfig);
         } else if (ACTION_DISMISS.equals(action)) {
             dismissNotification(context);
         } else if (ACTION_DISMISS_FOREVER.equals(action)) {
@@ -127,7 +129,7 @@ public class BootstrapReceiver extends BroadcastReceiver {
      */
     @WorkerThread
     static void maybeShowInactivityNotification(final WalletApplication application,
-            final Configuration config, final WalletData walletDataProvider) {
+            final Configuration config, final WalletData walletDataProvider, final WalletUIConfig walletUIConfig) {
         if (!config.isTimeToRemindBalance())
             return;
 
@@ -137,16 +139,20 @@ public class BootstrapReceiver extends BroadcastReceiver {
             log.info("wallet does not exist, not showing inactivity warning");
             return;
         }
-        final Coin estimatedBalance = wallet.getBalance(Wallet.BalanceType.ESTIMATED_SPENDABLE);
-        if (!estimatedBalance.isPositive())
+        // The stored last-known balance, as on the home header: the dashj wallet's own
+        // balance is frozen after the cutover to the SDK.
+        final InactivityReminderBalance.Reminder reminder = InactivityReminderBalance.read(walletUIConfig);
+        if (reminder == null)
             return;
 
         log.info("detected balance, showing inactivity notification");
 
         final MonetaryFormat btcFormat = config.getFormat();
         final String title = application.getString(R.string.notification_inactivity_title);
-        final StringBuilder text = new StringBuilder(application.getString(R.string.notification_inactivity_message,
-                btcFormat.format(org.dash.wallet.common.money.Coin.valueOf(estimatedBalance.getValue()))));
+        final String text = reminder.getHideAmount()
+                ? application.getString(R.string.notification_inactivity_message_hidden)
+                : application.getString(R.string.notification_inactivity_message,
+                        btcFormat.format(org.dash.wallet.common.money.Coin.valueOf(reminder.getBalance().getValue())));
 
         final NotificationCompat.Builder notification = new NotificationCompat.Builder(application,
                 Constants.NOTIFICATION_CHANNEL_ID_TRANSACTIONS);

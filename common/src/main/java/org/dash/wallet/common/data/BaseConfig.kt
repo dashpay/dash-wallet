@@ -163,6 +163,13 @@ abstract class BaseConfig(
         return observePreservingErrors(key).first()
     }
 
+    /**
+     * Every key from one read of the store, for values that must agree with each other
+     * (a value and the setting that decides how it is shown): two [get]s can straddle a
+     * write or a wipe. An unreadable store THROWS, as in [getPreservingErrors].
+     */
+    open suspend fun snapshotPreservingErrors(): Preferences = context.dataStore.data.first()
+
     open suspend fun <T> set(key: Preferences.Key<T>, value: T) {
         context.dataStore.edit { preferences ->
             preferences[key] = value

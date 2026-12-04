@@ -106,7 +106,9 @@ class WalletBalanceObserver(
             org.bitcoinj.core.Context.propagate(Constants.CONTEXT)
 
             val totalBalance = wallet.getBalance(BalanceType.ESTIMATED)
-            walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, totalBalance.value)
+            // Not stored as the last-known balance: the SDK owns L1 from the first launch and
+            // writes it (CutoverUiDataService). A dashj estimate from the Tools sync diagnostic
+            // must not replace it.
             _totalBalance.emit(totalBalance)
             isSeeded = true
         }
