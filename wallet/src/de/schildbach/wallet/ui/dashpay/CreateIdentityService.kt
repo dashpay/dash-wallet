@@ -229,9 +229,11 @@ internal fun repairClaimedInviteRecordNames(
 ) {
     if (newPrimary != null && newPrimary != record.username) {
         record.username = newPrimary
+        record.preorderSalt = null
     }
     if (newSecondary != null && record.usernameSecondary == null) {
         record.usernameSecondary = newSecondary
+        record.preorderSaltSecondary = null
     }
 }
 
