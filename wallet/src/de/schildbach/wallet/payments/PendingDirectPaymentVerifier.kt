@@ -53,6 +53,7 @@ import org.dash.wallet.common.data.NetworkStatus
 import org.dash.wallet.common.services.BlockchainStateProvider
 import org.dash.wallet.common.services.PaymentRecoveryMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
+import org.dash.wallet.common.util.LogPrivacy
 import org.slf4j.LoggerFactory
 import java.net.URI
 import java.util.Collections
@@ -1247,7 +1248,11 @@ class PendingDirectPaymentVerifier @Inject constructor(
         }
 
     private suspend fun verify(tx: Transaction, payment: PendingDirectPayment, origin: Wallet): Transaction? {
-        log.info("watching the network for possibly-sent tx {} (submitted to {})", tx.txId, payment.paymentUrl)
+        log.info(
+            "watching the network for possibly-sent tx {} (submitted to {})",
+            tx.txId,
+            LogPrivacy.url(payment.paymentUrl, LogPrivacy.fullDetail(Constants.NETWORK_PARAMETERS.id))
+        )
         var current = payment
         var syncedSince = 0L
 

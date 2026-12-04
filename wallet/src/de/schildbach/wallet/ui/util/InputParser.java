@@ -106,11 +106,11 @@ public abstract class InputParser {
 
                     error(x, R.string.input_parser_io_error, x.getMessage());
                 } catch (final PaymentProtocolException.PkiVerificationException x) {
-                    log.info("got unverifiable payment request", x);
+                    log.info("got unverifiable payment request: {}", x.getClass().getSimpleName());
 
                     error(x, R.string.input_parser_unverifyable_paymentrequest, x.getMessage());
                 } catch (final PaymentProtocolException x) {
-                    log.info("got invalid payment request", x);
+                    log.info("got invalid payment request: {}", x.getClass().getSimpleName());
 
                     error(x, R.string.input_parser_invalid_paymentrequest, x.getMessage());
                 }
@@ -246,11 +246,11 @@ public abstract class InputParser {
                 try {
                     parseAndHandlePaymentRequest(input);
                 } catch (final PaymentProtocolException.PkiVerificationException x) {
-                    log.info("got unverifyable payment request", x);
+                    log.info("got unverifiable payment request: {}", x.getClass().getSimpleName());
 
                     error(x, R.string.input_parser_unverifyable_paymentrequest, x.getMessage());
                 } catch (final PaymentProtocolException x) {
-                    log.info("got invalid payment request", x);
+                    log.info("got invalid payment request: {}", x.getClass().getSimpleName());
 
                     error(x, R.string.input_parser_invalid_paymentrequest, x.getMessage());
                 }
@@ -288,11 +288,11 @@ public abstract class InputParser {
 
                     error(x, R.string.input_parser_io_error, x.getMessage());
                 } catch (final PaymentProtocolException.PkiVerificationException x) {
-                    log.info("got unverifyable payment request", x);
+                    log.info("got unverifiable payment request: {}", x.getClass().getSimpleName());
 
                     error(x, R.string.input_parser_unverifyable_paymentrequest, x.getMessage());
                 } catch (final PaymentProtocolException x) {
-                    log.info("got invalid payment request", x);
+                    log.info("got invalid payment request: {}", x.getClass().getSimpleName());
 
                     error(x, R.string.input_parser_invalid_paymentrequest, x.getMessage());
                 } finally {

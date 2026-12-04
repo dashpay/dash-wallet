@@ -37,6 +37,7 @@ import org.dash.wallet.common.payments.parsers.PaymentURI;
 import org.dash.wallet.common.payments.parsers.Scripts;
 import org.dash.wallet.common.util.Bluetooth;
 import org.dash.wallet.common.util.GenericUtils;
+import org.dash.wallet.common.util.LogPrivacy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -278,7 +279,7 @@ public final class PaymentIntent implements Parcelable {
         try {
             return BASE64URL.decode(encoded);
         } catch (final IllegalArgumentException x) {
-            log.info("cannot base64url-decode: " + encoded);
+            log.info("cannot base64url-decode payment request hash ({} chars)", encoded.length());
             return null;
         }
     }
@@ -462,14 +463,14 @@ public final class PaymentIntent implements Parcelable {
         }
         builder.append(hasOutputs() ? Arrays.toString(outputs) : "null");
         builder.append(',');
-        builder.append(paymentUrl);
+        // Payment URLs and merchant data are never printed in full here (rule 6.1).
+        builder.append(LogPrivacy.url(paymentUrl, false));
         if (payeeData != null) {
-            builder.append(",payeeData=");
-            builder.append(Constants.HEX.encode(payeeData));
+            builder.append(",payeeData=<").append(payeeData.length).append(" bytes>");
         }
         if (paymentRequestUrl != null) {
             builder.append(",paymentRequestUrl=");
-            builder.append(paymentRequestUrl);
+            builder.append(LogPrivacy.url(paymentRequestUrl, false));
         }
         if (paymentRequestHash != null) {
             builder.append(",paymentRequestHash=");

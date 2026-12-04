@@ -100,6 +100,7 @@ import org.dash.wallet.common.services.analytics.AnalyticsService;
 import org.dash.wallet.common.transactions.TransactionWrapperFactory;
 import de.schildbach.wallet.transactions.WalletTransactionFilter;
 import org.dash.wallet.common.transactions.TransactionWrapper;
+import org.dash.wallet.common.util.LogPrivacy;
 import org.dash.wallet.features.exploredash.ExploreSyncWorker;
 import org.dash.wallet.integrations.coinbase.service.CoinBaseClientConstants;
 
@@ -1089,8 +1090,9 @@ public class WalletApplication extends MultiDexApplication
             appsFlyerLib.init(BuildConfig.APPSFLYER_ID, null, this);
             appsFlyerLib.setAppInviteOneLink(BuildConfig.APPSFLYER_TEMPLATE_ID);
             // The SDK's own logging prints conversion data, deep links (and with
-            // them an invite's key) included, so it is on only in debug builds.
-            appsFlyerLib.setDebugLog(BuildConfig.DEBUG);
+            // them an invite's key) included, so it is on only in debug builds on a
+            // test network: prodDebug is mainnet, and logcat goes into support reports.
+            appsFlyerLib.setDebugLog(BuildConfig.DEBUG && LogPrivacy.fullDetail(Constants.NETWORK_PARAMETERS.getId()));
             String customerId = config.getUniqueId();
             appsFlyerLib.setCustomerUserId(customerId);
             appsFlyerLib.start(this);
