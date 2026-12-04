@@ -3966,9 +3966,7 @@ class CutoverUiDataService internal constructor(
      * cannot be read the result is null as well.
      */
     fun overlayPaymentSendableBalance(dashjBalance: Flow<Coin>): Flow<Coin?> =
-        combine(_sdkMaxSendable, paymentOwnership(), dashjBalance) { maxSendable, sdkOwnsFunds, dashj ->
-            maxSendable ?: if (sdkOwnsFunds == false) dashj else null
-        }
+        combine(_sdkMaxSendable, paymentOwnership(), dashjBalance, ::paymentSendable)
 
     /**
      * Whether the SDK owns the funds, for a payment check: null while the cutover state
@@ -5991,6 +5989,18 @@ class CutoverUiDataService internal constructor(
     }
 
     companion object {
+        /**
+         * The figure one payment may rely on. Unknown ownership (null) gives null whatever
+         * is cached, because a cached SDK figure may be stale too; the dashj balance is
+         * used only before the cutover.
+         */
+        internal fun paymentSendable(sdkMaxSendable: Coin?, sdkOwnsFunds: Boolean?, dashjBalance: Coin): Coin? =
+            when (sdkOwnsFunds) {
+                null -> null
+                true -> sdkMaxSendable
+                false -> sdkMaxSendable ?: dashjBalance
+            }
+
         /**
          * How long a LIVE receive-address read waits for the SDK wallet to bind
          * before giving up and letting the caller fail closed. Covers a normal
