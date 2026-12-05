@@ -634,9 +634,12 @@ Rounding / conversion rules seen in code:
 
 ### 4.4 Where the wallet object is touched and how threads are guarded
 
-- `WalletApplication.getWallet()` **may block**: it waits on `DeferredWalletLoad` (a background-start wallet parse
-  moved off the main thread to avoid bind-application ANRs; `util/DeferredWalletLoad.kt`). Readers on the main
+- `WalletApplication.getWallet()` **may block**: it waits on `DeferredWalletLoad` (every launch's wallet parse runs
+  off the main thread to avoid bind-application ANRs; `util/DeferredWalletLoad.kt`). Readers on the main
   thread run the completion inline; off-main readers wait unbounded for the parse, bounded for the completion.
+  `WalletLoadAware` screens (every app activity) never wait on the main thread: they check
+  `isLaunchWalletLoadInProgress()` first and wait in place without blocking
+  (`common/src/main/java/org/dash/wallet/common/LaunchWalletLoad.kt`).
   Writers (`setWallet`, `saveWallet`, wipe, `resetBlockchain`) use `awaitDeferredWalletLoadForMutation()`
   (`WalletApplication.java:740-768`, `1609-1612`).
 - `WalletApplication.observeWallet()` is a `MutableStateFlow<Wallet>` (`:1614-1620`).

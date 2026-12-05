@@ -23,6 +23,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -75,6 +77,8 @@ import org.dash.wallet.common.ui.components.Style
 import org.dash.wallet.common.util.getMainTask
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
+import org.dash.wallet.common.WalletLoadAware
+import org.dash.wallet.common.LaunchWalletLoadWait
 
 private const val REGULAR_FLOW_TUTORIAL_REQUEST_CODE = 0
 const val SET_PIN_REQUEST_CODE = 1
@@ -89,7 +93,7 @@ public enum class OnboardingPath {
 }
 
 @AndroidEntryPoint
-class OnboardingActivity : RestoreFromFileActivity() {
+class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
 
     companion object {
         private const val EXTRA_INVITE = "extra_invite"
@@ -153,6 +157,9 @@ class OnboardingActivity : RestoreFromFileActivity() {
     /** A safe-mode retry is loading the wallet off the main thread; drives the button's spinner. */
     private var safeModeRetryInProgress by mutableStateOf(false)
 
+    /** The launch's wallet load is still running: this screen waits for it in place. See [onCreate]. */
+    private val launchWalletLoadWait = LaunchWalletLoadWait()
+
     /** This screen's callback in the running safe-mode retry; removed in [onDestroy]. */
     private var safeModeRetryCallback: Consumer<Boolean>? = null
 
@@ -176,7 +183,34 @@ class OnboardingActivity : RestoreFromFileActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+        // THE LOADING SCREEN. The launch's wallet load is still running (a
+        // large wallet takes seconds to parse): this screen skipped the
+        // main-thread wait for it (WalletLoadAware). It shows only the splash
+        // and stays responsive: Back closes the app instead of queueing behind
+        // a blocked main thread, which was an input-dispatch ANR. Everything
+        // below reads the wallet, so it runs once the load has finished,
+        // either way, in the same screen created again with the state it was
+        // created with (LaunchWalletLoadWait). Decided before super.onCreate,
+        // which restores saved fragments that may read the wallet. The
+        // injected fields are not set yet here.
+        val waiting = launchWalletLoadWait.begin(application, savedInstanceState)
+        super.onCreate(if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState))
+        if (waiting) {
+            log.info("the wallet is still loading — showing the splash until it has loaded")
+            launchWalletLoadWait.hold(this, R.drawable.splash_background)
+            return
+        }
+        launchWalletLoadWait.restoreDeliveredIntent(this)
+        // Results that came back while this screen waited (a flow it started,
+        // after a process death), once this onCreate has routed: the next
+        // main-thread message.
+        Handler(Looper.getMainLooper()).post {
+            if (isFinishing || isDestroyed) return@post
+            @Suppress("DEPRECATION")
+            launchWalletLoadWait.redeliverResults { requestCode, resultCode, data ->
+                onActivityResult(requestCode, resultCode, data)
+            }
+        }
         if (pinRetryController.isLockedForever && !walletApplication.isWalletWipeRecoveryRequired) {
             val binding = ActivityOnboardingPermLockBinding.inflate(layoutInflater)
             setContentView(binding.root)
@@ -190,8 +224,13 @@ class OnboardingActivity : RestoreFromFileActivity() {
             return
         }
 
+        // Inflated here, attached (setContentView) only by a branch below that
+        // keeps this screen: a launch that routes on to the wallet finishes
+        // in this onCreate and must never show the Create / Recover page. A
+        // screen created again after waiting for the wallet load can keep its
+        // visible window, so a layout attached here could be drawn, and its
+        // buttons tapped, before MainActivity covers it.
         binding = ActivityOnboardingBinding.inflate(layoutInflater)
-        setContentView(binding.root)
         binding.slogan.setPadding(
             binding.slogan.paddingLeft,
             binding.slogan.paddingTop,
@@ -208,6 +247,7 @@ class OnboardingActivity : RestoreFromFileActivity() {
         // may still be on disk, the wallet object may still be in memory, and
         // both are on their way out. Show the reset and wait for it.
         if (walletApplication.isWipeInProgress) {
+            setContentView(binding.root)
             showWipeInProgressScreen()
             return
         }
@@ -220,6 +260,8 @@ class OnboardingActivity : RestoreFromFileActivity() {
         // file) and never touch `wallet!!`.
         var degraded = walletApplication.isWalletLoadDegraded ||
             (walletApplication.walletFileExists() && walletApplication.wallet == null)
+        // Both degraded branches below stay on this screen.
+        if (degraded) setContentView(binding.root)
 
         // NEVER TRAP THE USER. Safe mode is decided once per PROCESS, in
         // Application.onCreate; a warm start (home + re-open, activity
@@ -278,13 +320,6 @@ class OnboardingActivity : RestoreFromFileActivity() {
             }
         }
 
-        // Welcome Page View
-        binding.viewpager.adapter = WelcomePagerAdapter(this)
-        binding.pageIndicator.setViewPager2(binding.viewpager)
-
-
-        binding.viewpager.registerOnPageChangeCallback(onPageChanged)
-
         // during an upgrade, for some reason the previous screen is still in the recent app list
         // this will find it and close it
         if (intent.extras?.getBoolean(EXTRA_UPGRADE) == true) {
@@ -297,6 +332,18 @@ class OnboardingActivity : RestoreFromFileActivity() {
                 inviteHandlerViewModel.receiveInvite(it, true)
             }
         }
+
+        // Routed on to the wallet (startMainActivity finished this screen):
+        // there is no welcome page to show. The upgrade routes
+        // (AppUpgradeActivity, SetPinActivity) do not finish it and keep the
+        // page underneath, as before: it is what a cancelled upgrade returns to.
+        if (isFinishing) return
+        setContentView(binding.root)
+
+        // Welcome Page View
+        binding.viewpager.adapter = WelcomePagerAdapter(this)
+        binding.pageIndicator.setViewPager2(binding.viewpager)
+        binding.viewpager.registerOnPageChangeCallback(onPageChanged)
 
         binding.composeContainer.setContent {
             Column(
@@ -339,11 +386,26 @@ class OnboardingActivity : RestoreFromFileActivity() {
         // instance: the load carries on, and the recreated screen joins it.
         safeModeRetryCallback?.let { walletApplication.removeSafeModeRetryCallback(it) }
         safeModeRetryCallback = null
-        binding.viewpager.unregisterOnPageChangeCallback(onPageChanged)
+        // Not set up on the loading screen or the permanent-lock screen.
+        if (::binding.isInitialized) {
+            binding.viewpager.unregisterOnPageChangeCallback(onPageChanged)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // The loading screen saves the state it was created with.
+        launchWalletLoadWait.onSaveInstanceState(outState)
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
+        if (launchWalletLoadWait.waiting) {
+            // Still the loading screen: it is created again once the wallet
+            // has loaded, and handles this intent's invite then.
+            launchWalletLoadWait.onNewIntent(this, intent)
+            return
+        }
         val invite: InvitationLinkData? = intent?.getParcelableExtra(EXTRA_INVITE)
         if (invite != null && inviteHandlerViewModel.pendingInvitation.value != null) {
             // TODO: wrong message
@@ -730,7 +792,15 @@ class OnboardingActivity : RestoreFromFileActivity() {
     }
 
     @Deprecated("Deprecated in Java")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        // While waiting for the wallet load: kept for the screen created again.
+        if (launchWalletLoadWait.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        // While waiting for the wallet load: kept for the screen created again.
+        if (launchWalletLoadWait.onActivityResult(requestCode, resultCode, data)) return
         super.onActivityResult(requestCode, resultCode, data)
 
         if (requestCode == REGULAR_FLOW_TUTORIAL_REQUEST_CODE) {

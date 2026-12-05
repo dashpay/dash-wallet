@@ -187,8 +187,8 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
     // Runs only with a usable wallet: LockScreenActivity finishes the activity
     // otherwise (a direct launch on a fresh install, a degraded launch, a
-    // safe-mode retry still loading), and the callbacks below check
-    // finishedForNoWallet for that case.
+    // safe-mode retry still loading) or keeps it waiting for the launch's
+    // wallet load, and the callbacks below check skippedWalletSetup for both.
     override fun onCreateWithWallet(savedInstanceState: Bundle?) {
         super.onCreateWithWallet(savedInstanceState)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
@@ -276,7 +276,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
     override fun onStart() {
         super.onStart()
-        if (finishedForNoWallet) return
+        if (skippedWalletSetup) return
 
         if (!lockScreenDisplayed && config.showNotificationsExplainer) {
             explainPushNotifications()
@@ -425,7 +425,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
     override fun onResume() {
         super.onResume()
-        if (finishedForNoWallet) return // viewModel reads the wallet when created
+        if (skippedWalletSetup) return // viewModel reads the wallet when created
         turnOnAutoLogout()
         checkTimeSkew(viewModel)
         checkLowStorageAlert()
@@ -445,10 +445,14 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         viewModel.refreshContactsOnResume()
     }
 
+    // An intent delivered while this screen waits for the wallet load is
+    // handled by the screen created again (LockScreenActivity).
+    override val handlesNewIntents: Boolean = true
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         intent ?: return
-        if (finishedForNoWallet) return
+        if (skippedWalletSetup) return
         // Keep getIntent() in step with what is actually being handled: the
         // activity replays getIntent() when it is recreated, so the extras
         // handleIntent consumes must be consumed from that same instance.

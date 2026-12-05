@@ -1,4 +1,32 @@
 DashPay Wallet
+v12.0.3
+  Sending
+  - Retry a payment-request preview that was refused while the wallet was syncing (#1714)
+  - Let a send through once the wallet's first scan is finished, even while it is catching up (#1721)
+  - Report a send that was refused for a stale funding reservation as not broadcast, so it can be retried (#1548)
+
+  Home & sync
+  - The balance header falls back to the saved balance, not the one from launch (#1718)
+  - The sync service is not stopped for idleness while the app is open (#1719)
+  - Restart SPV after a teardown that outlived its stop (#1725)
+  - Ask for quorum keys again when the SDK had not started yet (#1730)
+  - Load the wallet off the main thread on every launch; screens stay responsive while a large wallet loads (#1765, #1772)
+  - The Create / Recover welcome page no longer flashes on a launch that opens the wallet (#1785)
+  - The dashj wallet no longer writes transaction history rows after the cutover (#1762)
+  - The history reconcile check runs only while the app is on screen, never back to back (#1766)
+
+  DashPay
+  - Derive the wallet encryption key once per contacts pass (#1767)
+
+  Support
+  - Report Issue always opens the share chooser, even when part of the report cannot be collected (#1736)
+
+  Maintenance
+  - Updated to Dash Platform Kotlin SDK 5.1.0-int43 and dashj-platform 5.1.0 for Platform 5.1 (#1742, #1782)
+  - Removed Conscrypt, clearing the Google Play 16 KB page size warning (#1712)
+  - Release builds write native debug symbols for Play Console (#1686)
+  - A release version of dashj-platform is always taken from Maven Central, never from a local Maven copy (#1782)
+
 v12.0.2
   Includes everything in v11.9.2: DashConnect on mainnet with the v2 one-QR flow, the redesigned approve sheet and Connections page, and the removal of the CrowdNode integration (#1604, #1662, #1664, #1670, #1674)
 
@@ -92,6 +120,14 @@ v12.0.0-beta
 
   Maintenance
   - Support reports include the SDK's logs, and Tools has an opt-in dashj sync diagnostic
+
+v11.9.3
+  Widget
+  - The launcher balance widget hides the balance when Autohide Balance is on (#1646)
+
+  Maintenance
+  - Updated to dpp 5.1.0 (Platform protocol 15)
+  - Google Play releases are published as an app bundle (#1706)
 
 v11.9.2
   DashConnect

@@ -55,6 +55,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -480,7 +481,6 @@ class CutoverUiDataServiceTest {
         assertTrue(plan.inserts.isEmpty())
         assertTrue(plan.updates.isEmpty())
         assertTrue(plan.notifyIncoming.isEmpty())
-        assertTrue(plan.sdkAuthoritative.isEmpty())
     }
 
     @Test
@@ -767,6 +767,396 @@ class CutoverUiDataServiceTest {
         }
     }
 
+    // ── A gift card cached as a receipt (dashpay/dash-wallet#1745) ──────
+
+    /** The row the dashj-side writer authors for an SDK-built purchase: the change, received. */
+    private fun giftCardCachedAsReceipt(firstByte: Int) = cacheEntry(
+        rowId = displayHex(firstByte),
+        title = "Gift card · CVS",
+        statusText = resolve(R.string.transaction_row_status_processing),
+        service = "ctxspend",
+        filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT or
+            TxDisplayCacheEntry.FLAG_RECEIVED
+    ).copy(
+        valueSatoshis = 3_398_163_022L,
+        iconType = TxDisplayCacheEntry.ICON_GIFT_CARD,
+        iconBgType = TxDisplayCacheEntry.BG_ORANGE
+    )
+
+    @Test
+    fun syncPlan_giftCardCachedAsReceiptBecomesTheSendTheStoreRecords() {
+        val existing = giftCardCachedAsReceipt(9)
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+
+        val plan = planL1DisplaySync(listOf(sent), mapOf(existing.rowId to existing), emptySet(), resolve, now)
+
+        val expected = existing.copy(
+            valueSatoshis = -35_459_707L,
+            statusText = "",
+            filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+        )
+        assertEquals(expected, plan.updates.single())
+        // Idempotent: the corrected row is left alone.
+        val again = planL1DisplaySync(listOf(sent), mapOf(expected.rowId to expected), emptySet(), resolve, now)
+        assertTrue(again.updates.isEmpty())
+    }
+
+    @Test
+    fun syncPlan_giftCardCachedAtZeroIsAReceiptToo() {
+        // No input and no change recognised: dashj values it 0, which it renders
+        // as received and "Processing".
+        val existing = giftCardCachedAsReceipt(9).copy(valueSatoshis = 0L)
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+
+        val plan = planL1DisplaySync(listOf(sent), mapOf(existing.rowId to existing), emptySet(), resolve, now)
+
+        val updated = plan.updates.single()
+        assertEquals(-35_459_707L, updated.valueSatoshis)
+        assertEquals("", updated.statusText)
+        assertEquals(TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT, updated.filterFlags)
+    }
+
+    @Test
+    fun syncPlan_giftCardCachedAsReceiptIsLeftWithoutADefinitiveSend() {
+        val existing = giftCardCachedAsReceipt(9)
+        val byRowId = mapOf(existing.rowId to existing)
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+        // The event feed's records are per account, never definitive.
+        // The amount, direction and flags stay; only "Processing" clears, since the
+        // transaction is in a block.
+        val settledOnly = existing.copy(statusText = "")
+        val fromEvent = planL1DisplaySync(
+            listOf(sent), byRowId, emptySet(), resolve, now, restampFromDefinitiveRecord = false
+        )
+        assertEquals(settledOnly, fromEvent.updates.single())
+        // A store row that itself reads incoming or internal proves nothing.
+        for (direction in listOf(0, 2)) {
+            val other = record(firstByte = 9, net = 3_398_163_022, context = 2, direction = direction)
+            val plan = planL1DisplaySync(listOf(other), byRowId, emptySet(), resolve, now)
+            assertEquals(settledOnly, plan.updates.single())
+        }
+    }
+
+    // ── The stored historical exchange rate ─────────────────────────────
+
+    @Test
+    fun syncPlan_insertTakesTheStoredRateOverTheCurrentOne() {
+        val received = record(firstByte = 7, net = 50_000_000, context = 2, direction = 0)
+        val stored = TxStoredRate("USD", 281_500L)
+
+        val withStored = planL1DisplaySync(
+            listOf(received), emptyMap(), emptySet(), resolve, now,
+            incomingFiatCode = "USD", incomingFiatValue = 359_900L,
+            storedRateByTxid = mapOf(received.txidHex to stored)
+        ).inserts.single()
+        assertEquals("USD", withStored.exchangeRateFiatCode)
+        assertEquals(281_500L, withStored.exchangeRateFiatValue)
+
+        // No stored rate: the current rate, as before.
+        val withoutStored = planL1DisplaySync(
+            listOf(received), emptyMap(), emptySet(), resolve, now,
+            incomingFiatCode = "USD", incomingFiatValue = 359_900L
+        ).inserts.single()
+        assertEquals(359_900L, withoutStored.exchangeRateFiatValue)
+    }
+
+    @Test
+    fun syncPlan_storedRateArrivingLaterReplacesTheRateOnEveryKindOfRow() {
+        val stored = TxStoredRate("USD", 281_500L)
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+        // A plain row stamped with the rate of the day it was first seen, a gift-card
+        // row (never-touch for its shape) and a service-tagged row.
+        val plain = cacheEntry(rowId = displayHex(9), title = "Sent").copy(
+            valueSatoshis = -35_459_707L, exchangeRateFiatCode = "USD", exchangeRateFiatValue = 359_900L
+        )
+        val giftCard = plain.copy(
+            title = "Gift card · CVS",
+            filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+        )
+        val serviced = plain.copy(service = "CrowdNode")
+        for (existing in listOf(plain, giftCard, serviced)) {
+            val plan = planL1DisplaySync(
+                listOf(sent), mapOf(existing.rowId to existing), emptySet(), resolve, now,
+                incomingFiatCode = "USD", incomingFiatValue = 400_000L,
+                storedRateByTxid = mapOf(sent.txidHex to stored)
+            )
+            assertEquals(existing.copy(exchangeRateFiatValue = 281_500L), plan.updates.single())
+            // Settled: the next pass writes nothing.
+            val settled = plan.updates.single()
+            assertTrue(
+                planL1DisplaySync(
+                    listOf(sent), mapOf(settled.rowId to settled), emptySet(), resolve, now,
+                    storedRateByTxid = mapOf(sent.txidHex to stored)
+                ).updates.isEmpty()
+            )
+        }
+    }
+
+    @Test
+    fun storedRateParsesOrIsSkipped() {
+        // Fiat keeps eight decimals, like the rate a history row stores.
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15", 2_815_000_000L))
+        assertEquals(null, storedRateOrNull("USD", "not a number", 2_815_000_000L))
+        // The smallest-unit form one metadata writer stores: the same rate, not
+        // 2.8 billion per DASH.
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2815000000", 2_815_000_000L))
+        assertEquals(storedRateOrNull("USD", "28.15", 2_815_000_000L), storedRateOrNull("USD", "2815000000", 2_815_000_000L))
+        // A whole-number rate from a decimal writer still carries its decimal point.
+        assertEquals(TxStoredRate("USD", 2_800_000_000L), storedRateOrNull("USD", "28.0", 2_815_000_000L))
+        // No rate at all.
+        assertEquals(null, storedRateOrNull("USD", "0", 2_815_000_000L))
+        assertEquals(null, storedRateOrNull("USD", "0.00", 2_815_000_000L))
+        assertEquals(null, storedRateOrNull("USD", "", 2_815_000_000L))
+        val row = cacheEntry(rowId = displayHex(9), title = "Sent")
+        assertSame(row, withStoredRate(row, null))
+    }
+
+    @Test
+    fun storedRateIsWrittenAsADecimalAndReadsBackAsTheSameRate() {
+        // Eight decimals survive: the display format would round them to four.
+        assertEquals("0.00031245", de.schildbach.wallet.service.storedRateString(org.bitcoinj.utils.Fiat.parseFiat("USD", "0.00031245")))
+        assertEquals("28.00", de.schildbach.wallet.service.storedRateString(org.bitcoinj.utils.Fiat.parseFiat("USD", "28")))
+        for (text in listOf("28.15", "28.00", "0.0731", "35.4866", "0.00031245", "1500.12345678")) {
+            val fiat = org.bitcoinj.utils.Fiat.parseFiat("USD", text)
+            val stored = de.schildbach.wallet.service.storedRateString(fiat)
+            // Never the smallest-unit integer the transaction sync used to write.
+            assertTrue("$stored has a decimal point", stored.contains('.'))
+            assertEquals(TxStoredRate("USD", fiat.value), storedRateOrNull("USD", stored, 2_815_000_000L))
+        }
+    }
+
+    @Test
+    fun aNewRowTakesTheMetadataAsItIsAtTheWrite() {
+        val edited = cacheEntry(rowId = "aa", title = "Sent").copy(comment = "old memo")
+        val cleared = cacheEntry(rowId = "bb", title = "Sent").copy(comment = "cleared since the plan")
+        val bare = cacheEntry(rowId = "cc", title = "Sent").copy(comment = "")
+        // The read returns only transactions that have metadata: "bb" has none now.
+        val now = mapOf(
+            "aa" to org.dash.wallet.common.data.PresentableTxMetadata(
+                org.dash.wallet.common.data.TxId.wrap("aa".repeat(32)),
+                memo = "edited while the pass ran",
+                service = "ctx"
+            )
+        )
+
+        val result = insertsWithCurrentMetadata(listOf(edited, cleared, bare), now)
+
+        assertEquals("edited while the pass ran", result[0].comment)
+        assertEquals("ctx", result[0].service)
+        // A memo cleared after the plan was made does not come back with the insert.
+        assertEquals("", result[1].comment)
+        assertSame(bare, result[2])
+    }
+
+    @Test
+    fun aRateRestoredFromPlatformInTheSmallestUnitIsRecovered() {
+        val current = 2_815_000_000L // 28.15 per DASH now
+        // 28.15 published as 2815000000 and restored as "2.815E9".
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2.815E9", current))
+        // The same for a rate above 922, whose restored form does not fit a fiat amount.
+        assertEquals(TxStoredRate("USD", 150_000_000_000L), storedRateOrNull("USD", "1.5E11", current))
+        // ...and for the lowest rate DASH has traded at.
+        assertEquals(TxStoredRate("USD", 25_000_000L), storedRateOrNull("USD", "2.5E7", current))
+        // Real historical rates, low to high, are used as they are.
+        assertEquals(TxStoredRate("USD", 25_000_000L), storedRateOrNull("USD", "0.25", current))
+        assertEquals(TxStoredRate("USD", 150_000_000_000L), storedRateOrNull("USD", "1500.0", current))
+        // No current rate for the currency: a whole-number decimal cannot be judged,
+        // so it is not used; the row keeps its rate until a pass that has the quote.
+        assertNull(storedRateOrNull("USD", "2.815E9", null))
+        assertNull(storedRateOrNull("USD", "28.0", null))
+        assertNull(storedRateOrNull("USD", "50000.0", null))
+        // A decimal with a fraction was never the smallest-unit form: no quote needed.
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15", null))
+        assertEquals(TxStoredRate("USD", 7_310_000L), storedRateOrNull("USD", "0.0731", null))
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15", 1L))
+        // A whole rate as the local writers store it: Double.toString never writes
+        // two decimals, so this was never the smallest-unit form either.
+        assertEquals(TxStoredRate("USD", 2_800_000_000L), storedRateOrNull("USD", "28.00", null))
+        assertEquals(TxStoredRate("USD", 2_800_000_000L), storedRateOrNull("USD", "28.00", 1L))
+        // The local smallest-unit form is recognised by its digits and needs no quote.
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2815000000", null))
+    }
+
+    @Test
+    fun aRateStoredInTheSmallestUnitIsPublishedAsItsDecimal() {
+        assertEquals("28.15", de.schildbach.wallet.service.decimalRateString("2815000000"))
+        assertEquals("28.0", de.schildbach.wallet.service.decimalRateString("2800000000"))
+        assertEquals("0.5", de.schildbach.wallet.service.decimalRateString("50000000"))
+        // Already a decimal, or what Platform hands back: unchanged.
+        assertEquals("28.15", de.schildbach.wallet.service.decimalRateString("28.15"))
+        assertEquals("2.815E9", de.schildbach.wallet.service.decimalRateString("2.815E9"))
+        assertEquals(28.15, de.schildbach.wallet.service.decimalRateString("2815000000").toDouble(), 0.0)
+    }
+
+    @Test
+    fun mixingGroupRowTakesTheRateOfItsLatestRatedTransaction() {
+        fun member(groupId: String, txId: String, order: Int) =
+            TxGroupCacheEntry(groupId, txId, TxGroupCacheEntry.TYPE_COINJOIN, "2026-03-01", order)
+        fun groupRow(id: String, code: String?, value: Long?) =
+            cacheEntry(rowId = id, title = "Mixing Transactions").copy(
+                exchangeRateFiatCode = code, exchangeRateFiatValue = value
+            )
+        val early = TxStoredRate("USD", 3_100_000_000L, timestampMs = 1_000)
+        val latest = TxStoredRate("USD", 2_815_000_000L, timestampMs = 9_000)
+        val members = listOf(
+            member("coinjoin_2026-03-01", "first", 0),
+            member("coinjoin_2026-03-01", "newest", 1),
+            // Found in a later pass and appended: the highest sort order, but older.
+            member("coinjoin_2026-03-01", "foundLate", 2),
+            member("coinjoin_2026-03-02", "norate", 0),
+            member("coinjoin_2026-03-03", "settled", 0),
+            member("coinjoin_2026-03-04", "nogrouprow", 0)
+        )
+        val rates = mapOf(
+            "newest" to latest,
+            "foundLate" to early,
+            "settled" to latest,
+            "nogrouprow" to latest
+        )
+        val rows = listOf(
+            // No rate yet (a group the SDK created), or the rate of another day.
+            groupRow("coinjoin_2026-03-01", null, null),
+            // No member has a stored rate: it keeps what it has.
+            groupRow("coinjoin_2026-03-02", "USD", 3_599_000_000L),
+            // Already holds its latest transaction's rate.
+            groupRow("coinjoin_2026-03-03", "USD", 2_815_000_000L)
+        ).associateBy { it.rowId }
+
+        // By transaction time, not by sort order: "newest", not "foundLate".
+        assertEquals(mapOf("coinjoin_2026-03-01" to latest), planGroupRateUpdates(members, rates, rows))
+        // A different rate on the row is replaced.
+        val stale = rows + ("coinjoin_2026-03-01" to groupRow("coinjoin_2026-03-01", "USD", 3_599_000_000L))
+        assertEquals(mapOf("coinjoin_2026-03-01" to latest), planGroupRateUpdates(members, rates, stale))
+        // Equal times: the higher sort order decides.
+        val tied = mapOf("first" to early.copy(timestampMs = 5), "newest" to latest.copy(timestampMs = 5))
+        assertEquals(
+            mapOf("coinjoin_2026-03-01" to latest.copy(timestampMs = 5)),
+            planGroupRateUpdates(members.take(2), tied, rows)
+        )
+    }
+
+    @Test
+    fun giftCardSendKeepsItsAmountWhileTheFeeIsUnknown() {
+        // Without the fee the record's sent value is the net with the fee still in it.
+        val flags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+        val settled = giftCardCachedAsReceipt(9).copy(
+            valueSatoshis = -35_459_707L, statusText = "", filterFlags = flags
+        )
+        val feeUnknown = record(firstByte = 9, net = -35_459_933, fee = null, context = 2, direction = 1)
+        assertSame(settled, giftCardRowFromRecord(settled, feeUnknown, definitiveRecord = true))
+        // A row cached as a receipt is still corrected, to the net for now...
+        val receipt = giftCardCachedAsReceipt(9)
+        assertEquals(
+            -35_459_933L,
+            giftCardRowFromRecord(receipt, feeUnknown, definitiveRecord = true).valueSatoshis
+        )
+        // ...and the pass that knows the fee settles the fee-free amount.
+        val feeKnown = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+        val corrected = giftCardRowFromRecord(receipt, feeUnknown, definitiveRecord = true)
+        assertEquals(-35_459_707L, giftCardRowFromRecord(corrected, feeKnown, definitiveRecord = true).valueSatoshis)
+    }
+
+    @Test
+    fun plannedUpdateIsDroppedWhenItsRowChangedSinceThePassReadIt() {
+        val read = giftCardCachedAsReceipt(9)
+        val planned = read.copy(valueSatoshis = -35_459_707L, statusText = "")
+        val untouched = cacheEntry(rowId = displayHex(8), title = "Sent")
+        val plannedUntouched = untouched.copy(statusText = "")
+        val readByRowId = mapOf(read.rowId to read, untouched.rowId to untouched)
+
+        // A memo saved between the read and the write: that row waits for the next pass.
+        val withMemo = read.copy(comment = "birthday")
+        assertEquals(
+            listOf(plannedUntouched),
+            updatesOfUnchangedRows(
+                listOf(planned, plannedUntouched),
+                readByRowId,
+                mapOf(read.rowId to withMemo, untouched.rowId to untouched)
+            )
+        )
+        // A row deleted in between (wallet wipe) is not written back.
+        assertEquals(
+            listOf(plannedUntouched),
+            updatesOfUnchangedRows(listOf(planned, plannedUntouched), readByRowId, mapOf(untouched.rowId to untouched))
+        )
+        // Nothing changed: every update is written.
+        assertEquals(
+            listOf(planned, plannedUntouched),
+            updatesOfUnchangedRows(listOf(planned, plannedUntouched), readByRowId, readByRowId)
+        )
+    }
+
+    @Test
+    fun syncPlan_giftCardRowLosesProcessingOnceTheTxIsLockedOrInABlock() {
+        // The store recorded the purchase as incoming, so the amount is not corrected,
+        // but the status still settles like a plain row's.
+        val existing = giftCardCachedAsReceipt(9)
+        val byRowId = mapOf(existing.rowId to existing)
+        for (context in listOf(1, 2, 3)) {
+            val incoming = record(firstByte = 9, net = 3_398_163_022, context = context, direction = 0)
+            val plan = planL1DisplaySync(listOf(incoming), byRowId, emptySet(), resolve, now)
+            assertEquals(existing.copy(statusText = ""), plan.updates.single())
+        }
+        // Still in the mempool: it stays.
+        val pending = record(firstByte = 9, net = 3_398_163_022, context = 0, direction = 0)
+        assertTrue(planL1DisplaySync(listOf(pending), byRowId, emptySet(), resolve, now).updates.isEmpty())
+    }
+
+    @Test
+    fun syncPlan_giftCardRowLosesConfirmingOnALockOnly() {
+        // "Confirming" is what dashj shows for a mined transaction with few
+        // confirmations and no lock. With the dashj writers off, only this clears it.
+        val existing = giftCardCachedAsReceipt(9).copy(
+            statusText = resolve(R.string.transaction_row_status_confirming)
+        )
+        val byRowId = mapOf(existing.rowId to existing)
+        for (context in listOf(1, 3)) {
+            val locked = record(firstByte = 9, net = 3_398_163_022, context = context, direction = 0)
+            val plan = planL1DisplaySync(listOf(locked), byRowId, emptySet(), resolve, now)
+            assertEquals(existing.copy(statusText = ""), plan.updates.single())
+        }
+        // In a block but not locked: it stays, as on a plain row.
+        val inBlock = record(firstByte = 9, net = 3_398_163_022, context = 2, direction = 0)
+        assertTrue(planL1DisplaySync(listOf(inBlock), byRowId, emptySet(), resolve, now).updates.isEmpty())
+    }
+
+    @Test
+    fun instantLock_giftCardRowLosesProcessingAndKeepsItsTitle() {
+        val existing = giftCardCachedAsReceipt(9)
+        assertEquals(existing.copy(statusText = ""), planL1InstantLockRowUpdate(existing, resolve))
+        // Settled already: nothing to write. Its title is never re-labelled "Sent".
+        assertEquals(null, planL1InstantLockRowUpdate(existing.copy(statusText = ""), resolve))
+        val sendingTitled = existing.copy(
+            title = resolve(R.string.transaction_row_status_sending), statusText = ""
+        )
+        assertEquals(null, planL1InstantLockRowUpdate(sendingTitled, resolve))
+    }
+
+    @Test
+    fun syncPlan_giftCardSendFollowsALaterCorrectedNet() {
+        // The store walker re-nets an OUTGOING record as its inputs' spent marks land,
+        // and a row written before the cutover can hold a debit that is too small: the
+        // row follows.
+        val flags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+        val existing = giftCardCachedAsReceipt(9).copy(
+            valueSatoshis = -5_000_000L, statusText = "", filterFlags = flags
+        )
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+
+        val plan = planL1DisplaySync(listOf(sent), mapOf(existing.rowId to existing), emptySet(), resolve, now)
+
+        assertEquals(existing.copy(valueSatoshis = -35_459_707L), plan.updates.single())
+    }
+
+    @Test
+    fun giftCardRowFromRecord_isIdempotentAndIgnoresTheEventFeed() {
+        val settled = giftCardCachedAsReceipt(9).copy(valueSatoshis = -35_459_707L, statusText = "")
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+        assertSame(settled, giftCardRowFromRecord(settled, sent, definitiveRecord = true))
+        val stale = settled.copy(valueSatoshis = -5_000_000L)
+        assertSame(stale, giftCardRowFromRecord(stale, sent, definitiveRecord = false))
+    }
+
     @Test
     fun syncPlan_metadataServicedPendingRowStillSettlesOnLock() {
         // CodeRabbit #1545 regression: a row inserted (or late-decorated) while
@@ -967,8 +1357,6 @@ class CutoverUiDataServiceTest {
         assertEquals(existing.time, row.time)
         assertEquals(existing.exchangeRateFiatCode, row.exchangeRateFiatCode)
         assertNull(row.contactUserId)
-        // The row is claimed for the dashj-writer preserve-guard.
-        assertTrue(displayHex(9) in plan.sdkAuthoritative)
 
         // Idempotent: replanning the corrected row writes nothing.
         val second = planL1DisplaySync(
@@ -976,7 +1364,6 @@ class CutoverUiDataServiceTest {
         )
         assertTrue(second.inserts.isEmpty())
         assertTrue(second.updates.isEmpty())
-        assertTrue(displayHex(9) in second.sdkAuthoritative)
     }
 
     @Test
@@ -1021,14 +1408,25 @@ class CutoverUiDataServiceTest {
             )
             assertTrue("re-stamped ${resolve(titleRes)}", plan.updates.isEmpty())
         }
-        // The gift-card / error / CoinJoin-flag carve-outs stay untouchable
-        // AND are never claimed as SDK-authoritative.
+        // The error / CoinJoin-flag carve-outs stay untouchable.
         val sendingTitle = resolve(R.string.transaction_row_status_sending)
+        // A gift-card row takes the record's amount and nothing else: its title,
+        // icon and flags are not the plain path's. The amount is the fee-free one,
+        // so the record must carry its fee (without it the row keeps its amount).
+        val giftCard = cacheEntry(
+            rowId = displayHex(9), title = sendingTitle,
+            filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+        )
+        val withFee = record(firstByte = 9, net = -40_000_226, fee = 226, context = 3, direction = 1)
+        val giftCardPlan = planL1DisplaySync(
+            listOf(withFee), mapOf(giftCard.rowId to giftCard), emptySet(), resolve, now
+        )
+        assertEquals(giftCard.copy(valueSatoshis = -40_000_000L), giftCardPlan.updates.single())
+        assertTrue(
+            planL1DisplaySync(listOf(r), mapOf(giftCard.rowId to giftCard), emptySet(), resolve, now)
+                .updates.isEmpty()
+        )
         val carved = listOf(
-            cacheEntry(
-                rowId = displayHex(9), title = sendingTitle,
-                filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
-            ),
             cacheEntry(rowId = displayHex(9), title = sendingTitle, hasErrors = true),
             cacheEntry(
                 rowId = displayHex(9), title = sendingTitle,
@@ -1040,11 +1438,9 @@ class CutoverUiDataServiceTest {
                 listOf(r), mapOf(entry.rowId to entry), emptySet(), resolve, now
             )
             assertTrue(plan.updates.isEmpty())
-            assertTrue(plan.sdkAuthoritative.isEmpty())
         }
         // A service-classified row takes ONLY the status edges: the title settles,
-        // but the definitive value re-stamp stays off it and it is never claimed
-        // as SDK-authoritative.
+        // but the definitive value re-stamp stays off it.
         val serviced = cacheEntry(rowId = displayHex(9), title = sendingTitle, service = "CrowdNode")
         val servicedPlan = planL1DisplaySync(
             listOf(r), mapOf(serviced.rowId to serviced), emptySet(), resolve, now
@@ -1053,7 +1449,6 @@ class CutoverUiDataServiceTest {
         assertEquals(resolve(R.string.transaction_row_status_sent), servicedRow.title)
         assertEquals(serviced.valueSatoshis, servicedRow.valueSatoshis)
         assertEquals(serviced.iconType, servicedRow.iconType)
-        assertTrue(servicedPlan.sdkAuthoritative.isEmpty())
     }
 
     @Test
@@ -1479,7 +1874,9 @@ class CutoverUiDataServiceTest {
          */
         receiveRefreshDispatcher: kotlinx.coroutines.CoroutineDispatcher =
             scope.coroutineContext[kotlin.coroutines.ContinuationInterceptor] as? kotlinx.coroutines.test.TestDispatcher
-                ?: Dispatchers.IO
+                ?: Dispatchers.IO,
+        /** Whether the app is on screen; the reconcile ticker walks only while true. */
+        appInForeground: kotlinx.coroutines.flow.StateFlow<Boolean> = MutableStateFlow(true)
     ) = CutoverUiDataService(
         source = source,
         dashPayConfig = dashPayConfig,
@@ -1509,6 +1906,7 @@ class CutoverUiDataServiceTest {
         retryBind = retryBind,
         walletBindConfirmations = walletBindConfirmations,
         nowMs = { now },
+        appInForeground = appInForeground,
         receiveRefreshDispatcher = receiveRefreshDispatcher
     )
 
@@ -4026,6 +4424,117 @@ class CutoverUiDataServiceTest {
         assertEquals("each request is one walk, never replayed", 2, source.reconcileWalks)
     }
 
+    // The reconcile ticker on a large wallet (12.0.2 report: 38,440 records,
+    // 35-292 s per walk): it walks only while the app is on screen, and a tick
+    // landing mid-walk does not queue a walk right behind it.
+
+    @Test
+    fun reconcile_tickerWalksOnlyWhileTheAppIsInTheForeground() = runTest {
+        val foreground = MutableStateFlow(false)
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, appInForeground = foreground)
+        service.start()
+        testScheduler.advanceTimeBy(
+            CutoverUiDataService.RECONCILE_INITIAL_DELAY_MS + 5 * CutoverUiDataService.REFRESH_INTERVAL_MS
+        )
+        runCurrent()
+        assertEquals("no ticker walk while the app is in the background", 0, source.reconcileWalks)
+
+        foreground.value = true
+        runCurrent()
+        assertEquals("the app returns: the waiting tick walks at once", 1, source.reconcileWalks)
+        testScheduler.advanceTimeBy(CutoverUiDataService.REFRESH_INTERVAL_MS + 1)
+        runCurrent()
+        assertEquals("then once per interval", 2, source.reconcileWalks)
+
+        foreground.value = false
+        testScheduler.advanceTimeBy(5 * CutoverUiDataService.REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals("paused again in the background", 2, source.reconcileWalks)
+    }
+
+    @Test
+    fun reconcile_aRequestedWalkRunsInTheBackground() = runTest {
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope, appInForeground = MutableStateFlow(false)
+        )
+        service.start()
+        runCurrent()
+
+        service.requestFullReconcile()
+        runCurrent()
+        assertEquals(1, source.reconcileWalks)
+    }
+
+    @Test
+    fun reconcile_aTickQueuedBehindBusyFeedIsDroppedOnceTheAppIsBackgrounded() = runTest {
+        // The tick is produced while the app is visible, but the feed is busy
+        // (a snapshot write is held), so it waits in the merged stream. The app
+        // goes to the background before the tick is handled: no walk.
+        val foreground = MutableStateFlow(true)
+        val writeGate = CompletableDeferred<Unit>()
+        val displayDao = mockk<TxDisplayCacheDao>(relaxed = true)
+        coEvery { displayDao.getEntriesByIds(any()) } coAnswers {
+            writeGate.await()
+            emptyList()
+        }
+        val source = FakeSource(
+            records = MutableStateFlow(listOf(record(firstByte = 1, net = 100, context = 3, direction = 0)))
+        )
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, appInForeground = foreground
+        )
+        service.start()
+        runCurrent()
+        assertFalse("the snapshot write holds the feed", writeGate.isCompleted)
+
+        testScheduler.advanceTimeBy(CutoverUiDataService.RECONCILE_INITIAL_DELAY_MS + 1)
+        runCurrent()
+        foreground.value = false
+        writeGate.complete(Unit)
+        runCurrent()
+        assertEquals("the queued tick does not walk in the background", 0, source.reconcileWalks)
+
+        // A request still walks in the background.
+        service.requestFullReconcile()
+        runCurrent()
+        assertEquals(1, source.reconcileWalks)
+    }
+
+    @Test
+    fun reconcile_aTickerTickMidWalkDoesNotQueueAnotherWalk_aRequestStillDoes() = runTest {
+        val page = listOf(record(firstByte = 1, net = 100, context = 3, direction = 0))
+        val releaseWalk = MutableStateFlow(0) // the walk number allowed past its first page
+        val source = FakeSource(records = MutableStateFlow(emptyList())).apply {
+            reconcilePagesOverride = listOf(page)
+            beforePage = { walk, _ -> releaseWalk.first { it >= walk } }
+        }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        testScheduler.advanceTimeBy(CutoverUiDataService.RECONCILE_INITIAL_DELAY_MS + 1)
+        runCurrent()
+        assertEquals("the first ticker walk is running (held)", 1, source.reconcileWalks)
+
+        // Three ticks land while it runs: none of them queues a walk.
+        testScheduler.advanceTimeBy(3 * CutoverUiDataService.REFRESH_INTERVAL_MS)
+        runCurrent()
+        releaseWalk.value = 1
+        runCurrent()
+        assertEquals("no walk queued behind it by the ticks", 1, source.reconcileWalks)
+
+        // The next tick walks again (held), and a request mid-walk queues one more.
+        testScheduler.advanceTimeBy(CutoverUiDataService.REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(2, source.reconcileWalks)
+        service.requestFullReconcile()
+        runCurrent()
+        releaseWalk.value = 3
+        runCurrent()
+        assertEquals("the request still gets its own full walk", 3, source.reconcileWalks)
+    }
+
     @Test
     fun reconcile_pendingRequestDoesNotSurviveADeactivation() = runTest {
         // The wipe path resets the cutover state, which stops the pipelines;
@@ -4601,12 +5110,9 @@ class CutoverUiDataServiceTest {
             )
         }
         assertNull(planL1InstantLockRowUpdate(pendingLook(TxDisplayCacheEntry.FLAG_SENT, null, true), resolve))
-        assertNull(
-            planL1InstantLockRowUpdate(
-                pendingLook(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_GIFT_CARD, null, false),
-                resolve
-            )
-        )
+        // A gift-card row takes the status edge only: its title is never re-labelled.
+        val giftCard = pendingLook(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_GIFT_CARD, null, false)
+        assertEquals(giftCard.copy(statusText = ""), planL1InstantLockRowUpdate(giftCard, resolve))
         assertNull(
             planL1InstantLockRowUpdate(
                 pendingLook(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_COINJOIN, null, false),
@@ -5334,7 +5840,11 @@ class CutoverUiDataServiceTest {
         // The three mixing txs collapsed into ONE per-day "Mixing" group row…
         val groupRows = slot<List<TxDisplayCacheEntry>>()
         val removedIds = slot<List<String>>()
-        coVerify { displayDao.upsertGroupRows(capture(groupRows), capture(removedIds)) }
+        // Memberships, group row and removed member rows in ONE transaction.
+        val members = slot<List<TxGroupCacheEntry>>()
+        coVerify {
+            displayDao.upsertGroupRowsWithMemberships(capture(members), capture(groupRows), capture(removedIds))
+        }
         val row = groupRows.captured.single()
         assertTrue(row.rowId.startsWith(MIXING_GROUP_ROWID_PREFIX))
         assertEquals(resolve(R.string.coinjoin_mixing_transactions), row.title)
@@ -5346,8 +5856,6 @@ class CutoverUiDataServiceTest {
         assertEquals(setOf(displayHex(1), displayHex(2), displayHex(3)), removedIds.captured.toSet())
         // …their membership is persisted for the group-cache readers
         // (detail-on-tap, later-pass exclusion, dashj-side writers)…
-        val members = slot<List<TxGroupCacheEntry>>()
-        coVerify { groupDao.insertAll(capture(members)) }
         assertEquals(3, members.captured.size)
         assertTrue(
             members.captured.all {
@@ -5386,7 +5894,7 @@ class CutoverUiDataServiceTest {
         service.start()
         runCurrent()
 
-        coVerify(exactly = 0) { displayDao.upsertGroupRows(any(), any()) }
+        coVerify(exactly = 0) { displayDao.upsertGroupRowsWithMemberships(any(), any(), any()) }
         coVerify(exactly = 0) { displayDao.insertAll(any()) }
         coVerify(exactly = 0) { groupDao.insertAll(any()) }
     }

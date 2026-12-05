@@ -376,12 +376,14 @@ class TransactionResultActivity : LockScreenActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        // Waiting for the wallet load: super saved the state this screen was created with.
+        if (skippedWalletSetup) return
         outState.putBoolean(STATE_PENDING_FINISH, pendingFinishOnSheetDismiss)
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        if (finishedForNoWallet) return // never created the view model or the binder
+        if (skippedWalletSetup) return // never created the view model or the binder
 
         // onCreateWithWallet() also returns before creating the binder when the intent has no tx id
         if (::transactionResultViewBinder.isInitialized) {

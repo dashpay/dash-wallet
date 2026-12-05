@@ -5106,8 +5106,11 @@ class L1ShadowSyncService internal constructor(
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            log.warn("ParityBreakdown failed", t)
-            ParityBreakdownRunResult.Failed("${t.javaClass.simpleName}: ${t.message}")
+            // The class only, in the log and the result: wallet.log and the
+            // parity attachment (parityBreakdownForReport) both go out with the
+            // support report, and a message can carry a path.
+            log.warn("ParityBreakdown failed ({})", t.javaClass.simpleName)
+            ParityBreakdownRunResult.Failed(t.javaClass.simpleName)
         }
         synchronized(breakdownLock) {
             // A wipe (epoch) or a new transaction (generation) since the start:
