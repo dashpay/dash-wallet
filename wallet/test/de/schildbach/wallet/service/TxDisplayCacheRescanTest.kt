@@ -579,7 +579,7 @@ class TxDisplayCacheRescanTest {
      * cutover; [TxDisplayCacheDao.getCount] counts L1 rows only, by design) takes the
      * KNOWN-zero rebuild on every filter change, and that rebuild writes nothing in mode
      * NONE, so Room never invalidates the Pager. Each filter change must still reach the
-     * live Pager: its source is invalidated and re-created with the new filter flag. Device
+     * live Pager: its source is invalidated and re-created with the new mask. Device
      * repro: one shielded row (Shielded received) kept showing under "Sent" only.
      */
     @Test
@@ -596,14 +596,14 @@ class TxDisplayCacheRescanTest {
         val first = createdPagingSources.last()
         assertEquals(0, first.filterFlag)
 
-        cache.setFilter(TxFilterType.SENT)
+        cache.setFilter(TxDisplayCacheEntry.FLAG_SENT)
         awaitTrue { first.invalid }
         awaitTrue { createdPagingSources.last().filterFlag == TxDisplayCacheEntry.FLAG_SENT }
         val sent = createdPagingSources.last()
 
-        cache.setFilter(TxFilterType.RECEIVED)
+        cache.setFilter(TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED)
         awaitTrue { sent.invalid }
-        awaitTrue { createdPagingSources.last().filterFlag == TxDisplayCacheEntry.FLAG_RECEIVED }
+        awaitTrue { createdPagingSources.last().filterFlag == TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED }
         // Still never filled from dashj after the cutover.
         coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
         coVerify(exactly = 0) { displayDao.seedMissing(any(), any()) }
