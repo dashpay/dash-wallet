@@ -75,7 +75,7 @@ internal fun expectedOpReturnScript(memo: ByteArray): ByteArray {
  *   there — change anywhere else strands a refund). Required: a deposit with
  *   no wallet-owned output is never matched by compact block filters, so it
  *   never confirms in the wallet and its inputs stay counted as spendable
- *   (`MAYA_MAX_CHANGE_DUFFS`). Coin selection can leave no change even when
+ *   (`mayaMaxFeeReserveDuffs`). Coin selection can leave no change even when
  *   the amount leaves room for it, by choosing fewer coins.
  *
  * Returns null when the shape holds, otherwise a human-readable reason.
@@ -163,12 +163,12 @@ internal fun verifyMayaDepositShape(
  *   and the error tells the user not to retry.
  *
  * MAX sells never under-deliver: the quote is [maxSwapDepositAmount], which is
- * the engine's Max less the deposit's extra outputs and a kept change, and the
- * deposit then pays exactly that as an ordinary fixed-amount send — quote and
- * payment are equal by construction, so there is no gap for NEAR Intents to
- * refuse. The change keeps a wallet-owned output in the transaction so it
- * confirms and settles normally (a changeless drain did not — see
- * `MAYA_MAX_CHANGE_DUFFS`). A balance drop between quote and build is caught
+ * `spendable − fee reserve`, and the deposit then pays exactly that as an
+ * ordinary fixed-amount send — quote and payment are equal by construction, so
+ * there is no gap for NEAR Intents to refuse. The reserve's unused remainder
+ * returns as change, which also keeps a wallet-owned output in the transaction
+ * so it confirms and settles normally (a changeless drain did not — see
+ * `mayaMaxFeeReserveDuffs`). A balance drop between quote and build is caught
  * by the pre-build re-measurement.
  */
 class MayaBlockchainApiImpl @Inject constructor(
@@ -328,7 +328,7 @@ class MayaBlockchainApiImpl @Inject constructor(
             // would execute a swap for an amount the user never agreed to. Abort
             // with a recoverable error and let the user re-quote instead.
             //
-            // This can only fire on a real balance drop: the quote priced a
+            // This can only fire on a real balance drop: the quote reserved for a
             // worst-case 80-byte memo, so re-measuring with the actual (shorter
             // or equal) memo can only raise the ceiling, never lower it.
             if (swapTradeUIModel.maximum) {
@@ -352,7 +352,7 @@ class MayaBlockchainApiImpl @Inject constructor(
 
             // Build + sign with the funding inputs RESERVED, no broadcast.
             // A MAX sell is an ORDINARY fixed-amount send of
-            // the engine's Max less the outputs and change (maxMayaDepositDuffs), not a drain — so it
+            // `spendable − reserve` (maxMayaDepositDuffs), not a drain — so it
             // names its amount like any other deposit and leaves change. The
             // flag only marks sweep scale, for the app-locked-output guard.
             val payment = sdkL1SendService.buildDeferredMayaDeposit(

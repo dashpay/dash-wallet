@@ -53,6 +53,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.withContext
 import org.bitcoinj.core.Address
@@ -507,6 +508,22 @@ class SendCoinsViewModel @Inject constructor(
                 // reads [maxBlockedByCatchUp] when the post reaches it.
                 fullScanPending = state.replaying || !state.isSynced()
                 _isBlockchainReplaying.postValue(state.blocksFixedPayment(firstSyncDone))
+            }
+            .launchIn(viewModelScope)
+
+        // A post-cutover dry run refused against the engine's Max ([executeDryrun]) can have read
+        // it mid-replay. The Max can then grow while the shown balance does not (a replay
+        // rebuilds the ledger behind a held total), and nothing else would check the payment
+        // again. When the sync state moves (a replay starts or ends, a block arrives), check an
+        // insufficient-funds outcome again.
+        blockchainStateDao.observeState()
+            .filterNotNull()
+            .map { it.replaying to it.bestChainHeight }
+            .distinctUntilChanged()
+            .onEach {
+                if (dryRunOutcome?.exception is InsufficientMoneyException) {
+                    scheduleDryRun()
+                }
             }
             .launchIn(viewModelScope)
 
