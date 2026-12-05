@@ -33,6 +33,7 @@ import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
+import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import de.schildbach.wallet.service.platform.sdk.externalSendSupport
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
@@ -101,6 +102,10 @@ sealed class ExternalSendStatus {
  */
 internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isMax: Boolean): Boolean =
     isMax && toCore && source == SendBalance.SHIELDED
+
+/** A Core → Core pair. */
+internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
+    source == SendBalance.CORE && destinationKind == SendBalance.CORE
 
 /** What the recipient of a [withdrawalCoreFeeIncluded] withdrawal of [amount] receives. */
 internal fun amountAfterWithdrawalCoreFee(amount: Dash): Dash = amount - Dash(WITHDRAWAL_CORE_FEE_DUFFS)
@@ -266,10 +271,16 @@ data class ExternalSendUIState(
 
     /**
      * What the amount may not exceed: the max sendable when known, else the balance; for a
-     * pair whose Max is its bound ([maxBoundsAmount]) the max sendable only (null blocks).
+     * pair whose Max is its bound ([maxBoundsAmount]) the max sendable only (null blocks). A
+     * typed Core → Core amount pays its fee on top, so it must leave the least fee of a payment
+     * out of the pooled balance ([coreToCoreAmountCeilingDuffs]); the SDK would otherwise refuse
+     * it for the fee only after the confirm sheet.
      */
     val limit: Dash?
         get() {
+            if (source == SendBalance.CORE && destination is SendDestination.Core && !isMax) {
+                return coreToCoreAmountCeilingDuffs(balance?.duffs)?.let(::Dash)
+            }
             val bound = maxAmountBound(source, destination is SendDestination.Core, isMax, maxSendable)
             return if (maxIsTheBound) bound else bound ?: balance
         }
@@ -688,8 +699,10 @@ class ExternalSendViewModel internal constructor(
                 emit(balance to max)
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and the
                 // balance feed is distinct: an unchanged balance never re-reads it. So a failed
-                // read is retried on the balance poll cadence until it is known.
-                while (max == null && maxBoundsAmount(source, destinationKind)) {
+                // read is retried on the balance poll cadence until it is known. Core → Core too:
+                // its Max is unknown while the payable-coin count behind its fee reserve cannot
+                // be read, which an unchanged balance would never re-read either.
+                while (max == null && (maxBoundsAmount(source, destinationKind) || isCoreToCore(source, destinationKind))) {
                     delay(maxRetryDelayMs)
                     max = service.maxSendable(source, destinationKind)
                     if (max != null) emit(balance to max)
@@ -762,7 +775,7 @@ class ExternalSendViewModel internal constructor(
         _uiState.update { it.copy(confirm = ExternalSendConfirm(request)) }
         feeJob?.cancel()
         feeJob = viewModelScope.launch {
-            val fee = service.estimateFee(request.source, balanceKindOf(request.destination))
+            val fee = service.estimateFee(request.source, balanceKindOf(request.destination), request.isMax)
             _uiState.update { state ->
                 val confirm = state.confirm
                 if (confirm?.request == request) {

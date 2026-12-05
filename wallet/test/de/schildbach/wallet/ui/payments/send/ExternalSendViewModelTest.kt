@@ -19,6 +19,7 @@ package de.schildbach.wallet.ui.payments.send
 
 import androidx.lifecycle.SavedStateHandle
 import de.schildbach.wallet.service.platform.sdk.Bech32m
+import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
@@ -105,7 +106,9 @@ class ExternalSendViewModelTest {
         override suspend fun resolveIdentity(identityIdBase58: String): IdentityResolution = resolution
         /** When set, [estimateFee] suspends on it (a slow fee read). */
         var feeGate: CompletableDeferred<Unit>? = null
-        override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance): FeeEstimate? {
+        var lastFeeIsMax: Boolean? = null
+        override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance, isMax: Boolean): FeeEstimate? {
+            lastFeeIsMax = isMax
             feeGate?.await()
             return fee
         }
@@ -413,12 +416,37 @@ class ExternalSendViewModelTest {
 
     @Test
     fun continue_isBoundedByTheMaxSendable_whenKnown() {
-        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformP2shAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        viewModel.type("1.5")
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun coreToCore_typedAmount_mustLeaveTheLeastFeeOfAPayment() {
+        // The fee of a typed Core payment is paid on top: an amount the pooled balance covers
+        // but not with that fee is refused here, not by the SDK after the confirm sheet.
+        service.balances.getValue(SendBalance.CORE).value = oneDash
         service.max[SendBalance.CORE] = oneDash
         val viewModel = buildViewModel()
         viewModel.goToAmount(coreAddress)
-        viewModel.type("1.5")
+        viewModel.type("1")
+        assertEquals(Dash(oneDash.duffs - CORE_PAYMENT_LEAST_FEE_DUFFS), viewModel.uiState.value.limit)
+        assertTrue(viewModel.uiState.value.exceedsBalance)
         assertFalse(viewModel.uiState.value.canContinueAmount)
+
+        viewModel.onKeyInput("back")
+        viewModel.type("0.99")
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+
+        // A Max takes its fee out of the amount, so it may be the whole pooled balance.
+        viewModel.onMaxClick()
+        assertTrue(viewModel.uiState.value.isMax)
+        assertEquals(oneDash, viewModel.uiState.value.amount)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
     }
 
     @Test
@@ -549,6 +577,8 @@ class ExternalSendViewModelTest {
         )
         assertEquals(service.fee, confirm.fee)
         assertFalse(confirm.feeLoading)
+        // The Max's own fee figure was asked for (every payable coin, uncapped).
+        assertEquals(true, service.lastFeeIsMax)
         // A Core Max: the fee comes out of the amount.
         assertTrue(confirm.feeIncluded)
         assertEquals(twoDash - Dash(1_000), confirm.recipientAmount)
@@ -590,6 +620,7 @@ class ExternalSendViewModelTest {
         viewModel.type("1")
         viewModel.onAmountContinue()
         assertNull(requireNotNull(viewModel.confirmedRequest()).coreMaxFee)
+        assertEquals(false, service.lastFeeIsMax)
     }
 
     @Test
@@ -627,6 +658,26 @@ class ExternalSendViewModelTest {
 
         assertEquals(oneDash, viewModel.uiState.value.maxSendable)
         assertTrue(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun coreToCore_aFailedMaxRead_isRetried_whileTheBalanceIsUnchanged() {
+        // The payable-coin count behind the Max reserve could not be read: Max is unknown.
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = null
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        assertNull(viewModel.uiState.value.maxSendable)
+
+        // The count recovers with the balance unchanged (the feed is distinct): the retry
+        // brings Max back.
+        service.max[SendBalance.CORE] = twoDash
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+
+        assertEquals(twoDash, viewModel.uiState.value.maxSendable)
+        viewModel.onMaxClick()
+        assertTrue(viewModel.uiState.value.isMax)
     }
 
     @Test

@@ -1585,6 +1585,16 @@ class SdkL1SendService internal constructor(
         minOf(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(pooledUtxoCountOrNull()))
 
     /**
+     * The fee reserve for a payment of (nearly) the whole pooled balance, which must spend every
+     * coin a payment can spend: [sendAllFeeReserveDuffs] over
+     * [SdkL1SendSource.pooledSpendableUtxoCount], NOT capped (the capped [sendFeeReserveDuffs]
+     * would leave such a payment short of its fee in a wallet of many small coins). CoinJoin
+     * coins are not counted. Null when the wallet is not bound or the count cannot be read: no
+     * figure is a safe bound then. Reads only; throws nothing but a cancellation.
+     */
+    suspend fun maxPaymentFeeReserveDuffs(): Long? = pooledUtxoCountOrNull()?.let { sendAllFeeReserveDuffs(it) }
+
+    /**
      * The fee a Max preview shows for a send-all of [spendableDuffs], or null when no send-all
      * of it can deliver anything.
      *
