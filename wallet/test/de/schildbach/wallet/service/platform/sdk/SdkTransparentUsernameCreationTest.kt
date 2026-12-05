@@ -43,6 +43,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.TestScope
 import org.dashfoundation.dashsdk.errors.DashSdkError
@@ -51,6 +52,7 @@ import org.dashfoundation.dashsdk.wallet.TrackedAssetLock
 import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -1107,6 +1109,239 @@ class SdkTransparentUsernameCreationTest {
 
     // ── a name-only retry the process lost ───────────────────────────────
 
+    @Test
+    fun `a name-only retry records its verification link in the write that starts it`() = runTest {
+        val source = source(lockAfterFailure = null)
+        coEvery { source.registerDpnsName(walletIdHex, identityId, "alice3") } returns "alice3.dash"
+        val journal = de.schildbach.wallet.service.platform.InMemoryRequestedNameJournal()
+        val started = mutableListOf<de.schildbach.wallet.service.platform.RequestedNameContext>()
+        val recording = object : de.schildbach.wallet.service.platform.RequestedNameJournal by journal {
+            override suspend fun beginNameOnlyRetry(request: de.schildbach.wallet.service.platform.RequestedNameContext) {
+                started += request
+                journal.beginNameOnlyRetry(request)
+            }
+        }
+        val appScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+        try {
+            assertTrue(
+                instance(source, recording, RetryRun(), appScope)
+                    .retryNameForExistingIdentity(identityIdBase58, "alice3", null, "https://x.com/alice3")
+            )
+            assertEquals(listOf("https://x.com/alice3"), started.map { it.verificationLink })
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    @Test
+    fun `verification link saves land in order and a wipe refuses a later one`() = runTest {
+        val saved = mutableListOf<String>()
+        val verifySave = CompletableDeferred<Unit>()
+        val fence = WalletSecretWriteFence()
+        val appScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+        try {
+            val creation = instance(
+                source(lockAfterFailure = null),
+                de.schildbach.wallet.service.platform.InMemoryRequestedNameJournal(),
+                RetryRun(),
+                appScope,
+                fence = fence,
+                saveRequestedLink = { if (it.isNotEmpty()) verifySave.await(); saved += it }
+            )
+            assertNotNull(creation.saveVerificationLink("https://x.com/alice3"))
+            assertNotNull(creation.saveVerificationLink(""))
+            runCurrent()
+            assertTrue(saved.isEmpty())
+
+            verifySave.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(listOf("https://x.com/alice3", ""), saved)
+
+            fence.raise()
+            assertNull(creation.saveVerificationLink("https://x.com/alice4"))
+            advanceUntilIdle()
+            assertEquals(listOf("https://x.com/alice3", ""), saved)
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    @Test
+    fun `a wallet wipe waits for a pending verification link save`() = runTest {
+        val save = CompletableDeferred<Unit>()
+        val fence = WalletSecretWriteFence()
+        val appScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+        try {
+            val creation = instance(
+                source(lockAfterFailure = null),
+                de.schildbach.wallet.service.platform.InMemoryRequestedNameJournal(),
+                RetryRun(),
+                appScope,
+                fence = fence,
+                saveRequestedLink = { save.await() }
+            )
+            assertNotNull(creation.saveVerificationLink("https://x.com/alice3"))
+            val quiesced = async { fence.raiseAndQuiesce(WalletSecretWriteFence.WIPE_QUIESCE_TIMEOUT_MS) }
+            runCurrent()
+            assertFalse("the wipe must wait for the save", quiesced.isCompleted)
+
+            save.complete(Unit)
+            runCurrent()
+            assertTrue(quiesced.await())
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    @Test
+    fun `a name-only retry waits for a pending Skip and refuses after a failed one`() = runTest {
+        val source = source(lockAfterFailure = null)
+        coEvery { source.registerDpnsName(walletIdHex, identityId, "alice3") } returns "alice3.dash"
+        val journal = de.schildbach.wallet.service.platform.InMemoryRequestedNameJournal()
+        val started = mutableListOf<de.schildbach.wallet.service.platform.RequestedNameContext>()
+        val recording = object : de.schildbach.wallet.service.platform.RequestedNameJournal by journal {
+            override suspend fun beginNameOnlyRetry(request: de.schildbach.wallet.service.platform.RequestedNameContext) {
+                started += request
+                journal.beginNameOnlyRetry(request)
+            }
+        }
+        val skipSave = CompletableDeferred<Unit>()
+        var failSave = false
+        val appScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+        try {
+            val creation = instance(source, recording, RetryRun(), appScope, saveRequestedLink = {
+                skipSave.await()
+                if (failSave) throw java.io.IOException("disk full")
+            })
+            failSave = true
+            val skip = requireNotNull(creation.saveVerificationLink(""))
+            val refused = async { creation.retryNameForExistingIdentity(identityIdBase58, "alice3", null) }
+            runCurrent()
+            assertTrue("the retry must wait for the Skip", started.isEmpty() && !refused.isCompleted)
+            skipSave.complete(Unit)
+            assertFalse(refused.await())
+            assertFalse("the Skip reports it was not saved", skip.await())
+            assertTrue(started.isEmpty())
+
+            // a retry that names its link itself replaces the saved one, so it is not refused,
+            // and a later retry that keeps the saved link is no longer refused either
+            assertTrue(creation.retryNameForExistingIdentity(identityIdBase58, "alice3", null, ""))
+            advanceUntilIdle()
+            assertTrue(creation.retryNameForExistingIdentity(identityIdBase58, "alice3", null))
+            assertEquals(listOf<String?>("", null), started.map { it.verificationLink })
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    @Test
+    fun `a Skip requested while a retry is being checked is saved before the retry records itself`() = runTest {
+        val source = source(lockAfterFailure = null)
+        coEvery { source.registerDpnsName(walletIdHex, identityId, "alice3") } returns "alice3.dash"
+        val events = mutableListOf<String>()
+        val journal = de.schildbach.wallet.service.platform.InMemoryRequestedNameJournal()
+        val recording = object : de.schildbach.wallet.service.platform.RequestedNameJournal by journal {
+            override suspend fun beginNameOnlyRetry(request: de.schildbach.wallet.service.platform.RequestedNameContext) {
+                events += "retry recorded"
+                journal.beginNameOnlyRetry(request)
+            }
+        }
+        val checking = CompletableDeferred<Unit>()
+        val skipSave = CompletableDeferred<Unit>()
+        var failSkip = false
+        val appScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+        try {
+            val creation = instance(
+                source,
+                recording,
+                RetryRun(),
+                appScope,
+                nameAlreadyTaken = { _, _ -> checking.await(); false },
+                saveRequestedLink = {
+                    skipSave.await()
+                    if (failSkip) throw java.io.IOException("disk full")
+                    events += "link saved: '$it'"
+                }
+            )
+            failSkip = true
+            val retry = async { creation.retryNameForExistingIdentity(identityIdBase58, "alice3", null) }
+            runCurrent()
+            val skip = requireNotNull(creation.saveVerificationLink(""))
+            checking.complete(Unit)
+            runCurrent()
+            assertTrue("the retry must wait for the Skip: $events", events.isEmpty())
+
+            skipSave.complete(Unit)
+            assertFalse(skip.await())
+            assertFalse("a failed Skip refuses the retry that keeps the saved link", retry.await())
+            assertTrue(events.isEmpty())
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    @Test
+    fun `a successful Skip requested during a retry check lands before the retry records itself`() = runTest {
+        val source = source(lockAfterFailure = null)
+        coEvery { source.registerDpnsName(walletIdHex, identityId, "alice3") } returns "alice3.dash"
+        val events = mutableListOf<String>()
+        val journal = de.schildbach.wallet.service.platform.InMemoryRequestedNameJournal()
+        val recording = object : de.schildbach.wallet.service.platform.RequestedNameJournal by journal {
+            override suspend fun beginNameOnlyRetry(request: de.schildbach.wallet.service.platform.RequestedNameContext) {
+                events += "retry recorded"
+                journal.beginNameOnlyRetry(request)
+            }
+        }
+        val checking = CompletableDeferred<Unit>()
+        val skipSave = CompletableDeferred<Unit>()
+        val appScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+        try {
+            val creation = instance(
+                source,
+                recording,
+                RetryRun(),
+                appScope,
+                nameAlreadyTaken = { _, _ -> checking.await(); false },
+                saveRequestedLink = { skipSave.await(); events += "link saved: '$it'" }
+            )
+            val retry = async { creation.retryNameForExistingIdentity(identityIdBase58, "alice3", null) }
+            runCurrent()
+            requireNotNull(creation.saveVerificationLink(""))
+            checking.complete(Unit)
+            runCurrent()
+            assertTrue(events.isEmpty())
+
+            skipSave.complete(Unit)
+            assertTrue(retry.await())
+            assertEquals(listOf("link saved: ''", "retry recorded"), events)
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    @Test
+    fun `a failed follow-up write after a saved link does not refuse a later retry`() = runTest {
+        val source = source(lockAfterFailure = null)
+        coEvery { source.registerDpnsName(walletIdHex, identityId, "alice3") } returns "alice3.dash"
+        val saved = mutableListOf<String>()
+        val appScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+        try {
+            val creation = instance(
+                source,
+                de.schildbach.wallet.service.platform.InMemoryRequestedNameJournal(),
+                RetryRun(),
+                appScope,
+                saveRequestedLink = { saved += it }
+            )
+            assertNotNull(creation.saveVerificationLink("https://x.com/alice3") { throw java.io.IOException("room") })
+
+            assertTrue(creation.retryNameForExistingIdentity(identityIdBase58, "alice3", null))
+            assertEquals(listOf("https://x.com/alice3"), saved)
+        } finally {
+            appScope.cancel()
+        }
+    }
+
     /** One process's instance, sharing [journal] (the durable store) with the others. */
     private fun TestScope.instance(
         source: TransparentUsernameSource,
@@ -1115,7 +1350,9 @@ class SdkTransparentUsernameCreationTest {
         appScope: CoroutineScope? = null,
         nameAlreadyTaken: suspend (String, String) -> Boolean = { _, _ -> false },
         recordVerifyObligation: suspend (String, String) -> Unit = { _, label -> run.obligations += label to false },
-        driveCreationState: suspend (IdentityCreationState, String?) -> Unit = { state, error -> run.states += state to error }
+        driveCreationState: suspend (IdentityCreationState, String?) -> Unit = { state, error -> run.states += state to error },
+        fence: WalletSecretWriteFence = WalletSecretWriteFence(),
+        saveRequestedLink: suspend (String) -> Unit = {}
     ) = SdkTransparentUsernameCreation(
         source = source,
         cutoverCommitted = { true },
@@ -1127,7 +1364,9 @@ class SdkTransparentUsernameCreationTest {
         nameAlreadyTaken = nameAlreadyTaken,
         fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock(),
         nameJournal = journal,
-        recordVerifyObligation = recordVerifyObligation
+        recordVerifyObligation = recordVerifyObligation,
+        secretWriteFence = fence,
+        saveRequestedLink = saveRequestedLink
     ).also { it.ioDispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler) }
 
     /** A name-only retry whose process dies while its name is being submitted. */

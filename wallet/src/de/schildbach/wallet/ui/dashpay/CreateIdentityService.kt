@@ -41,6 +41,8 @@ import de.schildbach.wallet.service.platform.work.contestedNameListsCanMatch
 import de.schildbach.wallet.service.platform.work.isOwnContestedCandidate
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.INVITE_ALREADY_USED_MESSAGE
+import de.schildbach.wallet.ui.isInviteAlreadyUsedError
+import de.schildbach.wallet.ui.main.needsNewName
 import de.schildbach.wallet.ui.dashpay.UserAlert.Companion.INVITATION_NOTIFICATION_ICON
 import de.schildbach.wallet.ui.dashpay.UserAlert.Companion.INVITATION_NOTIFICATION_TEXT
 import de.schildbach.wallet.ui.dashpay.work.GetUsernameVotingResultOperation
@@ -173,6 +175,36 @@ internal fun isDualPrimaryClobbered(primary: String?, secondary: String?): Boole
         )
 
 /**
+ * The error for a contested name whose contenders do not list this identity. Platform's index can
+ * lag the registration, so the first miss stays retryable; a miss after that retry asks for a new name.
+ */
+internal fun missingContenderMessage(username: String, identityId: String, retried: Boolean): String =
+    if (retried) {
+        "$username does not have $identityId as a contender"
+    } else {
+        "$username does not list $identityId as a contender yet; $MISSING_CONTENDER_RETRYABLE"
+    }
+
+private const val MISSING_CONTENDER_RETRYABLE = "a retry may find it"
+
+/** The first miss of [missingContenderMessage]: the same name is retried, not replaced. */
+internal fun isRetryableMissingContender(errorMessage: String?): Boolean =
+    errorMessage?.endsWith(MISSING_CONTENDER_RETRYABLE) == true
+
+/** Which identity and name a recorded first contender miss belongs to. */
+internal fun missingContenderKey(identityId: String?, username: String?): String = "$identityId:$username"
+
+/**
+ * The invite was used or the name has to change, so a retry would only repeat the failure. A missing
+ * domain document is not terminal: a retry rewinds it to the preorder.
+ */
+internal fun isTerminalIdentityCreationError(creationStateErrorMessage: String?): Boolean =
+    isInviteAlreadyUsedError(creationStateErrorMessage) || (
+        needsNewName(creationStateErrorMessage) &&
+            creationStateErrorMessage?.contains("missing domain document for") != true
+        )
+
+/**
  * The record mutation for one SDK invite-DPNS Broadcast, with NO wrapper
  * adoption: only the per-type STATUS advances — the record's username fields
  * are the REQUESTED names and stay untouched (the invariant the S22 11.10.51
@@ -217,9 +249,11 @@ internal fun repairClaimedInviteRecordNames(
 ) {
     if (newPrimary != null && newPrimary != record.username) {
         record.username = newPrimary
+        record.preorderSalt = null
     }
     if (newSecondary != null && record.usernameSecondary == null) {
         record.usernameSecondary = newSecondary
+        record.preorderSaltSecondary = null
     }
 }
 
@@ -422,15 +456,31 @@ class CreateIdentityService : LifecycleService() {
 
         GlobalScope.launch {
             var isInvite = false
+            var errorMessage = exception.message
             if (this@CreateIdentityService::blockchainIdentityData.isInitialized) {
                 log.error("[${blockchainIdentityData.creationState}(error)]", exception)
                 identityRepository.updateIdentityCreationState(blockchainIdentityData, blockchainIdentityData.creationState, exception)
+                errorMessage = blockchainIdentityData.creationStateErrorMessage
+                if (isRetryableMissingContender(errorMessage)) {
+                    // best effort: without it the next miss only counts as a first miss again
+                    try {
+                        blockchainIdentityDataDao.set(
+                            BlockchainIdentityConfig.MISSING_CONTENDER_NAME,
+                            missingContenderKey(blockchainIdentityData.userId, blockchainIdentityData.username)
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        log.warn("could not record the first missing-contender error", e)
+                    }
+                }
                 if (this@CreateIdentityService::blockchainIdentity.isInitialized) {
                     identityRepository.updateBlockchainIdentityData(blockchainIdentityData, blockchainIdentity)
                 }
                 isInvite = blockchainIdentityData.usingInvite
             }
-            createIdentityNotification.displayErrorAndStopService(isInvite)
+            val terminal = isTerminalIdentityCreationError(errorMessage)
+            createIdentityNotification.displayErrorAndStopService(isInvite, terminal)
         }
         workInProgress = false
     }
@@ -551,6 +601,7 @@ class CreateIdentityService : LifecycleService() {
 
     private suspend fun createIdentity(username: String?, usernameSecondary: String?, retryWithNewUserName: Boolean) {
         log.info("username registration starting($username, $retryWithNewUserName)")
+        if (retryWithNewUserName) blockchainIdentityDataDao.remove(BlockchainIdentityConfig.MISSING_CONTENDER_NAME)
         org.bitcoinj.core.Context.propagate(walletApplication.wallet!!.context)
         val timerEntireProcess = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_USERNAME_CREATE)
         val timerStep1 = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_USERNAME_CREATE_STEP_1)
@@ -1094,6 +1145,7 @@ class CreateIdentityService : LifecycleService() {
 
     private suspend fun createIdentityFromInvitation(username: String?, usernameSecondary: String?, invite: InvitationLinkData?, retryWithNewUserName: Boolean = false) {
         log.info("username registration starting from invitation")
+        if (retryWithNewUserName) blockchainIdentityDataDao.remove(BlockchainIdentityConfig.MISSING_CONTENDER_NAME)
         val timerInviteProcess = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_INVITATION_CLAIM)
 
         val blockchainIdentityDataTmp = identityRepository.loadBlockchainIdentityData()
@@ -1415,8 +1467,25 @@ class CreateIdentityService : LifecycleService() {
                     error("${blockchainIdentityData.username} not found because there are no contenders")
                 }
 
-                val documentWithVotes = contenders.map[blockchainIdentity.uniqueIdentifier]
-                    ?: error("${blockchainIdentityData.username} does not have ${blockchainIdentity.uniqueIdentifier} as a contender")
+                val documentWithVotes = contenders.map[blockchainIdentity.uniqueIdentifier] ?: run {
+                    // the first miss is recorded with its error, by the exception handler
+                    val retried = blockchainIdentityDataDao.get(BlockchainIdentityConfig.MISSING_CONTENDER_NAME) ==
+                        missingContenderKey(blockchainIdentityData.userId, blockchainIdentityData.username)
+                    error(
+                        missingContenderMessage(
+                            blockchainIdentityData.username!!,
+                            blockchainIdentity.uniqueIdentifier.toString(),
+                            retried
+                        )
+                    )
+                }
+                try {
+                    blockchainIdentityDataDao.remove(BlockchainIdentityConfig.MISSING_CONTENDER_NAME)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("could not clear the missing-contender marker", e)
+                }
 
                 val document = DomainDocument(
                     platformRepo.platform.names.deserialize(documentWithVotes.serializedDocument!!)
@@ -1659,6 +1728,12 @@ class CreateIdentityService : LifecycleService() {
         }
 
         if (blockchainIdentityData.creationState <= preorderRegistering) {
+            val salt = blockchainIdentity.saltForUsername(username, false)
+            when (usernameType) {
+                UsernameType.Primary -> blockchainIdentityData.preorderSalt = salt
+                UsernameType.Secondary -> blockchainIdentityData.preorderSaltSecondary = salt
+            }
+            identityRepository.updateBlockchainIdentityData(blockchainIdentityData)
             identityRepository.updateIdentityCreationState(blockchainIdentityData, preorderRegistering)
             //
             // Step 4: Preorder the username
