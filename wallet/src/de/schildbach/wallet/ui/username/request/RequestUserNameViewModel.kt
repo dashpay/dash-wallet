@@ -1403,6 +1403,17 @@ class RequestUserNameViewModel @Inject constructor(
 
     fun skipVerification() {
         _requestedUserNameLink.value = null
+        enqueueLinkWrite { identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, "") }
+    }
+
+    private var linkWrite: Job? = null
+
+    private fun enqueueLinkWrite(write: suspend () -> Unit) {
+        val previous = linkWrite
+        linkWrite = viewModelScope.launch(Dispatchers.IO) {
+            previous?.join()
+            write()
+        }
     }
 
     private suspend fun updateConfig(submission: UsernameSubmission, writeLink: Boolean = true) {
@@ -1539,21 +1550,16 @@ class RequestUserNameViewModel @Inject constructor(
     }
 
     fun verify() {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, _requestedUserNameLink.value ?: "")
-                identityConfig.get(IDENTITY_ID)?.let { identityId ->
-                    // this may always return null because the request hasn't been added yet.
-                    val usernameRequest = usernameRequestDao.getRequest(
-                        UsernameRequest.getRequestId(
-                            identityId,
-                            requestedUserName!!
-                        )
-                    )
-                    usernameRequest?.let { request ->
-                        request.link = _requestedUserNameLink.value
-                        usernameRequestDao.update(usernameRequest)
-                    }
+        val link = _requestedUserNameLink.value
+        val username = requestedUserName
+        enqueueLinkWrite {
+            identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, link ?: "")
+            val identityId = identityConfig.get(IDENTITY_ID)
+            if (identityId != null && username != null) {
+                // this may always return null because the request hasn't been added yet.
+                usernameRequestDao.getRequest(UsernameRequest.getRequestId(identityId, username))?.let { request ->
+                    request.link = link
+                    usernameRequestDao.update(request)
                 }
             }
         }

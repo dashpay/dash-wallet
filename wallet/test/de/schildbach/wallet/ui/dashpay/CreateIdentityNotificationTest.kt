@@ -21,13 +21,20 @@ import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
+import android.os.Looper
 import androidx.lifecycle.LifecycleService
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet.database.entity.BlockchainIdentityBaseData
+import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
+import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.ui.INVITE_ALREADY_USED_MESSAGE
 import de.schildbach.wallet.ui.main.MainActivity
+import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.flow.MutableSharedFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -49,6 +56,29 @@ class CreateIdentityNotificationTest {
         val posted = shadowOf(manager).getNotification(Constants.NOTIFICATION_ID_DASHPAY_CREATE_IDENTITY_ERROR)
         return requireNotNull(posted)
     }
+
+    @Test
+    fun `the failure state does not cancel the failure notification`() {
+        val states = MutableSharedFlow<BlockchainIdentityBaseData>(extraBufferCapacity = 4)
+        val config = mockk<BlockchainIdentityConfig> { every { observeBase() } returns states }
+        val service = Robolectric.buildService(HostService::class.java).create().get()
+        val notification = CreateIdentityNotification(service, config)
+        val manager = service.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notification.startServiceForeground()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        notification.displayErrorAndStopService(isInvite = true, terminal = true)
+        states.tryEmit(state(IdentityCreationState.IDENTITY_REGISTERING, INVITE_ALREADY_USED_MESSAGE))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNotNull(shadowOf(manager).getNotification(Constants.NOTIFICATION_ID_DASHPAY_CREATE_IDENTITY_ERROR))
+
+        states.tryEmit(state(IdentityCreationState.IDENTITY_REGISTERING, null))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull(shadowOf(manager).getNotification(Constants.NOTIFICATION_ID_DASHPAY_CREATE_IDENTITY_ERROR))
+    }
+
+    private fun state(creationState: IdentityCreationState, error: String?) =
+        BlockchainIdentityBaseData(creationState, error, "alice", null, "id", false)
 
     @Test
     fun `a terminal failure offers no retry and opens the app`() {

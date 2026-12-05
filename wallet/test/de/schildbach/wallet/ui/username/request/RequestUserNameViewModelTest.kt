@@ -79,6 +79,7 @@ import org.bitcoinj.evolution.AssetLockTransaction
 import org.bitcoinj.script.ScriptBuilder
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -465,6 +466,28 @@ class RequestUserNameViewModelTest {
         coVerify(exactly = 1, timeout = 5_000) {
             transparentUsernameCreation.retryNameForExistingIdentity(any(), "alice3", null, "")
         }
+    }
+
+    @Test
+    fun skipVerification_clearsTheSavedLinkAfterAnEarlierVerifyWrite() = runVmTest {
+        val written = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val verifyWriteGate = CompletableDeferred<Unit>()
+        coEvery { identityConfig.get(BlockchainIdentityConfig.IDENTITY_ID) } returns null
+        coEvery { identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, any()) } coAnswers {
+            val link = secondArg<String>()
+            if (link.isNotEmpty()) verifyWriteGate.await()
+            written.add(link)
+        }
+        val viewModel = viewModel()
+        viewModel.requestedUserName = "alice3"
+        viewModel.setRequestedUserNameLink("https://x.com/alice3")
+        viewModel.verify()
+        viewModel.skipVerification()
+        verifyWriteGate.complete(Unit)
+
+        awaitReal("both link writes") { written.size == 2 }
+        assertEquals(listOf("https://x.com/alice3", ""), written.toList())
+        assertNull(viewModel.requestedUserNameLink.value)
     }
 
     @Test

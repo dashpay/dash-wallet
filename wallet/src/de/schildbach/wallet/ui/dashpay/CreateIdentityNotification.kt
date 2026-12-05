@@ -108,7 +108,9 @@ class CreateIdentityNotification(
 
     private fun startObservingIdentityCreationState() = blockchainIdentityDataDao.observeBase()
         .onEach {
-            notificationManager.cancel(Constants.NOTIFICATION_ID_DASHPAY_CREATE_IDENTITY_ERROR)
+            if (it.creationStateErrorMessage == null) {
+                notificationManager.cancel(Constants.NOTIFICATION_ID_DASHPAY_CREATE_IDENTITY_ERROR)
+            }
             when (it.creationState) {
                 IdentityCreationState.NONE,
                 IdentityCreationState.UPGRADING_WALLET,
