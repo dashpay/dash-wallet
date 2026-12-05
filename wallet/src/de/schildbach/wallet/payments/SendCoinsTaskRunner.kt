@@ -966,6 +966,31 @@ class SendCoinsTaskRunner @Inject constructor(
     suspend fun isCutoverCommitted(): Boolean = sdkL1SendService.cutoverCommitted()
 
     /**
+     * The fee reserve of a fixed payment the SDK sends: what the send screen's dry run holds
+     * back from the balance and shows as the fee ([SdkL1SendService.sendFeeReserveDuffs]).
+     */
+    suspend fun sdkSendFeeReserve(): Coin = Coin.valueOf(sdkL1SendService.sendFeeReserveDuffs())
+
+    /**
+     * [sdkSendFeeReserve] for callers outside the wallet module, once the cutover is committed.
+     * Before it dashj builds the payment at its own rate, and the allowance is the one those
+     * callers held back then: twenty times dashj's fee per kB.
+     */
+    override suspend fun sendFeeReserve(): Dash =
+        if (sdkL1SendService.cutoverCommitted()) {
+            Dash.valueOf(sdkL1SendService.sendFeeReserveDuffs())
+        } else {
+            org.dash.wallet.common.util.Constants.DEFAULT_TX_FEE.multiply(20)
+        }
+
+    /**
+     * The fee a Max preview shows for a send-all of [spendable], or null when it can deliver
+     * nothing ([SdkL1SendService.sendAllFeePreviewDuffs]).
+     */
+    suspend fun sdkSendAllFee(spendable: Coin): Coin? =
+        sdkL1SendService.sendAllFeePreviewDuffs(spendable.value)?.let { Coin.valueOf(it) }
+
+    /**
      * [isCutoverCommitted] as it changes: the current value, then each change;
      * `null` while the state cannot be read (retried until it can — see
      * [SdkL1SendService.cutoverCommittedFlow]). Fail closed on `null`.

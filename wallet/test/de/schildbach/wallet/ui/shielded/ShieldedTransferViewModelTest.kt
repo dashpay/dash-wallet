@@ -583,11 +583,11 @@ class ShieldedTransferViewModelTest {
 
         assertEquals(ShieldedSubmitState.Success, vm.uiState.value.submitState)
         // first the full 3.00 DASH balance, then minus the estimated
-        // reserve for 4 UTXOs: (4 × 148 + 300) × 2 = 1784 duffs →
-        // 300_000_000 − 1_784 = 299_998_216
+        // reserve for 4 UTXOs: the fee of (4 × 148 + 300) × 2 = 1784 bytes at
+        // 100 duffs per byte, 178_400 duffs → 300_000_000 − 178_400 = 299_821_600
         coVerifyOrder {
             shieldedService.shieldFromWallet(Dash.parse("3.00"))
-            shieldedService.shieldFromWallet(Dash(299_998_216L))
+            shieldedService.shieldFromWallet(Dash(299_821_600L))
         }
         coVerify(exactly = 2) { shieldedService.shieldFromWallet(any()) }
     }
@@ -918,7 +918,7 @@ class ShieldedTransferViewModelTest {
             assertEquals(ShieldedSubmitState.Success, vm.uiState.value.submitState)
             coVerifyOrder {
                 shieldedService.shieldFromWallet(Dash.parse("3.00"))
-                shieldedService.shieldFromWallet(Dash(299_998_216L))
+                shieldedService.shieldFromWallet(Dash(299_821_600L))
             }
             coVerify(exactly = 2) { shieldedService.shieldFromWallet(any()) }
         }
