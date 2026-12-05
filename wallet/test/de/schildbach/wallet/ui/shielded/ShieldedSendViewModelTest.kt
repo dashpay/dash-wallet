@@ -171,4 +171,19 @@ class ShieldedSendViewModelTest {
         status.value = ShieldedSyncStatus.SYNCING
         assertFalse(vm.uiState.value.canContinue)
     }
+
+    @Test
+    fun poolLeavesReady_withTheSheetOpen_confirmClosesItWithoutSubmitting() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onAddressChanged(address)
+        vm.typeAmount("1")
+        vm.onContinue()
+        assertTrue(vm.uiState.value.showConfirm)
+
+        status.value = ShieldedSyncStatus.SYNCING
+        vm.onConfirm()
+        coVerify(exactly = 0) { shieldedService.transferShielded(any(), any(), any()) }
+        assertFalse(vm.uiState.value.showConfirm)
+        assertEquals(ShieldedSubmitState.Idle, vm.uiState.value.submitState)
+    }
 }

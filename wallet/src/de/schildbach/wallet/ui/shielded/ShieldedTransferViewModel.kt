@@ -911,14 +911,20 @@ class ShieldedTransferViewModel @Inject constructor(
      * (Shielded → Dash Wallet only while the shielded balance is READY and no spend reconciles).
      * It says nothing about the amount, only whether the shielded inputs are known at all, so a
      * sheet opened before a reconciliation started cannot submit against inputs it treats as unknown.
-     * That refusal closes the sheet, so the user lands back on the editor instead of re-authenticating
-     * against a Confirm that does nothing.
+     *
+     * Refusals: with no sheet up, a non-positive amount, or a submit already in flight
+     * ([ShieldedSubmitState] other than Idle/NotSent — the double-submit half of `canSubmit`)
+     * nothing changes. Any other readiness failure (`canSubmit` — e.g. the pool left READY while
+     * the sheet was open — or [ShieldedTransferUIState.sourceBalanceSendable]) closes the sheet,
+     * so the user lands back on the editor (Continue disabled, the blocked reason shown) instead
+     * of re-authenticating against a Confirm that does nothing.
      */
     fun onConfirm(confirmedAmount: Dash) {
         val state = _uiState.value
-        if (!state.canSubmit || !state.showConfirm || !confirmedAmount.isPositive) return
-        if (!state.sourceBalanceSendable) {
-            // Back to the editor (Continue disabled, balance Syncing), not a Confirm that does nothing.
+        val submitInFlight = state.submitState != ShieldedSubmitState.Idle &&
+            state.submitState !is ShieldedSubmitState.NotSent
+        if (!state.showConfirm || !confirmedAmount.isPositive || submitInFlight) return
+        if (!state.canSubmit || !state.sourceBalanceSendable) {
             _uiState.value = state.copy(showConfirm = false)
             return
         }

@@ -785,11 +785,19 @@ class ExternalSendViewModel internal constructor(
 
     /**
      * The request the confirm sheet shows, captured BEFORE authentication so the send is
-     * exactly what the user confirmed; null when there is nothing to confirm.
+     * exactly what the user confirmed; null when there is nothing to confirm. When the source
+     * balance became unknown with the sheet up (e.g. a shielded spend began reconciling), the
+     * sheet is closed (as [onDismissConfirm]) and null returned, so Confirm returns the user to
+     * the amount step instead of doing nothing; [submit] re-checks the same after authentication.
      */
     fun confirmedRequest(): ExternalSendRequest? {
         val state = _uiState.value
-        return state.confirm?.request?.takeIf { state.canContinueAmount }
+        val request = state.confirm?.request ?: return null
+        if (state.balance == null) {
+            onDismissConfirm()
+            return null
+        }
+        return request.takeIf { state.canContinueAmount }
     }
 
     /**

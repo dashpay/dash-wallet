@@ -1147,6 +1147,51 @@ class ShieldedTransferViewModelTest {
         vm.onConfirm(captured)
 
         coVerify(exactly = 0) { shieldedService.shieldFromWallet(any()) }
+        assertFalse("the refused sheet closes back to the editor", vm.uiState.value.showConfirm)
+        assertEquals(ShieldedSubmitState.Idle, vm.uiState.value.submitState)
+    }
+
+    @Test
+    fun onConfirm_fromShielded_poolLeavesReadyWithTheSheetOpen_closesItWithoutSubmitting() = runTest(dispatcher) {
+        coEvery { shieldedService.withdrawToCore(any(), any()) } returns SdkWriteResult.Broadcast(Unit)
+        val vm = viewModel()
+        vm.onSwapDirection()
+        vm.onKeyInput("1")
+        vm.onContinue()
+        assertTrue(vm.uiState.value.showConfirm)
+        val captured = vm.uiState.value.amount
+
+        poolSyncStatus.value = ShieldedSyncStatus.SYNCING
+        vm.onConfirm(captured)
+        coVerify(exactly = 0) { shieldedService.withdrawToCore(any(), any()) }
+        assertFalse(vm.uiState.value.showConfirm)
+
+        poolSyncStatus.value = ShieldedSyncStatus.READY
+        vm.onContinue()
+        vm.onConfirm(captured)
+        coVerify(exactly = 1) { shieldedService.withdrawToCore(UNSHIELD_DESTINATION_BASE58, Dash.parse("1")) }
+    }
+
+    @Test
+    fun onConfirm_whileASubmitIsProving_changesNothing() = runTest(dispatcher) {
+        val gate = CompletableDeferred<SdkWriteResult<ShieldFromWalletOutcome>>()
+        coEvery { shieldedService.shieldFromWallet(any()) } coAnswers { gate.await() }
+        val vm = viewModel()
+        vm.typeAmountAndConfirm()
+        assertEquals(ShieldedSubmitState.Proving, vm.uiState.value.submitState)
+
+        val before = vm.uiState.value
+        vm.onConfirm(Dash.parse("1"))
+        assertEquals(before, vm.uiState.value)
+        // Not-ready while in flight: still nothing (the in-flight refusal comes first).
+        poolSyncStatus.value = ShieldedSyncStatus.SYNCING
+        val afterPoolChange = vm.uiState.value
+        vm.onConfirm(Dash.parse("1"))
+        assertEquals(afterPoolChange, vm.uiState.value)
+        assertEquals(ShieldedSubmitState.Proving, vm.uiState.value.submitState)
+        coVerify(exactly = 1) { shieldedService.shieldFromWallet(any()) }
+
+        gate.complete(SdkWriteResult.Broadcast(ShieldFromWalletOutcome.COMPLETED))
     }
 
     @Test

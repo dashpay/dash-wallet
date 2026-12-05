@@ -695,6 +695,30 @@ class ExternalSendViewModelTest {
         assertNull(viewModel.uiState.value.confirm)
     }
 
+    /** The Confirm tap path: the balance became unknown before Confirm, so no PIN prompt; the sheet closes. */
+    @Test
+    fun confirmTap_whileTheSourceBalanceIsUnknown_closesTheSheet_andReturnsNoRequest() {
+        val shielded = service.balances.getValue(SendBalance.SHIELDED)
+        shielded.value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(shieldedAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        viewModel.type("1")
+        viewModel.onAmountContinue()
+        assertTrue(viewModel.uiState.value.confirm != null)
+
+        shielded.value = null
+        assertNull(viewModel.confirmedRequest())
+        assertNull("the refused sheet closes", viewModel.uiState.value.confirm)
+        assertTrue(service.sends.isEmpty())
+
+        shielded.value = twoDash
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        assertTrue(viewModel.submit(request))
+        assertEquals(listOf(request), service.sends)
+    }
+
     @Test
     fun aRunningSend_showsSending_andTheResultWhenItLands_evenOnALaterVisit() {
         service.balances.getValue(SendBalance.SHIELDED).value = twoDash
