@@ -524,6 +524,10 @@ class ShieldedBalanceServiceTest {
             consumed.value
         }
         coEvery { set(DashPayConfig.SHIELD_LOCKS_PLATFORM_CONSUMED, any()) } answers { consumed.value = secondArg() }
+        // The shield-recipient record (DashPayConfigShieldRecipientStore) of the services
+        // built without an in-memory store.
+        coEvery { getPreservingErrors(DashPayConfig.OWN_SHIELDED_ADDRESSES) } returns null
+        coEvery { editPreferences(any()) } just Runs
     }
 
     /** Durable stand-in for [DashPayConfig.SHIELD_LOCKS_PLATFORM_CONSUMED]; share one to model a restart. */
@@ -576,8 +580,8 @@ class ShieldedBalanceServiceTest {
         afterReadyCommitted: suspend () -> Unit = {},
         afterStopFallbackBump: suspend () -> Unit = {},
         freshFundingBlocked: suspend () -> Boolean = { false },
-        seedAssetLockKind: (String, AssetLockKind) -> Unit = { _, _ -> },
         fundingStore: PlatformFundingStore = FundingStore(),
+        shieldRecipientStore: ShieldRecipientStore = InMemoryShieldRecipientStore(),
         coreScriptToAddress: (ByteArray) -> String? = {
             decodeCoreScriptAddress(it, org.bitcoinj.params.TestNet3Params.get())
         }
@@ -596,10 +600,10 @@ class ShieldedBalanceServiceTest {
         afterReadyCommitted = afterReadyCommitted,
         afterStopFallbackBump = afterStopFallbackBump,
         freshFundingBlocked = freshFundingBlocked,
-        seedAssetLockKind = seedAssetLockKind,
         fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock(),
         platformFundingStore = fundingStore,
-        coreScriptToAddress = coreScriptToAddress
+        coreScriptToAddress = coreScriptToAddress,
+        shieldRecipientStore = shieldRecipientStore
     )
 
     /** In-memory [PlatformFundingStore]: a pending record, a completion-unconfirmed set, or a read failure. */
@@ -5016,41 +5020,92 @@ class ShieldedBalanceServiceTest {
     }
 
     /**
-     * Pre-review finding 6: a shield to ANOTHER wallet's Orchard address is a payment,
-     * so its funding lock is seeded [AssetLockKind.SHIELD_EXTERNAL] (sent arrow), not
-     * SHIELD (the own-pool self-transfer look).
+     * A shield to ANOTHER wallet's Orchard address is a payment: its recipient is recorded
+     * durably as an External Send's (and the send marked in flight) BEFORE the SDK builds the
+     * lock, so the lock's history row can never be planned as the own-pool "Internal
+     * Transfer"; once the call returns the lock's txid is recorded and the mark cleared.
      */
     @Test
-    fun shieldFromWalletToAddress_completed_seedsTheLockAsAnExternalShield() = runBlocking {
+    fun shieldFromWalletToAddress_recordsTheRecipientBeforeTheLockIsBuilt() = runBlocking {
         val source = readySource()
-        val seeds = mutableListOf<Pair<String, AssetLockKind>>()
-        val service = service(source, progress = { caughtUpProgress() }, seedAssetLockKind = { h, k -> seeds += h to k })
+        val store = InMemoryShieldRecipientStore()
+        val service = service(source, progress = { caughtUpProgress() }, shieldRecipientStore = store)
         var funded = false
+        var recordAtFunding: ShieldRecipientRecord? = null
         source.shieldLocks = {
             if (funded) listOf(PendingWalletShieldLock("bb".repeat(32) + ":1", 1, 100_000)) else emptyList()
         }
-        source.onFund = { funded = true }
+        source.onFund = {
+            recordAtFunding = store.record
+            funded = true
+        }
 
         service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, walletIdHex)
 
-        assertEquals(listOf("bb".repeat(32) to AssetLockKind.SHIELD_EXTERNAL), seeds)
+        val atFunding = requireNotNull(recordAtFunding) { "the lock was never funded" }
+        assertEquals(setOf(wireHexOf(recipientRaw43)), atFunding.externalRecipients)
+        assertTrue(atFunding.externalSendInFlight)
+        assertEquals(setOf("bb".repeat(32)), store.record.externalLockTxids)
+        assertFalse(store.record.externalSendInFlight)
+        // An External Send never records its payee as the wallet's own.
+        assertTrue(store.record.ownAddresses.isEmpty())
     }
 
-    /** The own-pool shield keeps SHIELD and its self-transfer look. */
+    /** A recipient that cannot be recorded stops the send before anything is submitted. */
     @Test
-    fun shieldFromWallet_completed_seedsTheLockAsAnOwnShield() = runBlocking {
+    fun shieldFromWalletToAddress_unrecordableRecipient_isNotBroadcast() = runBlocking {
         val source = readySource()
-        val seeds = mutableListOf<Pair<String, AssetLockKind>>()
-        val service = service(source, progress = { caughtUpProgress() }, seedAssetLockKind = { h, k -> seeds += h to k })
+        val store = InMemoryShieldRecipientStore(failure = java.io.IOException("datastore"))
+        val service = service(source, progress = { caughtUpProgress() }, shieldRecipientStore = store)
+        var funded = false
+        source.onFund = { funded = true }
+
+        val result = service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, walletIdHex)
+
+        assertTrue(result is SdkWriteResult.NotBroadcast)
+        assertFalse(funded)
+    }
+
+    /** A failed External Send still records the lock it built and clears the in-flight mark. */
+    @Test
+    fun shieldFromWalletToAddress_failedAfterTheLock_recordsTheLockAndClearsInFlight() = runBlocking {
+        val source = readySource()
+        val store = InMemoryShieldRecipientStore()
+        val service = service(source, progress = { caughtUpProgress() }, shieldRecipientStore = store)
         var funded = false
         source.shieldLocks = {
-            if (funded) listOf(PendingWalletShieldLock("cc".repeat(32) + ":0", 1, 100_000)) else emptyList()
+            if (funded) {
+                listOf(PendingWalletShieldLock("dd".repeat(32) + ":0", 2, 100_000, shieldedRecipientRaw43 = recipientRaw43))
+            } else {
+                emptyList()
+            }
         }
-        source.onFund = { funded = true }
+        source.onFund = {
+            funded = true
+            throw IllegalStateException("stage (b) failed")
+        }
+
+        service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, walletIdHex)
+
+        assertEquals(setOf("dd".repeat(32)), store.record.externalLockTxids)
+        assertFalse(store.record.externalSendInFlight)
+    }
+
+    /** The own-pool shield records the wallet's own default address before the lock is built. */
+    @Test
+    fun shieldFromWallet_recordsTheOwnAddressBeforeTheLockIsBuilt() = runBlocking {
+        val source = readySource()
+        val store = InMemoryShieldRecipientStore()
+        val service = service(source, progress = { caughtUpProgress() }, shieldRecipientStore = store)
+        var ownAtFunding: Set<String>? = null
+        source.onFund = { ownAtFunding = store.record.ownAddresses }
 
         service.shieldFromWallet(Dash.COIN)
 
-        assertEquals(listOf("cc".repeat(32) to AssetLockKind.SHIELD), seeds)
+        val own = wireHexOf(requireNotNull(source.defaultAddress))
+        assertEquals(setOf(own), ownAtFunding)
+        assertTrue(store.record.externalRecipients.isEmpty())
+        assertFalse(store.record.externalSendInFlight)
     }
 
     @Test

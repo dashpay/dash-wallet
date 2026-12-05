@@ -46,6 +46,7 @@ import de.schildbach.wallet_test.databinding.TransactionDetailInfoRowBinding
 import org.dash.wallet.common.util.copy
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.assetLockTitleRes
+import de.schildbach.wallet.service.platform.sdk.shieldSendSheet
 import de.schildbach.wallet.ui.DashPayUserActivity
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.TransactionResultContentBinding
@@ -285,13 +286,21 @@ class TransactionResultViewBinder(
         this.sdkDetail = detail
         val isSent = detail.isSent
 
+        // A Core → Shielded payment to an address not provably the wallet's own
+        // (dashwallet-ios parity): "Amount locked" — the lock, the shielded pool fee
+        // included, not what the recipient received — and the recipient as To.
+        val shieldSend = detail.shieldSendSheet()
         val title = if (isSent) {
             // A Platform-funding asset lock (upgrade / top-up / invite) surfaces
             // its "…Fee" title instead of the generic "Amount Sent".
             sdkAssetLockKind = detail.assetLockKind
-            detail.assetLockKind
-                ?.let { context.getText(assetLockTitleRes(it)) }
-                ?: context.getText(R.string.transaction_details_amount_sent)
+            if (shieldSend != null) {
+                context.getText(shieldSend.headingRes)
+            } else {
+                detail.assetLockKind
+                    ?.let { context.getText(assetLockTitleRes(it)) }
+                    ?: context.getText(R.string.transaction_details_amount_sent)
+            }
         } else {
             context.getText(R.string.transaction_details_amount_received)
         }
@@ -299,22 +308,29 @@ class TransactionResultViewBinder(
         bindHeader(
             outgoing = isSent,
             title = title,
-            amountDuffs = kotlin.math.abs(detail.netAmountDuffs),
+            amountDuffs = shieldSend?.amountDuffs ?: kotlin.math.abs(detail.netAmountDuffs),
             feeDuffs = detail.feeDuffs,
             timestampMs = detail.timestampMs
         )
 
         val inflater = LayoutInflater.from(context)
+        val shieldRecipient = shieldSend?.toAddress
         when {
             detail.isInternal -> {
                 binding.inputAddressesLabel.setText(R.string.transaction_details_moved_from)
                 binding.outputAddressesLabel.setText(R.string.transaction_details_moved_internally_to)
             }
+            shieldRecipient != null -> binding.outputAddressesLabel.setText(R.string.external_send_to)
             isSent -> binding.outputAddressesLabel.setText(R.string.transaction_details_sent_to)
             else -> binding.outputAddressesLabel.setText(R.string.transaction_details_received_at)
         }
         setStringInputs(detail.inputAddresses, inflater)
-        setStringOutputs(detail.outputAddresses, detail.hasOpReturn, inflater)
+        if (shieldRecipient != null) {
+            // The full recipient address: the lock's own Core outputs pay no one.
+            setStringOutputs(listOf(shieldRecipient), false, inflater)
+        } else {
+            setStringOutputs(detail.outputAddresses, detail.hasOpReturn, inflater)
+        }
     }
 
     /**

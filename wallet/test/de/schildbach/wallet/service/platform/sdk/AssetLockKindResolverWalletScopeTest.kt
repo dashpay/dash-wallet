@@ -31,6 +31,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.Context
@@ -41,6 +42,7 @@ import org.bitcoinj.script.ScriptBuilder
 import org.dashfoundation.dashsdk.persistence.DashDatabase
 import org.dashfoundation.dashsdk.persistence.dao.AssetLockDao
 import org.dashfoundation.dashsdk.persistence.dao.TransactionDao
+import org.dashfoundation.dashsdk.persistence.entities.AssetLockEntity
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -154,11 +156,21 @@ class AssetLockKindResolverWalletScopeTest {
     }
 
     @Test
-    fun shieldFundingType_withoutASeed_resolvesToTheOwnShield() = runTest {
-        // The documented limit: funding type 5 cannot tell own from third-party, so
-        // after a restart (no seed) an external shield reads SHIELD again.
+    fun shieldFundingType_withoutARecordedRecipient_resolvesToTheOwnShield() = runTest {
+        // A lock tracked before the SDK recorded recipients, with no External Send in
+        // flight: the own-pool reading (dashwallet-ios parity).
         every { db.assetLockDao() } returns mockk<AssetLockDao> {
             coEvery { fundingTypeForTxid(hex) } returns 5
+            every { observeByWalletAndFundingType(any(), 5) } returns flowOf(
+                listOf(
+                    mockk<AssetLockEntity> {
+                        every { outPointHex } returns "$hex:0"
+                        every { statusRaw } returns 4
+                        every { amountDuffs } returns 100_000L
+                        every { shieldedRecipientRaw43 } returns null
+                    }
+                )
+            )
         }
         every { sdkService.loadedWalletIds() } returns setOf(walletIdHex)
 

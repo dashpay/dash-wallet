@@ -1594,15 +1594,6 @@ class ShieldedBalanceServiceImpl internal constructor(
      */
     private val sweepScope: CoroutineScope? = null,
     /**
-     * Seed the asset-lock kind ([AssetLockKind.SHIELD], or [AssetLockKind.SHIELD_EXTERNAL]
-     * for a shield to another wallet's address) in-memory the instant a
-     * wallet-shield's funding lock is known, so the first engine-feed
-     * classification of this L1 lock already reads "Shielded" instead of
-     * momentarily "Internal" — mirroring the transparent/invite paths. No-op
-     * default keeps the host-JVM tests inert.
-     */
-    private val seedAssetLockKind: (displayHex: String, kind: AssetLockKind) -> Unit = { _, _ -> },
-    /**
      * How long [stop] waits for [lock] before tearing the Kotlin side down
      * without it — see [stop] for the 2026-09-22 field case. Injectable so a
      * test can exercise the bound without waiting the production five seconds.
@@ -1686,7 +1677,14 @@ class ShieldedBalanceServiceImpl internal constructor(
      * makes every such lookup [CounterpartyOwnership.UNKNOWN] — fail closed.
      * Prod reads [Constants.NETWORK_PARAMETERS] lazily, on each call.
      */
-    private val coreScriptToAddress: (ByteArray) -> String? = { null }
+    private val coreScriptToAddress: (ByteArray) -> String? = { null },
+    /**
+     * Whose Orchard address each wallet shield pays: an External Send's recipient is
+     * recorded before its lock is built, the wallet's own default address whenever it is
+     * derived — the durable evidence [AssetLockKindResolver] classifies the lock's history
+     * row by ([classifyShieldLock]). Shares [DashPayConfig]'s keys with the resolver's.
+     */
+    private val shieldRecipientStore: ShieldRecipientStore = DashPayConfigShieldRecipientStore(dashPayConfig)
 ) : ShieldedBalanceService {
 
     @Inject
@@ -1696,7 +1694,6 @@ class ShieldedBalanceServiceImpl internal constructor(
         dashPayConfig: DashPayConfig,
         l1ShadowSyncService: L1ShadowSyncService,
         applicationScope: CoroutineScope,
-        assetLockKindResolver: AssetLockKindResolver,
         walletData: de.schildbach.wallet.data.WalletData,
         seamOutputLockRegistry: SeamOutputLockRegistry,
         fundingGate: de.schildbach.wallet.payments.PendingPaymentFundingGate,
@@ -1722,7 +1719,6 @@ class ShieldedBalanceServiceImpl internal constructor(
         },
         seamOutputLockRegistry = seamOutputLockRegistry,
         sweepScope = applicationScope,
-        seedAssetLockKind = { displayHex, kind -> assetLockKindResolver.seed(displayHex, kind) },
         freshFundingBlocked = { fundingGate.isFreshFundingBlocked() },
         fundingSelection = fundingGate.selectionLock,
         elapsedRealtime = SystemClock::elapsedRealtime,
@@ -1899,6 +1895,9 @@ class ShieldedBalanceServiceImpl internal constructor(
             // time: a sweep still running covers this trigger too.
             if (sweepJob?.isActive != true) {
                 sweepJob = sweepScope?.launch {
+                    // The wallet's own default address, for the shield-lock history
+                    // classification ([classifyShieldLock]): known before any row needs it.
+                    recordOwnDefaultShieldedAddress()
                     runCatching { resumePendingWalletShieldsInner() }
                         .onFailure {
                             if (it is CancellationException) throw it
@@ -3249,6 +3248,7 @@ class ShieldedBalanceServiceImpl internal constructor(
         val walletId = readyWalletIdHex.value?.let(::walletIdFromHex) ?: return null
         return try {
             source.shieldedDefaultAddress(walletId)
+                ?.also { recordOwnShieldedAddress(it) }
                 ?.let { raw -> encodeOrchardAddress(raw, displayHrp()) }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
@@ -3515,12 +3515,17 @@ class ShieldedBalanceServiceImpl internal constructor(
             )
         }
 
-        val recipient = externalRecipientRaw43 ?: try {
-            source.shieldedDefaultAddress(walletId)
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            return notBroadcast(operation, "shielded address lookup failed", t)
-        } ?: return notBroadcast(operation, "wallet has no bound shielded address", null)
+        val recipient = externalRecipientRaw43 ?: run {
+            val own = try {
+                source.shieldedDefaultAddress(walletId)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                return notBroadcast(operation, "shielded address lookup failed", t)
+            } ?: return notBroadcast(operation, "wallet has no bound shielded address", null)
+            // Before the lock exists: its row then reads as the own-pool transfer.
+            recordOwnShieldedAddress(own)
+            own
+        }
 
         // Do not queue a fresh CoinJoin drain behind a recovery sweep. A
         // persisted CoinJoin-funded lock already owns those inputs, even if
@@ -3629,10 +3634,23 @@ class ShieldedBalanceServiceImpl internal constructor(
                     // route) then runs to completion: a cancellation in between would
                     // leave a "submitted" record for a shield that never went out.
                     withContext(if (fundingPath != null) NonCancellable else EmptyCoroutineContext) {
+                        // A payment to someone else's Orchard address: record the recipient
+                        // (and the send in flight) durably BEFORE the SDK builds the lock, so
+                        // its history row can never be planned as the own-pool "Internal
+                        // Transfer" ([classifyShieldLock]). Nothing is submitted if it fails.
+                        if (externalRecipientRaw43 != null) {
+                            try {
+                                shieldRecipientStore.beginExternalSend(externalRecipientRaw43)
+                            } catch (t: Throwable) {
+                                if (t is CancellationException) throw t
+                                return@withContext notBroadcast(operation, "could not record the shielded recipient", t)
+                            }
+                        }
                         try {
                             onSubmitting()
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
+                            if (externalRecipientRaw43 != null) endExternalShieldSend(null)
                             return@withContext notBroadcast(operation, "could not record the submission checkpoint", t)
                         }
                         mark.submitting()
@@ -3652,41 +3670,30 @@ class ShieldedBalanceServiceImpl internal constructor(
                                 endSpend()
                             }
                             kickImmediateShieldedSync()
-                            // Seed the funding lock's kind (best-effort, post-success) so
-                            // the L1 asset lock renders "Shielded" on first classification
-                            // instead of "Internal": SHIELD (a self-transfer) for the
-                            // wallet's own pool, SHIELD_EXTERNAL (a send) when the Orchard
-                            // recipient is another wallet's. Only this path knows which, so
-                            // after a restart the funding-type fallback reads SHIELD for
-                            // both (see [AssetLockKind.SHIELD_EXTERNAL]). The new lock is the
-                            // outPointHex absent from lockedBefore; its txid part (before
-                            // ':') is ALREADY display hex (AssetLockEntity keys on display),
-                            // so it is the resolver's seed key directly. The same txid is
-                            // reported to [onLockTxId] (External Send's result screen).
-                            try {
+                            // The new lock is the outPointHex absent from lockedBefore; its txid
+                            // part (before ':') is ALREADY display hex (AssetLockEntity keys on
+                            // display). It is reported to [onLockTxId] (External Send's result
+                            // screen) and, for a payment to someone else, recorded with the
+                            // recipient ([endExternalShieldSend]).
+                            val lockTxId = try {
                                 source.walletShieldLocks(walletId)
                                     .map { it.outPointHex }
                                     .firstOrNull { it !in lockedBefore }
                                     ?.substringBefore(':')
                                     ?.takeIf { it.length == 64 }
-                                    ?.let {
-                                        onLockTxId(it)
-                                        seedAssetLockKind(
-                                            it,
-                                            if (externalRecipientRaw43 != null) {
-                                                AssetLockKind.SHIELD_EXTERNAL
-                                            } else {
-                                                AssetLockKind.SHIELD
-                                            }
-                                        )
-                                    }
                             } catch (t: Throwable) {
                                 if (t is CancellationException) throw t
-                                log.warn("shield funding-lock kind seed failed; the row may momentarily read Internal", t)
+                                log.warn("shield funding lock could not be identified ({})", safeErrorSummary(t))
+                                null
                             }
+                            lockTxId?.let(onLockTxId)
+                            if (externalRecipientRaw43 != null) endExternalShieldSend(lockTxId)
                             SdkWriteResult.Broadcast(ShieldFromWalletOutcome.COMPLETED)
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
+                            if (externalRecipientRaw43 != null) {
+                                endExternalShieldSend(newShieldLockTxIdOrNull(walletId, lockedBefore, externalRecipientRaw43))
+                            }
                             classifyWalletShieldFailure(
                                 operation, walletId, lockedBefore, t,
                                 externalRecipient = externalRecipientRaw43 != null
@@ -3699,6 +3706,73 @@ class ShieldedBalanceServiceImpl internal constructor(
                 endSpend()
             }
         }
+    }
+
+    /**
+     * [recordOwnShieldedAddress] of the ready wallet's default address. Best-effort; a
+     * runtime that is not ready records nothing.
+     */
+    private suspend fun recordOwnDefaultShieldedAddress() {
+        val walletId = readyWalletIdHex.value?.let(::walletIdFromHex) ?: return
+        val own = try {
+            source.shieldedDefaultAddress(walletId)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("own shielded address lookup failed ({})", safeErrorSummary(t))
+            null
+        } ?: return
+        recordOwnShieldedAddress(own)
+    }
+
+    /**
+     * Record [raw43] as one of the wallet's own Orchard addresses — the evidence that keeps
+     * a lock into the wallet's own pool on the "Internal Transfer" reading
+     * ([classifyShieldLock]). Best-effort: without it such a lock reads "Shielded transfer",
+     * never a payment. Address data: never logged.
+     */
+    private suspend fun recordOwnShieldedAddress(raw43: ByteArray) {
+        try {
+            shieldRecipientStore.recordOwnAddress(raw43)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("own shielded address could not be recorded ({})", safeErrorSummary(t))
+        }
+    }
+
+    /**
+     * The External Send's SDK call returned: record the lock it built ([lockTxId], null
+     * when it cannot be named — the recipient recorded before the call still classifies
+     * it) and clear the in-flight mark. Best-effort: a failure leaves the mark set, which
+     * only holds unconsumed recipient-less locks on "Shielded transfer".
+     */
+    private suspend fun endExternalShieldSend(lockTxId: String?) {
+        try {
+            shieldRecipientStore.endExternalSend(lockTxId)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("external shielded send could not be recorded as finished ({})", safeErrorSummary(t))
+        }
+    }
+
+    /**
+     * After a failed External Send attempt: the display txid of the lock it built, when one
+     * is tracked that was not there before ([lockedBefore]) and pays [recipientRaw43] (or
+     * recorded no recipient yet). Null when none, or the read fails.
+     */
+    private suspend fun newShieldLockTxIdOrNull(
+        walletId: ByteArray,
+        lockedBefore: Set<String>,
+        recipientRaw43: ByteArray
+    ): String? = try {
+        source.walletShieldLocks(walletId)
+            .firstOrNull { lock ->
+                lock.outPointHex !in lockedBefore &&
+                    (lock.shieldedRecipientRaw43 == null || lock.shieldedRecipientRaw43.contentEquals(recipientRaw43))
+            }
+            ?.outPointHex?.substringBefore(':')?.takeIf { it.length == 64 }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        null
     }
 
     /**
@@ -3823,7 +3897,7 @@ class ShieldedBalanceServiceImpl internal constructor(
                 if (!defaultLookedUp) {
                     defaultLookedUp = true
                     cachedDefault = try {
-                        source.shieldedDefaultAddress(walletId)
+                        source.shieldedDefaultAddress(walletId)?.also { recordOwnShieldedAddress(it) }
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
                         log.warn("pending wallet-shield sweep: shielded address lookup failed", t)
