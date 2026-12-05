@@ -182,8 +182,14 @@ internal fun missingContenderMessage(username: String, identityId: String, retri
     if (retried) {
         "$username does not have $identityId as a contender"
     } else {
-        "$username does not list $identityId as a contender yet; a retry may find it"
+        "$username does not list $identityId as a contender yet; $MISSING_CONTENDER_RETRYABLE"
     }
+
+private const val MISSING_CONTENDER_RETRYABLE = "a retry may find it"
+
+/** The first miss of [missingContenderMessage]: the same name is retried, not replaced. */
+internal fun isRetryableMissingContender(errorMessage: String?): Boolean =
+    errorMessage?.endsWith(MISSING_CONTENDER_RETRYABLE) == true
 
 /**
  * The invite was used or the name has to change, so a retry would only repeat the failure. A missing
@@ -579,6 +585,7 @@ class CreateIdentityService : LifecycleService() {
 
     private suspend fun createIdentity(username: String?, usernameSecondary: String?, retryWithNewUserName: Boolean) {
         log.info("username registration starting($username, $retryWithNewUserName)")
+        if (retryWithNewUserName) blockchainIdentityDataDao.remove(BlockchainIdentityConfig.MISSING_CONTENDER_NAME)
         org.bitcoinj.core.Context.propagate(walletApplication.wallet!!.context)
         val timerEntireProcess = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_USERNAME_CREATE)
         val timerStep1 = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_USERNAME_CREATE_STEP_1)
@@ -1443,13 +1450,26 @@ class CreateIdentityService : LifecycleService() {
                     error("${blockchainIdentityData.username} not found because there are no contenders")
                 }
 
+                val missingContenderKey = "${blockchainIdentity.uniqueIdString}:${blockchainIdentityData.username}"
                 val documentWithVotes = contenders.map[blockchainIdentity.uniqueIdentifier] ?: run {
-                    val name = blockchainIdentityData.username!!
-                    val retried = blockchainIdentityDataDao.get(BlockchainIdentityConfig.MISSING_CONTENDER_NAME) == name
-                    blockchainIdentityDataDao.set(BlockchainIdentityConfig.MISSING_CONTENDER_NAME, name)
-                    error(missingContenderMessage(name, blockchainIdentity.uniqueIdentifier.toString(), retried))
+                    val retried =
+                        blockchainIdentityDataDao.get(BlockchainIdentityConfig.MISSING_CONTENDER_NAME) == missingContenderKey
+                    blockchainIdentityDataDao.set(BlockchainIdentityConfig.MISSING_CONTENDER_NAME, missingContenderKey)
+                    error(
+                        missingContenderMessage(
+                            blockchainIdentityData.username!!,
+                            blockchainIdentity.uniqueIdentifier.toString(),
+                            retried
+                        )
+                    )
                 }
-                blockchainIdentityDataDao.remove(BlockchainIdentityConfig.MISSING_CONTENDER_NAME)
+                try {
+                    blockchainIdentityDataDao.remove(BlockchainIdentityConfig.MISSING_CONTENDER_NAME)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("could not clear the missing-contender marker", e)
+                }
 
                 val document = DomainDocument(
                     platformRepo.platform.names.deserialize(documentWithVotes.serializedDocument!!)

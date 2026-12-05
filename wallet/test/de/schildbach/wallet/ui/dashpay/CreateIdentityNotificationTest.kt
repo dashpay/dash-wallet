@@ -108,10 +108,12 @@ class CreateIdentityNotificationTest {
         val first = missingContenderMessage("alice", "6Xq", retried = false)
         assertFalse(isTerminalIdentityCreationError(first))
         assertFalse(needsNewName(first))
+        assertTrue(isRetryableMissingContender(first))
 
         val afterRetry = missingContenderMessage("alice", "6Xq", retried = true)
         assertTrue(isTerminalIdentityCreationError(afterRetry))
         assertTrue(needsNewName(afterRetry))
+        assertFalse(isRetryableMissingContender(afterRetry))
     }
 
     @Test
