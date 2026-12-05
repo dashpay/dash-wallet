@@ -66,9 +66,11 @@ import org.bitcoinj.script.ScriptPattern
 // lost its live ShieldFromAssetLock (1) entries, and the SDK's scan deriver
 // re-records each of those notes as a Received (2) — right next to the L1
 // "Shielded" row of the same asset lock, a double count. Such a Received is
-// dropped when its amount is EXACTLY the note value one of the wallet's own
-// shield locks (funding type 5) credited; each lock accounts for at most one
-// entry, and the live kind-1 entries still on file consume their locks first.
+// dropped when every one of its notes has an OVK-recovered outgoing record
+// (the wallet built them: never a third-party payment) and its amount is
+// EXACTLY the note value one of the wallet's own shield locks (funding type 5)
+// credited; each lock accounts for at most one entry, and the live kind-1
+// entries still on file consume their locks first.
 //
 // ShieldedSpend (7) is re-read by its counterparty ([shieldedSpendTargetOf]):
 // a Platform address → as an Unshield (4), a Core script → as a Withdrawal (5),
@@ -954,24 +956,41 @@ internal fun shieldLockNoteCredits(amountsDuffs: List<Long>, shieldFeeCredits: L
  * funding-type-5 locks. Nothing else links the two: the Type 18 note carries
  * no reference to its lock, and the restored entry has no date or height.
  *
+ * Only a Received every one of whose notes this wallet BUILT is a candidate:
+ * each of its [ShieldedActivityEntry.noteCmxs] must be in [ovkRecoveredCmxs],
+ * the cmxs (lowercase wire hex) of the wallet's OVK-recovered outgoing notes
+ * ([ShieldedNoteValues.outgoing]'s keys). Since platform#3839 every shield
+ * output is encrypted under the sending wallet's OVK (rs-platform-wallet
+ * `fund_from_asset_lock.rs`), so the restore scan recovers an own shield's note
+ * as outgoing too; a third-party payment has no such record (the SDK's scan
+ * deriver treats a cluster with no OVK pairing as a third-party receive). A
+ * Received with no cmxs, a malformed cmx list, or any cmx without a record is
+ * never matched. The record's recipient is not checked: a Received's notes are
+ * the wallet's own by construction (decrypted with its IVK), and the record
+ * proves the wallet built them.
+ *
  * Matching is by EXACT credit amount, one lock per entry:
  * 1. each surfaced kind-1 entry (its live record is still on file, so no
  *    duplicate Received exists for it) consumes a lock of its own amount;
- * 2. each Received, in row-id order, consumes a remaining lock of its exact
- *    amount and is reported.
+ * 2. each candidate Received, in row-id order, consumes a remaining lock of
+ *    its exact amount and is reported.
  *
- * A Received of any other amount is never matched. Residual risk: a genuine
- * third-party receive of EXACTLY a remaining lock's note value, while that
- * lock's own Received is absent (a scan batch merged it with another note, or
- * the lock shielded to ANOTHER wallet — funding type 5 cannot tell), is hidden.
- * A fee-constant change between the shield and now makes the lock match
- * nothing: the duplicate then shows (a double count, never a hidden receive).
+ * A Received of any other amount is never matched. Residual risk: a
+ * third-party receive can no longer be hidden. A restored own Platform →
+ * Shielded shield (Type 15, also OVK-recovered, and re-recorded as Received
+ * when its live entry is gone) of EXACTLY a remaining lock's note value, while
+ * that lock's own Received is absent (a scan batch merged it with another note,
+ * or the lock shielded to another wallet — funding type 5 cannot tell), can be
+ * taken as the duplicate: an own move hidden, never lost income. A fee-constant
+ * change between the shield and now makes the lock match nothing: the
+ * duplicate then shows (a double count, never a hidden receive).
  */
 internal fun ownShieldReceivedDuplicates(
     entries: List<ShieldedActivityEntry>,
-    ownShieldNoteCredits: List<Long>
+    ownShieldNoteCredits: List<Long>,
+    ovkRecoveredCmxs: Set<String>
 ): Set<String> {
-    if (ownShieldNoteCredits.isEmpty()) return emptySet()
+    if (ownShieldNoteCredits.isEmpty() || ovkRecoveredCmxs.isEmpty()) return emptySet()
     val remaining = HashMap<Long, Int>()
     ownShieldNoteCredits.forEach { remaining.merge(it, 1, Int::plus) }
     fun consume(amount: Long): Boolean {
@@ -982,12 +1001,25 @@ internal fun ownShieldReceivedDuplicates(
     entries.filter { it.kindTag == ShieldedActivityKindTag.SHIELD_FROM_ASSET_LOCK }
         .forEach { consume(it.amountCredits) }
     val duplicates = LinkedHashSet<String>()
-    entries.filter { it.kindTag == ShieldedActivityKindTag.RECEIVED }
+    entries.filter { it.kindTag == ShieldedActivityKindTag.RECEIVED && allNotesOvkRecovered(it, ovkRecoveredCmxs) }
         .map { shieldedHistoryRowId(it.accountIndex, it.id) to it.amountCredits }
         .distinctBy { it.first }
         .sortedBy { it.first }
         .forEach { (rowId, amount) -> if (consume(amount)) duplicates += rowId }
     return duplicates
+}
+
+/**
+ * Whether [entry] links at least one note and every one of its
+ * [ShieldedActivityEntry.noteCmxs] is in [ovkRecoveredCmxs] (lowercase wire
+ * hex). False for an empty or malformed cmx list. Pure.
+ */
+private fun allNotesOvkRecovered(entry: ShieldedActivityEntry, ovkRecoveredCmxs: Set<String>): Boolean {
+    val cmxs = entry.noteCmxs
+    if (cmxs.isEmpty() || cmxs.size % NOTE_CMX_BYTES != 0) return false
+    return (0 until cmxs.size / NOTE_CMX_BYTES).all { i ->
+        wireHexOf(cmxs.copyOfRange(i * NOTE_CMX_BYTES, (i + 1) * NOTE_CMX_BYTES)) in ovkRecoveredCmxs
+    }
 }
 
 // ── Unknown dates ─────────────────────────────────────────────────────

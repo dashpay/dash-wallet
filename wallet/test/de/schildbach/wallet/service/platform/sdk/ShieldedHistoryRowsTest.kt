@@ -767,15 +767,28 @@ class ShieldedHistoryRowsTest {
 
     // ── Restored own shields (Core → Shielded) ─────────────────────────
 
-    private fun received(idByte: Int, amountCredits: Long, accountIndex: Int = 0) = entry(
+    /** A Received linking one note whose cmx is 32 × [idByte] (or [noteCmxs] when given). */
+    private fun received(
+        idByte: Int,
+        amountCredits: Long,
+        accountIndex: Int = 0,
+        noteCmxs: ByteArray = ByteArray(32) { idByte.toByte() }
+    ) = entry(
         ShieldedActivityKindTag.RECEIVED,
         amountCredits = amountCredits,
         feeCredits = null,
         id = "%02x".format(idByte).repeat(32),
         accountIndex = accountIndex,
         timestampMs = 0L,
-        direction = ShieldedActivityDirection.IN
+        direction = ShieldedActivityDirection.IN,
+        noteCmxs = noteCmxs
     )
+
+    /** The OVK-recovered outgoing cmx set holding every note of [entries]. */
+    private fun ovkRecovered(vararg entries: ShieldedActivityEntry): Set<String> =
+        entries.flatMap { e ->
+            (0 until e.noteCmxs.size / 32).map { i -> wireHexOf(e.noteCmxs.copyOfRange(i * 32, (i + 1) * 32)) }
+        }.toSet()
 
     @Test
     fun ownShieldDuplicates_matchOnlyTheExactNoteValue_oneEntryPerLock() {
@@ -783,34 +796,89 @@ class ShieldedHistoryRowsTest {
         val a = received(1, note)
         val b = received(2, note)
         val other = received(3, note + 1_000L)
+        val off = received(4, note - 1)
+        val ovk = ovkRecovered(a, b, other, off)
         // One lock: one of the two equal receives (row-id order), never the other amount.
-        assertEquals(setOf(shieldedHistoryRowId(0, a.id)), ownShieldReceivedDuplicates(listOf(b, other, a), listOf(note)))
+        assertEquals(setOf(shieldedHistoryRowId(0, a.id)), ownShieldReceivedDuplicates(listOf(b, other, a), listOf(note), ovk))
         // Two locks of that value: both.
         assertEquals(
             setOf(shieldedHistoryRowId(0, a.id), shieldedHistoryRowId(0, b.id)),
-            ownShieldReceivedDuplicates(listOf(a, b, other), listOf(note, note))
+            ownShieldReceivedDuplicates(listOf(a, b, other), listOf(note, note), ovk)
         )
         // A credit off by one is a different amount.
-        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(received(4, note - 1)), listOf(note)))
+        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(off), listOf(note), ovk))
         // No locks: nothing.
-        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(a), emptyList()))
+        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(a), emptyList(), ovk))
         // Only Received entries are ever matched.
-        assertEquals(
-            emptySet<String>(),
-            ownShieldReceivedDuplicates(listOf(entry(ShieldedActivityKindTag.SHIELD, amountCredits = note)), listOf(note))
-        )
+        val shield = entry(ShieldedActivityKindTag.SHIELD, amountCredits = note, noteCmxs = ByteArray(32) { 1 })
+        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(shield), listOf(note), ovk))
     }
 
     @Test
     fun ownShieldDuplicates_aLiveShieldEntryConsumesItsLockFirst() {
         val note = 49_980_000L
         val live = entry(ShieldedActivityKindTag.SHIELD_FROM_ASSET_LOCK, amountCredits = note, id = "0a".repeat(32))
-        val thirdParty = received(1, note)
-        // The lock is this live shield's: a receive of the same amount is someone else's.
-        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(live, thirdParty), listOf(note)))
+        val restored = received(1, note)
+        val ovk = ovkRecovered(restored)
+        // The lock is this live shield's: a receive of the same amount is not its duplicate.
+        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(live, restored), listOf(note), ovk))
         assertEquals(
-            setOf(shieldedHistoryRowId(0, thirdParty.id)),
-            ownShieldReceivedDuplicates(listOf(live, thirdParty), listOf(note, note))
+            setOf(shieldedHistoryRowId(0, restored.id)),
+            ownShieldReceivedDuplicates(listOf(live, restored), listOf(note, note), ovk)
+        )
+    }
+
+    @Test
+    fun ownShieldDuplicates_aReceiveWithNoOvkRecordIsKept() {
+        // A third-party payment of exactly the lock's note value: no outgoing record, never hidden.
+        val note = 49_980_000L
+        val thirdParty = received(1, note)
+        val ownShield = received(2, note)
+        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(thirdParty), listOf(note), emptySet()))
+        assertEquals(
+            emptySet<String>(),
+            ownShieldReceivedDuplicates(listOf(thirdParty), listOf(note), ovkRecovered(ownShield))
+        )
+        // The own shield (a higher row id) takes the lock; the earlier third-party one is kept.
+        assertEquals(
+            setOf(shieldedHistoryRowId(0, ownShield.id)),
+            ownShieldReceivedDuplicates(listOf(thirdParty, ownShield), listOf(note), ovkRecovered(ownShield))
+        )
+    }
+
+    @Test
+    fun ownShieldDuplicates_aReceiveWithOvkRecordsForAllItsNotesIsHidden() {
+        val note = 49_980_000L
+        val cmxA = ByteArray(32) { 0x11 }
+        val cmxB = ByteArray(32) { 0x22 }
+        val restored = received(1, note, noteCmxs = cmxA + cmxB)
+        assertEquals(
+            setOf(shieldedHistoryRowId(0, restored.id)),
+            ownShieldReceivedDuplicates(listOf(restored), listOf(note), ovkRecovered(restored))
+        )
+    }
+
+    @Test
+    fun ownShieldDuplicates_partialOvkRecordsOrNoNotesAreKept() {
+        val note = 49_980_000L
+        val cmxA = ByteArray(32) { 0x11 }
+        val cmxB = ByteArray(32) { 0x22 }
+        val partial = received(1, note, noteCmxs = cmxA + cmxB)
+        assertEquals(
+            emptySet<String>(),
+            ownShieldReceivedDuplicates(listOf(partial), listOf(note), setOf(wireHexOf(cmxA)))
+        )
+        // No linked notes: nothing proves the wallet built it.
+        val noNotes = received(2, note, noteCmxs = ByteArray(0))
+        assertEquals(
+            emptySet<String>(),
+            ownShieldReceivedDuplicates(listOf(noNotes), listOf(note), setOf(wireHexOf(cmxA)))
+        )
+        // A malformed cmx list is never a match.
+        val malformed = received(3, note, noteCmxs = cmxA + ByteArray(5))
+        assertEquals(
+            emptySet<String>(),
+            ownShieldReceivedDuplicates(listOf(malformed), listOf(note), setOf(wireHexOf(cmxA)))
         )
     }
 
@@ -822,7 +890,7 @@ class ShieldedHistoryRowsTest {
             listOf(duplicate, genuine),
             { CounterpartyOwnership.UNKNOWN },
             resolve,
-            ownShieldReceivedDuplicates(listOf(duplicate, genuine), listOf(49_980_000L))
+            ownShieldReceivedDuplicates(listOf(duplicate, genuine), listOf(49_980_000L), ovkRecovered(duplicate))
         )
         assertEquals(listOf(shieldedHistoryRowId(0, genuine.id)), plan.rows.map { it.rowId })
         assertEquals(12L, plan.rows.single().valueSatoshis)
