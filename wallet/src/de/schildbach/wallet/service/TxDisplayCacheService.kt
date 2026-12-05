@@ -1139,6 +1139,16 @@ class TxDisplayCacheService @Inject constructor(
                 .onFailure { log.warn("could not request the SDK reconcile", it) }
         }
         _txDataSource.value = TxDataSource.RoomLive
+        // The filter flag set above reaches the live Pager only through a new
+        // PagingSource. Room invalidates the current one only when this rebuild changed
+        // a row, and it often changes none: mode NONE writes nothing, and a REPLACE or
+        // SEED_MISSING of a wallet with no L1 rows (a shielded-only history; getCount()
+        // counts L1 rows only, so every filter change of such a wallet lands here)
+        // changes nothing either. Invalidate it explicitly, as the fast path does. When
+        // the live Pager is only being created now (the source was Empty), there is no
+        // current source or a stale one, and invalidating it is harmless: the factory
+        // reads the flag set above either way.
+        _currentPagingSource.value?.invalidate()
     }
 
     private fun groupEntriesOf(wrappers: Collection<TransactionWrapper>): List<TxGroupCacheEntry> =

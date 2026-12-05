@@ -576,6 +576,41 @@ class TxDisplayCacheRescanTest {
     }
 
     /**
+     * A wallet whose display cache holds no L1 row (a shielded-only history after the
+     * cutover; [TxDisplayCacheDao.getCount] counts L1 rows only, by design) takes the
+     * KNOWN-zero rebuild on every filter change, and that rebuild writes nothing in mode
+     * NONE, so Room never invalidates the Pager. Each filter change must still reach the
+     * live Pager: its source is invalidated and re-created with the new filter flag. Device
+     * repro: one shielded row (Shielded received) kept showing under "Sent" only.
+     */
+    @Test
+    fun filterChangeWithNoL1RowsReachesTheLivePager() = runBlocking {
+        val wallet = mockk<WalletEx>(relaxed = true)
+        cutoverStateStubbed = true
+        coEvery { dashPayConfig.getPreservingErrors(DashPayConfig.CUTOVER_STATE) } returns CutoverState.CUT_OVER.name
+        coEvery {
+            dashPayConfig.getPreservingErrors(DashPayConfig.POST_CUTOVER_COMPLETENESS_CHECKED)
+        } returns true
+        val cache = serviceWithWallet(MutableStateFlow(wallet), countReads = { 0 })
+        collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
+        awaitTrue { createdPagingSources.isNotEmpty() }
+        val first = createdPagingSources.last()
+        assertEquals(0, first.filterFlag)
+
+        cache.setFilter(TxFilterType.SENT)
+        awaitTrue { first.invalid }
+        awaitTrue { createdPagingSources.last().filterFlag == TxDisplayCacheEntry.FLAG_SENT }
+        val sent = createdPagingSources.last()
+
+        cache.setFilter(TxFilterType.RECEIVED)
+        awaitTrue { sent.invalid }
+        awaitTrue { createdPagingSources.last().filterFlag == TxDisplayCacheEntry.FLAG_RECEIVED }
+        // Still never filled from dashj after the cutover.
+        coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
+        coVerify(exactly = 0) { displayDao.seedMissing(any(), any()) }
+    }
+
+    /**
      * The upgrade launch: the cutover is committed, the history table is new and
      * empty and the SDK has not finished its first sync. dashj fills the history
      * once, adding rows and memberships without replacing any.
