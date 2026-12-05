@@ -27,6 +27,7 @@ import de.schildbach.wallet.service.platform.sdk.L1VerificationStatus
 import de.schildbach.wallet.service.platform.sdk.ShadowSyncPhase
 import de.schildbach.wallet.service.platform.sdk.ShadowSyncProgress
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
+import de.schildbach.wallet.service.platform.sdk.sendableShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
@@ -239,6 +240,13 @@ data class ShieldedTransferUIState(
      * gates BOTH directions via [shieldedPoolReady].
      */
     val shieldedSyncStatus: ShieldedSyncStatus = ShieldedSyncStatus.NOT_READY,
+    /**
+     * [ShieldedBalanceService.shieldedSpendReconciling], mirrored. While set the
+     * note store can still count a spend's reserved inputs, so Max FROM the shielded
+     * pool is unavailable and no amount from it can continue ([sourceBalanceSendable],
+     * the External Send rule).
+     */
+    val shieldedSpendReconciling: Boolean = false,
     val readyCheckDone: Boolean = false,
     /**
      * True while the dashj L1 chain is synced ([isChainSyncedForTransfer]:
@@ -450,8 +458,9 @@ data class ShieldedTransferUIState(
 
     /**
      * The readiness half of [canContinue] — everything EXCEPT the live amount/rate
-     * validation ([insufficientFunds], [amount].isPositive, the fiat-rate gate). [onConfirm]
-     * guards with this, not [canContinue]: the amount it submits was captured BEFORE the
+     * validation ([insufficientFunds], [amount].isPositive, the fiat-rate gate) and
+     * [sourceBalanceSendable]. [onConfirm] guards with this plus [sourceBalanceSendable], not
+     * [canContinue]: the amount it submits was captured BEFORE the
      * PIN/biometric wait (see [ShieldedTransferViewModel.onConfirm]'s KDoc), so re-validating
      * it against the LIVE [amount]/[insufficientFunds] here would compare the authorized
      * amount against a balance/rate that already moved on, rejecting a still-fundable submit
@@ -462,8 +471,24 @@ data class ShieldedTransferUIState(
             // NotSent is provably pre-broadcast, so retrying is safe
             (submitState == ShieldedSubmitState.Idle || submitState is ShieldedSubmitState.NotSent)
 
+    /**
+     * Whether the source balance may be spent from now: always for Dash Wallet → Shielded; for
+     * Shielded → Dash Wallet only while [sendableShieldedBalance] knows it (READY and no spend
+     * reconciling) — the External Send rule, where an unknown shielded balance blocks Continue
+     * for any amount. Checked live, so a Max selected while READY stops being continuable the
+     * moment a reconciliation starts (its [amount] still resolves to the raw [availableBalance],
+     * which then can count a spend's reserved inputs) and becomes continuable again once it
+     * settles. Gates both [canContinue] and [ShieldedTransferViewModel.onConfirm]: a confirm
+     * sheet opened while sendable keeps its captured amount (no live amount re-validation), but
+     * it is not submitted while this is false — Confirm closes the sheet instead.
+     */
+    val sourceBalanceSendable: Boolean
+        get() = direction != ShieldedTransferDirection.FromShielded ||
+            sendableShieldedBalance(shieldedBalance, shieldedSyncStatus, shieldedSpendReconciling) != null
+
     val canContinue: Boolean
-        get() = canSubmit && amount.isPositive && !insufficientFunds && (dashMode || rate != null)
+        get() = canSubmit && sourceBalanceSendable && amount.isPositive && !insufficientFunds &&
+            (dashMode || rate != null)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -574,6 +599,9 @@ class ShieldedTransferViewModel @Inject constructor(
         // gate opens by itself once the pass lands, no screen re-entry.
         shieldedBalanceService.shieldedSyncStatus
             .onEach { _uiState.value = _uiState.value.copy(shieldedSyncStatus = it) }
+            .launchIn(viewModelScope)
+        shieldedBalanceService.shieldedSpendReconciling
+            .onEach { _uiState.value = _uiState.value.copy(shieldedSpendReconciling = it) }
             .launchIn(viewModelScope)
 
         // ChainLocked-only wallet balance: re-select whenever the
@@ -714,6 +742,8 @@ class ShieldedTransferViewModel @Inject constructor(
 
     fun onMaxClick() {
         val state = _uiState.value
+        // From the pool, Max is unknown while not READY or while a spend reconciles.
+        if (!state.sourceBalanceSendable) return
         val text = maxAmountText(state) ?: return
         _uiState.value = state.copy(amountText = text, maxSelected = true, pinnedAmount = null)
         transferExecutor.clearRetryableResult()
@@ -876,10 +906,22 @@ class ShieldedTransferViewModel @Inject constructor(
      * still fundable. A [confirmedAmount] that the live balance can no longer cover is instead
      * rejected pre-broadcast by the executor/service and surfaces as [ShieldedSubmitState.NotSent] —
      * it must not be re-checked here.
+     *
+     * The readiness rule IS enforced here, though: [ShieldedTransferUIState.sourceBalanceSendable]
+     * (Shielded → Dash Wallet only while the shielded balance is READY and no spend reconciles).
+     * It says nothing about the amount, only whether the shielded inputs are known at all, so a
+     * sheet opened before a reconciliation started cannot submit against inputs it treats as unknown.
+     * That refusal closes the sheet, so the user lands back on the editor instead of re-authenticating
+     * against a Confirm that does nothing.
      */
     fun onConfirm(confirmedAmount: Dash) {
         val state = _uiState.value
         if (!state.canSubmit || !state.showConfirm || !confirmedAmount.isPositive) return
+        if (!state.sourceBalanceSendable) {
+            // Back to the editor (Continue disabled, balance Syncing), not a Confirm that does nothing.
+            _uiState.value = state.copy(showConfirm = false)
+            return
+        }
         _uiState.value = state.copy(showConfirm = false)
         // Confirming the full available balance means "spend everything":
         // the exact fee is unknowable here in either direction (the
