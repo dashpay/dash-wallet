@@ -54,18 +54,24 @@ import org.bitcoinj.wallet.Wallet
 import org.bitcoinj.wallet.WalletTransaction
 import org.dash.wallet.common.BuildConfig
 import org.dash.wallet.common.Configuration
+import org.dash.wallet.common.util.CredentialRedactor
 import org.slf4j.LoggerFactory
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.FileWriter
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.io.OutputStreamWriter
+import java.nio.file.Files
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TreeSet
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import javax.inject.Inject
 
@@ -160,11 +166,73 @@ internal fun fallbackReportText(userIssueDescription: String, failureClass: Stri
     userIssueDescription + "\n\n\n=== report generation failed ===\n\n" +
         reportSectionFailureLine("report", failureClass)
 
+/** How long a report's directory is kept before a later report removes it. */
+internal const val REPORT_RETENTION_MS = 24L * 60 * 60 * 1000
+
+/**
+ * A new directory, under [reportsRoot] and named so no other report can share
+ * it, for one report's attachments. Report directories older than
+ * [retentionMs] are removed first.
+ *
+ * A share grant covers a URI, not a snapshot of the file: an app that received
+ * an earlier report and still holds its grant could open a later report's copy
+ * at the same path. So each report writes only into its own directory, and
+ * attaches only files it wrote there.
+ */
+internal fun newReportDir(
+    reportsRoot: File,
+    now: Long = System.currentTimeMillis(),
+    retentionMs: Long = REPORT_RETENTION_MS
+): File {
+    reportsRoot.mkdirs()
+    reportsRoot.listFiles()?.forEach { entry ->
+        if (now - entry.lastModified() > retentionMs) {
+            runCatching { entry.deleteRecursively() }
+        }
+    }
+    return Files.createTempDirectory(reportsRoot.toPath(), "report-").toFile()
+}
+
+/**
+ * Copies [input] to [out] line by line through [CredentialRedactor.redact],
+ * stopping after [maxBytes]. Returns the bytes written. Neither stream is
+ * closed: the caller owns both.
+ *
+ * Every log a report attaches passes through here, so a credential that
+ * reached a log before the HTTP loggers masked them does not leave the device.
+ */
+internal fun redactingCopy(input: InputStream, out: OutputStream, maxBytes: Long = Long.MAX_VALUE): Long {
+    val reader = input.bufferedReader(Charsets.UTF_8)
+    val sink = BufferedOutputStream(out)
+    val redactor = CredentialRedactor.LineRedactor()
+    val line = StringBuilder()
+    var written = 0L
+    // Each line keeps its own terminator, so text with nothing to mask is copied unchanged.
+    fun emit() {
+        val bytes = redactor.redact(line.toString()).toByteArray(Charsets.UTF_8)
+        val take = minOf(bytes.size.toLong(), maxBytes - written).toInt()
+        sink.write(bytes, 0, take)
+        written += take
+        line.setLength(0)
+    }
+    while (written < maxBytes) {
+        val c = reader.read()
+        if (c == -1) {
+            if (line.isNotEmpty()) emit()
+            break
+        }
+        line.append(c.toChar())
+        if (c == '\n'.code) emit()
+    }
+    sink.flush()
+    return written
+}
+
 /**
  * Copies the LAST [maxBytes] of [source] into [dest] (whole file when it
- * fits). Returns [dest], or null when the copy came out empty. A read or
- * write failure is thrown so the caller's report section can say the file
- * is missing; see [writingTo] for what is left behind.
+ * fits), redacted ([redactingCopy]). Returns [dest], or null when the copy
+ * came out empty. A read or write failure is thrown so the caller's report
+ * section can say the file is missing; see [writingTo] for what is left behind.
  */
 internal fun copyTail(source: File, dest: File, maxBytes: Long): File? {
     FileInputStream(source).use { fis ->
@@ -176,20 +244,44 @@ internal fun copyTail(source: File, dest: File, maxBytes: Long): File? {
                 if (skipped <= 0) break
                 toSkip -= skipped
             }
+            // Start at a whole line: a cut inside a credential would leave its
+            // value without the key the redactor needs to recognise it.
+            var b: Int
+            do {
+                b = fis.read()
+            } while (b != -1 && b != '\n'.code)
         }
-        writingTo(dest) { fos -> fis.copyTo(fos) }
+        writingTo(dest) { fos -> redactingCopy(fis, fos) }
     }
     return if (dest.length() > 0) dest else null
 }
 
 /**
- * Gzips [source] into [dest] and returns [dest] once both streams have
- * closed — the gzip trailer is written on close, so only then is the
- * archive complete. Throws on failure; see [writingTo].
+ * Copies the log [source] into [dest], redacted ([redactingCopy]). A `.gz`
+ * archive is decompressed, redacted and compressed again. Returns [dest];
+ * throws on failure, see [writingTo].
+ */
+internal fun copyLogRedacted(source: File, dest: File): File {
+    FileInputStream(source).use { fis ->
+        if (source.name.endsWith(".gz")) {
+            GZIPInputStream(fis).use { gzipIn ->
+                writingTo(dest) { out -> GZIPOutputStream(out).use { gzipOut -> redactingCopy(gzipIn, gzipOut) } }
+            }
+        } else {
+            writingTo(dest) { out -> redactingCopy(fis, out) }
+        }
+    }
+    return dest
+}
+
+/**
+ * Gzips [source], redacted ([redactingCopy]), into [dest] and returns [dest]
+ * once both streams have closed — the gzip trailer is written on close, so
+ * only then is the archive complete. Throws on failure; see [writingTo].
  */
 internal fun gzipTo(source: File, dest: File): File {
     FileInputStream(source).use { fis ->
-        writingTo(dest) { out -> GZIPOutputStream(out).use { gzipOS -> fis.copyTo(gzipOS) } }
+        writingTo(dest) { out -> GZIPOutputStream(out).use { gzipOS -> redactingCopy(fis, gzipOS) } }
     }
     reportSectionLog.info("{} compressed to {}", source.name, dest.name)
     return dest
@@ -200,11 +292,8 @@ internal fun gzipTo(source: File, dest: File): File {
  * or the close fails, the partly written [dest] is deleted and the failure
  * rethrown.
  *
- * Report files have fixed names, and a share target may not yet have read an
- * earlier report's copy. So [dest] becomes this report's only once opening it
- * (which truncates it) has succeeded: a failure before that — the source
- * cannot be opened, logcat cannot start, or [dest] itself cannot be opened —
- * leaves the earlier file alone. Callers open their source first.
+ * Callers open their source first, so a failure before [dest] is opened —
+ * the source cannot be opened, logcat cannot start — creates no file.
  */
 internal inline fun <T> writingTo(dest: File, block: (FileOutputStream) -> T): T {
     val out = FileOutputStream(dest)
@@ -385,9 +474,7 @@ class ContactSupportViewModel @Inject constructor(
         log.info("createReport({})", collectWalletDump)
         val text = StringBuilder()
         val attachments = ArrayList<Uri>()
-        val cacheDir = application.cacheDir
-        val reportDir = File(cacheDir, "report")
-        reportDir.mkdir()
+        val reportDir = newReportDir(File(application.cacheDir, "report"))
         val watch = Stopwatch.createStarted()
         text.append(userIssueDescription).append('\n')
 
@@ -468,12 +555,13 @@ class ContactSupportViewModel @Inject constructor(
                             if (logFile.isFile() && logFile.length() > 0 && totalLogsSize < MAX_LOGS_SIZE) {
                                 // One file's failure costs that file, not the logs after it.
                                 reportSection(logFile.name, noteFailure(logFile.name)) {
-                                    // Compress wallet.log when it is larger than 4 MB
+                                    // A redacted copy in this report's directory, never the
+                                    // live file. Compress wallet.log when it is larger than 4 MB.
                                     val attached =
                                         if (logFile.name == "wallet.log" && logFile.length() > MAX_WALLET_LOG_SIZE) {
                                             gzipTo(logFile, File(reportDir, "wallet.log.gz"))
                                         } else {
-                                            logFile
+                                            copyLogRedacted(logFile, File(reportDir, logFile.name))
                                         }
                                     attachments.add(
                                         FileProvider.getUriForFile(
@@ -683,9 +771,7 @@ class ContactSupportViewModel @Inject constructor(
         val dest = File(reportDir, "logcat.txt")
         var process: Process? = null
         return try {
-            // Started before dest is touched: if logcat cannot run, an earlier
-            // report's logcat.txt (a share target may still be reading it)
-            // stays where it is.
+            // Started before dest is touched: if logcat cannot run, no file is created.
             val started = ProcessBuilder(
                 "logcat", "-d", "-v", "time",
                 "-b", "main", "-b", "crash",
@@ -694,18 +780,7 @@ class ContactSupportViewModel @Inject constructor(
             ).redirectErrorStream(true).start()
             process = started
             val written = writingTo(dest) { out ->
-                var count = 0L
-                started.inputStream.use { input ->
-                    val buffer = ByteArray(8192)
-                    while (count < MAX_LOGCAT_TAIL) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        val take = minOf(read.toLong(), MAX_LOGCAT_TAIL - count).toInt()
-                        out.write(buffer, 0, take)
-                        count += take
-                    }
-                }
-                count
+                started.inputStream.use { input -> redactingCopy(input, out, MAX_LOGCAT_TAIL) }
             }
             if (!started.waitFor(LOGCAT_TIMEOUT_SECS, TimeUnit.SECONDS)) {
                 log.info("logcat did not exit within {}s — taking what it produced", LOGCAT_TIMEOUT_SECS)

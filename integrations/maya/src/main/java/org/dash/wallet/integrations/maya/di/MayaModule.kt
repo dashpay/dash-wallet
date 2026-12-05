@@ -25,6 +25,7 @@ import dagger.hilt.components.SingletonComponent
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import org.dash.wallet.common.BuildConfig
+import org.dash.wallet.common.util.CredentialRedactor
 import org.dash.wallet.integrations.maya.api.CurrencyBeaconApi
 import org.dash.wallet.integrations.maya.api.DispatchingSwapProvider
 import org.dash.wallet.integrations.maya.api.ExchangeRateApi
@@ -92,8 +93,7 @@ abstract class MayaModule {
                 .addInterceptor(SwapKitAuthInterceptor(SwapKitConstants.API_KEY))
                 .also { builder ->
                     if (BuildConfig.DEBUG) {
-                        val logging = HttpLoggingInterceptor()
-                        logging.level = HttpLoggingInterceptor.Level.BODY
+                        val logging = CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY)
                         builder.addInterceptor(logging)
                     }
                 }

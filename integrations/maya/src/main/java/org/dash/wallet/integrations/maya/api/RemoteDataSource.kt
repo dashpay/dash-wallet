@@ -20,6 +20,7 @@ package org.dash.wallet.integrations.maya.api
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import org.dash.wallet.common.BuildConfig
+import org.dash.wallet.common.util.CredentialRedactor
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import javax.inject.Inject
@@ -46,8 +47,7 @@ class RemoteDataSource @Inject constructor() {
             .readTimeout(20.seconds.toJavaDuration())
             .also { client ->
                 if (BuildConfig.DEBUG) {
-                    val logging = HttpLoggingInterceptor()
-                    logging.level = HttpLoggingInterceptor.Level.BODY
+                    val logging = CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY)
                     client.addInterceptor(logging)
                 }
             }.build()

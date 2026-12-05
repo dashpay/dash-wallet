@@ -63,10 +63,7 @@ class TokenAuthenticator @Inject constructor(
     }
 
     private suspend fun getUpdatedToken(): ResponseResource<TokenResponse?> {
-        val accessToken = config.get(CoinbaseConfig.LAST_ACCESS_TOKEN) ?: ""
         val refreshToken = config.get(CoinbaseConfig.LAST_REFRESH_TOKEN) ?: ""
-        println(" --- lastCoinbaseAccessToken --- $accessToken")
-        println(" === lastCoinbaseRefreshToken === $refreshToken")
         return safeApiCall { tokenApi.refreshToken(refreshToken = refreshToken) }
     }
 }
