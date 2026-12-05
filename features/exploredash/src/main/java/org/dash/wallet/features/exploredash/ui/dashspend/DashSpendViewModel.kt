@@ -258,7 +258,8 @@ class DashSpendViewModel @Inject constructor(
      * the merchant's best. False when it cannot be told (no balance or exchange rate).
      */
     suspend fun cartFitsPurchaseCeiling(): Boolean {
-        readFeeReserve()
+        // Reposted as the other reads do, so the amount screen's limit follows this read too.
+        readFeeReserve()?.let(_balance::postValue)
         val rate = _exchangeRate.value ?: return false
         val ceiling = _purchaseFunds.value.ceiling ?: return false
         val payableFiat = giftCardOrderInfo.value.entries.sumOf { (denomination, quantity) ->
