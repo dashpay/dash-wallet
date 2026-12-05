@@ -21,13 +21,16 @@ import androidx.arch.core.executor.testing.InstantTaskExecutorRule
 import androidx.lifecycle.SavedStateHandle
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.common.data.entity.BlockchainState
 import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.money.FiatValue
 import org.dash.wallet.common.services.BlockchainStateProvider
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.services.NetworkStateInt
@@ -48,6 +51,7 @@ import org.dash.wallet.features.exploredash.ui.dashspend.DashSpendViewModel
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestRule
@@ -119,7 +123,8 @@ class DashSpendViewModelTest {
         providers: List<GiftCardProvider> = listOf(cachedCtxRow, cachedPiggyCardsRow),
         balance: Dash = Dash.ZERO,
         sendPaymentService: SendPaymentService = mock(),
-        blockchainState: kotlinx.coroutines.flow.Flow<org.dash.wallet.common.data.entity.BlockchainState?> = emptyFlow()
+        blockchainState: Flow<BlockchainState?> = emptyFlow(),
+        usdRate: org.dash.wallet.common.data.entity.ExchangeRate? = null
     ): DashSpendViewModel {
         val providerDao = mock<GiftCardProviderDao> {
             onBlocking {
@@ -134,7 +139,9 @@ class DashSpendViewModelTest {
 
         return DashSpendViewModel(
             mock<WalletDataProvider> { on { observeTotalBalance() } doReturn flowOf(balance) },
-            mock<ExchangeRatesProvider> { on { observeExchangeRate(any()) } doReturn emptyFlow() },
+            mock<ExchangeRatesProvider> {
+                on { observeExchangeRate(any()) } doReturn (usdRate?.let { flowOf(it) } ?: emptyFlow())
+            },
             mock<Configuration>(),
             sendPaymentService,
             repositoryFactory,
@@ -168,11 +175,36 @@ class DashSpendViewModelTest {
         }
         val viewModel = viewModel(mock(), balance = Dash.valueOf(100_000_000L), sendPaymentService = service)
 
-        assertEquals(Dash.valueOf(10_000_000L), viewModel.feeReserve.value)
+        // One snapshot: the reserve and the balance it was read against.
         assertEquals(
-            Dash.valueOf(90_000_000L),
-            viewModel.balanceAfterFeeReserve(Dash.valueOf(100_000_000L), viewModel.feeReserve.value)
+            DashSpendViewModel.PurchaseFunds(Dash.valueOf(100_000_000L), Dash.valueOf(10_000_000L)),
+            viewModel.purchaseFunds.value
         )
+        assertEquals(Dash.valueOf(90_000_000L), viewModel.purchaseFunds.value.ceiling)
+    }
+
+    @Test
+    fun theCart_isCheckedAgainstTheCeilingReadAtConfirmation() = runBlocking {
+        // 1 DASH at $100, of which the engine can pay 0.5: a $40 cart fits, a $60 one does not,
+        // whatever the amount screen showed before the Max fell.
+        var max = Dash.valueOf(100_000_000L)
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doAnswer { max }
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(
+            mock(),
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.setGiftCardMerchant(merchant())
+        max = Dash.valueOf(50_000_000L)
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "40"), 1)
+        assertTrue(viewModel.cartFitsPurchaseCeiling())
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "60"), 1)
+        assertFalse(viewModel.cartFitsPurchaseCeiling())
     }
 
     @Test
@@ -184,7 +216,13 @@ class DashSpendViewModelTest {
             onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
         }
         fun state(replaying: Boolean, height: Int) = org.dash.wallet.common.data.entity.BlockchainState(
-            null, height, replaying, mutableSetOf(), 0, 0, 100
+            null,
+            height,
+            replaying,
+            mutableSetOf(),
+            0,
+            0,
+            100
         )
         val states = MutableStateFlow<org.dash.wallet.common.data.entity.BlockchainState?>(state(true, 10))
         val viewModel = viewModel(
@@ -193,12 +231,12 @@ class DashSpendViewModelTest {
             sendPaymentService = service,
             blockchainState = states
         )
-        assertEquals(Dash.valueOf(100_000_000L), viewModel.feeReserve.value)
+        assertEquals(Dash.valueOf(100_000_000L), viewModel.purchaseFunds.value.feeReserve)
 
         max = Dash.valueOf(99_980_000L)
         states.value = state(false, 10)
 
-        assertEquals(Dash.valueOf(20_000L), viewModel.feeReserve.value)
+        assertEquals(Dash.valueOf(20_000L), viewModel.purchaseFunds.value.feeReserve)
     }
 
     @Test
@@ -209,7 +247,7 @@ class DashSpendViewModelTest {
         }
         val viewModel = viewModel(mock(), balance = Dash.valueOf(100_000_000L), sendPaymentService = service)
 
-        assertEquals(Dash.valueOf(22_600L), viewModel.feeReserve.value)
+        assertEquals(Dash.valueOf(22_600L), viewModel.purchaseFunds.value.feeReserve)
     }
 
     @Test

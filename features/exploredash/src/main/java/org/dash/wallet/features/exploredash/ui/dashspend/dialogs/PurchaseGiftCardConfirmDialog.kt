@@ -310,6 +310,14 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                     hideLoading()
                     return@launch
                 }
+                // The ceiling the amount screen used was read before the confirmation; read it
+                // again before the provider creates an order the payment could not fund.
+                if (!viewModel.cartFitsPurchaseCeiling()) {
+                    log.warn("gift card cart no longer fits the purchase ceiling; no order placed")
+                    hideLoading()
+                    showInsufficientFunds()
+                    return@launch
+                }
 
                 val data = try {
                     viewModel.purchaseGiftCard()
@@ -505,6 +513,17 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
         }
     }
 
+    private fun showInsufficientFunds() {
+        if (isAdded) {
+            AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.insufficient_money_title),
+                getString(R.string.insufficient_money_msg),
+                getString(R.string.button_close)
+            ).show(requireActivity())
+        }
+    }
+
     private suspend fun createSendingRequestFromDashUri(
         url: String,
         giftCards: List<GiftCardInfo>
@@ -515,14 +534,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
         } catch (x: InsufficientFundsException) {
             hideLoading()
             log.error("purchaseGiftCard InsufficientMoneyException", x)
-            if (isAdded) {
-                AdaptiveDialog.create(
-                    R.drawable.ic_error,
-                    getString(R.string.insufficient_money_title),
-                    getString(R.string.insufficient_money_msg),
-                    getString(R.string.button_close)
-                ).show(requireActivity())
-            }
+            showInsufficientFunds()
             null
         } catch (ex: PaymentSubmissionPendingException) {
             // The payment left the device but the merchant's answer was lost. The wallet keeps

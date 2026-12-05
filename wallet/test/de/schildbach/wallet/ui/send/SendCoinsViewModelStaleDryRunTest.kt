@@ -359,17 +359,50 @@ class SendCoinsViewModelStaleDryRunTest {
     }
 
     @Test
-    fun aPaymentUpToTheEngineMax_isAccepted_evenBelowTheLeastFee() {
-        // The engine says 15,000 duffs short of the balance is payable (one coin, one output,
-        // no change): the least-fee estimate of a two-output payment would refuse it.
+    fun aPaymentWithinTheEngineMax_isStillRefused_whenItDoesNotLeaveTheLeastFee() {
+        // The engine can say more is payable than the shown balance leaves room for (a lagging
+        // balance, or one coin and no change). The confirm dialog adds the fee preview to the
+        // amount, so the payment must leave the least fee in the balance the screen shows.
         val viewModel = buildViewModel(
             runner(Sends(), DryRunGate(), cutover = true, maxSendable = balance.subtract(Coin.valueOf(15_000))),
             MutableStateFlow(balance)
         )
-        open(viewModel, payee1, balance.subtract(Coin.valueOf(15_000)))
+        idle()
+        viewModel.setAmount(balance.subtract(Coin.valueOf(15_000)))
+        runBlocking { viewModel.initPaymentIntent(PaymentIntent.fromAddress(payee1.toBase58(), null)) }
+        idle()
+
+        assertTrue(viewModel.isInsufficientFunds)
+        assertEquals(false, viewModel.dryRunSuccessful.value)
+    }
+
+    @Test
+    fun aP2shPayment_isNotHeldToTheEngineMax() {
+        // The engine's Max prices a P2PKH output; a P2SH one is smaller, so it can pay more.
+        val p2sh = Address.fromScriptHash(params, ByteArray(20) { 7 })
+        val viewModel = buildViewModel(
+            runner(Sends(), DryRunGate(), cutover = true, maxSendable = balance.subtract(Coin.valueOf(500_000))),
+            MutableStateFlow(balance)
+        )
+        open(viewModel, p2sh, balance.subtract(Coin.valueOf(100_000)))
 
         assertFalse(viewModel.isInsufficientFunds)
-        assertEquals(true, viewModel.dryRunSuccessful.value)
+    }
+
+    @Test
+    fun aRefusalByTheEngineMax_doesNotAdjustTheAmount() {
+        // The Max can be partial mid-replay: the amount the user entered is kept.
+        val viewModel = buildViewModel(
+            runner(Sends(), DryRunGate(), cutover = true, maxSendable = balance.subtract(Coin.valueOf(500_000))),
+            MutableStateFlow(balance)
+        )
+        idle()
+        viewModel.setAmount(balance.subtract(Coin.valueOf(100_000)))
+        runBlocking { viewModel.initPaymentIntent(PaymentIntent.fromAddress(payee1.toBase58(), null)) }
+        idle()
+
+        assertTrue(viewModel.isInsufficientFunds)
+        assertFalse(viewModel.shouldAdjustAmount())
     }
 
     @Test
@@ -427,6 +460,44 @@ class SendCoinsViewModelStaleDryRunTest {
         chain.value = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 100 }
 
         awaitCondition("checked again once the replay ends") { viewModel.dryRunSuccessful.value == true }
+        assertFalse(viewModel.isInsufficientFunds)
+    }
+
+    @Test
+    fun aPaymentRefusedOnAPartialEngineMax_isCheckedAgain_whenTheSyncStateMovesDuringTheRead() {
+        // The replay ends while the Max is being read: no outcome is published yet, so the
+        // sync observer has nothing to check again. The refusal must catch it when it publishes.
+        val readEntered = CountDownLatch(1)
+        val readRelease = CountDownLatch(1)
+        var max: Coin = Coin.valueOf(100_000)
+        val runner = runner(Sends(), DryRunGate(), cutover = true)
+        coEvery { runner.sdkMaxSendable() } coAnswers {
+            val read = max
+            if (readEntered.count > 0) {
+                readEntered.countDown()
+                check(readRelease.await(10, TimeUnit.SECONDS)) { "Max read never released" }
+            }
+            read
+        }
+        val replaying = org.dash.wallet.common.data.entity.BlockchainState(true).apply { percentageSync = 100 }
+        val chain = MutableStateFlow<org.dash.wallet.common.data.entity.BlockchainState?>(replaying)
+        val viewModel = buildViewModel(runner, MutableStateFlow(balance), chainState = chain, firstSyncDone = true)
+        idle()
+        viewModel.setAmount(balance.subtract(Coin.valueOf(100_000)))
+        // Its dry run runs inside the resolution, so off this thread: this one moves the sync state.
+        val init = thread {
+            runBlocking { viewModel.initPaymentIntent(PaymentIntent.fromAddress(payee1.toBase58(), null)) }
+        }
+        awaitLatch("the Max read started", readEntered)
+
+        // The read still out returns the partial Max it was entered with; any later read the full one.
+        max = balance.subtract(Coin.valueOf(20_000))
+        chain.value = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 100 }
+        idle() // the sync observer sees the move while the read is still out
+        readRelease.countDown()
+        init.join(10_000)
+
+        awaitCondition("checked again after the stale refusal") { viewModel.dryRunSuccessful.value == true }
         assertFalse(viewModel.isInsufficientFunds)
     }
 

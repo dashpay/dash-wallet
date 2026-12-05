@@ -211,39 +211,62 @@ class DashSpendViewModel @Inject constructor(
     val balance: LiveData<Dash>
         get() = _balance
 
-    private val _feeReserve = MutableStateFlow(Constants.SEND_FEE_RESERVE)
-
     /**
-     * What the purchase screens take off the balance before comparing a card's cost with it.
-     * When the payment engine gives its Max ([SendPaymentService.maxSendable]), whatever the
-     * balance holds above that Max, so the ceiling is the Max itself: the fee, and any coins a
-     * payment cannot spend. Otherwise the fee headroom ([SendPaymentService.sendFeeReserve]).
-     * The flat reserve until the first read.
+     * A balance and the fee reserve read against it, published as one value so a purchase screen
+     * never pairs a reserve with a balance it was not read for.
+     *
+     * [feeReserve] is what the purchase screens take off the balance before comparing a card's
+     * cost with it. When the payment engine gives its Max ([SendPaymentService.maxSendable]),
+     * whatever the balance holds above that Max, so the ceiling is the Max itself: the fee, and
+     * any coins a payment cannot spend. Otherwise the fee headroom
+     * ([SendPaymentService.sendFeeReserve]). The flat reserve until the first read.
      */
-    val feeReserve: StateFlow<Dash> = _feeReserve.asStateFlow()
+    data class PurchaseFunds(val balance: Dash?, val feeReserve: Dash) {
+        /**
+         * What is left of [balance] for a purchase once [feeReserve] is held back; zero when the
+         * balance does not cover it, null while the balance is unknown. The purchase screens
+         * compare a card's cost with this, not with the whole balance, so an order is never
+         * placed that the payment cannot fund.
+         */
+        val ceiling: Dash?
+            get() = balance?.let { Dash.valueOf((it.duffs - feeReserve.duffs).coerceAtLeast(0L)) }
+    }
+
+    private val _purchaseFunds = MutableStateFlow(PurchaseFunds(_balance.value, Constants.SEND_FEE_RESERVE))
+    val purchaseFunds: StateFlow<PurchaseFunds> = _purchaseFunds.asStateFlow()
 
     val balanceWithDiscount: Dash?
-        get() = _balance.value?.let { balance ->
-            _giftCardMerchant.value?.let { merchant ->
-                val d = merchant.savingsFraction
-                // The reserve comes off the balance before the discount is applied: the
-                // discounted payment and its fee both come out of the balance. Negative when
-                // the balance is below the reserve, and left so: the amount screen reads a
-                // zero ceiling as "no limit".
-                // A balance equal to the reserve leaves nothing: one duff short, not zero.
-                val payable = (balance.duffs - _feeReserve.value.duffs).let { if (it == 0L) -1L else it }
-                Dash.valueOf((payable / (1.0 - d)).toLong())
-            }
-        }
+        get() = _giftCardMerchant.value?.let { merchant -> withDiscount(_purchaseFunds.value, merchant) }
 
     /**
-     * What is left of [balance] for a purchase once the network fee is held back
-     * ([SendPaymentService.sendFeeReserve]); zero when the balance does not cover the reserve.
-     * The purchase screens compare a card's cost with this, not with the whole balance, so an
-     * order is never placed that the payment cannot fund.
+     * The face value of cards [funds] can pay for at [merchant]'s discount; null while the
+     * balance is unknown. The reserve comes off the balance before the discount is applied: the
+     * discounted payment and its fee both come out of the balance. Negative when the balance is
+     * below the reserve, and left so: the amount screen reads a zero ceiling as "no limit".
+     * A balance equal to the reserve leaves nothing: one duff short, not zero.
      */
-    fun balanceAfterFeeReserve(balance: Dash?, feeReserve: Dash): Dash? =
-        balance?.let { Dash.valueOf((it.duffs - feeReserve.duffs).coerceAtLeast(0L)) }
+    private fun withDiscount(funds: PurchaseFunds, merchant: Merchant): Dash? = funds.balance?.let { balance ->
+        val payable = (balance.duffs - funds.feeReserve.duffs).let { if (it == 0L) -1L else it }
+        Dash.valueOf((payable / (1.0 - merchant.savingsFraction)).toLong())
+    }
+
+    /**
+     * Whether the cart can still be paid for, checked once the user has authenticated and before
+     * the provider is asked for an order: the reserve is read again first, so an order is not
+     * placed against a ceiling read before the confirmation. False when it cannot be told (no
+     * balance, merchant or exchange rate).
+     */
+    suspend fun cartFitsPurchaseCeiling(): Boolean {
+        readFeeReserve()
+        val merchant = _giftCardMerchant.value ?: return false
+        val rate = _exchangeRate.value ?: return false
+        val ceiling = withDiscount(_purchaseFunds.value, merchant) ?: return false
+        val cartFiat = giftCardOrderInfo.value.entries.sumOf { (value, quantity) ->
+            value.toBigDecimal().setScale(2, RoundingMode.UP).multiply(quantity.toBigDecimal())
+        }
+        val cost = rate.fiatToDash(FiatValue.parseFiat(Constants.USD_CURRENCY, cartFiat.toPlainString()))
+        return !cost.isGreaterThan(ceiling)
+    }
 
     /**
      * Reads the fee reserve again and republishes the balance, so a screen that opens after a
@@ -283,12 +306,13 @@ class DashSpendViewModel @Inject constructor(
                 balance = latestBalance
                 reserve = reserveFor(balance)
             }
-            _feeReserve.value = reserve
+            _purchaseFunds.value = PurchaseFunds(balance, reserve)
             balance
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn("could not read the send fee reserve; keeping {}", _feeReserve.value, e)
+            log.warn("could not read the send fee reserve; keeping {}", _purchaseFunds.value.feeReserve, e)
+            _purchaseFunds.value = _purchaseFunds.value.copy(balance = latestBalance)
             null
         }
     }

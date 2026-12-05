@@ -1606,6 +1606,19 @@ class SdkL1SendServiceTest {
         assertEquals(19_200L, service.sendAllFeePreviewDuffs(5_000_000L))
     }
 
+    @Test
+    fun theEngineMax_isUnknown_whileTheScanIsBehindTheTip() = runBlocking {
+        // Mid-replay the engine's ledger is being rebuilt behind a held balance: its Max can be
+        // partial or inflated, so it is not given until the scan is at the tip again.
+        val source = drainReadySource().apply { onPooledMax = { 4_980_000L } }
+        assertEquals(4_980_000L, service(source).pooledMaxSendableDuffsOrNull())
+        val behind = service(
+            source,
+            progress = { caughtUpProgress().copy(filterHeight = 1_400_000, overallPercent = 0.978) }
+        )
+        assertEquals(null, behind.pooledMaxSendableDuffsOrNull())
+    }
+
     // ── Step B fix round: the app-locked-output drain guard ──────────────
 
     @Test

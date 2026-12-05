@@ -78,11 +78,8 @@ class MayaDepositShapeTest {
     }
 
     @Test
-    fun aDepositWithoutChangeFails() {
-        // No wallet-owned output: compact block filters never match it, so it never settles.
-        val error = verify(deposit(withChange = false))
-        assertNotNull(error)
-        assertTrue(error!!.contains("expected 3 outputs"))
+    fun wellFormedDepositWithoutChangePasses() {
+        assertNull(verify(deposit(withChange = false)))
     }
 
     @Test
@@ -189,7 +186,7 @@ class MayaDepositShapeTest {
         )
         val error = verify(tx)
         assertNotNull(error)
-        assertTrue(error!!.contains("expected 3 outputs"))
+        assertTrue(error!!.contains("expected 2 or 3 outputs"))
     }
 
     @Test

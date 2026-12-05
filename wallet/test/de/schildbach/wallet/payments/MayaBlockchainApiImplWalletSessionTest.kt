@@ -126,7 +126,7 @@ class MayaBlockchainApiImplWalletSessionTest {
         coEvery { sdkL1SendService.buildDeferredMayaDeposit(any(), any(), any(), any(), any()) } returns payment
         coEvery { sdkL1SendService.broadcastDeferredPayment(payment, any()) } returns
             SdkWriteResult.Ambiguous(IllegalStateException("broadcast timed out"))
-        // A well-shaped deposit (vault, memo, change), so the broadcast is reached.
+        // A well-shaped deposit (vault, memo), so the broadcast is reached.
         mockkObject(TransactionDecoder)
         try {
             every { TransactionDecoder.decode(any(), any()) } returns DecodedTransaction(
@@ -139,13 +139,7 @@ class MayaBlockchainApiImplWalletSessionTest {
                         byteArrayOf(0x76, 0xa9.toByte(), 0x14) + ByteArray(20) +
                             byteArrayOf(0x88.toByte(), 0xac.toByte())
                     ),
-                    DecodedTransaction.Output(null, 0L, expectedOpReturnScript(memo)),
-                    DecodedTransaction.Output(
-                        "change",
-                        10_000L,
-                        byteArrayOf(0x76, 0xa9.toByte(), 0x14) + ByteArray(20) { 1 } +
-                            byteArrayOf(0x88.toByte(), 0xac.toByte())
-                    )
+                    DecodedTransaction.Output(null, 0L, expectedOpReturnScript(memo))
                 )
             )
 

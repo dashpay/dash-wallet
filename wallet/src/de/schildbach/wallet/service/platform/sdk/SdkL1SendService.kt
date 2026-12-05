@@ -39,6 +39,7 @@ import org.bitcoinj.core.Address
 import org.dash.wallet.common.money.Dash
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.errors.mapNativeErrors
+import org.dashfoundation.dashsdk.wallet.ManagedCoreWallet
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -677,10 +678,10 @@ interface SdkL1SendSource {
     suspend fun pooledSpendableUtxoCount(walletIdHex: String): Int? = null
 
     /**
-     * [spendableBalanceDuffs] without its wallet-wide fallback: the `confirmed + unconfirmed`
-     * of exactly the accounts `ALL_SPENDABLE` funds ([pooledSpendableDuffs]), or null when the
-     * account enumeration is unavailable or fails. For a maximum that must not include coins
-     * the build cannot spend. Default null.
+     * [spendableBalanceDuffs] without its wallet-wide fallback: the engine's gross balance of
+     * exactly the accounts `ALL_SPENDABLE` funds (`ManagedCoreWallet.pooledSpendableBalance`,
+     * resolved as the builder resolves them), or null when it cannot be read. For a maximum
+     * that must not include coins the build cannot spend. Default null.
      */
     suspend fun pooledSpendableBalanceDuffs(walletIdHex: String): Long? = null
 
@@ -1083,29 +1084,30 @@ internal class DashSdkL1SendSource(
         }
     }
 
-    override suspend fun pooledSpendableBalanceDuffs(walletIdHex: String): Long? = try {
-        pooledSpendableDuffs(manager().accountBalances(hexToBytes(walletIdHex)))
+    override suspend fun pooledSpendableBalanceDuffs(walletIdHex: String): Long? =
+        readPooled(walletIdHex, "pooled balance") { core -> core.pooledSpendableBalance() }
+
+    override suspend fun pooledMaxSendableDuffs(walletIdHex: String): Long? =
+        readPooled(walletIdHex, "pooled max-sendable") { core -> core.pooledMaxSendable() }
+
+    /**
+     * An engine read of the `ALL_SPENDABLE` pool under its wallet-manager lock, so off the
+     * caller's thread. The engine resolves the accounts exactly as the builder does. Contained:
+     * null on any failure or a negative answer, and each caller decides what unknown means.
+     */
+    private suspend fun readPooled(
+        walletIdHex: String,
+        what: String,
+        read: (ManagedCoreWallet) -> Long
+    ): Long? = try {
+        service.ensureStarted()
+        service.walletManagerOrNull()?.wallets?.value?.get(walletIdHex)?.let { wallet ->
+            withContext(Dispatchers.IO) { wallet.coreWallet().use(read) }.takeIf { it >= 0L }
+        }
     } catch (t: Throwable) {
         if (t is CancellationException) throw t
-        log.warn("SDK l1Send: pooled balance enumeration failed", t)
+        log.warn("SDK l1Send: $what read failed", t)
         null
-    }
-
-    override suspend fun pooledMaxSendableDuffs(walletIdHex: String): Long? {
-        // An engine read under its wallet-manager lock, so off the caller's thread. Contained:
-        // null on any failure, and each caller decides what an unknown maximum means.
-        return try {
-            service.ensureStarted()
-            val manager = service.walletManagerOrNull() ?: return null
-            val wallet = manager.wallets.value[walletIdHex] ?: return null
-            withContext(Dispatchers.IO) {
-                wallet.coreWallet().use { core -> core.pooledMaxSendable() }
-            }.takeIf { it >= 0L }
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            log.warn("SDK l1Send: pooled max-sendable read failed", t)
-            null
-        }
     }
 
     override suspend fun buildDeferredPayment(
@@ -1146,7 +1148,8 @@ internal class DashSdkL1SendSource(
         // fixed-amount send. No SelectionStrategy override, so the build keeps
         // a change output — which is what lets compact block filters match it
         // and the transaction settle (see [mayaMaxFeeReserveDuffs] for why a
-        // changeless drain could not).
+        // changeless drain could not). Reinstate the drain only when the SDK
+        // computes MAX internally in the wallet engine.
         val signed = wallet.buildSignedPayment(
             recipients = listOf(vaultAddressBase58 to vaultDuffs),
             network = toSdkNetwork(Constants.NETWORK_PARAMETERS),
@@ -1642,10 +1645,16 @@ class SdkL1SendService internal constructor(
     /**
      * The engine's Max for the bound wallet ([SdkL1SendSource.pooledMaxSendableDuffs]): the
      * largest fixed payment it can make right now, net of its fee. Null when the wallet is not
-     * bound or the engine cannot answer. Reads only; throws nothing but a cancellation.
+     * bound, the engine cannot answer, or the scan is not at the chain tip ([probeFullScanGate]):
+     * mid-replay the engine's ledger is being rebuilt, and its Max can be partial or inflated
+     * while the shown balance is held. Reads only; throws nothing but a cancellation.
      */
     suspend fun pooledMaxSendableDuffsOrNull(): Long? = try {
-        source.boundWalletIdOrNull()?.let { source.pooledMaxSendableDuffs(it) }
+        if (!probeFullScanGate().allowed) {
+            null
+        } else {
+            source.boundWalletIdOrNull()?.let { source.pooledMaxSendableDuffs(it) }
+        }
     } catch (t: Throwable) {
         if (t is CancellationException) throw t
         log.warn("SDK l1Send: pooled max-sendable read failed", t)
