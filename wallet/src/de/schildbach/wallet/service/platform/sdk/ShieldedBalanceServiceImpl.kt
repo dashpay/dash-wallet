@@ -521,8 +521,20 @@ internal enum class ShieldedDisplayDecision {
     /** Show the store reading (and end any hold). */
     PUBLISH,
 
-    /** Start holding the last published balance instead of the store's transient zero. */
+    /** Start holding the last published balance through a local spend's transient zero. */
     START_HOLD,
+
+    /**
+     * Start holding the last published balance through a zero that a successful pass
+     * reported as a spend ([ShieldedPassSignal.SPENT_TO_ZERO]), with no local spend involved.
+     */
+    START_PASS_HOLD,
+
+    /**
+     * Keep showing the last published balance for a short grace while the pass result
+     * that explains a zero is still on its way ([ShieldedHoldKind.AWAITING_PASS]).
+     */
+    AWAIT_PASS_RESULT,
 
     /** Keep showing the held balance. */
     KEEP_HOLDING,
@@ -531,27 +543,61 @@ internal enum class ShieldedDisplayDecision {
     PENDING
 }
 
+/** Why the display is holding the last published balance (see [decideShieldedDisplay]). */
+internal enum class ShieldedHoldKind {
+    /** A local spend's transient zero; also released when the reconciliation settles. */
+    RECONCILIATION,
+
+    /** A zero from a pass that reported newly spent notes; released only by the store or the window. */
+    PASS_EVIDENCE,
+
+    /** A zero outside a local spend, waiting (a short grace) for the pass result that explains it. */
+    AWAITING_PASS
+}
+
+/** What the latest completed pass, not yet matched to a reading, says about a zero reading. */
+internal enum class ShieldedPassSignal {
+    /** No unmatched pass result within the grace. */
+    NONE,
+
+    /** A successful pass of this wallet spent notes and read zero ([ShieldedPassResult.spentToZero]). */
+    SPENT_TO_ZERO,
+
+    /** Any other completed pass: it explains the zero as a real one. */
+    OTHER
+}
+
 /**
- * The display half of a local shielded spend — the iOS
+ * The display half of the shielded balance — the iOS
  * `handleShieldedBalanceResult` hold rule, pure and host-testable.
  *
  * A spend's spent nullifiers and its change note can land in the note store in
- * different passes, so mid-spend the store can read ZERO for a wallet that
- * still has funds. Showing that zero makes the funds look gone; showing
- * "Syncing…" for the whole reconciliation (up to a minute on testnet) hides a
- * balance the user just saw. So:
+ * different passes (a spend that straddles a chunk boundary has its nullifier
+ * processed before its change note), so mid-spend the store can read ZERO for
+ * a wallet that still has funds. Showing that zero makes the funds look gone;
+ * showing "Syncing…" for the whole reconciliation (up to a minute on testnet)
+ * hides a balance the user just saw. So, with a [storeReading] of zero after a
+ * published balance above zero ([lastPublished]):
  *
- * - Not holding: start a hold only when a local spend is [reconciling] (which
- *   includes one still in flight), the [storeReading] is zero, and the last
- *   published balance was above zero — the Android analogue of iOS
- *   `balance == 0 && newlySpent > 0 && previous > 0` (our pass results carry no
- *   newly-spent count; the active local reconciliation is the signal). Every
- *   other reading publishes at once, nonzero intermediate readings included,
- *   and so does any zero outside a local reconciliation (a spend from another
- *   device, a genuinely empty pool).
- * - Holding: release (publish the reading) as soon as the store reads above
- *   zero, the reconciliation settles, or the bounded window has ended
- *   ([holdWindowEnded]) — a genuine spend of everything must end at zero.
+ * - A local spend is [reconciling] (which includes one still in flight): START_HOLD.
+ * - Otherwise the pass result decides, the iOS `balance == 0 && newlySpent > 0 &&
+ *   previous > 0` rule. The note store commits a pass before the SDK emits that
+ *   pass's result, but the two reach this collector in either order, so:
+ *   [ShieldedPassSignal.SPENT_TO_ZERO] (a same-seed spend from another device or
+ *   another app, a partly scanned spend): START_PASS_HOLD;
+ *   [ShieldedPassSignal.OTHER]: PUBLISH; no result yet: AWAIT_PASS_RESULT, a
+ *   short bounded grace that shows the last balance until a result arrives
+ *   ([holdWindowEnded] then publishes the zero).
+ *
+ * Every other reading publishes at once, nonzero intermediate readings included.
+ *
+ * - Holding ([hold]): release (publish the reading) as soon as the store reads
+ *   above zero or the bounded window has ended ([holdWindowEnded]) — a genuine
+ *   spend of everything must end at zero. A [ShieldedHoldKind.RECONCILIATION]
+ *   hold is also released when the reconciliation settles; a
+ *   [ShieldedHoldKind.PASS_EVIDENCE] hold has no reconciliation to wait for, so
+ *   only the store and the window end it. A [ShieldedHoldKind.AWAITING_PASS]
+ *   grace is re-decided on every input like a fresh reading.
  * - Not holding, [reconciling], and no in-process baseline ([lastPublished]
  *   null: a reconciliation restored from the durable marker after a restart,
  *   or one that began before this runtime published anything): PENDING. The
@@ -564,17 +610,25 @@ internal fun decideShieldedDisplay(
     storeReading: Dash,
     reconciling: Boolean,
     lastPublished: Dash?,
-    holding: Boolean,
-    holdWindowEnded: Boolean
+    hold: ShieldedHoldKind?,
+    holdWindowEnded: Boolean,
+    passSignal: ShieldedPassSignal
 ): ShieldedDisplayDecision = when {
-    holding -> if (storeReading.isPositive || !reconciling || holdWindowEnded) {
-        ShieldedDisplayDecision.PUBLISH
-    } else {
-        ShieldedDisplayDecision.KEEP_HOLDING
-    }
+    hold == ShieldedHoldKind.RECONCILIATION || hold == ShieldedHoldKind.PASS_EVIDENCE ->
+        if (storeReading.isPositive || holdWindowEnded || (hold == ShieldedHoldKind.RECONCILIATION && !reconciling)) {
+            ShieldedDisplayDecision.PUBLISH
+        } else {
+            ShieldedDisplayDecision.KEEP_HOLDING
+        }
     reconciling && lastPublished == null -> ShieldedDisplayDecision.PENDING
-    reconciling && storeReading.isZero && lastPublished != null && lastPublished.isPositive ->
-        ShieldedDisplayDecision.START_HOLD
+    storeReading.isZero && lastPublished != null && lastPublished.isPositive -> when {
+        reconciling -> ShieldedDisplayDecision.START_HOLD
+        passSignal == ShieldedPassSignal.SPENT_TO_ZERO -> ShieldedDisplayDecision.START_PASS_HOLD
+        passSignal == ShieldedPassSignal.OTHER -> ShieldedDisplayDecision.PUBLISH
+        hold == ShieldedHoldKind.AWAITING_PASS && holdWindowEnded -> ShieldedDisplayDecision.PUBLISH
+        hold == ShieldedHoldKind.AWAITING_PASS -> ShieldedDisplayDecision.KEEP_HOLDING
+        else -> ShieldedDisplayDecision.AWAIT_PASS_RESULT
+    }
     else -> ShieldedDisplayDecision.PUBLISH
 }
 
@@ -591,12 +645,24 @@ internal fun decideShieldedDisplay(
  * [balanceCredits] is the balance THAT pass observed (the SDK's per-pass
  * spendable total, credits) — settlement compares these, never a later
  * re-read, so buffered results can't make two different passes look stable.
+ *
+ * [newlySpent] is how many of this wallet's notes the pass found spent (the
+ * SDK's wallet-scoped count): with a zero [balanceCredits] it is the display
+ * hold's evidence that a zero came from a spend ([decideShieldedDisplay]).
  */
 class ShieldedPassResult(
     val walletId: ByteArray,
     val outcome: Outcome,
-    val balanceCredits: Long
+    val balanceCredits: Long,
+    val newlySpent: Int
 ) {
+    /**
+     * The iOS `balance == 0 && newlySpent > 0` evidence: a successful pass that
+     * spent notes of this wallet and left it reading zero.
+     */
+    val spentToZero: Boolean
+        get() = outcome == Outcome.SUCCEEDED && newlySpent > 0 && balanceCredits == 0L
+
     enum class Outcome {
         /** The pass walked Platform and succeeded: settlement evidence. */
         SUCCEEDED,
@@ -1102,7 +1168,7 @@ internal class DashSdkShieldedSource(
                         it.skipped || it.cooldownSkip -> ShieldedPassResult.Outcome.SKIPPED
                         else -> ShieldedPassResult.Outcome.SUCCEEDED
                     }
-                    ShieldedPassResult(it.walletId, outcome, it.balance)
+                    ShieldedPassResult(it.walletId, outcome, it.balance, it.newlySpent)
                 }
         )
     }
@@ -1533,6 +1599,8 @@ class ShieldedBalanceServiceImpl internal constructor(
     private val watchdogIntervalMs: Long = ShieldedSyncFreshnessPolicy.WATCHDOG_INTERVAL_MS,
     /** The display hold's fixed window ([DISPLAY_HOLD_WINDOW_MS]); injectable for tests. */
     private val displayHoldWindowMs: Long = DISPLAY_HOLD_WINDOW_MS,
+    /** The display's pass-result grace ([PASS_RESULT_GRACE_MS]); injectable for tests. */
+    private val passResultGraceMs: Long = PASS_RESULT_GRACE_MS,
     /** The display collector's retry delay after a store read error; injectable for tests. */
     private val displayReadRetryDelayMs: (Long) -> Long = ::readRetryDelayMs,
     /**
@@ -2388,7 +2456,11 @@ class ShieldedBalanceServiceImpl internal constructor(
             // The display hold starts only now, so its first reading is judged
             // with the restored flag: a pre-restore reading must never become
             // its baseline (a restored reconciliation shows "Syncing…").
-            val displayJob = launch { runDisplayHold(sessionGeneration) }
+            // This session's completed passes, for the display hold's pass-result rule;
+            // fed by the settlement collector below (the one subscription to the results).
+            val passObservations = MutableStateFlow<DisplayPassObservation?>(null)
+            var passSeq = 0L
+            val displayJob = launch { runDisplayHold(sessionGeneration, passObservations) }
             // Settlement is driven by the SDK's per-pass RESULTS, not by polling
             // the in-flight flag: a polled busy→idle edge cannot tell a failed
             // pass from a successful one, and misses a pass that runs entirely
@@ -2396,6 +2468,11 @@ class ShieldedBalanceServiceImpl internal constructor(
             // completes and a later bring-up can start a fresh poller.
             val settlementJob = launch {
                 source.shieldedSyncResults().collect { result ->
+                    // First, so the display matches the result to its reading without
+                    // waiting for this pass's settlement reads.
+                    if (isDisplayPassOfSession(result, sessionGeneration)) {
+                        passObservations.value = DisplayPassObservation(++passSeq, result.spentToZero)
+                    }
                     recordFullScan(result, sessionGeneration)
                     if (onShieldedPassCompleted(result)) ledgerCovered.set(true)
                 }
@@ -2669,6 +2746,18 @@ class ShieldedBalanceServiceImpl internal constructor(
     private fun isCurrentSessionLocked(sessionGeneration: Int): Boolean =
         readyWalletIdHex.value != null && readyGeneration.get() == sessionGeneration
 
+    /**
+     * Whether [result] is a completed (not skipped) pass of the bound wallet while
+     * [sessionGeneration] is the published runtime — the results the display hold
+     * matches to readings. Skipped passes touch no notes, so they explain no reading.
+     */
+    private fun isDisplayPassOfSession(result: ShieldedPassResult, sessionGeneration: Int): Boolean {
+        if (result.outcome == ShieldedPassResult.Outcome.SKIPPED) return false
+        val bound = readyWalletIdHex.value?.let(::walletIdFromHex) ?: return false
+        if (!result.walletId.contentEquals(bound)) return false
+        return synchronized(readyMonitor) { isCurrentSessionLocked(sessionGeneration) }
+    }
+
     /** A SUCCEEDED pass of the bound wallet moves the watchdog baseline, for the current session only. */
     private fun recordFullScan(result: ShieldedPassResult, sessionGeneration: Int) {
         if (result.outcome != ShieldedPassResult.Outcome.SUCCEEDED) return
@@ -2680,6 +2769,17 @@ class ShieldedBalanceServiceImpl internal constructor(
         }
     }
 
+    /** One completed pass of this session ([isDisplayPassOfSession]), numbered in arrival order. */
+    private class DisplayPassObservation(val seq: Long, val spentToZero: Boolean)
+
+    /** One evaluation's inputs in [runDisplayHold]. */
+    private data class DisplayHoldInputs(
+        val reading: Dash,
+        val reconciling: Boolean,
+        val windowEnded: Long,
+        val pass: DisplayPassObservation?
+    )
+
     /**
      * Run the display hold ([decideShieldedDisplay]) for the runtime of
      * [sessionGeneration], so a spend's transient zero does not blank a funded
@@ -2689,11 +2789,26 @@ class ShieldedBalanceServiceImpl internal constructor(
      * judged with the restored flag (a pre-restore reading must not become the
      * baseline); cancelled with that job ([tearDownReadyState]).
      *
-     * The hold state (last published value, hold ticket, window job) is local to
-     * this collector — per runtime, in-memory only, never persisted ([startBalancePersistence]
-     * stays gated on [_spendReconciling]); [tearDownReadyState] clears what it
-     * published. A restored reconciliation has no in-process baseline, so it
-     * publishes [ShieldedDisplayState.Pending] until it settles.
+     * The hold state (last published value, hold ticket and kind, window job, the
+     * last matched pass) is local to this collector — per runtime, in-memory only,
+     * never persisted ([startBalancePersistence] stays gated on [_spendReconciling]);
+     * [tearDownReadyState] clears what it published. A restored reconciliation has no
+     * in-process baseline, so it publishes [ShieldedDisplayState.Pending] until it settles.
+     *
+     * Outside a local spend, a zero is held only on the evidence of [passResults]
+     * (this session's completed passes of the bound wallet). The SDK commits a pass's
+     * notes to Room before it emits the pass's result, but Room re-queries
+     * asynchronously, so the reading and the result arrive here in either order:
+     * - The latest result is offered for [passResultGraceMs] after it arrives, and is
+     *   matched to (consumed by) the first ZERO reading judged with it — a result judged
+     *   with a nonzero reading (it arrived first) stays offered for the zero to come. A
+     *   consumed or expired result can't hold a later zero.
+     * - A zero with no offered result shows the last balance for at most
+     *   [passResultGraceMs] ([ShieldedHoldKind.AWAITING_PASS], the same ticket and
+     *   window machinery); the result that arrives decides it, and with none the zero
+     *   is published when the grace ends.
+     * A pass hold ([ShieldedHoldKind.PASS_EVIDENCE]) then runs the same bounded window
+     * as a local spend's: a genuine spend of everything ends at zero when it ends.
      *
      * The hold is purely local display state with a fixed deadline
      * ([runDisplayHoldWindow]): it forces no passes, so whether a hold started
@@ -2707,13 +2822,30 @@ class ShieldedBalanceServiceImpl internal constructor(
      * still reads zero shows the held value again, a positive reading publishes,
      * and the deadline still ends the hold.
      */
-    private suspend fun runDisplayHold(sessionGeneration: Int) = coroutineScope {
+    private suspend fun runDisplayHold(
+        sessionGeneration: Int,
+        passResults: StateFlow<DisplayPassObservation?>
+    ) = coroutineScope {
         // Tickets of holds whose window ended; a combine input so the end re-evaluates.
         val windowEnded = MutableStateFlow(0L)
         var tickets = 0L
         var holdTicket = 0L
+        var holdKind: ShieldedHoldKind? = null
         var holdWindow: Job? = null
         var lastPublished: Dash? = null
+        // The seq of the last pass result matched to a zero reading.
+        var matchedSeq = 0L
+        // The latest pass result while it is offered (its grace), then null.
+        val offeredPass = MutableStateFlow<DisplayPassObservation?>(null)
+        val passGrace = launch {
+            passResults.collectLatest { pass ->
+                offeredPass.value = pass
+                if (pass != null) {
+                    delay(passResultGraceMs)
+                    offeredPass.compareAndSet(pass, null)
+                }
+            }
+        }
 
         fun publish(state: ShieldedDisplayState, held: Boolean): Boolean = synchronized(readyMonitor) {
             if (!isCurrentSessionLocked(sessionGeneration)) return@synchronized false
@@ -2726,48 +2858,84 @@ class ShieldedBalanceServiceImpl internal constructor(
             holdWindow?.cancel()
             holdWindow = null
             holdTicket = 0L
+            holdKind = null
         }
 
-        combine(observeShieldedBalance(), _spendReconciling, windowEnded) { reading, reconciling, ended ->
-            Triple(reading, reconciling, ended)
-        }.retryWhen { e, attempt ->
-            if (e is CancellationException) return@retryWhen false
-            log.warn("shielded display balance unreadable; retrying ({})", safeErrorSummary(e))
-            // Fail closed while unreadable; the hold itself (baseline, ticket, deadline) stays.
-            if (!publish(ShieldedDisplayState.Unreadable, held = false)) return@retryWhen false
-            delay(displayReadRetryDelayMs(attempt))
-            true
-        }.catch { e ->
-            // Not retried: this runtime is gone (or the collector is cancelled); end quietly.
-            if (e is CancellationException) throw e
-        }.collect { (reading, reconciling, ended) ->
-            val holding = holdTicket != 0L
-            when (
-                decideShieldedDisplay(
+        try {
+            combine(
+                observeShieldedBalance(),
+                _spendReconciling,
+                windowEnded,
+                offeredPass,
+                ::DisplayHoldInputs
+            ).retryWhen { e, attempt ->
+                if (e is CancellationException) return@retryWhen false
+                log.warn("shielded display balance unreadable; retrying ({})", safeErrorSummary(e))
+                // Fail closed while unreadable; the hold itself (baseline, ticket, deadline) stays.
+                if (!publish(ShieldedDisplayState.Unreadable, held = false)) return@retryWhen false
+                delay(displayReadRetryDelayMs(attempt))
+                true
+            }.catch { e ->
+                // Not retried: this runtime is gone (or the collector is cancelled); end quietly.
+                if (e is CancellationException) throw e
+            }.collect { (reading, reconciling, ended, pass) ->
+                val kind = holdKind
+                val unmatched = pass?.takeIf { it.seq > matchedSeq }
+                val passSignal = when {
+                    unmatched == null -> ShieldedPassSignal.NONE
+                    unmatched.spentToZero -> ShieldedPassSignal.SPENT_TO_ZERO
+                    else -> ShieldedPassSignal.OTHER
+                }
+                val decision = decideShieldedDisplay(
                     storeReading = reading,
                     reconciling = reconciling,
                     lastPublished = lastPublished,
-                    holding = holding,
-                    holdWindowEnded = holding && ended == holdTicket
+                    hold = kind,
+                    holdWindowEnded = kind != null && ended == holdTicket,
+                    passSignal = passSignal
                 )
-            ) {
-                // Republished, so a recovery from an unreadable store shows the held value again.
-                ShieldedDisplayDecision.KEEP_HOLDING ->
-                    lastPublished?.let { publish(ShieldedDisplayState.Shown(it), held = true) }
-                ShieldedDisplayDecision.PENDING -> publish(ShieldedDisplayState.Pending, held = false)
-                ShieldedDisplayDecision.START_HOLD -> {
-                    val held = lastPublished ?: return@collect
-                    val ticket = ++tickets
-                    if (!publish(ShieldedDisplayState.Shown(held), held = true)) return@collect
-                    log.info("holding the shielded balance through a transient post-spend zero")
-                    holdTicket = ticket
-                    holdWindow = launch { runDisplayHoldWindow(ticket, windowEnded) }
-                }
-                ShieldedDisplayDecision.PUBLISH -> {
-                    if (holding) endHold()
-                    if (publish(ShieldedDisplayState.Shown(reading), held = false)) lastPublished = reading
+                // A result explains the one zero it is judged with, never a later one.
+                if (unmatched != null && reading.isZero) matchedSeq = unmatched.seq
+                when (decision) {
+                    // Republished, so a recovery from an unreadable store shows the held value again.
+                    ShieldedDisplayDecision.KEEP_HOLDING ->
+                        lastPublished?.let { publish(ShieldedDisplayState.Shown(it), held = true) }
+                    ShieldedDisplayDecision.PENDING -> publish(ShieldedDisplayState.Pending, held = false)
+                    ShieldedDisplayDecision.START_HOLD, ShieldedDisplayDecision.START_PASS_HOLD -> {
+                        val held = lastPublished ?: return@collect
+                        // An AWAITING_PASS grace becomes the hold, with a fresh window.
+                        if (kind != null) endHold()
+                        val ticket = ++tickets
+                        if (!publish(ShieldedDisplayState.Shown(held), held = true)) return@collect
+                        holdKind = if (decision == ShieldedDisplayDecision.START_HOLD) {
+                            log.info("holding the shielded balance through a transient post-spend zero")
+                            ShieldedHoldKind.RECONCILIATION
+                        } else {
+                            log.info("holding the shielded balance through a zero from a pass that spent notes")
+                            ShieldedHoldKind.PASS_EVIDENCE
+                        }
+                        holdTicket = ticket
+                        holdWindow = launch { runDisplayHoldWindow(ticket, windowEnded) }
+                    }
+                    ShieldedDisplayDecision.AWAIT_PASS_RESULT -> {
+                        val held = lastPublished ?: return@collect
+                        val ticket = ++tickets
+                        if (!publish(ShieldedDisplayState.Shown(held), held = true)) return@collect
+                        holdKind = ShieldedHoldKind.AWAITING_PASS
+                        holdTicket = ticket
+                        holdWindow = launch {
+                            delay(passResultGraceMs)
+                            windowEnded.value = ticket
+                        }
+                    }
+                    ShieldedDisplayDecision.PUBLISH -> {
+                        if (kind != null) endHold()
+                        if (publish(ShieldedDisplayState.Shown(reading), held = false)) lastPublished = reading
+                    }
                 }
             }
+        } finally {
+            passGrace.cancel()
         }
     }
 
@@ -4337,6 +4505,15 @@ class ShieldedBalanceServiceImpl internal constructor(
          * The hold forces no passes of its own (see [runDisplayHold]).
          */
         internal const val DISPLAY_HOLD_WINDOW_MS = 40_500L
+
+        /**
+         * How long a zero reading outside a local spend waits for the pass result that
+         * explains it, and how long a pass result stays offered to the reading it
+         * explains ([runDisplayHold]). The SDK commits a pass's notes before it emits the
+         * pass's result, so the two arrive within the Room invalidation and event
+         * delivery latency of each other; this only bounds the wait when no result comes.
+         */
+        internal const val PASS_RESULT_GRACE_MS = 2_000L
 
         /** Forced passes after a spend, so settlement evidence arrives promptly. */
         internal const val SETTLEMENT_EVIDENCE_PASSES = 2

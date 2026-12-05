@@ -3166,14 +3166,14 @@ class ShieldedBalanceServiceTest {
         }
     }
 
-    private fun passOk(credits: Long = 0L, walletId: ByteArray = boundWalletId()) =
-        ShieldedPassResult(walletId, ShieldedPassResult.Outcome.SUCCEEDED, credits)
+    private fun passOk(credits: Long = 0L, walletId: ByteArray = boundWalletId(), newlySpent: Int = 0) =
+        ShieldedPassResult(walletId, ShieldedPassResult.Outcome.SUCCEEDED, credits, newlySpent)
 
     private fun passFailed() =
-        ShieldedPassResult(boundWalletId(), ShieldedPassResult.Outcome.FAILED, 0L)
+        ShieldedPassResult(boundWalletId(), ShieldedPassResult.Outcome.FAILED, 0L, 0)
 
     private fun passSkipped(credits: Long = 0L) =
-        ShieldedPassResult(boundWalletId(), ShieldedPassResult.Outcome.SKIPPED, credits)
+        ShieldedPassResult(boundWalletId(), ShieldedPassResult.Outcome.SKIPPED, credits, 0)
 
     /**
      * A scoped service with a restored pending reconciliation (stale = true),
@@ -5599,6 +5599,7 @@ class ShieldedBalanceServiceTest {
         cfg: DashPayConfig,
         sweepScope: CoroutineScope,
         windowMs: Long = 60_000L,
+        passResultGraceMs: Long = 200L,
         foreground: MutableStateFlow<Boolean> = MutableStateFlow(false),
         elapsedRealtime: () -> Long = { 0L },
         watchdogIntervalMs: Long = 60_000L,
@@ -5615,6 +5616,7 @@ class ShieldedBalanceServiceTest {
         foreground = { foreground },
         watchdogIntervalMs = watchdogIntervalMs,
         displayHoldWindowMs = windowMs,
+        passResultGraceMs = passResultGraceMs,
         displayReadRetryDelayMs = { 10L },
         stopLockTimeoutMs = stopLockTimeoutMs,
         forcedSyncDrainSliceMs = forcedSyncDrainSliceMs
@@ -5807,6 +5809,166 @@ class ShieldedBalanceServiceTest {
             val callsAtStop = source.syncNowCalls.get()
             delay(600)
             assertEquals("no window kick after stop", callsAtStop, source.syncNowCalls.get())
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    // ── Display hold on pass-result evidence (no local spend) ───────────
+
+    /**
+     * thepastaclaw: a same-seed spend from elsewhere, scanned in parts (its nullifier
+     * before its change note), read zero with no local reconciliation and the zero was
+     * published. A successful pass reporting newly spent notes now holds the last
+     * balance — Room first, then the result (the usual arrival order) — until the
+     * change note arrives. Display only: the raw store and the reconciliation flag
+     * (the send / Max paths and the Home header) are untouched.
+     */
+    @Test
+    fun displayHold_aRemoteSpend_zeroBeforeItsPassResult_holdsUntilTheChangeNote() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope)
+            service.readyAndShowing(source, inputNote.value)
+
+            source.notesFlow.value = emptyList() // the nullifier landed, the change note did not
+            source.passResults.emit(passOk(0L, newlySpent = 1))
+            delay(600) // well past the pass-result grace
+            assertEquals(creditsToDash(inputNote.value), service.observeDisplayedShieldedBalance().first())
+            assertTrue(service.shieldedBalanceHeld.value)
+            assertEquals("the raw store is never held", Dash.ZERO, service.observeShieldedBalance().first())
+            assertFalse("no reconciliation is started", service.shieldedSpendReconciling.value)
+
+            source.notesFlow.value = listOf(changeNote)
+            service.awaitDisplayed(creditsToDash(changeNote.value))
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** The other arrival order: the result first, then Room's zero; never a published zero. */
+    @Test
+    fun displayHold_aRemoteSpend_passResultBeforeTheZero_holdsWithoutPublishingTheZero() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope, passResultGraceMs = 1_000L)
+            service.readyAndShowing(source, inputNote.value)
+            val shown = java.util.Collections.synchronizedList(mutableListOf<Dash?>())
+            val recorder = sweepScope.launch { service.observeDisplayedShieldedBalance().collect { shown += it } }
+
+            source.passResults.emit(passOk(0L, newlySpent = 1))
+            delay(100) // offered, judged with the still-funded reading
+            source.notesFlow.value = emptyList()
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            delay(1_500) // past the grace: the hold is the window's, not the grace's
+            assertEquals(creditsToDash(inputNote.value), service.observeDisplayedShieldedBalance().first())
+            assertTrue(service.shieldedBalanceHeld.value)
+            recorder.cancel()
+            assertFalse("the zero was never published", shown.contains(Dash.ZERO))
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** A genuine spend of everything from elsewhere still ends at zero when the window ends. */
+    @Test
+    fun displayHold_aRemoteSpendOfEverything_endsAtZeroWhenTheWindowEnds() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope, windowMs = 400L)
+            service.readyAndShowing(source, inputNote.value)
+
+            source.notesFlow.value = emptyList()
+            source.passResults.emit(passOk(0L, newlySpent = 1))
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            delay(250) // past the grace, inside the window
+            assertTrue(service.shieldedBalanceHeld.value)
+            service.awaitDisplayed(Dash.ZERO)
+            assertFalse(service.shieldedBalanceHeld.value)
+            assertEquals("the hold forces no pass", 0, source.syncNowCalls.get())
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * Evidence is offered only for the grace and explains one zero: an expired result,
+     * or one already matched to an earlier zero, can't hold a later genuine zero (the
+     * 60 s window would otherwise keep the old balance on screen).
+     */
+    @Test
+    fun displayHold_staleOrMatchedEvidence_doesNotHoldALaterZero() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope, passResultGraceMs = 1_500L)
+            service.readyAndShowing(source, inputNote.value)
+
+            // Expired: judged only with a funded reading, then the grace ran out.
+            source.passResults.emit(passOk(0L, newlySpent = 1))
+            delay(1_800)
+            source.notesFlow.value = emptyList()
+            withTimeout(3_000) { service.awaitDisplayed(Dash.ZERO) }
+            assertFalse(service.shieldedBalanceHeld.value)
+
+            // Matched (well inside its 1.5 s grace): one zero consumes it; the next zero within its grace is not held.
+            source.notesFlow.value = listOf(inputNote)
+            service.awaitDisplayed(creditsToDash(inputNote.value))
+            source.notesFlow.value = emptyList()
+            source.passResults.emit(passOk(0L, newlySpent = 1))
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            source.notesFlow.value = listOf(changeNote)
+            service.awaitDisplayed(creditsToDash(changeNote.value))
+            source.notesFlow.value = emptyList()
+            withTimeout(3_000) { service.awaitDisplayed(Dash.ZERO) }
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** A pass that spent nothing explains the zero as real: it is published at once. */
+    @Test
+    fun displayHold_aZeroWithAPassThatSpentNothing_publishesAtOnce() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope, passResultGraceMs = 10_000L)
+            service.readyAndShowing(source, inputNote.value)
+
+            source.notesFlow.value = emptyList()
+            source.passResults.emit(passOk(0L, newlySpent = 0))
+            withTimeout(3_000) { service.awaitDisplayed(Dash.ZERO) }
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** Another wallet's result is not evidence (nor a skipped pass): the zero shows after the grace. */
+    @Test
+    fun displayHold_anotherWalletsOrASkippedResult_isNotEvidence() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope)
+            service.readyAndShowing(source, inputNote.value)
+
+            source.notesFlow.value = emptyList()
+            source.passResults.emit(passOk(0L, walletId = ByteArray(32) { 7 }, newlySpent = 1))
+            source.passResults.emit(passSkipped(0L))
+            withTimeout(3_000) { service.awaitDisplayed(Dash.ZERO) }
             assertFalse(service.shieldedBalanceHeld.value)
         } finally {
             sweepScope.cancel()

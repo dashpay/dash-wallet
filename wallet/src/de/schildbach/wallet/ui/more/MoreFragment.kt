@@ -837,8 +837,9 @@ internal enum class ShieldedCardDisplay { LIVE_AMOUNT, CACHED_AMOUNT, HIDDEN, SY
  *   trustworthy until the reconciliation settles.
  * - READY → the LIVE amount. It is the service's DISPLAY balance
  *   (`observeDisplayedShieldedBalance`), so after a spend from this app it
- *   keeps the last balance through the note store's transient zero and shows
- *   nonzero intermediate readings at once — an in-process reconciliation no
+ *   keeps the last balance through the note store's transient zero (also
+ *   outside a local spend, when the pass that read zero reported newly spent
+ *   notes) and shows nonzero intermediate readings at once — an in-process reconciliation no
  *   longer turns the card into "Syncing…". (The Home header does not use the
  *   hold: it adds the amount to Core, see
  *   [de.schildbach.wallet.ui.main.homeShieldedBalance].)

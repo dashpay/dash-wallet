@@ -109,7 +109,7 @@ class ShieldedDisplayPolicyTest {
     fun aZeroWithoutAReconciliation_publishes() {
         assertEquals(
             ShieldedDisplayDecision.PUBLISH,
-            decide(Dash.ZERO, reconciling = false, last = previous, holding = false)
+            decide(Dash.ZERO, reconciling = false, last = previous, holding = false, signal = ShieldedPassSignal.OTHER)
         )
     }
 
@@ -181,6 +181,95 @@ class ShieldedDisplayPolicyTest {
         )
     }
 
-    private fun decide(reading: Dash, reconciling: Boolean, last: Dash?, holding: Boolean, windowEnded: Boolean = false) =
-        decideShieldedDisplay(reading, reconciling, last, holding, windowEnded)
+    // ── Pass-result evidence (iOS `balance == 0 && newlySpent > 0 && previous > 0`) ──
+
+    @Test
+    fun aZeroAfterABalance_withSpentToZeroEvidence_andNoReconciliation_startsAPassHold() {
+        assertEquals(
+            ShieldedDisplayDecision.START_PASS_HOLD,
+            decide(Dash.ZERO, reconciling = false, last = previous, signal = ShieldedPassSignal.SPENT_TO_ZERO)
+        )
+    }
+
+    @Test
+    fun aZeroAfterABalance_withAnotherPassResult_publishes() {
+        assertEquals(
+            ShieldedDisplayDecision.PUBLISH,
+            decide(Dash.ZERO, reconciling = false, last = previous, signal = ShieldedPassSignal.OTHER)
+        )
+    }
+
+    @Test
+    fun aZeroAfterABalance_withNoPassResultYet_awaitsIt() {
+        assertEquals(
+            ShieldedDisplayDecision.AWAIT_PASS_RESULT,
+            decide(Dash.ZERO, reconciling = false, last = previous)
+        )
+    }
+
+    @Test
+    fun awaitingAPassResult_keepsShowing_thenTheResultOrTheGraceDecides() {
+        val awaiting = ShieldedHoldKind.AWAITING_PASS
+        assertEquals(ShieldedDisplayDecision.KEEP_HOLDING, decide(Dash.ZERO, false, previous, hold = awaiting))
+        assertEquals(
+            ShieldedDisplayDecision.START_PASS_HOLD,
+            decide(Dash.ZERO, false, previous, hold = awaiting, signal = ShieldedPassSignal.SPENT_TO_ZERO)
+        )
+        assertEquals(
+            ShieldedDisplayDecision.PUBLISH,
+            decide(Dash.ZERO, false, previous, hold = awaiting, signal = ShieldedPassSignal.OTHER)
+        )
+        assertEquals(
+            "with no result the grace end publishes the zero",
+            ShieldedDisplayDecision.PUBLISH,
+            decide(Dash.ZERO, false, previous, hold = awaiting, windowEnded = true)
+        )
+        assertEquals(ShieldedDisplayDecision.PUBLISH, decide(change, false, previous, hold = awaiting))
+        assertEquals(
+            "a local spend starting meanwhile takes over",
+            ShieldedDisplayDecision.START_HOLD,
+            decide(Dash.ZERO, true, previous, hold = awaiting)
+        )
+    }
+
+    @Test
+    fun evidence_withNoPreviousBalance_publishes() {
+        for (last in listOf(Dash.ZERO, null)) {
+            assertEquals(
+                ShieldedDisplayDecision.PUBLISH,
+                decide(Dash.ZERO, reconciling = false, last = last, signal = ShieldedPassSignal.SPENT_TO_ZERO)
+            )
+        }
+    }
+
+    @Test
+    fun evidence_withANonzeroReading_publishes() {
+        assertEquals(
+            ShieldedDisplayDecision.PUBLISH,
+            decide(change, reconciling = false, last = previous, signal = ShieldedPassSignal.SPENT_TO_ZERO)
+        )
+    }
+
+    @Test
+    fun aPassHold_isReleasedByANonzeroReadingOrTheWindow_notBySettlement() {
+        val pass = ShieldedHoldKind.PASS_EVIDENCE
+        assertEquals(ShieldedDisplayDecision.KEEP_HOLDING, decide(Dash.ZERO, false, previous, hold = pass))
+        assertEquals(
+            "a later pass result does not end it",
+            ShieldedDisplayDecision.KEEP_HOLDING,
+            decide(Dash.ZERO, false, previous, hold = pass, signal = ShieldedPassSignal.OTHER)
+        )
+        assertEquals(ShieldedDisplayDecision.PUBLISH, decide(change, false, previous, hold = pass))
+        assertEquals(ShieldedDisplayDecision.PUBLISH, decide(Dash.ZERO, false, previous, hold = pass, windowEnded = true))
+    }
+
+    private fun decide(
+        reading: Dash,
+        reconciling: Boolean,
+        last: Dash?,
+        holding: Boolean = false,
+        windowEnded: Boolean = false,
+        hold: ShieldedHoldKind? = if (holding) ShieldedHoldKind.RECONCILIATION else null,
+        signal: ShieldedPassSignal = ShieldedPassSignal.NONE
+    ) = decideShieldedDisplay(reading, reconciling, last, hold, windowEnded, signal)
 }

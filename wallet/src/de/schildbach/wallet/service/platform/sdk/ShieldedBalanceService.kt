@@ -310,8 +310,13 @@ interface ShieldedBalanceService {
      * after a published balance above zero keeps showing that balance until
      * the store reads above zero, the reconciliation settles, or a fixed
      * window (about 40 s after the spend call returns; the hold forces no
-     * passes) ends — then the reading is shown, zero included. Nonzero
-     * intermediate readings show at once. Emits null (PENDING: show
+     * passes) ends — then the reading is shown, zero included. With no local
+     * spend, a zero after a balance above zero is held the same way (store
+     * reads above zero, or the window ends) when the successful pass that
+     * produced it reported newly spent notes of this wallet (a same-seed spend
+     * from elsewhere, or one scanned in parts), and shows the last balance for
+     * at most a couple of seconds while that pass's result is still on its
+     * way. Nonzero intermediate readings show at once. Emits null (PENDING: show
      * "Syncing…") while a reconciliation runs with no in-process baseline — a
      * reconciliation restored after a restart — until it settles. Gate it on
      * [ShieldedSyncStatus.READY] exactly like [observeShieldedBalance]; it
@@ -325,9 +330,9 @@ interface ShieldedBalanceService {
 
     /**
      * True while [observeDisplayedShieldedBalance] is holding a pre-spend
-     * figure over a transient post-spend zero (see there). Display state only;
-     * money paths gate on [shieldedSpendReconciling], which covers every held
-     * moment. In-memory and per runtime: false in a new process, after a stop,
+     * figure over a transient post-spend zero (see there), including a zero
+     * held on a pass result's evidence. Display state only; money paths read
+     * the raw store and gate on [shieldedSpendReconciling], never on this. In-memory and per runtime: false in a new process, after a stop,
      * and while the flag is off.
      */
     val shieldedBalanceHeld: StateFlow<Boolean>
