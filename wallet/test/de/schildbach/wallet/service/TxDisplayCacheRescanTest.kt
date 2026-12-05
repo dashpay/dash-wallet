@@ -28,7 +28,6 @@ import de.schildbach.wallet.database.entity.TxGroupCacheEntry
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.CutoverState
 import de.schildbach.wallet.service.platform.sdk.CutoverUiDataService
-import de.schildbach.wallet.transactions.TxFilterType
 import de.schildbach.wallet.transactions.coinjoin.CoinJoinTxWrapperFactory
 import de.schildbach.wallet.transactions.toTxInfo
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
@@ -341,12 +340,12 @@ class TxDisplayCacheRescanTest {
         awaitTrue { createdPagingSources.isNotEmpty() }
         assertEquals(0, createdPagingSources[0].filterFlag) // initial query is unfiltered (ALL)
 
-        cache.setFilter(TxFilterType.SENT)
+        cache.setFilter(TxDisplayCacheEntry.FLAG_SENT)
         awaitTrue { createdPagingSources[0].invalid }
         awaitTrue { createdPagingSources.size >= 2 }
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, createdPagingSources[1].filterFlag)
 
-        cache.setFilter(TxFilterType.RECEIVED)
+        cache.setFilter(TxDisplayCacheEntry.FLAG_RECEIVED)
         awaitTrue { createdPagingSources[1].invalid }
         awaitTrue { createdPagingSources.size >= 3 }
         assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, createdPagingSources[2].filterFlag)
@@ -386,7 +385,7 @@ class TxDisplayCacheRescanTest {
         assertSame(wallet, cache.coinJoinWrapperFactory()?.wallet)
 
         coEvery { displayDao.getCount() } returns 0
-        cache.setFilter(TxFilterType.SENT)
+        cache.setFilter(TxDisplayCacheEntry.FLAG_SENT)
 
         coVerify(timeout = 5_000) { displayDao.replaceAllWithMemberships(any(), any()) }
         // coVerify returns once the call is RECORDED, which does not order with the
@@ -427,12 +426,12 @@ class TxDisplayCacheRescanTest {
             if (countReads.incrementAndGet() == 1) throw RuntimeException("injected Room failure") else 3_272
         }
 
-        cache.setFilter(TxFilterType.SENT) // the count read throws → UNKNOWN → fast path
+        cache.setFilter(TxDisplayCacheEntry.FLAG_SENT) // the count read throws → UNKNOWN → fast path
         awaitTrue { createdPagingSources[0].invalid }
         awaitTrue { createdPagingSources.size >= 2 }
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, createdPagingSources[1].filterFlag)
 
-        cache.setFilter(TxFilterType.RECEIVED) // only a live collector can see this pick
+        cache.setFilter(TxDisplayCacheEntry.FLAG_RECEIVED) // only a live collector can see this pick
         awaitTrue { createdPagingSources[1].invalid }
         awaitTrue { createdPagingSources.size >= 3 }
         assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, createdPagingSources[2].filterFlag)
@@ -470,7 +469,7 @@ class TxDisplayCacheRescanTest {
 
         // A later direction change still works: the second count read succeeds and the
         // now-RoomLive fast path invalidates the Pager.
-        cache.setFilter(TxFilterType.SENT)
+        cache.setFilter(TxDisplayCacheEntry.FLAG_SENT)
         awaitTrue { createdPagingSources[0].invalid }
         awaitTrue { createdPagingSources.size >= 2 }
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, createdPagingSources[1].filterFlag)
@@ -524,7 +523,7 @@ class TxDisplayCacheRescanTest {
         // The pick cancels the suspended hydration; the unpublished factory fails the
         // same-wallet fast-path check, so it re-enters the warm path (a second
         // getActiveGroups read) instead of flipping the flag only — and that read throws.
-        cache.setFilter(TxFilterType.SENT)
+        cache.setFilter(TxDisplayCacheEntry.FLAG_SENT)
         withTimeout(5_000) { firstHydrationCancelled.await() }
         coVerify(timeout = 5_000, exactly = 2) { groupDao.getActiveGroups(any()) }
 
@@ -540,7 +539,7 @@ class TxDisplayCacheRescanTest {
         // StateFlow, so re-picking SENT would not re-emit) still reaches the Pager, and
         // the factory the throw left unpublished routes it through the warm path again
         // (a third getActiveGroups read, which succeeds and publishes the factory).
-        cache.setFilter(TxFilterType.RECEIVED)
+        cache.setFilter(TxDisplayCacheEntry.FLAG_RECEIVED)
         awaitTrue { createdPagingSources[1].invalid }
         awaitTrue { createdPagingSources.size >= 3 }
         assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, createdPagingSources[2].filterFlag)
@@ -738,7 +737,7 @@ class TxDisplayCacheRescanTest {
         // The next pick re-enters the warm path (the factory the failure left
         // unpublished fails the same-wallet check); its hydration succeeds, publishes
         // the factories, and only then is the stream subscribed — exactly once.
-        cache.setFilter(TxFilterType.SENT)
+        cache.setFilter(TxDisplayCacheEntry.FLAG_SENT)
         coVerify(timeout = 5_000, exactly = 2) { groupDao.getActiveGroups(any()) }
         awaitTrue { cache.coinJoinWrapperFactory()?.wallet === wallet }
         awaitTrue { streamStarts.get() >= 1 }
@@ -801,7 +800,7 @@ class TxDisplayCacheRescanTest {
         walletFlow.value = walletB
         awaitTrue { bHydrationAttempts.get() == 1 } // hydration for B is now suspended on hydrationBlocked
 
-        cache.setFilter(TxFilterType.SENT) // cancels the suspended hydration via flatMapLatest
+        cache.setFilter(TxDisplayCacheEntry.FLAG_SENT) // cancels the suspended hydration via flatMapLatest
         awaitTrue { bHydrationAttempts.get() == 2 } // must retry, not skip, hydration
 
         hydrationBlocked.complete(Unit)
@@ -848,7 +847,7 @@ class TxDisplayCacheRescanTest {
         // that this wallet's hydration finished.
         assertNull(cache.coinJoinWrapperFactory())
 
-        cache.setFilter(TxFilterType.SENT) // cancels the suspended hydration via flatMapLatest
+        cache.setFilter(TxDisplayCacheEntry.FLAG_SENT) // cancels the suspended hydration via flatMapLatest
         awaitTrue { hydrationAttempts.get() == 2 } // warm re-entry (retried hydration), not the fast path
 
         // The retry's read returned, so the factory that gets published is the hydrated one.
@@ -904,9 +903,9 @@ class TxDisplayCacheRescanTest {
             }
         }
 
-        cache.setFilter(TxFilterType.SENT) // KNOWN zero → rebuildWrappedList
+        cache.setFilter(TxDisplayCacheEntry.FLAG_SENT) // KNOWN zero → rebuildWrappedList
         withTimeout(5_000) { replaceAllEntered.await() }
-        cache.setFilter(TxFilterType.RECEIVED) // cancels the in-flight rebuild
+        cache.setFilter(TxDisplayCacheEntry.FLAG_RECEIVED) // cancels the in-flight rebuild
         withTimeout(5_000) { replaceAllCancelled.await() } // cancel delivered mid-commit
         letReplaceAllReturn.complete(Unit)
 
