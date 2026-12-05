@@ -575,6 +575,41 @@ class TxDisplayCacheRescanTest {
     }
 
     /**
+     * The pre-cutover legacy category re-flag walks the same transactions the cache was
+     * built from, dead (double-spent / conflicted) ones included: Home keeps those as error
+     * rows, and a dead coinbase row still takes Rewards only.
+     */
+    @Test
+    fun legacyReflagIncludesDeadTransactions() = runBlocking {
+        val deadId = "cd".repeat(32)
+        val deadCoinbase = mockk<Transaction>(relaxed = true) {
+            every { txId } returns org.bitcoinj.core.Sha256Hash.wrap(deadId)
+            every { isCoinBase } returns true
+        }
+        val wallet = mockk<WalletEx>(relaxed = true) {
+            every { getTransactions(true) } returns setOf(deadCoinbase)
+            every { getTransactions(false) } returns emptySet()
+        }
+        val errorRow = TxDisplayCacheEntry(
+            rowId = deadId, title = "Mining Reward", valueSatoshis = 1L,
+            iconType = TxDisplayCacheEntry.ICON_ERROR, iconBgType = TxDisplayCacheEntry.BG_ERROR,
+            statusText = "", comment = "", transactionAmount = 1, time = 1L, hasErrors = true,
+            service = null, exchangeRateFiatCode = null, exchangeRateFiatValue = null,
+            contactUsername = null, contactDisplayName = null, contactAvatarUrl = null, contactUserId = null,
+            filterFlags = TxDisplayCacheEntry.FLAG_RECEIVED
+        )
+        coEvery { displayDao.getEntriesByIds(listOf(deadId)) } returns listOf(errorRow)
+        coEvery { displayDao.updateFilterFlagsIfUnchanged(any(), any(), any()) } returns 1
+        serviceWithWallet(MutableStateFlow(wallet)) // pre-cutover (DUAL_RUNNING)
+
+        coVerify(timeout = 5_000) {
+            displayDao.updateFilterFlagsIfUnchanged(
+                deadId, TxDisplayCacheEntry.FLAG_RECEIVED, TxDisplayCacheEntry.FLAG_REWARDS
+            )
+        }
+    }
+
+    /**
      * A wallet whose display cache holds no L1 row (a shielded-only history after the
      * cutover; [TxDisplayCacheDao.getCount] counts L1 rows only, by design) takes the
      * KNOWN-zero rebuild on every filter change, and that rebuild writes nothing in mode
