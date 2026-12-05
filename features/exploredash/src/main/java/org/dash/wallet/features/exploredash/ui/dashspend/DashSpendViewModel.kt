@@ -176,6 +176,9 @@ class DashSpendViewModel @Inject constructor(
 
         /** The longest wait between attempts to observe pending payments again. */
         private const val UNRESOLVED_OBSERVATION_RETRY_MAX_MS = 60_000L
+
+        /** Reads of the fee reserve before one whose balance moved under it is kept. */
+        private const val FEE_RESERVE_READ_ATTEMPTS = 3
         private const val MERCHANT_ID_KEY = "merchant_id"
         private const val BALANCE_KEY = "balance"
         private const val SELECTED_PROVIDER_KEY = "selected_provider"
@@ -248,10 +251,10 @@ class DashSpendViewModel @Inject constructor(
      */
     fun refreshFeeReserve() {
         viewModelScope.launch {
-            readFeeReserve()
-            // The newest balance the wallet reported, not [_balance]'s value: a post still
-            // pending is not in it yet, and reposting the older value would replace it.
-            latestBalance?.let(_balance::postValue)
+            // The balance the reserve was taken against, not [_balance]'s value: a post still
+            // pending is not in it yet, and reposting the older value would replace it. A newer
+            // balance is posted after this by the collector, which reads its own reserve first.
+            readFeeReserve()?.let(_balance::postValue)
         }
     }
 
@@ -265,19 +268,37 @@ class DashSpendViewModel @Inject constructor(
     /** One read at a time, so an older read never publishes over a newer one. */
     private val feeReserveRead = Mutex()
 
-    private suspend fun readFeeReserve() = feeReserveRead.withLock {
+    /**
+     * Reads the reserve against [latestBalance] and returns that balance. Taken against the
+     * engine's Max, the reserve is only right for the balance it was read with, so a read that
+     * the balance overtakes is repeated (a few times; a balance that keeps moving is followed by
+     * the collector's own reads).
+     */
+    private suspend fun readFeeReserve(): Dash? = feeReserveRead.withLock {
         try {
-            val balance = latestBalance
-            val max = sendPaymentService.maxSendable()
-            _feeReserve.value = if (max != null && balance != null) {
-                Dash.valueOf((balance.duffs - max.duffs).coerceAtLeast(0L))
-            } else {
-                sendPaymentService.sendFeeReserve()
+            var balance = latestBalance
+            var reserve = reserveFor(balance)
+            repeat(FEE_RESERVE_READ_ATTEMPTS - 1) {
+                if (latestBalance == balance) return@repeat
+                balance = latestBalance
+                reserve = reserveFor(balance)
             }
+            _feeReserve.value = reserve
+            balance
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             log.warn("could not read the send fee reserve; keeping {}", _feeReserve.value, e)
+            null
+        }
+    }
+
+    private suspend fun reserveFor(balance: Dash?): Dash {
+        val max = sendPaymentService.maxSendable()
+        return if (max != null && balance != null) {
+            Dash.valueOf((balance.duffs - max.duffs).coerceAtLeast(0L))
+        } else {
+            sendPaymentService.sendFeeReserve()
         }
     }
 
