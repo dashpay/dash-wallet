@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.WalletDataProvider
@@ -205,9 +206,13 @@ class DashSpendViewModel @Inject constructor(
     val balance: LiveData<Dash>
         get() = _balance
 
-    /** Fee headroom [balanceWithDiscount] takes off the balance ([SendPaymentService.sendFeeReserve]). */
-    @Volatile
-    private var feeReserve: Dash = Constants.SEND_FEE_RESERVE
+    private val _feeReserve = MutableStateFlow(Constants.SEND_FEE_RESERVE)
+
+    /**
+     * Fee headroom the purchase screens take off the balance
+     * ([SendPaymentService.sendFeeReserve]). The flat reserve until the first read.
+     */
+    val feeReserve: StateFlow<Dash> = _feeReserve.asStateFlow()
 
     val balanceWithDiscount: Dash?
         get() = _balance.value?.let { balance ->
@@ -217,7 +222,7 @@ class DashSpendViewModel @Inject constructor(
                 // discounted payment and its fee both come out of the balance. Negative when
                 // the balance is below the reserve, and left so: the amount screen reads a
                 // zero ceiling as "no limit".
-                val payable = balance.duffs - feeReserve.duffs
+                val payable = balance.duffs - _feeReserve.value.duffs
                 Dash.valueOf((payable / (1.0 - d)).toLong())
             }
         }
@@ -228,8 +233,29 @@ class DashSpendViewModel @Inject constructor(
      * The purchase screens compare a card's cost with this, not with the whole balance, so an
      * order is never placed that the payment cannot fund.
      */
-    fun balanceAfterFeeReserve(balance: Dash?): Dash? =
+    fun balanceAfterFeeReserve(balance: Dash?, feeReserve: Dash): Dash? =
         balance?.let { Dash.valueOf((it.duffs - feeReserve.duffs).coerceAtLeast(0L)) }
+
+    /**
+     * Reads the fee reserve again and republishes the balance, so a screen that opens after a
+     * failed or early read does not keep the flat reserve until the balance next changes.
+     */
+    fun refreshFeeReserve() {
+        viewModelScope.launch {
+            readFeeReserve()
+            _balance.value?.let(_balance::postValue)
+        }
+    }
+
+    private suspend fun readFeeReserve() {
+        try {
+            _feeReserve.value = sendPaymentService.sendFeeReserve()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("could not read the send fee reserve; keeping {}", _feeReserve.value, e)
+        }
+    }
 
     private val _dashSpendState = MutableStateFlow(DashSpendState())
     val dashSpendState: StateFlow<DashSpendState>
@@ -284,13 +310,7 @@ class DashSpendViewModel @Inject constructor(
             .onEach { balance ->
                 // The reserve follows the coins the balance is made of. A failed read keeps the
                 // last one; the flat reserve until the first succeeds.
-                try {
-                    feeReserve = sendPaymentService.sendFeeReserve()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    log.warn("could not read the send fee reserve; keeping {}", feeReserve, e)
-                }
+                readFeeReserve()
                 _balance.postValue(balance)
             }
             .launchIn(viewModelScope)

@@ -116,11 +116,12 @@ class SendCoinsViewModelStaleDryRunTest {
         /** The engine mode, when a test changes it; else fixed at [cutover]. */
         engine: MutableStateFlow<Boolean>? = null,
         /** The real engine-mode service, when a test drives its persisted state. */
-        modeService: SdkL1SendService? = null
+        modeService: SdkL1SendService? = null,
+        /** The fixed-payment reserve; by default one input and two outputs at the send fee rate. */
+        feeReserve: Coin = Coin.valueOf(22_600)
     ): SendCoinsTaskRunner {
         val runner = mockk<SendCoinsTaskRunner>(relaxed = true)
-        // One input and two outputs at the send fee rate.
-        coEvery { runner.sdkSendFeeReserve() } returns Coin.valueOf(22_600)
+        coEvery { runner.sdkSendFeeReserve() } returns feeReserve
         coEvery { runner.sdkSendAllFee(any()) } returns Coin.valueOf(19_200)
         if (modeService != null) {
             coEvery { runner.isCutoverCommitted() } coAnswers { modeService.cutoverCommitted() }
@@ -314,6 +315,44 @@ class SendCoinsViewModelStaleDryRunTest {
         // confirmed again on the dialog of the new dry run, it is sent
         runBlocking { viewModel.signAndSendPayment(Coin.COIN, null, viewModel.currentDryRun()) }
         assertEquals(1, sends.sent.size)
+    }
+
+    @Test
+    fun aPaymentTheBalanceCovers_isNotRefusedByTheReserveOfSpendingEveryCoin() {
+        // One large coin and many small ones: the reserve is at its cap, 0.01 DASH, yet a
+        // payment that leaves 50,000 duffs is funded by the large coin for a 22,600-duff fee.
+        val cap = Coin.valueOf(1_000_000)
+        val viewModel = buildViewModel(
+            runner(Sends(), DryRunGate(), cutover = true, feeReserve = cap),
+            MutableStateFlow(balance)
+        )
+        val amount = balance.subtract(Coin.valueOf(50_000))
+
+        open(viewModel, payee1, amount)
+
+        assertFalse(viewModel.isInsufficientFunds)
+        assertFalse(viewModel.currentDryRun()?.emptyWallet == true)
+        assertEquals(
+            "the fee shown is never more than the balance leaves",
+            Coin.valueOf(50_000),
+            viewModel.currentDryRun()?.feeEstimate
+        )
+    }
+
+    @Test
+    fun aPaymentThatDoesNotLeaveTheLeastFee_isRefused() {
+        // 10,000 duffs left: less than any payment costs (one coin in, two outputs: 22,600).
+        val viewModel = buildViewModel(
+            runner(Sends(), DryRunGate(), cutover = true, feeReserve = Coin.valueOf(1_000_000)),
+            MutableStateFlow(balance)
+        )
+        idle()
+        viewModel.setAmount(balance.subtract(Coin.valueOf(10_000)))
+        runBlocking { viewModel.initPaymentIntent(PaymentIntent.fromAddress(payee1.toBase58(), null)) }
+        idle()
+
+        assertTrue(viewModel.isInsufficientFunds)
+        assertEquals(false, viewModel.dryRunSuccessful.value)
     }
 
     @Test

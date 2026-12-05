@@ -34,6 +34,7 @@ import de.schildbach.wallet.service.platform.sdk.ContactAddressAlreadyPaidExcept
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddressProvider
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentTarget
+import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.util.AnrException
 import kotlinx.coroutines.CancellationException
@@ -1251,15 +1252,16 @@ class SendCoinsViewModel @Inject constructor(
             // and the dashj completeTx path below is byte-identical to before.
             val maxOutput = checkedBalance
             if (maxOutput != null) {
-                // Reserve = the SDK's fee reserve (sendFeeReserveDuffs,
-                // SdkL1SendService.kt): at the send fee rate, the fee of spending
-                // every coin of the wallet, capped at the flat reserve (a
-                // 10 000-byte transaction, about 67 inputs). So the gate is no
-                // looser than the SDK plain-send precondition (amount + actual
-                // fee <= spendable) up to that size; the real send decides, and
-                // fails closed on a shortfall. It doubles as the display-only fee
-                // preview shown in the confirm dialog.
+                // The SDK's fee reserve (sendFeeReserveDuffs, SdkL1SendService.kt): at the
+                // send fee rate, the fee of spending every coin a payment can spend, capped
+                // at the flat reserve. It is the fee preview of the confirm dialog. The real
+                // send decides, and fails closed on a shortfall.
                 val feeReserve = sendCoinsTaskRunner.sdkSendFeeReserve()
+                // The least any payment costs: one coin in, the payee and change out. Only an
+                // amount that does not leave this is refused here. The reserve above assumes
+                // every coin is spent, which a payment funded by one large coin does not do,
+                // so it is shown, never used to refuse.
+                val leastFee = feeReserve.coerceAtMost(Coin.valueOf(sendAllFeeReserveDuffs(1)))
 
                 // Send-max (drain) detection. An editable amount equal to the
                 // full SDK-overlaid balance is a send-all: mirrors the
@@ -1317,12 +1319,14 @@ class SendCoinsViewModel @Inject constructor(
                     return
                 }
 
-                if (amount.add(feeReserve).isGreaterThan(maxOutput)) {
+                if (amount.add(leastFee).isGreaterThan(maxOutput)) {
                     // Same signal the dashj path raises, so the existing
                     // insufficient-funds message and the (clamped) auto-adjust
                     // behave identically.
-                    throw InsufficientMoneyException(amount.add(feeReserve).subtract(maxOutput))
+                    throw InsufficientMoneyException(amount.add(leastFee).subtract(maxOutput))
                 }
+                // Never show a fee the balance could not pay beside this amount.
+                val feePreview = feeReserve.coerceAtMost(maxOutput.subtract(amount))
                 log.info("executeDryRun finished (cutover-aware: SDK-overlaid affordability)")
                 monitorJob.cancel()
                 publishDryRun(
@@ -1333,7 +1337,7 @@ class SendCoinsViewModel @Inject constructor(
                             amount,
                             sendRequest,
                             sendRequest.emptyWallet,
-                            feeEstimate = feeReserve,
+                            feeEstimate = feePreview,
                             payee = resolved
                         ),
                         exception = null,
