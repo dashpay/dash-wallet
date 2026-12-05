@@ -29,6 +29,7 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.ui.INVITE_ALREADY_USED_MESSAGE
 import de.schildbach.wallet.ui.main.MainActivity
+import de.schildbach.wallet.ui.main.needsNewName
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -100,6 +101,17 @@ class CreateIdentityNotificationTest {
             assertEquals(1, notification.actions.size)
             assertNull(notification.contentIntent)
         }
+    }
+
+    @Test
+    fun `a missing contender is retryable once and final after the retry`() {
+        val first = missingContenderMessage("alice", "6Xq", retried = false)
+        assertFalse(isTerminalIdentityCreationError(first))
+        assertFalse(needsNewName(first))
+
+        val afterRetry = missingContenderMessage("alice", "6Xq", retried = true)
+        assertTrue(isTerminalIdentityCreationError(afterRetry))
+        assertTrue(needsNewName(afterRetry))
     }
 
     @Test

@@ -175,6 +175,17 @@ internal fun isDualPrimaryClobbered(primary: String?, secondary: String?): Boole
         )
 
 /**
+ * The error for a contested name whose contenders do not list this identity. Platform's index can
+ * lag the registration, so the first miss stays retryable; a miss after that retry asks for a new name.
+ */
+internal fun missingContenderMessage(username: String, identityId: String, retried: Boolean): String =
+    if (retried) {
+        "$username does not have $identityId as a contender"
+    } else {
+        "$username does not list $identityId as a contender yet; a retry may find it"
+    }
+
+/**
  * The invite was used or the name has to change, so a retry would only repeat the failure. A missing
  * domain document is not terminal: a retry rewinds it to the preorder.
  */
@@ -1432,8 +1443,13 @@ class CreateIdentityService : LifecycleService() {
                     error("${blockchainIdentityData.username} not found because there are no contenders")
                 }
 
-                val documentWithVotes = contenders.map[blockchainIdentity.uniqueIdentifier]
-                    ?: error("${blockchainIdentityData.username} does not have ${blockchainIdentity.uniqueIdentifier} as a contender")
+                val documentWithVotes = contenders.map[blockchainIdentity.uniqueIdentifier] ?: run {
+                    val name = blockchainIdentityData.username!!
+                    val retried = blockchainIdentityDataDao.get(BlockchainIdentityConfig.MISSING_CONTENDER_NAME) == name
+                    blockchainIdentityDataDao.set(BlockchainIdentityConfig.MISSING_CONTENDER_NAME, name)
+                    error(missingContenderMessage(name, blockchainIdentity.uniqueIdentifier.toString(), retried))
+                }
+                blockchainIdentityDataDao.remove(BlockchainIdentityConfig.MISSING_CONTENDER_NAME)
 
                 val document = DomainDocument(
                     platformRepo.platform.names.deserialize(documentWithVotes.serializedDocument!!)

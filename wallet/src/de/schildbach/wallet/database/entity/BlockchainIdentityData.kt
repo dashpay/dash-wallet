@@ -273,6 +273,7 @@ open class BlockchainIdentityConfig @Inject constructor(
 
         val REQUESTED_USERNAME_LINK = stringPreferencesKey("requested_username_link")
         val CANCELED_REQUESTED_USERNAME_LINK = booleanPreferencesKey("cancelled_requested_username_link")
+        val MISSING_CONTENDER_NAME = stringPreferencesKey("missing_contender_name")
         val USERNAME_REQUESTED = stringPreferencesKey("username_requested")
         val VOTING_PERIOD_START = longPreferencesKey("voting_period_start")
 
