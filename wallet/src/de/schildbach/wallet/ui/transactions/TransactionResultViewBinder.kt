@@ -95,6 +95,9 @@ class TransactionResultViewBinder(
     /** Non-null after [bindPlatformActivityDetail]: a shielded-pool entry with no Core tx. */
     private var platformDetail: PlatformActivityDetail? = null
 
+    /** The fiat rate of the shielded-activity row ([setPlatformActivityRate]); null = none recorded. */
+    private var platformRate: org.bitcoinj.utils.ExchangeRate? = null
+
     /**
      * Bug A: a direction/amount/fee/address override for a dashj-held transaction
      * whose frozen post-cutover wallet reads `getValue(wallet) == 0` (an
@@ -313,9 +316,10 @@ class TransactionResultViewBinder(
     /**
      * Bind a shielded-pool activity entry (no Core transaction): kind title, the
      * principal with its sign, the fee (when recorded), date, settlement status,
-     * the From / To balances and the memo. Everything txid-keyed — block
-     * explorer, tax category, private memo, report issue — and the fiat value
-     * (no rate is recorded) are hidden.
+     * the From / To balances and the memo, and the fiat value of the principal at
+     * the row's stored rate ([setPlatformActivityRate]; hidden while it has none).
+     * Everything txid-keyed — block explorer, tax category, private memo, report
+     * issue — is hidden.
      */
     fun bindPlatformActivityDetail(detail: PlatformActivityDetail) {
         this.platformDetail = detail
@@ -327,6 +331,7 @@ class TransactionResultViewBinder(
             feeDuffs = detail.feeDuffs,
             timestampMs = detail.timestampMs
         )
+        bindPlatformActivityFiat()
 
         // An undated (restored / scan-derived) entry says so rather than hiding the date.
         if (detail.timestampMs <= 0) {
@@ -362,10 +367,36 @@ class TransactionResultViewBinder(
     }
 
     /**
+     * Set the fiat rate stored on the shielded-activity row (the rate its Home row
+     * shows), or null when it has none, and re-render the fiat value.
+     */
+    fun setPlatformActivityRate(rate: org.bitcoinj.utils.ExchangeRate?) {
+        platformRate = rate
+        if (platformDetail != null) bindPlatformActivityFiat()
+    }
+
+    /** The principal in fiat at [platformRate], as the L1 sheet renders its amount; hidden without a rate. */
+    private fun bindPlatformActivityFiat() {
+        val detail = platformDetail ?: return
+        val rate = platformRate
+        if (rate == null || detail.principalDuffs == 0L) {
+            binding.fiatValue.isVisible = false
+            return
+        }
+        binding.fiatValue.setFiatAmount(
+            Coin.valueOf(detail.principalDuffs),
+            rate,
+            Constants.LOCAL_FORMAT,
+            rate.fiat?.toNeutralFiat()?.currencySymbol
+        )
+        binding.fiatValue.isVisible = true
+    }
+
+    /**
      * The header shared by [bindSdkDetail] and [bindPlatformActivityDetail]: title
      * (blue for [outgoing], green otherwise) with its sign, the icon, the amount
-     * without fiat (no rate is recorded for either), the fee when positive, and the
-     * date when known.
+     * without fiat (hidden here; [bindPlatformActivityDetail] adds it when its row
+     * has a rate), the fee when positive, and the date when known.
      */
     private fun bindHeader(
         outgoing: Boolean,

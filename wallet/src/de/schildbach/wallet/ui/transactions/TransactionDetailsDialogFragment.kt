@@ -230,6 +230,9 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
         viewModel.platformActivityDetail.filterNotNull().observe(viewLifecycleOwner) { detail ->
             transactionResultViewBinder.bindPlatformActivityDetail(detail)
         }
+        viewModel.platformActivityRate.observe(viewLifecycleOwner) { rate ->
+            transactionResultViewBinder.setPlatformActivityRate(rate)
+        }
         viewModel.platformActivityLoadFailed.observe(viewLifecycleOwner) { failed ->
             if (failed) {
                 Toast.makeText(requireContext(), R.string.transaction_details_activity_unavailable, Toast.LENGTH_SHORT)

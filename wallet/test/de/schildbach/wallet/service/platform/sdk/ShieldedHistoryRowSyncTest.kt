@@ -72,6 +72,13 @@ class ShieldedHistoryRowSyncTest {
     @Volatile
     private var positions: () -> Map<String, Long> = { emptyMap() }
 
+    /** The current rate of the selected currency ([ShieldedHistoryRowSync.readCurrentRate]); may throw. */
+    @Volatile
+    private var currentRate: () -> TxStoredRate? = { null }
+
+    /** Whether a current rate is loaded (the re-plan trigger). */
+    private val rateAvailable = MutableStateFlow(false)
+
     @Before
     fun setUp() {
         db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
@@ -94,18 +101,21 @@ class ShieldedHistoryRowSyncTest {
         coEvery { service.ownShieldLockNoteCredits(any()) } answers { lockCredits() }
         coEvery { service.notePositionsByCmx(any()) } answers { positions() }
         return ShieldedHistoryRowSync(
-            service, dao, bus, { "res:$it" }, scope, Dispatchers.IO, retryDelayMs = 10L, replanDebounceMs = 10L
+            service, dao, bus, { "res:$it" }, scope, Dispatchers.IO, retryDelayMs = 10L, replanDebounceMs = 10L,
+            readCurrentRate = { currentRate() },
+            rateAvailability = rateAvailable
         )
     }
 
     private fun entry(
         id: String,
         kindTag: Int = ShieldedActivityKindTag.IDENTITY_CREATE,
-        status: ShieldedActivityStatus = ShieldedActivityStatus.CONFIRMED
+        status: ShieldedActivityStatus = ShieldedActivityStatus.CONFIRMED,
+        timestampMs: Long = 1_000L
     ) = ShieldedActivityEntry(
         id = id,
         direction = ShieldedActivityDirection.OUT,
-        timestampMs = 1_000L,
+        timestampMs = timestampMs,
         memo = null,
         kindTag = kindTag,
         accountIndex = 0,
@@ -223,7 +233,7 @@ class ShieldedHistoryRowSyncTest {
 
     @Test(expected = IllegalArgumentException::class)
     fun replaceShieldedRows_refusesAnL1Row() = runBlocking {
-        dao.replaceShieldedRows(listOf(l1Row(l1Txid)))
+        dao.replaceShieldedRows(listOf(l1Row(l1Txid)), null, null)
         Unit
     }
 
@@ -275,6 +285,96 @@ class ShieldedHistoryRowSyncTest {
         assertFalse(sync.applySnapshot(null)) // runtime torn down
         assertTrue(sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(a)))))
         assertEquals(setOf("shielded:0:$a"), ids())
+    }
+
+    private suspend fun rateOf(rowId: String): Pair<String?, Long?> =
+        dao.getEntriesByIds(listOf(rowId)).single().let { it.exchangeRateFiatCode to it.exchangeRateFiatValue }
+
+    @Test
+    fun rate_nullUntilARateLoads_thenStamped_andNeverReplacedByLaterRatesOrReplans() = runBlocking {
+        val sync = sync()
+        val a = "01".repeat(32)
+        val rowId = "shielded:0:$a"
+        // No rate loaded: the row is written without one (none invented).
+        assertTrue(sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(a, status = ShieldedActivityStatus.PENDING)))))
+        assertEquals(null to null, rateOf(rowId))
+
+        // A rate is loaded: the next pass fills it, the row otherwise unchanged.
+        currentRate = { TxStoredRate("USD", 3_241_670_000L) }
+        assertTrue(sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(a, status = ShieldedActivityStatus.PENDING)))))
+        assertEquals("USD" to 3_241_670_000L, rateOf(rowId))
+
+        // A newer quote, a currency change and a re-plan that changes the row
+        // (pending -> confirmed) all keep the first rate.
+        currentRate = { TxStoredRate("EUR", 2_900_000_000L) }
+        assertTrue(sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(a)))))
+        assertEquals("USD" to 3_241_670_000L, rateOf(rowId))
+        assertEquals("", dao.getEntriesByIds(listOf(rowId)).single().statusText)
+
+        // An unchanged plan under a new quote writes nothing.
+        currentRate = { TxStoredRate("USD", 4_000_000_000L) }
+        assertFalse(sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(a)))))
+        assertEquals("USD" to 3_241_670_000L, rateOf(rowId))
+    }
+
+    @Test
+    fun rate_stampedOnFirstWrite_includingAnUndatedEntry() = runBlocking {
+        currentRate = { TxStoredRate("USD", 3_241_670_000L) }
+        val sync = sync()
+        val dated = "01".repeat(32)
+        val undated = "02".repeat(32)
+        sync.applySnapshot(
+            ShieldedActivitySnapshot(walletA, listOf(entry(dated), entry(undated, timestampMs = 0L)))
+        )
+        assertEquals("USD" to 3_241_670_000L, rateOf("shielded:0:$dated"))
+        assertEquals("USD" to 3_241_670_000L, rateOf("shielded:0:$undated"))
+        assertTrue(dao.getEntriesByIds(listOf("shielded:0:$undated")).single().time < 0)
+    }
+
+    @Test
+    fun failedRateRead_stillWritesTheRows_withoutARate_andKeepsAStoredRate() = runBlocking {
+        val sync = sync()
+        val a = "01".repeat(32)
+        val b = "02".repeat(32)
+        currentRate = { TxStoredRate("USD", 3_241_670_000L) }
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(a))))
+
+        currentRate = { throw IllegalStateException("rates db locked") }
+        assertTrue(sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(a), entry(b)))))
+        assertEquals(setOf("shielded:0:$a", "shielded:0:$b"), ids())
+        assertEquals("USD" to 3_241_670_000L, rateOf("shielded:0:$a"))
+        assertEquals(null to null, rateOf("shielded:0:$b"))
+    }
+
+    @Test
+    fun wipe_clearsRatedRows_andARewrittenRowTakesTheRateOfItsNewFirstWrite() = runBlocking {
+        val sync = sync()
+        val a = "01".repeat(32)
+        currentRate = { TxStoredRate("USD", 3_241_670_000L) }
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(a))))
+        dao.clearAllWithMemberships()
+        assertEquals(emptySet<String>(), ids())
+
+        currentRate = { TxStoredRate("EUR", 2_900_000_000L) }
+        assertTrue(sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(a)))))
+        assertEquals("EUR" to 2_900_000_000L, rateOf("shielded:0:$a"))
+    }
+
+    @Test
+    fun collector_aRateBecomingAvailable_fillsUnratedRows() = runBlocking {
+        val sync = sync()
+        sync.start()
+        val a = "01".repeat(32)
+        activity.value = ShieldedActivitySnapshot(walletA, listOf(entry(a)))
+        awaitIds(setOf("shielded:0:$a"))
+        assertEquals(null to null, rateOf("shielded:0:$a"))
+
+        // Nothing else changes: only the availability trigger can re-plan.
+        currentRate = { TxStoredRate("USD", 3_241_670_000L) }
+        rateAvailable.value = true
+        withTimeout(5_000) {
+            while (rateOf("shielded:0:$a") != ("USD" to 3_241_670_000L)) kotlinx.coroutines.delay(10)
+        }
     }
 
     private suspend fun awaitIds(expected: Set<String>) {

@@ -198,6 +198,21 @@ data class TxDisplayCacheEntry(
     }
 
     /**
+     * The row's stored fiat rate (DASH → [exchangeRateFiatCode]), or null when it has
+     * none or the stored pair is unusable. The Home row and the shielded detail sheet
+     * render it the same way.
+     */
+    fun exchangeRateOrNull(): ExchangeRate? {
+        val code = exchangeRateFiatCode ?: return null
+        val value = exchangeRateFiatValue ?: return null
+        return try {
+            ExchangeRate(Coin.COIN, Fiat.valueOf(code, value))
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    /**
      * Convert back to [TransactionRowView] for the adapter, optionally injecting [contact]
      * and the merchant/service [iconBitmap] (re-loaded from metadata, since it isn't cached
      * in this table). When [iconBitmap] is non-null the adapter renders it as the primary
@@ -215,13 +230,7 @@ data class TxDisplayCacheEntry(
             BG_NONE    -> R.style.TxNoBackground
             else       -> R.style.TxReceivedBackground
         }
-        val rate = if (exchangeRateFiatCode != null && exchangeRateFiatValue != null) {
-            try {
-                ExchangeRate(Coin.COIN, Fiat.valueOf(exchangeRateFiatCode, exchangeRateFiatValue))
-            } catch (_: IllegalArgumentException) {
-                null
-            }
-        } else null
+        val rate = exchangeRateOrNull()
         // A row with a persisted contactUsername ALWAYS reconstructs a contact, even if
         // contactUserId is somehow missing (userId falls back to "" — the adapter renders
         // the avatar treatment either way and only enables the profile click when the
