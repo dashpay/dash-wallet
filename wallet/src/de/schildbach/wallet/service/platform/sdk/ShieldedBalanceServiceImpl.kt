@@ -557,13 +557,16 @@ internal enum class ShieldedHoldKind {
 
 /** What the latest completed pass, not yet matched to a reading, says about a zero reading. */
 internal enum class ShieldedPassSignal {
-    /** No unmatched pass result within the grace. */
+    /**
+     * No unmatched pass result within the grace that read zero itself (a result that
+     * read above zero is an earlier pass's and explains no zero).
+     */
     NONE,
 
     /** A successful pass of this wallet spent notes and read zero ([ShieldedPassResult.spentToZero]). */
     SPENT_TO_ZERO,
 
-    /** Any other completed pass: it explains the zero as a real one. */
+    /** A completed pass that read zero without spending notes: it explains the zero as a real one. */
     OTHER
 }
 
@@ -2471,7 +2474,11 @@ class ShieldedBalanceServiceImpl internal constructor(
                     // First, so the display matches the result to its reading without
                     // waiting for this pass's settlement reads.
                     if (isDisplayPassOfSession(result, sessionGeneration)) {
-                        passObservations.value = DisplayPassObservation(++passSeq, result.spentToZero)
+                        passObservations.value = DisplayPassObservation(
+                            seq = ++passSeq,
+                            readZero = result.balanceCredits == 0L,
+                            spentToZero = result.spentToZero
+                        )
                     }
                     recordFullScan(result, sessionGeneration)
                     if (onShieldedPassCompleted(result)) ledgerCovered.set(true)
@@ -2769,8 +2776,12 @@ class ShieldedBalanceServiceImpl internal constructor(
         }
     }
 
-    /** One completed pass of this session ([isDisplayPassOfSession]), numbered in arrival order. */
-    private class DisplayPassObservation(val seq: Long, val spentToZero: Boolean)
+    /**
+     * One completed pass of this session ([isDisplayPassOfSession]), numbered in arrival
+     * order. [readZero]: the pass's own balance was zero — only such a pass can explain a
+     * zero reading; [spentToZero]: it also spent notes ([ShieldedPassResult.spentToZero]).
+     */
+    private class DisplayPassObservation(val seq: Long, val readZero: Boolean, val spentToZero: Boolean)
 
     /** One evaluation's inputs in [runDisplayHold]. */
     private data class DisplayHoldInputs(
@@ -2802,7 +2813,10 @@ class ShieldedBalanceServiceImpl internal constructor(
      * - The latest result is offered for [passResultGraceMs] after it arrives, and is
      *   matched to (consumed by) the first ZERO reading judged with it — a result judged
      *   with a nonzero reading (it arrived first) stays offered for the zero to come. A
-     *   consumed or expired result can't hold a later zero.
+     *   consumed or expired result can't hold a later zero. Only a result whose OWN
+     *   balance was zero judges a zero reading: a result that read a balance above zero
+     *   belongs to an earlier pass than the zero (the next pass's result is still on its
+     *   way), so for a zero it counts as no result at all and is not consumed.
      * - A zero with no offered result shows the last balance for at most
      *   [passResultGraceMs] ([ShieldedHoldKind.AWAITING_PASS], the same ticket and
      *   window machinery); the result that arrives decides it, and with none the zero
@@ -2880,7 +2894,9 @@ class ShieldedBalanceServiceImpl internal constructor(
                 if (e is CancellationException) throw e
             }.collect { (reading, reconciling, ended, pass) ->
                 val kind = holdKind
-                val unmatched = pass?.takeIf { it.seq > matchedSeq }
+                // A pass that read above zero can't explain a zero reading (it is an
+                // earlier pass's result): for the zero it is no result yet.
+                val unmatched = pass?.takeIf { it.seq > matchedSeq && it.readZero }
                 val passSignal = when {
                     unmatched == null -> ShieldedPassSignal.NONE
                     unmatched.spentToZero -> ShieldedPassSignal.SPENT_TO_ZERO

@@ -5876,6 +5876,50 @@ class ShieldedBalanceServiceTest {
         }
     }
 
+    /**
+     * Pre-review: an earlier pass's result (it read a balance above zero) is still offered
+     * when the next pass's zero lands before that pass's own result. It must not judge the
+     * zero: the zero waits (nothing published) and the matching result decides — a spend
+     * holds; a pass that spent nothing publishes the zero.
+     */
+    @Test
+    fun displayHold_aPrecedingFundedPassResult_doesNotDecideTheNextPassesZero() = runBlocking {
+        for (spent in listOf(true, false)) {
+            val source = readySource()
+            source.notesFlow.value = listOf(inputNote)
+            val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+            try {
+                val service = holdingService(source, config(true), sweepScope, passResultGraceMs = 1_500L)
+                service.readyAndShowing(source, inputNote.value)
+                val shown = java.util.Collections.synchronizedList(mutableListOf<Dash?>())
+                val recorder = sweepScope.launch { service.observeDisplayedShieldedBalance().collect { shown += it } }
+
+                source.passResults.emit(passOk(inputNote.value)) // pass A, funded, stays offered
+                delay(100)
+                source.notesFlow.value = emptyList() // pass B's zero, before B's result
+                withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+                delay(200)
+                assertFalse("A's result did not publish B's zero", shown.contains(Dash.ZERO))
+
+                if (spent) {
+                    source.passResults.emit(passOk(0L, newlySpent = 1))
+                    delay(2_000) // past the grace: the window's hold
+                    assertTrue(service.shieldedBalanceHeld.value)
+                    assertEquals(creditsToDash(inputNote.value), service.observeDisplayedShieldedBalance().first())
+                    assertFalse(shown.contains(Dash.ZERO))
+                } else {
+                    source.passResults.emit(passOk(0L, newlySpent = 0))
+                    // Decided by B's result, well before the grace would have ended.
+                    withTimeout(800) { service.awaitDisplayed(Dash.ZERO) }
+                    assertFalse(service.shieldedBalanceHeld.value)
+                }
+                recorder.cancel()
+            } finally {
+                sweepScope.cancel()
+            }
+        }
+    }
+
     /** A genuine spend of everything from elsewhere still ends at zero when the window ends. */
     @Test
     fun displayHold_aRemoteSpendOfEverything_endsAtZeroWhenTheWindowEnds() = runBlocking {
