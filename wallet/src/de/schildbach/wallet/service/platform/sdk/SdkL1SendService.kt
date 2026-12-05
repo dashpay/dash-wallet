@@ -1590,9 +1590,13 @@ class SdkL1SendService internal constructor(
      * [SdkL1SendSource.pooledSpendableUtxoCount], NOT capped (the capped [sendFeeReserveDuffs]
      * would leave such a payment short of its fee in a wallet of many small coins). CoinJoin
      * coins are not counted. Null when the wallet is not bound or the count cannot be read: no
-     * figure is a safe bound then. Reads only; throws nothing but a cancellation.
+     * figure is a safe bound then. Null too when the count is zero: a Max is only asked for with
+     * a positive pooled balance, so a zero count is the Room output mirror lagging the native
+     * balance (a first coin received before its row), not a wallet with no coins, and a reserve
+     * for no inputs could not fund the payment. Reads only; throws nothing but a cancellation.
      */
-    suspend fun maxPaymentFeeReserveDuffs(): Long? = pooledUtxoCountOrNull()?.let { sendAllFeeReserveDuffs(it) }
+    suspend fun maxPaymentFeeReserveDuffs(): Long? =
+        pooledUtxoCountOrNull()?.takeIf { it > 0 }?.let { sendAllFeeReserveDuffs(it) }
 
     /**
      * The fee a Max preview shows for a send-all of [spendableDuffs], or null when no send-all

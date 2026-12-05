@@ -1559,8 +1559,11 @@ class SdkL1SendServiceTest {
         // Many small coins: the whole fee, above the flat reserve a fixed payment is capped at.
         source.onPooledUtxoCount = { 500 }
         assertEquals((10L + 500L * 148L + 68L) * 100L, service.maxPaymentFeeReserveDuffs())
-        // Count unavailable, or its read throws: no figure (no safe bound), never a failure.
+        // Count unavailable, zero (the output mirror lagging a positive balance), or its read
+        // throws: no figure (no safe bound), never a failure.
         source.onPooledUtxoCount = { null }
+        assertEquals(null, service.maxPaymentFeeReserveDuffs())
+        source.onPooledUtxoCount = { 0 }
         assertEquals(null, service.maxPaymentFeeReserveDuffs())
         source.onPooledUtxoCount = { throw IllegalStateException("room unavailable") }
         assertEquals(null, service.maxPaymentFeeReserveDuffs())
