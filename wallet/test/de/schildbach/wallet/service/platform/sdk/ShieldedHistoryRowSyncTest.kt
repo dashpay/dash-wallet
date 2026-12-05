@@ -101,6 +101,7 @@ class ShieldedHistoryRowSyncTest {
 
     private fun sync(): ShieldedHistoryRowSync {
         val service = mockk<ShieldedBalanceService>()
+        service.delegateOwnershipsPerEntry()
         every { service.observeShieldedActivityOrNotReady() } returns activity
         coEvery { service.counterpartyOwnership(any(), any()) } answers { ownership }
         coEvery { service.ownShieldLockNoteCredits(any()) } answers { lockCredits() }
@@ -445,6 +446,7 @@ class ShieldedHistoryRowSyncTest {
     @Test
     fun ownershipIsResolvedAgainstTheSnapshotsWallet_foreignWithdrawalGetsASentRow() = runBlocking {
         val service = mockk<ShieldedBalanceService>()
+        service.delegateOwnershipsPerEntry()
         every { service.observeShieldedActivityOrNotReady() } returns activity
         coEvery { service.counterpartyOwnership(walletA, any()) } returns CounterpartyOwnership.EXTERNAL
         val sync = ShieldedHistoryRowSync(
@@ -457,7 +459,8 @@ class ShieldedHistoryRowSyncTest {
         val row = dao.getAll().single()
         assertEquals("shielded:0:$w", row.rowId)
         assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_sent}", row.title)
-        assertEquals(-2_796_148L, row.valueSatoshis)
+        // A withdrawal shows the payout: its recorded gross less the asset unlock's Core fee.
+        assertEquals(-(2_796_148L - WITHDRAWAL_CORE_FEE_DUFFS), row.valueSatoshis)
         coVerify { service.counterpartyOwnership(walletA, any()) }
     }
 
@@ -485,7 +488,8 @@ class ShieldedHistoryRowSyncTest {
         assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_pending}", row.statusText)
         assertTrue(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
-        assertEquals(-2_796_148L, row.valueSatoshis)
+        // A withdrawal shows the payout: its recorded gross less the asset unlock's Core fee.
+        assertEquals(-(2_796_148L - WITHDRAWAL_CORE_FEE_DUFFS), row.valueSatoshis)
 
         // The payout lands on Core (txo held) and the L1 writer inserts its row and
         // signals the bus — no shielded_activities change at all.
@@ -651,5 +655,19 @@ class ShieldedHistoryRowSyncTest {
         } catch (expected: ShieldedStoreReadException) {
         }
         assertEquals(4, dao.getAll().size)
+    }
+}
+
+/**
+ * Stub [ShieldedBalanceService.counterpartyOwnerships] (the sync's batch read) on a mock
+ * as the per-entry [ShieldedBalanceService.counterpartyOwnership] its test stubs.
+ */
+internal fun ShieldedBalanceService.delegateOwnershipsPerEntry() {
+    val service = this
+    io.mockk.coEvery { service.counterpartyOwnerships(any(), any()) } coAnswers {
+        val walletIdHex = firstArg<String>()
+        secondArg<List<ShieldedActivityEntry>>().associate {
+            shieldedHistoryRowId(it.accountIndex, it.id) to service.counterpartyOwnership(walletIdHex, it)
+        }
     }
 }

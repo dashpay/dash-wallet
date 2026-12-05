@@ -321,8 +321,12 @@ class ShieldedBalanceServiceTest {
         /** The wallet's receipts on a Core address, per (wallet id hex, address). */
         val coreReceipts = mutableMapOf<Pair<String, String>, List<CoreReceiptCandidate>>()
 
+        /** Every [coreReceiptsTo] call's address, in order. */
+        val coreReceiptReads = mutableListOf<String>()
+
         override suspend fun coreReceiptsTo(walletId: ByteArray, address: String): List<CoreReceiptCandidate> {
             ownershipFailure?.let { throw it }
+            coreReceiptReads += address
             return coreReceipts[walletId.hex() to address].orEmpty()
         }
 
@@ -336,7 +340,14 @@ class ShieldedBalanceServiceTest {
             return (walletId.hex() to identityId.hex()) in ownIdentities
         }
 
-        override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? = defaultAddress
+        /** When set, reading the default Orchard address throws it. */
+        @Volatile
+        var defaultAddressFailure: Throwable? = null
+
+        override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? {
+            defaultAddressFailure?.let { throw it }
+            return defaultAddress
+        }
 
         override suspend fun ownPlatformAddressOrNull(
             walletId: ByteArray,
@@ -1785,6 +1796,62 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
+    fun counterpartyOwnerships_resolveOneSnapshot_readingEachAddressOnce_andNeverTheActivityTable() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        val hash = ByteArray(20) { 0x11 }
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        val address = org.bitcoinj.core.Base58.encodeChecked(140, hash)
+        val foreignHash = ByteArray(20) { 0x33 }
+        val foreign = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + foreignHash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        source.ownCoreAddresses += walletIdHex to address
+        source.ownIdentities += walletIdHex to "22".repeat(32)
+        val t0 = 1_700_000_000_000L
+        fun withdrawal(id: Int, credits: Long, atMs: Long, to: ByteArray = p2pkh, status: Int = 0) = toShieldedActivityEntry(
+            activity(
+                entryId = id, direction = 1, status = status, amount = credits, createdAtMs = atMs,
+                kindTag = ShieldedActivityKindTag.WITHDRAWAL
+            ).copy(counterparty = to)
+        )!!
+        val first = withdrawal(1, 50_000_000L, t0)
+        val second = withdrawal(2, 70_000_000L, t0 + 60_000L)
+        val failed = withdrawal(3, 70_000_000L, t0 + 30_000L, status = 2)
+        val external = withdrawal(4, 10_000_000L, t0, to = foreign)
+        val topUp = ownershipEntry(ShieldedActivityKindTag.IDENTITY_TOP_UP, identityId = ByteArray(32) { 0x22 })
+            .copy(id = "aa".repeat(32))
+        val sent = ownershipEntry(ShieldedActivityKindTag.SENT).copy(id = "bb".repeat(32))
+        val snapshot = listOf(first, second, failed, external, topUp, sent)
+        // The store's table must not be re-read: a failing read proves it.
+        source.activityFailure = IllegalStateException("must not be read")
+        source.coreReceipts[walletIdHex to address] =
+            listOf(CoreReceiptCandidate(70_000L - WITHDRAWAL_CORE_FEE_DUFFS, t0 + 120_000L))
+
+        val result = service.counterpartyOwnerships(walletIdHex, snapshot)
+
+        fun key(e: ShieldedActivityEntry) = shieldedHistoryRowId(e.accountIndex, e.id)
+        assertEquals(CounterpartyOwnership.OWN, result[key(first)])
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, result[key(second)])
+        assertEquals(CounterpartyOwnership.OWN, result[key(failed)])
+        assertEquals(CounterpartyOwnership.EXTERNAL, result[key(external)])
+        assertEquals(CounterpartyOwnership.OWN, result[key(topUp)])
+        assertEquals(CounterpartyOwnership.UNKNOWN, result[key(sent)])
+        assertEquals(listOf(address), source.coreReceiptReads)
+
+        // The single-entry path agrees (it reads the table).
+        source.activityFailure = null
+        source.activityFlow.value = emptyList()
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, second))
+
+        // A failed read is not an answer.
+        source.ownershipFailure = IllegalStateException("db closed")
+        try {
+            service.counterpartyOwnerships(walletIdHex, snapshot)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+    }
+
+    @Test
     fun counterpartyOwnership_withoutNetworkVersions_isUnknownForWithdrawals() = runBlocking {
         val source = readySource()
         val service = service(source, coreScriptToAddress = { null })
@@ -2239,6 +2306,35 @@ class ShieldedBalanceServiceTest {
         assertArrayEquals(recipientRaw43, source.lastRecipientRaw43)
         assertEquals(250_000L, source.lastAmountCredits)
         assertEquals(memo, source.lastMemo)
+    }
+
+    @Test
+    fun transfer_toTheWalletsOwnShieldedAddress_isRefused_anUnreadableOwnAddressRefusesToo() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+        source.defaultAddress = recipientRaw43.copyOf()
+        val own = service.transferShieldedExternal(recipientAddress, Dash.COIN, walletIdHex)
+        assertTrue(own is SdkWriteResult.NotBroadcast)
+        own as SdkWriteResult.NotBroadcast
+        assertEquals(REASON_OWN_SHIELDED_RECIPIENT, own.reason)
+        assertEquals(NotSentReason.OWN_SHIELDED_ADDRESS, notSentReasonFor(own))
+        assertEquals(0, source.broadcastCalls)
+
+        // Fails closed: an unbound or unreadable own address never lets the transfer through.
+        source.defaultAddress = null
+        assertTrue(service.transferShieldedExternal(recipientAddress, Dash.COIN, walletIdHex) is SdkWriteResult.NotBroadcast)
+        source.defaultAddress = ByteArray(43) { 7 }
+        source.defaultAddressFailure = IllegalStateException("store closed")
+        val unreadable = service.transferShieldedExternal(recipientAddress, Dash.COIN, walletIdHex)
+        assertTrue(unreadable is SdkWriteResult.NotBroadcast)
+        assertEquals(NotSentReason.GENERIC, notSentReasonFor(unreadable as SdkWriteResult.NotBroadcast))
+        assertEquals(0, source.broadcastCalls)
+
+        // Someone else's address still goes out.
+        source.defaultAddressFailure = null
+        assertTrue(service.transferShieldedExternal(recipientAddress, Dash.COIN, walletIdHex) is SdkWriteResult.Broadcast)
+        assertEquals(1, source.broadcastCalls)
     }
 
     @Test

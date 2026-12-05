@@ -273,15 +273,13 @@ class ShieldedHistoryRowSync internal constructor(
             heldWalletIdHex = null
         }
         lastSeenWalletIdHex = snapshot.walletIdHex
-        val ownership = HashMap<String, CounterpartyOwnership>()
-        for (entry in snapshot.entries) {
-            ownership[shieldedHistoryRowId(entry.accountIndex, entry.id)] =
-                shieldedBalanceService.counterpartyOwnership(snapshot.walletIdHex, entry)
-        }
+        val ownership = shieldedBalanceService.counterpartyOwnerships(snapshot.walletIdHex, snapshot.entries)
         // Evidence reads, each only when the snapshot needs it. Each throws
         // ShieldedStoreReadException on a failed read: nothing is written and
         // the pass is retried, so a read failure never hides or deletes a row.
-        val ownShieldNoteCredits = if (snapshot.entries.any { it.kindTag == ShieldedActivityKindTag.RECEIVED }) {
+        val ownShieldNoteCredits = if (
+            snapshot.entries.any { it.kindTag == ShieldedActivityKindTag.RECEIVED || isRestoredForeignShieldCandidate(it) }
+        ) {
             shieldedBalanceService.ownShieldLockNoteCredits(snapshot.walletIdHex)
         } else {
             emptyList()

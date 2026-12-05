@@ -56,6 +56,7 @@ class ShieldedHistoryRowSyncRetryTest {
     fun failedWrite_isRetriedAfterTheRetryDelay_whileTheFeedIsQuiet() = runTest {
         val feed = MutableStateFlow<ShieldedActivitySnapshot?>(ShieldedActivitySnapshot("aa".repeat(32), listOf(entry)))
         val service = mockk<ShieldedBalanceService>()
+        service.delegateOwnershipsPerEntry()
         every { service.observeShieldedActivityOrNotReady() } returns feed
         coEvery { service.counterpartyOwnership(any(), any()) } returns CounterpartyOwnership.UNKNOWN
         val dao = mockk<TxDisplayCacheDao>()
@@ -92,6 +93,7 @@ class ShieldedHistoryRowSyncRetryTest {
             ShieldedActivitySnapshot("aa".repeat(32), listOf(withdrawal))
         )
         val service = mockk<ShieldedBalanceService>()
+        service.delegateOwnershipsPerEntry()
         every { service.observeShieldedActivityOrNotReady() } returns feed
         var reads = 0
         coEvery { service.counterpartyOwnership(any(), any()) } answers {
@@ -121,6 +123,7 @@ class ShieldedHistoryRowSyncRetryTest {
     fun anUnchangedPlan_writesAndSignalsNothing() = runTest {
         val feed = MutableStateFlow<ShieldedActivitySnapshot?>(ShieldedActivitySnapshot("aa".repeat(32), listOf(entry)))
         val service = mockk<ShieldedBalanceService>()
+        service.delegateOwnershipsPerEntry()
         every { service.observeShieldedActivityOrNotReady() } returns feed
         coEvery { service.counterpartyOwnership(any(), any()) } returns CounterpartyOwnership.UNKNOWN
         val planned = planShieldedHistoryRows(listOf(entry), { CounterpartyOwnership.UNKNOWN }, { "res:$it" }).rows

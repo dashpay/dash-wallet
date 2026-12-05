@@ -441,6 +441,25 @@ interface ShieldedBalanceService {
     suspend fun counterpartyOwnership(walletIdHex: String, entry: ShieldedActivityEntry): CounterpartyOwnership
 
     /**
+     * [counterpartyOwnership] of every entry of one snapshot of [walletIdHex], keyed by
+     * [shieldedHistoryRowId]. The own withdrawals' Core payouts are matched once per
+     * destination address against [entries] themselves (no re-read of the activity
+     * table), so [entries] must be the whole snapshot. Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when a store read fails.
+     */
+    suspend fun counterpartyOwnerships(
+        walletIdHex: String,
+        entries: List<ShieldedActivityEntry>
+    ): Map<String, CounterpartyOwnership> {
+        val result = HashMap<String, CounterpartyOwnership>()
+        for (entry in entries) {
+            result[shieldedHistoryRowId(entry.accountIndex, entry.id)] = counterpartyOwnership(walletIdHex, entry)
+        }
+        return result
+    }
+
+    /**
      * The note value, in credits, each of [walletIdHex]'s own Core → Shielded
      * asset locks (`fundingTypeRaw` 5, any status) put into the pool: the lock's
      * duffs × 1000 minus the Type 18 pool fee at the network's CURRENT protocol

@@ -187,11 +187,11 @@ object WalletApplicationExt {
         // tombstoned the wallet. If the fence cannot be established within its
         // budget the erase outcome counts as FAILED and the marker stays.
         // Fails closed: only a teardown that ran and reported it counts.
-        var sdkWalletCleared = false
+        var teardown = DatabasesCleared.NOT_REACHED
         val sdkSecrets = fencedSdkSecretsWipe(
             fence = walletSecretWriteFence,
             quiesceTimeoutMs = WalletSecretWriteFence.WIPE_QUIESCE_TIMEOUT_MS,
-            teardown = { sdkWalletCleared = tearDownWalletData() },
+            teardown = { teardown = tearDownWalletData() },
             // AFTER the cascade, BEFORE the erase: the SDK's own persistence
             // deriver (a wallet the cascade failed to remove, loaded or not)
             // writes keys outside the fence's permits. Tombstones the wallet
@@ -213,14 +213,22 @@ object WalletApplicationExt {
         )
         // Last, so every other step still runs: a surviving primary or key
         // backup, SDK wallet secrets that could not be erased, an SDK wallet
-        // left in place under an unconfirmed SPV stop, or a first-sync record
-        // that is still there, throw here, keeping the wipe marker for the
-        // next launch.
-        confirmWipeDestroyed(sdkSecrets, sdkWalletCleared, firstSyncRecordGone) { confirmWalletSourcesDestroyed() }
+        // left in place under an unconfirmed SPV stop, a first-sync record
+        // that is still there, or display-cache rows that could not be
+        // cleared, throw here, keeping the wipe marker for the next launch.
+        confirmWipeDestroyed(
+            sdkSecrets,
+            teardown.sdkWalletCleared,
+            firstSyncRecordGone,
+            displayCacheCleared = teardown.displayCacheCleared
+        ) { confirmWalletSourcesDestroyed() }
     }
 
-    /** @return [DatabasesCleared.sdkWalletCleared] of the wipe's database clear. */
-    private suspend fun WalletApplication.tearDownWalletData(): Boolean {
+    /**
+     * @return the wipe's [DatabasesCleared], or [DatabasesCleared.NOT_REACHED] when the
+     *   database clear did not run.
+     */
+    private suspend fun WalletApplication.tearDownWalletData(): DatabasesCleared {
         // A queued transaction-metadata save holds this wallet's consent and
         // field choices. Left to run after the clears below it would write
         // them into the next wallet and enqueue a publish, so stop it and wait.
@@ -234,8 +242,8 @@ object WalletApplicationExt {
             { coinJoinFundsMigrationService.get().stopForWalletWipe() },
             { shieldedBalanceService.get().resetForWalletWipe() }
         )
-        // Fails closed: stays false unless the database clear ran and reported it.
-        var sdkWalletCleared = false
+        // Fails closed: stays NOT_REACHED unless the database clear ran and reported it.
+        var databasesCleared = DatabasesCleared.NOT_REACHED
         clearWithBalanceSavesStopped(
             stopBalanceSaves = { cutoverUiDataService.stopBalanceSavesForWalletWipe() },
             clearBeforeDatabases = {
@@ -252,10 +260,10 @@ object WalletApplicationExt {
                 notifyWalletWipeListeners()
                 destroyWalletSecrets()
             },
-            clearDatabases = { sdkWalletCleared = clearDatabasesInner(isWalletWipe = true).sdkWalletCleared },
+            clearDatabases = { databasesCleared = clearDatabasesInner(isWalletWipe = true) },
             resumeSdkUiPipeline = { cutoverUiDataService.resumeAfterWalletWipe() }
         )
-        return sdkWalletCleared
+        return databasesCleared
     }
 
     /**
@@ -325,7 +333,9 @@ object WalletApplicationExt {
      * erased, the SDK wallet cleanup not held back by an SPV stop it could
      * not confirm ([sdkWalletCleared], see
      * [de.schildbach.wallet.service.platform.sdk.L1ShadowSyncService.clearForWalletWipe])
-     * AND the first-sync record gone ([confirmFirstSyncRecordGone]).
+     * AND the first-sync record gone ([confirmFirstSyncRecordGone]) AND the
+     * Home history display cache cleared ([displayCacheCleared]: its rows,
+     * the shielded-activity ones included, are the previous wallet's history).
      * Any failure throws, so [WalletWipeSequence.finish] keeps the marker and
      * the next launch re-runs the wipe — in a process whose SPV client never
      * started. [confirmWalletSources] always runs first, so its own deletes
@@ -335,6 +345,7 @@ object WalletApplicationExt {
         sdkSecrets: SdkSecretsWipeOutcome,
         sdkWalletCleared: Boolean,
         firstSyncRecordGone: Boolean = true,
+        displayCacheCleared: Boolean = true,
         confirmWalletSources: () -> Unit
     ) {
         confirmWalletSources()
@@ -346,6 +357,9 @@ object WalletApplicationExt {
         }
         if (!firstSyncRecordGone) {
             throw IOException("wipe could not confirm the first-sync record is removed")
+        }
+        if (!displayCacheCleared) {
+            throw IOException("wipe could not clear the history display cache")
         }
     }
 
@@ -414,8 +428,18 @@ object WalletApplicationExt {
      * @property allSteps every clear ran without a failure.
      * @property sdkWalletCleared a wipe's SDK wallet cleanup was not refused
      *   over an unconfirmed SPV stop; always false outside a wipe.
+     * @property displayCacheCleared the history display cache clear ran without a failure.
      */
-    private class DatabasesCleared(val allSteps: Boolean, val sdkWalletCleared: Boolean)
+    private class DatabasesCleared(
+        val allSteps: Boolean,
+        val sdkWalletCleared: Boolean,
+        val displayCacheCleared: Boolean
+    ) {
+        companion object {
+            /** The database clear never ran: nothing is confirmed. */
+            val NOT_REACHED = DatabasesCleared(allSteps = false, sdkWalletCleared = false, displayCacheCleared = false)
+        }
+    }
 
     /**
      * Every step is failure-contained: one failing store (most notably
@@ -426,6 +450,7 @@ object WalletApplicationExt {
     private suspend fun WalletApplication.clearDatabasesInner(isWalletWipe: Boolean): DatabasesCleared {
         var cleared = true
         var sdkWalletCleared = false
+        var displayCacheCleared = false
         // Stop the platform sync machinery BEFORE any clear: "Reset Wallet"
         // does not restart the process, and shutdown() gates its cancel on an
         // identity still being present — so an in-flight sync iteration
@@ -479,14 +504,14 @@ object WalletApplicationExt {
             // A wipe starts a new wallet, so its history must go. A rescan keeps
             // the rows post-cutover — the SDK still holds every transaction
             // (MO-1054); see clearDatabaseForRescan.
-            runCatching {
+            displayCacheCleared = clearDisplayCache {
                 if (isWalletWipe) {
                     txDisplayCacheService.clearDatabase()
                 } else {
                     txDisplayCacheService.clearDatabaseForRescan()
                 }
             }
-                .onFailure { rethrowCancellation(it); cleared = false; log.warn("tx-display-cache clear failed during reset", it) }
+            if (!displayCacheCleared) cleared = false
         } finally {
             // Caches are clear: re-arm the SDK pipeline for the next wallet
             // explicitly — a failed cutover reset leaves CUT_OVER unchanged,
@@ -510,8 +535,23 @@ object WalletApplicationExt {
         runCatching { dashPayConfig.seedDebugDefaultsIfUnset() }
             .onFailure { rethrowCancellation(it); log.warn("debug-flag re-seed failed after reset", it) }
         log.info("databases cleared (isWalletWipe = {}, all steps succeeded = {})", isWalletWipe, cleared)
-        return DatabasesCleared(allSteps = cleared, sdkWalletCleared = sdkWalletCleared)
+        return DatabasesCleared(
+            allSteps = cleared,
+            sdkWalletCleared = sdkWalletCleared,
+            displayCacheCleared = displayCacheCleared
+        )
     }
+
+    /**
+     * Run the history display cache [clear]; true when it did not fail. A failure is
+     * logged and reported, never thrown, so the remaining clears still run; a wipe
+     * then keeps its marker
+     * ([confirmWipeDestroyed]'s `displayCacheCleared`).
+     */
+    internal suspend fun clearDisplayCache(clear: suspend () -> Unit): Boolean =
+        runCatching { clear() }
+            .onFailure { rethrowCancellation(it); log.warn("tx-display-cache clear failed during reset", it) }
+            .isSuccess
 
     /**
      * The queue was paused by beginWalletWipe() / destroyWalletData(). Only a

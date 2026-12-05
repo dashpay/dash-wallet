@@ -116,12 +116,12 @@ data class ShieldLockDetail(
 }
 
 /**
- * SDK `transactions.transactionKind` value for an AssetUnlock — the
+ * SDK `transactions.transactionTypeKind` value for an AssetUnlock — the
  * unshield/withdraw self-move. It has NO `asset_locks` row and the SDK
  * records it as an INCOMING transfer, so it is classified from the
  * transactions table rather than the funding-type table.
  */
-private const val ASSET_UNLOCK_TRANSACTION_KIND = 7
+private const val ASSET_UNLOCK_TRANSACTION_KIND = TX_TYPE_KIND_ASSET_UNLOCK
 
 /**
  * `ShieldedActivityKind::tag` values (see [org.dashfoundation.dashsdk
