@@ -1918,6 +1918,26 @@ class SdkL1SendServiceTest {
     }
 
     @Test
+    fun maxMayaDepositSizesItsReserveByThePooledCoins_notTheWalletWideCount() = runBlocking {
+        // A wallet of 2 ordinary coins and 400 CoinJoin coins. The deposit can spend only the
+        // two, and the wallet-wide count once made the reserve exceed the balance and the
+        // maximum read zero.
+        val source = mayaSource(spendable = 1_000_000L, feeDuffs = 500L)
+        source.onPooledUtxoCount = { 2 }
+        val expected = 1_000_000L - mayaMaxFeeReserveDuffs(2, SdkL1SendService.MAX_MAYA_MEMO_BYTES)
+        assertEquals(expected, service(source, utxoCount = { 402 }).maxMayaDepositDuffs())
+        assertTrue(expected > 0L)
+    }
+
+    @Test
+    fun maxMayaDepositFallsBackToTheWalletWideCount_whenThePooledCountIsUnreadable() = runBlocking {
+        val source = mayaSource(spendable = 10_000_000L, feeDuffs = 500L)
+        source.onPooledUtxoCount = { throw IllegalStateException("room unavailable") }
+        val expected = 10_000_000L - mayaMaxFeeReserveDuffs(40, SdkL1SendService.MAX_MAYA_MEMO_BYTES)
+        assertEquals(expected, service(source, utxoCount = { 40 }).maxMayaDepositDuffs())
+    }
+
+    @Test
     fun maxMayaDepositReservesForTheWorstCaseMemoByDefault() = runBlocking {
         // The default sizes the data carrier at the 80-byte ceiling, so a
         // shorter real memo only over-reserves -- the safe direction. Needs a

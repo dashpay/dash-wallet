@@ -144,8 +144,11 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                     buildFiatBalanceText(balance, exchangeRate)
                 }
 
+                // What a purchase can cost: the balance less the network fee the payment pays.
+                // The view model reads the reserve before it publishes a balance, so keying on
+                // the balance picks up both.
                 val fiatBalance = remember(balance, exchangeRate) {
-                    buildFiatBalance(balance, exchangeRate)
+                    buildFiatBalance(viewModel.balanceAfterFeeReserve(balance), exchangeRate)
                 }
 
                 // Total amount for multiple/fixed modes

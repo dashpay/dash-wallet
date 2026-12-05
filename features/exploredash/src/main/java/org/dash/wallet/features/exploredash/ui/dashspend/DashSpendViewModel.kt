@@ -222,6 +222,15 @@ class DashSpendViewModel @Inject constructor(
             }
         }
 
+    /**
+     * What is left of [balance] for a purchase once the network fee is held back
+     * ([SendPaymentService.sendFeeReserve]); zero when the balance does not cover the reserve.
+     * The purchase screens compare a card's cost with this, not with the whole balance, so an
+     * order is never placed that the payment cannot fund.
+     */
+    fun balanceAfterFeeReserve(balance: Dash?): Dash? =
+        balance?.let { Dash.valueOf((it.duffs - feeReserve.duffs).coerceAtLeast(0L)) }
+
     private val _dashSpendState = MutableStateFlow(DashSpendState())
     val dashSpendState: StateFlow<DashSpendState>
         get() = _dashSpendState.asStateFlow()
