@@ -156,9 +156,9 @@ class AssetLockKindResolverWalletScopeTest {
     }
 
     @Test
-    fun shieldFundingType_withoutARecordedRecipient_resolvesToTheOwnShield() = runTest {
-        // A lock tracked before the SDK recorded recipients, with no External Send in
-        // flight: the own-pool reading (dashwallet-ios parity).
+    fun shieldFundingType_withoutARecordedRecipient_isUndecided() = runTest {
+        // A lock the SDK recorded no recipient for (tracked before recipients were
+        // recorded): its owner cannot be told, so "Shielded transfer", never Internal.
         every { db.assetLockDao() } returns mockk<AssetLockDao> {
             coEvery { fundingTypeForTxid(hex) } returns 5
             every { observeByWalletAndFundingType(any(), 5) } returns flowOf(
@@ -174,7 +174,7 @@ class AssetLockKindResolverWalletScopeTest {
         }
         every { sdkService.loadedWalletIds() } returns setOf(walletIdHex)
 
-        assertEquals(AssetLockKind.SHIELD, resolver().kindFor(hex))
+        assertEquals(AssetLockKind.SHIELD_UNDECIDED, resolver().kindFor(hex))
     }
 
     @Test

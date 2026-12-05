@@ -429,8 +429,9 @@ interface ShieldedBalanceService {
      * wallet [walletIdHex] (the snapshot's wallet — never another): a Core
      * withdrawal address in that wallet's `core_addresses` accounts, an
      * unshield's Platform address in its `platform_addresses`, a topped-up
-     * identity in its `identities`; an own withdrawal address the SDK already
-     * holds a wallet output for is [CounterpartyOwnership.OWN_PAID_ON_CORE].
+     * identity in its `identities`; an own withdrawal a wallet receipt on its
+     * address pays (amount and time, one receipt per withdrawal:
+     * [withdrawalsPaidOnCore]) is [CounterpartyOwnership.OWN_PAID_ON_CORE].
      * [CounterpartyOwnership.UNKNOWN] when the counterparty cannot be decoded
      * or the network is unknown. Reads off the main thread.
      *

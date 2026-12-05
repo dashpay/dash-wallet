@@ -21,11 +21,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.withTimeoutOrNull
@@ -54,12 +59,20 @@ internal const val PLATFORM_ACTIVITY_READY_WAIT_MS = 30_000L
 /** Pause before the sheet re-reads after a failed store read. */
 internal const val PLATFORM_ACTIVITY_READ_RETRY_MS = 5_000L
 
+/** Debounce of the L1 display-write re-reads ([ShieldedHistoryRowSync]'s re-plan debounce). */
+internal const val PLATFORM_ACTIVITY_REFRESH_DEBOUNCE_MS = 2_000L
+
 /**
  * The live detail of the shielded-activity row [rowId]: follows the ACTIVE
  * wallet's activity feed so a pending entry flips to confirmed (or failed) in
  * place and a removed entry closes the sheet, re-resolving the counterparty
  * ownership (and, for an entry with no recorded amount, the note values) on
- * every emission. Bound to the wallet of the first ready
+ * every emission AND on every L1 display write ([refreshSignals], the
+ * [de.schildbach.wallet.service.DisplayCacheRefreshBus] ticks
+ * [ShieldedHistoryRowSync] re-plans on, debounced by [refreshDebounceMs]): an
+ * own withdrawal whose Core payout lands changes no shielded entry, but turns
+ * [CounterpartyOwnership.OWN_PAID_ON_CORE] — its row leaves the history and the
+ * sheet closes the same way. Bound to the wallet of the first ready
  * snapshot; a wallet change or a not-ready emission after that ends the feed
  * with [PlatformActivityDetailState.Unavailable] (the entry belonged to that
  * wallet). A failed store read ([ShieldedStoreReadException]) keeps the last
@@ -67,12 +80,15 @@ internal const val PLATFORM_ACTIVITY_READ_RETRY_MS = 5_000L
  * feed as unavailable. Never emits a detail built from partial data. Collect it off the
  * main thread (the ownership lookups read the SDK store).
  */
+@OptIn(kotlinx.coroutines.FlowPreview::class)
 fun platformActivityDetailFeed(
     service: ShieldedBalanceService,
     rowId: String,
     readyWaitMs: Long = PLATFORM_ACTIVITY_READY_WAIT_MS,
     readRetryDelayMs: Long = PLATFORM_ACTIVITY_READ_RETRY_MS,
-    params: NetworkParameters = de.schildbach.wallet.Constants.NETWORK_PARAMETERS
+    params: NetworkParameters = de.schildbach.wallet.Constants.NETWORK_PARAMETERS,
+    refreshSignals: Flow<Unit> = emptyFlow(),
+    refreshDebounceMs: Long = PLATFORM_ACTIVITY_REFRESH_DEBOUNCE_MS
 ): Flow<PlatformActivityDetailState> = flow {
     val key = parseShieldedHistoryRowId(rowId)
     if (key == null) {
@@ -87,12 +103,15 @@ fun platformActivityDetailFeed(
         return@flow
     }
     val walletIdHex = first.walletIdHex
+    val refreshes = refreshSignals.debounce(refreshDebounceMs).onStart { emit(Unit) }
     emitAll(
-        service.observeShieldedActivityOrNotReady().transformWhile { snapshot ->
-            val state = detailStateFor(service, snapshot, walletIdHex, key, params)
-            emit(state)
-            state !is PlatformActivityDetailState.Unavailable
-        }
+        combine(service.observeShieldedActivityOrNotReady(), refreshes) { snapshot, _ -> snapshot }
+            .conflate()
+            .transformWhile { snapshot ->
+                val state = detailStateFor(service, snapshot, walletIdHex, key, params)
+                emit(state)
+                state !is PlatformActivityDetailState.Unavailable
+            }
     )
 }
     // A failed ownership read is transient, not "unavailable": keep what is

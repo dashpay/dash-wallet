@@ -890,4 +890,60 @@ class ShieldedHistoryRowsTest {
     fun undatedDetail_keepsTheUnknownTime() {
         assertEquals(0L, detailOf(received(1, 1_000L))!!.timestampMs)
     }
+
+    // ── Own withdrawal ↔ Core receipt matching (dashwallet-ios CoreWithdrawalReceiptMatchPolicy) ──
+
+    private val activityMs = 1_000_000_000L
+
+    @Test
+    fun aSingleReceipt_matchesDespiteTimeAndAmountSkew() {
+        val receipts = listOf(CoreReceiptCandidate(1_950L, activityMs - 172_800_000L))
+        assertEquals(0, selectCoreReceiptIndex(setOf(2_000L), activityMs, receipts))
+    }
+
+    @Test
+    fun aReusedAddress_takesTheUniqueAmountAndTimeMatch() {
+        val receipts = listOf(
+            CoreReceiptCandidate(2_000L, activityMs - 172_800_000L),
+            CoreReceiptCandidate(2_000L, activityMs + 60_000L)
+        )
+        assertEquals(1, selectCoreReceiptIndex(setOf(2_000L), activityMs, receipts))
+    }
+
+    @Test
+    fun anAmbiguousReusedAddress_staysPending() {
+        val receipts = listOf(
+            CoreReceiptCandidate(2_000L, activityMs + 60_000L),
+            CoreReceiptCandidate(2_000L, activityMs + 120_000L)
+        )
+        assertNull(selectCoreReceiptIndex(setOf(2_000L), activityMs, receipts))
+    }
+
+    @Test
+    fun anUnknownTime_isNeverInTheWindow() {
+        val receipts = listOf(CoreReceiptCandidate(5L, activityMs + 60_000L), CoreReceiptCandidate(6L, activityMs))
+        assertNull(selectCoreReceiptIndex(emptySet(), 0L, receipts))
+    }
+
+    @Test
+    fun expectedPayouts_areThePrincipalOrItLessTheCoreFee() {
+        assertEquals(setOf(70_000L, 70_000L - WITHDRAWAL_CORE_FEE_DUFFS), expectedWithdrawalPayoutsDuffs(70_000_000L))
+        assertTrue(expectedWithdrawalPayoutsDuffs(0L).isEmpty())
+    }
+
+    @Test
+    fun onePayout_settlesAtMostOneWithdrawal_theOneItsAmountNames() {
+        val first = AwaitingCoreReceipt("a", activityMs, setOf(50_000L))
+        val second = AwaitingCoreReceipt("b", activityMs + 60_000L, setOf(70_000L))
+        assertEquals(
+            setOf("b"),
+            withdrawalsPaidOnCore(listOf(first, second), listOf(CoreReceiptCandidate(70_000L, activityMs + 90_000L)))
+        )
+        // Neither amount: the earlier withdrawal takes it, the other stays pending.
+        assertEquals(
+            setOf("a"),
+            withdrawalsPaidOnCore(listOf(second, first), listOf(CoreReceiptCandidate(1L, activityMs + 90_000L)))
+        )
+        assertEquals(emptySet<String>(), withdrawalsPaidOnCore(listOf(first, second), emptyList()))
+    }
 }

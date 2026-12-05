@@ -305,12 +305,12 @@ class ShieldedBalanceServiceTest {
             return (walletId.hex() to address) in ownCoreAddresses
         }
 
-        /** Core addresses (per wallet id hex) the SDK holds a wallet output for. */
-        val paidCoreAddresses = mutableSetOf<Pair<String, String>>()
+        /** The wallet's receipts on a Core address, per (wallet id hex, address). */
+        val coreReceipts = mutableMapOf<Pair<String, String>, List<CoreReceiptCandidate>>()
 
-        override suspend fun walletHoldsOutputTo(walletId: ByteArray, address: String): Boolean {
+        override suspend fun coreReceiptsTo(walletId: ByteArray, address: String): List<CoreReceiptCandidate> {
             ownershipFailure?.let { throw it }
-            return (walletId.hex() to address) in paidCoreAddresses
+            return coreReceipts[walletId.hex() to address].orEmpty()
         }
 
         override suspend fun isOwnPlatformAddress(walletId: ByteArray, addressHash: ByteArray): Boolean {
@@ -511,10 +511,6 @@ class ShieldedBalanceServiceTest {
             consumed.value
         }
         coEvery { set(DashPayConfig.SHIELD_LOCKS_PLATFORM_CONSUMED, any()) } answers { consumed.value = secondArg() }
-        // The shield-recipient record (DashPayConfigShieldRecipientStore) of the services
-        // built without an in-memory store.
-        coEvery { getPreservingErrors(DashPayConfig.OWN_SHIELDED_ADDRESSES) } returns null
-        coEvery { editPreferences(any()) } just Runs
     }
 
     /** Durable stand-in for [DashPayConfig.SHIELD_LOCKS_PLATFORM_CONSUMED]; share one to model a restart. */
@@ -568,7 +564,6 @@ class ShieldedBalanceServiceTest {
         afterStopFallbackBump: suspend () -> Unit = {},
         freshFundingBlocked: suspend () -> Boolean = { false },
         fundingStore: PlatformFundingStore = FundingStore(),
-        shieldRecipientStore: ShieldRecipientStore = InMemoryShieldRecipientStore(),
         coreScriptToAddress: (ByteArray) -> String? = {
             decodeCoreScriptAddress(it, org.bitcoinj.params.TestNet3Params.get())
         }
@@ -589,8 +584,7 @@ class ShieldedBalanceServiceTest {
         freshFundingBlocked = freshFundingBlocked,
         fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock(),
         platformFundingStore = fundingStore,
-        coreScriptToAddress = coreScriptToAddress,
-        shieldRecipientStore = shieldRecipientStore
+        coreScriptToAddress = coreScriptToAddress
     )
 
     /** In-memory [PlatformFundingStore]: a pending record, a completion-unconfirmed set, or a read failure. */
@@ -1704,7 +1698,7 @@ class ShieldedBalanceServiceTest {
         source.ownIdentities += walletIdHex to "22".repeat(32)
         // Own address, payout not yet on Core (withdrawal queue): an own move.
         assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, withdrawal))
-        source.paidCoreAddresses += walletIdHex to address
+        source.coreReceipts[walletIdHex to address] = listOf(CoreReceiptCandidate(1L, 1_000L))
         assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, withdrawal))
         assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, unshield))
         assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, topUp))
@@ -1727,6 +1721,54 @@ class ShieldedBalanceServiceTest {
             } catch (expected: ShieldedStoreReadException) {
             }
         }
+    }
+
+    @Test
+    fun counterpartyOwnership_onePayoutSettlesOneOfTwoWithdrawalsToTheSameAddress() = runBlocking {
+        // Field case (pre-review finding 2): two withdrawals queued to the same unreserved
+        // change address; the first payout hid BOTH rows, the still-queued one included.
+        val source = readySource()
+        val service = service(source)
+        val hash = ByteArray(20) { 0x11 }
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        val address = org.bitcoinj.core.Base58.encodeChecked(140, hash)
+        source.ownCoreAddresses += walletIdHex to address
+        val t0 = 1_700_000_000_000L
+        fun withdrawalRow(id: Int, credits: Long, atMs: Long, status: Int = 0) = activity(
+            entryId = id, direction = 1, status = status, amount = credits, createdAtMs = atMs,
+            kindTag = ShieldedActivityKindTag.WITHDRAWAL
+        ).copy(counterparty = p2pkh)
+        val first = withdrawalRow(1, 50_000_000L, t0)
+        val second = withdrawalRow(2, 70_000_000L, t0 + 60_000L)
+        source.activityFlow.value = listOf(first, second)
+        val firstEntry = toShieldedActivityEntry(first)!!
+        val secondEntry = toShieldedActivityEntry(second)!!
+
+        // Only the SECOND withdrawal's payout (its principal less the Core fee) has landed.
+        source.coreReceipts[walletIdHex to address] =
+            listOf(CoreReceiptCandidate(70_000L - WITHDRAWAL_CORE_FEE_DUFFS, t0 + 120_000L))
+        assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, firstEntry))
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, secondEntry))
+
+        // A receipt of neither amount still settles exactly one of them (the earlier).
+        source.coreReceipts[walletIdHex to address] = listOf(CoreReceiptCandidate(1L, t0 + 120_000L))
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, firstEntry))
+        assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, secondEntry))
+
+        // Both payouts landed: both settled.
+        source.coreReceipts[walletIdHex to address] = listOf(
+            CoreReceiptCandidate(50_000L - WITHDRAWAL_CORE_FEE_DUFFS, t0 + 90_000L),
+            CoreReceiptCandidate(70_000L - WITHDRAWAL_CORE_FEE_DUFFS, t0 + 120_000L)
+        )
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, firstEntry))
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, secondEntry))
+
+        // A failed withdrawal is never paid and consumes no receipt.
+        val failed = withdrawalRow(1, 50_000_000L, t0, status = 2)
+        source.activityFlow.value = listOf(failed, second)
+        source.coreReceipts[walletIdHex to address] = listOf(CoreReceiptCandidate(1L, t0 + 120_000L))
+        assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, toShieldedActivityEntry(failed)!!))
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, secondEntry))
     }
 
     @Test
@@ -5004,95 +5046,6 @@ class ShieldedBalanceServiceTest {
             SdkWriteResult.Broadcast(ShieldToAddressOutcome(ShieldFromWalletOutcome.COMPLETED, "bb".repeat(32))),
             result
         )
-    }
-
-    /**
-     * A shield to ANOTHER wallet's Orchard address is a payment: its recipient is recorded
-     * durably as an External Send's (and the send marked in flight) BEFORE the SDK builds the
-     * lock, so the lock's history row can never be planned as the own-pool "Internal
-     * Transfer"; once the call returns the lock's txid is recorded and the mark cleared.
-     */
-    @Test
-    fun shieldFromWalletToAddress_recordsTheRecipientBeforeTheLockIsBuilt() = runBlocking {
-        val source = readySource()
-        val store = InMemoryShieldRecipientStore()
-        val service = service(source, progress = { caughtUpProgress() }, shieldRecipientStore = store)
-        var funded = false
-        var recordAtFunding: ShieldRecipientRecord? = null
-        source.shieldLocks = {
-            if (funded) listOf(PendingWalletShieldLock("bb".repeat(32) + ":1", 1, 100_000)) else emptyList()
-        }
-        source.onFund = {
-            recordAtFunding = store.record
-            funded = true
-        }
-
-        service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, walletIdHex)
-
-        val atFunding = requireNotNull(recordAtFunding) { "the lock was never funded" }
-        assertEquals(setOf(wireHexOf(recipientRaw43)), atFunding.externalRecipients)
-        assertTrue(atFunding.externalSendInFlight)
-        assertEquals(setOf("bb".repeat(32)), store.record.externalLockTxids)
-        assertFalse(store.record.externalSendInFlight)
-        // An External Send never records its payee as the wallet's own.
-        assertTrue(store.record.ownAddresses.isEmpty())
-    }
-
-    /** A recipient that cannot be recorded stops the send before anything is submitted. */
-    @Test
-    fun shieldFromWalletToAddress_unrecordableRecipient_isNotBroadcast() = runBlocking {
-        val source = readySource()
-        val store = InMemoryShieldRecipientStore(failure = java.io.IOException("datastore"))
-        val service = service(source, progress = { caughtUpProgress() }, shieldRecipientStore = store)
-        var funded = false
-        source.onFund = { funded = true }
-
-        val result = service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, walletIdHex)
-
-        assertTrue(result is SdkWriteResult.NotBroadcast)
-        assertFalse(funded)
-    }
-
-    /** A failed External Send still records the lock it built and clears the in-flight mark. */
-    @Test
-    fun shieldFromWalletToAddress_failedAfterTheLock_recordsTheLockAndClearsInFlight() = runBlocking {
-        val source = readySource()
-        val store = InMemoryShieldRecipientStore()
-        val service = service(source, progress = { caughtUpProgress() }, shieldRecipientStore = store)
-        var funded = false
-        source.shieldLocks = {
-            if (funded) {
-                listOf(PendingWalletShieldLock("dd".repeat(32) + ":0", 2, 100_000, shieldedRecipientRaw43 = recipientRaw43))
-            } else {
-                emptyList()
-            }
-        }
-        source.onFund = {
-            funded = true
-            throw IllegalStateException("stage (b) failed")
-        }
-
-        service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, walletIdHex)
-
-        assertEquals(setOf("dd".repeat(32)), store.record.externalLockTxids)
-        assertFalse(store.record.externalSendInFlight)
-    }
-
-    /** The own-pool shield records the wallet's own default address before the lock is built. */
-    @Test
-    fun shieldFromWallet_recordsTheOwnAddressBeforeTheLockIsBuilt() = runBlocking {
-        val source = readySource()
-        val store = InMemoryShieldRecipientStore()
-        val service = service(source, progress = { caughtUpProgress() }, shieldRecipientStore = store)
-        var ownAtFunding: Set<String>? = null
-        source.onFund = { ownAtFunding = store.record.ownAddresses }
-
-        service.shieldFromWallet(Dash.COIN)
-
-        val own = wireHexOf(requireNotNull(source.defaultAddress))
-        assertEquals(setOf(own), ownAtFunding)
-        assertTrue(store.record.externalRecipients.isEmpty())
-        assertFalse(store.record.externalSendInFlight)
     }
 
     @Test

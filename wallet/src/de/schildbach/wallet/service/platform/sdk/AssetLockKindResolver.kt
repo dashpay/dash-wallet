@@ -20,7 +20,6 @@ package de.schildbach.wallet.service.platform.sdk
 import de.schildbach.wallet.database.dao.InvitationsDao
 import de.schildbach.wallet.database.dao.TopUpsDao
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
-import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import de.schildbach.wallet.Constants
@@ -59,16 +58,16 @@ enum class AssetLockKind {
      * payee (dashwallet-ios parity): a send — sent arrow, signed amount, titled "Sending"
      * until Platform consumes the lock and "Sent" after, the shortened recipient as its
      * pill. The funding type (5) cannot tell own from third-party, so this comes from the
-     * durable [ShieldRecipientStore] the External Send writes before the lock is built
+     * lock's SDK-recorded recipient differing from the wallet's default Orchard address
      * ([classifyShieldLock]).
      */
     SHIELD_EXTERNAL,
 
     /**
-     * A shield lock whose recorded Orchard recipient is neither a known own address nor
-     * recorded as an External Send's (typically a restored wallet's): titled "Shielded
-     * transfer", signed, the shortened recipient as its pill — never "Internal Transfer",
-     * which would hide a payment ([classifyShieldLock]).
+     * A shield lock the SDK recorded no (well-formed) Orchard recipient for (a lock
+     * tracked before the SDK recorded recipients, or recovered from the chain): titled
+     * "Shielded transfer", signed — never "Internal Transfer", which would hide a payment
+     * ([classifyShieldLock]).
      */
     SHIELD_UNDECIDED,
 
@@ -91,8 +90,8 @@ enum class AssetLockKind {
 
 /**
  * The asset-lock kind of a txid could not be decided this time: a read the
- * classification needs failed, or (for a shield lock) the app does not yet know any of
- * the wallet's own Orchard addresses. Callers keep what a row already shows and try again
+ * classification needs failed, or (for a shield lock) the wallet's default Orchard
+ * address cannot be read now. Callers keep what a row already shows and try again
  * on the next pass. [fallbackKind] is what a row that shows nothing yet may be born as —
  * [AssetLockKind.SHIELD_UNDECIDED] for a known shield lock (never "Internal Transfer"),
  * null when not even that is known. Carries no txid or address.
@@ -267,8 +266,10 @@ internal class NegativeTxidCache(
  *
  * A Core → Shielded lock (funding type 5) is told apart by whose Orchard
  * address it pays ([classifyShieldLock]): the SDK's recorded recipient
- * (`asset_locks.shieldedRecipientRaw43`) against the app's own durable
- * [ShieldRecipientStore].
+ * (`asset_locks.shieldedRecipientRaw43`, written in the same changeset as the
+ * lock row, before the lock is broadcast) against the wallet's CURRENT default
+ * Orchard address, read live when the row is built — the app keeps no record of
+ * its own, so nothing of a wiped wallet can outlive the wipe.
  */
 @Singleton
 class AssetLockKindResolver internal constructor(
@@ -286,10 +287,13 @@ class AssetLockKindResolver internal constructor(
      */
     private val sdkService: DashSdkService,
     /**
-     * Whose Orchard address a Core → Shielded lock pays ([classifyShieldLock]). The
-     * host-test default holds nothing.
+     * The default (account 0) raw Orchard address of the SDK wallet [walletId], or null
+     * when it cannot be read now (the SDK manager is not up, or the wallet has no bound
+     * shielded account). May throw. Never triggers an SDK bring-up.
      */
-    private val shieldRecipients: ShieldRecipientStore = InMemoryShieldRecipientStore(),
+    private val defaultShieldedAddress: suspend (walletId: ByteArray) -> ByteArray? = { walletId ->
+        sdkService.walletManagerOrNull()?.shieldedDefaultAddress(walletId, 0)
+    },
     /** The DIP-18 HRP of this network's shielded addresses, read lazily. */
     private val shieldedDisplayHrp: () -> String = { shieldedHrp(toSdkNetwork(Constants.NETWORK_PARAMETERS)) }
 ) {
@@ -298,14 +302,13 @@ class AssetLockKindResolver internal constructor(
         blockchainIdentityConfig: BlockchainIdentityConfig,
         topUpsDao: TopUpsDao,
         invitationsDao: InvitationsDao,
-        sdkService: DashSdkService,
-        dashPayConfig: DashPayConfig
+        sdkService: DashSdkService
     ) : this(
         blockchainIdentityConfig,
         topUpsDao,
         invitationsDao,
         sdkService,
-        DashPayConfigShieldRecipientStore(dashPayConfig)
+        defaultShieldedAddress = { walletId -> sdkService.walletManagerOrNull()?.shieldedDefaultAddress(walletId, 0) }
     )
 
     /**
@@ -451,18 +454,7 @@ class AssetLockKindResolver internal constructor(
             } else {
                 null
             }
-            val kind = fundedKind ?: creditKind ?: if (
-                db != null && fundingType == null &&
-                (txKind == null || txKind == TX_TYPE_KIND_ASSET_LOCK) &&
-                shieldRecipientRecord().externalSendInFlight
-            ) {
-                // A Core → Shielded External Send is inside its SDK call and this tx has
-                // no lock row yet: it may be that send's lock, which must not read as an
-                // internal move while the SDK persists it. Never cached (non-null).
-                AssetLockKind.SHIELD_UNDECIDED
-            } else {
-                null
-            }
+            val kind = fundedKind ?: creditKind
             // Negative-cache ONLY a verdict every probe could weigh in on: with
             // the SDK DB up AND this tx already recorded in the SDK `transactions`
             // table (txKind != null), all probes ran and null means "genuinely not
@@ -495,37 +487,30 @@ class AssetLockKindResolver internal constructor(
         }
     }
 
-    /** [ShieldRecipientStore.read], a failure as [AssetLockKindUnavailableException]. */
-    private suspend fun shieldRecipientRecord(): ShieldRecipientRecord = try {
-        shieldRecipients.read()
-    } catch (e: CancellationException) {
-        throw e
-    } catch (t: Throwable) {
-        throw AssetLockKindUnavailableException(null, t)
-    }
-
     /**
      * The kind of the funding-type-5 lock [displayHex]: own shield, third-party send or
-     * undecided ([classifyShieldLock]). Throws [AssetLockKindUnavailableException] (fallback
-     * [AssetLockKind.SHIELD_UNDECIDED]) when the lock row or the app record cannot be read,
-     * or the owner cannot be told yet.
+     * undecided ([classifyShieldLock]), against the wallet's default Orchard address read
+     * now. Throws [AssetLockKindUnavailableException] (fallback
+     * [AssetLockKind.SHIELD_UNDECIDED]) when the lock rows or that address cannot be read:
+     * the owner is never guessed.
      */
     private suspend fun shieldLockKind(
         db: org.dashfoundation.dashsdk.persistence.DashDatabase,
         displayHex: String
     ): AssetLockKind {
-        val rows = shieldLockRows(db, displayHex)
-        val record = try {
-            shieldRecipients.read()
+        val walletId = activeSdkWalletIdOrNull()
+            ?: throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED)
+        val rows = shieldLockRows(db, displayHex, walletId)
+        val recipient = rows.firstNotNullOfOrNull { it.shieldedRecipientRaw43 }
+            ?: return AssetLockKind.SHIELD_UNDECIDED
+        val ownDefault = try {
+            defaultShieldedAddress(walletId)
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
             throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED, t)
-        }
-        val recipient = rows.firstNotNullOfOrNull { it.shieldedRecipientRaw43 }
-        val status = rows.maxOfOrNull { it.statusRaw }
-        return classifyShieldLock(displayHex, recipient, status, record)
-            ?: throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED)
+        } ?: throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED)
+        return classifyShieldLock(recipient, ownDefault)
     }
 
     /**
@@ -535,10 +520,10 @@ class AssetLockKindResolver internal constructor(
      */
     private suspend fun shieldLockRows(
         db: org.dashfoundation.dashsdk.persistence.DashDatabase,
-        displayHex: String
-    ): List<org.dashfoundation.dashsdk.persistence.entities.AssetLockEntity> {
-        val walletId = activeSdkWalletIdOrNull()
+        displayHex: String,
+        walletId: ByteArray = activeSdkWalletIdOrNull()
             ?: throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED)
+    ): List<org.dashfoundation.dashsdk.persistence.entities.AssetLockEntity> {
         val prefix = "$displayHex:"
         return try {
             db.assetLockDao().observeByWalletAndFundingType(walletId, FUNDING_TYPE_SHIELD).first()
@@ -719,6 +704,34 @@ class AssetLockKindResolver internal constructor(
     companion object {
         private val log = LoggerFactory.getLogger(AssetLockKindResolver::class.java)
     }
+}
+
+/** Raw Orchard payment address length (11-byte diversifier + 32-byte pk_d). */
+private const val ORCHARD_RAW_ADDRESS_BYTES = 43
+
+/** `asset_locks.statusRaw` values after which Platform has consumed the lock (consumed / completed). */
+private const val ASSET_LOCK_STATUS_CONSUMED_RAW = 4
+private const val ASSET_LOCK_STATUS_COMPLETED_RAW = 6
+
+/** Whether an asset lock's `statusRaw` says Platform consumed it (4 consumed, 6 completed). Pure. */
+internal fun isShieldLockConsumed(statusRaw: Int?): Boolean =
+    statusRaw == ASSET_LOCK_STATUS_CONSUMED_RAW || statusRaw == ASSET_LOCK_STATUS_COMPLETED_RAW
+
+/**
+ * The kind of a Core → Shielded lock (funding type 5) from the recipient the SDK
+ * recorded for it — dashwallet-ios parity, decided when the row is built:
+ * - the recipient IS the wallet's current default Orchard address [ownDefaultRaw43] →
+ *   [AssetLockKind.SHIELD] ("Internal Transfer");
+ * - a different well-formed recipient → [AssetLockKind.SHIELD_EXTERNAL] (a send: "Sending",
+ *   then "Sent" once the lock is consumed);
+ * - a malformed recipient → [AssetLockKind.SHIELD_UNDECIDED].
+ * A lock with no recorded recipient is [AssetLockKind.SHIELD_UNDECIDED] at the caller.
+ * Pure — host-testable. Address data: never logged.
+ */
+internal fun classifyShieldLock(recipientRaw43: ByteArray, ownDefaultRaw43: ByteArray): AssetLockKind = when {
+    recipientRaw43.size != ORCHARD_RAW_ADDRESS_BYTES -> AssetLockKind.SHIELD_UNDECIDED
+    recipientRaw43.contentEquals(ownDefaultRaw43) -> AssetLockKind.SHIELD
+    else -> AssetLockKind.SHIELD_EXTERNAL
 }
 
 /** `AccountTypeTagFFI` discriminants of the accounts an asset lock's credit output can pay. */

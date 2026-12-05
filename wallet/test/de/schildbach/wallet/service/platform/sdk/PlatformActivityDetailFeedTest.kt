@@ -22,6 +22,7 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
@@ -179,6 +180,41 @@ class PlatformActivityDetailFeedTest {
         val detail = (states.last() as PlatformActivityDetailState.Shown).detail
         assertEquals(null, detail.toBalanceRes)
         assertEquals(R.string.transaction_details_amount_sent, detail.titleRes)
+    }
+
+    @Test
+    fun anOwnWithdrawalPaidOnCore_closesTheSheetOnTheL1Refresh() = runTest {
+        // Pre-review finding 4: the payout lands on Core and changes no shielded entry; the
+        // history row goes on the L1 re-plan, so the open sheet must not stay "Pending".
+        var ownership = CounterpartyOwnership.OWN
+        val feed = MutableStateFlow<ShieldedActivitySnapshot?>(
+            ShieldedActivitySnapshot(
+                walletA,
+                listOf(entry(ShieldedActivityStatus.PENDING, kindTag = ShieldedActivityKindTag.WITHDRAWAL))
+            )
+        )
+        val l1Writes = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        val states = mutableListOf<PlatformActivityDetailState>()
+        val job = launch {
+            platformActivityDetailFeed(
+                service(feed) { ownership },
+                rowId,
+                refreshSignals = l1Writes,
+                refreshDebounceMs = 2_000L
+            ).collect { states += it }
+        }
+        runCurrent()
+        assertEquals(R.string.transaction_row_status_pending, states.last().statusRes())
+
+        // The payout is written to the L1 display cache: no activity emission at all.
+        ownership = CounterpartyOwnership.OWN_PAID_ON_CORE
+        l1Writes.tryEmit(Unit)
+        runCurrent()
+        assertEquals(1, states.size) // debounced, like the history re-plan
+        advanceTimeBy(2_001L)
+        runCurrent()
+        assertEquals(PlatformActivityDetailState.Unavailable, states.last())
+        assertTrue(job.isCompleted) // terminal: the sheet closes
     }
 
     @Test
