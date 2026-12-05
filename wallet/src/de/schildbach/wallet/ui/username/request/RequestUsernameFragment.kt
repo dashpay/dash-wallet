@@ -608,6 +608,18 @@ open class RequestUsernameFragment : Fragment(R.layout.fragment_request_username
         finishUsernameCreationToCompletionRoute(dashPayViewModel, requestUserNameViewModel)
     }
 
+    private suspend fun skipVerificationSaved(): Boolean {
+        if (usernameType != UsernameType.Primary || requestUserNameViewModel.skipVerification()) return true
+        AdaptiveDialog.create(
+            R.drawable.ic_error,
+            getString(R.string.something_wrong_title),
+            getString(R.string.username_skip_verification_not_saved),
+            getString(R.string.close),
+            null
+        ).show(requireActivity()) { }
+        return false
+    }
+
     private suspend fun checkViewConfirmDialog() {
         // TODO: Can we cancel the request?
         if (requestUserNameViewModel.hasUserCancelledVerification()) {
@@ -684,19 +696,14 @@ open class RequestUsernameFragment : Fragment(R.layout.fragment_request_username
                         )
                     )
                 } else {
-                    if (usernameType == UsernameType.Primary) {
-                        requestUserNameViewModel.skipVerification()
-                    }
                     lifecycleScope.launch {
-                        checkViewConfirmDialog()
+                        if (skipVerificationSaved()) checkViewConfirmDialog()
                     }
                 }
             }
         } else {
-            if (usernameType == UsernameType.Primary) {
-                requestUserNameViewModel.skipVerification()
-            }
             lifecycleScope.launch {
+                if (!skipVerificationSaved()) return@launch
                 setUsernameInViewModel(binding.usernameInput.text.toString())
                 checkViewConfirmDialog()
             }

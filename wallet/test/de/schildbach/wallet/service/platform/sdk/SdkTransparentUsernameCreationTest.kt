@@ -52,6 +52,7 @@ import org.dashfoundation.dashsdk.wallet.TrackedAssetLock
 import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -1147,8 +1148,8 @@ class SdkTransparentUsernameCreationTest {
                 fence = fence,
                 saveRequestedLink = { if (it.isNotEmpty()) verifySave.await(); saved += it }
             )
-            assertTrue(creation.saveVerificationLink("https://x.com/alice3"))
-            assertTrue(creation.saveVerificationLink(""))
+            assertNotNull(creation.saveVerificationLink("https://x.com/alice3"))
+            assertNotNull(creation.saveVerificationLink(""))
             runCurrent()
             assertTrue(saved.isEmpty())
 
@@ -1157,7 +1158,7 @@ class SdkTransparentUsernameCreationTest {
             assertEquals(listOf("https://x.com/alice3", ""), saved)
 
             fence.raise()
-            assertFalse(creation.saveVerificationLink("https://x.com/alice4"))
+            assertNull(creation.saveVerificationLink("https://x.com/alice4"))
             advanceUntilIdle()
             assertEquals(listOf("https://x.com/alice3", ""), saved)
         } finally {
@@ -1179,7 +1180,7 @@ class SdkTransparentUsernameCreationTest {
                 fence = fence,
                 saveRequestedLink = { save.await() }
             )
-            assertTrue(creation.saveVerificationLink("https://x.com/alice3"))
+            assertNotNull(creation.saveVerificationLink("https://x.com/alice3"))
             val quiesced = async { fence.raiseAndQuiesce(WalletSecretWriteFence.WIPE_QUIESCE_TIMEOUT_MS) }
             runCurrent()
             assertFalse("the wipe must wait for the save", quiesced.isCompleted)
@@ -1213,17 +1214,21 @@ class SdkTransparentUsernameCreationTest {
                 if (failSave) throw java.io.IOException("disk full")
             })
             failSave = true
-            assertTrue(creation.saveVerificationLink(""))
+            val skip = requireNotNull(creation.saveVerificationLink(""))
             val refused = async { creation.retryNameForExistingIdentity(identityIdBase58, "alice3", null) }
             runCurrent()
             assertTrue("the retry must wait for the Skip", started.isEmpty() && !refused.isCompleted)
             skipSave.complete(Unit)
             assertFalse(refused.await())
+            assertFalse("the Skip reports it was not saved", skip.await())
             assertTrue(started.isEmpty())
 
-            // a retry that names its link itself replaces the saved one, so it is not refused
+            // a retry that names its link itself replaces the saved one, so it is not refused,
+            // and a later retry that keeps the saved link is no longer refused either
             assertTrue(creation.retryNameForExistingIdentity(identityIdBase58, "alice3", null, ""))
-            assertEquals(listOf<String?>(""), started.map { it.verificationLink })
+            advanceUntilIdle()
+            assertTrue(creation.retryNameForExistingIdentity(identityIdBase58, "alice3", null))
+            assertEquals(listOf<String?>("", null), started.map { it.verificationLink })
         } finally {
             appScope.cancel()
         }
@@ -1243,7 +1248,7 @@ class SdkTransparentUsernameCreationTest {
                 appScope,
                 saveRequestedLink = { saved += it }
             )
-            assertTrue(creation.saveVerificationLink("https://x.com/alice3") { throw java.io.IOException("room") })
+            assertNotNull(creation.saveVerificationLink("https://x.com/alice3") { throw java.io.IOException("room") })
 
             assertTrue(creation.retryNameForExistingIdentity(identityIdBase58, "alice3", null))
             assertEquals(listOf("https://x.com/alice3"), saved)

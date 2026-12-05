@@ -1401,11 +1401,12 @@ class RequestUserNameViewModel @Inject constructor(
         _requestedUserNameLink.value = link
     }
 
-    fun skipVerification() {
+    /** Clears the verification link and returns once that is saved; false when it was not. */
+    suspend fun skipVerification(): Boolean {
         _requestedUserNameLink.value = null
-        if (!transparentUsernameCreation.saveVerificationLink("")) {
-            log.warn("the skipped verification link was not cleared: no scope or a wallet wipe is running")
-        }
+        val saved = transparentUsernameCreation.saveVerificationLink("")?.await() ?: false
+        if (!saved) log.warn("the skipped verification link was not cleared")
+        return saved
     }
 
     private suspend fun updateConfig(submission: UsernameSubmission, writeLink: Boolean = true) {
@@ -1554,7 +1555,7 @@ class RequestUserNameViewModel @Inject constructor(
                 }
             }
         }
-        if (!saving) log.warn("the verification link was not saved: no scope or a wallet wipe is running")
+        if (saving == null) log.warn("the verification link was not saved: no scope or a wallet wipe is running")
     }
 
     @Deprecated("requests cannot be canceled")

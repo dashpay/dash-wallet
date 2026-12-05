@@ -80,6 +80,7 @@ import org.bitcoinj.evolution.AssetLockTransaction
 import org.bitcoinj.script.ScriptBuilder
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -128,7 +129,7 @@ class RequestUserNameViewModelTest {
         // A readable state: the routing's strict read agrees with whatever a test stubs above.
         coEvery { cutoverStateOrUnknown() } coAnswers { (self as SdkTransparentUsernameCreation).isCutoverCommitted() }
         every { acknowledge() } just Runs
-        every { saveVerificationLink(any(), any()) } returns true
+        every { saveVerificationLink(any(), any()) } returns CompletableDeferred(true)
     }
 
     private val walletApplication = mockk<WalletApplication>(relaxed = true)
@@ -483,6 +484,19 @@ class RequestUserNameViewModelTest {
         }
         assertNull(viewModel.requestedUserNameLink.value)
         coVerify(exactly = 0) { identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, any()) }
+    }
+
+    @Test
+    fun skipVerification_reportsAClearThatWasNotSaved() = runVmTest {
+        val viewModel = viewModel()
+        every { transparentUsernameCreation.saveVerificationLink("", any()) } returns CompletableDeferred(false)
+        assertFalse(viewModel.skipVerification())
+
+        every { transparentUsernameCreation.saveVerificationLink("", any()) } returns null
+        assertFalse(viewModel.skipVerification())
+
+        every { transparentUsernameCreation.saveVerificationLink("", any()) } returns CompletableDeferred(true)
+        assertTrue(viewModel.skipVerification())
     }
 
     @Test
