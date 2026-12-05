@@ -31,6 +31,7 @@ import androidx.fragment.app.activityViewModels
 import androidx.recyclerview.widget.ConcatAdapter
 import de.schildbach.wallet.ui.CreateUsernameActivity
 import de.schildbach.wallet.ui.LockScreenActivity
+import de.schildbach.wallet.ui.dashpay.isRetryableMissingContender
 import de.schildbach.wallet.ui.dashpay.CreateIdentityService
 import de.schildbach.wallet.ui.dashpay.HistoryHeaderAdapter
 import de.schildbach.wallet.ui.dashpay.IdentityCreationStatusHolder
@@ -868,7 +869,9 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
                                 // wrapper-adoption clobber (S22): the user must re-enter
                                 // it; the claimed-invite retry arm repairs the record.
                                 errorMessage?.contains("primary username was lost") == true)
-                    if (needsNewUsername ||
+                    if (isRetryableMissingContender(errorMessage)) {
+                        retryIdentityCreation(header)
+                    } else if (needsNewUsername ||
                         // do we need this, cause the error could be due to a stale node
                         blockchainIdentityData.creationState == IdentityCreationState.REQUESTED_NAME_CHECKING &&
                         (errorMessage?.contains("invalid quorum: quorum not found") != true ||

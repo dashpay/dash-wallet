@@ -19,6 +19,7 @@ package de.schildbach.wallet.database.entity
 
 import android.content.Context
 import android.net.Uri
+import androidx.datastore.core.DataMigration
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -197,6 +198,34 @@ class BlockchainIdentityData(
     }
 }
 
+/**
+ * Drops a stored secondary that repeats the primary, left by older builds' dashj reload. An unregistered
+ * invite keeps it: see [de.schildbach.wallet.ui.dashpay.isDualPrimaryClobbered].
+ */
+internal object DuplicateSecondaryUsernameMigration : DataMigration<Preferences> {
+    override suspend fun shouldMigrate(currentData: Preferences): Boolean {
+        val primary = currentData[BlockchainIdentityConfig.USERNAME] ?: return false
+        val secondary = currentData[BlockchainIdentityConfig.USERNAME_SECONDARY] ?: return false
+        val repeated = secondary == primary ||
+            runCatching { Names.normalizeString(secondary) == Names.normalizeString(primary) }.getOrDefault(false)
+        if (!repeated) return false
+        if (currentData[BlockchainIdentityConfig.USING_INVITE] != true) return true
+        val state = IdentityCreationState.entries.firstOrNull {
+            it.name == currentData[BlockchainIdentityConfig.CREATION_STATE]
+        }
+        return state != null && state >= IdentityCreationState.USERNAME_REGISTERED
+    }
+
+    override suspend fun migrate(currentData: Preferences): Preferences =
+        currentData.toMutablePreferences().apply {
+            remove(BlockchainIdentityConfig.USERNAME_SECONDARY)
+            remove(BlockchainIdentityConfig.USERNAME_SECONDARY_REGISTRATION_STATUS)
+            remove(BlockchainIdentityConfig.PREORDER_SALT_SECONDARY)
+        }.toPreferences()
+
+    override suspend fun cleanUp() = Unit
+}
+
 /** The fields a name-only retry changes when it replaces the name or records its error. */
 data class IdentityRecordKey(
     val userId: String?,
@@ -219,7 +248,7 @@ open class BlockchainIdentityConfig @Inject constructor(
     context,
     PREFERENCES_NAME,
     walletDataProvider,
-    migrations = listOf()
+    migrations = listOf(DuplicateSecondaryUsernameMigration)
 ), RequestedNameJournal, VerifyLinkObligationStore {
     companion object {
         const val PREFERENCES_NAME = "platform-identity"
@@ -244,6 +273,7 @@ open class BlockchainIdentityConfig @Inject constructor(
 
         val REQUESTED_USERNAME_LINK = stringPreferencesKey("requested_username_link")
         val CANCELED_REQUESTED_USERNAME_LINK = booleanPreferencesKey("cancelled_requested_username_link")
+        val MISSING_CONTENDER_NAME = stringPreferencesKey("missing_contender_name")
         val USERNAME_REQUESTED = stringPreferencesKey("username_requested")
         val VOTING_PERIOD_START = longPreferencesKey("voting_period_start")
 
@@ -296,10 +326,15 @@ open class BlockchainIdentityConfig @Inject constructor(
          */
         internal fun writeNameOnlyRetryStart(prefs: MutablePreferences, request: RequestedNameContext) {
             putRequestedNames(prefs, request)
+            request.verificationLink?.let { prefs[REQUESTED_USERNAME_LINK] = it }
             prefs[IDENTITY_ID] = request.identityIdBase58
+            if (prefs[USERNAME] != request.username) prefs.remove(PREORDER_SALT)
             prefs[USERNAME] = request.username
             // a secondary only when one is requested: a registered secondary stays
-            request.secondaryUsername?.let { prefs[USERNAME_SECONDARY] = it }
+            request.secondaryUsername?.let {
+                if (prefs[USERNAME_SECONDARY] != it) prefs.remove(PREORDER_SALT_SECONDARY)
+                prefs[USERNAME_SECONDARY] = it
+            }
             prefs[RESTORING] = false
             // the lost or locked status belonged to the old name
             prefs.remove(USERNAME_REQUESTED)
@@ -430,6 +465,9 @@ open class BlockchainIdentityConfig @Inject constructor(
         }
         prefs[USING_INVITE] = blockchainIdentityData.usingInvite
         blockchainIdentityData.invite?.let { prefs[INVITE_LINK] = it.link.toString() }
+        blockchainIdentityData.preorderSalt?.let { prefs[PREORDER_SALT] = it.toHex() } ?: prefs.remove(PREORDER_SALT)
+        blockchainIdentityData.preorderSaltSecondary?.let { prefs[PREORDER_SALT_SECONDARY] = it.toHex() }
+            ?: prefs.remove(PREORDER_SALT_SECONDARY)
         blockchainIdentityData.registrationStatus?.let { prefs[IDENTITY_REGISTRATION_STATUS] = it.name }
         blockchainIdentityData.usernameStatus?.let { prefs[USERNAME_REGISTRATION_STATUS] = it.name }
         blockchainIdentityData.usernameSecondaryStatus?.let { prefs[USERNAME_SECONDARY_REGISTRATION_STATUS] = it.name }

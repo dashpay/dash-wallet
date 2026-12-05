@@ -74,6 +74,9 @@ class WelcomeToDashPayFragment : Fragment(R.layout.fragment_welcome_to_dashpay) 
         paymentViewModel.uiState.observe(viewLifecycleOwner) {
             updateView()
         }
+        requestUserNameViewModel.balanceGateInputs.observe(viewLifecycleOwner) {
+            updateView()
+        }
     }
 
     private fun onContinue() {

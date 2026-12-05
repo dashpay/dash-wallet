@@ -368,6 +368,7 @@
     <string name="cancel_approval">Cancel Approval</string>
     <string name="verify_your_identity">Verify your identity to enhance your chances of getting your requested username</string>
     <string name="if_somebody">If somebody else requests the same username as you, we will let the network decide whom to give this username</string>
+    <string name="username_skip_verification_not_saved">Your choice to skip verification could not be saved. Please try again.</string>
     <string name="the_link_will_be_visible">The link you send will be visible only to the network owners</string>
     <string name="verify_your_identity_voting">Verify your identity</string>
     <string name="copy_the_text">Copy the text</string>
