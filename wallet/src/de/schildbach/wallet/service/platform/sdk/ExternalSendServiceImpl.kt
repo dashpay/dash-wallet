@@ -412,10 +412,6 @@ internal fun logReadRetry(
 }
 
 /**
- * The user's registered identity id from the identity record ([id] and its creation [state]),
- * null when there is none yet; an unknown creation state throws (unknown, not "none").
- */
-/**
  * The Core balance a payment can spend, from [pooledDuffs] (the SDK's pooled `ALL_SPENDABLE`
  * sum, [CutoverUiDataService.sdkMaxSendable]); null unless the cutover is [committed] and the
  * pooled figure is known. Never the frozen dashj balance, and never the wallet-wide total when
@@ -441,6 +437,18 @@ internal val CORE_PAYMENT_LEAST_FEE_DUFFS: Long = sendAllFeeReserveDuffs(1)
 internal fun coreToCoreAmountCeilingDuffs(pooledDuffs: Long?): Long? =
     pooledDuffs?.let { (it - CORE_PAYMENT_LEAST_FEE_DUFFS).coerceAtLeast(0L) }
 
+/**
+ * The least amount a Core payment may pay its recipient, in duffs: the standard dust limit of
+ * a P2PKH output (546 duffs, Dash Core's `GetDustThreshold` at its default dust relay fee).
+ * Peers do not relay a transaction with a smaller output, so a Core → Core Max that would
+ * leave the recipient less than this is not offered, and not sent.
+ */
+internal const val CORE_PAYMENT_DUST_LIMIT_DUFFS: Long = 546L
+
+/**
+ * The user's registered identity id from the identity record ([id] and its creation [state]),
+ * null when there is none yet; an unknown creation state throws (unknown, not "none").
+ */
 internal fun ownRegisteredIdentity(id: String?, state: String?): String? {
     val creation = IdentityCreationState.valueOf(state ?: IdentityCreationState.NONE.name)
     return id?.takeIf { it.isNotBlank() && creation >= IdentityCreationState.IDENTITY_REGISTERED }
@@ -1387,13 +1395,14 @@ class ExternalSendServiceImpl internal constructor(
     /**
      * The Core → Core Max (gross of the fee): the pooled max sendable, null when unknown, when
      * the Max fee reserve ([ExternalSendSource.coreMaxFeeReserveDuffs]) is unknown, or when the
-     * balance is not above it (Max unavailable — the recipient would receive nothing). Throws
-     * when a read fails.
+     * balance less that reserve is below [CORE_PAYMENT_DUST_LIMIT_DUFFS] (Max unavailable — the
+     * recipient would receive nothing, or an output peers do not relay). Throws when a read
+     * fails.
      */
     private suspend fun coreToCoreMaxDuffs(): Long? {
         val pooled = source.observeCoreMaxSendableDuffs().first() ?: return null
         val reserve = source.coreMaxFeeReserveDuffs() ?: return null
-        return pooled.takeIf { it > reserve }
+        return pooled.takeIf { it - reserve >= CORE_PAYMENT_DUST_LIMIT_DUFFS }
     }
 
     /**
@@ -2006,8 +2015,8 @@ class ExternalSendServiceImpl internal constructor(
      * funds that leave make the build short, which the funnel refuses before broadcast
      * (NotSent).
      *
-     * Before that, a Max is refused with nothing spent when [coreMaxFee] is missing or does not
-     * leave a positive recipient amount (the sheet showed no recipient figure), when the SDK's
+     * Before that, a Max is refused with nothing spent when [coreMaxFee] is missing or leaves
+     * the recipient less than [CORE_PAYMENT_DUST_LIMIT_DUFFS] (the sheet allowed no Confirm), when the SDK's
      * max-sendable figure no longer equals [amount] (BALANCE_CHANGED), and while the wallet
      * holds app-locked (CrowdNode) outputs, which a payment of nearly the whole balance would
      * spend.
@@ -2022,7 +2031,7 @@ class ExternalSendServiceImpl internal constructor(
         coreMaxFee: Dash?
     ): ExternalSendResult {
         val payment = if (isMax) {
-            val fee = coreMaxFee?.takeIf { it.isPositive && it.duffs < amount.duffs }
+            val fee = coreMaxFee?.takeIf { it.isPositive && amount.duffs - it.duffs >= CORE_PAYMENT_DUST_LIMIT_DUFFS }
                 ?: return notSent(pair, NotSentReason.GENERIC, "no confirmed fee for the Max")
             val maxNow = try {
                 this.source.observeCoreMaxSendableDuffs().first()

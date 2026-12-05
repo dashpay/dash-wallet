@@ -426,7 +426,9 @@ class ExternalSendServiceImplTest {
     @Test
     fun coreMax_withoutAUsableConfirmedFee_isNotSent_withNoCall() = runBlocking {
         val source = source()
-        for (fee in listOf(null, Dash.ZERO, Dash(-1L), Dash(5_000_000L), Dash(6_000_000L))) {
+        // A fee that leaves the recipient less than the dust limit is refused like a missing one.
+        val dustyFee = Dash(5_000_000L - CORE_PAYMENT_DUST_LIMIT_DUFFS + 1)
+        for (fee in listOf(null, Dash.ZERO, Dash(-1L), dustyFee, Dash(5_000_000L), Dash(6_000_000L))) {
             assertEquals(
                 "$fee",
                 ExternalSendResult.NotSent(NotSentReason.GENERIC),
@@ -1518,7 +1520,7 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
-    fun coreToCoreMax_tinyBalance_isUnavailable_soTheRecipientAmountIsNeverZeroOrNegative() = runBlocking {
+    fun coreToCoreMax_tinyBalance_isUnavailable_soTheRecipientAmountIsNeverBelowTheDustLimit() = runBlocking {
         val source = source()
         val service = service(source)
         val reserve = sendAllFeeReserveDuffs(2)
@@ -1526,12 +1528,24 @@ class ExternalSendServiceImplTest {
         assertNull(service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
         source.coreMax = 1L
         assertNull(service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
-        // Just above the reserve: Max is the gross figure, and amount − fee stays positive.
+        // Above the reserve but leaving the recipient less than the dust limit: still no Max
+        // (peers do not relay the output).
         source.coreMax = reserve + 1
+        assertNull(service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
+        source.coreMax = reserve + CORE_PAYMENT_DUST_LIMIT_DUFFS - 1
+        assertNull(service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
+        // Exactly the dust limit above the reserve: Max is the gross figure, and the recipient
+        // receives the dust limit, which the send accepts.
+        source.coreMax = reserve + CORE_PAYMENT_DUST_LIMIT_DUFFS
         val max = requireNotNull(service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
         val fee = requireNotNull(service.estimateFee(SendBalance.CORE, balanceKindOf(core), isMax = true)).fee
-        assertEquals(Dash(reserve + 1), max)
-        assertTrue((max - fee).isPositive)
+        assertEquals(Dash(reserve + CORE_PAYMENT_DUST_LIMIT_DUFFS), max)
+        assertEquals(Dash(CORE_PAYMENT_DUST_LIMIT_DUFFS), max - fee)
+        assertEquals(
+            ExternalSendResult.Sent("txid"),
+            service.send(SendBalance.CORE, core, max, isMax = true, coreMaxFee = fee)
+        )
+        assertEquals(Dash(CORE_PAYMENT_DUST_LIMIT_DUFFS), source.lastCoreAmount)
         // Unknown pooled UTXO count: no Max and no Max fee (no safe bound); a typed amount's
         // fee is the flat reserve.
         source.pooledUtxoCount = null

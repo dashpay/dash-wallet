@@ -19,6 +19,7 @@ package de.schildbach.wallet.ui.payments.send
 
 import androidx.lifecycle.SavedStateHandle
 import de.schildbach.wallet.service.platform.sdk.Bech32m
+import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
@@ -598,8 +599,11 @@ class ExternalSendViewModelTest {
         viewModel.onMaxClick()
         viewModel.onAmountContinue()
 
-        // Confirmed while the fee (and so the recipient amount) was still loading.
-        val early = requireNotNull(viewModel.confirmedRequest())
+        // While the fee (and so the recipient amount) is loading, Confirm captures nothing; a
+        // request taken from the sheet then is refused once the fee has arrived.
+        assertFalse(requireNotNull(viewModel.uiState.value.confirm).canConfirm)
+        assertNull(viewModel.confirmedRequest())
+        val early = requireNotNull(viewModel.uiState.value.confirm).request
         assertNull(early.coreMaxFee)
         feeGate.complete(Unit)
         assertFalse(viewModel.submit(early))
@@ -678,6 +682,53 @@ class ExternalSendViewModelTest {
         assertEquals(twoDash, viewModel.uiState.value.maxSendable)
         viewModel.onMaxClick()
         assertTrue(viewModel.uiState.value.isMax)
+    }
+
+    @Test
+    fun aCoreMax_withItsFeeUnreadable_cannotBeConfirmed_andTheFeeIsReRead() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = twoDash
+        // The payable-coin count became unreadable after Max was offered: no Max fee.
+        service.fee = null
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onMaxClick()
+        viewModel.onAmountContinue()
+
+        val unknown = requireNotNull(viewModel.uiState.value.confirm)
+        assertFalse(unknown.feeLoading)
+        assertNull(unknown.recipientAmount)
+        // Confirm is disabled and captures nothing, so the user never authenticates for a send
+        // the service would refuse.
+        assertFalse(unknown.canConfirm)
+        assertNull(viewModel.confirmedRequest())
+
+        // The count recovers while the sheet is open: the fee is re-read on the poll cadence.
+        service.fee = FeeEstimate(Dash(1_000), exact = false)
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+
+        val known = requireNotNull(viewModel.uiState.value.confirm)
+        assertTrue(known.canConfirm)
+        assertEquals(twoDash - Dash(1_000), known.recipientAmount)
+        val confirmed = requireNotNull(viewModel.confirmedRequest())
+        assertEquals(Dash(1_000), confirmed.coreMaxFee)
+        assertTrue(viewModel.submit(confirmed))
+        assertEquals(Dash(1_000), service.sends.single().coreMaxFee)
+    }
+
+    @Test
+    fun aCoreMax_leavingTheRecipientLessThanTheDustLimit_cannotBeConfirmed() {
+        val request = ExternalSendRequest(SendBalance.CORE, SendDestination.Core(coreAddress), twoDash, isMax = true, WALLET_A)
+        fun sheet(fee: Long) = ExternalSendConfirm(
+            request.copy(coreMaxFee = Dash(fee)),
+            fee = FeeEstimate(Dash(fee), exact = false),
+            feeLoading = false
+        )
+        assertFalse(sheet(twoDash.duffs - CORE_PAYMENT_DUST_LIMIT_DUFFS + 1).canConfirm)
+        assertTrue(sheet(twoDash.duffs - CORE_PAYMENT_DUST_LIMIT_DUFFS).canConfirm)
+        // Not a Core → Core Max: the fee is informational, and an unknown one never blocks.
+        assertTrue(ExternalSendConfirm(request.copy(isMax = false), fee = null, feeLoading = false).canConfirm)
     }
 
     @Test

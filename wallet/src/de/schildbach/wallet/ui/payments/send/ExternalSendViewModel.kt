@@ -22,6 +22,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
@@ -167,6 +168,16 @@ data class ExternalSendConfirm(
      */
     val total: Dash?
         get() = if (feeIncluded) request.amount else recipientAmount?.let { amount -> fee?.let { amount + it.fee } }
+
+    /**
+     * Whether Confirm may capture [request]. A Core → Core Max pays exactly the recipient figure,
+     * so it needs its fee ([ExternalSendRequest.coreMaxFee]) and a recipient amount of at least
+     * [CORE_PAYMENT_DUST_LIMIT_DUFFS]: without them the send refuses it, and the user would have
+     * authenticated for nothing. Every other request can be confirmed while its fee is unknown.
+     */
+    val canConfirm: Boolean
+        get() = !feeIncluded ||
+            (request.coreMaxFee != null && (recipientAmount?.duffs ?: 0L) >= CORE_PAYMENT_DUST_LIMIT_DUFFS)
 }
 
 /**
@@ -775,18 +786,30 @@ class ExternalSendViewModel internal constructor(
         _uiState.update { it.copy(confirm = ExternalSendConfirm(request)) }
         feeJob?.cancel()
         feeJob = viewModelScope.launch {
-            val fee = service.estimateFee(request.source, balanceKindOf(request.destination), request.isMax)
-            _uiState.update { state ->
-                val confirm = state.confirm
-                if (confirm?.request == request) {
-                    // A Core → Core Max pays the recipient the amount minus exactly this fee, so
-                    // the request carries it; a Confirm captured before it arrived no longer
-                    // matches the sheet and is refused ([submit]).
-                    val confirmed = if (confirm.feeIncluded) request.copy(coreMaxFee = fee?.fee) else request
-                    state.copy(confirm = confirm.copy(request = confirmed, fee = fee, feeLoading = false))
-                } else {
-                    state
+            val feeIncluded = ExternalSendConfirm(request).feeIncluded
+            while (true) {
+                val fee = service.estimateFee(request.source, balanceKindOf(request.destination), request.isMax)
+                var showing = false
+                _uiState.update { state ->
+                    val confirm = state.confirm
+                    // Matched against the sheet's request with the fee it carries removed: an
+                    // unknown Max fee is re-read below while the same sheet is open.
+                    if (confirm != null && confirm.request.copy(coreMaxFee = null) == request) {
+                        showing = true
+                        // A Core → Core Max pays the recipient the amount minus exactly this fee,
+                        // so the request carries it; a Confirm captured before it arrived no
+                        // longer matches the sheet and is refused ([submit]).
+                        val confirmed = if (feeIncluded) request.copy(coreMaxFee = fee?.fee) else request
+                        state.copy(confirm = confirm.copy(request = confirmed, fee = fee, feeLoading = false))
+                    } else {
+                        state
+                    }
                 }
+                // A Core → Core Max cannot be confirmed without its fee ([ExternalSendConfirm.canConfirm]),
+                // and nothing else re-reads it while the sheet stays open: retry it on the balance
+                // poll cadence. Every other fee is informational.
+                if (!showing || !feeIncluded || fee != null) break
+                delay(maxRetryDelayMs)
             }
         }
     }
@@ -802,7 +825,8 @@ class ExternalSendViewModel internal constructor(
      */
     fun confirmedRequest(): ExternalSendRequest? {
         val state = _uiState.value
-        return state.confirm?.request?.takeIf { state.canContinueAmount }
+        val confirm = state.confirm ?: return null
+        return confirm.request.takeIf { state.canContinueAmount && confirm.canConfirm }
     }
 
     /**
