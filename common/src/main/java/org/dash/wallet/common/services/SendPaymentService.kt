@@ -99,6 +99,13 @@ interface SendPaymentService {
         session: WalletSession? = null
     ): String
 
+    /**
+     * Fee headroom to take off the balance when quoting the most a payment can spend, before
+     * anything is built. Default: the flat reserve ([Constants.SEND_FEE_RESERVE]). The wallet
+     * narrows it to what spending its own coins can cost.
+     */
+    suspend fun sendFeeReserve(): Dash = org.dash.wallet.common.util.Constants.SEND_FEE_RESERVE
+
     /** Fee/total estimate for sending [amount] to [address]. */
     suspend fun estimateNetworkFee(
         address: String,
