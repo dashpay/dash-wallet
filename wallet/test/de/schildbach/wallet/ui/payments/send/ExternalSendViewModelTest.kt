@@ -106,7 +106,9 @@ class ExternalSendViewModelTest {
         override suspend fun resolveIdentity(identityIdBase58: String): IdentityResolution = resolution
         /** When set, [estimateFee] suspends on it (a slow fee read). */
         var feeGate: CompletableDeferred<Unit>? = null
-        override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance): FeeEstimate? {
+        var lastFeeIsMax: Boolean? = null
+        override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance, isMax: Boolean): FeeEstimate? {
+            lastFeeIsMax = isMax
             feeGate?.await()
             return fee
         }
@@ -575,6 +577,8 @@ class ExternalSendViewModelTest {
         )
         assertEquals(service.fee, confirm.fee)
         assertFalse(confirm.feeLoading)
+        // The Max's own fee figure was asked for (every payable coin, uncapped).
+        assertEquals(true, service.lastFeeIsMax)
         // A Core Max: the fee comes out of the amount.
         assertTrue(confirm.feeIncluded)
         assertEquals(twoDash - Dash(1_000), confirm.recipientAmount)
@@ -616,6 +620,7 @@ class ExternalSendViewModelTest {
         viewModel.type("1")
         viewModel.onAmountContinue()
         assertNull(requireNotNull(viewModel.confirmedRequest()).coreMaxFee)
+        assertEquals(false, service.lastFeeIsMax)
     }
 
     @Test

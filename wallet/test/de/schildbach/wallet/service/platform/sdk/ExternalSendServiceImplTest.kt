@@ -147,6 +147,9 @@ class ExternalSendServiceImplTest {
         override suspend fun coreSendFeeReserveDuffs(): Long =
             minOf(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(pooledUtxoCount))
 
+        // SdkL1SendService.maxPaymentFeeReserveDuffs: uncapped, null when the count is unknown.
+        override suspend fun coreMaxFeeReserveDuffs(): Long? = pooledUtxoCount?.let { sendAllFeeReserveDuffs(it) }
+
         override fun coreMaxWouldSpendProtectedOutputs(): Boolean = protectedOutputs()
 
         override suspend fun sendCore(address: String, amount: Dash, session: WalletSession?): String {
@@ -1526,13 +1529,15 @@ class ExternalSendServiceImplTest {
         // Just above the reserve: Max is the gross figure, and amount − fee stays positive.
         source.coreMax = reserve + 1
         val max = requireNotNull(service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
-        val fee = requireNotNull(service.estimateFee(SendBalance.CORE, balanceKindOf(core))).fee
+        val fee = requireNotNull(service.estimateFee(SendBalance.CORE, balanceKindOf(core), isMax = true)).fee
         assertEquals(Dash(reserve + 1), max)
         assertTrue((max - fee).isPositive)
-        // Unknown pooled UTXO count: the flat reserve applies to both the fee and the Max gate.
+        // Unknown pooled UTXO count: no Max and no Max fee (no safe bound); a typed amount's
+        // fee is the flat reserve.
         source.pooledUtxoCount = null
-        source.coreMax = SEND_ALL_FEE_RESERVE_DUFFS
+        source.coreMax = 1_000_000_000L
         assertNull(service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
+        assertNull(service.estimateFee(SendBalance.CORE, balanceKindOf(core), isMax = true))
         assertEquals(
             FeeEstimate(Dash(SEND_ALL_FEE_RESERVE_DUFFS), exact = false),
             service.estimateFee(SendBalance.CORE, balanceKindOf(core))
@@ -1556,14 +1561,39 @@ class ExternalSendServiceImplTest {
         // The old sizing (every output) would have refused this Max outright.
         assertTrue(sendAllFeeReserveDuffs(5_000) > 1_000_000L)
         assertEquals(Dash(1_000_000L), service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
-        // Many payable coins: the reserve is capped at the flat reserve, so Max stays offered.
-        source.pooledUtxoCount = 5_000
-        source.coreMax = SEND_ALL_FEE_RESERVE_DUFFS + 1
+        assertEquals(
+            FeeEstimate(Dash(oneCoinReserve), exact = false),
+            service.estimateFee(SendBalance.CORE, balanceKindOf(core), isMax = true)
+        )
+    }
+
+    @Test
+    fun coreToCoreMax_manySmallPayableCoins_reservesTheirWholeFee_notTheCappedOne() = runBlocking {
+        // 100 payable coins of 0.01 DASH: a Max must spend all of them, whose fee passes the cap.
+        val source = source().apply {
+            pooledUtxoCount = 100
+            coreMax = 100L * 1_000_000L
+        }
+        val service = service(source)
+        val allCoins = sendAllFeeReserveDuffs(100)
+        assertTrue(allCoins > SEND_ALL_FEE_RESERVE_DUFFS)
+        // A typed amount's fee is the capped reserve, the classic Send screen's figure.
         assertEquals(
             FeeEstimate(Dash(SEND_ALL_FEE_RESERVE_DUFFS), exact = false),
             service.estimateFee(SendBalance.CORE, balanceKindOf(core))
         )
-        assertEquals(Dash(SEND_ALL_FEE_RESERVE_DUFFS + 1), service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
+        // The Max reserves the fee of every coin, so amount − fee funds.
+        assertEquals(FeeEstimate(Dash(allCoins), exact = false), service.estimateFee(SendBalance.CORE, balanceKindOf(core), isMax = true))
+        val max = requireNotNull(service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
+        assertEquals(Dash(100L * 1_000_000L), max)
+        assertEquals(
+            ExternalSendResult.Sent("txid"),
+            service.send(SendBalance.CORE, core, max, isMax = true, coreMaxFee = Dash(allCoins))
+        )
+        assertEquals(Dash(100L * 1_000_000L - allCoins), source.lastCoreAmount)
+        // A balance that does not cover their fee offers no Max.
+        source.coreMax = allCoins
+        assertNull(service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
     }
 
     @Test

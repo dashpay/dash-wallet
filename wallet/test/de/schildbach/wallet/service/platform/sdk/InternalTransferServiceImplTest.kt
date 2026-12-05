@@ -78,7 +78,7 @@ class InternalTransferServiceImplTest {
         override fun currentWalletIdOrNull(): String? = walletId
         override suspend fun isOwnIdentity(identityIdBase58: String): Boolean? = true
         override suspend fun resolveIdentity(identityIdBase58: String) = IdentityResolution.Found(null)
-        override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance) =
+        override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance, isMax: Boolean) =
             pairFees[source to destinationKind]
         override suspend fun maxSendable(source: SendBalance, destinationKind: SendBalance) =
             pairMax[source to destinationKind]

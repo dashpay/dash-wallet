@@ -769,7 +769,7 @@ class ExternalSendViewModel internal constructor(
         _uiState.update { it.copy(confirm = ExternalSendConfirm(request)) }
         feeJob?.cancel()
         feeJob = viewModelScope.launch {
-            val fee = service.estimateFee(request.source, balanceKindOf(request.destination))
+            val fee = service.estimateFee(request.source, balanceKindOf(request.destination), request.isMax)
             _uiState.update { state ->
                 val confirm = state.confirm
                 if (confirm?.request == request) {

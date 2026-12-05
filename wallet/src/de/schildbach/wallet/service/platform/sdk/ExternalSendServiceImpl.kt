@@ -538,6 +538,13 @@ internal interface ExternalSendSource {
     suspend fun coreSendFeeReserveDuffs(): Long
 
     /**
+     * The Core → Core Max fee reserve, in duffs: [SdkL1SendService.maxPaymentFeeReserveDuffs],
+     * the fee of spending every coin a payment can spend (CoinJoin not counted), uncapped; null
+     * when the count is unknown (Max unavailable). Throws nothing but a cancellation.
+     */
+    suspend fun coreMaxFeeReserveDuffs(): Long?
+
+    /**
      * The Core balance an asset lock can spend — the SDK's CONFIRMED balance (in a block or
      * InstantSend-locked), the figure the internal shield-from-wallet Max uses, capped at the
      * SDK's max-sendable — in duffs; null when either is unknown or the cutover is not
@@ -756,6 +763,8 @@ internal class DashSdkExternalSendSource(
         ) { committed, maxSendable -> coreMaxSendableDuffsOrNull(committed, maxSendable?.value) }
 
     override suspend fun coreSendFeeReserveDuffs(): Long = sdkL1SendService.sendFeeReserveDuffs()
+
+    override suspend fun coreMaxFeeReserveDuffs(): Long? = sdkL1SendService.maxPaymentFeeReserveDuffs()
 
     override suspend fun coreAssetLockEligibleDuffs(): Long? =
         combine(
@@ -1208,9 +1217,9 @@ class ExternalSendServiceImpl internal constructor(
         return IdentityResolution.Found(username)
     }
 
-    override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance): FeeEstimate? =
+    override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance, isMax: Boolean): FeeEstimate? =
         try {
-            withContext(ioDispatcher) { estimateFeeInner(source, destinationKind) }
+            withContext(ioDispatcher) { estimateFeeInner(source, destinationKind, isMax) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1223,8 +1232,10 @@ class ExternalSendServiceImpl internal constructor(
      *   ([ExternalSendSource.coreSendFeeReserveDuffs]: the fee of spending every coin a payment
      *   can spend, CoinJoin not counted, capped at [SEND_ALL_FEE_RESERVE_DUFFS]). A Max takes it
      *   OUT of the amount (the recipient receives `amount − reserve`, [sendCoreToCore]); any
-     *   other send pays it on top. Not exact: the engine charges the fee of the coins it
-     *   selects.
+     *   other send pays it on top. A Max ([isMax]) spends every one of those coins, so its
+     *   reserve is their whole fee, uncapped ([ExternalSendSource.coreMaxFeeReserveDuffs]);
+     *   null when their count is unknown. Not exact: the engine charges the fee of the coins
+     *   it selects.
      * - Core → Shielded: the shield pool fee ([shieldPoolFeeDuffs]), paid ON TOP of the
      *   amount ([send] locks `amount + pool fee`, the recipient receives `amount`); the L1
      *   fee of the lock is extra and unknown, so not exact.
@@ -1247,10 +1258,18 @@ class ExternalSendServiceImpl internal constructor(
      *   the recipient still receives the confirmed amount exactly. Platform/Identity →
      *   Shielded add the shielded compute fee to the metered one.)
      */
-    private suspend fun estimateFeeInner(source: SendBalance, destinationKind: SendBalance): FeeEstimate? =
+    private suspend fun estimateFeeInner(
+        source: SendBalance,
+        destinationKind: SendBalance,
+        isMax: Boolean
+    ): FeeEstimate? =
         when (source) {
             SendBalance.CORE -> when (destinationKind) {
-                SendBalance.CORE -> FeeEstimate(Dash(coreSendFeeReserveDuffs()), exact = false)
+                SendBalance.CORE -> if (isMax) {
+                    this.source.coreMaxFeeReserveDuffs()?.let { FeeEstimate(Dash(it), exact = false) }
+                } else {
+                    FeeEstimate(Dash(coreSendFeeReserveDuffs()), exact = false)
+                }
                 SendBalance.SHIELDED -> this.source.shieldedFeeCredits(ShieldedFeeKind.TRANSFER)?.let {
                     FeeEstimate(Dash(shieldPoolFeeDuffs(it)), exact = false)
                 }
@@ -1366,13 +1385,15 @@ class ExternalSendServiceImpl internal constructor(
     private suspend fun coreSendFeeReserveDuffs(): Long = source.coreSendFeeReserveDuffs()
 
     /**
-     * The Core → Core Max (gross of the fee): the pooled max sendable, null when unknown or not
-     * above the fee reserve (Max unavailable — the recipient would receive nothing). Throws
+     * The Core → Core Max (gross of the fee): the pooled max sendable, null when unknown, when
+     * the Max fee reserve ([ExternalSendSource.coreMaxFeeReserveDuffs]) is unknown, or when the
+     * balance is not above it (Max unavailable — the recipient would receive nothing). Throws
      * when a read fails.
      */
     private suspend fun coreToCoreMaxDuffs(): Long? {
         val pooled = source.observeCoreMaxSendableDuffs().first() ?: return null
-        return pooled.takeIf { it > coreSendFeeReserveDuffs() }
+        val reserve = source.coreMaxFeeReserveDuffs() ?: return null
+        return pooled.takeIf { it > reserve }
     }
 
     /**
@@ -1978,12 +1999,12 @@ class ExternalSendServiceImpl internal constructor(
      * A Max confirms the gross max sendable ([amount], [coreToCoreMaxDuffs]) and the confirm
      * sheet shows the recipient receiving `amount − fee` ([ExternalSendConfirm.recipientAmount]),
      * the fee being the reserve [estimateFee] gave it ([coreMaxFee]). Exactly that recipient
-     * figure is paid. The reserve covers spending every coin a payment can spend, up to
-     * [SEND_ALL_FEE_RESERVE_DUFFS]; the unused part comes back as change, or goes to the fee
-     * when it would be dust. A wallet of so many small coins that their fee passes that cap can
-     * leave the build short, and so can funds that leave after the checks below: the funnel
-     * refuses that before broadcast (NotSent). Funds that arrive after the checks come back as
-     * change.
+     * figure is paid. The reserve is the fee of spending every coin a payment can spend, with a
+     * change output ([ExternalSendSource.coreMaxFeeReserveDuffs]), so while the balance is
+     * unchanged the payment funds; the unused part comes back as change, or goes to the fee
+     * when it would be dust. Funds that arrive after the checks below come back as change;
+     * funds that leave make the build short, which the funnel refuses before broadcast
+     * (NotSent).
      *
      * Before that, a Max is refused with nothing spent when [coreMaxFee] is missing or does not
      * leave a positive recipient amount (the sheet showed no recipient figure), when the SDK's

@@ -1551,6 +1551,22 @@ class SdkL1SendServiceTest {
     }
 
     @Test
+    fun maxPaymentFeeReserve_isTheCostOfSpendingEveryCoin_uncapped_nullWhenUnknown() = runBlocking {
+        val source = drainReadySource(spendable = 5_000_000L)
+        val service = service(source, enabled = false, cutoverState = "CUT_OVER")
+        source.onPooledUtxoCount = { 1 }
+        assertEquals(22_600L, service.maxPaymentFeeReserveDuffs())
+        // Many small coins: the whole fee, above the flat reserve a fixed payment is capped at.
+        source.onPooledUtxoCount = { 500 }
+        assertEquals((10L + 500L * 148L + 68L) * 100L, service.maxPaymentFeeReserveDuffs())
+        // Count unavailable, or its read throws: no figure (no safe bound), never a failure.
+        source.onPooledUtxoCount = { null }
+        assertEquals(null, service.maxPaymentFeeReserveDuffs())
+        source.onPooledUtxoCount = { throw IllegalStateException("room unavailable") }
+        assertEquals(null, service.maxPaymentFeeReserveDuffs())
+    }
+
+    @Test
     fun sendAllFeePreview_estimatesTheDrainsFee_andRefusesOnlyWhatNoCoinCanDeliver() = runBlocking {
         val source = drainReadySource(spendable = 5_000_000L)
         val service = service(source, enabled = false, cutoverState = "CUT_OVER")
