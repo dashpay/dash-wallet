@@ -1885,7 +1885,10 @@ class TxDisplayCacheService @Inject constructor(
     private suspend fun reflagLegacyDashjRows(wallet: org.bitcoinj.wallet.Wallet) {
         if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return
         val specialByTxId = HashMap<String, Int>()
-        for (tx in wallet.getTransactions(false)) {
+        // Dead (double-spent / conflicted) transactions included: the cache is built from
+        // the same set (wrapAllTransactions reads getTransactions(true)) and keeps their
+        // rows as error rows, so they need their category too.
+        for (tx in wallet.getTransactions(true)) {
             val category = dashjSpecialCategory(listOf(tx))
             if (category != 0) specialByTxId[tx.txId.toString()] = category
         }

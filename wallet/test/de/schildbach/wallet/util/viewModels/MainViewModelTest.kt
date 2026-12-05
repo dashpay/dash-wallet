@@ -789,6 +789,13 @@ class MainViewModelTest {
 
         viewModel.selectOnlyTxFilter(TxFilterCategory.REWARDS)
         io.mockk.verify { txDisplayCacheService.setFilter(TxDisplayCacheEntry.FLAG_REWARDS) }
+        // A gated category is never named to analytics: it would reveal the history.
+        io.mockk.verify {
+            analyticsService.logEvent(
+                org.dash.wallet.common.services.analytics.AnalyticsConstants.Home.TRANSACTION_FILTER,
+                mapOf(org.dash.wallet.common.services.analytics.AnalyticsConstants.Parameter.VALUE to "multiple")
+            )
+        }
 
         // The last checked box stays checked: no change, no new mask.
         viewModel.toggleTxFilter(TxFilterCategory.REWARDS)

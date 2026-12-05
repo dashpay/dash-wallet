@@ -404,7 +404,7 @@ class MainViewModel @Inject constructor(
                 delay(readRetryDelayMs(attempt))
                 true
             }
-            .onEach { gates -> updateTxFilter { it.copy(gates = gates) } }
+            .onEach { gates -> updateTxFilter { it.withGates(gates) } }
             .launchIn(viewModelScope)
         log.info("STARTUP MainViewModel init at {}", System.currentTimeMillis())
 
@@ -684,8 +684,10 @@ class MainViewModel @Inject constructor(
             single == TxFilterCategory.SENT -> "sent_transactions"
             single == TxFilterCategory.RECEIVED -> "received_transactions"
             single == TxFilterCategory.GIFT_CARD -> "gift_cards"
-            single == TxFilterCategory.REWARDS -> "rewards"
-            single == TxFilterCategory.MASTERNODE -> "masternode"
+            // Rewards and Masternode are offered only to a wallet whose history holds such
+            // a row, so naming them would tell analytics a fact about the history. They log
+            // "multiple", a value every wallet also produces (several ungated categories).
+            single == TxFilterCategory.REWARDS || single == TxFilterCategory.MASTERNODE -> "multiple"
             single == TxFilterCategory.SHIELDED_SENT -> "shielded_sent"
             single == TxFilterCategory.SHIELDED_RECEIVED -> "shielded_received"
             else -> "multiple"

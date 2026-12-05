@@ -121,4 +121,28 @@ class TxFilterUiStateTest {
         assertTrue(flags.none { it == TxDisplayCacheEntry.FLAG_COINJOIN })
         assertEquals(8, TxDisplayCacheEntry.FLAG_COINJOIN)
     }
+
+    @Test
+    fun gateClosingOnTheOnlySelectedCategory_fallsBackToAll() {
+        val onlyRewards = TxFilterUiState(gates = TxFilterGates(hasRewards = true)).withOnly(TxFilterCategory.REWARDS)
+        val after = onlyRewards.withGates(TxFilterGates(hasRewards = false))
+        assertTrue(after.allSelected)
+        assertEquals(TxFilterCategory.ALL, after.selected)
+        assertEquals(0, after.queryMask)
+        assertEquals(TxFilterGates(), after.gates)
+    }
+
+    @Test
+    fun gateClosing_keepsTheSelectionWhileAnOfferedCategoryRemains() {
+        val rewardsAndSent = TxFilterUiState(gates = TxFilterGates(hasRewards = true))
+            .withOnly(TxFilterCategory.REWARDS)
+            .withToggled(TxFilterCategory.SENT)
+        val after = rewardsAndSent.withGates(TxFilterGates(hasRewards = false))
+        assertEquals(setOf(TxFilterCategory.REWARDS, TxFilterCategory.SENT), after.selected)
+        assertEquals(listOf(TxFilterCategory.SENT), after.selectedOffered)
+        assertFalse(after.allSelected)
+        // A gate opening keeps the selection as it is.
+        val opened = TxFilterUiState().withOnly(TxFilterCategory.SENT).withGates(TxFilterGates(hasMasternode = true))
+        assertEquals(setOf(TxFilterCategory.SENT), opened.selected)
+    }
 }

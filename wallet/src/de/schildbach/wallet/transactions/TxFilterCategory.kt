@@ -90,6 +90,17 @@ data class TxFilterUiState(
     val queryMask: Int
         get() = if (allSelected) 0 else selected.fold(0) { mask, category -> mask or category.flag }
 
+    /**
+     * New [gates] from the history. The selection is kept while at least one OFFERED
+     * category is still in it; when the gate change hid every selected category (e.g.
+     * "Only Rewards", then the Rewards gate closed), it falls back to All, so no state
+     * shows nothing with no box checked.
+     */
+    fun withGates(gates: TxFilterGates): TxFilterUiState {
+        val updated = copy(gates = gates)
+        return if (updated.offered.any { it in selected }) updated else updated.withAll()
+    }
+
     /** "All": every category selected, the gated ones too, so a gate opening later keeps it "All". */
     fun withAll(): TxFilterUiState = copy(selected = TxFilterCategory.ALL)
 
