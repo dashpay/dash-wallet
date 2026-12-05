@@ -102,7 +102,21 @@ data class TxDisplayCacheEntry(
      * only ever replaces [SOURCE_SHIELDED] rows. Added in schema version 23.
      */
     @ColumnInfo(defaultValue = "0")
-    val source: Int = SOURCE_L1
+    val source: Int = SOURCE_L1,
+    /**
+     * Route/context text shown in a pill next to the row's time — e.g. "Platform →
+     * Shielded", a shielded memo, or a shortened recipient address — or null for none.
+     * Resolved text, never a resource id. Added in schema version 24.
+     */
+    @ColumnInfo(defaultValue = "NULL")
+    val routeLabel: String? = null,
+    /**
+     * True for a move between the wallet's own balances (an internal transfer): the
+     * amount renders WITHOUT a +/− sign. Display only — [valueSatoshis] keeps its sign
+     * (and every consumer of it its meaning). Added in schema version 24.
+     */
+    @ColumnInfo(defaultValue = "0")
+    val signless: Boolean = false
 ) {
     companion object {
         // ── Row source constants (stable, persisted) ─────────────────────────────────
@@ -192,7 +206,9 @@ data class TxDisplayCacheEntry(
                 contactAvatarUrl       = row.contact?.avatarUrl,
                 contactUserId          = row.contact?.userId,
                 filterFlags            = filterFlags,
-                customIconId           = customIconId
+                customIconId           = customIconId,
+                routeLabel             = row.routeLabel,
+                signless               = row.signless
             )
         }
     }
@@ -264,7 +280,9 @@ data class TxDisplayCacheEntry(
             statusText        = statusText.ifEmpty { null },
             swapStatus        = swapStatus?.let { name ->
                 SwapOrderStatus.entries.firstOrNull { it.name == name }
-            }
+            },
+            routeLabel        = routeLabel?.ifEmpty { null },
+            signless          = signless
         )
     }
 }

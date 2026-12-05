@@ -398,6 +398,20 @@ class AssetLockKindResolver @Inject constructor(
     }
 
     /**
+     * The `asset_locks.statusRaw` of the lock [txDisplayHex] (DISPLAY-order hex)
+     * funds — the max over its outpoints — or null when the SDK holds no lock row
+     * for it (or the id is malformed). THROWS when the SDK database is not up yet
+     * or the read fails: an unreadable status is never "no lock". Off the main
+     * thread (a Room suspend read).
+     */
+    suspend fun lockStatusFor(txDisplayHex: String): Int? {
+        val hex = txDisplayHex.lowercase()
+        if (hex.length != 64 || !hex.all { it.isDigit() || it in 'a'..'f' }) return null
+        val db = sdkService.databaseOrNull() ?: throw IllegalStateException("SDK database not available")
+        return db.assetLockDao().maxStatusForTxid(hex)
+    }
+
+    /**
      * The asset-lock role implied by the accounts this asset lock's credit
      * outputs pay ([assetLockKindForCreditAccountTypes]), or null. Credit
      * outputs live in the special-tx payload, not the normal outputs, so they

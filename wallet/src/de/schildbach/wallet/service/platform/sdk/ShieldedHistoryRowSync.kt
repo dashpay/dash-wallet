@@ -45,6 +45,7 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.util.Constants
+import org.bitcoinj.core.NetworkParameters
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -106,7 +107,9 @@ class ShieldedHistoryRowSync internal constructor(
     /** The current rate of the selected currency, or null when none is loaded. May throw. */
     private val readCurrentRate: suspend () -> TxStoredRate? = { null },
     /** Whether a current rate of the selected currency is loaded; a re-plan trigger only. */
-    private val rateAvailability: Flow<Boolean> = flowOf(false)
+    private val rateAvailability: Flow<Boolean> = flowOf(false),
+    /** The network the counterparty addresses are encoded for (route pills). */
+    private val networkParameters: NetworkParameters = de.schildbach.wallet.Constants.NETWORK_PARAMETERS
 ) {
     @Inject
     constructor(
@@ -252,6 +255,8 @@ class ShieldedHistoryRowSync internal constructor(
      * restored own-shield duplicates dropped ([ownShieldReceivedDuplicates])
      * and the undated entries ordered by chain position ([minNotePositionOf]).
      * Returns true when the rows were written (false when nothing changed).
+     * The status of each row ("Pending" / "Failed" / …) comes from its entry, so a
+     * status change re-plans through the activity emission it causes.
      * A failed ownership, lock or note read ([ShieldedStoreReadException]) or a failed write
      * THROWS before anything is written (the replace is one transaction), so
      * the existing rows stay and [collectLoop] retries the pass.
@@ -288,12 +293,21 @@ class ShieldedHistoryRowSync internal constructor(
         } else {
             emptyMap()
         }
+        // Principal evidence for entries the SDK recorded no amount for (a restored
+        // send, say): the values of the notes they link.
+        val noteValues = if (snapshot.entries.any { it.amountCredits <= 0 }) {
+            shieldedBalanceService.noteValuesByCmx(snapshot.walletIdHex)
+        } else {
+            ShieldedNoteValues.EMPTY
+        }
         val plan = planShieldedHistoryRows(
             snapshot.entries,
             { ownership[shieldedHistoryRowId(it.accountIndex, it.id)] ?: CounterpartyOwnership.UNKNOWN },
             resolveString,
             ownShieldDuplicates,
-            { entry -> if (entry.timestampMs <= 0) minNotePositionOf(entry, positionsByCmx) else null }
+            { entry -> if (entry.timestampMs <= 0) minNotePositionOf(entry, positionsByCmx) else null },
+            { entry -> counterpartyDisplayAddress(entry, networkParameters) },
+            noteValues
         )
         if (plan.skipped.isNotEmpty()) {
             // Counts only — never ids, amounts or memos.

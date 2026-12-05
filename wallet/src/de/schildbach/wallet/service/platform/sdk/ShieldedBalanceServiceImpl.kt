@@ -131,16 +131,17 @@ internal fun decodeShieldedMemo(memo: ByteArray): String? {
 
 /**
  * Map one SDK `shielded_activities` row to the app-side entry, or null
- * when the row should not be surfaced: failed entries (status 2) and
- * unrecognized direction tags (defensive — a future SDK direction must
- * not silently render as IN/OUT).
+ * when the row should not be surfaced: status and direction tags this app
+ * does not know (defensive — a future SDK tag must not silently render as a
+ * known one). Failed entries (status 2) are surfaced as
+ * [ShieldedActivityStatus.FAILED].
  */
 internal fun toShieldedActivityEntry(entity: ShieldedActivityEntity): ShieldedActivityEntry? {
     val status = when (entity.status) {
         0 -> ShieldedActivityStatus.PENDING
         1 -> ShieldedActivityStatus.CONFIRMED
+        2 -> ShieldedActivityStatus.FAILED
         3 -> ShieldedActivityStatus.UNKNOWN
-        // 2 = Failed, and any status tag this app does not know.
         else -> return null
     }
     val direction = when (entity.direction) {
@@ -163,7 +164,8 @@ internal fun toShieldedActivityEntry(entity: ShieldedActivityEntity): ShieldedAc
         status = status,
         counterparty = entity.counterparty.copyOf(),
         identityId = entity.identityId.copyOf(),
-        noteCmxs = entity.noteCmxs.copyOf()
+        noteCmxs = entity.noteCmxs.copyOf(),
+        blockHeight = entity.blockHeight.takeIf { entity.hasBlockHeight && it >= 0 }
     )
 }
 
@@ -2495,6 +2497,22 @@ class ShieldedBalanceServiceImpl internal constructor(
             withContext(Dispatchers.IO) {
                 source.observeAllNotes(walletId).first()
                     .associate { note -> note.cmx.joinToString("") { "%02x".format(it) } to note.position }
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw ShieldedStoreReadException(t)
+        }
+    }
+
+    override suspend fun noteValuesByCmx(walletIdHex: String): ShieldedNoteValues {
+        val walletId = walletIdFromHex(walletIdHex) ?: return ShieldedNoteValues.EMPTY
+        return try {
+            withContext(Dispatchers.IO) {
+                val own = source.observeAllNotes(walletId).first()
+                    .associate { note -> wireHexOf(note.cmx) to note.value }
+                val outgoing = source.observeOutgoingNotes(walletId).first()
+                    .associate { note -> wireHexOf(note.cmx) to note.value }
+                ShieldedNoteValues(own, outgoing)
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
