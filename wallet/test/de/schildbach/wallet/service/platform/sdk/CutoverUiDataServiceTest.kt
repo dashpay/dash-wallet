@@ -282,7 +282,8 @@ class CutoverUiDataServiceTest {
             AssetLockKind.TOPUP to R.string.dashpay_topup_fee,
             AssetLockKind.INVITE to R.string.transaction_row_invitation,
             AssetLockKind.PLATFORM to R.string.transaction_row_platform,
-            AssetLockKind.SHIELD_EXTERNAL to R.string.transaction_row_shielded
+            AssetLockKind.SHIELD_EXTERNAL to R.string.transaction_row_status_sending,
+            AssetLockKind.SHIELD_UNDECIDED to R.string.transaction_row_shielded_transfer
         )
         for ((kind, title) in expected) {
             val plan = planL1TxRow(outgoingAssetLock(), kind)
@@ -353,25 +354,66 @@ class CutoverUiDataServiceTest {
 
     @Test
     fun externalShieldSend_isASendNotAPoolTransfer() {
-        // A Core → third-party Shielded External Send: a payment, so the sent arrow,
-        // titled "Shielded" like the own shield; the own shield keeps the transfer look.
+        // A Core → third-party Shielded External Send: a payment, so the sent arrow; the
+        // own shield keeps the transfer look. So does an undecided owner.
+        assertTrue(AssetLockKind.SHIELD_UNDECIDED.appliesToOutgoing)
+        assertFalse(AssetLockKind.SHIELD_UNDECIDED.isPoolTransfer)
         assertTrue(AssetLockKind.SHIELD_EXTERNAL.appliesToOutgoing)
         assertFalse(AssetLockKind.SHIELD_EXTERNAL.isPoolTransfer)
         assertTrue(AssetLockKind.SHIELD.isPoolTransfer)
         assertEquals(R.string.transaction_row_shielded, assetLockTitleRes(AssetLockKind.SHIELD_EXTERNAL))
     }
 
+    /**
+     * Field case: an External Send Core → someone else's Shielded address showed
+     * "Internal Transfer · Transparent → Shielded" (signless). dashwallet-ios: "Sending"
+     * until Platform consumed the lock, "Sent" after, the shortened recipient as the pill,
+     * signed, the sent arrow.
+     */
     @Test
-    fun rowPlan_internalExternalShieldLock_isASendTitledShielded() {
-        val plan = planL1TxRow(record(net = -300_000, context = 1, direction = 2), AssetLockKind.SHIELD_EXTERNAL)
-        assertEquals(R.string.transaction_row_shielded, plan.titleRes)
-        assertEquals(TxDisplayCacheEntry.ICON_SENT, plan.iconType)
-        assertEquals(TxDisplayCacheEntry.BG_SENT, plan.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_SENT, plan.filterFlags)
-        assertFalse(plan.isIncoming)
-        // The own-pool shield in the same shape keeps the double-arrows transfer icon.
-        val own = planL1TxRow(record(net = -300_000, context = 1, direction = 2), AssetLockKind.SHIELD)
+    fun rowPlan_internalExternalShieldLock_isASendingThenSentPayment() {
+        val r = record(net = -300_000, context = 1, direction = 2)
+        val address = "tdash1" + "q".repeat(70) + "xyz123"
+        val pending = planL1TxRow(
+            r, AssetLockKind.SHIELD_EXTERNAL, lockPending = true, lockStatusRaw = 2, shieldRecipientAddress = address
+        )
+        assertEquals(R.string.transaction_row_status_sending, pending.titleRes)
+        assertEquals("the title says it: no extra Pending", -1, pending.statusRes)
+        assertEquals("tdash1…xyz123", pending.routeLabelText)
+        assertFalse(pending.signless)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, pending.iconType)
+        assertEquals(TxDisplayCacheEntry.BG_SENT, pending.iconBgType)
+        assertEquals(TxDisplayCacheEntry.FLAG_SENT, pending.filterFlags)
+        assertFalse(pending.isIncoming)
+
+        val sent = planL1TxRow(r, AssetLockKind.SHIELD_EXTERNAL, lockStatusRaw = 4, shieldRecipientAddress = address)
+        assertEquals(R.string.transaction_row_status_sent, sent.titleRes)
+        assertEquals("tdash1…xyz123", sent.routeLabelText)
+        assertFalse(sent.signless)
+
+        // The own-pool shield in the same shape keeps the transfer look and its route.
+        val own = planL1TxRow(r, AssetLockKind.SHIELD, lockStatusRaw = 4, shieldRecipientAddress = address)
+        assertEquals(R.string.transaction_row_internal_transfer, own.titleRes)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, own.iconType)
+        assertTrue(own.signless)
+        assertNull("the own shield never shows a recipient", own.routeLabelText)
+        assertEquals(R.string.transaction_route_transparent_to_shielded, own.routeLabelRes)
+    }
+
+    @Test
+    fun rowPlan_undecidedShieldLock_isShieldedTransfer_signed() {
+        val r = record(net = -300_000, context = 1, direction = 2)
+        val plan = planL1TxRow(
+            r, AssetLockKind.SHIELD_UNDECIDED, lockStatusRaw = 4, shieldRecipientAddress = "tdash1abcdefghijklmnop"
+        )
+        assertEquals(R.string.transaction_row_shielded_transfer, plan.titleRes)
+        assertEquals("tdash1…klmnop", plan.routeLabelText)
+        assertFalse(plan.signless)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, plan.iconType)
+        // No recorded recipient: the "Shielded" pill.
+        val bare = planL1TxRow(r, AssetLockKind.SHIELD_UNDECIDED)
+        assertNull(bare.routeLabelText)
+        assertEquals(R.string.transaction_route_shielded, bare.routeLabelRes)
     }
 
     @Test
@@ -379,18 +421,58 @@ class CutoverUiDataServiceTest {
         val r = outgoingAssetLock(firstByte = 0x54)
         val existing = cacheEntry(
             rowId = r.txidHex,
-            title = resolve(R.string.transaction_row_status_sent_internally)
-        )
+            title = resolve(R.string.transaction_row_internal_transfer)
+        ).copy(routeLabel = resolve(R.string.transaction_route_transparent_to_shielded), signless = true)
+        val address = "tdash1" + "q".repeat(70) + "xyz123"
         val plan = planL1DisplaySync(
             listOf(r), mapOf(existing.rowId to existing), emptySet(), resolve, now,
-            kindByTxid = mapOf(r.txidHex to AssetLockKind.SHIELD_EXTERNAL)
+            kindByTxid = mapOf(r.txidHex to AssetLockKind.SHIELD_EXTERNAL),
+            lockStatusByTxid = mapOf(r.txidHex to 4),
+            shieldRecipientByTxid = mapOf(r.txidHex to address)
         )
         val row = plan.updates.single()
-        assertEquals(resolve(R.string.transaction_row_shielded), row.title)
+        assertEquals(resolve(R.string.transaction_row_status_sent), row.title)
+        assertEquals("tdash1…xyz123", row.routeLabel)
+        assertFalse(row.signless)
         assertEquals(-3_000_000L, row.valueSatoshis)
         assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
         assertTrue(plan.notifyIncoming.isEmpty())
+    }
+
+    @Test
+    fun syncPlan_externalShieldInsert_isBornSending_withTheRecipientPill() {
+        val r = record(firstByte = 0x55, net = -300_000, context = 1, direction = 2)
+        val address = "tdash1" + "q".repeat(70) + "xyz123"
+        val plan = planL1DisplaySync(
+            listOf(r), emptyMap(), emptySet(), resolve, now,
+            kindByTxid = mapOf(r.txidHex to AssetLockKind.SHIELD_EXTERNAL),
+            lockStatusByTxid = mapOf(r.txidHex to 1),
+            shieldRecipientByTxid = mapOf(r.txidHex to address)
+        )
+        val row = plan.inserts.single()
+        assertEquals(resolve(R.string.transaction_row_status_sending), row.title)
+        assertEquals("tdash1…xyz123", row.routeLabel)
+        assertFalse(row.signless)
+        assertEquals("", row.statusText)
+    }
+
+    @Test
+    fun syncPlan_externalShield_unreadStatusAndRecipient_keepTheRowsTitleAndPill() {
+        // A pass whose lock-status and recipient reads failed must not demote "Sent" to
+        // "Sending" or drop the recipient pill.
+        val r = outgoingAssetLock(firstByte = 0x56)
+        val existing = cacheEntry(
+            rowId = r.txidHex,
+            title = resolve(R.string.transaction_row_status_sent)
+        ).copy(routeLabel = "tdash1…xyz123", iconType = TxDisplayCacheEntry.ICON_SENT, filterFlags = TxDisplayCacheEntry.FLAG_SENT)
+        val plan = planL1DisplaySync(
+            listOf(r), mapOf(existing.rowId to existing), emptySet(), resolve, now,
+            kindByTxid = mapOf(r.txidHex to AssetLockKind.SHIELD_EXTERNAL)
+        )
+        val row = plan.updates.singleOrNull() ?: existing
+        assertEquals(resolve(R.string.transaction_row_status_sent), row.title)
+        assertEquals("tdash1…xyz123", row.routeLabel)
     }
 
     @Test
@@ -1348,7 +1430,7 @@ class CutoverUiDataServiceTest {
     fun rowPlan_pendingLock_marksEveryFundingKindButNotTheUnlocks() {
         for (kind in listOf(
             AssetLockKind.UPGRADE, AssetLockKind.TOPUP, AssetLockKind.INVITE,
-            AssetLockKind.PLATFORM, AssetLockKind.SHIELD, AssetLockKind.SHIELD_EXTERNAL
+            AssetLockKind.PLATFORM, AssetLockKind.SHIELD, AssetLockKind.SHIELD_UNDECIDED
         )) {
             assertEquals(
                 "$kind internal",
@@ -1366,6 +1448,11 @@ class CutoverUiDataServiceTest {
         assertEquals(
             -1,
             planL1TxRow(record(net = 300_000, context = 3, direction = 0), AssetLockKind.UNSHIELD, lockPending = true).statusRes
+        )
+        // A Core → Shielded payment to someone else says it in its "Sending" title instead.
+        assertEquals(
+            -1,
+            planL1TxRow(outgoingAssetLock(), AssetLockKind.SHIELD_EXTERNAL, lockPending = true, lockStatusRaw = 2).statusRes
         )
     }
 
@@ -1440,6 +1527,86 @@ class CutoverUiDataServiceTest {
         source.lockStatusChanges.emit(setOf(displayHex(9)))
         runCurrent()
         assertEquals("", stored[displayHex(9)]?.statusText)
+    }
+
+    /** A store-backed display DAO and an empty group DAO for the service-level shield tests. */
+    private fun storedDaos(stored: HashMap<String, TxDisplayCacheEntry>): Pair<TxDisplayCacheDao, TxGroupCacheDao> {
+        val displayDao = mockk<TxDisplayCacheDao>(relaxed = true)
+        coEvery { displayDao.getEntriesByIds(any()) } coAnswers {
+            firstArg<List<String>>().mapNotNull { stored[it] }
+        }
+        coEvery { displayDao.insertAll(any()) } coAnswers {
+            firstArg<List<TxDisplayCacheEntry>>().forEach { stored[it.rowId] = it }
+        }
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        return displayDao to groupDao
+    }
+
+    @Test
+    fun postCutover_externalShieldSend_isBornSendingWithItsRecipient_thenSent() = runTest {
+        val lockTx = record(firstByte = 0x61, net = -500_000, context = 3, direction = 2)
+        val source = FakeSource(records = MutableStateFlow(listOf(lockTx)))
+        val stored = HashMap<String, TxDisplayCacheEntry>()
+        val (displayDao, groupDao) = storedDaos(stored)
+        var lockStatus: Int? = 2
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao,
+            assetLockKind = { AssetLockKind.SHIELD_EXTERNAL },
+            assetLockStatus = { lockStatus },
+            shieldRecipient = { "tdash1" + "q".repeat(70) + "xyz123" }
+        )
+        service.start()
+        runCurrent()
+        val row = stored.getValue(displayHex(0x61))
+        assertEquals(resolve(R.string.transaction_row_status_sending), row.title)
+        assertEquals("tdash1…xyz123", row.routeLabel)
+        assertFalse(row.signless)
+
+        lockStatus = 4
+        source.lockStatusChanges.emit(setOf(displayHex(0x61)))
+        runCurrent()
+        assertEquals(resolve(R.string.transaction_row_status_sent), stored.getValue(displayHex(0x61)).title)
+    }
+
+    @Test
+    fun postCutover_undecidedKind_keepsTheExistingRow_neverInternalTransfer() = runTest {
+        // A failed record/lock read on a later pass: the "Sent" shield-send row keeps its
+        // title, pill and sign — the INTERNAL record must not reshape it to "Internal".
+        val lockTx = record(firstByte = 0x62, net = -500_000, context = 3, direction = 2)
+        val source = FakeSource(records = MutableStateFlow(listOf(lockTx)))
+        val existing = cacheEntry(displayHex(0x62), resolve(R.string.transaction_row_status_sent))
+            .copy(routeLabel = "tdash1…xyz123")
+        val stored = hashMapOf(existing.rowId to existing)
+        val (displayDao, groupDao) = storedDaos(stored)
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao,
+            assetLockKind = { throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED) }
+        )
+        service.start()
+        runCurrent()
+        assertEquals(existing, stored.getValue(displayHex(0x62)))
+    }
+
+    @Test
+    fun postCutover_undecidedKind_ofANewRow_isBornShieldedTransfer() = runTest {
+        val lockTx = record(firstByte = 0x63, net = -500_000, context = 3, direction = 2)
+        val source = FakeSource(records = MutableStateFlow(listOf(lockTx)))
+        val stored = HashMap<String, TxDisplayCacheEntry>()
+        val (displayDao, groupDao) = storedDaos(stored)
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao,
+            assetLockKind = { throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED) }
+        )
+        service.start()
+        runCurrent()
+        val row = stored.getValue(displayHex(0x63))
+        assertEquals(resolve(R.string.transaction_row_shielded_transfer), row.title)
+        assertFalse(row.signless)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
     }
 
     // ── The SDK-definitive re-stamp of PLAIN (non-contact) rows ───────
@@ -2009,7 +2176,8 @@ class CutoverUiDataServiceTest {
         /** Whether the app is on screen; the reconcile ticker walks only while true. */
         appInForeground: kotlinx.coroutines.flow.StateFlow<Boolean> = MutableStateFlow(true),
         assetLockKind: suspend (String) -> AssetLockKind? = { null },
-        assetLockStatus: (suspend (String) -> Int?)? = null
+        assetLockStatus: (suspend (String) -> Int?)? = null,
+        shieldRecipient: (suspend (String) -> String?)? = null
     ) = CutoverUiDataService(
         source = source,
         dashPayConfig = dashPayConfig,
@@ -2042,7 +2210,8 @@ class CutoverUiDataServiceTest {
         appInForeground = appInForeground,
         receiveRefreshDispatcher = receiveRefreshDispatcher,
         resolveAssetLockKind = assetLockKind,
-        resolveAssetLockStatus = assetLockStatus
+        resolveAssetLockStatus = assetLockStatus,
+        resolveShieldRecipient = shieldRecipient
     )
 
     @Test
