@@ -50,7 +50,6 @@ import de.schildbach.wallet.service.platform.sdk.CoinJoinFundsMigrationService
 import de.schildbach.wallet.service.platform.sdk.MIXED_FUNDS_PROMPT_HARD_SUPPRESSED
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
-import de.schildbach.wallet.service.platform.sdk.shieldedReadRetryDelayMs
 import de.schildbach.wallet.service.L1SyncStatusService
 import de.schildbach.wallet.service.L1SyncUiStatus
 import de.schildbach.wallet.transactions.TxFilterType
@@ -103,6 +102,7 @@ import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.services.analytics.AnalyticsTimer
 import org.dash.wallet.common.transactions.TransactionWrapper
+import org.dash.wallet.common.util.readRetryDelayMs
 import org.dash.wallet.integrations.maya.api.DispatchingSwapProvider
 import org.dash.wallet.integrations.maya.utils.SwapBackend
 import org.slf4j.LoggerFactory
@@ -254,7 +254,7 @@ class MainViewModel @Inject constructor(
         .retryWhen { e, attempt ->
             log.warn("hideBalance read failed (attempt {})", attempt, e)
             emit(true)
-            delay(shieldedReadRetryDelayMs(attempt))
+            delay(readRetryDelayMs(attempt))
             true
         }
         .stateIn(
@@ -262,6 +262,21 @@ class MainViewModel @Inject constructor(
             started = SharingStarted.Eagerly,
             initialValue = true
         )
+    /**
+     * The Settings "Advanced mode" switch, which picks the payments screen (see
+     * [de.schildbach.wallet.ui.payments.paymentsRoute]). Held here so a tap on the
+     * bottom-nav payments item or a Home shortcut reads it without touching disk.
+     * False (basic mode) until the first read lands and while a read is failing:
+     * observeAdvancedMode() emits false on an error and keeps retrying, so this
+     * Eagerly-collected flow never completes.
+     */
+    val advancedMode: StateFlow<Boolean> = walletUIConfig.observeAdvancedMode()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = false
+        )
+
     private val _remindMetadata = MutableStateFlow(false)
     val remindMetadata = _remindMetadata.asStateFlow()
     val showTapToHideHint = walletUIConfig.observe(WalletUIConfig.SHOW_TAP_TO_HIDE_HINT).asLiveData()
@@ -1021,7 +1036,7 @@ internal fun homeShieldedBalanceFlow(
     status: () -> Flow<ShieldedSyncStatus>,
     maybeStale: () -> Flow<Boolean>,
     onError: (Throwable, Long) -> Unit,
-    retryDelayMs: (Long) -> Long = ::shieldedReadRetryDelayMs
+    retryDelayMs: (Long) -> Long = ::readRetryDelayMs
 ): Flow<Dash?> = enabledFlag
     .distinctUntilChanged()
     .flatMapLatest { enabled ->
