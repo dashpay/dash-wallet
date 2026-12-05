@@ -118,10 +118,13 @@ class SendCoinsViewModelStaleDryRunTest {
         /** The real engine-mode service, when a test drives its persisted state. */
         modeService: SdkL1SendService? = null,
         /** The fixed-payment reserve; by default one input and two outputs at the send fee rate. */
-        feeReserve: Coin = Coin.valueOf(22_600)
+        feeReserve: Coin = Coin.valueOf(22_600),
+        /** The engine's Max; by default unknown, so the least-fee check stands in for it. */
+        maxSendable: Coin? = null
     ): SendCoinsTaskRunner {
         val runner = mockk<SendCoinsTaskRunner>(relaxed = true)
         coEvery { runner.sdkSendFeeReserve() } returns feeReserve
+        coEvery { runner.sdkMaxSendable() } returns maxSendable
         coEvery { runner.sdkSendAllFee(any()) } returns Coin.valueOf(19_200)
         if (modeService != null) {
             coEvery { runner.isCutoverCommitted() } coAnswers { modeService.cutoverCommitted() }
@@ -353,6 +356,78 @@ class SendCoinsViewModelStaleDryRunTest {
 
         assertTrue(viewModel.isInsufficientFunds)
         assertEquals(false, viewModel.dryRunSuccessful.value)
+    }
+
+    @Test
+    fun aPaymentUpToTheEngineMax_isAccepted_evenBelowTheLeastFee() {
+        // The engine says 15,000 duffs short of the balance is payable (one coin, one output,
+        // no change): the least-fee estimate of a two-output payment would refuse it.
+        val viewModel = buildViewModel(
+            runner(Sends(), DryRunGate(), cutover = true, maxSendable = balance.subtract(Coin.valueOf(15_000))),
+            MutableStateFlow(balance)
+        )
+        open(viewModel, payee1, balance.subtract(Coin.valueOf(15_000)))
+
+        assertFalse(viewModel.isInsufficientFunds)
+        assertEquals(true, viewModel.dryRunSuccessful.value)
+    }
+
+    @Test
+    fun aPaymentAboveTheEngineMax_isRefused_evenWhenItLeavesTheLeastFee() {
+        // Many small coins: the engine's Max is far below balance − least fee.
+        val viewModel = buildViewModel(
+            runner(Sends(), DryRunGate(), cutover = true, maxSendable = balance.subtract(Coin.valueOf(500_000))),
+            MutableStateFlow(balance)
+        )
+        idle()
+        viewModel.setAmount(balance.subtract(Coin.valueOf(100_000)))
+        runBlocking { viewModel.initPaymentIntent(PaymentIntent.fromAddress(payee1.toBase58(), null)) }
+        idle()
+
+        assertTrue(viewModel.isInsufficientFunds)
+        assertEquals(false, viewModel.dryRunSuccessful.value)
+    }
+
+    @Test
+    fun aPaymentWithinTheEngineMax_butAboveTheShownBalance_isRefused() {
+        // The shown balance lags the engine (startup, a held overlay): the engine already
+        // reports more than the screen shows. A payment above the shown balance would get a
+        // negative fee preview, so it is refused against the lower of the two.
+        val viewModel = buildViewModel(
+            runner(Sends(), DryRunGate(), cutover = true, maxSendable = balance.multiply(2)),
+            MutableStateFlow(balance)
+        )
+        idle()
+        viewModel.setAmount(balance.add(Coin.valueOf(100_000)))
+        runBlocking { viewModel.initPaymentIntent(PaymentIntent.fromAddress(payee1.toBase58(), null)) }
+        idle()
+
+        assertTrue(viewModel.isInsufficientFunds)
+        assertEquals(false, viewModel.dryRunSuccessful.value)
+    }
+
+    @Test
+    fun aPaymentRefusedOnAPartialEngineMax_isCheckedAgain_whenTheSyncStateMoves() {
+        // Mid-replay the engine's Max is partial while the shown balance is held. When the
+        // replay ends the balance does not move, so only the sync state can check it again.
+        var max: Coin = Coin.valueOf(100_000)
+        val runner = runner(Sends(), DryRunGate(), cutover = true)
+        coEvery { runner.sdkMaxSendable() } coAnswers { max }
+        val replaying = org.dash.wallet.common.data.entity.BlockchainState(true).apply { percentageSync = 100 }
+        val chain = MutableStateFlow<org.dash.wallet.common.data.entity.BlockchainState?>(replaying)
+        val viewModel = buildViewModel(runner, MutableStateFlow(balance), chainState = chain, firstSyncDone = true)
+        val amount = balance.subtract(Coin.valueOf(100_000))
+        idle()
+        viewModel.setAmount(amount)
+        runBlocking { viewModel.initPaymentIntent(PaymentIntent.fromAddress(payee1.toBase58(), null)) }
+        idle()
+        awaitCondition("refused on the partial Max") { viewModel.isInsufficientFunds }
+
+        max = balance.subtract(Coin.valueOf(20_000))
+        chain.value = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 100 }
+
+        awaitCondition("checked again once the replay ends") { viewModel.dryRunSuccessful.value == true }
+        assertFalse(viewModel.isInsufficientFunds)
     }
 
     @Test

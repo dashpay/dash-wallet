@@ -176,6 +176,9 @@ class DashSpendViewModel @Inject constructor(
 
         /** The longest wait between attempts to observe pending payments again. */
         private const val UNRESOLVED_OBSERVATION_RETRY_MAX_MS = 60_000L
+
+        /** Reads of the fee reserve before one whose balance moved under it is kept. */
+        private const val FEE_RESERVE_READ_ATTEMPTS = 3
         private const val MERCHANT_ID_KEY = "merchant_id"
         private const val BALANCE_KEY = "balance"
         private const val SELECTED_PROVIDER_KEY = "selected_provider"
@@ -211,8 +214,11 @@ class DashSpendViewModel @Inject constructor(
     private val _feeReserve = MutableStateFlow(Constants.SEND_FEE_RESERVE)
 
     /**
-     * Fee headroom the purchase screens take off the balance
-     * ([SendPaymentService.sendFeeReserve]). The flat reserve until the first read.
+     * What the purchase screens take off the balance before comparing a card's cost with it.
+     * When the payment engine gives its Max ([SendPaymentService.maxSendable]), whatever the
+     * balance holds above that Max, so the ceiling is the Max itself: the fee, and any coins a
+     * payment cannot spend. Otherwise the fee headroom ([SendPaymentService.sendFeeReserve]).
+     * The flat reserve until the first read.
      */
     val feeReserve: StateFlow<Dash> = _feeReserve.asStateFlow()
 
@@ -245,21 +251,54 @@ class DashSpendViewModel @Inject constructor(
      */
     fun refreshFeeReserve() {
         viewModelScope.launch {
-            readFeeReserve()
-            _balance.value?.let(_balance::postValue)
+            // The balance the reserve was taken against, not [_balance]'s value: a post still
+            // pending is not in it yet, and reposting the older value would replace it. A newer
+            // balance is posted after this by the collector, which reads its own reserve first.
+            readFeeReserve()?.let(_balance::postValue)
         }
     }
+
+    /**
+     * The newest balance the wallet reported, set before it is posted. What a reserve read is
+     * taken against and what a refresh republishes. The saved balance until the first report.
+     */
+    @Volatile
+    private var latestBalance: Dash? = _balance.value
 
     /** One read at a time, so an older read never publishes over a newer one. */
     private val feeReserveRead = Mutex()
 
-    private suspend fun readFeeReserve() = feeReserveRead.withLock {
+    /**
+     * Reads the reserve against [latestBalance] and returns that balance. Taken against the
+     * engine's Max, the reserve is only right for the balance it was read with, so a read that
+     * the balance overtakes is repeated (a few times; a balance that keeps moving is followed by
+     * the collector's own reads).
+     */
+    private suspend fun readFeeReserve(): Dash? = feeReserveRead.withLock {
         try {
-            _feeReserve.value = sendPaymentService.sendFeeReserve()
+            var balance = latestBalance
+            var reserve = reserveFor(balance)
+            repeat(FEE_RESERVE_READ_ATTEMPTS - 1) {
+                if (latestBalance == balance) return@repeat
+                balance = latestBalance
+                reserve = reserveFor(balance)
+            }
+            _feeReserve.value = reserve
+            balance
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             log.warn("could not read the send fee reserve; keeping {}", _feeReserve.value, e)
+            null
+        }
+    }
+
+    private suspend fun reserveFor(balance: Dash?): Dash {
+        val max = sendPaymentService.maxSendable()
+        return if (max != null && balance != null) {
+            Dash.valueOf((balance.duffs - max.duffs).coerceAtLeast(0L))
+        } else {
+            sendPaymentService.sendFeeReserve()
         }
     }
 
@@ -316,6 +355,7 @@ class DashSpendViewModel @Inject constructor(
             .onEach { balance ->
                 // The reserve follows the coins the balance is made of. A failed read keeps the
                 // last one; the flat reserve until the first succeeds.
+                latestBalance = balance
                 readFeeReserve()
                 _balance.postValue(balance)
             }
@@ -338,6 +378,17 @@ class DashSpendViewModel @Inject constructor(
                 // catch-up does not block a purchase; a sync failure still does.
                 _isBlockchainReplaying.value = state.blocksFixedPayment(firstSyncDone)
             }
+            .launchIn(viewModelScope)
+
+        // The engine's Max can change while the total does not: a replay rebuilds the ledger
+        // behind a held total, and coins confirm without moving it. Read the reserve again when
+        // the sync state moves (a replay starts or ends, a block arrives), so the ceiling is not
+        // left at a figure read mid-replay until the balance next changes.
+        blockchainStateProvider.observeState()
+            .filterNotNull()
+            .map { it.replaying to it.bestChainHeight }
+            .distinctUntilChanged()
+            .onEach { readFeeReserve()?.let(_balance::postValue) }
             .launchIn(viewModelScope)
     }
 

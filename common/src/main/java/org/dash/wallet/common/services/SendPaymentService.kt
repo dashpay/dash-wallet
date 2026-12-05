@@ -106,6 +106,14 @@ interface SendPaymentService {
      */
     suspend fun sendFeeReserve(): Dash = org.dash.wallet.common.util.Constants.SEND_FEE_RESERVE
 
+    /**
+     * The largest single payment the wallet can make now, net of its fee, as the payment
+     * engine computes it; no payment above it can be funded. Null when not known (the default,
+     * and before the wallet's payment engine owns its coins): callers then hold back
+     * [sendFeeReserve] instead.
+     */
+    suspend fun maxSendable(): Dash? = null
+
     /** Fee/total estimate for sending [amount] to [address]. */
     suspend fun estimateNetworkFee(
         address: String,

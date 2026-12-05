@@ -677,6 +677,27 @@ interface SdkL1SendSource {
     suspend fun pooledSpendableUtxoCount(walletIdHex: String): Int? = null
 
     /**
+     * [spendableBalanceDuffs] without its wallet-wide fallback: the `confirmed + unconfirmed`
+     * of exactly the accounts `ALL_SPENDABLE` funds ([pooledSpendableDuffs]), or null when the
+     * account enumeration is unavailable or fails. For a maximum that must not include coins
+     * the build cannot spend. Default null.
+     */
+    suspend fun pooledSpendableBalanceDuffs(walletIdHex: String): Long? = null
+
+    /**
+     * The engine's own Max: the largest single payment the `ALL_SPENDABLE` funding set can make
+     * at the SDK's default fee rate, net of that fee (`ManagedCoreWallet.pooledMaxSendable`,
+     * SDK 5.2.0-int03, dashpay/platform#6534). It prices one output and no change, leaves out
+     * coins worth no more than their own input fee, and counts at most the 500 largest coins,
+     * so it is the amount an ORDINARY payment with default coin selection can send, never what
+     * a `SelectionStrategy.ALL` drain delivers: Send Max stays on the drain and does not use it. Inputs another in-flight build has reserved are
+     * not subtracted: the build stays the final check. 0 when nothing above dust can be sent.
+     * Null when it cannot be read; never throws but a cancellation. Default null: sources
+     * without an engine.
+     */
+    suspend fun pooledMaxSendableDuffs(walletIdHex: String): Long? = null
+
+    /**
      * Run [block] while holding this source's app-owned core-send lock.
      * [SdkL1SendService] wraps the send-all attempt AND its single
      * adjust-down retry in ONE acquisition, so a concurrent plain send
@@ -1062,6 +1083,31 @@ internal class DashSdkL1SendSource(
         }
     }
 
+    override suspend fun pooledSpendableBalanceDuffs(walletIdHex: String): Long? = try {
+        pooledSpendableDuffs(manager().accountBalances(hexToBytes(walletIdHex)))
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        log.warn("SDK l1Send: pooled balance enumeration failed", t)
+        null
+    }
+
+    override suspend fun pooledMaxSendableDuffs(walletIdHex: String): Long? {
+        // An engine read under its wallet-manager lock, so off the caller's thread. Contained:
+        // null on any failure, and each caller decides what an unknown maximum means.
+        return try {
+            service.ensureStarted()
+            val manager = service.walletManagerOrNull() ?: return null
+            val wallet = manager.wallets.value[walletIdHex] ?: return null
+            withContext(Dispatchers.IO) {
+                wallet.coreWallet().use { core -> core.pooledMaxSendable() }
+            }.takeIf { it >= 0L }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("SDK l1Send: pooled max-sendable read failed", t)
+            null
+        }
+    }
+
     override suspend fun buildDeferredPayment(
         walletIdHex: String,
         recipients: List<Pair<String, Long>>
@@ -1100,8 +1146,7 @@ internal class DashSdkL1SendSource(
         // fixed-amount send. No SelectionStrategy override, so the build keeps
         // a change output — which is what lets compact block filters match it
         // and the transaction settle (see [mayaMaxFeeReserveDuffs] for why a
-        // changeless drain could not). Reinstate the drain only when the SDK
-        // computes MAX internally in the wallet engine.
+        // changeless drain could not).
         val signed = wallet.buildSignedPayment(
             recipients = listOf(vaultAddressBase58 to vaultDuffs),
             network = toSdkNetwork(Constants.NETWORK_PARAMETERS),
@@ -1611,6 +1656,19 @@ class SdkL1SendService internal constructor(
         val oneCoin = sendAllFeeDuffs(1)
         if (spendableDuffs <= oneCoin) return null
         return sendAllFeeDuffs(pooledUtxoCountOrNull()).takeIf { it < spendableDuffs } ?: oneCoin
+    }
+
+    /**
+     * The engine's Max for the bound wallet ([SdkL1SendSource.pooledMaxSendableDuffs]): the
+     * largest fixed payment it can make right now, net of its fee. Null when the wallet is not
+     * bound or the engine cannot answer. Reads only; throws nothing but a cancellation.
+     */
+    suspend fun pooledMaxSendableDuffsOrNull(): Long? = try {
+        source.boundWalletIdOrNull()?.let { source.pooledMaxSendableDuffs(it) }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        log.warn("SDK l1Send: pooled max-sendable read failed", t)
+        null
     }
 
     /**
@@ -2236,7 +2294,8 @@ class SdkL1SendService internal constructor(
      *
      * Returns 0 when the reserve exceeds the spendable balance (the caller
      * surfaces "not enough funds" rather than quoting a negative amount).
-     * Throws like [buildDeferredMayaDeposit] on gate/bind failures.
+     * Throws like [buildDeferredMayaDeposit] on gate/bind failures, and when
+     * the pooled balance cannot be read.
      */
     suspend fun maxMayaDepositDuffs(memoSizeBytes: Int = MAX_MAYA_MEMO_BYTES): Long {
         require(memoSizeBytes in 1..MAX_MAYA_MEMO_BYTES) {
@@ -2264,7 +2323,12 @@ class SdkL1SendService internal constructor(
         check(!hasProtectedOutputs("l1MayaMaxDeposit")) {
             "wallet has app-locked outputs (CrowdNode); a max swap deposit would spend them"
         }
-        val spendable = source.spendableBalanceDuffs(walletIdHex)
+        // The balance of exactly the coins the deposit spends (ALL_SPENDABLE). No fallback to
+        // the wallet-wide balance: it includes CoinJoin, and a maximum taken from it, less a
+        // reserve sized for the pooled coins, names a deposit the build cannot fund.
+        val spendable = checkNotNull(source.pooledSpendableBalanceDuffs(walletIdHex)) {
+            "the pooled spendable balance is unavailable"
+        }
         // The coins the deposit can spend, the same set [spendable] sums. The wallet-wide
         // count includes CoinJoin coins, and enough of them made the reserve exceed the
         // balance and the maximum read zero. It stays as the fallback when the pooled count

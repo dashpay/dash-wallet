@@ -53,6 +53,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.withContext
 import org.bitcoinj.core.Address
@@ -507,6 +508,22 @@ class SendCoinsViewModel @Inject constructor(
                 // reads [maxBlockedByCatchUp] when the post reaches it.
                 fullScanPending = state.replaying || !state.isSynced()
                 _isBlockchainReplaying.postValue(state.blocksFixedPayment(firstSyncDone))
+            }
+            .launchIn(viewModelScope)
+
+        // A post-cutover dry run refused against the engine's Max ([executeDryrun]) can have read
+        // it mid-replay. The Max can then grow while the shown balance does not (a replay
+        // rebuilds the ledger behind a held total), and nothing else would check the payment
+        // again. When the sync state moves (a replay starts or ends, a block arrives), check an
+        // insufficient-funds outcome again.
+        blockchainStateDao.observeState()
+            .filterNotNull()
+            .map { it.replaying to it.bestChainHeight }
+            .distinctUntilChanged()
+            .onEach {
+                if (dryRunOutcome?.exception is InsufficientMoneyException) {
+                    scheduleDryRun()
+                }
             }
             .launchIn(viewModelScope)
 
@@ -1257,8 +1274,9 @@ class SendCoinsViewModel @Inject constructor(
                 // at the flat reserve. It is the fee preview of the confirm dialog. The real
                 // send decides, and fails closed on a shortfall.
                 val feeReserve = sendCoinsTaskRunner.sdkSendFeeReserve()
-                // The least any payment costs: one coin in, the payee and change out. Only an
-                // amount that does not leave this is refused here. The reserve above assumes
+                // The least any payment costs: one coin in, the payee and change out. When the
+                // engine cannot give its Max, only an amount that does not leave this is
+                // refused here. The reserve above assumes
                 // every coin is spent, which a payment funded by one large coin does not do,
                 // so it is shown, never used to refuse.
                 val leastFee = feeReserve.coerceAtMost(Coin.valueOf(sendAllFeeReserveDuffs(1)))
@@ -1319,10 +1337,22 @@ class SendCoinsViewModel @Inject constructor(
                     return
                 }
 
-                if (amount.add(leastFee).isGreaterThan(maxOutput)) {
-                    // Same signal the dashj path raises, so the existing
-                    // insufficient-funds message and the (clamped) auto-adjust
-                    // behave identically.
+                // The engine's Max is the exact ceiling of a fixed payment: no build can pay
+                // more, and one of it or less can. Only when the engine cannot answer does the
+                // least fee above stand in for it.
+                // Never above the balance this screen shows either: the two are read apart, and
+                // while the shown balance lags the engine (startup, a held overlay) the fee
+                // preview below would otherwise go negative.
+                val maxSendable = sendCoinsTaskRunner.sdkMaxSendable()
+                if (maxSendable != null) {
+                    val ceiling = if (maxSendable.isLessThan(maxOutput)) maxSendable else maxOutput
+                    if (amount.isGreaterThan(ceiling)) {
+                        // Same signal the dashj path raises, so the existing
+                        // insufficient-funds message and the (clamped) auto-adjust
+                        // behave identically.
+                        throw InsufficientMoneyException(amount.subtract(ceiling))
+                    }
+                } else if (amount.add(leastFee).isGreaterThan(maxOutput)) {
                     throw InsufficientMoneyException(amount.add(leastFee).subtract(maxOutput))
                 }
                 // Never show a fee the balance could not pay beside this amount.

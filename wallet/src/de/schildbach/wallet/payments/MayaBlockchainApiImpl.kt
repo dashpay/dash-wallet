@@ -70,9 +70,13 @@ internal fun expectedOpReturnScript(memo: ByteArray): ByteArray {
  * - `VOUT0` pays [vaultAddressBase58] exactly [vaultDuffs];
  * - `VOUT1` is a zero-value output whose script is byte-for-byte the
  *   OP_RETURN push of [memo] ([expectedOpReturnScript]);
- * - at most one further output, and when present it is P2PKH change paying
- *   the FIRST input's own address (MAYAChain identifies the depositor by
- *   VIN0 and sends refunds there — change anywhere else strands a refund).
+ * - exactly one further output, P2PKH change paying the FIRST input's own
+ *   address (MAYAChain identifies the depositor by VIN0 and sends refunds
+ *   there — change anywhere else strands a refund). Required: a deposit with
+ *   no wallet-owned output is never matched by compact block filters, so it
+ *   never confirms in the wallet and its inputs stay counted as spendable
+ *   (`mayaMaxFeeReserveDuffs`). Coin selection can leave no change even when
+ *   the amount leaves room for it, by choosing fewer coins.
  *
  * Returns null when the shape holds, otherwise a human-readable reason.
  * Nothing has been broadcast when this runs, so a non-null result is always
@@ -88,8 +92,8 @@ internal fun verifyMayaDepositShape(
     if (tx.inputs.isEmpty()) {
         return "transaction has no inputs"
     }
-    if (tx.outputs.size !in 2..3) {
-        return "expected 2 or 3 outputs (vault, memo[, change]), found ${tx.outputs.size}"
+    if (tx.outputs.size != 3) {
+        return "expected 3 outputs (vault, memo, change), found ${tx.outputs.size}"
     }
 
     val vaultOutput = tx.outputs[0]
@@ -111,7 +115,7 @@ internal fun verifyMayaDepositShape(
         return "VOUT1 is not the OP_RETURN of the swap memo"
     }
 
-    if (tx.outputs.size == 3) {
+    run {
         val change = tx.outputs[2]
         // P2PKH shape: OP_DUP OP_HASH160 <20-byte hash> OP_EQUALVERIFY OP_CHECKSIG.
         val script = change.scriptPubkey
