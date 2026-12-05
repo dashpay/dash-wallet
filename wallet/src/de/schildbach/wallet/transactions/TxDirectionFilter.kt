@@ -22,6 +22,19 @@ import org.bitcoinj.core.TransactionBag
 import de.schildbach.wallet.transactions.WalletTransactionFilter
 
 /**
+ * The old single-choice Home filter, kept ONLY so a saved activity state written by an
+ * earlier version can still be unparcelled: that version stored a value of this enum in
+ * MainViewModel's SavedStateHandle (key "tx_direction"), and a restored bundle needs the
+ * class to exist or it fails with a BadParcelableException before Home opens. Never
+ * written; MainViewModel drops the stale key on start. Package, name and constant order
+ * must stay as they were. The filter is now [TxFilterCategory] / [TxFilterUiState].
+ */
+@Deprecated("Kept only to read a saved state written by an earlier version; use TxFilterCategory")
+enum class TxFilterType {
+    RECEIVED, SENT, ALL, GIFT_CARD
+}
+
+/**
  * The direction a dashj transaction is matched on by [TxDirectionFilter]: the
  * per-transaction sent/received test the dashj-era display-cache writer uses for the
  * row's [de.schildbach.wallet.database.entity.TxDisplayCacheEntry.FLAG_SENT] /

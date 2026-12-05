@@ -30,6 +30,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.rememberNestedScrollInteropConnection
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -89,6 +93,10 @@ private fun TxFilterCategory.iconRes(): Int = when (this) {
  * one row per offered category ([TxFilterUiState.offered]) with an "Only" button and a
  * checkbox. Every tap applies at once through the callbacks; the sheet stays open.
  * No opaque root background: the hosting OffsetDialogFragment draws the sheet.
+ *
+ * The grabber and nav bar stay fixed; the rows scroll when the sheet is taller than
+ * [modifier] allows (a short screen, large text): the host caps the height, and the rows
+ * area is weighted, not filling, so it shrinks to fit and scrolls instead of clipping.
  */
 @Composable
 fun TransactionsFilterSheet(
@@ -96,9 +104,10 @@ fun TransactionsFilterSheet(
     onAll: () -> Unit,
     onToggle: (TxFilterCategory) -> Unit,
     onOnly: (TxFilterCategory) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    Column(modifier = Modifier.fillMaxWidth()) {
+    Column(modifier = modifier.fillMaxWidth()) {
         Grabber()
         TopNavBase(
             leadingPart = false,
@@ -110,27 +119,48 @@ fun TransactionsFilterSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .weight(1f, fill = false)
+                // Lets the View-based bottom sheet see this scroll, so dragging the rows
+                // scrolls them instead of dragging the sheet away.
+                .nestedScroll(rememberNestedScrollInteropConnection())
+                .verticalScroll(rememberScrollState())
                 .padding(start = 20.dp, top = 10.dp, end = 20.dp, bottom = 40.dp)
-                .background(LocalDashColors.current.backgroundSecondary, RoundedCornerShape(20.dp))
-                .padding(6.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
+            FilterCard(state, onAll, onToggle, onOnly)
+        }
+    }
+}
+
+/** The white "Action item list" card: the All row, then one row per offered category. */
+@Composable
+private fun FilterCard(
+    state: TxFilterUiState,
+    onAll: () -> Unit,
+    onToggle: (TxFilterCategory) -> Unit,
+    onOnly: (TxFilterCategory) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(LocalDashColors.current.backgroundSecondary, RoundedCornerShape(20.dp))
+            .padding(6.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        FilterRow(
+            title = stringResource(R.string.all_transactions),
+            iconRes = R.drawable.ic_filter_all,
+            checked = state.allSelected,
+            onToggle = onAll,
+            onOnly = null
+        )
+        for (category in state.offered) {
             FilterRow(
-                title = stringResource(R.string.all_transactions),
-                iconRes = R.drawable.ic_filter_all,
-                checked = state.allSelected,
-                onToggle = onAll,
-                onOnly = null
+                title = stringResource(category.titleRes()),
+                iconRes = category.iconRes(),
+                checked = category in state.selected,
+                onToggle = { onToggle(category) },
+                onOnly = { onOnly(category) }
             )
-            for (category in state.offered) {
-                FilterRow(
-                    title = stringResource(category.titleRes()),
-                    iconRes = category.iconRes(),
-                    checked = category in state.selected,
-                    onToggle = { onToggle(category) },
-                    onOnly = { onOnly(category) }
-                )
-            }
         }
     }
 }
