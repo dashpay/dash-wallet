@@ -1,0 +1,893 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package de.schildbach.wallet.service.platform.sdk
+
+import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
+import de.schildbach.wallet_test.R
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ShieldedHistoryRowsTest {
+
+    private val resolve: (Int) -> String = { "res:$it" }
+
+    private val entryHex = "ab".repeat(32)
+
+    // The pre-ownership cases: every counterparty is the wallet's own.
+    private fun planRow(e: ShieldedActivityEntry, r: (Int) -> String, own: CounterpartyOwnership = CounterpartyOwnership.OWN) =
+        (planShieldedHistoryRowOrSkip(e, own, r) as? ShieldedRowPlan.Row)?.entry
+
+    private fun planOrSkip(e: ShieldedActivityEntry, r: (Int) -> String, own: CounterpartyOwnership = CounterpartyOwnership.OWN) =
+        planShieldedHistoryRowOrSkip(e, own, r)
+
+    // Withdrawals: already paid on Core (the L1 row renders them).
+    private fun planRows(entries: List<ShieldedActivityEntry>, r: (Int) -> String) = planShieldedHistoryRows(
+        entries,
+        {
+            if (it.kindTag == ShieldedActivityKindTag.WITHDRAWAL) CounterpartyOwnership.OWN_PAID_ON_CORE else CounterpartyOwnership.OWN
+        },
+        r
+    )
+
+    private fun detailOf(e: ShieldedActivityEntry, own: CounterpartyOwnership = CounterpartyOwnership.OWN) =
+        platformActivityDetailOf(e, own)
+
+    private fun entry(
+        kindTag: Int,
+        amountCredits: Long = 5_000_000L,
+        feeCredits: Long? = 1_000_000L,
+        status: ShieldedActivityStatus = ShieldedActivityStatus.CONFIRMED,
+        id: String = entryHex,
+        accountIndex: Int = 0,
+        memo: String? = null,
+        timestampMs: Long = 1_700_000_000_000L,
+        counterparty: ByteArray = ByteArray(0),
+        identityId: ByteArray = ByteArray(0),
+        direction: ShieldedActivityDirection = ShieldedActivityDirection.OUT,
+        noteCmxs: ByteArray = ByteArray(0)
+    ) = ShieldedActivityEntry(
+        id = id,
+        direction = direction,
+        timestampMs = timestampMs,
+        memo = memo,
+        kindTag = kindTag,
+        accountIndex = accountIndex,
+        amountCredits = amountCredits,
+        feeCredits = feeCredits,
+        status = status,
+        counterparty = counterparty,
+        identityId = identityId,
+        noteCmxs = noteCmxs
+    )
+
+    // ── The QA case (D-19T1-05) ────────────────────────────────────────
+
+    @Test
+    fun identityCreate_qaCase_isIdentityRegistrationOfThePrincipalOnly() {
+        val row = planRow(
+            entry(ShieldedActivityKindTag.IDENTITY_CREATE, amountCredits = 2_796_148_800L, feeCredits = 203_851_200L),
+            resolve
+        )
+        assertNotNull(row)
+        row!!
+        // Principal only (dashwallet-ios parity): the fee is shown in the detail sheet.
+        assertEquals(-2_796_148L, row.valueSatoshis)
+        assertEquals(resolve(R.string.transaction_row_identity_registration), row.title)
+        assertEquals(resolve(R.string.transaction_route_shielded), row.routeLabel)
+        assertFalse(row.signless)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
+        assertEquals(TxDisplayCacheEntry.BG_SENT, row.iconBgType)
+        assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
+        assertEquals(TxDisplayCacheEntry.SOURCE_SHIELDED, row.source)
+        assertEquals("shielded:0:$entryHex", row.rowId)
+        assertEquals(1, row.transactionAmount)
+        assertEquals(1_700_000_000_000L, row.time)
+        assertEquals("", row.statusText)
+        assertFalse(row.hasErrors)
+        assertNull(row.service)
+        assertNull(row.exchangeRateFiatCode)
+        assertNull(row.exchangeRateFiatValue)
+        assertNull(row.contactUserId)
+    }
+
+    // ── Every kind tag ─────────────────────────────────────────────────
+
+    private data class Expect(
+        val title: Int,
+        val icon: Int,
+        val bg: Int,
+        val sign: Int,
+        val flag: Int,
+        val route: Int,
+        val signless: Boolean
+    )
+
+    @Test
+    fun everySurfacedKind_mapsTitleIconSignFlagRouteAndSignless() {
+        val expected = mapOf(
+            ShieldedActivityKindTag.SHIELD to Expect(
+                R.string.transaction_row_shielded, TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT,
+                +1, TxDisplayCacheEntry.FLAG_RECEIVED, R.string.transaction_route_platform_to_shielded, true
+            ),
+            ShieldedActivityKindTag.RECEIVED to Expect(
+                R.string.transaction_row_status_received, TxDisplayCacheEntry.ICON_RECEIVED,
+                TxDisplayCacheEntry.BG_RECEIVED, +1, TxDisplayCacheEntry.FLAG_RECEIVED,
+                R.string.transaction_route_shielded, false
+            ),
+            ShieldedActivityKindTag.SENT to Expect(
+                R.string.transaction_row_status_sent, TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT,
+                -1, TxDisplayCacheEntry.FLAG_SENT, R.string.transaction_route_shielded, false
+            ),
+            ShieldedActivityKindTag.UNSHIELD to Expect(
+                R.string.transaction_row_unshielded, TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT,
+                -1, TxDisplayCacheEntry.FLAG_SENT, R.string.transaction_route_shielded_to_platform, true
+            ),
+            ShieldedActivityKindTag.WITHDRAWAL to Expect(
+                R.string.transaction_row_internal_transfer, TxDisplayCacheEntry.ICON_INTERNAL,
+                TxDisplayCacheEntry.BG_SENT, -1, TxDisplayCacheEntry.FLAG_SENT,
+                R.string.transaction_route_shielded_to_transparent, true
+            ),
+            ShieldedActivityKindTag.IDENTITY_CREATE to Expect(
+                R.string.transaction_row_identity_registration, TxDisplayCacheEntry.ICON_SENT,
+                TxDisplayCacheEntry.BG_SENT, -1, TxDisplayCacheEntry.FLAG_SENT, R.string.transaction_route_shielded, false
+            ),
+            ShieldedActivityKindTag.SHIELD_FROM_IDENTITY to Expect(
+                R.string.transaction_row_shielded, TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT,
+                +1, TxDisplayCacheEntry.FLAG_RECEIVED, R.string.transaction_route_identity_to_shielded, true
+            ),
+            ShieldedActivityKindTag.IDENTITY_TOP_UP to Expect(
+                R.string.transaction_row_identity_top_up, TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT,
+                -1, TxDisplayCacheEntry.FLAG_SENT, R.string.transaction_route_shielded, false
+            )
+        )
+        for ((tag, e) in expected) {
+            val row = planRow(entry(tag, amountCredits = 5_000_000L, feeCredits = 1_000_000L), resolve)
+            assertNotNull("tag $tag", row)
+            row!!
+            assertEquals("tag $tag title", resolve(e.title), row.title)
+            assertEquals("tag $tag icon", e.icon, row.iconType)
+            assertEquals("tag $tag bg", e.bg, row.iconBgType)
+            assertEquals("tag $tag flag", e.flag, row.filterFlags)
+            assertEquals("tag $tag route", resolve(e.route), row.routeLabel)
+            assertEquals("tag $tag signless", e.signless, row.signless)
+            // ±principal, never the fee; an internal move keeps its sign in the value.
+            assertEquals("tag $tag value", e.sign * 5_000L, row.valueSatoshis)
+        }
+    }
+
+    @Test
+    fun memo_winsTheRoutePill() {
+        val row = planRow(entry(ShieldedActivityKindTag.SHIELD, memo = "rent"), resolve)!!
+        assertEquals("rent", row.routeLabel)
+        assertEquals("", row.comment)
+        // A blank memo is no memo.
+        assertEquals(
+            resolve(R.string.transaction_route_platform_to_shielded),
+            planRow(entry(ShieldedActivityKindTag.SHIELD, memo = "  "), resolve)!!.routeLabel
+        )
+    }
+
+    @Test
+    fun deDupAndNoHonestAmountKinds_produceNoRow() {
+        // 1 and 5 are Core transactions, already rendered as L1 rows.
+        assertNull(planRow(entry(ShieldedActivityKindTag.SHIELD_FROM_ASSET_LOCK), resolve))
+        assertNull(planRow(entry(ShieldedActivityKindTag.WITHDRAWAL), resolve, CounterpartyOwnership.OWN_PAID_ON_CORE))
+        // 7: own spend with only self-change, no honest amount.
+        assertNull(planRow(entry(ShieldedActivityKindTag.SHIELDED_SPEND), resolve))
+        // Unknown future tags.
+        assertNull(planRow(entry(10), resolve))
+        assertNull(planRow(entry(-1), resolve))
+        assertEquals(
+            ShieldedRowPlan.Skipped(ShieldedRowSkip.KIND_NOT_SHOWN),
+            planOrSkip(entry(ShieldedActivityKindTag.WITHDRAWAL), resolve, CounterpartyOwnership.OWN_PAID_ON_CORE)
+        )
+    }
+
+    // ── Status ─────────────────────────────────────────────────────────
+
+    @Test
+    fun status_pendingFailedUnknown_confirmedHasNone() {
+        val expected = mapOf(
+            ShieldedActivityStatus.PENDING to R.string.transaction_row_status_pending,
+            ShieldedActivityStatus.FAILED to R.string.transaction_row_status_failed,
+            ShieldedActivityStatus.UNKNOWN to R.string.transaction_row_status_unknown
+        )
+        for ((status, res) in expected) {
+            for (tag in listOf(ShieldedActivityKindTag.SENT, ShieldedActivityKindTag.IDENTITY_CREATE, ShieldedActivityKindTag.RECEIVED)) {
+                val row = planRow(entry(tag, status = status), resolve)!!
+                assertEquals("tag $tag $status", resolve(res), row.statusText)
+                // The title never changes with the status ("Sent", not "Sending").
+                assertEquals("tag $tag $status", planRow(entry(tag), resolve)!!.title, row.title)
+                // A failed entry moved nothing: its amount is struck through.
+                assertEquals("tag $tag $status", status == ShieldedActivityStatus.FAILED, row.hasErrors)
+            }
+        }
+        val sent = planRow(entry(ShieldedActivityKindTag.SENT), resolve)!!
+        assertEquals(resolve(R.string.transaction_row_status_sent), sent.title)
+        assertEquals("", sent.statusText)
+        assertFalse(sent.hasErrors)
+    }
+
+    @Test
+    fun ownWithdrawalAwaitingItsCorePayout_isPendingEvenWhenConfirmed() {
+        val confirmed = planRow(entry(ShieldedActivityKindTag.WITHDRAWAL), resolve, CounterpartyOwnership.OWN)!!
+        assertEquals(resolve(R.string.transaction_row_status_pending), confirmed.statusText)
+        // Failed / Unknown win over the payout wait.
+        assertEquals(
+            resolve(R.string.transaction_row_status_failed),
+            planRow(entry(ShieldedActivityKindTag.WITHDRAWAL, status = ShieldedActivityStatus.FAILED), resolve)!!.statusText
+        )
+        assertEquals(
+            resolve(R.string.transaction_row_status_unknown),
+            planRow(entry(ShieldedActivityKindTag.WITHDRAWAL, status = ShieldedActivityStatus.UNKNOWN), resolve)!!.statusText
+        )
+        // An external withdrawal has no payout to wait for.
+        assertEquals("", planRow(entry(ShieldedActivityKindTag.WITHDRAWAL), resolve, CounterpartyOwnership.EXTERNAL)!!.statusText)
+    }
+
+    // ── Money: flooring, principal only, fee-unknown entries ───────────
+
+    @Test
+    fun credits_floorToDuffs() {
+        val received = planRow(
+            entry(ShieldedActivityKindTag.RECEIVED, amountCredits = 1_999L, feeCredits = null),
+            resolve
+        )!!
+        assertEquals(1L, received.valueSatoshis)
+        val sent = planRow(
+            entry(ShieldedActivityKindTag.SENT, amountCredits = 1_000L, feeCredits = 999L),
+            resolve
+        )!!
+        assertEquals(-1L, sent.valueSatoshis)
+    }
+
+    @Test
+    fun outgoingWithUnknownFee_isShownWithItsPrincipal() {
+        for (tag in listOf(
+            ShieldedActivityKindTag.SENT,
+            ShieldedActivityKindTag.UNSHIELD,
+            ShieldedActivityKindTag.IDENTITY_CREATE,
+            ShieldedActivityKindTag.IDENTITY_TOP_UP
+        )) {
+            val row = planRow(entry(tag, feeCredits = null), resolve)
+            assertNotNull("tag $tag", row)
+            assertEquals("tag $tag", -5_000L, row!!.valueSatoshis)
+            // No fee row in the detail.
+            assertNull("tag $tag", detailOf(entry(tag, feeCredits = null))!!.feeDuffs)
+        }
+        for (tag in listOf(
+            ShieldedActivityKindTag.SHIELD,
+            ShieldedActivityKindTag.RECEIVED,
+            ShieldedActivityKindTag.SHIELD_FROM_IDENTITY
+        )) {
+            assertNotNull("tag $tag", planRow(entry(tag, feeCredits = null), resolve))
+        }
+        // A principal at the edge of the range does not overflow anything any more.
+        assertEquals(
+            -creditsToDash(Long.MAX_VALUE).duffs,
+            planRow(entry(ShieldedActivityKindTag.SENT, amountCredits = Long.MAX_VALUE, feeCredits = 1L), resolve)!!.valueSatoshis
+        )
+    }
+
+    @Test
+    fun noRecordedPrincipal_isRebuiltFromTheLinkedNotes_orTheRowIsSkipped() {
+        val recipientNote = ByteArray(32) { 7 }
+        val changeNote = ByteArray(32) { 8 }
+        val values = ShieldedNoteValues(
+            own = mapOf("08".repeat(32) to 900_000L),
+            outgoing = mapOf("07".repeat(32) to 4_000_000L)
+        )
+        val restoredSend = entry(
+            ShieldedActivityKindTag.SENT,
+            amountCredits = 0L,
+            feeCredits = null,
+            noteCmxs = recipientNote + changeNote
+        )
+        // An outgoing kind: what left the wallet (the outgoing note), never its change.
+        val row = (
+            planShieldedHistoryRowOrSkip(restoredSend, CounterpartyOwnership.EXTERNAL, resolve, noteValues = values)
+                as ShieldedRowPlan.Row
+            ).entry
+        assertEquals(-4_000L, row.valueSatoshis)
+        assertEquals(4_000L, platformActivityDetailOf(restoredSend, CounterpartyOwnership.EXTERNAL, noteValues = values)!!.principalDuffs)
+        // Nothing rebuilds it: no row and no detail.
+        assertEquals(
+            ShieldedRowPlan.Skipped(ShieldedRowSkip.AMOUNT_UNKNOWN),
+            planShieldedHistoryRowOrSkip(restoredSend, CounterpartyOwnership.EXTERNAL, resolve)
+        )
+        assertNull(platformActivityDetailOf(restoredSend, CounterpartyOwnership.EXTERNAL))
+        // An incoming kind uses the wallet's own notes.
+        val restoredReceive = entry(
+            ShieldedActivityKindTag.RECEIVED, amountCredits = 0L, feeCredits = null, noteCmxs = changeNote,
+            direction = ShieldedActivityDirection.IN
+        )
+        assertEquals(
+            900L,
+            (planShieldedHistoryRowOrSkip(restoredReceive, CounterpartyOwnership.UNKNOWN, resolve, noteValues = values) as ShieldedRowPlan.Row)
+                .entry.valueSatoshis
+        )
+        // A recorded principal is never replaced by note values.
+        assertEquals(5_000_000L, reconstructedPrincipalCredits(entry(ShieldedActivityKindTag.SENT, noteCmxs = recipientNote), true, values))
+        // A malformed cmx list rebuilds nothing.
+        assertNull(reconstructedPrincipalCredits(entry(ShieldedActivityKindTag.SENT, amountCredits = 0L, noteCmxs = recipientNote.copyOf(31)), true, values))
+    }
+
+    // ── Planning a snapshot / de-dup / ids ─────────────────────────────
+
+    @Test
+    fun planRows_countsSkipsAndNeverCollidesWithAnL1Txid() {
+        val l1Txid = "cd".repeat(32)
+        val plan = planRows(
+            listOf(
+                // Same 32-byte value as the L1 txid, by construction.
+                entry(ShieldedActivityKindTag.IDENTITY_CREATE, id = l1Txid),
+                entry(ShieldedActivityKindTag.SHIELD_FROM_ASSET_LOCK, id = "01".repeat(32)),
+                entry(ShieldedActivityKindTag.WITHDRAWAL, id = "02".repeat(32)),
+                entry(ShieldedActivityKindTag.SENT, id = "03".repeat(32), amountCredits = 0L, feeCredits = null),
+                // Same entry id on another account: a distinct row.
+                entry(ShieldedActivityKindTag.RECEIVED, id = l1Txid, accountIndex = 1)
+            ),
+            resolve
+        )
+        assertEquals(listOf("shielded:0:$l1Txid", "shielded:1:$l1Txid"), plan.rows.map { it.rowId })
+        assertTrue(plan.rows.none { it.rowId == l1Txid })
+        assertTrue(plan.rows.all { it.source == TxDisplayCacheEntry.SOURCE_SHIELDED })
+        assertEquals(mapOf(ShieldedRowSkip.KIND_NOT_SHOWN to 2, ShieldedRowSkip.AMOUNT_UNKNOWN to 1), plan.skipped)
+    }
+
+    @Test
+    fun rowIdPredicateAndParser() {
+        val id = shieldedHistoryRowId(3, entryHex.uppercase())
+        assertEquals("shielded:3:$entryHex", id)
+        assertTrue(isShieldedActivityRowId(id))
+        assertEquals(ShieldedActivityRowKey(3, entryHex), parseShieldedHistoryRowId(id))
+
+        assertFalse(isShieldedActivityRowId(entryHex))
+        assertFalse(isShieldedActivityRowId("coinjoin_2026-11-09"))
+        assertFalse(isShieldedActivityRowId("crowdnode"))
+        assertNull(parseShieldedHistoryRowId(entryHex))
+        assertNull(parseShieldedHistoryRowId("shielded:"))
+        assertNull(parseShieldedHistoryRowId("shielded:x:$entryHex"))
+        assertNull(parseShieldedHistoryRowId("shielded:-1:$entryHex"))
+        assertNull(parseShieldedHistoryRowId("shielded:0:${entryHex.dropLast(2)}"))
+        assertNull(parseShieldedHistoryRowId("shielded:0:${entryHex.uppercase()}"))
+        assertNull(parseShieldedHistoryRowId("shielded:0:$entryHex:extra"))
+        assertNull(parseShieldedHistoryRowId("shielded:99999999999:$entryHex"))
+    }
+
+    // ── Detail mapping ─────────────────────────────────────────────────
+
+    @Test
+    fun detail_qaCase_showsPrincipalAndFeeSeparately_andTheIdentityId() {
+        val identity = ByteArray(32) { (it + 3).toByte() }
+        val detail = detailOf(
+            entry(
+                ShieldedActivityKindTag.IDENTITY_CREATE,
+                amountCredits = 2_796_148_800L,
+                feeCredits = 203_851_200L,
+                memo = "hi",
+                identityId = identity
+            )
+        )!!
+        assertEquals(R.string.transaction_row_identity_registration, detail.titleRes)
+        assertEquals(2_796_148L, detail.principalDuffs)
+        assertEquals(203_851L, detail.feeDuffs)
+        assertTrue(detail.outgoing)
+        assertFalse(detail.signless)
+        assertEquals(R.string.transaction_details_status_confirmed, detail.statusRes)
+        assertEquals("hi", detail.memo)
+        assertEquals("hi", platformActivityTypeText(detail, resolve))
+        assertNull(detail.fromBalanceRes)
+        assertNull(detail.toBalanceRes)
+        assertEquals(org.bitcoinj.core.Base58.encode(identity), detail.identityId)
+        // toString never carries amounts, the memo or the identity.
+        assertFalse(detail.toString().contains("2796148"))
+        assertFalse(detail.toString().contains("hi)"))
+        assertFalse(detail.toString().contains(detail.identityId!!))
+    }
+
+    @Test
+    fun detail_fromToPerKind_andNoDetailWhereNoRow() {
+        val shielded = R.string.external_send_balance_name_shielded
+        val platform = R.string.external_send_balance_name_platform
+        val identity = R.string.external_send_balance_name_identity
+        val expected = mapOf(
+            ShieldedActivityKindTag.SHIELD to (platform to shielded),
+            ShieldedActivityKindTag.RECEIVED to (null to null),
+            ShieldedActivityKindTag.SENT to (shielded to null),
+            ShieldedActivityKindTag.UNSHIELD to (shielded to platform),
+            ShieldedActivityKindTag.IDENTITY_CREATE to (null to null),
+            ShieldedActivityKindTag.SHIELD_FROM_IDENTITY to (identity to shielded),
+            ShieldedActivityKindTag.IDENTITY_TOP_UP to (shielded to identity)
+        )
+        for ((tag, fromTo) in expected) {
+            val detail = detailOf(entry(tag))!!
+            assertEquals("tag $tag from", fromTo.first, detail.fromBalanceRes)
+            assertEquals("tag $tag to", fromTo.second, detail.toBalanceRes)
+        }
+        assertNull(detailOf(entry(ShieldedActivityKindTag.SHIELD_FROM_ASSET_LOCK)))
+        assertNull(detailOf(entry(ShieldedActivityKindTag.WITHDRAWAL), CounterpartyOwnership.OWN_PAID_ON_CORE))
+        assertNull(detailOf(entry(ShieldedActivityKindTag.SHIELDED_SPEND)))
+        assertEquals(
+            R.string.transaction_row_status_unknown,
+            detailOf(entry(ShieldedActivityKindTag.SENT, status = ShieldedActivityStatus.UNKNOWN))!!.statusRes
+        )
+        assertEquals(
+            R.string.transaction_row_status_failed,
+            detailOf(entry(ShieldedActivityKindTag.SENT, status = ShieldedActivityStatus.FAILED))!!.statusRes
+        )
+        assertNull(detailOf(entry(ShieldedActivityKindTag.RECEIVED, feeCredits = null))!!.feeDuffs)
+        // A zero fee is no fee row.
+        assertNull(detailOf(entry(ShieldedActivityKindTag.SENT, feeCredits = 0L))!!.feeDuffs)
+        // The block height, when the SDK recorded one.
+        assertEquals(1234L, detailOf(entry(ShieldedActivityKindTag.SENT).copy(blockHeight = 1234L))!!.blockHeight)
+        assertNull(detailOf(entry(ShieldedActivityKindTag.SENT))!!.blockHeight)
+    }
+
+    @Test
+    fun detail_addresses_toForACounterparty_addressForAnOwnDestination() {
+        val address = "tdash1qexampleaddressvalue0123456789"
+        val unshield = entry(ShieldedActivityKindTag.UNSHIELD)
+        val own = platformActivityDetailOf(unshield, CounterpartyOwnership.OWN, address)!!
+        assertEquals(address, own.ownAddress)
+        assertNull(own.toAddress)
+        assertTrue(own.signless)
+        assertEquals(resolve(R.string.transaction_route_shielded_to_platform), platformActivityTypeText(own, resolve))
+        val external = platformActivityDetailOf(unshield, CounterpartyOwnership.EXTERNAL, address)!!
+        assertEquals(address, external.toAddress)
+        assertNull(external.ownAddress)
+        assertFalse(external.signless)
+        // The external route is the shortened recipient, on the row and as the sheet's type.
+        assertEquals(shortenForRow(address), platformActivityTypeText(external, resolve))
+        val row = (
+            planShieldedHistoryRowOrSkip(unshield, CounterpartyOwnership.EXTERNAL, resolve, destinationAddress = address)
+                as ShieldedRowPlan.Row
+            ).entry
+        assertEquals("tdash1…456789", row.routeLabel)
+        // Kinds with no addressable destination never carry one.
+        val received = platformActivityDetailOf(entry(ShieldedActivityKindTag.RECEIVED), CounterpartyOwnership.UNKNOWN, address)!!
+        assertNull(received.toAddress)
+        assertNull(received.ownAddress)
+    }
+
+    @Test
+    fun shortening_rowPillSixDetailEight() {
+        val value = "abcdefghijklmnopqrstuvwxyz"
+        assertEquals("abcdef…uvwxyz", shortenForRow(value))
+        assertEquals("abcdefgh…stuvwxyz", shortenForDetail(value))
+        // Too short to shorten: as is.
+        assertEquals("abcdefghijklm", shortenForRow("abcdefghijklm"))
+    }
+
+    // ── Counterparty ownership (tags 4 / 5 / 9) ────────────────────────
+
+    @Test
+    fun ownershipMatrix_unshieldWithdrawalTopUp() {
+        val sent = resolve(R.string.transaction_row_status_sent)
+        data class Case(val tag: Int, val own: CounterpartyOwnership, val title: String?, val icon: Int?, val skip: ShieldedRowSkip?)
+        val cases = listOf(
+            Case(ShieldedActivityKindTag.UNSHIELD, CounterpartyOwnership.OWN, resolve(R.string.transaction_row_unshielded), TxDisplayCacheEntry.ICON_INTERNAL, null),
+            Case(ShieldedActivityKindTag.UNSHIELD, CounterpartyOwnership.EXTERNAL, sent, TxDisplayCacheEntry.ICON_SENT, null),
+            Case(ShieldedActivityKindTag.UNSHIELD, CounterpartyOwnership.UNKNOWN, sent, TxDisplayCacheEntry.ICON_SENT, null),
+            // Own withdrawal still in Platform's queue: an internal transfer until the payout is on Core.
+            Case(ShieldedActivityKindTag.WITHDRAWAL, CounterpartyOwnership.OWN, resolve(R.string.transaction_row_internal_transfer), TxDisplayCacheEntry.ICON_INTERNAL, null),
+            Case(ShieldedActivityKindTag.WITHDRAWAL, CounterpartyOwnership.OWN_PAID_ON_CORE, null, null, ShieldedRowSkip.KIND_NOT_SHOWN),
+            Case(ShieldedActivityKindTag.WITHDRAWAL, CounterpartyOwnership.EXTERNAL, sent, TxDisplayCacheEntry.ICON_SENT, null),
+            Case(ShieldedActivityKindTag.WITHDRAWAL, CounterpartyOwnership.UNKNOWN, null, null, ShieldedRowSkip.OWNERSHIP_UNKNOWN),
+            Case(ShieldedActivityKindTag.IDENTITY_TOP_UP, CounterpartyOwnership.OWN, resolve(R.string.transaction_row_identity_top_up), TxDisplayCacheEntry.ICON_SENT, null),
+            Case(ShieldedActivityKindTag.IDENTITY_TOP_UP, CounterpartyOwnership.EXTERNAL, sent, TxDisplayCacheEntry.ICON_SENT, null),
+            Case(ShieldedActivityKindTag.IDENTITY_TOP_UP, CounterpartyOwnership.UNKNOWN, sent, TxDisplayCacheEntry.ICON_SENT, null)
+        )
+        for (c in cases) {
+            val label = "tag ${c.tag} ${c.own}"
+            val plan = planOrSkip(entry(c.tag), resolve, c.own)
+            val detail = detailOf(entry(c.tag), c.own)
+            if (c.skip != null) {
+                assertEquals(label, ShieldedRowPlan.Skipped(c.skip), plan)
+                assertNull(label, detail)
+                continue
+            }
+            val row = (plan as ShieldedRowPlan.Row).entry
+            assertEquals(label, c.title, row.title)
+            assertEquals(label, c.icon, row.iconType)
+            assertEquals(label, TxDisplayCacheEntry.BG_SENT, row.iconBgType)
+            assertEquals(label, TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
+            // −principal whoever the counterparty is.
+            assertEquals(label, -5_000L, row.valueSatoshis)
+            // Own unshield / withdrawal moves are signless; a top-up and every send are signed.
+            val ownMove = c.own == CounterpartyOwnership.OWN && c.tag != ShieldedActivityKindTag.IDENTITY_TOP_UP
+            assertEquals(label, ownMove, row.signless)
+            detail!!
+            assertEquals(label, R.string.external_send_balance_name_shielded, detail.fromBalanceRes)
+            val expectedTo = when {
+                c.own != CounterpartyOwnership.OWN -> null
+                c.tag == ShieldedActivityKindTag.UNSHIELD -> R.string.external_send_balance_name_platform
+                c.tag == ShieldedActivityKindTag.WITHDRAWAL -> R.string.external_send_balance_name_core
+                else -> R.string.external_send_balance_name_identity
+            }
+            assertEquals(label, expectedTo, detail.toBalanceRes)
+            if (c.title == sent) assertEquals(label, R.string.transaction_details_amount_sent, detail.titleRes)
+        }
+        // A pending send to someone else reads "Sent" with a "Pending" status.
+        val pending = planRow(
+            entry(ShieldedActivityKindTag.WITHDRAWAL, status = ShieldedActivityStatus.PENDING),
+            resolve,
+            CounterpartyOwnership.EXTERNAL
+        )!!
+        assertEquals(sent, pending.title)
+        assertEquals(resolve(R.string.transaction_row_status_pending), pending.statusText)
+    }
+
+    @Test
+    fun ownershipDoesNotChangeTheOwnByConstructionKinds() {
+        for (tag in listOf(
+            ShieldedActivityKindTag.SHIELD,
+            ShieldedActivityKindTag.IDENTITY_CREATE,
+            ShieldedActivityKindTag.SHIELD_FROM_IDENTITY,
+            ShieldedActivityKindTag.RECEIVED,
+            ShieldedActivityKindTag.SENT
+        )) {
+            val own = planRow(entry(tag), resolve, CounterpartyOwnership.OWN)
+            for (other in listOf(CounterpartyOwnership.EXTERNAL, CounterpartyOwnership.UNKNOWN)) {
+                assertEquals("tag $tag $other", own, planRow(entry(tag), resolve, other))
+            }
+        }
+    }
+
+    // ── Counterparty decoding ──────────────────────────────────────────
+
+    private val testnet = org.bitcoinj.params.TestNet3Params.get()
+    private val decode: (ByteArray) -> String? = { decodeCoreScriptAddress(it, testnet) }
+    private val hash = ByteArray(20) { (it + 1).toByte() }
+
+    @Test
+    fun coreScript_decodesP2pkhAndP2shOnly() {
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        val p2sh = byteArrayOf(0xa9.toByte(), 0x14) + hash + byteArrayOf(0x87.toByte())
+        val p2pkhAddress = decode(p2pkh)!!
+        val p2shAddress = decode(p2sh)!!
+        // Round-trip through Base58Check: version byte + the script's hash160 (testnet 140 / 19).
+        assertTrue(org.bitcoinj.core.Base58.decodeChecked(p2pkhAddress).contentEquals(byteArrayOf(140.toByte()) + hash))
+        assertTrue(org.bitcoinj.core.Base58.decodeChecked(p2shAddress).contentEquals(byteArrayOf(19) + hash))
+        assertTrue(p2pkhAddress.startsWith("y")) // testnet P2PKH
+        // The same hash on the testnet params the app uses.
+        assertEquals(org.bitcoinj.core.Address.fromPubKeyHash(testnet, hash).toString(), p2pkhAddress)
+
+        assertNull(decode(p2pkh.copyOf(24)))
+        assertNull(decode(byteArrayOf(0x6a, 0x01, 0x00))) // OP_RETURN
+        val wrongOp = p2pkh.copyOf().also { it[23] = 0x87.toByte() }
+        assertNull(decode(wrongOp))
+        assertNull(decode(ByteArray(0)))
+        // Non-minimal pushes of the hash are not the P2PKH / P2SH templates.
+        val pushData1 = byteArrayOf(0x76, 0xa9.toByte(), 0x4c, 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        assertNull(decode(pushData1))
+        assertNull(decode(byteArrayOf(0xa9.toByte(), 0x4c, 0x14) + hash + byteArrayOf(0x87.toByte())))
+        // An unparseable script (push longer than the script) and a trailing byte.
+        assertNull(decode(byteArrayOf(0x76, 0xa9.toByte(), 0x14) + ByteArray(5)))
+        assertNull(decode(p2pkh + byteArrayOf(0x00)))
+        assertNull(decode(p2sh + byteArrayOf(0x00)))
+    }
+
+    @Test
+    fun platformAddress_decodesTheStorageEncodingOnly() {
+        assertTrue(platformAddressHashOf(byteArrayOf(0x00) + hash)!!.contentEquals(hash))
+        assertTrue(platformAddressHashOf(byteArrayOf(0x01) + hash)!!.contentEquals(hash))
+        assertNull(platformAddressHashOf(byteArrayOf(0xb0.toByte()) + hash))
+        assertNull(platformAddressHashOf(hash))
+        assertNull(platformAddressHashOf(ByteArray(43)))
+    }
+
+    @Test
+    fun counterpartyQuery_perKind() {
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        assertTrue(
+            counterpartyQueryFor(entry(ShieldedActivityKindTag.WITHDRAWAL, counterparty = p2pkh), decode)
+                is CounterpartyQuery.CoreAddress
+        )
+        assertEquals(
+            CounterpartyQuery.Undecodable,
+            counterpartyQueryFor(entry(ShieldedActivityKindTag.WITHDRAWAL, counterparty = ByteArray(43)), decode)
+        )
+        assertTrue(
+            counterpartyQueryFor(entry(ShieldedActivityKindTag.UNSHIELD, counterparty = byteArrayOf(0) + hash), decode)
+                is CounterpartyQuery.PlatformAddressHash
+        )
+        assertEquals(
+            CounterpartyQuery.Undecodable,
+            counterpartyQueryFor(entry(ShieldedActivityKindTag.UNSHIELD, counterparty = p2pkh), decode)
+        )
+        assertTrue(
+            counterpartyQueryFor(entry(ShieldedActivityKindTag.IDENTITY_TOP_UP, identityId = ByteArray(32)), decode)
+                is CounterpartyQuery.Identity
+        )
+        assertEquals(
+            CounterpartyQuery.Undecodable,
+            counterpartyQueryFor(entry(ShieldedActivityKindTag.IDENTITY_TOP_UP), decode)
+        )
+        for (tag in listOf(0, 1, 2, 3, 6, 8)) {
+            assertEquals("tag $tag", CounterpartyQuery.NotNeeded, counterpartyQueryFor(entry(tag, counterparty = p2pkh), decode))
+        }
+        // 7 ShieldedSpend: looked up by its counterparty's shape, like the kind it reads as.
+        val spend = ShieldedActivityKindTag.SHIELDED_SPEND
+        assertTrue(counterpartyQueryFor(entry(spend, counterparty = p2pkh), decode) is CounterpartyQuery.CoreAddress)
+        assertTrue(
+            counterpartyQueryFor(entry(spend, counterparty = byteArrayOf(1) + hash), decode)
+                is CounterpartyQuery.PlatformAddressHash
+        )
+        assertTrue(counterpartyQueryFor(entry(spend, identityId = ByteArray(32)), decode) is CounterpartyQuery.Identity)
+        assertEquals(CounterpartyQuery.Undecodable, counterpartyQueryFor(entry(spend, counterparty = ByteArray(5)), decode))
+        assertEquals(CounterpartyQuery.NotNeeded, counterpartyQueryFor(entry(spend), decode))
+        assertEquals(CounterpartyQuery.NotNeeded, counterpartyQueryFor(entry(spend, counterparty = ByteArray(43)), decode))
+        assertEquals(
+            CounterpartyQuery.NotNeeded,
+            counterpartyQueryFor(
+                entry(spend, counterparty = p2pkh, direction = ShieldedActivityDirection.INTERNAL),
+                decode
+            )
+        )
+        // Address-bearing queries never print the address.
+        assertFalse(
+            counterpartyQueryFor(entry(ShieldedActivityKindTag.WITHDRAWAL, counterparty = p2pkh), decode)
+                .toString().contains(decode(p2pkh)!!)
+        )
+    }
+
+    // ── 7 ShieldedSpend: re-read by its counterparty ───────────────────
+
+    @Test
+    fun shieldedSpend_readsAsTheKindItsCounterpartyNames() {
+        val spend = ShieldedActivityKindTag.SHIELDED_SPEND
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        val platform = byteArrayOf(0) + hash
+        val identity = ByteArray(32) { 5 }
+        val sent = resolve(R.string.transaction_row_status_sent)
+        val unshielded = resolve(R.string.transaction_row_unshielded)
+
+        // Platform address → Unshield.
+        assertEquals(unshielded, planRow(entry(spend, counterparty = platform), resolve, CounterpartyOwnership.OWN)!!.title)
+        assertEquals(sent, planRow(entry(spend, counterparty = platform), resolve, CounterpartyOwnership.EXTERNAL)!!.title)
+        // Core script → Withdrawal, with the withdrawal's ownership rules.
+        assertEquals(
+            resolve(R.string.transaction_row_internal_transfer),
+            planRow(entry(spend, counterparty = p2pkh), resolve, CounterpartyOwnership.OWN)!!.title
+        )
+        assertEquals(sent, planRow(entry(spend, counterparty = p2pkh), resolve, CounterpartyOwnership.EXTERNAL)!!.title)
+        assertEquals(
+            ShieldedRowPlan.Skipped(ShieldedRowSkip.KIND_NOT_SHOWN),
+            planOrSkip(entry(spend, counterparty = p2pkh), resolve, CounterpartyOwnership.OWN_PAID_ON_CORE)
+        )
+        assertEquals(
+            ShieldedRowPlan.Skipped(ShieldedRowSkip.OWNERSHIP_UNKNOWN),
+            planOrSkip(entry(spend, counterparty = p2pkh), resolve, CounterpartyOwnership.UNKNOWN)
+        )
+        // Identity → the registration look when own, otherwise a send.
+        val ownIdentity = planRow(entry(spend, identityId = identity), resolve, CounterpartyOwnership.OWN)!!
+        assertEquals(resolve(R.string.transaction_row_identity_registration), ownIdentity.title)
+        assertEquals(sent, planRow(entry(spend, identityId = identity), resolve, CounterpartyOwnership.EXTERNAL)!!.title)
+        // Orchard address → an unresolved "Shielded Spend", signed.
+        val orchard = planRow(entry(spend, counterparty = ByteArray(43)), resolve, CounterpartyOwnership.UNKNOWN)!!
+        assertEquals(resolve(R.string.transaction_row_shielded_spend), orchard.title)
+        assertEquals(resolve(R.string.transaction_route_shielded), orchard.routeLabel)
+        assertFalse(orchard.signless)
+        // Every reclassified row is −principal, also with no recorded fee (every
+        // restored spend); every detail carries the restore note.
+        for (e in listOf(
+            entry(spend, counterparty = platform),
+            entry(spend, identityId = identity),
+            entry(spend, counterparty = platform, feeCredits = null),
+            entry(spend, counterparty = p2pkh, feeCredits = null),
+            entry(spend, identityId = identity, feeCredits = null),
+            entry(spend, counterparty = ByteArray(43), feeCredits = null)
+        )) {
+            assertEquals(-5_000L, planRow(e, resolve, CounterpartyOwnership.OWN)!!.valueSatoshis)
+            assertTrue(detailOf(e)!!.restoredSpend)
+        }
+        assertFalse(detailOf(entry(ShieldedActivityKindTag.SENT))!!.restoredSpend)
+        // No target — an own spend with only self-change (the live kind-7 shape:
+        // amount 0, fee known) or a self-transfer — stays unshown.
+        for (e in listOf(
+            entry(spend, amountCredits = 0L),
+            entry(spend),
+            entry(spend, counterparty = platform, direction = ShieldedActivityDirection.INTERNAL),
+            entry(spend, identityId = identity, direction = ShieldedActivityDirection.IN)
+        )) {
+            assertEquals(ShieldedRowPlan.Skipped(ShieldedRowSkip.KIND_NOT_SHOWN), planOrSkip(e, resolve, CounterpartyOwnership.OWN))
+            assertNull(detailOf(e))
+        }
+    }
+
+    @Test
+    fun shieldedSpendTarget_byShape() {
+        val spend = ShieldedActivityKindTag.SHIELDED_SPEND
+        assertEquals(ShieldedSpendTarget.PLATFORM_ADDRESS, shieldedSpendTargetOf(entry(spend, counterparty = byteArrayOf(0) + hash)))
+        assertEquals(ShieldedSpendTarget.CORE_SCRIPT, shieldedSpendTargetOf(entry(spend, counterparty = ByteArray(23))))
+        assertEquals(ShieldedSpendTarget.SHIELDED_ADDRESS, shieldedSpendTargetOf(entry(spend, counterparty = ByteArray(43))))
+        // A counterparty wins over an identity id; an identity needs exactly 32 bytes.
+        assertEquals(
+            ShieldedSpendTarget.CORE_SCRIPT,
+            shieldedSpendTargetOf(entry(spend, counterparty = ByteArray(25), identityId = ByteArray(32)))
+        )
+        assertEquals(ShieldedSpendTarget.IDENTITY, shieldedSpendTargetOf(entry(spend, identityId = ByteArray(32))))
+        assertEquals(ShieldedSpendTarget.NONE, shieldedSpendTargetOf(entry(spend, identityId = ByteArray(31))))
+        assertEquals(ShieldedSpendTarget.NONE, shieldedSpendTargetOf(entry(spend)))
+        // Only kind 7 has a target.
+        assertEquals(
+            ShieldedSpendTarget.NONE,
+            shieldedSpendTargetOf(entry(ShieldedActivityKindTag.SENT, counterparty = byteArrayOf(0) + hash))
+        )
+    }
+
+    // ── Display addresses ──────────────────────────────────────────────
+
+    @Test
+    fun counterpartyDisplayAddress_perShape() {
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        // Core script → Base58 on the network.
+        assertEquals(decode(p2pkh), counterpartyDisplayAddress(entry(ShieldedActivityKindTag.WITHDRAWAL, counterparty = p2pkh), testnet))
+        // Platform address → bech32m (0xb0 P2PKH / 0x80 P2SH), decodable by the send-side parser.
+        val platformP2pkh = counterpartyDisplayAddress(entry(ShieldedActivityKindTag.UNSHIELD, counterparty = byteArrayOf(0) + hash), testnet)!!
+        assertTrue(platformP2pkh.startsWith("tdash1"))
+        val decoded = decodePlatformAddress(platformP2pkh, org.dash.wallet.common.payments.parsers.AddressNetwork.DASH_TESTNET)!!
+        assertEquals(0, decoded.addressType)
+        assertTrue(decoded.hash.contentEquals(hash))
+        val platformP2sh = counterpartyDisplayAddress(entry(ShieldedActivityKindTag.UNSHIELD, counterparty = byteArrayOf(1) + hash), testnet)!!
+        assertEquals(1, decodePlatformAddress(platformP2sh, org.dash.wallet.common.payments.parsers.AddressNetwork.DASH_TESTNET)!!.addressType)
+        // Orchard → bech32m with the 0x10 type byte (DIP-0018), round-tripping.
+        val raw43 = ByteArray(43) { (it * 3).toByte() }
+        val orchard = counterpartyDisplayAddress(entry(ShieldedActivityKindTag.SENT, counterparty = raw43), testnet)!!
+        assertTrue(decodeOrchardAddress(orchard, "tdash")!!.contentEquals(raw43))
+        // Mainnet HRP.
+        assertTrue(
+            counterpartyDisplayAddress(entry(ShieldedActivityKindTag.SENT, counterparty = raw43), org.bitcoinj.params.MainNetParams.get())!!
+                .startsWith("dash1")
+        )
+        // None / undecodable.
+        assertNull(counterpartyDisplayAddress(entry(ShieldedActivityKindTag.SENT), testnet))
+        assertNull(counterpartyDisplayAddress(entry(ShieldedActivityKindTag.WITHDRAWAL, counterparty = ByteArray(5)), testnet))
+    }
+
+    // ── Restored own shields (Core → Shielded) ─────────────────────────
+
+    private fun received(idByte: Int, amountCredits: Long, accountIndex: Int = 0) = entry(
+        ShieldedActivityKindTag.RECEIVED,
+        amountCredits = amountCredits,
+        feeCredits = null,
+        id = "%02x".format(idByte).repeat(32),
+        accountIndex = accountIndex,
+        timestampMs = 0L,
+        direction = ShieldedActivityDirection.IN
+    )
+
+    @Test
+    fun ownShieldDuplicates_matchOnlyTheExactNoteValue_oneEntryPerLock() {
+        val note = 49_980_000L
+        val a = received(1, note)
+        val b = received(2, note)
+        val other = received(3, note + 1_000L)
+        // One lock: one of the two equal receives (row-id order), never the other amount.
+        assertEquals(setOf(shieldedHistoryRowId(0, a.id)), ownShieldReceivedDuplicates(listOf(b, other, a), listOf(note)))
+        // Two locks of that value: both.
+        assertEquals(
+            setOf(shieldedHistoryRowId(0, a.id), shieldedHistoryRowId(0, b.id)),
+            ownShieldReceivedDuplicates(listOf(a, b, other), listOf(note, note))
+        )
+        // A credit off by one is a different amount.
+        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(received(4, note - 1)), listOf(note)))
+        // No locks: nothing.
+        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(a), emptyList()))
+        // Only Received entries are ever matched.
+        assertEquals(
+            emptySet<String>(),
+            ownShieldReceivedDuplicates(listOf(entry(ShieldedActivityKindTag.SHIELD, amountCredits = note)), listOf(note))
+        )
+    }
+
+    @Test
+    fun ownShieldDuplicates_aLiveShieldEntryConsumesItsLockFirst() {
+        val note = 49_980_000L
+        val live = entry(ShieldedActivityKindTag.SHIELD_FROM_ASSET_LOCK, amountCredits = note, id = "0a".repeat(32))
+        val thirdParty = received(1, note)
+        // The lock is this live shield's: a receive of the same amount is someone else's.
+        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(live, thirdParty), listOf(note)))
+        assertEquals(
+            setOf(shieldedHistoryRowId(0, thirdParty.id)),
+            ownShieldReceivedDuplicates(listOf(live, thirdParty), listOf(note, note))
+        )
+    }
+
+    @Test
+    fun planRows_dropsOwnShieldDuplicates_andCountsThem() {
+        val duplicate = received(1, 49_980_000L)
+        val genuine = received(2, 12_000L)
+        val plan = planShieldedHistoryRows(
+            listOf(duplicate, genuine),
+            { CounterpartyOwnership.UNKNOWN },
+            resolve,
+            ownShieldReceivedDuplicates(listOf(duplicate, genuine), listOf(49_980_000L))
+        )
+        assertEquals(listOf(shieldedHistoryRowId(0, genuine.id)), plan.rows.map { it.rowId })
+        assertEquals(12L, plan.rows.single().valueSatoshis)
+        assertEquals(mapOf(ShieldedRowSkip.OWN_SHIELD_DUPLICATE to 1), plan.skipped)
+    }
+
+    @Test
+    fun shieldLockNoteCredits_isLockCreditsMinusThePoolFee() {
+        // 100_000 duffs → 100_000_000 credits − (20_000 + 50_000_000).
+        assertEquals(listOf(49_980_000L), shieldLockNoteCredits(listOf(100_000L), 20_000L))
+        // At or below the fee, non-positive, or overflowing: no note value.
+        assertEquals(emptyList<Long>(), shieldLockNoteCredits(listOf(50_020L, 50_000L, 0L, -5L, Long.MAX_VALUE), 20_000L))
+        assertEquals(listOf(1_000L), shieldLockNoteCredits(listOf(50_021L), 20_000L))
+        assertEquals(emptyList<Long>(), shieldLockNoteCredits(listOf(100_000L), -1L))
+        assertEquals(emptyList<Long>(), shieldLockNoteCredits(listOf(100_000L), Long.MAX_VALUE))
+    }
+
+    // ── Unknown dates ──────────────────────────────────────────────────
+
+    @Test
+    fun undatedEntry_sortsAfterEveryDatedRow_newestChainPositionFirst() {
+        val dated = planRow(entry(ShieldedActivityKindTag.RECEIVED, timestampMs = 1L), resolve)!!
+        val pos9 = planShieldedHistoryRowOrSkip(received(1, 1_000L), CounterpartyOwnership.UNKNOWN, resolve, 9L)
+        val pos2 = planShieldedHistoryRowOrSkip(received(2, 1_000L), CounterpartyOwnership.UNKNOWN, resolve, 2L)
+        val noPos = planShieldedHistoryRowOrSkip(received(0xff, 1_000L), CounterpartyOwnership.UNKNOWN, resolve, null)
+        val times = listOf(pos9, pos2, noPos).map { (it as ShieldedRowPlan.Row).entry.time }
+        assertTrue(times.all { it < 0 })
+        // ORDER BY time DESC: dated first, then position 9, 2, then the position-less row.
+        assertEquals(listOf(dated.time) + times, (listOf(dated.time) + times).sortedDescending())
+        // Stable: the same inputs give the same time; the account breaks a shared-entry tie.
+        assertEquals(times[0], unknownDateSortTime(received(1, 1_000L), 9L))
+        assertTrue(unknownDateSortTime(received(1, 1_000L, accountIndex = 1), 9L) != times[0])
+        // An absurd position is treated as unknown rather than overflowing the band.
+        assertTrue(unknownDateSortTime(received(1, 1_000L), Long.MAX_VALUE) < 0)
+        // A dated entry keeps its time; the position is ignored.
+        assertEquals(1L, (planShieldedHistoryRowOrSkip(entry(ShieldedActivityKindTag.RECEIVED, timestampMs = 1L), CounterpartyOwnership.OWN, resolve, 9L) as ShieldedRowPlan.Row).entry.time)
+    }
+
+    @Test
+    fun unknownDateRow_isShieldedOnly() {
+        val shieldedId = shieldedHistoryRowId(0, entryHex)
+        assertTrue(isUnknownDateHistoryRow(shieldedId, unknownDateSortTime(received(1, 1L), 3L)))
+        assertTrue(isUnknownDateHistoryRow(shieldedId, 0L))
+        assertFalse(isUnknownDateHistoryRow(shieldedId, 1L))
+        // L1 rows are never date-unknown, whatever their time.
+        assertFalse(isUnknownDateHistoryRow("cd".repeat(32), 0L))
+        assertFalse(isUnknownDateHistoryRow("cd".repeat(32), -5L))
+    }
+
+    @Test
+    fun minNotePosition_joinsTheEntrysCmxsToTheNotes() {
+        val cmxA = ByteArray(32) { 1 }
+        val cmxB = ByteArray(32) { 2 }
+        val positions = mapOf("01".repeat(32) to 40L, "02".repeat(32) to 12L)
+        assertEquals(12L, minNotePositionOf(entry(2, noteCmxs = cmxA + cmxB), positions))
+        assertEquals(40L, minNotePositionOf(entry(2, noteCmxs = cmxA + ByteArray(32) { 9 }), positions))
+        // Outgoing-only (no own note), malformed list, or no notes: unknown.
+        assertNull(minNotePositionOf(entry(2, noteCmxs = ByteArray(32) { 9 }), positions))
+        assertNull(minNotePositionOf(entry(2, noteCmxs = cmxA.copyOf(31)), positions))
+        assertNull(minNotePositionOf(entry(2), positions))
+        assertNull(minNotePositionOf(entry(2, noteCmxs = cmxA), emptyMap()))
+    }
+
+    @Test
+    fun undatedDetail_keepsTheUnknownTime() {
+        assertEquals(0L, detailOf(received(1, 1_000L))!!.timestampMs)
+    }
+}

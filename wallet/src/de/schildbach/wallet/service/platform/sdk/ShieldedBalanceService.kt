@@ -39,22 +39,153 @@ enum class ShieldedActivityDirection { IN, OUT, INTERNAL }
  * @param id stable row id — the SDK's `entryId` (sha256 of the entry's
  *   visible output commitments) as lowercase hex; usable as a list key.
  * @param direction see [ShieldedActivityDirection].
- * @param amount principal amount (fees excluded), converted from Platform
- *   credits to [Dash] (floor at 1e11 credits / DASH → 1e8 duffs / DASH).
- * @param timestampMs record time, Unix milliseconds.
+ * @param timestampMs record time, Unix milliseconds; `0` = UNKNOWN. The SDK
+ *   stamps live-recorded entries with the wall clock, but every scan-derived
+ *   entry (a restore, and every third-party receive) carries `created_at_ms: 0`
+ *   — chain data has no per-note time (rs-platform-wallet `activity.rs`,
+ *   `derive_activity_from_scan_data`). Never render it as the epoch.
  * @param memo decoded UTF-8 text memo, or null when the entry carries no
  *   (readable) memo. Never logged by the service.
- * @param pending true while the entry's state transition has not been
- *   confirmed by a shielded sync pass. Failed entries are not surfaced.
  */
 data class ShieldedActivityEntry(
     val id: String,
     val direction: ShieldedActivityDirection,
-    val amount: Dash,
     val timestampMs: Long,
     val memo: String?,
+    /**
+     * The SDK's `ShieldedActivityKind::tag` (see [ShieldedActivityKindTag]).
+     * Passed through unchanged: an unknown future tag is kept so a consumer
+     * can decide to skip it rather than render it as a known kind.
+     */
+    val kindTag: Int,
+    /** ZIP-32 account index of the sub-wallet the entry belongs to (part of the row key). */
+    val accountIndex: Int,
+    /** Principal amount in Platform credits (never negative), exact (the unfloored source of [amount]). */
+    val amountCredits: Long,
+    /**
+     * The state-transition fee in Platform credits, or null when the SDK did
+     * not record one (`hasFee == false`) or recorded an invalid (negative)
+     * value. Null means UNKNOWN, never zero.
+     */
+    val feeCredits: Long?,
+    /** Settlement state, as the SDK recorded it. */
+    val status: ShieldedActivityStatus,
+    /**
+     * The SDK's raw counterparty bytes (43-byte Orchard address, 21-byte
+     * serialized Platform address, or a Core output script), empty when none.
+     * Address data: never logged (see [toString]).
+     */
+    val counterparty: ByteArray = ByteArray(0),
+    /**
+     * The identity the kind carries (created / funding / topped-up identity
+     * for kinds 6 / 8 / 9), empty otherwise. Never logged.
+     */
+    val identityId: ByteArray = ByteArray(0),
+    /**
+     * The SDK's `noteCmxs`: the concatenated 32-byte commitments of the
+     * entry's wallet-visible outputs (own notes and OVK-recovered sends).
+     * Links an entry to its `shielded_notes` rows (see [minNotePositionOf]).
+     */
+    val noteCmxs: ByteArray = ByteArray(0),
+    /** The Platform block height the SDK recorded the entry at, or null when it has none. */
+    val blockHeight: Long? = null
+) {
+    /**
+     * Principal amount (fees excluded), [amountCredits] converted from Platform
+     * credits to [Dash] (floor at 1e11 credits / DASH → 1e8 duffs / DASH).
+     */
+    val amount: Dash
+        get() = creditsToDash(amountCredits)
+
+    /**
+     * True while the entry's state transition has not been confirmed by a
+     * shielded sync pass ([ShieldedActivityStatus.PENDING]).
+     */
     val pending: Boolean
-)
+        get() = status == ShieldedActivityStatus.PENDING
+
+    /** Value-free: amounts, memo, ids and counterparties never reach a log. */
+    override fun toString(): String =
+        "ShieldedActivityEntry(kindTag=$kindTag, direction=$direction, status=$status)"
+}
+
+/**
+ * One [ShieldedBalanceService.observeShieldedActivityOrNotReady] emission: the
+ * ready wallet's mapped activity, newest first. [walletIdHex] identifies the
+ * wallet the rows belong to — never log it.
+ */
+class ShieldedActivitySnapshot(
+    val walletIdHex: String,
+    val entries: List<ShieldedActivityEntry>
+) {
+    override fun toString(): String = "ShieldedActivitySnapshot(entries=${entries.size})"
+}
+
+/**
+ * Settlement state of a surfaced [ShieldedActivityEntry]: the SDK's own status
+ * tag. [UNKNOWN] is its "cannot tell yet" state; [FAILED] a definitively failed
+ * operation (its notes were never spent — it moved nothing), shown in the
+ * history as such.
+ */
+enum class ShieldedActivityStatus { PENDING, CONFIRMED, UNKNOWN, FAILED }
+
+/**
+ * The value, in credits, of every note commitment the wallet's store knows, keyed
+ * by cmx as lowercase hex: [own] = the wallet's own notes (`shielded_notes`, spent
+ * or not), [outgoing] = the OVK-recovered notes it sent to others
+ * (`shielded_outgoing_notes`). The evidence [reconstructedPrincipalCredits]
+ * rebuilds an entry's principal from when the SDK recorded none.
+ */
+class ShieldedNoteValues(val own: Map<String, Long>, val outgoing: Map<String, Long>) {
+    /** Value-free: note values never reach a log. */
+    override fun toString(): String = "ShieldedNoteValues(own=${own.size}, outgoing=${outgoing.size})"
+
+    companion object {
+        val EMPTY = ShieldedNoteValues(emptyMap(), emptyMap())
+    }
+}
+
+/**
+ * The SDK's `ShieldedActivityKind::tag` values (`ShieldedActivityEntity.kindTag`
+ * at the pinned SDK). Kept as plain ints because the column is an int and a
+ * future SDK may add tags this app does not know.
+ */
+object ShieldedActivityKindTag {
+    /** Type 15: the wallet's Platform addresses → its own pool. */
+    const val SHIELD = 0
+
+    /** Type 18: a Core asset lock → the pool (the Core tx renders as an L1 row). */
+    const val SHIELD_FROM_ASSET_LOCK = 1
+
+    /** A note received from another wallet. */
+    const val RECEIVED = 2
+
+    /** Type 16: pool → another Orchard address. */
+    const val SENT = 3
+
+    /** Type 17: pool → a transparent Platform address. */
+    const val UNSHIELD = 4
+
+    /** Type 19: pool → Core (the Core tx renders as an L1 row). */
+    const val WITHDRAWAL = 5
+
+    /** Type 20: pool → a new identity (username registration). */
+    const val IDENTITY_CREATE = 6
+
+    /**
+     * An own spend the SDK could not classify further: live, an own-change-only
+     * spend (amount 0, fee recorded); restored, the scan deriver's residual (no
+     * fee — rs-platform-wallet `activity.rs`). At the pinned SDK it never
+     * carries a counterparty.
+     */
+    const val SHIELDED_SPEND = 7
+
+    /** Type 21: an identity → the pool. */
+    const val SHIELD_FROM_IDENTITY = 8
+
+    /** Type 22: pool → an existing identity (top-up). */
+    const val IDENTITY_TOP_UP = 9
+}
 
 /**
  * Outcome payload of [ShieldedBalanceService.shieldFromWallet] on the
@@ -274,10 +405,73 @@ interface ShieldedBalanceService {
 
     /**
      * Live shielded activity timeline, newest first. Emits an empty list
-     * until [ensureShieldedReady] succeeds. Failed entries and entries
-     * with unrecognized directions are not surfaced.
+     * until [ensureShieldedReady] succeeds. Entries with an unrecognized
+     * status or direction are not surfaced; failed ones are, as
+     * [ShieldedActivityStatus.FAILED].
      */
     fun observeShieldedActivity(): Flow<List<ShieldedActivityEntry>>
+
+    /**
+     * Same timeline as [observeShieldedActivity], scoped to the ACTIVE (ready)
+     * wallet, but with "not ready" kept distinct from "no activity": emits
+     * `null` while no wallet is ready (flag off, before [ensureShieldedReady],
+     * after a wipe reset) and the mapped list — possibly empty, which then
+     * really means empty — once one is. Consumers that DELETE derived state on
+     * an empty list (the Home history rows) must use this, never
+     * [observeShieldedActivity]: unknown is not empty. Each snapshot names the
+     * wallet it was read from, so a consumer can tell a wallet switch apart.
+     */
+    fun observeShieldedActivityOrNotReady(): Flow<ShieldedActivitySnapshot?>
+
+
+    /**
+     * Whose [entry]'s counterparty is, checked against the SDK store of the
+     * wallet [walletIdHex] (the snapshot's wallet — never another): a Core
+     * withdrawal address in that wallet's `core_addresses` accounts, an
+     * unshield's Platform address in its `platform_addresses`, a topped-up
+     * identity in its `identities`; an own withdrawal address the SDK already
+     * holds a wallet output for is [CounterpartyOwnership.OWN_PAID_ON_CORE].
+     * [CounterpartyOwnership.UNKNOWN] when the counterparty cannot be decoded
+     * or the network is unknown. Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when a store read fails — transient,
+     *   never an answer: callers keep what they show and retry.
+     */
+    suspend fun counterpartyOwnership(walletIdHex: String, entry: ShieldedActivityEntry): CounterpartyOwnership
+
+    /**
+     * The note value, in credits, each of [walletIdHex]'s own Core → Shielded
+     * asset locks (`fundingTypeRaw` 5, any status) put into the pool: the lock's
+     * duffs × 1000 minus the Type 18 pool fee at the network's CURRENT protocol
+     * version (`compute_minimum_shielded_fee(2) + asset_lock_base_cost`,
+     * rs-platform-wallet `fund_from_asset_lock.rs` — the recipient receives
+     * exactly `lock_value − pool_fee`). Evidence for
+     * [ownShieldReceivedDuplicates]; a lock whose value is not above the fee is
+     * left out. Empty when the wallet has no such lock. Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when the lock read or the fee estimate
+     *   fails — transient, never "no locks".
+     */
+    suspend fun ownShieldLockNoteCredits(walletIdHex: String): List<Long> = emptyList()
+
+    /**
+     * The commitment-tree position of every note (spent or not) of
+     * [walletIdHex], keyed by its cmx as lowercase hex — the chain-order
+     * evidence for entries whose date is unknown ([minNotePositionOf]). Reads
+     * off the main thread.
+     *
+     * @throws ShieldedStoreReadException when the note read fails.
+     */
+    suspend fun notePositionsByCmx(walletIdHex: String): Map<String, Long> = emptyMap()
+
+    /**
+     * The value of every own and OVK-recovered outgoing note of [walletIdHex]
+     * ([ShieldedNoteValues]). Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when a note read fails — transient,
+     *   never "no notes".
+     */
+    suspend fun noteValuesByCmx(walletIdHex: String): ShieldedNoteValues = ShieldedNoteValues.EMPTY
 
     /**
      * Live [ShieldedSyncStatus] for the shielded runtime. Starts at

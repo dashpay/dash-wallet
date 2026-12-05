@@ -290,6 +290,39 @@ class ShieldedBalanceServiceTest {
         override fun observeActivity(walletId: ByteArray): Flow<List<ShieldedActivityEntity>> =
             activityFlow.onStart { activityFailure?.let { throw it } }
 
+        /** Own Core addresses / Platform address hashes (hex) / identity ids (hex), per wallet id hex. */
+        val ownCoreAddresses = mutableSetOf<Pair<String, String>>()
+        val ownPlatformHashes = mutableSetOf<Pair<String, String>>()
+        val ownIdentities = mutableSetOf<Pair<String, String>>()
+
+        @Volatile
+        var ownershipFailure: Throwable? = null
+
+        private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
+
+        override suspend fun isOwnCoreAddress(walletId: ByteArray, address: String): Boolean {
+            ownershipFailure?.let { throw it }
+            return (walletId.hex() to address) in ownCoreAddresses
+        }
+
+        /** Core addresses (per wallet id hex) the SDK holds a wallet output for. */
+        val paidCoreAddresses = mutableSetOf<Pair<String, String>>()
+
+        override suspend fun walletHoldsOutputTo(walletId: ByteArray, address: String): Boolean {
+            ownershipFailure?.let { throw it }
+            return (walletId.hex() to address) in paidCoreAddresses
+        }
+
+        override suspend fun isOwnPlatformAddress(walletId: ByteArray, addressHash: ByteArray): Boolean {
+            ownershipFailure?.let { throw it }
+            return (walletId.hex() to addressHash.hex()) in ownPlatformHashes
+        }
+
+        override suspend fun isOwnIdentity(walletId: ByteArray, identityId: ByteArray): Boolean {
+            ownershipFailure?.let { throw it }
+            return (walletId.hex() to identityId.hex()) in ownIdentities
+        }
+
         override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? = defaultAddress
 
         override suspend fun ownPlatformAddressOrNull(
@@ -531,7 +564,10 @@ class ShieldedBalanceServiceTest {
         afterStopFallbackBump: suspend () -> Unit = {},
         freshFundingBlocked: suspend () -> Boolean = { false },
         seedAssetLockKind: (String, AssetLockKind) -> Unit = { _, _ -> },
-        fundingStore: PlatformFundingStore = FundingStore()
+        fundingStore: PlatformFundingStore = FundingStore(),
+        coreScriptToAddress: (ByteArray) -> String? = {
+            decodeCoreScriptAddress(it, org.bitcoinj.params.TestNet3Params.get())
+        }
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = config(enabled, l1ShadowEnabled, lastBalanceDuffs, consumed),
@@ -549,7 +585,8 @@ class ShieldedBalanceServiceTest {
         freshFundingBlocked = freshFundingBlocked,
         seedAssetLockKind = seedAssetLockKind,
         fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock(),
-        platformFundingStore = fundingStore
+        platformFundingStore = fundingStore,
+        coreScriptToAddress = coreScriptToAddress
     )
 
     /** In-memory [PlatformFundingStore]: a pending record, a completion-unconfirmed set, or a read failure. */
@@ -1635,6 +1672,190 @@ class ShieldedBalanceServiceTest {
         assertEquals(Dash(150_000_001L), service.observeShieldedBalance().first())
     }
 
+    private fun ownershipEntry(kindTag: Int, counterparty: ByteArray = ByteArray(0), identityId: ByteArray = ByteArray(0)) =
+        toShieldedActivityEntry(
+            activity(entryId = 1, direction = 1, status = 1, kindTag = kindTag, fee = 1L, hasFee = true)
+        )!!.copy(counterparty = counterparty, identityId = identityId)
+
+    @Test
+    fun counterpartyOwnership_resolvesEachKindAgainstTheGivenWallet() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        val hash = ByteArray(20) { 0x11 }
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        val address = org.bitcoinj.core.Base58.encodeChecked(140, hash)
+        val identity = ByteArray(32) { 0x22 }
+        val hashHex = "11".repeat(20)
+        val withdrawal = ownershipEntry(ShieldedActivityKindTag.WITHDRAWAL, counterparty = p2pkh)
+        val unshield = ownershipEntry(ShieldedActivityKindTag.UNSHIELD, counterparty = byteArrayOf(0) + hash)
+        val topUp = ownershipEntry(ShieldedActivityKindTag.IDENTITY_TOP_UP, identityId = identity)
+
+        // Nothing stored for this wallet: external.
+        assertEquals(CounterpartyOwnership.EXTERNAL, service.counterpartyOwnership(walletIdHex, withdrawal))
+        assertEquals(CounterpartyOwnership.EXTERNAL, service.counterpartyOwnership(walletIdHex, unshield))
+        assertEquals(CounterpartyOwnership.EXTERNAL, service.counterpartyOwnership(walletIdHex, topUp))
+
+        source.ownCoreAddresses += walletIdHex to address
+        source.ownPlatformHashes += walletIdHex to hashHex
+        source.ownIdentities += walletIdHex to "22".repeat(32)
+        // Own address, payout not yet on Core (withdrawal queue): an own move.
+        assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, withdrawal))
+        source.paidCoreAddresses += walletIdHex to address
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, withdrawal))
+        assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, unshield))
+        assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, topUp))
+        // Scoped to the wallet asked about: another wallet's rows do not count.
+        val other = "cd".repeat(32)
+        assertEquals(CounterpartyOwnership.EXTERNAL, service.counterpartyOwnership(other, withdrawal))
+
+        // Undecodable counterparty or a malformed wallet id: unknown.
+        assertEquals(
+            CounterpartyOwnership.UNKNOWN,
+            service.counterpartyOwnership(walletIdHex, ownershipEntry(ShieldedActivityKindTag.WITHDRAWAL, ByteArray(5)))
+        )
+        assertEquals(CounterpartyOwnership.UNKNOWN, service.counterpartyOwnership("zz", withdrawal))
+        // A failed READ is not an answer: it throws, for the caller to retry.
+        source.ownershipFailure = IllegalStateException("db closed")
+        for (e in listOf(withdrawal, unshield, topUp)) {
+            try {
+                service.counterpartyOwnership(walletIdHex, e)
+                fail("expected ShieldedStoreReadException")
+            } catch (expected: ShieldedStoreReadException) {
+            }
+        }
+    }
+
+    @Test
+    fun counterpartyOwnership_withoutNetworkVersions_isUnknownForWithdrawals() = runBlocking {
+        val source = readySource()
+        val service = service(source, coreScriptToAddress = { null })
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + ByteArray(20) + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        assertEquals(
+            CounterpartyOwnership.UNKNOWN,
+            service.counterpartyOwnership(walletIdHex, ownershipEntry(ShieldedActivityKindTag.WITHDRAWAL, p2pkh))
+        )
+    }
+
+    @Test
+    fun ownShieldLockNoteCredits_lockValueMinusTheCurrentPoolFee_failedReadThrows() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        // No lock: empty, and the fee is not even read.
+        source.feeCredits = { throw IllegalStateException("must not be read") }
+        assertEquals(emptyList<Long>(), service.ownShieldLockNoteCredits(walletIdHex))
+
+        source.feeCredits = { 20_000L }
+        source.shieldLocks = {
+            listOf(
+                PendingWalletShieldLock("aa:0", 5, 100_000L),
+                // At or below the pool fee: it can have credited no note.
+                PendingWalletShieldLock("bb:0", 4, 50_000L)
+            )
+        }
+        // 100_000 duffs = 100_000_000 credits − (20_000 + 50_000 duffs × 1000).
+        assertEquals(listOf(49_980_000L), service.ownShieldLockNoteCredits(walletIdHex))
+        assertEquals(emptyList<Long>(), service.ownShieldLockNoteCredits("zz"))
+
+        // Unreadable is not "no locks".
+        source.shieldLocks = { throw IllegalStateException("db closed") }
+        try {
+            service.ownShieldLockNoteCredits(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+        source.shieldLocks = { listOf(PendingWalletShieldLock("aa:0", 5, 100_000L)) }
+        source.feeCredits = { throw IllegalStateException("manager gone") }
+        try {
+            service.ownShieldLockNoteCredits(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+    }
+
+    @Test
+    fun notePositionsByCmx_keysEveryNoteByCmxHex_failedReadThrows() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        source.notesFlow.value = listOf(note(value = 1L, nullifierSeed = 1).copy(position = 7L))
+        source.spentNotesFlow.value = listOf(note(value = 2L, isSpent = true, nullifierSeed = 2).copy(position = 3L))
+        assertEquals(
+            mapOf("65".repeat(32) to 7L, "66".repeat(32) to 3L),
+            service.notePositionsByCmx(walletIdHex)
+        )
+        assertEquals(emptyMap<String, Long>(), service.notePositionsByCmx("zz"))
+    }
+
+    @Test
+    fun noteValuesByCmx_ownAndOutgoingNotes_failedReadThrows() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        source.notesFlow.value = listOf(note(value = 11L, nullifierSeed = 1))
+        source.spentNotesFlow.value = listOf(note(value = 22L, isSpent = true, nullifierSeed = 2))
+        source.outgoingFlow.value = listOf(
+            ShieldedOutgoingNoteEntity(
+                walletId = walletIdBytes,
+                accountIndex = 0,
+                cmx = ByteArray(32) { 9 },
+                recipient = ByteArray(43),
+                value = 33L,
+                memo = ByteArray(0),
+                blockHeight = 1L,
+                createdAt = java.util.Date(0),
+                lastUpdated = java.util.Date(0)
+            )
+        )
+        val values = service.noteValuesByCmx(walletIdHex)
+        assertEquals(mapOf("65".repeat(32) to 11L, "66".repeat(32) to 22L), values.own)
+        assertEquals(mapOf("09".repeat(32) to 33L), values.outgoing)
+        // Value-free toString.
+        assertFalse(values.toString().contains("33"))
+        // A malformed wallet id reads nothing; a failed read is never "no notes".
+        assertTrue(service.noteValuesByCmx("zz").own.isEmpty())
+        source.outgoingFailure = IllegalStateException("db closed")
+        try {
+            service.noteValuesByCmx(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+    }
+
+    @Test
+    fun activityEntity_carriesNoteCmxs() {
+        val cmxs = ByteArray(64) { it.toByte() }
+        val entry = toShieldedActivityEntry(
+            activity(entryId = 1, direction = 0, status = 1, kindTag = 2).copy(noteCmxs = cmxs)
+        )!!
+        assertArrayEquals(cmxs, entry.noteCmxs)
+    }
+
+    @Test
+    fun activityEntity_carriesCounterpartyAndIdentity_toStringRedacts() {
+        val entity = activity(entryId = 1, direction = 1, status = 1, kindTag = 5, amount = 123_456_000L)
+            .copy(counterparty = byteArrayOf(9, 8, 7), identityId = ByteArray(32) { 3 })
+        val entry = toShieldedActivityEntry(entity)!!
+        assertArrayEquals(byteArrayOf(9, 8, 7), entry.counterparty)
+        assertArrayEquals(ByteArray(32) { 3 }, entry.identityId)
+        assertFalse(entry.toString().contains("123456"))
+        assertFalse(entry.toString().contains(entry.id))
+    }
+
+    @Test
+    fun activityOrNotReady_nullBeforeReady_thenTheReadyWalletsRealList() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+
+        // Unknown is not empty: not-ready is null, not an empty list.
+        assertNull(service.observeShieldedActivityOrNotReady().first())
+        assertTrue(service.ensureShieldedReady())
+
+        val empty = service.observeShieldedActivityOrNotReady().first()
+        assertNotNull(empty)
+        assertTrue(empty!!.entries.isEmpty())
+
+        source.activityFlow.value = listOf(activity(entryId = 1, direction = 1, status = 1))
+        assertEquals(1, service.observeShieldedActivityOrNotReady().first()!!.entries.size)
+    }
+
     @Test
     fun activityFlow_emptyBeforeReady_thenMapsSortsAndFilters() = runBlocking {
         val source = readySource()
@@ -1649,17 +1870,19 @@ class ShieldedBalanceServiceTest {
                 memo = textMemo("thanks!")
             ),
             activity(entryId = 3, direction = 2, status = 1, amount = 1_000L, createdAtMs = 200L),
-            // Filtered: failed status.
+            // Kept, as failed.
             activity(entryId = 4, direction = 0, status = 2, amount = 9_000L, createdAtMs = 400L),
             // Filtered: unknown direction tag.
             activity(entryId = 5, direction = 9, status = 1, amount = 9_000L, createdAtMs = 500L)
         )
         assertTrue(service.ensureShieldedReady())
 
-        val entries = service.observeShieldedActivity().first()
-        assertEquals(3, entries.size)
+        val all = service.observeShieldedActivity().first()
+        assertEquals(4, all.size)
         // Newest first.
-        assertEquals(listOf(300L, 200L, 100L), entries.map { it.timestampMs })
+        assertEquals(listOf(400L, 300L, 200L, 100L), all.map { it.timestampMs })
+        assertEquals(ShieldedActivityStatus.FAILED, all[0].status)
+        val entries = all.drop(1)
 
         val received = entries[0]
         assertEquals(ShieldedActivityDirection.IN, received.direction)
@@ -4087,10 +4310,26 @@ class ShieldedBalanceServiceTest {
     // ── Pure mapping: activity entity ─────────────────────────────────────
 
     @Test
-    fun activityEntity_failedOrUnknownDirection_isNotSurfaced() {
-        assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 2)))
+    fun activityEntity_unknownStatusOrDirection_isNotSurfaced_failedIs() {
+        // A failed entry is surfaced as such: the history shows it "Failed".
+        assertEquals(
+            ShieldedActivityStatus.FAILED,
+            toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 2))!!.status
+        )
+        assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 4)))
         assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 3, status = 1)))
         assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = -1, status = 1)))
+    }
+
+    @Test
+    fun activityEntity_carriesTheBlockHeightOnlyWhenRecorded() {
+        val base = activity(entryId = 1, direction = 1, status = 1)
+        assertNull(toShieldedActivityEntry(base)!!.blockHeight)
+        assertEquals(
+            77L,
+            toShieldedActivityEntry(base.copy(blockHeight = 77L, hasBlockHeight = true))!!.blockHeight
+        )
+        assertNull(toShieldedActivityEntry(base.copy(blockHeight = 77L, hasBlockHeight = false))!!.blockHeight)
     }
 
     @Test
@@ -4108,6 +4347,46 @@ class ShieldedBalanceServiceTest {
         assertEquals(1_234L, entry.timestampMs)
         assertEquals("note", entry.memo)
         assertFalse(entry.pending)
+    }
+
+    @Test
+    fun activityEntity_carriesKindAccountCreditsFeeAndStatus() {
+        val entry = toShieldedActivityEntry(
+            activity(
+                entryId = 2, direction = 1, status = 3, amount = 2_796_148_800L,
+                kindTag = 6, fee = 203_851_200L, hasFee = true, accountIndex = 4
+            )
+        )!!
+        assertEquals(6, entry.kindTag)
+        assertEquals(4, entry.accountIndex)
+        assertEquals(2_796_148_800L, entry.amountCredits)
+        assertEquals(203_851_200L, entry.feeCredits)
+        assertEquals(ShieldedActivityStatus.UNKNOWN, entry.status)
+        assertFalse(entry.pending)
+        assertEquals(
+            ShieldedActivityStatus.PENDING,
+            toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 0))!!.status
+        )
+        assertEquals(
+            ShieldedActivityStatus.CONFIRMED,
+            toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 1))!!.status
+        )
+        // An unknown future status tag is not surfaced (it might be a failure).
+        assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 4)))
+    }
+
+    @Test
+    fun activityEntity_feeIsNullWhenNotRecordedOrInvalid_neverZero() {
+        assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 1, status = 1, fee = 5L))!!.feeCredits)
+        assertNull(
+            toShieldedActivityEntry(activity(entryId = 1, direction = 1, status = 1, fee = -1L, hasFee = true))!!
+                .feeCredits
+        )
+        assertEquals(
+            0L,
+            toShieldedActivityEntry(activity(entryId = 1, direction = 1, status = 1, fee = 0L, hasFee = true))!!
+                .feeCredits
+        )
     }
 
     // ── Pure mapping: Orchard address codec ───────────────────────────────
@@ -5505,17 +5784,21 @@ class ShieldedBalanceServiceTest {
         createdAtMs: Long = 0L,
         memo: ByteArray = ByteArray(0),
         spentNullifiers: ByteArray = ByteArray(0),
-        noteCmxs: ByteArray = ByteArray(0)
+        noteCmxs: ByteArray = ByteArray(0),
+        kindTag: Int = 3,
+        fee: Long = 0L,
+        hasFee: Boolean = false,
+        accountIndex: Int = 0
     ) = ShieldedActivityEntity(
         walletId = walletIdBytes,
-        accountIndex = 0,
+        accountIndex = accountIndex,
         entryId = ByteArray(32).also { it[0] = entryId.toByte() },
-        kindTag = 3,
+        kindTag = kindTag,
         direction = direction,
         status = status,
         amount = amount,
-        fee = 0L,
-        hasFee = false,
+        fee = fee,
+        hasFee = hasFee,
         blockHeight = 0L,
         hasBlockHeight = false,
         createdAtMs = createdAtMs,
