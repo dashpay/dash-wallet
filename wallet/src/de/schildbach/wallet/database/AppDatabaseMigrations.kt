@@ -326,6 +326,58 @@ class AppDatabaseMigrations {
         }
 
         /**
+         * Schema 25 backfill of the Home filter's shielded categories on SHIELDED rows
+         * (`source = 1`): their old SENT (1) becomes SHIELDED_SENT (64) and their old
+         * RECEIVED (2) becomes SHIELDED_RECEIVED (128), and the plain bits go (dashwallet-ios
+         * maps a shielded entry only to the shielded categories). The stored bits prove
+         * this: the shielded planner set SENT exactly for an outgoing entry and RECEIVED for
+         * any other. Its own next pass ([de.schildbach.wallet.service.platform.sdk.ShieldedHistoryRowSync],
+         * which re-plans every shielded row on start) refines an INTERNAL entry to both bits.
+         */
+        internal const val SQL_24_TO_25_SHIELDED_ROWS =
+            "UPDATE `tx_display_cache` SET `filterFlags` = (`filterFlags` & ~3) | " +
+                "(CASE WHEN (`filterFlags` & 1) != 0 THEN 64 ELSE 0 END) | " +
+                "(CASE WHEN (`filterFlags` & 2) != 0 THEN 128 ELSE 0 END) " +
+                "WHERE `source` = 1"
+
+        /**
+         * Schema 25 backfill on the L1 own-pool moves: an L1 row is `signless` only when the
+         * SDK row planner authored it as this wallet's own Core → Shielded shield (SENT) or
+         * its own Shielded → Core unshield payout (RECEIVED) (`AssetLockKind.isPoolTransfer`;
+         * no other L1 writer sets it). They become SHIELDED_SENT / SHIELDED_RECEIVED and lose
+         * the plain bit, as `l1CategoryFlags` plans them now (dashwallet-ios: an own shield is
+         * `.moved`, so not Sent; an own withdrawal receipt is not Received).
+         */
+        internal const val SQL_24_TO_25_L1_POOL_MOVES =
+            "UPDATE `tx_display_cache` SET `filterFlags` = (`filterFlags` & ~3) | " +
+                "(CASE WHEN (`filterFlags` & 1) != 0 THEN 64 ELSE 0 END) | " +
+                "(CASE WHEN (`filterFlags` & 2) != 0 THEN 128 ELSE 0 END) " +
+                "WHERE `source` = 0 AND `signless` = 1"
+
+        /**
+         * Schema 24 → 25: the Home filter's new category bits (Rewards 16, Masternode 32,
+         * Shielded sent 64, Shielded received 128). No column changes; data only.
+         *
+         * Only what the stored columns PROVE is rewritten here ([SQL_24_TO_25_SHIELDED_ROWS],
+         * [SQL_24_TO_25_L1_POOL_MOVES]). A coinbase, a masternode special tx or a Core → someone
+         * else's Shielded payment cannot be told from its row (titles are localized text, the
+         * route pill too), so those rows keep their flags and are re-flagged from their
+         * source data after the upgrade, flags only and fail closed (a source that cannot be
+         * read leaves the row as it is and is retried):
+         * - after the cutover by the SDK display pass (`planL1DisplaySync`, which applies
+         *   `l1CategoryFlags` to every existing row it walks; its full reconcile walk runs
+         *   ~10 s after start and then every 60 s while in the foreground);
+         * - before it by `TxDisplayCacheService`'s per-wallet-load legacy re-flag of the
+         *   dashj coinbase / provider transactions (`planLegacyCategoryReflag`).
+         */
+        val migration24to25 = object : Migration(24, 25) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(SQL_24_TO_25_SHIELDED_ROWS)
+                database.execSQL(SQL_24_TO_25_L1_POOL_MOVES)
+            }
+        }
+
+        /**
          * CrowdNode was removed, so its transactions are no longer grouped. If the cache still
          * holds a "crowdnode" group, clear both caches when the database opens, before any query
          * runs. TxDisplayCacheService then rebuilds history from the wallet as soon as it loads,

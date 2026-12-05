@@ -205,7 +205,8 @@ class CutoverUiDataServiceTest {
     fun rowPlan_shieldAndUnshieldCarryTransferIcon() {
         // Shield: an INTERNAL asset lock classified SHIELD — "Internal Transfer"
         // routed "Transparent → Shielded", signless, the double-arrows transfer
-        // icon, still in the Sent filter bucket (its value keeps its sign).
+        // icon, in the Shielded sent filter bucket only (an own pool move is no
+        // Sent, as on iOS; its value keeps its sign).
         val shield = planL1TxRow(
             record(net = -300_000, context = 1, direction = 2),
             AssetLockKind.SHIELD
@@ -216,12 +217,12 @@ class CutoverUiDataServiceTest {
         assertTrue(shield.valueDuffs < 0)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, shield.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, shield.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_SENT, shield.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_SENT, shield.filterFlags)
         assertFalse(shield.isIncoming)
 
         // Unshield: the INCOMING AssetUnlock — "Internal Transfer" routed
         // "Shielded → Transparent", signless, the same transfer treatment,
-        // positive value in the Received filter bucket, and NON-incoming so it
+        // positive value in the Shielded received filter bucket (not Received), and NON-incoming so it
         // can never fire a coins-received notification.
         val unshield = planL1TxRow(
             record(net = 300_000, context = 1, direction = 0),
@@ -232,7 +233,7 @@ class CutoverUiDataServiceTest {
         assertTrue(unshield.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, unshield.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, unshield.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, unshield.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED, unshield.filterFlags)
         assertEquals(300_000L, unshield.valueDuffs)
         assertFalse(unshield.isIncoming)
     }
@@ -291,7 +292,13 @@ class CutoverUiDataServiceTest {
             assertEquals(-1, plan.statusRes)
             assertEquals(TxDisplayCacheEntry.ICON_SENT, plan.iconType)
             assertEquals(TxDisplayCacheEntry.BG_SENT, plan.iconBgType)
-            assertEquals(TxDisplayCacheEntry.FLAG_SENT, plan.filterFlags)
+            // A Core → Shielded payment is Shielded sent AND Sent (iOS), the Platform kinds Sent.
+            val expectedFlags = if (kind.isShieldSend) {
+                TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_SHIELDED_SENT
+            } else {
+                TxDisplayCacheEntry.FLAG_SENT
+            }
+            assertEquals(expectedFlags, plan.filterFlags)
             assertEquals("the burn, fee excluded", -3_000_000L, plan.valueDuffs)
             assertFalse(plan.isIncoming)
         }
@@ -305,7 +312,7 @@ class CutoverUiDataServiceTest {
         assertEquals(R.string.transaction_row_internal_transfer, shield.titleRes)
         assertTrue(shield.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, shield.iconType)
-        assertEquals(TxDisplayCacheEntry.FLAG_SENT, shield.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_SENT, shield.filterFlags)
     }
 
     @Test
@@ -383,7 +390,7 @@ class CutoverUiDataServiceTest {
         assertFalse(pending.signless)
         assertEquals(TxDisplayCacheEntry.ICON_SENT, pending.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, pending.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_SENT, pending.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_SHIELDED_SENT, pending.filterFlags)
         assertFalse(pending.isIncoming)
 
         val sent = planL1TxRow(r, AssetLockKind.SHIELD_EXTERNAL, lockStatusRaw = 4, shieldRecipientAddress = address)
@@ -436,7 +443,7 @@ class CutoverUiDataServiceTest {
         assertFalse(row.signless)
         assertEquals(-3_000_000L, row.valueSatoshis)
         assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
-        assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_SHIELDED_SENT, row.filterFlags)
         assertTrue(plan.notifyIncoming.isEmpty())
     }
 
@@ -641,7 +648,8 @@ class CutoverUiDataServiceTest {
         val row = plan.inserts.single()
         assertEquals(resolve(R.string.transaction_row_status_mining_reward), row.title)
         assertEquals(TxDisplayCacheEntry.ICON_RECEIVED, row.iconType)
-        assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, row.filterFlags)
+        // Rewards only, never Received (dashwallet-ios `categories(of:)`).
+        assertEquals(TxDisplayCacheEntry.FLAG_REWARDS, row.filterFlags)
         assertEquals(450_000_000L, row.valueSatoshis)
         // Any other kind, or an unpopulated one, stays a plain receive.
         for (kind in listOf(TX_TYPE_KIND_STANDARD, TX_TYPE_KIND_UNKNOWN)) {
@@ -661,7 +669,10 @@ class CutoverUiDataServiceTest {
         )
         val plan = planL1DisplaySync(listOf(coinbaseRecord(7)), mapOf(cached.rowId to cached), emptySet(), resolve, now)
         assertEquals(
-            cached.copy(title = resolve(R.string.transaction_row_status_mining_reward)),
+            cached.copy(
+                title = resolve(R.string.transaction_row_status_mining_reward),
+                filterFlags = TxDisplayCacheEntry.FLAG_REWARDS
+            ),
             plan.updates.single()
         )
         // Idempotent: the relabelled row produces no further update.
@@ -1326,7 +1337,7 @@ class CutoverUiDataServiceTest {
         assertTrue(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, row.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_SENT, row.filterFlags)
         assertEquals(existing.valueSatoshis, row.valueSatoshis)
         assertEquals(existing.time, row.time)
         assertEquals(existing.comment, row.comment)
@@ -1339,7 +1350,7 @@ class CutoverUiDataServiceTest {
         // An unshield row cached "Received" + green arrow before its UNSHIELD
         // classification resolved (the verified on-device S22 state) — the
         // kind re-stamp rewrites title/icon/background while keeping the
-        // positive value and the Received filter bucket, and never notifies.
+        // positive value and moves it to the Shielded received filter bucket, and never notifies.
         val r = record(firstByte = 6, net = 300_000, context = 3, direction = 0)
         val existing = cacheEntry(
             rowId = displayHex(6),
@@ -1361,7 +1372,7 @@ class CutoverUiDataServiceTest {
         assertTrue(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, row.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, row.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED, row.filterFlags)
         assertEquals(300_000L, row.valueSatoshis)
         assertTrue(plan.notifyIncoming.isEmpty())
 
@@ -1412,7 +1423,7 @@ class CutoverUiDataServiceTest {
         assertTrue(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, row.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, row.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED, row.filterFlags)
         assertEquals(250_000L, row.valueSatoshis)
         assertTrue(plan.notifyIncoming.isEmpty())
     }

@@ -21,23 +21,30 @@ import org.bitcoinj.core.Transaction
 import org.bitcoinj.core.TransactionBag
 import de.schildbach.wallet.transactions.WalletTransactionFilter
 
-enum class TxFilterType {
-    RECEIVED, SENT, ALL, GIFT_CARD
+/**
+ * The direction a dashj transaction is matched on by [TxDirectionFilter]: the
+ * per-transaction sent/received test the dashj-era display-cache writer uses for the
+ * row's [de.schildbach.wallet.database.entity.TxDisplayCacheEntry.FLAG_SENT] /
+ * [de.schildbach.wallet.database.entity.TxDisplayCacheEntry.FLAG_RECEIVED] bits. The
+ * Home filter itself is the category set of [TxFilterCategory].
+ */
+enum class TxDirection {
+    RECEIVED, SENT, ALL
 }
 
 class TxDirectionFilter(
-    val direction: TxFilterType,
+    val direction: TxDirection,
     private val bag: TransactionBag
 ): WalletTransactionFilter {
     override fun matches(tx: Transaction): Boolean {
-        if (direction == TxFilterType.ALL) {
+        if (direction == TxDirection.ALL) {
             return true
         }
 
         val isSent = tx.getValue(bag).signum() < 0
         val isInternal = tx.purpose == Transaction.Purpose.KEY_ROTATION
 
-        return !isInternal && ((direction == TxFilterType.SENT && isSent) ||
-                               (direction == TxFilterType.RECEIVED && !isSent))
+        return !isInternal && ((direction == TxDirection.SENT && isSent) ||
+                               (direction == TxDirection.RECEIVED && !isSent))
     }
 }

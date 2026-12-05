@@ -52,7 +52,8 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
 import de.schildbach.wallet.service.L1SyncStatusService
 import de.schildbach.wallet.service.L1SyncUiStatus
-import de.schildbach.wallet.transactions.TxFilterType
+import de.schildbach.wallet.transactions.TxFilterCategory
+import de.schildbach.wallet.transactions.TxFilterUiState
 import de.schildbach.wallet.ui.dashpay.BaseContactsViewModel
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -165,14 +166,13 @@ class MainViewModel @Inject constructor(
     val cachedRows: StateFlow<List<HistoryRowView>> get() = txDisplayCacheService.cachedRows
     val transactions: Flow<PagingData<HistoryRowView>> get() = txDisplayCacheService.transactions
 
-    private val _transactionsDirection = MutableStateFlow(TxFilterType.ALL)
-    var transactionsDirection: TxFilterType
-        get() = _transactionsDirection.value
-        set(value) {
-            _transactionsDirection.value = value
-            savedStateHandle[DIRECTION_KEY] = value
-            txDisplayCacheService.setFilter(value)
-        }
+    /**
+     * The Home history filter (multi-select categories + the Rewards/Masternode gates).
+     * ViewModel state only: it survives rotation with this ViewModel and is never
+     * persisted, so every launch starts with everything selected (dashwallet-ios parity).
+     */
+    private val _txFilterState = MutableStateFlow(TxFilterUiState())
+    val txFilterState: StateFlow<TxFilterUiState> = _txFilterState.asStateFlow()
 
     private val _isBlockchainSynced = MutableLiveData<Boolean>()
     val isBlockchainSynced: LiveData<Boolean>
@@ -389,10 +389,19 @@ class MainViewModel @Inject constructor(
     // end DashPay
 
     init {
-        // Restore the saved filter and prime the service with it.
-        val savedDirection: TxFilterType = savedStateHandle[DIRECTION_KEY] ?: TxFilterType.ALL
-        _transactionsDirection.value = savedDirection
-        txDisplayCacheService.setFilter(savedDirection)
+        // Prime the service with the initial (unfiltered) selection, then keep the gated
+        // filter rows in step with the history. A failed gate read keeps the previous
+        // gates (unknown is never "offered") and is retried.
+        txDisplayCacheService.setFilter(_txFilterState.value.queryMask)
+        txDisplayCacheService.observeFilterGates()
+            .flowOn(Dispatchers.IO)
+            .retryWhen { e, attempt ->
+                log.warn("filter gate read failed (attempt {}): {}", attempt, e.javaClass.simpleName)
+                delay(readRetryDelayMs(attempt))
+                true
+            }
+            .onEach { gates -> updateTxFilter { it.copy(gates = gates) } }
+            .launchIn(viewModelScope)
         log.info("STARTUP MainViewModel init at {}", System.currentTimeMillis())
 
         // ANR FIX — this collector MUST NOT run on the main thread.
@@ -634,21 +643,55 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch { walletUIConfig.set(WalletUIConfig.SHOW_TAP_TO_HIDE_HINT, false) }
     }
 
-    fun logDirectionChangedEvent(direction: TxFilterType) {
-        val directionParameter = when (direction) {
-            TxFilterType.ALL -> "all_transactions"
-            TxFilterType.SENT -> "sent_transactions"
-            TxFilterType.RECEIVED -> "received_transactions"
-            TxFilterType.GIFT_CARD -> "gift_cards"
+    /** The filter sheet's "All" row: every category selected. */
+    fun selectAllTxFilters() = updateTxFilter(logChange = true) { it.withAll() }
+
+    /** A filter row's "Only" button: [category] alone. */
+    fun selectOnlyTxFilter(category: TxFilterCategory) = updateTxFilter(logChange = true) { it.withOnly(category) }
+
+    /** A filter row's checkbox; the last checked offered box stays checked. */
+    fun toggleTxFilter(category: TxFilterCategory) = updateTxFilter(logChange = true) { it.withToggled(category) }
+
+    /**
+     * Apply [transform] to the filter state and hand the resulting query mask to the
+     * history service (applied live). [logChange]: a user change, logged once when the
+     * selection actually changed.
+     */
+    private fun updateTxFilter(logChange: Boolean = false, transform: (TxFilterUiState) -> TxFilterUiState) {
+        val before = _txFilterState.value
+        val after = transform(before)
+        if (after == before) return
+        _txFilterState.value = after
+        if (after.queryMask != before.queryMask) txDisplayCacheService.setFilter(after.queryMask)
+        if (logChange && after.selected != before.selected) logFilterChangedEvent(after)
+    }
+
+    /**
+     * The existing filter analytics event, with which categories are shown: "all_transactions",
+     * a single category's name (the old values for Sent / Received / Gift cards) or "multiple".
+     * No new events; nothing about the history itself is logged.
+     */
+    private fun logFilterChangedEvent(state: TxFilterUiState) {
+        val single = state.selectedOffered.singleOrNull()
+        val parameter = when {
+            state.allSelected -> "all_transactions"
+            single == TxFilterCategory.SENT -> "sent_transactions"
+            single == TxFilterCategory.RECEIVED -> "received_transactions"
+            single == TxFilterCategory.GIFT_CARD -> "gift_cards"
+            single == TxFilterCategory.REWARDS -> "rewards"
+            single == TxFilterCategory.MASTERNODE -> "masternode"
+            single == TxFilterCategory.SHIELDED_SENT -> "shielded_sent"
+            single == TxFilterCategory.SHIELDED_RECEIVED -> "shielded_received"
+            else -> "multiple"
         }
         analytics.logEvent(
             AnalyticsConstants.Home.TRANSACTION_FILTER,
             mapOf(
-                AnalyticsConstants.Parameter.VALUE to directionParameter
+                AnalyticsConstants.Parameter.VALUE to parameter
             )
         )
 
-        if (direction == TxFilterType.GIFT_CARD) {
+        if (!state.allSelected && single == TxFilterCategory.GIFT_CARD) {
             analytics.logEvent(AnalyticsConstants.DashSpend.FILTER_GIFT_CARD, mapOf())
         }
     }
@@ -999,7 +1042,6 @@ class MainViewModel @Inject constructor(
     }
 
     companion object {
-        private const val DIRECTION_KEY = "tx_direction"
         private const val TIME_SKEW_TOLERANCE = 3600000L // 1 hour
         /** Retry cadence for the self-healing Platform-availability poll (see init). */
         private const val PLATFORM_AVAILABILITY_RETRY_MS = 30_000L
