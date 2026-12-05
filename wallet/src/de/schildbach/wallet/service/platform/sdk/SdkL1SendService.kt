@@ -657,7 +657,7 @@ interface SdkL1SendSource {
      * SDK 5.2.0-int03, dashpay/platform#6534). It prices one output and no change, leaves out
      * coins worth no more than their own input fee, and counts at most the 500 largest coins,
      * so it is the amount an ORDINARY payment with default coin selection can send, never what
-     * a `SelectionStrategy.ALL` drain delivers. Inputs another in-flight build has reserved are
+     * a `SelectionStrategy.ALL` drain delivers: Send Max stays on the drain and does not use it. Inputs another in-flight build has reserved are
      * not subtracted: the build stays the final check. 0 when nothing above dust can be sent.
      * Null when it cannot be read; never throws but a cancellation. Default null: sources
      * without an engine.
@@ -673,9 +673,8 @@ interface SdkL1SendSource {
      * mutex owned by the SDK binary (the pinned v41int2 AAR exposes no such
      * accessor); the cross-path double-select backstop is the Rust engine's
      * atomic UTXO reservation. The mutex is NOT reentrant: [block] must not
-     * nest another [withCoreSendLock] — the only permitted calls inside are
-     * [sendAllToAddress] and, for a Max sent as a fixed payment,
-     * [sendToAddress]; neither touches this lock. Default: runs
+     * nest another [withCoreSendLock] — the only permitted call inside is
+     * [sendAllToAddress], which never touches this lock. Default: runs
      * [block] directly (sources that don't serialize a drain).
      */
     suspend fun <T> withCoreSendLock(walletIdHex: String, block: suspend () -> T): T = block()
@@ -1558,9 +1557,7 @@ class SdkL1SendService internal constructor(
      * The fee a Max preview shows for a send-all of [spendableDuffs], or null when no send-all
      * of it can deliver anything.
      *
-     * Normally [spendableDuffs] less the engine's Max ([pooledMaxSendableDuffsOrNull]), the
-     * amount a Max send pays out; a Max of 0 is null. Otherwise an ESTIMATE, never a gate:
-     * [sendAllFeeDuffs] for the coins the pooled send-all can
+     * An ESTIMATE, never a gate. It is [sendAllFeeDuffs] for the coins the pooled send-all can
      * spend ([SdkL1SendSource.pooledSpendableUtxoCount]), not capped, since a send-all spends
      * every one of them. The count can still be too high for a moment: a coin received since
      * the last block has no account yet and is counted whatever it is. The preview then
@@ -1570,15 +1567,6 @@ class SdkL1SendService internal constructor(
      * even that is refused: no coin set can deliver from it.
      */
     suspend fun sendAllFeePreviewDuffs(spendableDuffs: Long): Long? {
-        // The engine's Max is what a Max send pays out ([sendToAddress]), so the preview's fee
-        // is whatever it leaves of the balance: the delivered amount the sheet shows is then
-        // the amount sent. The count estimate below only when the engine cannot answer, or
-        // answers with more than this balance (a balance read at another moment).
-        when (val max = pooledMaxSendableDuffsOrNull()) {
-            null -> Unit
-            0L -> return null
-            else -> if (max < spendableDuffs) return spendableDuffs - max
-        }
         val oneCoin = sendAllFeeDuffs(1)
         if (spendableDuffs <= oneCoin) return null
         return sendAllFeeDuffs(pooledUtxoCountOrNull()).takeIf { it < spendableDuffs } ?: oneCoin
@@ -1616,10 +1604,7 @@ class SdkL1SendService internal constructor(
      *
      * @param emptyWallet dashj's send-all mode. PRE-CUTOVER it stays on
      *   dashj (NotBroadcast — today's behavior, byte-identical).
-     *   POST-CUTOVER it pays the engine's own Max
-     *   ([SdkL1SendSource.pooledMaxSendableDuffs], at most [amount]) as an
-     *   ordinary payment under the core-send lock. Only when the engine
-     *   cannot give its Max does it route through the SDK drain
+     *   POST-CUTOVER it routes through the SDK drain
      *   ([SdkL1SendSource.sendAllToAddress] / [CoreSendAllNative]:
      *   `SelectionStrategy::All` over the POOLED `ALL_SPENDABLE` funding
      *   set — BIP44 + BIP32 + every DashPay receival account in ONE
@@ -1725,24 +1710,7 @@ class SdkL1SendService internal constructor(
             }
         }
 
-        // A Max is sent as an ORDINARY payment of the engine's own Max
-        // ([SdkL1SendSource.pooledMaxSendableDuffs]): default coin selection, so a coin worth
-        // less than its input fee is left behind rather than lowering the payment, and a
-        // wallet of more than 500 coins still sends its largest 500 instead of failing. Never
-        // more than [amount], the balance the user confirmed: coins that arrived since stay.
-        // Read before the hold, like the floor below, so a failure is NotBroadcast. The drain
-        // stays the fallback when the engine cannot answer.
-        val maxPayDuffs: Long? = if (emptyWallet) {
-            when (val max = source.pooledMaxSendableDuffs(walletIdHex)) {
-                null -> null
-                0L -> return notBroadcast(operation, "nothing above dust is sendable at the fee", null)
-                else -> minOf(max, amount.duffs)
-            }
-        } else {
-            null
-        }
-
-        val sendAllFloor = if (emptyWallet && maxPayDuffs == null) {
+        val sendAllFloor = if (emptyWallet) {
             // Send-all floor (iOS-validated max pattern): pooled spendable −
             // size-based fee reserve. The pooled ALL_SPENDABLE drain delivers
             // BIP44 + BIP32 + every DashPay receival account in ONE
@@ -1796,15 +1764,7 @@ class SdkL1SendService internal constructor(
             // was decided for.
             boundWalletRefusal(walletIdHex)?.let { return@withSharedOrNotBroadcast notBroadcast(operation, it, null) }
             try {
-                val txidHex = if (maxPayDuffs != null) {
-                    // Under the core-send lock, as the drain is, so a Max never interleaves
-                    // with a drain. A shortfall here (another payment took coins since the
-                    // read) is the engine's pre-broadcast insufficient-funds: NotBroadcast.
-                    source.withCoreSendLock(walletIdHex) {
-                        mark.submitting()
-                        source.sendToAddress(walletIdHex, address, maxPayDuffs)
-                    }
-                } else if (sendAllFloor != null) {
+                val txidHex = if (sendAllFloor != null) {
                     // ONE core-send-lock acquisition across BOTH drain attempts:
                     // a concurrent plain send serializes on the same mutex, so
                     // it can no longer slip between the floor attempt and the
@@ -1837,10 +1797,7 @@ class SdkL1SendService internal constructor(
                     mark.submitting()
                     source.sendToAddress(walletIdHex, address, amount.duffs)
                 }
-                log.info(
-                    "SDK {}: broadcast {} duffs to {}…, txid {}",
-                    operation, maxPayDuffs ?: amount.duffs, address.take(8), txidHex
-                )
+                log.info("SDK {}: broadcast {} duffs to {}…, txid {}", operation, amount.duffs, address.take(8), txidHex)
                 // Parity-decider guard, never affects the send result.
                 runCatching { onSelfSpendBroadcast() }
                     .onFailure { log.warn("failed to record the self-spend marker", it) }

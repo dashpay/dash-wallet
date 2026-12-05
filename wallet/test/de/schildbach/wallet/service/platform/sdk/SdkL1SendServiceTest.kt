@@ -165,7 +165,6 @@ class SdkL1SendServiceTest {
             amountDuffs: Long
         ): String {
             sendCalls++
-            if (insideLock) sendCallsInsideLock++
             lastWalletId = walletIdHex
             lastAddress = addressBase58
             lastAmountDuffs = amountDuffs
@@ -185,7 +184,6 @@ class SdkL1SendServiceTest {
         }
 
         var pooledMaxCalls = 0
-        var sendCallsInsideLock = 0
 
         override suspend fun pooledMaxSendableDuffs(walletIdHex: String): Long? {
             pooledMaxCalls++
@@ -1585,54 +1583,15 @@ class SdkL1SendServiceTest {
     }
 
     @Test
-    fun sendAll_paysTheEngineMax_asAFixedPayment_underTheCoreSendLock() = runBlocking {
-        val source = drainReadySource(spendable = 5_000_000L).apply {
-            onPooledMax = { 4_980_000L }
-            onSend = { _, _, _ -> txid }
-        }
-        val result = service(source, enabled = false, cutoverState = "CUT_OVER")
-            .sendToAddress(validAddress, Dash(5_000_000L), emptyWallet = true)
-        assertEquals(SdkWriteResult.Broadcast(txid), result)
-        assertEquals(4_980_000L, source.lastAmountDuffs)
-        assertEquals(1, source.sendCallsInsideLock)
-        assertEquals("the drain is not used", 0, source.sendAllCalls)
-        assertEquals("nor its floor read", 0, source.spendableCalls)
-    }
-
-    @Test
-    fun sendAll_neverPaysMoreThanTheConfirmedAmount() = runBlocking {
-        // Coins arrived after the user confirmed: the engine's Max grew past the confirmed
-        // balance. Only the confirmed amount goes; the rest stays.
-        val source = drainReadySource(spendable = 7_000_000L).apply {
-            onPooledMax = { 6_980_000L }
-            onSend = { _, _, _ -> txid }
-        }
-        service(source, enabled = false, cutoverState = "CUT_OVER")
-            .sendToAddress(validAddress, Dash(5_000_000L), emptyWallet = true)
-        assertEquals(5_000_000L, source.lastAmountDuffs)
-    }
-
-    @Test
-    fun sendAll_isNotBroadcast_whenTheEngineMaxIsZero() = runBlocking {
-        val source = drainReadySource(spendable = 10_000L).apply { onPooledMax = { 0L } }
-        val result = service(source, enabled = false, cutoverState = "CUT_OVER")
-            .sendToAddress(validAddress, Dash(10_000L), emptyWallet = true)
-        assertTrue(result is SdkWriteResult.NotBroadcast)
-        assertEquals(0, source.sendCalls)
-        assertEquals(0, source.sendAllCalls)
-    }
-
-    @Test
-    fun sendAllFeePreview_isTheBalanceLessTheEngineMax() = runBlocking {
-        val source = drainReadySource(spendable = 5_000_000L)
+    fun sendAll_staysOnTheDrain_evenWhenTheEngineGivesItsMax() = runBlocking {
+        // The engine's Max is the amount of a fixed payment, not what a drain delivers; Send
+        // Max keeps the drain and its preview keeps the coin-count estimate.
+        val source = drainReadySource(spendable = 5_000_000L).apply { onPooledMax = { 4_980_000L } }
         val service = service(source, enabled = false, cutoverState = "CUT_OVER")
-        source.onPooledMax = { 4_980_000L }
-        assertEquals(20_000L, service.sendAllFeePreviewDuffs(5_000_000L))
-        // A Max of 0: nothing can arrive.
-        source.onPooledMax = { 0L }
-        assertEquals(null, service.sendAllFeePreviewDuffs(5_000_000L))
-        // A Max at or above this balance (read at another moment): the count estimate.
-        source.onPooledMax = { 6_000_000L }
+        val result = service.sendToAddress(validAddress, Dash(5_000_000L), emptyWallet = true)
+        assertEquals(SdkWriteResult.Broadcast(txid), result)
+        assertEquals(1, source.sendAllCalls)
+        assertEquals(0, source.sendCalls)
         source.onPooledUtxoCount = { 1 }
         assertEquals(19_200L, service.sendAllFeePreviewDuffs(5_000_000L))
     }
