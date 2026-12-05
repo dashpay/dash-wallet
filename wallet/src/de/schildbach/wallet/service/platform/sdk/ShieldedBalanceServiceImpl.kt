@@ -2943,7 +2943,9 @@ class ShieldedBalanceServiceImpl internal constructor(
      * Shielded transfers of [InternalTransferServiceImpl]) bypass External Send. The
      * address-taking [shieldFromCreditsToAddress] / [unshieldToPlatformAddress] are reached only
      * through [ExternalSendServiceImpl] (External Send and the Advanced-mode transfers it serves),
-     * whose `send` schedules it, so each route schedules exactly once.
+     * whose `send` schedules it when the Platform side is this wallet's ([changesPlatformBalance]:
+     * a Platform source, or a known own destination; a third party's address is left to the
+     * ordinary cadence), so each route schedules at most once.
      */
     private fun <T> SdkWriteResult<T>.alsoResyncPlatform(): SdkWriteResult<T> = also {
         if (it is SdkWriteResult.NotBroadcast) return@also

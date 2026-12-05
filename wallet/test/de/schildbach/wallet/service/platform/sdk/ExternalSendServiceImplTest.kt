@@ -287,6 +287,9 @@ class ExternalSendServiceImplTest {
         override suspend fun <T> withFreshCoreFunding(build: suspend () -> T): T? =
             if (freshFundingAllowed) build() else null
 
+        var heldSelfPayment: () -> Set<String> = { emptySet() }
+        override fun heldSelfPaymentAddressHashes(): Set<String> = heldSelfPayment()
+
         override suspend fun ownPlatformRemainderAddress(
             walletIdHex: String,
             excludeHash: ByteArray,
@@ -2344,28 +2347,52 @@ class ExternalSendServiceImplTest {
     // ── Platform-address resync after a Platform-balance change (iOS schedulePlatformResync) ──
 
     @Test
-    fun changesPlatformBalance_everyPlatformLeg_onlyWhenSubmittedOrMaybe() {
+    fun changesPlatformBalance_ownPlatformLegs_onlyWhenSubmittedOrMaybe() {
         val sent = ExternalSendResult.Sent(null)
         val maybe = ExternalSendResult.MayHaveGoneThrough
         val notSent = ExternalSendResult.NotSent(NotSentReason.GENERIC)
-        val platformLegs = listOf(
-            SendBalance.PLATFORM to core, // Platform → Core
-            SendBalance.PLATFORM to ownIdentity, // Platform → Identity
-            SendBalance.PLATFORM to platform, // Platform → Platform
-            SendBalance.PLATFORM to shielded, // Platform → Shielded
-            SendBalance.CORE to platform, // Core → Platform
-            SendBalance.SHIELDED to platform, // Shielded → Platform
-            SendBalance.IDENTITY to platform // Identity → Platform
+        val own = { true }
+        val thirdParty = { false }
+        // Our debit, or a credit to a known own address (Core → Platform: its remainder).
+        val ownLegs = listOf(
+            Triple(SendBalance.PLATFORM, core, thirdParty), // Platform → Core
+            Triple(SendBalance.PLATFORM, ownIdentity, thirdParty), // Platform → Identity
+            Triple(SendBalance.PLATFORM, platform, thirdParty), // Platform → (a third party's) Platform
+            Triple(SendBalance.PLATFORM, shielded, thirdParty), // Platform → Shielded
+            Triple(SendBalance.CORE, platform, thirdParty), // Core → Platform: the remainder is ours
+            Triple(SendBalance.SHIELDED, platform, own), // Shielded → own Platform
+            Triple(SendBalance.IDENTITY, platform, own) // Identity → own Platform
         )
-        for ((from, to) in platformLegs) {
-            assertTrue("$from → $to", changesPlatformBalance(from, to, sent))
-            assertTrue("$from → $to", changesPlatformBalance(from, to, maybe))
-            assertFalse("$from → $to", changesPlatformBalance(from, to, notSent))
+        for ((from, to, isOwn) in ownLegs) {
+            assertTrue("$from → $to", changesPlatformBalance(from, to, sent, isOwn))
+            assertTrue("$from → $to", changesPlatformBalance(from, to, maybe, isOwn))
+            assertFalse("$from → $to", changesPlatformBalance(from, to, notSent, isOwn))
+        }
+        // A third party's Platform address credited from a non-Platform source: ordinary cadence.
+        for (from in listOf(SendBalance.SHIELDED, SendBalance.IDENTITY)) {
+            assertFalse("$from → third-party Platform", changesPlatformBalance(from, platform, sent, thirdParty))
+            assertFalse("$from → third-party Platform", changesPlatformBalance(from, platform, maybe, thirdParty))
         }
         for ((from, to) in listOf(SendBalance.CORE to core, SendBalance.SHIELDED to core, SendBalance.IDENTITY to otherIdentity)) {
-            assertFalse("$from → $to", changesPlatformBalance(from, to, sent))
+            assertFalse("$from → $to", changesPlatformBalance(from, to, sent, own))
         }
-        assertFalse(changesPlatformBalance(SendBalance.CORE, shielded, ExternalSendResult.InterruptedCompletesAutomatically))
+        assertFalse(
+            changesPlatformBalance(SendBalance.CORE, shielded, ExternalSendResult.InterruptedCompletesAutomatically, own)
+        )
+    }
+
+    @Test
+    fun changesPlatformBalance_readsOwnership_onlyForASubmittedNonCoreCreditToAPlatformAddress() {
+        var reads = 0
+        val isOwn = { reads++; true }
+        val sent = ExternalSendResult.Sent(null)
+        changesPlatformBalance(SendBalance.PLATFORM, platform, sent, isOwn)
+        changesPlatformBalance(SendBalance.CORE, platform, sent, isOwn)
+        changesPlatformBalance(SendBalance.SHIELDED, core, sent, isOwn)
+        changesPlatformBalance(SendBalance.SHIELDED, platform, ExternalSendResult.NotSent(NotSentReason.GENERIC), isOwn)
+        assertEquals(0, reads)
+        changesPlatformBalance(SendBalance.SHIELDED, platform, sent, isOwn)
+        assertEquals(1, reads)
     }
 
     @Test
@@ -2393,16 +2420,36 @@ class ExternalSendServiceImplTest {
     }
 
     /**
-     * Shielded ↔ Platform: External Send is the one hook (ShieldedBalanceServiceImpl does not
-     * schedule for its address-taking writes), so each send schedules exactly once.
+     * Shielded → Platform: External Send is the one hook (ShieldedBalanceServiceImpl does not
+     * schedule for its address-taking writes). An unshield to a third party's Platform address
+     * leaves the payer's addresses on the ordinary cadence; one to a held own address, and
+     * Platform → Shielded (our debit), schedule exactly once.
      */
     @Test
-    fun send_shieldedPlatformLegs_scheduleExactlyOnce() = runBlocking {
+    fun send_shieldedPlatformLegs_scheduleOnlyForTheWalletsOwnPlatformSide() = runBlocking {
         var resyncs = 0
-        val shieldedToPlatform = service(source(), onPlatformBalanceChanged = { resyncs++ })
+        val toThirdParty = service(source(), onPlatformBalanceChanged = { resyncs++ })
             .send(SendBalance.SHIELDED, platform, amount, false)
-        assertTrue(shieldedToPlatform is ExternalSendResult.Sent)
-        assertEquals("Shielded → Platform", 1, resyncs)
+        assertTrue(toThirdParty is ExternalSendResult.Sent)
+        assertEquals("Shielded → third-party Platform: no resync", 0, resyncs)
+
+        val maybeToThirdParty = source().apply { shieldedResult = { SdkWriteResult.Ambiguous(RuntimeException("timeout")) } }
+        val maybe = service(maybeToThirdParty, onPlatformBalanceChanged = { resyncs++ })
+            .send(SendBalance.SHIELDED, platform, amount, false)
+        assertEquals(ExternalSendResult.MayHaveGoneThrough, maybe)
+        assertEquals("may have gone through to a third party: no resync", 0, resyncs)
+
+        val heldOwn = source().apply { heldSelfPayment = { setOf(org.bitcoinj.core.Utils.HEX.encode(hash20)) } }
+        val toOwn = service(heldOwn, onPlatformBalanceChanged = { resyncs++ })
+            .send(SendBalance.SHIELDED, platform, amount, false)
+        assertTrue(toOwn is ExternalSendResult.Sent)
+        assertEquals("Shielded → held own Platform", 1, resyncs)
+
+        val unreadable = source().apply { heldSelfPayment = { throw IllegalStateException("unreadable") } }
+        val failClosed = service(unreadable, onPlatformBalanceChanged = { resyncs++ })
+            .send(SendBalance.SHIELDED, platform, amount, false)
+        assertTrue(failClosed is ExternalSendResult.Sent)
+        assertEquals("ownership unreadable: no resync", 1, resyncs)
 
         val platformToShielded = service(source(), onPlatformBalanceChanged = { resyncs++ })
             .send(SendBalance.PLATFORM, shielded, amount, false)

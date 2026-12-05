@@ -462,18 +462,32 @@ internal fun sendableShieldedBalance(balance: Dash, status: ShieldedSyncStatus, 
     if (status == ShieldedSyncStatus.READY && !reconciling) balance else null
 
 /**
- * Whether an External Send outcome may have changed a Platform-address balance, so the
- * Platform-address resync is scheduled (iOS `schedulePlatformResync`): a Platform source or a
- * Platform destination, and a submitted or may-have-gone-through outcome. A provably unsent
- * one changed nothing.
+ * Whether an External Send outcome may have changed one of THIS wallet's Platform-address
+ * balances, so the Platform-address resync is scheduled (iOS `schedulePlatformResync`): a
+ * submitted or may-have-gone-through outcome (a provably unsent one changed nothing) of
+ * - a Platform source (our debit), or
+ * - a credit to a known own Platform address: Core → Platform (its remainder always lands on an
+ *   own address, [ExternalSendSource.ownPlatformRemainderAddress]), or a Platform destination
+ *   [isOwnPlatformDestination] says is a held self-payment row
+ *   ([ExternalSendSource.heldSelfPaymentAddressHashes]: the internal transfer's own-address
+ *   destinations).
+ *
+ * A credit to any other Platform address (a third party's, or an own one pasted in by hand) is
+ * left to the ordinary sync cadence: extra off-cadence scans of the payer's addresses after a
+ * payment to someone else would only be a timing signal linking the payer to it.
+ * [isOwnPlatformDestination] is read only for a submitted non-Core credit to a Platform address.
  */
 internal fun changesPlatformBalance(
     source: SendBalance,
     destination: SendDestination,
-    result: ExternalSendResult
+    result: ExternalSendResult,
+    isOwnPlatformDestination: () -> Boolean
 ): Boolean {
     val submitted = result is ExternalSendResult.Sent || result is ExternalSendResult.MayHaveGoneThrough
-    return submitted && (source == SendBalance.PLATFORM || destination is SendDestination.Platform)
+    if (!submitted) return false
+    if (source == SendBalance.PLATFORM) return true
+    if (destination !is SendDestination.Platform) return false
+    return source == SendBalance.CORE || isOwnPlatformDestination()
 }
 
 internal data class PlatformWithdrawalPreflight(val canWithdraw: Boolean, val estimatedFeeCredits: Long)
@@ -649,6 +663,12 @@ internal interface ExternalSendSource {
         excludeHash: ByteArray,
         reservedHashes: Set<String>
     ): PlatformAddressBytes?
+
+    /**
+     * [ShieldedBalanceService.heldSelfPaymentAddressHashes]: the hex P2PKH hashes of own Platform
+     * addresses this process's self-payments hold. An in-memory snapshot; never throws.
+     */
+    fun heldSelfPaymentAddressHashes(): Set<String>
 
     /**
      * `fundFromAssetLockExternal` of [record] from its wallet (BIP44 account
@@ -941,6 +961,8 @@ internal class DashSdkExternalSendSource(
     private fun walletIdBytes(walletIdHex: String): ByteArray =
         checkNotNull(walletIdFromHex(walletIdHex)) { "malformed SDK wallet id" }
 
+    override fun heldSelfPaymentAddressHashes(): Set<String> = shieldedBalanceService.heldSelfPaymentAddressHashes()
+
     override suspend fun ownPlatformRemainderAddress(
         walletIdHex: String,
         excludeHash: ByteArray,
@@ -1069,8 +1091,8 @@ class ExternalSendServiceImpl internal constructor(
      */
     private val fundingSelection: FundingSelectionLock,
     /**
-     * A send that may have changed a Platform-address balance was submitted (or may have
-     * been): prod wires [PlatformAddressSyncService.schedulePlatformResync] (sync-now requests at
+     * A send that may have changed one of this wallet's Platform-address balances
+     * ([changesPlatformBalance]) was submitted (or may have been): prod wires [PlatformAddressSyncService.schedulePlatformResync] (sync-now requests at
      * 0 / 4 / 12 s, iOS `schedulePlatformResync`, each one SDK pass).
      * No-op default keeps host tests inert.
      */
@@ -1428,8 +1450,26 @@ class ExternalSendServiceImpl internal constructor(
         } finally {
             inFlight.set(false)
         }
-        if (changesPlatformBalance(source, destination, result)) requestPlatformResync()
+        if (changesPlatformBalance(source, destination, result) { isHeldOwnPlatformDestination(destination) }) {
+            requestPlatformResync()
+        }
         return result
+    }
+
+    /**
+     * Whether [destination] is a Platform address one of this process's self-payments holds
+     * ([ExternalSendSource.heldSelfPaymentAddressHashes]). False when it is not, or cannot be
+     * read: a credit not known to be ours stays on the ordinary sync cadence.
+     */
+    private fun isHeldOwnPlatformDestination(destination: SendDestination): Boolean {
+        val platform = destination as? SendDestination.Platform ?: return false
+        return try {
+            val bytes = decodePlatformAddress(platform.address, network) ?: return false
+            isReservedPlatformRow(this.source.heldSelfPaymentAddressHashes(), bytes.addressType, bytes.hash)
+        } catch (e: Exception) {
+            log.warn("own platform destination unreadable; no resync scheduled ({})", safeErrorSummary(e))
+            false
+        }
     }
 
     /** [onPlatformBalanceChanged], contained: a failing scheduler never changes a send's result. */
