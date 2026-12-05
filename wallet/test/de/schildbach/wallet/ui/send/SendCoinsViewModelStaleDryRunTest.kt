@@ -464,6 +464,26 @@ class SendCoinsViewModelStaleDryRunTest {
     }
 
     @Test
+    fun aPaymentPassedWithoutTheEngineMax_isCheckedAgain_whenTheSyncStateMoves() {
+        // During catch-up the Max is unknown and the least-fee check passes the payment. Once
+        // the scan reaches the tip the Max is known and lower (many small coins); the balance
+        // does not move, so only the sync state can check the payment again.
+        var max: Coin? = null
+        val runner = runner(Sends(), DryRunGate(), cutover = true)
+        coEvery { runner.sdkMaxSendable() } coAnswers { max }
+        val catchingUp = org.dash.wallet.common.data.entity.BlockchainState(true).apply { percentageSync = 100 }
+        val chain = MutableStateFlow<org.dash.wallet.common.data.entity.BlockchainState?>(catchingUp)
+        val viewModel = buildViewModel(runner, MutableStateFlow(balance), chainState = chain, firstSyncDone = true)
+        open(viewModel, payee1, balance.subtract(Coin.valueOf(100_000)))
+
+        max = balance.subtract(Coin.valueOf(500_000))
+        chain.value = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 100 }
+
+        awaitCondition("refused once the Max is known") { viewModel.isInsufficientFunds }
+        assertEquals(false, viewModel.dryRunSuccessful.value)
+    }
+
+    @Test
     fun aPaymentRefusedOnAPartialEngineMax_isCheckedAgain_whenTheSyncStateMovesDuringTheRead() {
         // The replay ends while the Max is being read: no outcome is published yet, so the
         // sync observer has nothing to check again. The refusal must catch it when it publishes.

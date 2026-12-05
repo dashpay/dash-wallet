@@ -208,6 +208,30 @@ class DashSpendViewModelTest {
     }
 
     @Test
+    fun theCart_isPricedAtEachDenominationsOwnDiscount() = runBlocking {
+        // $50 payable; the $54 card is 2% off ($52.92) though another card is 10% off. Priced at
+        // the merchant's best discount ($48.60) it would pass; at its own it does not.
+        val piggyCards = mock<DashSpendRepository> {
+            on { getGiftCardDiscount(any(), eq(54.0)) } doReturn 0.02
+        }
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn Dash.valueOf(50_000_000L)
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(
+            piggyCards,
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.selectedProvider = GiftCardProviderType.PiggyCards
+        viewModel.setGiftCardMerchant(merchant().apply { savingsPercentage = 1000 })
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "54"), 1)
+        assertFalse(viewModel.cartFitsPurchaseCeiling())
+    }
+
+    @Test
     fun theCeiling_followsTheEnginesMax_whenTheSyncStateMoves_andTheBalanceDoesNot() {
         // Mid-replay the engine's Max is partial; the total is held, so it never changes.
         var max = Dash.ZERO

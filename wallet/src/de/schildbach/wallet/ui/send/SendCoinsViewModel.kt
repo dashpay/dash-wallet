@@ -332,18 +332,20 @@ class SendCoinsViewModel @Inject constructor(
         val result: DryRunResult?,
         val exception: Exception?,
         /**
-         * Set when the engine's Max alone refused the payment: the [syncRevision] read before
-         * that Max. A Max read mid-replay can be partial, so the refusal holds only while the
-         * sync state is still the one it was read in.
+         * Set when the outcome rests on the engine's Max as read in one sync state: the
+         * [syncRevision] read before it, when that Max refused the payment or could not be had
+         * (the scan behind the tip). A Max read mid-replay can be partial, and one that comes once
+         * the scan is at the tip can refuse what passed without it, so the outcome holds only
+         * while the sync state is still the one it was read in.
          */
-        val maxRefusalSyncRevision: Long? = null
+        val maxSyncRevision: Long? = null
     ) {
-        val refusedByMax: Boolean get() = maxRefusalSyncRevision != null
+        val refusedByMax: Boolean get() = exception is InsufficientMoneyException && maxSyncRevision != null
     }
 
     /**
      * Counts the moves of the sync state (a replay starting or ending, a new best block), for
-     * [DryRunOutcome.maxRefusalSyncRevision]. Written by its observer before it reads
+     * [DryRunOutcome.maxSyncRevision]. Written by its observer before it reads
      * [dryRunOutcome]; [publishDryRun] writes [dryRunOutcome] before it reads this.
      */
     @Volatile
@@ -533,14 +535,15 @@ class SendCoinsViewModel @Inject constructor(
         // mid-replay. The Max can then grow while the shown balance does not (a replay rebuilds
         // the ledger behind a held total), and nothing else would check the payment again.
         // When the sync state moves (a replay starts or ends, a block arrives), check such a
-        // refusal again; one still being decided is caught when it publishes ([publishDryRun]).
+        // refusal again, and a pass decided without the Max; one still being decided is caught
+        // when it publishes ([publishDryRun]).
         blockchainStateDao.observeState()
             .filterNotNull()
             .map { it.replaying to it.bestChainHeight }
             .distinctUntilChanged()
             .onEach {
                 syncRevision++
-                if (dryRunOutcome?.refusedByMax == true) {
+                if (dryRunOutcome?.maxSyncRevision != null) {
                     scheduleDryRun()
                 }
             }
@@ -1214,8 +1217,8 @@ class SendCoinsViewModel @Inject constructor(
         if (rerunForEngine) {
             engineRerunFor = observed
         }
-        // Likewise for the sync state: a refusal by a Max read before the sync state moved.
-        val syncStale = outcome?.maxRefusalSyncRevision?.let { it != syncRevision } == true
+        // Likewise for the sync state: an outcome resting on a Max read before it moved.
+        val syncStale = outcome?.maxSyncRevision?.let { it != syncRevision } == true
         if (balanceStale || rerunForEngine || syncStale) {
             log.info(
                 "the {} changed during the dry run; checking the payment again",
@@ -1244,8 +1247,8 @@ class SendCoinsViewModel @Inject constructor(
         val basePaymentIntent = resolved.intent
         // Post-cutover, the balance this dry run decides on (read once).
         var checkedBalance: Coin? = null
-        // Set when the engine's Max alone refuses the payment ([DryRunOutcome.maxRefusalSyncRevision]).
-        var maxRefusalSyncRevision: Long? = null
+        // Set when the outcome rests on a Max read in this sync state ([DryRunOutcome.maxSyncRevision]).
+        var maxSyncRevision: Long? = null
         fun outcome(
             result: DryRunResult?,
             exception: Exception?,
@@ -1259,7 +1262,7 @@ class SendCoinsViewModel @Inject constructor(
             cutoverCommitted,
             result,
             exception,
-            maxRefusalSyncRevision
+            maxSyncRevision
         )
         var cutoverCommitted = false
         log.info("executeDryRun started")
@@ -1390,10 +1393,15 @@ class SendCoinsViewModel @Inject constructor(
                 val readInRevision = syncRevision
                 val paysOneP2pkhOutput = basePaymentIntent.outputs?.singleOrNull()
                     ?.let { ScriptPattern.isP2PKH(Script(it.scriptData)) } == true
-                val maxSendable = if (paysOneP2pkhOutput) sendCoinsTaskRunner.sdkMaxSendable() else null
-                if (maxSendable != null && amount.isGreaterThan(maxSendable)) {
-                    maxRefusalSyncRevision = readInRevision
-                    throw InsufficientMoneyException(amount.subtract(maxSendable))
+                if (paysOneP2pkhOutput) {
+                    val maxSendable = sendCoinsTaskRunner.sdkMaxSendable()
+                    if (maxSendable == null) {
+                        // Passed without the Max: checked again once the sync state moves.
+                        maxSyncRevision = readInRevision
+                    } else if (amount.isGreaterThan(maxSendable)) {
+                        maxSyncRevision = readInRevision
+                        throw InsufficientMoneyException(amount.subtract(maxSendable))
+                    }
                 }
                 // Never show a fee the balance could not pay beside this amount.
                 val feePreview = feeReserve.coerceAtMost(maxOutput.subtract(amount))

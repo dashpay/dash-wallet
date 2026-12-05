@@ -253,18 +253,20 @@ class DashSpendViewModel @Inject constructor(
     /**
      * Whether the cart can still be paid for, checked once the user has authenticated and before
      * the provider is asked for an order: the reserve is read again first, so an order is not
-     * placed against a ceiling read before the confirmation. False when it cannot be told (no
-     * balance, merchant or exchange rate).
+     * placed against a ceiling read before the confirmation. The cart is priced as the
+     * confirmation prices it: each denomination at its own discount ([getGiftCardDiscount]), not
+     * the merchant's best. False when it cannot be told (no balance or exchange rate).
      */
     suspend fun cartFitsPurchaseCeiling(): Boolean {
         readFeeReserve()
-        val merchant = _giftCardMerchant.value ?: return false
         val rate = _exchangeRate.value ?: return false
-        val ceiling = withDiscount(_purchaseFunds.value, merchant) ?: return false
-        val cartFiat = giftCardOrderInfo.value.entries.sumOf { (value, quantity) ->
-            value.toBigDecimal().setScale(2, RoundingMode.UP).multiply(quantity.toBigDecimal())
-        }
-        val cost = rate.fiatToDash(FiatValue.parseFiat(Constants.USD_CURRENCY, cartFiat.toPlainString()))
+        val ceiling = _purchaseFunds.value.ceiling ?: return false
+        val payableFiat = giftCardOrderInfo.value.entries.sumOf { (denomination, quantity) ->
+            denomination.toBigDecimal()
+                .multiply(quantity.toBigDecimal())
+                .multiply((1.0 - getGiftCardDiscount(denomination)).toBigDecimal())
+        }.setScale(2, RoundingMode.UP)
+        val cost = rate.fiatToDash(FiatValue.parseFiat(Constants.USD_CURRENCY, payableFiat.toPlainString()))
         return !cost.isGreaterThan(ceiling)
     }
 
