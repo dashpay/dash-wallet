@@ -315,6 +315,7 @@ class MainViewModelTest {
 
         mockkStatic(WorkManager::class)
         every { WorkManager.getInstance(any()) } returns workManagerMock
+        every { savedStateMock.remove<Any>(any()) } returns null
     }
 
     @Test(timeout = 1000)
@@ -768,6 +769,9 @@ class MainViewModelTest {
         every { analyticsService.logEvent(any(), any()) } returns Unit
 
         val viewModel = newViewModel()
+        // The filter an earlier version saved is dropped, never read back.
+        io.mockk.verify { savedStateMock.remove<Any>("tx_direction") }
+        io.mockk.verify(exactly = 0) { savedStateMock.get<Any>("tx_direction") }
         io.mockk.verify { txDisplayCacheService.setFilter(0) }
         assertTrue(viewModel.txFilterState.value.allSelected)
 

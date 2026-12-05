@@ -20,7 +20,12 @@ import android.os.Bundle
 import android.view.View
 import androidx.annotation.StyleRes
 import androidx.compose.runtime.collectAsState
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.dimensionResource
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.fragment.app.activityViewModels
@@ -49,6 +54,12 @@ class TransactionsFilterDialog : OffsetDialogFragment(R.layout.dialog_transactio
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 val state by viewModel.txFilterState.collectAsState()
+                // The sheet expands to its content (expandToContent), which on a short screen
+                // or with large text can be taller than the window. Cap it below the usual
+                // top offset with a FINITE height (the screen's, not the view's measure spec,
+                // which may be unbounded) so the sheet's rows area scrolls instead of clipping.
+                val maxHeight = LocalConfiguration.current.screenHeightDp.dp -
+                    dimensionResource(org.dash.wallet.common.R.dimen.offset_dialog_margin_top)
                 // DashWalletTheme provides the night-aware LocalDashColors.
                 DashWalletTheme {
                     TransactionsFilterSheet(
@@ -56,7 +67,8 @@ class TransactionsFilterDialog : OffsetDialogFragment(R.layout.dialog_transactio
                         onAll = viewModel::selectAllTxFilters,
                         onToggle = viewModel::toggleTxFilter,
                         onOnly = viewModel::selectOnlyTxFilter,
-                        onClose = ::dismiss
+                        onClose = ::dismiss,
+                        modifier = Modifier.heightIn(max = maxHeight)
                     )
                 }
             }

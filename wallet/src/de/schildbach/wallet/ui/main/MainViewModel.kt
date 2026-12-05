@@ -389,6 +389,10 @@ class MainViewModel @Inject constructor(
     // end DashPay
 
     init {
+        // An earlier version saved its single-choice filter here (a TxFilterType); the
+        // filter is no longer saved, so drop the stale value instead of carrying it into
+        // every later save.
+        savedStateHandle.remove<Any>(LEGACY_FILTER_KEY)
         // Prime the service with the initial (unfiltered) selection, then keep the gated
         // filter rows in step with the history. A failed gate read keeps the previous
         // gates (unknown is never "offered") and is retried.
@@ -1045,6 +1049,8 @@ class MainViewModel @Inject constructor(
 
     companion object {
         private const val TIME_SKEW_TOLERANCE = 3600000L // 1 hour
+        /** Where an earlier version saved its filter ([de.schildbach.wallet.transactions.TxFilterType]); removed on start. */
+        internal const val LEGACY_FILTER_KEY = "tx_direction"
         /** Retry cadence for the self-healing Platform-availability poll (see init). */
         private const val PLATFORM_AVAILABILITY_RETRY_MS = 30_000L
 
