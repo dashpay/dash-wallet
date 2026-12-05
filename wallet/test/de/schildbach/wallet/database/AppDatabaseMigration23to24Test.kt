@@ -124,7 +124,7 @@ class AppDatabaseMigration23to24Test {
     fun migrate23to24_roomValidatesTheSchema_andKeepsExistingRowsSignedWithNoRoute() = runBlocking {
         createVersion23()
         val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabaseMigrations.migration23to24)
+            .addMigrations(AppDatabaseMigrations.migration23to24, AppDatabaseMigrations.migration24to25)
             .allowMainThreadQueries()
             .build()
         try {
@@ -135,7 +135,7 @@ class AppDatabaseMigration23to24Test {
                 assertEquals(false, row.signless)
             }
             assertEquals(-5L, rows.getValue(TxDisplayCacheEntry.SOURCE_SHIELDED).valueSatoshis)
-            assertEquals(24, db.openHelper.readableDatabase.version)
+            assertEquals(25, db.openHelper.readableDatabase.version)
         } finally {
             db.close()
         }

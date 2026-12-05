@@ -307,6 +307,13 @@ internal const val TX_TYPE_KIND_ASSET_UNLOCK = 7
 /** Rust `TransactionType` discriminant for a Coinbase — a mining or masternode payout. */
 internal const val TX_TYPE_KIND_COINBASE = 8
 
+/**
+ * Rust `TransactionType` discriminants of the masternode special transactions:
+ * ProviderRegistration (2), ProviderUpdateRegistrar (3), ProviderUpdateService (4) and
+ * ProviderUpdateRevocation (5) — dashwallet-ios `providerKindRaws`.
+ */
+internal val TX_TYPE_KINDS_MASTERNODE: Set<Int> = setOf(2, 3, 4, 5)
+
 /** `transactions.transactionTypeKind`'s not-yet-populated sentinel (the entity default). */
 internal const val TX_TYPE_KIND_UNKNOWN = 0xFF
 
