@@ -797,14 +797,9 @@ class RequestUserNameViewModel @Inject constructor(
         }
     }
 
-    fun canAffordContestedUsername(): Boolean {
-        return if (identity?.userId != null) {
-            val credits = _identityBalance.value
-            credits > contestedNameFeeCredits()
-        } else {
-            _walletBalance.value >= _contestedFees.value.contested
-        }
-    }
+    /** The form's balance gate for a contested name, so the welcome screen and the form agree. */
+    fun canAffordContestedUsername(): Boolean =
+        computeBalanceGate(null, contestable = true, logFailure = false).enoughBalance
 
     val myUsernameRequest: Flow<UsernameRequest?>
         get() = _myUsernameRequest
@@ -1747,14 +1742,22 @@ class RequestUserNameViewModel @Inject constructor(
         }
     }
 
-    private fun computeBalanceGate(username: String, contestable: Boolean): BalanceGateResult {
+    private fun computeBalanceGate(
+        username: String?,
+        contestable: Boolean,
+        logFailure: Boolean = true
+    ): BalanceGateResult {
         val identityBalance = _identityBalance.value
         val walletBalance = _walletBalance.value
         val inviteBalance = _inviteBalance.value
         val paymentSource = effectivePaymentSource(contestable)
         val nameOnlyRoute = retriesNameOnly()
         val nameOnly = nameOnlyRoute == true
-        val nameOnlyCredits = if (nameOnly) nameOnlyRetryCredits(username) else 0L
+        val nameOnlyCredits = when {
+            !nameOnly -> 0L
+            username != null -> nameOnlyRetryCredits(username)
+            else -> NAME_ONLY_RETRY_NAME_CREDITS + if (contestable) contestedNameFeeCredits() else 0L
+        }
         val enoughBalance = when {
             nameOnlyRoute == null -> false
             // Shielded (L2) invites have no L1 inviteBalance to check — the note is
@@ -1819,7 +1822,7 @@ class RequestUserNameViewModel @Inject constructor(
             contestable -> _contestedFees.value.contested.toPlainString()
             else -> Constants.DASH_PAY_FEE.toPlainString()
         }
-        if (!enoughBalance) {
+        if (!enoughBalance && logFailure) {
             log.info(
                 "username balance gate failed for '{}': source={} contestable={} required={} DASH " +
                     "(walletBalance={} identityCredits={} inviteBalance={} shieldedBalance={} " +

@@ -1096,6 +1096,21 @@ class RequestUserNameViewModelTest {
     }
 
     @Test
+    fun canAffordContestedUsername_agreesWithTheFormGateForANameOnlyRetry() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        val contestedNameCredits = ContestedUsernameFees.LEGACY.contestedName.value * 1000
+        val short = viewModelWithRejectedIdentity(contestedNameCredits + 50_000_000L)
+        short.checkUsernameValid("alice", UsernameType.Primary)
+        assertFalse(short.uiState.value.enoughBalance)
+        assertFalse(short.canAffordContestedUsername())
+
+        val enough = viewModelWithRejectedIdentity(contestedNameCredits + 90_000_000L)
+        enough.checkUsernameValid("alice", UsernameType.Primary)
+        assertTrue(enough.uiState.value.enoughBalance)
+        assertTrue(enough.canAffordContestedUsername())
+    }
+
+    @Test
     fun checkUsernameValid_nameOnlyRetry_secondaryScreenNeedsCreditsForBothNames() = runVmTest {
         coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
         val viewModel = viewModelWithRejectedIdentity(120_000_000L)
