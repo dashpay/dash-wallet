@@ -74,6 +74,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
@@ -676,6 +677,18 @@ class RequestUserNameViewModel @Inject constructor(
      */
     private val _assetLockFundingEvidence = MutableStateFlow<AssetLockFundingEvidence?>(null)
 
+    /** Emits when an input of the balance gate changes, for a screen that shows the gate without a name. */
+    val balanceGateInputs: Flow<Any?>
+        get() = merge(
+            _cutoverCommitted,
+            _assetLockFundingEvidence,
+            _identityBalance,
+            _walletBalance,
+            _contestedFees,
+            _shieldedBalance,
+            _shieldedSyncStatus
+        )
+
     /** One refresh in flight at a time (entry + every balance emission would stack). */
     private var assetLockEligibilityRefreshing = false
 
@@ -780,22 +793,9 @@ class RequestUserNameViewModel @Inject constructor(
     suspend fun hasUserCancelledVerification(): Boolean =
         identityConfig.get(BlockchainIdentityConfig.CANCELED_REQUESTED_USERNAME_LINK) ?: false
 
-    fun canAffordNonContestedUsername(): Boolean {
-        return when {
-            isUsingInvite() -> {
-                false
-            }
-
-            identity?.userId != null -> {
-                val credits = _identityBalance.value
-                credits > Constants.DASH_PAY_FEE.value / 10 * 1000
-            }
-
-            else -> {
-                _walletBalance.value >= Constants.DASH_PAY_FEE
-            }
-        }
-    }
+    /** The form's balance gate for a non-contested name; false with an invite, which the welcome screen gates itself. */
+    fun canAffordNonContestedUsername(): Boolean =
+        !isUsingInvite() && computeBalanceGate(null, contestable = false, logFailure = false).enoughBalance
 
     /** The form's balance gate for a contested name, so the welcome screen and the form agree. */
     fun canAffordContestedUsername(): Boolean =
