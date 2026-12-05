@@ -517,11 +517,12 @@ class ExternalSendModelsTest {
     fun coreToPlatform_arithmetic() {
         assertEquals(62_000L, PLATFORM_FUNDING_FEE_MARGIN_DUFFS)
         assertEquals(162_000L, platformFundingLockDuffs(100_000L))
-        // The L1 reserve ((n * 148 + 300) * 2, at least 1000 duffs) plus the margin.
-        assertEquals(1_000L + 62_000L, coreToPlatformFeeDuffs(1))
-        assertEquals(1_192L + 62_000L, coreToPlatformFeeDuffs(2))
-        assertEquals(1L, coreToPlatformMaxDuffs(63_193L, 2))
-        assertNull(coreToPlatformMaxDuffs(63_192L, 2))
+        // The L1 reserve (the fee of (n * 148 + 300) * 2 bytes, at least the fee of
+        // 1000 bytes, at L1_FEE_RATE_DUFFS_PER_KB = 100 duffs/byte) plus the margin.
+        assertEquals(100_000L + 62_000L, coreToPlatformFeeDuffs(1))
+        assertEquals(119_200L + 62_000L, coreToPlatformFeeDuffs(2))
+        assertEquals(1L, coreToPlatformMaxDuffs(181_201L, 2))
+        assertNull(coreToPlatformMaxDuffs(181_200L, 2))
         assertNull(coreToPlatformMaxDuffs(0L, 2))
     }
 
