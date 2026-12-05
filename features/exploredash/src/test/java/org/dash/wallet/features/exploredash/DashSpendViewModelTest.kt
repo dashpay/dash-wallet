@@ -116,7 +116,9 @@ class DashSpendViewModelTest {
     private fun viewModel(
         piggyCardsRepository: DashSpendRepository,
         ctxRepository: DashSpendRepository = mock(),
-        providers: List<GiftCardProvider> = listOf(cachedCtxRow, cachedPiggyCardsRow)
+        providers: List<GiftCardProvider> = listOf(cachedCtxRow, cachedPiggyCardsRow),
+        balance: Dash = Dash.ZERO,
+        sendPaymentService: SendPaymentService = mock()
     ): DashSpendViewModel {
         val providerDao = mock<GiftCardProviderDao> {
             onBlocking {
@@ -130,10 +132,10 @@ class DashSpendViewModelTest {
         }
 
         return DashSpendViewModel(
-            mock<WalletDataProvider> { on { observeTotalBalance() } doReturn flowOf(Dash.ZERO) },
+            mock<WalletDataProvider> { on { observeTotalBalance() } doReturn flowOf(balance) },
             mock<ExchangeRatesProvider> { on { observeExchangeRate(any()) } doReturn emptyFlow() },
             mock<Configuration>(),
-            mock<SendPaymentService>(),
+            sendPaymentService,
             repositoryFactory,
             mock<TransactionMetadataProvider>(),
             mock<GiftCardDao>(),
@@ -153,6 +155,34 @@ class DashSpendViewModelTest {
                 on { observeUnresolvedGiftCardPurchase() } doReturn flowOf(false)
             }
         )
+    }
+
+    @Test
+    fun theCeiling_isTheEnginesMax_whenItIsKnown() {
+        // 1 DASH, of which the payment engine can pay at most 0.9: the rest is the fee and
+        // coins a payment cannot spend. A card is compared with the 0.9, not the 1.
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn Dash.valueOf(90_000_000L)
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(mock(), balance = Dash.valueOf(100_000_000L), sendPaymentService = service)
+
+        assertEquals(Dash.valueOf(10_000_000L), viewModel.feeReserve.value)
+        assertEquals(
+            Dash.valueOf(90_000_000L),
+            viewModel.balanceAfterFeeReserve(Dash.valueOf(100_000_000L), viewModel.feeReserve.value)
+        )
+    }
+
+    @Test
+    fun theCeiling_holdsBackTheFeeReserve_whenTheEnginesMaxIsUnknown() {
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn null
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(mock(), balance = Dash.valueOf(100_000_000L), sendPaymentService = service)
+
+        assertEquals(Dash.valueOf(22_600L), viewModel.feeReserve.value)
     }
 
     @Test
