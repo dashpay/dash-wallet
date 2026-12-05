@@ -257,7 +257,8 @@ class ShieldedHistoryRowSync internal constructor(
      * Returns true when the rows were written (false when nothing changed).
      * The status of each row ("Pending" / "Failed" / …) comes from its entry, so a
      * status change re-plans through the activity emission it causes.
-     * A failed ownership, lock or note read ([ShieldedStoreReadException]) or a failed write
+     * A failed ownership, lock or note read ([ShieldedStoreReadException]; the
+     * own-shield evidence includes the OVK-recovered outgoing notes) or a failed write
      * THROWS before anything is written (the replace is one transaction), so
      * the existing rows stay and [collectLoop] retries the pass.
      */
@@ -280,13 +281,10 @@ class ShieldedHistoryRowSync internal constructor(
         // Evidence reads, each only when the snapshot needs it. Each throws
         // ShieldedStoreReadException on a failed read: nothing is written and
         // the pass is retried, so a read failure never hides or deletes a row.
-        val ownShieldDuplicates = if (snapshot.entries.any { it.kindTag == ShieldedActivityKindTag.RECEIVED }) {
-            ownShieldReceivedDuplicates(
-                snapshot.entries,
-                shieldedBalanceService.ownShieldLockNoteCredits(snapshot.walletIdHex)
-            )
+        val ownShieldNoteCredits = if (snapshot.entries.any { it.kindTag == ShieldedActivityKindTag.RECEIVED }) {
+            shieldedBalanceService.ownShieldLockNoteCredits(snapshot.walletIdHex)
         } else {
-            emptySet()
+            emptyList()
         }
         val positionsByCmx = if (snapshot.entries.any { it.timestampMs <= 0 }) {
             shieldedBalanceService.notePositionsByCmx(snapshot.walletIdHex)
@@ -294,12 +292,16 @@ class ShieldedHistoryRowSync internal constructor(
             emptyMap()
         }
         // Principal evidence for entries the SDK recorded no amount for (a restored
-        // send, say): the values of the notes they link.
-        val noteValues = if (snapshot.entries.any { it.amountCredits <= 0 }) {
+        // send, say): the values of the notes they link. Its OVK-recovered outgoing
+        // cmxs are also the own-shield evidence: only a Received whose notes the
+        // wallet built can be a restored own shield, never a third-party payment.
+        val noteValues = if (ownShieldNoteCredits.isNotEmpty() || snapshot.entries.any { it.amountCredits <= 0 }) {
             shieldedBalanceService.noteValuesByCmx(snapshot.walletIdHex)
         } else {
             ShieldedNoteValues.EMPTY
         }
+        val ownShieldDuplicates =
+            ownShieldReceivedDuplicates(snapshot.entries, ownShieldNoteCredits, noteValues.outgoing.keys)
         val plan = planShieldedHistoryRows(
             snapshot.entries,
             { ownership[shieldedHistoryRowId(it.accountIndex, it.id)] ?: CounterpartyOwnership.UNKNOWN },

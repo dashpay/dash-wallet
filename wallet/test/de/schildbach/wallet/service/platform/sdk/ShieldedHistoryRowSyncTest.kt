@@ -518,19 +518,78 @@ class ShieldedHistoryRowSyncTest {
         noteCmxs = cmx
     )
 
+    /** The wallet's OVK-recovered outgoing notes: [cmxs] (lowercase hex), values irrelevant here. */
+    private fun ovkRecovered(vararg cmxs: String) =
+        ShieldedNoteValues(own = emptyMap(), outgoing = cmxs.associateWith { 1L })
+
     @Test
     fun restoredOwnShield_receivedDuplicateIsDropped_aGenuineReceiveIsKept() = runBlocking {
         val own = "01".repeat(32)
         val genuine = "02".repeat(32)
         val snapshot = ShieldedActivitySnapshot(
             walletA,
-            listOf(receivedEntry(own, 49_980_000L), receivedEntry(genuine, 12_345_000L))
+            listOf(
+                receivedEntry(own, 49_980_000L, ByteArray(32) { 0x0a }),
+                receivedEntry(genuine, 12_345_000L, ByteArray(32) { 0x0b })
+            )
         )
         lockCredits = { listOf(49_980_000L) }
+        noteValues = { ovkRecovered("0a".repeat(32)) }
         val sync = sync()
         assertTrue(sync.applySnapshot(snapshot))
         assertEquals(setOf("shielded:0:$genuine"), ids())
         assertEquals(12_345L, dao.getAll().single().valueSatoshis)
+    }
+
+    @Test
+    fun receiveOfTheLockAmountWithNoOvkRecord_isKept() = runBlocking {
+        // A third-party payment of exactly the lock's note value: the wallet built none of its notes.
+        val thirdParty = "01".repeat(32)
+        lockCredits = { listOf(49_980_000L) }
+        noteValues = { ovkRecovered("0c".repeat(32)) }
+        val sync = sync()
+        assertTrue(
+            sync.applySnapshot(
+                ShieldedActivitySnapshot(walletA, listOf(receivedEntry(thirdParty, 49_980_000L, ByteArray(32) { 0x0a })))
+            )
+        )
+        assertEquals(setOf("shielded:0:$thirdParty"), ids())
+    }
+
+    @Test
+    fun failedOutgoingNoteRead_throwsAndKeepsTheRows() = runBlocking {
+        val own = "01".repeat(32)
+        val sync = sync()
+        assertTrue(
+            sync.applySnapshot(
+                ShieldedActivitySnapshot(walletA, listOf(receivedEntry(own, 49_980_000L, ByteArray(32) { 0x0a })))
+            )
+        )
+        assertEquals(setOf("shielded:0:$own"), ids())
+
+        // The lock is on file but the OVK evidence read fails: nothing is written, the pass retries.
+        lockCredits = { listOf(49_980_000L) }
+        noteValues = { throw ShieldedStoreReadException(IllegalStateException("db closed")) }
+        try {
+            sync.applySnapshot(
+                ShieldedActivitySnapshot(
+                    walletA,
+                    listOf(receivedEntry(own, 49_980_000L, ByteArray(32) { 0x0a }), receivedEntry("02".repeat(32), 1_000L))
+                )
+            )
+            org.junit.Assert.fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+        assertEquals(setOf("shielded:0:$own"), ids())
+
+        // The retry with the evidence readable hides the duplicate.
+        noteValues = { ovkRecovered("0a".repeat(32)) }
+        assertTrue(
+            sync.applySnapshot(
+                ShieldedActivitySnapshot(walletA, listOf(receivedEntry(own, 49_980_000L, ByteArray(32) { 0x0a })))
+            )
+        )
+        assertEquals(emptySet<String>(), ids())
     }
 
     @Test
