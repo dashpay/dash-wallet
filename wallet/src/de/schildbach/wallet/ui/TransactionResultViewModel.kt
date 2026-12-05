@@ -24,6 +24,7 @@ import de.schildbach.wallet.database.dao.DashPayProfileDao
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.dao.TopUpsDao
+import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.database.entity.TopUp
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.AssetLockKind
@@ -81,6 +82,7 @@ class TransactionResultViewModel @Inject constructor(
     private val assetLockKindResolver: AssetLockKindResolver,
     private val sdkTopUpRecoveryService: SdkTopUpRecoveryService,
     private val shieldedBalanceService: ShieldedBalanceService,
+    private val txDisplayCacheDao: TxDisplayCacheDao,
     val analytics: AnalyticsService,
     val walletApplication: WalletApplication
 ) : ViewModel() {
@@ -138,6 +140,14 @@ class TransactionResultViewModel @Inject constructor(
     private val _platformActivityLoadFailed = MutableStateFlow(false)
     val platformActivityLoadFailed: StateFlow<Boolean> = _platformActivityLoadFailed.asStateFlow()
 
+    /**
+     * The fiat rate stored on the shielded-activity row [loadPlatformActivity] follows
+     * (the rate its Home row shows), or null while it has none — the sheet then shows
+     * no fiat value, as the L1 sheet does for a transaction without a rate.
+     */
+    private val _platformActivityRate = MutableStateFlow<org.bitcoinj.utils.ExchangeRate?>(null)
+    val platformActivityRate: StateFlow<org.bitcoinj.utils.ExchangeRate?> = _platformActivityRate.asStateFlow()
+
     private var platformActivityLoad: Job? = null
 
     /**
@@ -159,6 +169,18 @@ class TransactionResultViewModel @Inject constructor(
                     }
                 }
             }
+        }
+        // The rate lives on the display row (stamped by ShieldedHistoryRowSync), not
+        // in the activity entry. A failed read only leaves the fiat value hidden.
+        viewModelScope.launch(Dispatchers.IO) {
+            txDisplayCacheDao.observeEntryById(rowId)
+                .map { it?.exchangeRateOrNull() }
+                .distinctUntilChanged()
+                .catch { t ->
+                    if (t is CancellationException) throw t
+                    log.warn("shielded activity detail: rate read failed ({})", t.javaClass.simpleName)
+                }
+                .collect { _platformActivityRate.value = it }
         }
     }
 
