@@ -33,6 +33,7 @@ import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
+import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import de.schildbach.wallet.service.platform.sdk.externalSendSupport
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
@@ -266,10 +267,16 @@ data class ExternalSendUIState(
 
     /**
      * What the amount may not exceed: the max sendable when known, else the balance; for a
-     * pair whose Max is its bound ([maxBoundsAmount]) the max sendable only (null blocks).
+     * pair whose Max is its bound ([maxBoundsAmount]) the max sendable only (null blocks). A
+     * typed Core → Core amount pays its fee on top, so it must leave the least fee of a payment
+     * out of the pooled balance ([coreToCoreAmountCeilingDuffs]); the SDK would otherwise refuse
+     * it for the fee only after the confirm sheet.
      */
     val limit: Dash?
         get() {
+            if (source == SendBalance.CORE && destination is SendDestination.Core && !isMax) {
+                return coreToCoreAmountCeilingDuffs(balance?.duffs)?.let(::Dash)
+            }
             val bound = maxAmountBound(source, destination is SendDestination.Core, isMax, maxSendable)
             return if (maxIsTheBound) bound else bound ?: balance
         }

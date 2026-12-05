@@ -90,7 +90,11 @@ class ExternalSendServiceImplTest {
         var shieldedOn: () -> Boolean = { true }
         var coreMax: Long? = 5_000_000L
         var coreEligible: Long? = 5_000_000L
+        /** Every unspent output, CoinJoin included (the asset-lock reserves' count). */
         var utxoCount: Int? = 2
+
+        /** The coins a payment can spend (SdkL1SendService's pooled count); null = unreadable. */
+        var pooledUtxoCount: Int? = 2
         var shieldedBalance: Dash? = Dash(1_000_000L)
         var platformBalances: () -> List<FundingInput> = { emptyList() }
         var shieldedResult: (Dash) -> SdkWriteResult<Unit> = { SdkWriteResult.Broadcast(Unit) }
@@ -138,6 +142,10 @@ class ExternalSendServiceImplTest {
         override suspend fun usernameOf(identityIdBase58: String): String? = "alice"
         override suspend fun shieldedFeeCredits(kind: ShieldedFeeKind): Long? = 2_000_500L
         override suspend fun spendableUtxoCount(): Int? = utxoCount
+
+        // SdkL1SendService.sendFeeReserveDuffs over the pooled count.
+        override suspend fun coreSendFeeReserveDuffs(): Long =
+            minOf(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(pooledUtxoCount))
 
         override fun coreMaxWouldSpendProtectedOutputs(): Boolean = protectedOutputs()
 
@@ -1404,7 +1412,7 @@ class ExternalSendServiceImplTest {
     @Test
     fun fees_areNullWhereNoPreSendFigureExists() = runBlocking {
         val service = service(source())
-        // The size-based reserve over the spendable UTXO count (2).
+        // The size-based reserve over the pooled UTXO count (2).
         assertEquals(FeeEstimate(Dash(sendAllFeeReserveDuffs(2)), exact = false), service.estimateFee(SendBalance.CORE, balanceKindOf(core)))
         // Shielded → Core: the pool fee plus the asset unlock's Core fee withdrawn on top.
         assertEquals(FeeEstimate(Dash(2_191L), exact = false), service.estimateFee(SendBalance.SHIELDED, balanceKindOf(core)))
@@ -1521,14 +1529,58 @@ class ExternalSendServiceImplTest {
         val fee = requireNotNull(service.estimateFee(SendBalance.CORE, balanceKindOf(core))).fee
         assertEquals(Dash(reserve + 1), max)
         assertTrue((max - fee).isPositive)
-        // Unknown UTXO count: the flat reserve applies to both the fee and the Max gate.
-        source.utxoCount = null
+        // Unknown pooled UTXO count: the flat reserve applies to both the fee and the Max gate.
+        source.pooledUtxoCount = null
         source.coreMax = SEND_ALL_FEE_RESERVE_DUFFS
         assertNull(service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
         assertEquals(
             FeeEstimate(Dash(SEND_ALL_FEE_RESERVE_DUFFS), exact = false),
             service.estimateFee(SendBalance.CORE, balanceKindOf(core))
         )
+    }
+
+    @Test
+    fun coreToCore_manyCoinJoinCoins_feeIsSizedForThePooledCoins_andMaxStaysAvailable() = runBlocking {
+        // 5 000 unspent outputs, nearly all CoinJoin; a payment can spend only one of them.
+        val source = source().apply {
+            utxoCount = 5_000
+            pooledUtxoCount = 1
+            coreMax = 1_000_000L
+        }
+        val service = service(source)
+        val oneCoinReserve = sendAllFeeReserveDuffs(1)
+        assertEquals(
+            FeeEstimate(Dash(oneCoinReserve), exact = false),
+            service.estimateFee(SendBalance.CORE, balanceKindOf(core))
+        )
+        // The old sizing (every output) would have refused this Max outright.
+        assertTrue(sendAllFeeReserveDuffs(5_000) > 1_000_000L)
+        assertEquals(Dash(1_000_000L), service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
+        // Many payable coins: the reserve is capped at the flat reserve, so Max stays offered.
+        source.pooledUtxoCount = 5_000
+        source.coreMax = SEND_ALL_FEE_RESERVE_DUFFS + 1
+        assertEquals(
+            FeeEstimate(Dash(SEND_ALL_FEE_RESERVE_DUFFS), exact = false),
+            service.estimateFee(SendBalance.CORE, balanceKindOf(core))
+        )
+        assertEquals(Dash(SEND_ALL_FEE_RESERVE_DUFFS + 1), service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
+    }
+
+    @Test
+    fun coreMaxSendable_isThePooledFigureOnly_neverAWalletWideFallback() {
+        assertEquals(5_000_000L, coreMaxSendableDuffsOrNull(committed = true, pooledDuffs = 5_000_000L))
+        // The pooled read failed: unknown (Max unavailable), not the wallet-wide total.
+        assertNull(coreMaxSendableDuffsOrNull(committed = true, pooledDuffs = null))
+        assertNull(coreMaxSendableDuffsOrNull(committed = false, pooledDuffs = 5_000_000L))
+        assertNull(coreMaxSendableDuffsOrNull(committed = null, pooledDuffs = 5_000_000L))
+    }
+
+    @Test
+    fun coreToCoreAmountCeiling_leavesTheLeastFeeOfAPayment() {
+        assertEquals(sendAllFeeReserveDuffs(1), CORE_PAYMENT_LEAST_FEE_DUFFS)
+        assertEquals(1_000_000L - CORE_PAYMENT_LEAST_FEE_DUFFS, coreToCoreAmountCeilingDuffs(1_000_000L))
+        assertEquals(0L, coreToCoreAmountCeilingDuffs(CORE_PAYMENT_LEAST_FEE_DUFFS - 1))
+        assertNull(coreToCoreAmountCeilingDuffs(null))
     }
 
     @Test

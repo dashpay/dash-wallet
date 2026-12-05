@@ -19,6 +19,7 @@ package de.schildbach.wallet.ui.payments.send
 
 import androidx.lifecycle.SavedStateHandle
 import de.schildbach.wallet.service.platform.sdk.Bech32m
+import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
@@ -413,12 +414,37 @@ class ExternalSendViewModelTest {
 
     @Test
     fun continue_isBoundedByTheMaxSendable_whenKnown() {
-        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformP2shAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        viewModel.type("1.5")
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun coreToCore_typedAmount_mustLeaveTheLeastFeeOfAPayment() {
+        // The fee of a typed Core payment is paid on top: an amount the pooled balance covers
+        // but not with that fee is refused here, not by the SDK after the confirm sheet.
+        service.balances.getValue(SendBalance.CORE).value = oneDash
         service.max[SendBalance.CORE] = oneDash
         val viewModel = buildViewModel()
         viewModel.goToAmount(coreAddress)
-        viewModel.type("1.5")
+        viewModel.type("1")
+        assertEquals(Dash(oneDash.duffs - CORE_PAYMENT_LEAST_FEE_DUFFS), viewModel.uiState.value.limit)
+        assertTrue(viewModel.uiState.value.exceedsBalance)
         assertFalse(viewModel.uiState.value.canContinueAmount)
+
+        viewModel.onKeyInput("back")
+        viewModel.type("0.99")
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+
+        // A Max takes its fee out of the amount, so it may be the whole pooled balance.
+        viewModel.onMaxClick()
+        assertTrue(viewModel.uiState.value.isMax)
+        assertEquals(oneDash, viewModel.uiState.value.amount)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
     }
 
     @Test
