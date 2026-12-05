@@ -1323,13 +1323,17 @@ class SendCoinsViewModel @Inject constructor(
                 // The engine's Max is the exact ceiling of a fixed payment: no build can pay
                 // more, and one of it or less can. Only when the engine cannot answer does the
                 // least fee above stand in for it.
+                // Never above the balance this screen shows either: the two are read apart, and
+                // while the shown balance lags the engine (startup, a held overlay) the fee
+                // preview below would otherwise go negative.
                 val maxSendable = sendCoinsTaskRunner.sdkMaxSendable()
                 if (maxSendable != null) {
-                    if (amount.isGreaterThan(maxSendable)) {
+                    val ceiling = if (maxSendable.isLessThan(maxOutput)) maxSendable else maxOutput
+                    if (amount.isGreaterThan(ceiling)) {
                         // Same signal the dashj path raises, so the existing
                         // insufficient-funds message and the (clamped) auto-adjust
                         // behave identically.
-                        throw InsufficientMoneyException(amount.subtract(maxSendable))
+                        throw InsufficientMoneyException(amount.subtract(ceiling))
                     }
                 } else if (amount.add(leastFee).isGreaterThan(maxOutput)) {
                     throw InsufficientMoneyException(amount.add(leastFee).subtract(maxOutput))

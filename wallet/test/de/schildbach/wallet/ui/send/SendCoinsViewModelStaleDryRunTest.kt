@@ -389,6 +389,24 @@ class SendCoinsViewModelStaleDryRunTest {
     }
 
     @Test
+    fun aPaymentWithinTheEngineMax_butAboveTheShownBalance_isRefused() {
+        // The shown balance lags the engine (startup, a held overlay): the engine already
+        // reports more than the screen shows. A payment above the shown balance would get a
+        // negative fee preview, so it is refused against the lower of the two.
+        val viewModel = buildViewModel(
+            runner(Sends(), DryRunGate(), cutover = true, maxSendable = balance.multiply(2)),
+            MutableStateFlow(balance)
+        )
+        idle()
+        viewModel.setAmount(balance.add(Coin.valueOf(100_000)))
+        runBlocking { viewModel.initPaymentIntent(PaymentIntent.fromAddress(payee1.toBase58(), null)) }
+        idle()
+
+        assertTrue(viewModel.isInsufficientFunds)
+        assertEquals(false, viewModel.dryRunSuccessful.value)
+    }
+
+    @Test
     fun maxAmount_isSentAsSendAll() {
         // The baseline the fix must keep: an unedited Max is a send-all.
         val sends = Sends()

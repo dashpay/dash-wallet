@@ -118,7 +118,8 @@ class DashSpendViewModelTest {
         ctxRepository: DashSpendRepository = mock(),
         providers: List<GiftCardProvider> = listOf(cachedCtxRow, cachedPiggyCardsRow),
         balance: Dash = Dash.ZERO,
-        sendPaymentService: SendPaymentService = mock()
+        sendPaymentService: SendPaymentService = mock(),
+        blockchainState: kotlinx.coroutines.flow.Flow<org.dash.wallet.common.data.entity.BlockchainState?> = emptyFlow()
     ): DashSpendViewModel {
         val providerDao = mock<GiftCardProviderDao> {
             onBlocking {
@@ -146,7 +147,7 @@ class DashSpendViewModelTest {
             mock<MerchantDao>(),
             mock<CTXSpendConfig>(),
             mock<BlockchainStateProvider> {
-                on { observeState() } doReturn emptyFlow()
+                on { observeState() } doReturn blockchainState
                 on { observeFirstSyncDone() } doReturn emptyFlow()
             },
             // nothing outstanding: these tests are about merchant details, and the view model
@@ -172,6 +173,32 @@ class DashSpendViewModelTest {
             Dash.valueOf(90_000_000L),
             viewModel.balanceAfterFeeReserve(Dash.valueOf(100_000_000L), viewModel.feeReserve.value)
         )
+    }
+
+    @Test
+    fun theCeiling_followsTheEnginesMax_whenTheSyncStateMoves_andTheBalanceDoesNot() {
+        // Mid-replay the engine's Max is partial; the total is held, so it never changes.
+        var max = Dash.ZERO
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doAnswer { max }
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        fun state(replaying: Boolean, height: Int) = org.dash.wallet.common.data.entity.BlockchainState(
+            null, height, replaying, mutableSetOf(), 0, 0, 100
+        )
+        val states = MutableStateFlow<org.dash.wallet.common.data.entity.BlockchainState?>(state(true, 10))
+        val viewModel = viewModel(
+            mock(),
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            blockchainState = states
+        )
+        assertEquals(Dash.valueOf(100_000_000L), viewModel.feeReserve.value)
+
+        max = Dash.valueOf(99_980_000L)
+        states.value = state(false, 10)
+
+        assertEquals(Dash.valueOf(20_000L), viewModel.feeReserve.value)
     }
 
     @Test

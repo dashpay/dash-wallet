@@ -379,6 +379,17 @@ class DashSpendViewModel @Inject constructor(
                 _isBlockchainReplaying.value = state.blocksFixedPayment(firstSyncDone)
             }
             .launchIn(viewModelScope)
+
+        // The engine's Max can change while the total does not: a replay rebuilds the ledger
+        // behind a held total, and coins confirm without moving it. Read the reserve again when
+        // the sync state moves (a replay starts or ends, a block arrives), so the ceiling is not
+        // left at a figure read mid-replay until the balance next changes.
+        blockchainStateProvider.observeState()
+            .filterNotNull()
+            .map { it.replaying to it.bestChainHeight }
+            .distinctUntilChanged()
+            .onEach { readFeeReserve()?.let(_balance::postValue) }
+            .launchIn(viewModelScope)
     }
 
     suspend fun purchaseGiftCard(): List<GiftCardInfo> = withContext(Dispatchers.IO) {
