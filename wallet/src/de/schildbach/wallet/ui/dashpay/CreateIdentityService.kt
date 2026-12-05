@@ -191,6 +191,9 @@ private const val MISSING_CONTENDER_RETRYABLE = "a retry may find it"
 internal fun isRetryableMissingContender(errorMessage: String?): Boolean =
     errorMessage?.endsWith(MISSING_CONTENDER_RETRYABLE) == true
 
+/** Which identity and name a recorded first contender miss belongs to. */
+internal fun missingContenderKey(identityId: String?, username: String?): String = "$identityId:$username"
+
 /**
  * The invite was used or the name has to change, so a retry would only repeat the failure. A missing
  * domain document is not terminal: a retry rewinds it to the preorder.
@@ -458,6 +461,12 @@ class CreateIdentityService : LifecycleService() {
                 log.error("[${blockchainIdentityData.creationState}(error)]", exception)
                 identityRepository.updateIdentityCreationState(blockchainIdentityData, blockchainIdentityData.creationState, exception)
                 errorMessage = blockchainIdentityData.creationStateErrorMessage
+                if (isRetryableMissingContender(errorMessage)) {
+                    blockchainIdentityDataDao.set(
+                        BlockchainIdentityConfig.MISSING_CONTENDER_NAME,
+                        missingContenderKey(blockchainIdentityData.userId, blockchainIdentityData.username)
+                    )
+                }
                 if (this@CreateIdentityService::blockchainIdentity.isInitialized) {
                     identityRepository.updateBlockchainIdentityData(blockchainIdentityData, blockchainIdentity)
                 }
@@ -1129,6 +1138,7 @@ class CreateIdentityService : LifecycleService() {
 
     private suspend fun createIdentityFromInvitation(username: String?, usernameSecondary: String?, invite: InvitationLinkData?, retryWithNewUserName: Boolean = false) {
         log.info("username registration starting from invitation")
+        if (retryWithNewUserName) blockchainIdentityDataDao.remove(BlockchainIdentityConfig.MISSING_CONTENDER_NAME)
         val timerInviteProcess = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_INVITATION_CLAIM)
 
         val blockchainIdentityDataTmp = identityRepository.loadBlockchainIdentityData()
@@ -1450,11 +1460,10 @@ class CreateIdentityService : LifecycleService() {
                     error("${blockchainIdentityData.username} not found because there are no contenders")
                 }
 
-                val missingContenderKey = "${blockchainIdentity.uniqueIdString}:${blockchainIdentityData.username}"
                 val documentWithVotes = contenders.map[blockchainIdentity.uniqueIdentifier] ?: run {
-                    val retried =
-                        blockchainIdentityDataDao.get(BlockchainIdentityConfig.MISSING_CONTENDER_NAME) == missingContenderKey
-                    blockchainIdentityDataDao.set(BlockchainIdentityConfig.MISSING_CONTENDER_NAME, missingContenderKey)
+                    // the first miss is recorded with its error, by the exception handler
+                    val retried = blockchainIdentityDataDao.get(BlockchainIdentityConfig.MISSING_CONTENDER_NAME) ==
+                        missingContenderKey(blockchainIdentityData.userId, blockchainIdentityData.username)
                     error(
                         missingContenderMessage(
                             blockchainIdentityData.username!!,

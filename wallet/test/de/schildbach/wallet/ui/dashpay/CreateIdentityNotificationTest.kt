@@ -109,6 +109,8 @@ class CreateIdentityNotificationTest {
         assertFalse(isTerminalIdentityCreationError(first))
         assertFalse(needsNewName(first))
         assertTrue(isRetryableMissingContender(first))
+        assertTrue("as the record stores it", isRetryableMissingContender("IllegalStateException: $first"))
+        assertEquals("6Xq:alice", missingContenderKey("6Xq", "alice"))
 
         val afterRetry = missingContenderMessage("alice", "6Xq", retried = true)
         assertTrue(isTerminalIdentityCreationError(afterRetry))
