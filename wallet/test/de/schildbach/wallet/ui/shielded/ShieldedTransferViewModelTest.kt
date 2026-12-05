@@ -576,6 +576,65 @@ class ShieldedTransferViewModelTest {
         assertTrue(vm.uiState.value.canContinue)
     }
 
+    /**
+     * thepastaclaw (#1724): a confirm sheet opened while the pool was sendable kept an enabled
+     * Confirm after a reconciliation started, and [ShieldedTransferViewModel.onConfirm] checked
+     * only `canSubmit`. The captured amount is still not re-validated, but nothing is submitted
+     * while the shielded inputs are unknown; once the reconciliation settles the same captured
+     * amount submits.
+     */
+    @Test
+    fun maxFromShielded_confirmSheetOpenWhenASpendStartsReconciling_doesNotSubmitUntilItSettles() =
+        runTest(dispatcher) {
+            coEvery { shieldedService.withdrawToCore(any(), any()) } returns SdkWriteResult.Broadcast(Unit)
+            val vm = viewModel()
+            vm.onSwapDirection()
+            vm.onMaxClick()
+            vm.onContinue()
+            assertTrue(vm.uiState.value.showConfirm)
+            val captured = vm.uiState.value.amount
+
+            spendReconciling.value = true
+            vm.onConfirm(captured)
+            coVerify(exactly = 0) { shieldedService.withdrawToCore(any(), any()) }
+            assertEquals(ShieldedSubmitState.Idle, vm.uiState.value.submitState)
+
+            spendReconciling.value = false
+            vm.onConfirm(captured)
+            coVerify(exactly = 1) { shieldedService.withdrawToCore(UNSHIELD_DESTINATION_BASE58, Dash.parse("15.5")) }
+            assertEquals(ShieldedSubmitState.Success, vm.uiState.value.submitState)
+        }
+
+    @Test
+    fun typedAmountFromShielded_confirmSheetOpenWhenASpendStartsReconciling_doesNotSubmit() = runTest(dispatcher) {
+        coEvery { shieldedService.withdrawToCore(any(), any()) } returns SdkWriteResult.Broadcast(Unit)
+        val vm = viewModel()
+        vm.onSwapDirection()
+        vm.onKeyInput("1")
+        vm.onContinue()
+        val captured = vm.uiState.value.amount
+
+        spendReconciling.value = true
+        vm.onConfirm(captured)
+        coVerify(exactly = 0) { shieldedService.withdrawToCore(any(), any()) }
+
+        spendReconciling.value = false
+        vm.onConfirm(captured)
+        coVerify(exactly = 1) { shieldedService.withdrawToCore(UNSHIELD_DESTINATION_BASE58, Dash.parse("1")) }
+    }
+
+    @Test
+    fun toShielded_confirm_isNotGatedByAShieldedReconciliation() = runTest(dispatcher) {
+        coEvery { shieldedService.shieldFromWallet(any()) } returns
+            SdkWriteResult.Broadcast(ShieldFromWalletOutcome.COMPLETED)
+        val vm = viewModel()
+        vm.onKeyInput("1")
+        vm.onContinue()
+        spendReconciling.value = true
+        vm.onConfirm(vm.uiState.value.amount)
+        coVerify(exactly = 1) { shieldedService.shieldFromWallet(Dash.parse("1")) }
+    }
+
     @Test
     fun typedAmountToShielded_isNotGatedByAShieldedReconciliation() = runTest(dispatcher) {
         val vm = viewModel()

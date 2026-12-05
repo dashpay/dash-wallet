@@ -17,9 +17,11 @@
 
 package de.schildbach.wallet.ui.shielded
 
+import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +37,8 @@ import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -57,6 +61,7 @@ class ShieldedSendViewModelTest {
         every { observeShieldedBalance() } returns flowOf(balance)
         every { shieldedSyncStatus } returns status
         every { shieldedSpendReconciling } returns reconciling
+        coEvery { transferShielded(any(), any(), any()) } returns SdkWriteResult.Broadcast(Unit)
     }
     private val walletUIConfig = mockk<WalletUIConfig> {
         every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns flowOf("USD")
@@ -75,7 +80,15 @@ class ShieldedSendViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun viewModel() = ShieldedSendViewModel(shieldedService, walletUIConfig, exchangeRates)
+    private fun viewModel() = ShieldedSendViewModel(shieldedService, walletUIConfig, exchangeRates).apply {
+        ioDispatcher = dispatcher
+    }
+
+    private val address = "tdash1qexampleexampleexample"
+
+    private fun ShieldedSendViewModel.typeAmount(text: String) {
+        text.forEach { onKeyInput(it.toString()) }
+    }
 
     @Test
     fun max_fillsTheBalance_whenReadyAndSettled() = runTest(dispatcher) {
@@ -102,5 +115,53 @@ class ShieldedSendViewModelTest {
         val vm = viewModel()
         vm.onMaxClick()
         assertEquals("0", vm.uiState.value.amountText)
+    }
+
+    @Test
+    fun maxSelectedWhileReady_cannotContinueOrConfirm_onceASpendReconciles() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onAddressChanged(address)
+        vm.onMaxClick()
+        assertTrue(vm.uiState.value.canContinue)
+        vm.onContinue()
+        assertTrue(vm.uiState.value.showConfirm)
+
+        // A reconciliation starts with the confirm sheet up: the stale Max must not be submitted.
+        reconciling.value = true
+        assertEquals(balance, vm.uiState.value.amount)
+        assertFalse(vm.uiState.value.canContinue)
+        vm.onConfirm()
+        coVerify(exactly = 0) { shieldedService.transferShielded(any(), any(), any()) }
+
+        // Settled again: the same flow submits.
+        reconciling.value = false
+        assertTrue(vm.uiState.value.canContinue)
+        vm.onConfirm()
+        coVerify(exactly = 1) { shieldedService.transferShielded(address, balance, null) }
+    }
+
+    @Test
+    fun typedAmount_cannotContinue_whileASpendReconciles() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onAddressChanged(address)
+        reconciling.value = true
+        vm.typeAmount("1")
+        assertEquals(Dash.parse("1"), vm.uiState.value.amount)
+        assertFalse(vm.uiState.value.canContinue)
+        vm.onContinue()
+        assertFalse(vm.uiState.value.showConfirm)
+
+        reconciling.value = false
+        assertTrue(vm.uiState.value.canContinue)
+    }
+
+    @Test
+    fun typedAmount_cannotContinue_whileNotReady() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onAddressChanged(address)
+        vm.typeAmount("1")
+        assertTrue(vm.uiState.value.canContinue)
+        status.value = ShieldedSyncStatus.SYNCING
+        assertFalse(vm.uiState.value.canContinue)
     }
 }

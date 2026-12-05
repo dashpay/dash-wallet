@@ -70,7 +70,9 @@ data class ShieldedSendUIState(
      * What Max may fill in: [shieldedBalance] only while READY and no shielded
      * spend is reconciling ([sendableShieldedBalance], the External Send rule);
      * null (unknown, Max does nothing) otherwise — mid-reconciliation the store
-     * can still count a spend's reserved inputs.
+     * can still count a spend's reserved inputs. Null also blocks [canContinue]
+     * (and so [ShieldedSendViewModel.onConfirm]) for any amount, Max or typed,
+     * including one entered while it was known.
      */
     val sendableBalance: Dash? = null,
     val ready: Boolean = false,
@@ -118,8 +120,8 @@ data class ShieldedSendUIState(
             (submitState == ShieldedSubmitState.Idle || submitState is ShieldedSubmitState.NotSent)
 
     val canContinue: Boolean
-        get() = ready && addressLooksValid && amount.isPositive && !insufficientFunds &&
-            (dashMode || rate != null) &&
+        get() = ready && sendableBalance != null && addressLooksValid && amount.isPositive &&
+            !insufficientFunds && (dashMode || rate != null) &&
             (submitState == ShieldedSubmitState.Idle || submitState is ShieldedSubmitState.NotSent)
 }
 

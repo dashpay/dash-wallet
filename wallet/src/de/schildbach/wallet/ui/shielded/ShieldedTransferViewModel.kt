@@ -458,8 +458,9 @@ data class ShieldedTransferUIState(
 
     /**
      * The readiness half of [canContinue] — everything EXCEPT the live amount/rate
-     * validation ([insufficientFunds], [amount].isPositive, the fiat-rate gate). [onConfirm]
-     * guards with this, not [canContinue]: the amount it submits was captured BEFORE the
+     * validation ([insufficientFunds], [amount].isPositive, the fiat-rate gate) and
+     * [sourceBalanceSendable]. [onConfirm] guards with this plus [sourceBalanceSendable], not
+     * [canContinue]: the amount it submits was captured BEFORE the
      * PIN/biometric wait (see [ShieldedTransferViewModel.onConfirm]'s KDoc), so re-validating
      * it against the LIVE [amount]/[insufficientFunds] here would compare the authorized
      * amount against a balance/rate that already moved on, rejecting a still-fundable submit
@@ -477,7 +478,9 @@ data class ShieldedTransferUIState(
      * for any amount. Checked live, so a Max selected while READY stops being continuable the
      * moment a reconciliation starts (its [amount] still resolves to the raw [availableBalance],
      * which then can count a spend's reserved inputs) and becomes continuable again once it
-     * settles. Part of [canContinue] only: a submit already confirmed keeps its captured amount.
+     * settles. Gates both [canContinue] and [ShieldedTransferViewModel.onConfirm]: a confirm
+     * sheet opened while sendable keeps its captured amount (no live amount re-validation), but
+     * it is not submitted while this is false — Confirm does nothing until it is true again.
      */
     val sourceBalanceSendable: Boolean
         get() = direction != ShieldedTransferDirection.FromShielded ||
@@ -903,10 +906,17 @@ class ShieldedTransferViewModel @Inject constructor(
      * still fundable. A [confirmedAmount] that the live balance can no longer cover is instead
      * rejected pre-broadcast by the executor/service and surfaces as [ShieldedSubmitState.NotSent] —
      * it must not be re-checked here.
+     *
+     * The readiness rule IS enforced here, though: [ShieldedTransferUIState.sourceBalanceSendable]
+     * (Shielded → Dash Wallet only while the shielded balance is READY and no spend reconciles).
+     * It says nothing about the amount, only whether the shielded inputs are known at all, so a
+     * sheet opened before a reconciliation started cannot submit against inputs it treats as unknown.
      */
     fun onConfirm(confirmedAmount: Dash) {
         val state = _uiState.value
-        if (!state.canSubmit || !state.showConfirm || !confirmedAmount.isPositive) return
+        if (!state.canSubmit || !state.sourceBalanceSendable || !state.showConfirm || !confirmedAmount.isPositive) {
+            return
+        }
         _uiState.value = state.copy(showConfirm = false)
         // Confirming the full available balance means "spend everything":
         // the exact fee is unknowable here in either direction (the
