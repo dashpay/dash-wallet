@@ -479,23 +479,6 @@ class RequestUserNameViewModel @Inject constructor(
         private val log = LoggerFactory.getLogger(RequestUserNameViewModel::class.java)
         private val NON_CONTEST_DOCUMENT_FEE = Coin.valueOf(1000000).value * 1000
         private const val NAME_ONLY_RETRY_NAME_CREDITS = 80_000_000L
-        private val linkWriteScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        private val linkWriteLock = Any()
-        private var linkWrite: Job? = null
-
-        private fun enqueueLinkWrite(write: suspend () -> Unit) = synchronized(linkWriteLock) {
-            val previous = linkWrite
-            linkWrite = linkWriteScope.launch {
-                previous?.join()
-                try {
-                    write()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    log.warn("could not save the verification link choice", e)
-                }
-            }
-        }
 
         /**
          * Re-read cadence for the asset-lock funding preflight WHILE the
@@ -1420,7 +1403,9 @@ class RequestUserNameViewModel @Inject constructor(
 
     fun skipVerification() {
         _requestedUserNameLink.value = null
-        enqueueLinkWrite { identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, "") }
+        if (!transparentUsernameCreation.saveVerificationLink("")) {
+            log.warn("the skipped verification link was not cleared: no scope or a wallet wipe is running")
+        }
     }
 
     private suspend fun updateConfig(submission: UsernameSubmission, writeLink: Boolean = true) {
@@ -1559,8 +1544,7 @@ class RequestUserNameViewModel @Inject constructor(
     fun verify() {
         val link = _requestedUserNameLink.value
         val username = requestedUserName
-        enqueueLinkWrite {
-            identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, link ?: "")
+        val saving = transparentUsernameCreation.saveVerificationLink(link ?: "") {
             val identityId = identityConfig.get(IDENTITY_ID)
             if (identityId != null && username != null) {
                 // this may always return null because the request hasn't been added yet.
@@ -1570,6 +1554,7 @@ class RequestUserNameViewModel @Inject constructor(
                 }
             }
         }
+        if (!saving) log.warn("the verification link was not saved: no scope or a wallet wipe is running")
     }
 
     @Deprecated("requests cannot be canceled")

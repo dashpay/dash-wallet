@@ -58,6 +58,7 @@ import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import io.mockk.verify
+import io.mockk.verifyOrder
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -79,7 +80,6 @@ import org.bitcoinj.evolution.AssetLockTransaction
 import org.bitcoinj.script.ScriptBuilder
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -128,6 +128,7 @@ class RequestUserNameViewModelTest {
         // A readable state: the routing's strict read agrees with whatever a test stubs above.
         coEvery { cutoverStateOrUnknown() } coAnswers { (self as SdkTransparentUsernameCreation).isCutoverCommitted() }
         every { acknowledge() } just Runs
+        every { saveVerificationLink(any(), any()) } returns true
     }
 
     private val walletApplication = mockk<WalletApplication>(relaxed = true)
@@ -469,26 +470,19 @@ class RequestUserNameViewModelTest {
     }
 
     @Test
-    fun skipVerification_clearsTheSavedLinkAfterAnEarlierVerifyWriteEvenOnceTheScreenCloses() = runVmTest {
-        val written = java.util.Collections.synchronizedList(mutableListOf<String>())
-        val verifyWriteGate = CompletableDeferred<Unit>()
-        coEvery { identityConfig.get(BlockchainIdentityConfig.IDENTITY_ID) } returns null
-        coEvery { identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, any()) } coAnswers {
-            val link = secondArg<String>()
-            if (link.isNotEmpty()) verifyWriteGate.await()
-            written.add(link)
-        }
+    fun verifyAndSkip_saveTheLinkChoiceThroughTheWipeFencedWriter() = runVmTest {
         val viewModel = viewModel()
         viewModel.requestedUserName = "alice3"
         viewModel.setRequestedUserNameLink("https://x.com/alice3")
         viewModel.verify()
         viewModel.skipVerification()
-        viewModel.viewModelScope.cancel()
-        verifyWriteGate.complete(Unit)
 
-        awaitReal("both link writes") { written.size == 2 }
-        assertEquals(listOf("https://x.com/alice3", ""), written.toList())
+        verifyOrder {
+            transparentUsernameCreation.saveVerificationLink("https://x.com/alice3", any())
+            transparentUsernameCreation.saveVerificationLink("", any())
+        }
         assertNull(viewModel.requestedUserNameLink.value)
+        coVerify(exactly = 0) { identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, any()) }
     }
 
     @Test

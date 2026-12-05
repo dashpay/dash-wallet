@@ -586,7 +586,8 @@ class SdkTransparentUsernameCreation internal constructor(
      */
     private val recordVerifyObligation: suspend (identityIdBase58: String, label: String) -> Unit = { _, _ -> },
     /** One pass of the verification-link reconcile ([VerifyLinkReconciler]). No-op by default. */
-    private val reconcileVerifyLink: suspend () -> Unit = {}
+    private val reconcileVerifyLink: suspend () -> Unit = {},
+    private val saveRequestedLink: suspend (link: String) -> Unit = {}
 ) {
     @Inject
     constructor(
@@ -644,7 +645,8 @@ class SdkTransparentUsernameCreation internal constructor(
         dpnsLock = dpnsLock,
         nameJournal = blockchainIdentityConfig,
         recordVerifyObligation = verifyObligationRecorder(blockchainIdentityConfig),
-        reconcileVerifyLink = { verifyLinkReconciler.get().reconcile() }
+        reconcileVerifyLink = { verifyLinkReconciler.get().reconcile() },
+        saveRequestedLink = { blockchainIdentityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, it) }
     )
 
     /** Test seam: the funding call blocks on network I/O — keep it off main. */
@@ -664,6 +666,58 @@ class SdkTransparentUsernameCreation internal constructor(
 
     /** A name-only retry ([retryNameForExistingIdentity]) is running; guarded by `synchronized(this)`. */
     private var nameRetryInFlight = false
+
+    private val linkSaveLock = Any()
+    private var linkSave: Job? = null
+
+    @Volatile
+    private var lastLinkSaveFailed = false
+
+    /**
+     * Saves the verification link the user chose, "" for none, after every earlier save. It runs
+     * on the application scope, so closing the screen does not cancel it, and holds a wipe-fence
+     * permit taken here, so Reset Wallet waits for it and a save requested after the wipe began
+     * is refused. [alsoWrite] runs after the link is saved; its failure is only logged. A
+     * name-only retry waits for these saves before it reads the saved link. One that keeps the
+     * saved link is refused while the latest save failed, for the rest of the process, so a Skip
+     * that did not reach storage cannot publish the link it was meant to clear. Returns false,
+     * saving nothing, when refused.
+     */
+    fun saveVerificationLink(link: String, alsoWrite: suspend () -> Unit = {}): Boolean {
+        val scope = executorScope ?: return false
+        synchronized(linkSaveLock) {
+            if (!secretWriteFence.tryAcquire("verification link")) return false
+            val previous = linkSave
+            val job = scope.launch(ioDispatcher) {
+                previous?.join()
+                try {
+                    saveRequestedLink(link)
+                    lastLinkSaveFailed = false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("could not save the verification link choice", e)
+                    lastLinkSaveFailed = true
+                    return@launch
+                }
+                try {
+                    alsoWrite()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("verification link saved; a follow-up write failed", e)
+                }
+            }
+            job.invokeOnCompletion { secretWriteFence.release() }
+            linkSave = job
+        }
+        return true
+    }
+
+    private suspend fun verificationLinkSaved(keepsSavedLink: Boolean): Boolean {
+        synchronized(linkSaveLock) { linkSave }?.join()
+        return !(keepsSavedLink && lastLinkSaveFailed)
+    }
 
     /**
      * Whether the cutover is committed — the routing signal
@@ -1948,6 +2002,10 @@ class SdkTransparentUsernameCreation internal constructor(
         release: () -> Unit,
         handedToJob: AtomicBoolean
     ): Boolean {
+        if (!verificationLinkSaved(keepsSavedLink = verificationLink == null)) {
+            log.warn("name-only retry refused: the last verification link choice was not saved")
+            return false
+        }
         // Resolved before accepting, failing closed: a refusal touches nothing and shows the
         // screen's error, so no stamped error can send a later "Try again" anywhere else.
         val resolved = try {
