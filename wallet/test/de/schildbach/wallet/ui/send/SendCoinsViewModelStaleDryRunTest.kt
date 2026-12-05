@@ -484,6 +484,25 @@ class SendCoinsViewModelStaleDryRunTest {
     }
 
     @Test
+    fun aPaymentPassedWithoutTheEngineMax_isCheckedAgain_whenTheScanReachesTheTip() {
+        // Post-cutover the replay flag stays false and the header height is already at the tip:
+        // only the scan's progress moves when it catches up and the Max becomes readable.
+        var max: Coin? = null
+        val runner = runner(Sends(), DryRunGate(), cutover = true)
+        coEvery { runner.sdkMaxSendable() } coAnswers { max }
+        val scanning = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 60 }
+        val chain = MutableStateFlow<org.dash.wallet.common.data.entity.BlockchainState?>(scanning)
+        val viewModel = buildViewModel(runner, MutableStateFlow(balance), chainState = chain, firstSyncDone = true)
+        open(viewModel, payee1, balance.subtract(Coin.valueOf(100_000)))
+
+        max = balance.subtract(Coin.valueOf(500_000))
+        chain.value = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 100 }
+
+        awaitCondition("refused once the scan is at the tip") { viewModel.isInsufficientFunds }
+        assertEquals(false, viewModel.dryRunSuccessful.value)
+    }
+
+    @Test
     fun aPaymentRefusedOnAPartialEngineMax_isCheckedAgain_whenTheSyncStateMovesDuringTheRead() {
         // The replay ends while the Max is being read: no outcome is published yet, so the
         // sync observer has nothing to check again. The refusal must catch it when it publishes.

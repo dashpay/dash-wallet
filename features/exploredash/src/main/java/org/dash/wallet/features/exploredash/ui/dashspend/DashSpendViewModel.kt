@@ -80,6 +80,7 @@ import org.dash.wallet.features.exploredash.utils.PiggyCardsConstants
 import org.dash.wallet.features.exploredash.utils.PiggyCardsConstants.SUPPORT_PIGGY_CARDS_TEST_MERCHANT
 import org.dash.wallet.features.exploredash.utils.PiggyCardsTestMerchants
 import org.slf4j.LoggerFactory
+import java.math.BigDecimal
 import java.math.RoundingMode
 import java.text.DecimalFormat
 import javax.inject.Inject
@@ -265,7 +266,9 @@ class DashSpendViewModel @Inject constructor(
         val payableFiat = giftCardOrderInfo.value.entries.sumOf { (denomination, quantity) ->
             denomination.toBigDecimal()
                 .multiply(quantity.toBigDecimal())
-                .multiply((1.0 - getGiftCardDiscount(denomination)).toBigDecimal())
+                // In decimal: 1.0 - 0.0247 is 0.9753000000000001 as a double, a cent over the
+                // price the confirmation shows once rounded up.
+                .multiply(BigDecimal.ONE.subtract(getGiftCardDiscount(denomination).toBigDecimal()))
         }.setScale(2, RoundingMode.UP)
         val cost = rate.fiatToDash(FiatValue.parseFiat(Constants.USD_CURRENCY, payableFiat.toPlainString()))
         return !cost.isGreaterThan(ceiling)
@@ -413,7 +416,9 @@ class DashSpendViewModel @Inject constructor(
         // left at a figure read mid-replay until the balance next changes.
         blockchainStateProvider.observeState()
             .filterNotNull()
-            .map { it.replaying to it.bestChainHeight }
+            // The scan reaching the tip too: the replay flag and the header height can both
+            // stay put while it does, and the engine's Max becomes readable then.
+            .map { Triple(it.replaying, it.bestChainHeight, it.percentageSync == 100) }
             .distinctUntilChanged()
             .onEach { readFeeReserve()?.let(_balance::postValue) }
             .launchIn(viewModelScope)

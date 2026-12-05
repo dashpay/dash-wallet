@@ -539,7 +539,9 @@ class SendCoinsViewModel @Inject constructor(
         // when it publishes ([publishDryRun]).
         blockchainStateDao.observeState()
             .filterNotNull()
-            .map { it.replaying to it.bestChainHeight }
+            // The scan reaching the tip too: the replay flag and the header height can both
+            // stay put while it does, and the engine's Max becomes readable then.
+            .map { Triple(it.replaying, it.bestChainHeight, it.percentageSync == 100) }
             .distinctUntilChanged()
             .onEach {
                 syncRevision++

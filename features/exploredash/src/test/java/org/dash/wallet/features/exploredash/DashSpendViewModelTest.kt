@@ -232,6 +232,30 @@ class DashSpendViewModelTest {
     }
 
     @Test
+    fun theCart_isPricedInDecimal_asTheConfirmationShowsIt() = runBlocking {
+        // A $100 card at 2.47% off is $97.53. In doubles 1 - 0.0247 is 0.9753000000000001, which
+        // rounded up is $97.54: a ceiling of exactly $97.53 must still take the card.
+        val piggyCards = mock<DashSpendRepository> {
+            on { getGiftCardDiscount(any(), eq(100.0)) } doReturn 0.0247
+        }
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn Dash.valueOf(97_530_000L)
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(
+            piggyCards,
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.selectedProvider = GiftCardProviderType.PiggyCards
+        viewModel.setGiftCardMerchant(merchant())
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "100"), 1)
+        assertTrue(viewModel.cartFitsPurchaseCeiling())
+    }
+
+    @Test
     fun theCeiling_followsTheEnginesMax_whenTheSyncStateMoves_andTheBalanceDoesNot() {
         // Mid-replay the engine's Max is partial; the total is held, so it never changes.
         var max = Dash.ZERO
