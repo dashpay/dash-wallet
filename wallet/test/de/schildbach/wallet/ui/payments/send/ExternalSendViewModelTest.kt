@@ -113,7 +113,9 @@ class ExternalSendViewModelTest {
             feeGate?.await()
             return fee
         }
+        var maxReads = 0
         override suspend fun maxSendable(source: SendBalance, destinationKind: SendBalance): Dash? {
+            maxReads++
             maxGates[source]?.await()
             return max[source]
         }
@@ -752,6 +754,35 @@ class ExternalSendViewModelTest {
         assertTrue(sheet(twoDash.duffs - CORE_PAYMENT_DUST_LIMIT_DUFFS).canConfirm)
         // Not a Core → Core Max: the fee is informational, and an unknown one never blocks.
         assertTrue(ExternalSendConfirm(request.copy(isMax = false), fee = null, feeLoading = false).canConfirm)
+    }
+
+    @Test
+    fun coreToCore_aBalanceNoMaxCanExistFor_isNotPolled() {
+        // An empty or CoinJoin-only wallet: the pooled balance cannot cover one coin's fee and
+        // the dust limit, so its unknown Max is not re-read on the poll cadence.
+        val smallest = Dash(CORE_PAYMENT_LEAST_FEE_DUFFS + CORE_PAYMENT_DUST_LIMIT_DUFFS)
+        assertFalse(coreToCoreMaxCanExist(Dash.ZERO))
+        assertFalse(coreToCoreMaxCanExist(smallest - Dash(1)))
+        assertTrue(coreToCoreMaxCanExist(smallest))
+        service.balances.getValue(SendBalance.CORE).value = Dash.ZERO
+        service.max[SendBalance.CORE] = null
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        mainDispatcher.scheduler.runCurrent()
+        val before = service.maxReads
+        mainDispatcher.scheduler.advanceTimeBy(3 * ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(before, service.maxReads)
+
+        // A new balance a Max could exist for is read at once, and an unknown Max for it is
+        // re-read on the poll cadence.
+        service.balances.getValue(SendBalance.CORE).value = smallest
+        mainDispatcher.scheduler.runCurrent()
+        val afterBalance = service.maxReads
+        assertTrue(afterBalance > before)
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertTrue(service.maxReads > afterBalance)
     }
 
     @Test

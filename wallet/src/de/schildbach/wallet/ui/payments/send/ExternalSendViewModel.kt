@@ -23,6 +23,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
+import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
@@ -107,6 +108,15 @@ internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isM
 /** A Core → Core pair. */
 internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
     source == SendBalance.CORE && destinationKind == SendBalance.CORE
+
+/**
+ * Whether a Core → Core Max could exist for the pooled [balance]: its fee reserve is at least
+ * the fee of one coin ([CORE_PAYMENT_LEAST_FEE_DUFFS]) and it must leave the recipient at least
+ * [CORE_PAYMENT_DUST_LIMIT_DUFFS]. Below that an unknown Max is not re-read: a new balance
+ * re-reads it anyway.
+ */
+internal fun coreToCoreMaxCanExist(balance: Dash): Boolean =
+    balance.duffs >= CORE_PAYMENT_LEAST_FEE_DUFFS + CORE_PAYMENT_DUST_LIMIT_DUFFS
 
 /** What the recipient of a [withdrawalCoreFeeIncluded] withdrawal of [amount] receives. */
 internal fun amountAfterWithdrawalCoreFee(amount: Dash): Dash = amount - Dash(WITHDRAWAL_CORE_FEE_DUFFS)
@@ -712,8 +722,10 @@ class ExternalSendViewModel internal constructor(
                 // balance feed is distinct: an unchanged balance never re-reads it. So a failed
                 // read is retried on the balance poll cadence until it is known. Core → Core too:
                 // its Max is unknown while the payable-coin count behind its fee reserve cannot
-                // be read, which an unchanged balance would never re-read either.
-                while (max == null && (maxBoundsAmount(source, destinationKind) || isCoreToCore(source, destinationKind))) {
+                // be read, which an unchanged balance would never re-read either; only for a
+                // balance a Max could exist for, so an empty or CoinJoin-only wallet is not polled.
+                val retryCoreMax = isCoreToCore(source, destinationKind) && coreToCoreMaxCanExist(balance)
+                while (max == null && (maxBoundsAmount(source, destinationKind) || retryCoreMax)) {
                     delay(maxRetryDelayMs)
                     max = service.maxSendable(source, destinationKind)
                     if (max != null) emit(balance to max)
