@@ -30,6 +30,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -65,26 +66,61 @@ class PlatformActivityDetailFeedTest {
         coEvery { it.counterpartyOwnership(any(), any()) } answers { ownership() }
     }
 
+    private fun PlatformActivityDetailState.statusRes() = (this as PlatformActivityDetailState.Shown).detail.statusRes
+
     @Test
-    fun pendingFlipsToConfirmedInPlace_thenAFailedEntryEndsTheSheet() = runTest {
+    fun pendingFlipsToConfirmedAndFailedInPlace_thenARemovedEntryEndsTheSheet() = runTest {
         val feed = MutableStateFlow<ShieldedActivitySnapshot?>(
             ShieldedActivitySnapshot(walletA, listOf(entry(ShieldedActivityStatus.PENDING)))
         )
         val states = mutableListOf<PlatformActivityDetailState>()
         val job = launch { platformActivityDetailFeed(service(feed), rowId).collect { states += it } }
         runCurrent()
-        assertTrue((states.last() as PlatformActivityDetailState.Shown).detail.pending)
+        assertEquals(R.string.transaction_row_status_pending, states.last().statusRes())
 
         feed.value = ShieldedActivitySnapshot(walletA, listOf(entry(ShieldedActivityStatus.CONFIRMED)))
         runCurrent()
-        assertFalse((states.last() as PlatformActivityDetailState.Shown).detail.pending)
+        assertEquals(R.string.transaction_details_status_confirmed, states.last().statusRes())
 
-        // Failed entries are dropped by the mapping: the entry is gone.
+        // A failed entry stays on screen, saying so.
+        feed.value = ShieldedActivitySnapshot(walletA, listOf(entry(ShieldedActivityStatus.FAILED)))
+        runCurrent()
+        assertEquals(R.string.transaction_row_status_failed, states.last().statusRes())
+
+        // The entry is gone.
         feed.value = ShieldedActivitySnapshot(walletA, listOf(entry(ShieldedActivityStatus.CONFIRMED, id = "02".repeat(32))))
         runCurrent()
         assertEquals(PlatformActivityDetailState.Unavailable, states.last())
         assertTrue(job.isCompleted) // terminal
-        assertEquals(3, states.size)
+        assertEquals(4, states.size)
+    }
+
+    @Test
+    fun anEntryWithNoRecordedAmount_isRebuiltFromItsNotes() = runTest {
+        val cmx = ByteArray(32) { 7 }
+        val restored = ShieldedActivityEntry(
+            id = "01".repeat(32),
+            direction = ShieldedActivityDirection.OUT,
+            timestampMs = 0L,
+            memo = null,
+            kindTag = ShieldedActivityKindTag.SENT,
+            accountIndex = 0,
+            amountCredits = 0L,
+            feeCredits = null,
+            status = ShieldedActivityStatus.CONFIRMED,
+            noteCmxs = cmx
+        )
+        val feed = MutableStateFlow<ShieldedActivitySnapshot?>(ShieldedActivitySnapshot(walletA, listOf(restored)))
+        val svc = service(feed).also {
+            coEvery { it.noteValuesByCmx(walletA) } returns
+                ShieldedNoteValues(own = emptyMap(), outgoing = mapOf("07".repeat(32) to 3_000_000L))
+        }
+        val states = mutableListOf<PlatformActivityDetailState>()
+        backgroundScope.launch { platformActivityDetailFeed(svc, rowId).collect { states += it } }
+        runCurrent()
+        val detail = (states.last() as PlatformActivityDetailState.Shown).detail
+        assertEquals(3_000L, detail.principalDuffs)
+        assertNull(detail.feeDuffs)
     }
 
     @Test
@@ -198,7 +234,7 @@ class PlatformActivityDetailFeedTest {
             platformActivityDetailFeed(svc, rowId, readRetryDelayMs = 5_000L).collect { states += it }
         }
         runCurrent()
-        assertTrue((states.last() as PlatformActivityDetailState.Shown).detail.pending)
+        assertEquals(R.string.transaction_row_status_pending, states.last().statusRes())
 
         // The entry confirms, but this emission's ownership read fails: nothing is
         // emitted (the pending detail stays shown), never "unavailable".
@@ -214,7 +250,7 @@ class PlatformActivityDetailFeedTest {
         // After the pause the feed re-reads and shows the confirmed entry.
         advanceTimeBy(5_001L)
         runCurrent()
-        assertFalse((states.last() as PlatformActivityDetailState.Shown).detail.pending)
+        assertEquals(R.string.transaction_details_status_confirmed, states.last().statusRes())
         assertTrue(states.none { it is PlatformActivityDetailState.Unavailable })
     }
 }

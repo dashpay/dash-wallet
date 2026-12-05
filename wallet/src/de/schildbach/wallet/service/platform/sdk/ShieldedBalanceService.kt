@@ -68,7 +68,7 @@ data class ShieldedActivityEntry(
      * value. Null means UNKNOWN, never zero.
      */
     val feeCredits: Long?,
-    /** Settlement state; failed entries are never surfaced. */
+    /** Settlement state, as the SDK recorded it. */
     val status: ShieldedActivityStatus,
     /**
      * The SDK's raw counterparty bytes (43-byte Orchard address, 21-byte
@@ -86,7 +86,9 @@ data class ShieldedActivityEntry(
      * entry's wallet-visible outputs (own notes and OVK-recovered sends).
      * Links an entry to its `shielded_notes` rows (see [minNotePositionOf]).
      */
-    val noteCmxs: ByteArray = ByteArray(0)
+    val noteCmxs: ByteArray = ByteArray(0),
+    /** The Platform block height the SDK recorded the entry at, or null when it has none. */
+    val blockHeight: Long? = null
 ) {
     /**
      * Principal amount (fees excluded), [amountCredits] converted from Platform
@@ -97,8 +99,7 @@ data class ShieldedActivityEntry(
 
     /**
      * True while the entry's state transition has not been confirmed by a
-     * shielded sync pass ([ShieldedActivityStatus.PENDING]). Failed entries are
-     * not surfaced.
+     * shielded sync pass ([ShieldedActivityStatus.PENDING]).
      */
     val pending: Boolean
         get() = status == ShieldedActivityStatus.PENDING
@@ -121,11 +122,28 @@ class ShieldedActivitySnapshot(
 }
 
 /**
- * Settlement state of a surfaced [ShieldedActivityEntry]. `Failed` rows are
- * dropped by the mapping, so they have no value here. [UNKNOWN] is the SDK's
- * own "cannot tell yet" state and is displayed like [PENDING].
+ * Settlement state of a surfaced [ShieldedActivityEntry]: the SDK's own status
+ * tag. [UNKNOWN] is its "cannot tell yet" state; [FAILED] a definitively failed
+ * operation (its notes were never spent — it moved nothing), shown in the
+ * history as such.
  */
-enum class ShieldedActivityStatus { PENDING, CONFIRMED, UNKNOWN }
+enum class ShieldedActivityStatus { PENDING, CONFIRMED, UNKNOWN, FAILED }
+
+/**
+ * The value, in credits, of every note commitment the wallet's store knows, keyed
+ * by cmx as lowercase hex: [own] = the wallet's own notes (`shielded_notes`, spent
+ * or not), [outgoing] = the OVK-recovered notes it sent to others
+ * (`shielded_outgoing_notes`). The evidence [reconstructedPrincipalCredits]
+ * rebuilds an entry's principal from when the SDK recorded none.
+ */
+class ShieldedNoteValues(val own: Map<String, Long>, val outgoing: Map<String, Long>) {
+    /** Value-free: note values never reach a log. */
+    override fun toString(): String = "ShieldedNoteValues(own=${own.size}, outgoing=${outgoing.size})"
+
+    companion object {
+        val EMPTY = ShieldedNoteValues(emptyMap(), emptyMap())
+    }
+}
 
 /**
  * The SDK's `ShieldedActivityKind::tag` values (`ShieldedActivityEntity.kindTag`
@@ -387,8 +405,9 @@ interface ShieldedBalanceService {
 
     /**
      * Live shielded activity timeline, newest first. Emits an empty list
-     * until [ensureShieldedReady] succeeds. Failed entries and entries
-     * with unrecognized directions are not surfaced.
+     * until [ensureShieldedReady] succeeds. Entries with an unrecognized
+     * status or direction are not surfaced; failed ones are, as
+     * [ShieldedActivityStatus.FAILED].
      */
     fun observeShieldedActivity(): Flow<List<ShieldedActivityEntry>>
 
@@ -444,6 +463,15 @@ interface ShieldedBalanceService {
      * @throws ShieldedStoreReadException when the note read fails.
      */
     suspend fun notePositionsByCmx(walletIdHex: String): Map<String, Long> = emptyMap()
+
+    /**
+     * The value of every own and OVK-recovered outgoing note of [walletIdHex]
+     * ([ShieldedNoteValues]). Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when a note read fails — transient,
+     *   never "no notes".
+     */
+    suspend fun noteValuesByCmx(walletIdHex: String): ShieldedNoteValues = ShieldedNoteValues.EMPTY
 
     /**
      * Live [ShieldedSyncStatus] for the shielded runtime. Starts at

@@ -39,6 +39,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -72,6 +73,10 @@ class ShieldedHistoryRowSyncTest {
     @Volatile
     private var positions: () -> Map<String, Long> = { emptyMap() }
 
+    /** The note values by cmx hex ([ShieldedBalanceService.noteValuesByCmx]); may throw. */
+    @Volatile
+    private var noteValues: () -> ShieldedNoteValues = { ShieldedNoteValues.EMPTY }
+
     /** The current rate of the selected currency ([ShieldedHistoryRowSync.readCurrentRate]); may throw. */
     @Volatile
     private var currentRate: () -> TxStoredRate? = { null }
@@ -100,6 +105,7 @@ class ShieldedHistoryRowSyncTest {
         coEvery { service.counterpartyOwnership(any(), any()) } answers { ownership }
         coEvery { service.ownShieldLockNoteCredits(any()) } answers { lockCredits() }
         coEvery { service.notePositionsByCmx(any()) } answers { positions() }
+        coEvery { service.noteValuesByCmx(any()) } answers { noteValues() }
         return ShieldedHistoryRowSync(
             service, dao, bus, { "res:$it" }, scope, Dispatchers.IO, retryDelayMs = 10L, replanDebounceMs = 10L,
             readCurrentRate = { currentRate() },
@@ -167,22 +173,75 @@ class ShieldedHistoryRowSyncTest {
     }
 
     @Test
-    fun failedEntryDisappearsFromTheFeed_rowIsRemoved_othersUpdatedInPlace() = runBlocking {
+    fun statusChangesReplanInPlace_failedStays_aRemovedEntryIsDeleted() = runBlocking {
         val sync = sync()
         val a = "01".repeat(32)
         val b = "02".repeat(32)
         sync.applySnapshot(
             ShieldedActivitySnapshot(walletA, listOf(entry(a, status = ShieldedActivityStatus.PENDING), entry(b)))
         )
-        assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_processing}",
+        assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_pending}",
             dao.getEntriesByIds(listOf("shielded:0:$a")).single().statusText)
 
-        // b failed (the mapping drops Failed rows), a confirmed.
+        // a confirmed, b failed: both rows stay, updated in place.
+        sync.applySnapshot(
+            ShieldedActivitySnapshot(walletA, listOf(entry(a), entry(b, status = ShieldedActivityStatus.FAILED)))
+        )
+        val confirmed = dao.getEntriesByIds(listOf("shielded:0:$a")).single()
+        assertEquals("", confirmed.statusText)
+        // The principal only, never principal + fee.
+        assertEquals(-2_796_148L, confirmed.valueSatoshis)
+        val failed = dao.getEntriesByIds(listOf("shielded:0:$b")).single()
+        assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_failed}", failed.statusText)
+        assertTrue(failed.hasErrors)
+
+        // b is gone from the feed: its row is deleted.
         sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(a))))
-        val rows = dao.getAll()
-        assertEquals(listOf("shielded:0:$a"), rows.map { it.rowId })
-        assertEquals("", rows.single().statusText)
-        assertEquals(-3_000_000L, rows.single().valueSatoshis)
+        assertEquals(listOf("shielded:0:$a"), dao.getAll().map { it.rowId })
+    }
+
+    @Test
+    fun externalUnshield_routesToTheShortenedRecipient_ownIsSignless() = runBlocking {
+        val sync = sync()
+        val u = "06".repeat(32)
+        val platformAddress = byteArrayOf(0) + ByteArray(20) { (it + 1).toByte() }
+        val unshield = entry(u, kindTag = ShieldedActivityKindTag.UNSHIELD).copy(counterparty = platformAddress)
+        ownership = CounterpartyOwnership.EXTERNAL
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(unshield)))
+        val external = dao.getAll().single()
+        val full = counterpartyDisplayAddress(unshield, de.schildbach.wallet.Constants.NETWORK_PARAMETERS)!!
+        assertEquals(shortenForRow(full), external.routeLabel)
+        assertFalse(external.signless)
+
+        ownership = CounterpartyOwnership.OWN
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(unshield)))
+        val own = dao.getAll().single()
+        assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_route_shielded_to_platform}", own.routeLabel)
+        assertTrue(own.signless)
+        assertEquals(-2_796_148L, own.valueSatoshis)
+    }
+
+    @Test
+    fun anEntryWithNoRecordedAmount_takesItsNoteValues_aFailedNoteReadKeepsTheRows() = runBlocking {
+        val sync = sync()
+        val keep = "01".repeat(32)
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(keep))))
+        val cmx = ByteArray(32) { 7 }
+        val restored = entry("09".repeat(32), kindTag = ShieldedActivityKindTag.SENT)
+            .copy(amountCredits = 0L, feeCredits = null, noteCmxs = cmx)
+
+        // The note read fails: nothing of the pass is written.
+        noteValues = { throw ShieldedStoreReadException(IllegalStateException("db closed")) }
+        try {
+            sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(keep), restored)))
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+        assertEquals(setOf("shielded:0:$keep"), ids())
+
+        noteValues = { ShieldedNoteValues(own = emptyMap(), outgoing = mapOf("07".repeat(32) to 1_500_000L)) }
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(keep), restored)))
+        assertEquals(-1_500L, dao.getEntriesByIds(listOf("shielded:0:${"09".repeat(32)}")).single().valueSatoshis)
     }
 
     @Test
@@ -398,7 +457,7 @@ class ShieldedHistoryRowSyncTest {
         val row = dao.getAll().single()
         assertEquals("shielded:0:$w", row.rowId)
         assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_sent}", row.title)
-        assertEquals(-3_000_000L, row.valueSatoshis)
+        assertEquals(-2_796_148L, row.valueSatoshis)
         coVerify { service.counterpartyOwnership(walletA, any()) }
     }
 
@@ -417,13 +476,16 @@ class ShieldedHistoryRowSyncTest {
         val w = "05".repeat(32)
         val sync = sync()
         sync.start()
-        // In Platform's withdrawal queue: no Core output yet → an own "Unshielded" move.
+        // In Platform's withdrawal queue: no Core output yet → an own, pending
+        // "Internal Transfer" (signless).
         activity.value = ShieldedActivitySnapshot(walletA, listOf(entry(w, kindTag = ShieldedActivityKindTag.WITHDRAWAL)))
         awaitIds(setOf("shielded:0:$w"))
         val row = dao.getAll().single()
-        assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_unshielded}", row.title)
+        assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_internal_transfer}", row.title)
+        assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_pending}", row.statusText)
+        assertTrue(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
-        assertEquals(-3_000_000L, row.valueSatoshis)
+        assertEquals(-2_796_148L, row.valueSatoshis)
 
         // The payout lands on Core (txo held) and the L1 writer inserts its row and
         // signals the bus — no shielded_activities change at all.

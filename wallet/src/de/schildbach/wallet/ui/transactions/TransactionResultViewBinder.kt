@@ -40,6 +40,10 @@ import de.schildbach.wallet.service.platform.sdk.AssetLockKind
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.service.platform.sdk.L1TxUiStatus
 import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetail
+import de.schildbach.wallet.service.platform.sdk.platformActivityTypeText
+import de.schildbach.wallet.service.platform.sdk.shortenForDetail
+import de.schildbach.wallet_test.databinding.TransactionDetailInfoRowBinding
+import org.dash.wallet.common.util.copy
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.assetLockTitleRes
 import de.schildbach.wallet.ui.DashPayUserActivity
@@ -314,12 +318,17 @@ class TransactionResultViewBinder(
     }
 
     /**
-     * Bind a shielded-pool activity entry (no Core transaction): kind title, the
-     * principal with its sign, the fee (when recorded), date, settlement status,
-     * the From / To balances and the memo, and the fiat value of the principal at
-     * the row's stored rate ([setPlatformActivityRate]; hidden while it has none).
-     * Everything txid-keyed — block explorer, tax category, private memo, report
-     * issue — is hidden.
+     * Bind a shielded-pool activity entry (no Core transaction) — dashwallet-ios
+     * `ShieldedActivityDetailsView` parity: kind title, the principal (signless for
+     * an internal move), its fiat value at the row's stored rate
+     * ([setPlatformActivityRate]; hidden while it has none), then Type (memo or
+     * route), From / To (a copyable To address for a counterparty), a copyable
+     * Address (own destination), Status, Block, Network fee (only when known and
+     * positive), a copyable Identity ID, Date ("Date unknown" for a restored entry)
+     * and, for a restored ShieldedSpend, the restore note. Copyable rows show the
+     * first and last eight characters and copy the full value. Everything
+     * txid-keyed — block explorer, tax category, private memo, report issue — is
+     * hidden.
      */
     fun bindPlatformActivityDetail(detail: PlatformActivityDetail) {
         this.platformDetail = detail
@@ -329,7 +338,8 @@ class TransactionResultViewBinder(
             title = context.getText(detail.titleRes),
             amountDuffs = detail.principalDuffs,
             feeDuffs = detail.feeDuffs,
-            timestampMs = detail.timestampMs
+            timestampMs = detail.timestampMs,
+            signless = detail.signless
         )
         bindPlatformActivityFiat()
 
@@ -339,24 +349,39 @@ class TransactionResultViewBinder(
             binding.transactionDateAndTime.setText(R.string.transaction_date_unknown)
         }
 
-        binding.statusContainer.isVisible = detail.pending
-        if (detail.pending) {
-            binding.transactionStatus.setText(R.string.transaction_row_status_processing)
-        }
-
-        // From / To: balance names, not addresses. A null side is an external
-        // counterparty (another wallet), which the entry does not name.
         val inflater = LayoutInflater.from(context)
+        binding.platformRowsTop.removeAllViews()
+        binding.platformRowsMiddle.removeAllViews()
+        binding.platformRowsBottom.removeAllViews()
+
+        addPlatformInfoRow(binding.platformRowsTop, R.string.type, platformActivityTypeText(detail, context::getString), inflater)
+
+        // From / To: balance names, except a counterparty address, which is a copyable To.
         binding.transactionInputAddressesContainer.removeAllViews()
         binding.transactionOutputAddressesContainer.removeAllViews()
         binding.transactionOutputOpReturnsContainer.removeAllViews()
         binding.inputAddressesLabel.setText(R.string.external_send_from)
         binding.outputAddressesLabel.setText(R.string.external_send_to)
         setStringInputs(listOfNotNull(detail.fromBalanceRes?.let(context::getString)), inflater)
-        setStringOutputs(listOfNotNull(detail.toBalanceRes?.let(context::getString)), false, inflater)
+        val toBalance = detail.toBalanceRes?.takeIf { detail.toAddress == null }?.let(context::getString)
+        setStringOutputs(listOfNotNull(toBalance), false, inflater)
 
-        binding.paymentMemoContainer.isVisible = !detail.memo.isNullOrEmpty()
-        binding.paymentMemo.text = detail.memo.orEmpty()
+        detail.toAddress?.let { addPlatformCopyableRow(binding.platformRowsMiddle, R.string.external_send_to, it, inflater) }
+        detail.ownAddress?.let {
+            addPlatformCopyableRow(binding.platformRowsMiddle, R.string.external_send_address_title, it, inflater)
+        }
+        addPlatformInfoRow(binding.platformRowsMiddle, R.string.transaction_details_status, context.getString(detail.statusRes), inflater)
+        detail.blockHeight?.let { addPlatformInfoRow(binding.platformRowsMiddle, R.string.block, it.toString(), inflater) }
+        detail.identityId?.let {
+            addPlatformCopyableRow(binding.platformRowsBottom, R.string.receive_identity_id_label, it, inflater)
+        }
+        binding.platformRowsTop.isVisible = binding.platformRowsTop.childCount > 0
+        binding.platformRowsMiddle.isVisible = binding.platformRowsMiddle.childCount > 0
+        binding.platformRowsBottom.isVisible = binding.platformRowsBottom.childCount > 0
+        binding.platformRestoreNote.isVisible = detail.restoredSpend
+
+        // The memo is the Type row's text: no separate memo row.
+        binding.paymentMemoContainer.isVisible = false
 
         binding.errorContainer.isVisible = false
         binding.openTaxCategoryCard.isVisible = false
@@ -364,6 +389,42 @@ class TransactionResultViewBinder(
         binding.openExplorerCard.isVisible = false
         binding.openProviderExplorerCard.isVisible = false
         binding.reportIssueCard.isVisible = false
+    }
+
+    private fun addPlatformInfoRow(
+        container: android.view.ViewGroup,
+        @androidx.annotation.StringRes labelRes: Int,
+        value: String,
+        inflater: LayoutInflater
+    ): TransactionDetailInfoRowBinding {
+        val row = TransactionDetailInfoRowBinding.inflate(inflater, container, false)
+        row.label.setText(labelRes)
+        row.value.text = value
+        container.addView(row.root)
+        return row
+    }
+
+    /**
+     * A row showing [value] shortened ([shortenForDetail]) in a monospaced face, whose
+     * tap copies the FULL value with the app's copy toast. Address data: never logged.
+     */
+    private fun addPlatformCopyableRow(
+        container: android.view.ViewGroup,
+        @androidx.annotation.StringRes labelRes: Int,
+        value: String,
+        inflater: LayoutInflater
+    ) {
+        val row = addPlatformInfoRow(container, labelRes, shortenForDetail(value), inflater)
+        row.value.typeface = android.graphics.Typeface.MONOSPACE
+        row.copyIcon.isVisible = true
+        val label = context.getString(labelRes)
+        row.root.contentDescription = context.getString(R.string.transaction_details_copy_value, label)
+        row.root.setOnClickListener {
+            val activity = context.findFragmentActivity()
+            if (activity != null) {
+                value.copy(activity, label)
+            }
+        }
     }
 
     /**
@@ -403,14 +464,24 @@ class TransactionResultViewBinder(
         title: CharSequence,
         amountDuffs: Long,
         feeDuffs: Long?,
-        timestampMs: Long
+        timestampMs: Long,
+        signless: Boolean = false
     ) {
+        // An internal move (own balances on both sides) carries no direction: neutral
+        // title colour and no sign.
         binding.transactionTitle.setTextColor(
-            ContextCompat.getColor(context, if (outgoing) R.color.dash_blue else R.color.system_green)
+            ContextCompat.getColor(
+                context,
+                when {
+                    signless -> R.color.content_primary
+                    outgoing -> R.color.dash_blue
+                    else -> R.color.system_green
+                }
+            )
         )
         binding.transactionTitle.text = title
         binding.transactionAmountSignal.text = if (outgoing) "-" else "+"
-        binding.transactionAmountSignal.isVisible = true
+        binding.transactionAmountSignal.isVisible = !signless
         updateIcon()
 
         binding.dashAmount.setFormat(dashFormat)
@@ -824,4 +895,14 @@ class TransactionResultViewBinder(
         binding.transactionOutputOpReturnsContainer.removeAllViews()
         setReturns(transactionVersion, transactionType, outputAddresses, outputAssetLocks, LayoutInflater.from(context), error, completed)
     }
+}
+
+/** The [androidx.fragment.app.FragmentActivity] behind this (possibly wrapped) context, or null. */
+private fun android.content.Context.findFragmentActivity(): androidx.fragment.app.FragmentActivity? {
+    var current: android.content.Context? = this
+    while (current is android.content.ContextWrapper) {
+        if (current is androidx.fragment.app.FragmentActivity) return current
+        current = current.baseContext
+    }
+    return null
 }
