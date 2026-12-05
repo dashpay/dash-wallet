@@ -103,6 +103,10 @@ sealed class ExternalSendStatus {
 internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isMax: Boolean): Boolean =
     isMax && toCore && source == SendBalance.SHIELDED
 
+/** A Core → Core pair. */
+internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
+    source == SendBalance.CORE && destinationKind == SendBalance.CORE
+
 /** What the recipient of a [withdrawalCoreFeeIncluded] withdrawal of [amount] receives. */
 internal fun amountAfterWithdrawalCoreFee(amount: Dash): Dash = amount - Dash(WITHDRAWAL_CORE_FEE_DUFFS)
 
@@ -695,8 +699,10 @@ class ExternalSendViewModel internal constructor(
                 emit(balance to max)
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and the
                 // balance feed is distinct: an unchanged balance never re-reads it. So a failed
-                // read is retried on the balance poll cadence until it is known.
-                while (max == null && maxBoundsAmount(source, destinationKind)) {
+                // read is retried on the balance poll cadence until it is known. Core → Core too:
+                // its Max is unknown while the payable-coin count behind its fee reserve cannot
+                // be read, which an unchanged balance would never re-read either.
+                while (max == null && (maxBoundsAmount(source, destinationKind) || isCoreToCore(source, destinationKind))) {
                     delay(maxRetryDelayMs)
                     max = service.maxSendable(source, destinationKind)
                     if (max != null) emit(balance to max)

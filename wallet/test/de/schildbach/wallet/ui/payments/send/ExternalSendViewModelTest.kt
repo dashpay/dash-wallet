@@ -661,6 +661,26 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun coreToCore_aFailedMaxRead_isRetried_whileTheBalanceIsUnchanged() {
+        // The payable-coin count behind the Max reserve could not be read: Max is unknown.
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = null
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        assertNull(viewModel.uiState.value.maxSendable)
+
+        // The count recovers with the balance unchanged (the feed is distinct): the retry
+        // brings Max back.
+        service.max[SendBalance.CORE] = twoDash
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+
+        assertEquals(twoDash, viewModel.uiState.value.maxSendable)
+        viewModel.onMaxClick()
+        assertTrue(viewModel.uiState.value.isMax)
+    }
+
+    @Test
     fun anUnknownFee_hasNoTotal() {
         service.balances.getValue(SendBalance.PLATFORM).value = twoDash
         service.fee = null
