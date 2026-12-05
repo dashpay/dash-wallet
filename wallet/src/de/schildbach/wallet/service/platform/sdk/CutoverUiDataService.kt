@@ -238,7 +238,11 @@ internal data class L1TxRowPlan(
     val filterFlags: Int,
     val valueDuffs: Long,
     val timestampMs: Long,
-    val isIncoming: Boolean
+    val isIncoming: Boolean,
+    /** Route pill resource ("Transparent → Shielded", …), or null for none. */
+    val routeLabelRes: Int? = null,
+    /** An own-balance move: the amount renders without a sign ([valueDuffs] keeps its sign). */
+    val signless: Boolean = false
 )
 
 internal fun planL1TxRow(
@@ -260,7 +264,11 @@ internal fun planL1TxRow(
     // Null when the engine net has not been observed for this txid (e.g. a
     // snapshot-only tx no event ever fired for) — the contact row then falls back to
     // the SDK record's own direction/value.
-    contactSignedNet: Long? = null
+    contactSignedNet: Long? = null,
+    // Whether the asset lock of [assetLockKind] is still in flight (`asset_locks.statusRaw`
+    // 1…3, [isAssetLockInFlight]): the row then shows "Pending". Ignored for the
+    // AssetUnlock kinds, which have no lock.
+    lockPending: Boolean = false
 ): L1TxRowPlan {
     // A contact row's direction and amount are authored from the engine's own signed
     // wallet net — the SDK record's direction/netAmount columns are wrong for a
@@ -314,8 +322,8 @@ internal fun planL1TxRow(
         // fee-excluded rule (the burn — the credits funded), as dashj showed it.
         L1TxRowPlan(
             rowId = record.txidHex,
-            titleRes = assetLockTitleRes(assetLockKind),
-            statusRes = -1,
+            titleRes = assetLockRowTitleRes(assetLockKind),
+            statusRes = assetLockStatusRes(assetLockKind, lockPending),
             iconType = if (assetLockKind.isPoolTransfer) {
                 TxDisplayCacheEntry.ICON_INTERNAL
             } else {
@@ -325,7 +333,9 @@ internal fun planL1TxRow(
             filterFlags = TxDisplayCacheEntry.FLAG_SENT,
             valueDuffs = record.netAmountDuffs + (record.feeDuffs ?: 0L),
             timestampMs = record.timestampMs,
-            isIncoming = false
+            isIncoming = false,
+            routeLabelRes = assetLockKind.routeLabelRes,
+            signless = assetLockKind.isPoolTransfer
         )
     } else L1TxRowPlan(
         rowId = record.txidHex,
@@ -351,8 +361,8 @@ internal fun planL1TxRow(
         // FLAG_SENT so the shield stays findable under the Sent filter.
         L1TxRowPlan(
             rowId = record.txidHex,
-            titleRes = assetLockTitleRes(assetLockKind),
-            statusRes = -1,
+            titleRes = assetLockRowTitleRes(assetLockKind),
+            statusRes = assetLockStatusRes(assetLockKind, lockPending),
             iconType = if (assetLockKind.isPoolTransfer) {
                 TxDisplayCacheEntry.ICON_INTERNAL
             } else {
@@ -362,7 +372,9 @@ internal fun planL1TxRow(
             filterFlags = TxDisplayCacheEntry.FLAG_SENT,
             valueDuffs = record.sentValueWithoutFeeDuffs,
             timestampMs = record.timestampMs,
-            isIncoming = false
+            isIncoming = false,
+            routeLabelRes = assetLockKind.routeLabelRes,
+            signless = assetLockKind.isPoolTransfer
         )
     } else L1TxRowPlan(
         rowId = record.txidHex,
@@ -409,7 +421,7 @@ internal fun planL1TxRow(
         // stays findable under the Received filter).
         L1TxRowPlan(
             rowId = record.txidHex,
-            titleRes = assetLockTitleRes(assetLockKind),
+            titleRes = assetLockRowTitleRes(assetLockKind),
             statusRes = if (record.status == L1TxUiStatus.PENDING) {
                 R.string.transaction_row_status_processing
             } else {
@@ -420,7 +432,9 @@ internal fun planL1TxRow(
             filterFlags = TxDisplayCacheEntry.FLAG_RECEIVED,
             valueDuffs = record.netAmountDuffs,
             timestampMs = record.timestampMs,
-            isIncoming = false
+            isIncoming = false,
+            routeLabelRes = assetLockKind.routeLabelRes,
+            signless = true
         )
     } else L1TxRowPlan(
         rowId = record.txidHex,
@@ -456,6 +470,49 @@ internal fun planL1TxRow(
  */
 internal val AssetLockKind.isPoolTransfer: Boolean
     get() = this == AssetLockKind.SHIELD || this == AssetLockKind.UNSHIELD
+
+/**
+ * The HOME ROW title of an asset-lock kind (dashwallet-ios parity): the two
+ * own-pool moves read "Internal Transfer" — their route pill
+ * ([routeLabelRes]) names the direction — every other kind its
+ * [assetLockTitleRes]. The detail sheet keeps [assetLockTitleRes].
+ */
+internal fun assetLockRowTitleRes(kind: AssetLockKind): Int =
+    if (kind.isPoolTransfer) R.string.transaction_row_internal_transfer else assetLockTitleRes(kind)
+
+/**
+ * The route pill of an asset-lock kind's row: the own shield "Transparent →
+ * Shielded", the own unshield payout "Shielded → Transparent", none otherwise.
+ * (A CoinJoin-funded shield cannot be told apart in the record, so it reads
+ * "Transparent → Shielded" too.)
+ */
+internal val AssetLockKind.routeLabelRes: Int?
+    get() = when (this) {
+        AssetLockKind.SHIELD -> R.string.transaction_route_transparent_to_shielded
+        AssetLockKind.UNSHIELD -> R.string.transaction_route_shielded_to_transparent
+        else -> null
+    }
+
+/**
+ * Whether [this] kind is funded by an asset lock (`asset_locks` row): every kind
+ * but the AssetUnlock payouts. Only these carry a lock status
+ * ([isAssetLockInFlight]).
+ */
+internal val AssetLockKind.hasFundingLock: Boolean
+    get() = this != AssetLockKind.UNSHIELD && this != AssetLockKind.UNSHIELD_EXTERNAL
+
+/**
+ * Whether an asset lock's `statusRaw` (the max over the txid's outpoints) says it
+ * is still in flight — 1…3: broadcast, InstantSend/ChainLock proof, being
+ * consumed on Platform (dashwallet-ios `Transaction` parity). 0 (built, not yet
+ * broadcast), 4/6 (consumed / completed), 5 (unknown outcome) and no lock row are
+ * not shown as pending. Pure.
+ */
+internal fun isAssetLockInFlight(statusRaw: Int?): Boolean = statusRaw != null && statusRaw in 1..3
+
+/** The secondary status of an asset-lock funding row: "Pending" while its lock is in flight. */
+private fun assetLockStatusRes(kind: AssetLockKind, lockPending: Boolean): Int =
+    if (lockPending && kind.hasFundingLock) R.string.transaction_row_status_pending else -1
 
 /**
  * The kinds an OUTGOING asset lock can carry: the Platform-funding ones (the
@@ -886,7 +943,12 @@ internal fun planL1DisplaySync(
     // the event pipeline's both-siblings-seen reshape, see
     // [CutoverUiDataService.seenEventDirections]) corrects a plain cached row to the
     // internal/transfer shape regardless of feed.
-    restampFromDefinitiveRecord: Boolean = true
+    restampFromDefinitiveRecord: Boolean = true,
+    // The asset-lock `statusRaw` per funding-lock txid (the max over its outpoints;
+    // null = no lock row), read app-side before this pure planner runs. A txid is
+    // present only when its read SUCCEEDED: a kind row whose status is absent keeps
+    // the status text it has (an unreadable status is never "not pending").
+    lockStatusByTxid: Map<String, Int?> = emptyMap()
 ): L1DisplaySyncPlan {
     val inserts = mutableListOf<TxDisplayCacheEntry>()
     val updates = mutableListOf<TxDisplayCacheEntry>()
@@ -916,7 +978,13 @@ internal fun planL1DisplaySync(
         if (record.isStoreStub) continue
         val contact = contactByTxid[record.txidHex]
         val contactSignedNet = signedNetByTxid[record.txidHex]
-        val plan = planL1TxRow(record, kindByTxid[record.txidHex], contact, contactSignedNet)
+        val plan = planL1TxRow(
+            record,
+            kindByTxid[record.txidHex],
+            contact,
+            contactSignedNet,
+            lockPending = isAssetLockInFlight(lockStatusByTxid[record.txidHex])
+        )
         val existing = existingByRowId[record.txidHex]
 
         if (existing == null) {
@@ -956,7 +1024,9 @@ internal fun planL1DisplaySync(
                 contactAvatarUrl = contact?.avatarUrl,
                 contactUserId = contact?.userId,
                 filterFlags = plan.filterFlags,
-                customIconId = meta?.customIconId?.toString()
+                customIconId = meta?.customIconId?.toString(),
+                routeLabel = plan.routeLabelRes?.let(resolve),
+                signless = plan.signless
             )
             if (plan.isIncoming && record.netAmountDuffs > 0 &&
                 record.timestampMs >= nowMs - notifyWindowMs
@@ -1104,7 +1174,8 @@ internal fun planL1DisplaySync(
         // "Sent" before its kind resolved. Its value is definitive too — the
         // plain-row re-stamp below, which would otherwise keep it current, skips
         // kind rows — so a snapshot record also carries the value over.
-        if (kindByTxid[record.txidHex] != null) {
+        val kind = kindByTxid[record.txidHex]
+        if (kind != null) {
             val desiredTitle = resolve(plan.titleRes)
             val desiredValue = if (restampFromDefinitiveRecord &&
                 record.direction == L1TxUiDirection.OUTGOING &&
@@ -1114,18 +1185,33 @@ internal fun planL1DisplaySync(
             } else {
                 updated.valueSatoshis
             }
+            val desiredRoute = plan.routeLabelRes?.let(resolve)
+            // The lock's "Pending" follows its status, but only when this pass READ
+            // it: an unreadable status keeps what the row shows. The AssetUnlock
+            // kinds have no lock; their "Processing" follows the surgical rules above.
+            val desiredStatus = if (kind.hasFundingLock && record.txidHex in lockStatusByTxid) {
+                if (plan.statusRes != -1) resolve(plan.statusRes) else ""
+            } else {
+                updated.statusText
+            }
             if (updated.title != desiredTitle ||
                 updated.iconType != plan.iconType ||
                 updated.iconBgType != plan.iconBgType ||
                 updated.filterFlags != plan.filterFlags ||
-                updated.valueSatoshis != desiredValue
+                updated.valueSatoshis != desiredValue ||
+                updated.routeLabel != desiredRoute ||
+                updated.signless != plan.signless ||
+                updated.statusText != desiredStatus
             ) {
                 updated = updated.copy(
                     title = desiredTitle,
                     iconType = plan.iconType,
                     iconBgType = plan.iconBgType,
                     filterFlags = plan.filterFlags,
-                    valueSatoshis = desiredValue
+                    valueSatoshis = desiredValue,
+                    routeLabel = desiredRoute,
+                    signless = plan.signless,
+                    statusText = desiredStatus
                 )
             }
         }
@@ -1852,6 +1938,22 @@ interface CutoverUiSource {
     fun observeCorrectedRecordTxids(): Flow<Set<String>> = emptyFlow()
 
     /**
+     * Display-hex txids of [walletIdHex]'s asset locks whose status (`statusRaw`,
+     * the max over each txid's outpoints) changed since the previous emission — the
+     * trigger that keeps a funding row's "Pending" live: a lock's status moves
+     * without touching the transaction tables the record feed watches. The first
+     * read only primes (its rows are planned by the record feed). Default: never
+     * emits.
+     */
+    fun observeAssetLockStatusChanges(walletIdHex: String): Flow<Set<String>> = emptyFlow()
+
+    /**
+     * Fresh records for [txidHexes] (display hex) as the store serves them now; a
+     * txid the store does not hold is absent. Bounded by the caller. Default empty.
+     */
+    suspend fun recordsFor(walletIdHex: String, txidHexes: Collection<String>): List<L1TxUiRecord> = emptyList()
+
+    /**
      * Live wallet-relevant transaction records, neutral shape, in BOUNDED
      * batches. Each emission is a page of new/changed records (production:
      * an initial recent-tail prime, then watermark-driven deltas via
@@ -2260,6 +2362,34 @@ internal class DashSdkCutoverUiSource(
 
     override fun observeCorrectedRecordTxids(): Flow<Set<String>> = correctedRecordTxids
 
+    override fun observeAssetLockStatusChanges(walletIdHex: String): Flow<Set<String>> = flow {
+        val walletId = requireNotNull(walletIdFromHex(walletIdHex)) { "malformed SDK wallet id" }
+        var previous: Map<String, Int>? = null
+        database().assetLockDao().observeByWallet(walletId).collect { locks ->
+            val current = HashMap<String, Int>()
+            for (lock in locks) {
+                val txid = lock.outPointHex.substringBefore(':').lowercase()
+                if (txid.length != 64) continue
+                current.merge(txid, lock.statusRaw, ::maxOf)
+            }
+            val before = previous
+            previous = current
+            if (before != null) {
+                val changed = current.filterTo(HashMap()) { (txid, status) -> before[txid] != status }.keys
+                if (changed.isNotEmpty()) emit(changed)
+            }
+        }
+    }
+
+    override suspend fun recordsFor(walletIdHex: String, txidHexes: Collection<String>): List<L1TxUiRecord> {
+        if (txidHexes.isEmpty()) return emptyList()
+        val walletId = walletIdFromHex(walletIdHex) ?: return emptyList()
+        val db = database()
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            walker(db, walletId, reportCorrections = false).recordsFor(txidHexes)
+        }
+    }
+
     override suspend fun recordNetsFor(
         walletIdHex: String,
         txidHexes: Collection<String>
@@ -2588,6 +2718,14 @@ class CutoverUiDataService internal constructor(
      */
     private val resolveAssetLockKind: suspend (String) -> AssetLockKind? = { null },
     /**
+     * The `statusRaw` of the asset lock funding one display txid (the max over its
+     * outpoints), null when it has no lock row; THROWS when the status cannot be
+     * read (a failed read is never "no lock"). Drives a funding row's "Pending"
+     * ([isAssetLockInFlight]). Null = not wired (the snapshot tests): lock rows keep
+     * their status text.
+     */
+    private val resolveAssetLockStatus: (suspend (String) -> Int?)? = null,
+    /**
      * Resolves the DashPay contact for one L1 txid via the dashj DIP-15
      * resolver ([SdkTxContactResolver]) — the SDK's neutral L1 view is not
      * friendship-keychain aware, so without this a payment to/from a contact
@@ -2874,6 +3012,7 @@ class CutoverUiDataService internal constructor(
         displayCacheRefreshBus = displayCacheRefreshBus,
         exchangeRatesDao = exchangeRatesDao,
         resolveAssetLockKind = { txDisplayHex -> assetLockKindResolver.kindFor(txDisplayHex) },
+        resolveAssetLockStatus = { txDisplayHex -> assetLockKindResolver.lockStatusFor(txDisplayHex) },
         resolveContact = { txDisplayHex -> sdkTxContactResolver.contactFor(txDisplayHex) },
         resolveWalletNets = { txids -> sdkTxContactResolver.signedNetsFor(txids) },
         resolveOwnedInvolvement = { txid -> sdkTxContactResolver.ownedInvolvementFor(txid) },
@@ -5235,6 +5374,9 @@ class CutoverUiDataService internal constructor(
         /** These stored records were just corrected in place — re-sum any "Mixing" group holding one. */
         data class RecordsCorrected(val txids: Set<String>) : TxFeedAction()
 
+        /** These asset locks changed status — re-plan their rows ("Pending" follows the lock). */
+        data class AssetLocksChanged(val txids: Set<String>) : TxFeedAction()
+
         /**
          * A group's member nets, read off the collector by the re-sum worker,
          * to be checked and written ON the collector. [applied] is completed
@@ -5338,6 +5480,13 @@ class CutoverUiDataService internal constructor(
                         ).map { TxFeedAction.Reconcile(requested = it) as TxFeedAction },
                         txEvents.map { TxFeedAction.EngineEvent(it) },
                         source.observeCorrectedRecordTxids().map { TxFeedAction.RecordsCorrected(it) },
+                        // A lost trigger only delays the status to the next reconcile walk.
+                        source.observeAssetLockStatusChanges(walletIdHex)
+                            .catch { t ->
+                                if (t is CancellationException) throw t
+                                log.warn("asset-lock status feed failed ({}); statuses follow the reconcile walk", t.javaClass.simpleName)
+                            }
+                            .map { TxFeedAction.AssetLocksChanged(it) },
                         resumApplies.receiveAsFlow()
                     ).collect { action ->
                         when (action) {
@@ -5345,6 +5494,7 @@ class CutoverUiDataService internal constructor(
                             is TxFeedAction.EngineEvent -> handleTxEvent(action.event)
                             is TxFeedAction.ResumMixingGroups -> resumQueue.enqueue(action.groupIds)
                             is TxFeedAction.RecordsCorrected -> resumMixingGroupsHolding(action.txids, resumQueue)
+                            is TxFeedAction.AssetLocksChanged -> replanAssetLockRows(walletIdHex, action.txids)
                             is TxFeedAction.ApplyMixingGroupResum -> try {
                                 applyMixingGroupResum(action.tally, resumQueue)
                             } finally {
@@ -5520,6 +5670,22 @@ class CutoverUiDataService internal constructor(
             if (t is CancellationException) throw t
             log.warn("mixing group rate reconcile failed; retried on the next pass", t)
         }
+    }
+
+    /**
+     * Re-plan the rows of the asset locks whose status just changed, so a funding
+     * row's "Pending" appears and clears with the lock. Fail-soft: a failed read
+     * leaves the rows to the next reconcile walk.
+     */
+    private suspend fun replanAssetLockRows(walletIdHex: String, txids: Set<String>) {
+        val records = try {
+            txids.chunked(500).flatMap { source.recordsFor(walletIdHex, it) }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("asset-lock row re-plan read failed ({}); the reconcile walk follows", t.javaClass.simpleName)
+            return
+        }
+        syncDisplayCache(records)
     }
 
     private suspend fun handleTxEvent(event: L1TxEvent) {
@@ -6046,6 +6212,22 @@ class CutoverUiDataService internal constructor(
                 }
             }
 
+            // The funding locks' status ("Pending" while in flight). Fail-soft per txid:
+            // a failed read leaves the txid out, and its row keeps the status it shows.
+            val lockStatusByTxid = HashMap<String, Int?>()
+            val readLockStatus = resolveAssetLockStatus
+            if (readLockStatus != null) {
+                for ((txid, kind) in kindByTxid) {
+                    if (!kind.hasFundingLock) continue
+                    try {
+                        lockStatusByTxid[txid] = readLockStatus(txid)
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        log.warn("asset-lock status read failed ({}); the row keeps its status", t.javaClass.simpleName)
+                    }
+                }
+            }
+
             // ── Historical CoinJoin mixing → per-day "Mixing" group rows ──
             // Wallets that mixed before the CoinJoin feature was removed still
             // hold those transactions, and a restored (post-cutover) dashj
@@ -6287,7 +6469,8 @@ class CutoverUiDataService internal constructor(
                 signedNetByTxid = signedNetByTxid,
                 metadataByTxid = metadataByTxid,
                 storedRateByTxid = storedRateByTxid,
-                restampFromDefinitiveRecord = !fromEngineEvent
+                restampFromDefinitiveRecord = !fromEngineEvent,
+                lockStatusByTxid = lockStatusByTxid
             )
             // Rows whose planned update was left for the next pass (see below).
             var skippedRowIds: Set<String> = emptySet()

@@ -21,6 +21,7 @@ import androidx.annotation.StringRes
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.transactions.TxInfoConverter
 import de.schildbach.wallet_test.R
+import org.bitcoinj.core.Base58
 import org.bitcoinj.core.NetworkParameters
 import org.bitcoinj.script.Script
 import org.bitcoinj.script.ScriptException
@@ -31,8 +32,7 @@ import org.bitcoinj.script.ScriptPattern
 // Pure — host-testable. The Home history (Room `tx_display_cache`) shows L1
 // rows and, since schema 23, one row per shielded-pool activity entry that
 // has NO Core transaction of its own (a username paid from the pool, a
-// shielded send, an unshield to a Platform address, …). The Home total is
-// L1 + shielded, so each row's value is the entry's effect on that total.
+// shielded send, an unshield to a Platform address, …).
 //
 // De-dup rule: kinds whose operation IS a wallet Core transaction already
 // render as an L1 row, so they get no shielded row (two rows for one
@@ -71,10 +71,17 @@ import org.bitcoinj.script.ScriptPattern
 //
 // ShieldedSpend (7) is re-read by its counterparty ([shieldedSpendTargetOf]):
 // a Platform address → as an Unshield (4), a Core script → as a Withdrawal (5),
-// an identity → an identity funding (6 when own, otherwise a send). It keeps
-// the money rule: no recorded fee, no row. At the pinned SDK every kind-7 entry
-// is counterparty-less (the live own-change spends and the restore deriver's
-// residuals), so they all stay skipped.
+// an identity → an identity funding (6 when own, otherwise a send), an Orchard
+// address → an unresolved "Shielded Spend". A counterparty-less one has no
+// principal (the live own-change spends and the restore deriver's residuals —
+// every kind-7 entry at the pinned SDK), so it stays skipped.
+//
+// Amounts (dashwallet-ios parity): a row's value is the entry's PRINCIPAL,
+// never principal + fee — signed −/+ by direction, and flagged `signless` for
+// a move between the wallet's own balances (shown without a sign; the stored
+// sign stays for every consumer of `valueSatoshis`). An outgoing entry with no
+// recorded fee is shown; one with no principal at all takes the value of its
+// linked notes or gets no row ([reconstructedPrincipalCredits]).
 //
 // Unknown dates: entries whose SDK time is 0 (every scan-derived one) carry
 // [unknownDateSortTime] — a negative sentinel ordered by chain position — so
@@ -215,7 +222,7 @@ internal fun counterpartyQueryFor(
             ShieldedSpendTarget.PLATFORM_ADDRESS -> platformAddressQuery(entry)
             ShieldedSpendTarget.CORE_SCRIPT -> coreAddressQuery(entry, coreScriptToAddress)
             ShieldedSpendTarget.IDENTITY -> identityQuery(entry)
-            ShieldedSpendTarget.NONE -> CounterpartyQuery.NotNeeded
+            ShieldedSpendTarget.SHIELDED_ADDRESS, ShieldedSpendTarget.NONE -> CounterpartyQuery.NotNeeded
         }
         else -> CounterpartyQuery.NotNeeded
     }
@@ -246,16 +253,22 @@ internal enum class ShieldedSpendTarget {
     /** No counterparty but a 32-byte identity id: an identity funding (create / top-up). */
     IDENTITY,
 
-    /** No usable target (no counterparty, an Orchard address, not outgoing): stays unshown. */
+    /**
+     * A 43-byte Orchard address: a spend to a shielded address whose operation type
+     * the restore could not recover — an unresolved "Shielded Spend".
+     */
+    SHIELDED_ADDRESS,
+
+    /** No usable target (no counterparty, not outgoing): stays unshown — an own change-only spend. */
     NONE
 }
 
 /**
  * The target of a ShieldedSpend (7) entry, by the shape of its counterparty —
- * the same order dashwallet-ios uses: a Platform address, then a Core script,
- * then a 32-byte identity id. Only an OUTGOING (`direction` OUT) entry has a
- * target; a self-transfer (the restore deriver's unlinked self-pay) and an
- * Orchard counterparty are [ShieldedSpendTarget.NONE]. Pure. Whether a Core
+ * the same order dashwallet-ios uses: a Platform address, then an Orchard
+ * address, then a Core script, then a 32-byte identity id. Only an OUTGOING
+ * (`direction` OUT) entry has a target; a self-transfer (the restore deriver's
+ * unlinked self-pay) is [ShieldedSpendTarget.NONE]. Pure. Whether a Core
  * script decodes is left to the ownership lookup: an undecodable one is
  * [CounterpartyOwnership.UNKNOWN], which a withdrawal never renders.
  */
@@ -266,16 +279,39 @@ internal fun shieldedSpendTargetOf(entry: ShieldedActivityEntry): ShieldedSpendT
     val counterparty = entry.counterparty
     return when {
         platformAddressHashOf(counterparty) != null -> ShieldedSpendTarget.PLATFORM_ADDRESS
-        counterparty.isNotEmpty() && counterparty.size != ORCHARD_ADDRESS_BYTES -> ShieldedSpendTarget.CORE_SCRIPT
+        counterparty.size == ORCHARD_ADDRESS_BYTES -> ShieldedSpendTarget.SHIELDED_ADDRESS
+        counterparty.isNotEmpty() -> ShieldedSpendTarget.CORE_SCRIPT
         counterparty.isEmpty() && entry.identityId.size == IDENTITY_ID_BYTES -> ShieldedSpendTarget.IDENTITY
         else -> ShieldedSpendTarget.NONE
     }
 }
 
+/** Which destination address a kind names in the detail sheet ([PlatformActivityDetail]). */
+private enum class DestinationRole {
+    /** None: the kind has no addressable destination, or names balances only. */
+    NONE,
+
+    /** One of the wallet's OWN addresses: a copyable "Address" row under the From / To balances. */
+    OWN,
+
+    /**
+     * The counterparty (someone else's address, or one whose owner is unknown): a copyable
+     * "To" row, and — shortened — the row's route pill when the kind names no route.
+     */
+    COUNTERPARTY
+}
+
 /**
- * How one surfaced kind renders. [outgoing] = it lowers the Home total by principal + fee.
- * [isSend] = a spend to someone else ([SENT_TO_OTHER]): titled "Sending" while in flight,
- * with no "Processing" status.
+ * How one surfaced kind renders (dashwallet-ios `ShieldedActivityItem` parity).
+ *
+ * @param outgoing it lowers the shielded balance: the row value is −principal.
+ * @param signless a move between the wallet's own balances: the amount renders without
+ *   a sign ([TxDisplayCacheEntry.signless]; the stored value keeps its sign).
+ * @param routeRes the route pill ("Platform → Shielded", …); null = the shortened
+ *   destination address, else "Shielded". A memo always wins over it.
+ * @param awaitsCorePayout an own withdrawal still in Platform's queue: "Pending" until
+ *   its Core payout lands (unless the entry failed or is unknown).
+ * @param showsIdentityId the detail names the funded identity (an identity registration).
  */
 private data class ShieldedKindSpec(
     @StringRes val rowTitleRes: Int,
@@ -283,28 +319,35 @@ private data class ShieldedKindSpec(
     val iconType: Int,
     val iconBgType: Int,
     val outgoing: Boolean,
+    val signless: Boolean,
+    @StringRes val routeRes: Int?,
     @StringRes val fromBalanceRes: Int?,
     @StringRes val toBalanceRes: Int?,
-    val isSend: Boolean = false
+    val destination: DestinationRole = DestinationRole.NONE,
+    val awaitsCorePayout: Boolean = false,
+    val showsIdentityId: Boolean = false
 )
 
 /**
  * A pool spend to someone else (or to a destination whose owner is unknown,
- * where only the sign is certain): a neutral "Sent" with no "To" balance.
+ * where only the sign is certain): "Sent", routed to the shortened recipient.
  */
 private val SENT_TO_OTHER = ShieldedKindSpec(
     R.string.transaction_row_status_sent, R.string.transaction_details_amount_sent,
-    TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT, outgoing = true,
-    R.string.external_send_balance_name_shielded, null, isSend = true
+    TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT, outgoing = true, signless = false,
+    routeRes = null,
+    fromBalanceRes = R.string.external_send_balance_name_shielded, toBalanceRes = null,
+    destination = DestinationRole.COUNTERPARTY
 )
 
 /**
  * How [entry] renders given its counterparty's [ownership], or null for no
  * row. A ShieldedSpend (7) renders as the kind its target reads as
- * ([shieldedSpendTargetOf]): an Unshield, a Withdrawal, or an identity funding
- * (the upgrade-fee look when the identity is provably OWN — a create and a
- * top-up cannot be told apart — otherwise a send); with no target it has no
- * row (an own spend with only self-change).
+ * ([shieldedSpendTargetOf]): an Unshield, a Withdrawal, an identity funding
+ * (the registration look when the identity is provably OWN — a create and a
+ * top-up cannot be told apart — otherwise a send) or, to an Orchard address,
+ * an unresolved "Shielded Spend"; with no target it has no row (an own spend
+ * with only self-change: it has no principal).
  */
 private fun kindSpec(entry: ShieldedActivityEntry, ownership: CounterpartyOwnership): ShieldedKindSpec? =
     if (entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND) {
@@ -313,6 +356,7 @@ private fun kindSpec(entry: ShieldedActivityEntry, ownership: CounterpartyOwners
             ShieldedSpendTarget.CORE_SCRIPT -> kindSpec(ShieldedActivityKindTag.WITHDRAWAL, ownership)
             ShieldedSpendTarget.IDENTITY ->
                 if (ownership.isOwn()) fixedKindSpec(ShieldedActivityKindTag.IDENTITY_CREATE) else SENT_TO_OTHER
+            ShieldedSpendTarget.SHIELDED_ADDRESS -> unresolvedShieldedSpend
             ShieldedSpendTarget.NONE -> null
         }
     } else {
@@ -350,47 +394,76 @@ private fun kindSpec(kindTag: Int, ownership: CounterpartyOwnership): ShieldedKi
 private fun CounterpartyOwnership.isOwn() =
     this == CounterpartyOwnership.OWN || this == CounterpartyOwnership.OWN_PAID_ON_CORE
 
-/** An own withdrawal still in Platform's queue: the payout has no L1 row yet. */
+/**
+ * An own withdrawal still in Platform's queue (the payout has no L1 row yet):
+ * an internal transfer, "Pending" until the payout lands.
+ */
 private val withdrawalToOwnCore = ShieldedKindSpec(
-    R.string.transaction_row_unshielded, R.string.transaction_row_unshielded,
-    TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT, outgoing = true,
-    R.string.external_send_balance_name_shielded, R.string.external_send_balance_name_core
+    R.string.transaction_row_internal_transfer, R.string.transaction_row_internal_transfer,
+    TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT, outgoing = true, signless = true,
+    routeRes = R.string.transaction_route_shielded_to_transparent,
+    fromBalanceRes = R.string.external_send_balance_name_shielded,
+    toBalanceRes = R.string.external_send_balance_name_core,
+    destination = DestinationRole.OWN,
+    awaitsCorePayout = true
 )
 
 private val unshieldToOwn = ShieldedKindSpec(
     R.string.transaction_row_unshielded, R.string.transaction_row_unshielded,
-    TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT, outgoing = true,
-    R.string.external_send_balance_name_shielded, R.string.external_send_balance_name_platform
+    TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT, outgoing = true, signless = true,
+    routeRes = R.string.transaction_route_shielded_to_platform,
+    fromBalanceRes = R.string.external_send_balance_name_shielded,
+    toBalanceRes = R.string.external_send_balance_name_platform,
+    destination = DestinationRole.OWN
 )
 
+/** An own identity top-up paid from the pool (no dashwallet-ios equivalent): a signed spend. */
 private val topUpOwn = ShieldedKindSpec(
-    R.string.dashpay_topup_fee, R.string.dashpay_topup_fee,
-    TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT, outgoing = true,
-    R.string.external_send_balance_name_shielded, R.string.external_send_balance_name_identity
+    R.string.transaction_row_identity_top_up, R.string.transaction_row_identity_top_up,
+    TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT, outgoing = true, signless = false,
+    routeRes = R.string.transaction_route_shielded,
+    fromBalanceRes = R.string.external_send_balance_name_shielded,
+    toBalanceRes = R.string.external_send_balance_name_identity
+)
+
+/** A restored spend to an Orchard address whose operation type is unknown. */
+private val unresolvedShieldedSpend = ShieldedKindSpec(
+    R.string.transaction_row_shielded_spend, R.string.transaction_row_shielded_spend,
+    TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT, outgoing = true, signless = false,
+    routeRes = R.string.transaction_route_shielded,
+    fromBalanceRes = R.string.external_send_balance_name_shielded, toBalanceRes = null,
+    destination = DestinationRole.COUNTERPARTY
 )
 
 /** The kinds whose rendering does not depend on ownership. */
 private fun fixedKindSpec(kindTag: Int): ShieldedKindSpec? = when (kindTag) {
     ShieldedActivityKindTag.SHIELD -> ShieldedKindSpec(
         R.string.transaction_row_shielded, R.string.transaction_row_shielded,
-        TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT, outgoing = false,
-        R.string.external_send_balance_name_platform, R.string.external_send_balance_name_shielded
+        TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT, outgoing = false, signless = true,
+        routeRes = R.string.transaction_route_platform_to_shielded,
+        fromBalanceRes = R.string.external_send_balance_name_platform,
+        toBalanceRes = R.string.external_send_balance_name_shielded
     )
     ShieldedActivityKindTag.RECEIVED -> ShieldedKindSpec(
         R.string.transaction_row_status_received, R.string.transaction_details_amount_received,
-        TxDisplayCacheEntry.ICON_RECEIVED, TxDisplayCacheEntry.BG_RECEIVED, outgoing = false,
-        null, R.string.external_send_balance_name_shielded
+        TxDisplayCacheEntry.ICON_RECEIVED, TxDisplayCacheEntry.BG_RECEIVED, outgoing = false, signless = false,
+        routeRes = R.string.transaction_route_shielded,
+        fromBalanceRes = null, toBalanceRes = null
     )
     ShieldedActivityKindTag.SENT -> SENT_TO_OTHER
     ShieldedActivityKindTag.IDENTITY_CREATE -> ShieldedKindSpec(
-        R.string.dashpay_upgrade_fee, R.string.dashpay_upgrade_fee,
-        TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT, outgoing = true,
-        R.string.external_send_balance_name_shielded, R.string.external_send_balance_name_identity
+        R.string.transaction_row_identity_registration, R.string.transaction_row_identity_registration,
+        TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT, outgoing = true, signless = false,
+        routeRes = R.string.transaction_route_shielded,
+        fromBalanceRes = null, toBalanceRes = null,
+        showsIdentityId = true
     )
     ShieldedActivityKindTag.SHIELD_FROM_IDENTITY -> ShieldedKindSpec(
         R.string.transaction_row_shielded, R.string.transaction_row_shielded,
-        TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT, outgoing = false,
-        R.string.external_send_balance_name_identity, R.string.external_send_balance_name_shielded
+        TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT, outgoing = false, signless = true,
+        routeRes = R.string.transaction_route_identity_to_shielded,
+        fromBalanceRes = R.string.external_send_balance_name_identity,
+        toBalanceRes = R.string.external_send_balance_name_shielded
     )
     else -> null
 }
@@ -400,11 +473,11 @@ enum class ShieldedRowSkip {
     /** De-dup (Core tx row), no honest amount, or unknown kind — by design. */
     KIND_NOT_SHOWN,
 
-    /** An outgoing kind without a known fee: the total would be understated. */
-    FEE_UNKNOWN,
-
-    /** The credit arithmetic overflowed. */
-    OVERFLOW,
+    /**
+     * An outgoing kind with no principal: the SDK recorded none and no known note
+     * value rebuilds it ([reconstructedPrincipalCredits]).
+     */
+    AMOUNT_UNKNOWN,
 
     /** A withdrawal whose destination's owner is unknown: skipped rather than risk a double count. */
     OWNERSHIP_UNKNOWN,
@@ -423,46 +496,136 @@ sealed class ShieldedRowPlan {
     data class Skipped(val reason: ShieldedRowSkip) : ShieldedRowPlan()
 }
 
-/** [signedTotalDuffs]'s result: the signed value, or why there is none. */
-private sealed class SignedTotal {
-    data class Value(val duffs: Long) : SignedTotal()
-    data class Skip(val reason: ShieldedRowSkip) : SignedTotal()
+/**
+ * The principal of [entry] in credits: the SDK's recorded amount when positive,
+ * otherwise rebuilt from the notes its [ShieldedActivityEntry.noteCmxs] link —
+ * the OVK-recovered outgoing notes for an [outgoing] kind (what left the wallet;
+ * its own notes there are change, never the principal), the wallet's own notes
+ * otherwise. Null when nothing rebuilds a positive value (or the sum overflows).
+ * Pure.
+ */
+internal fun reconstructedPrincipalCredits(
+    entry: ShieldedActivityEntry,
+    outgoing: Boolean,
+    noteValues: ShieldedNoteValues
+): Long? {
+    if (entry.amountCredits > 0) return entry.amountCredits
+    val values = if (outgoing) noteValues.outgoing else noteValues.own
+    val cmxs = entry.noteCmxs
+    if (values.isEmpty() || cmxs.isEmpty() || cmxs.size % NOTE_CMX_BYTES != 0) return null
+    var sum = 0L
+    for (i in 0 until cmxs.size / NOTE_CMX_BYTES) {
+        val value = values[wireHexOf(cmxs.copyOfRange(i * NOTE_CMX_BYTES, (i + 1) * NOTE_CMX_BYTES))] ?: continue
+        if (value <= 0) continue
+        sum = try {
+            Math.addExact(sum, value)
+        } catch (e: ArithmeticException) {
+            return null
+        }
+    }
+    return sum.takeIf { it > 0 }
 }
 
 /**
- * The signed effect of [entry] on the Home total, in duffs: +principal for an
- * incoming kind, −(principal + fee) for an outgoing one, summed in credits
- * and THEN floored (2_796_148_800 + 203_851_200 credits = 3_000_000 duffs,
- * where flooring each part first would lose a duff). A [SignedTotal.Skip]
- * when an outgoing kind's fee is unknown or the sum overflows.
+ * The principal of [entry] in duffs (floored from credits), or null when an
+ * [outgoing] kind has none ([ShieldedRowSkip.AMOUNT_UNKNOWN]). Principal only:
+ * a fee is never added (dashwallet-ios parity) — it is shown, when known, in
+ * the detail sheet. An incoming kind with no rebuildable amount keeps its
+ * recorded 0.
  */
-private fun signedTotalDuffs(entry: ShieldedActivityEntry, outgoing: Boolean): SignedTotal {
-    if (!outgoing) return SignedTotal.Value(creditsToDash(entry.amountCredits).duffs)
-    val fee = entry.feeCredits ?: return SignedTotal.Skip(ShieldedRowSkip.FEE_UNKNOWN)
-    val total = try {
-        Math.addExact(entry.amountCredits, fee)
-    } catch (e: ArithmeticException) {
-        return SignedTotal.Skip(ShieldedRowSkip.OVERFLOW)
+private fun principalDuffsOrNull(entry: ShieldedActivityEntry, outgoing: Boolean, noteValues: ShieldedNoteValues): Long? {
+    val credits = reconstructedPrincipalCredits(entry, outgoing, noteValues)
+        ?: return if (outgoing) null else 0L
+    return creditsToDash(credits).duffs
+}
+
+/**
+ * The row's trailing status: "Pending" / "Failed" / "Unknown" from the SDK's
+ * status, none once confirmed — except an own withdrawal still awaiting its
+ * Core payout, which stays "Pending" (unless failed or unknown).
+ */
+@StringRes
+private fun rowStatusRes(entry: ShieldedActivityEntry, spec: ShieldedKindSpec): Int? = when (entry.status) {
+    ShieldedActivityStatus.FAILED -> R.string.transaction_row_status_failed
+    ShieldedActivityStatus.UNKNOWN -> R.string.transaction_row_status_unknown
+    ShieldedActivityStatus.PENDING -> R.string.transaction_row_status_pending
+    ShieldedActivityStatus.CONFIRMED -> if (spec.awaitsCorePayout) R.string.transaction_row_status_pending else null
+}
+
+/** A long address shortened for a row pill: the first and last six characters. */
+internal fun shortenForRow(address: String): String = shortenMiddle(address, ROW_PILL_KEEP)
+
+/** A long value shortened for a copyable detail row: the first and last eight characters. */
+fun shortenForDetail(value: String): String = shortenMiddle(value, DETAIL_ROW_KEEP)
+
+private const val ROW_PILL_KEEP = 6
+private const val DETAIL_ROW_KEEP = 8
+
+private fun shortenMiddle(value: String, keep: Int): String =
+    if (value.length <= 2 * keep + 1) value else value.take(keep) + "…" + value.takeLast(keep)
+
+/**
+ * The route pill of a row of [spec] (dashwallet-ios `detailsText`): the memo when
+ * there is one, else the kind's route, else the shortened [destinationAddress],
+ * else "Shielded".
+ */
+private fun routeLabelOf(
+    spec: ShieldedKindSpec,
+    entry: ShieldedActivityEntry,
+    destinationAddress: String?,
+    resolveString: (Int) -> String
+): String =
+    entry.memo?.takeIf { it.isNotBlank() }
+        ?: spec.routeRes?.let(resolveString)
+        ?: destinationAddress?.let(::shortenForRow)
+        ?: resolveString(R.string.transaction_route_shielded)
+
+/** Mainnet's DIP-18 HRP; every other network uses [TESTNET_DISPLAY_HRP]. */
+private const val MAINNET_DISPLAY_HRP = "dash"
+private const val TESTNET_DISPLAY_HRP = "tdash"
+
+/**
+ * The display address of [entry]'s counterparty on [params]'s network, or null
+ * when it has none or it does not decode: a 43-byte Orchard address → bech32m
+ * (type 0x10, DIP-0018), a 21-byte serialized Platform address → bech32m
+ * (P2PKH 0xb0 / P2SH 0x80), anything else → a Core script's Base58 address
+ * ([decodeCoreScriptAddress]). Address data: never log the result. Pure.
+ */
+fun counterpartyDisplayAddress(entry: ShieldedActivityEntry, params: NetworkParameters): String? {
+    val counterparty = entry.counterparty
+    if (counterparty.isEmpty()) return null
+    val hrp = if (params.id == NetworkParameters.ID_MAINNET) MAINNET_DISPLAY_HRP else TESTNET_DISPLAY_HRP
+    if (counterparty.size == ORCHARD_ADDRESS_BYTES) return encodeOrchardAddress(counterparty, hrp)
+    platformAddressHashOf(counterparty)?.let { hash ->
+        val typeByte = if (counterparty[0].toInt() == 0) PLATFORM_P2PKH_TYPE_BYTE else PLATFORM_P2SH_TYPE_BYTE
+        return Bech32m.encode(hrp, byteArrayOf(typeByte.toByte()) + hash)
     }
-    return SignedTotal.Value(-creditsToDash(total).duffs)
+    return decodeCoreScriptAddress(counterparty, params)
 }
 
 /**
  * Plan the Home history row for one shielded activity entry — pure.
  *
- * Fail closed: an outgoing kind whose fee is unknown gets NO row (a row must
- * not show a wrong amount), as does an overflowing sum. Pending and Unknown
- * entries render as in flight ("Sending" for a send, otherwise a "Processing"
- * status); Failed entries never reach here (the mapping drops them, so the
- * sync deletes their row on its next pass). An entry whose time is unknown
- * gets the [unknownDateSortTime] sentinel, ordered by [minNotePosition]
+ * The value is the PRINCIPAL, signed by direction (−principal for an outgoing
+ * kind, +principal otherwise) and never includes the fee; an internal move
+ * keeps that signed value and is flagged [TxDisplayCacheEntry.signless] so it
+ * renders without a sign. An outgoing kind with no recorded principal takes
+ * the value of its linked notes ([reconstructedPrincipalCredits],
+ * [noteValues]) or gets no row. The status is "Pending" / "Failed" / "Unknown"
+ * ([rowStatusRes]); a failed entry also carries [TxDisplayCacheEntry.hasErrors]
+ * (struck-through amount: it moved nothing). The route pill is
+ * [routeLabelOf] ([destinationAddress] = [counterpartyDisplayAddress], null
+ * when unknown). An entry whose time is unknown gets the
+ * [unknownDateSortTime] sentinel, ordered by [minNotePosition]
  * ([minNotePositionOf]; null when no own note is linked).
  */
 internal fun planShieldedHistoryRowOrSkip(
     entry: ShieldedActivityEntry,
     ownership: CounterpartyOwnership,
     resolveString: (Int) -> String,
-    minNotePosition: Long? = null
+    minNotePosition: Long? = null,
+    destinationAddress: String? = null,
+    noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY
 ): ShieldedRowPlan {
     val spec = kindSpec(entry, ownership)
         ?: return ShieldedRowPlan.Skipped(
@@ -472,26 +635,21 @@ internal fun planShieldedHistoryRowOrSkip(
                 ShieldedRowSkip.KIND_NOT_SHOWN
             }
         )
-    val value = when (val total = signedTotalDuffs(entry, spec.outgoing)) {
-        is SignedTotal.Value -> total.duffs
-        is SignedTotal.Skip -> return ShieldedRowPlan.Skipped(total.reason)
-    }
-    val inFlight = entry.status != ShieldedActivityStatus.CONFIRMED
-    val isSend = spec.isSend
-    val titleRes = if (isSend && inFlight) R.string.transaction_row_status_sending else spec.rowTitleRes
-    val statusText = if (inFlight && !isSend) resolveString(R.string.transaction_row_status_processing) else ""
+    val principal = principalDuffsOrNull(entry, spec.outgoing, noteValues)
+        ?: return ShieldedRowPlan.Skipped(ShieldedRowSkip.AMOUNT_UNKNOWN)
+    val shownAddress = destinationAddress.takeIf { spec.destination == DestinationRole.COUNTERPARTY }
     return ShieldedRowPlan.Row(
         TxDisplayCacheEntry(
             rowId = shieldedHistoryRowId(entry.accountIndex, entry.id),
-            title = resolveString(titleRes),
-            valueSatoshis = value,
+            title = resolveString(spec.rowTitleRes),
+            valueSatoshis = if (spec.outgoing) -principal else principal,
             iconType = spec.iconType,
             iconBgType = spec.iconBgType,
-            statusText = statusText,
+            statusText = rowStatusRes(entry, spec)?.let(resolveString) ?: "",
             comment = "",
             transactionAmount = 1,
             time = historyRowTime(entry, minNotePosition),
-            hasErrors = false,
+            hasErrors = entry.status == ShieldedActivityStatus.FAILED,
             service = null,
             swapStatus = null,
             exchangeRateFiatCode = null,
@@ -502,7 +660,9 @@ internal fun planShieldedHistoryRowOrSkip(
             contactUserId = null,
             filterFlags = if (spec.outgoing) TxDisplayCacheEntry.FLAG_SENT else TxDisplayCacheEntry.FLAG_RECEIVED,
             customIconId = null,
-            source = TxDisplayCacheEntry.SOURCE_SHIELDED
+            source = TxDisplayCacheEntry.SOURCE_SHIELDED,
+            routeLabel = routeLabelOf(spec, entry, shownAddress, resolveString),
+            signless = spec.signless
         )
     )
 }
@@ -518,14 +678,18 @@ internal data class ShieldedHistoryPlan(
  * resolved [CounterpartyOwnership] (an entry it does not answer for is
  * [CounterpartyOwnership.UNKNOWN]). [ownShieldDuplicates] are the row ids
  * [ownShieldReceivedDuplicates] found; [minNotePosition] each entry's chain
- * position ([minNotePositionOf]). Duplicate keys keep the first entry.
+ * position ([minNotePositionOf]); [destinationAddress] each entry's
+ * [counterpartyDisplayAddress]; [noteValues] the note evidence for entries with
+ * no recorded principal. Duplicate keys keep the first entry.
  */
 internal fun planShieldedHistoryRows(
     entries: List<ShieldedActivityEntry>,
     ownership: (ShieldedActivityEntry) -> CounterpartyOwnership,
     resolveString: (Int) -> String,
     ownShieldDuplicates: Set<String> = emptySet(),
-    minNotePosition: (ShieldedActivityEntry) -> Long? = { null }
+    minNotePosition: (ShieldedActivityEntry) -> Long? = { null },
+    destinationAddress: (ShieldedActivityEntry) -> String? = { null },
+    noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY
 ): ShieldedHistoryPlan {
     val rows = LinkedHashMap<String, TxDisplayCacheEntry>()
     val skipped = HashMap<ShieldedRowSkip, Int>()
@@ -534,7 +698,10 @@ internal fun planShieldedHistoryRows(
             skipped.merge(ShieldedRowSkip.OWN_SHIELD_DUPLICATE, 1, Int::plus)
             continue
         }
-        when (val plan = planShieldedHistoryRowOrSkip(entry, ownership(entry), resolveString, minNotePosition(entry))) {
+        val plan = planShieldedHistoryRowOrSkip(
+            entry, ownership(entry), resolveString, minNotePosition(entry), destinationAddress(entry), noteValues
+        )
+        when (plan) {
             is ShieldedRowPlan.Row -> rows.putIfAbsent(plan.entry.rowId, plan.entry)
             is ShieldedRowPlan.Skipped -> skipped.merge(plan.reason, 1, Int::plus)
         }
@@ -546,54 +713,94 @@ internal fun planShieldedHistoryRows(
 
 /**
  * What the transaction-detail sheet shows for a shielded-activity row
- * (`TransactionResultViewBinder.bindPlatformActivityDetail`). Amounts are
- * duffs floored from credits; the principal and the fee are floored
- * separately, so they are shown as recorded rather than as the Home row's
- * exact sum.
+ * (`TransactionResultViewBinder.bindPlatformActivityDetail`; dashwallet-ios
+ * `ShieldedActivityDetailsView` parity). Amounts are duffs floored from credits.
  *
- * @param principalDuffs |principal| (fees excluded).
- * @param outgoing true when the entry lowered the Home total ("−" sign).
- * @param feeDuffs the fee, or null when the SDK recorded none.
+ * @param principalDuffs |principal| (fees excluded) — the Home row's amount.
+ * @param outgoing true when the entry lowered the shielded balance ("−" sign).
+ * @param signless an internal move: the amount is shown without a sign.
+ * @param feeDuffs the fee, or null when the SDK recorded none (no fee row; the
+ *   sheet also hides a zero fee).
  * @param timestampMs the record time, or `<= 0` when unknown (shown as such).
- * @param fromBalanceRes / [toBalanceRes] balance names for the From / To
- *   rows; null where the counterparty is external (another wallet).
+ * @param statusRes "Pending" / "Failed" / "Unknown" / "Confirmed".
+ * @param routeRes the kind's route ("Platform → Shielded", …), or null when the
+ *   route is the destination ([platformActivityTypeText]).
+ * @param fromBalanceRes / [toBalanceRes] balance names for the From / To rows;
+ *   null where the kind names none.
+ * @param toAddress the counterparty's full address — a copyable "To" row (it
+ *   replaces [toBalanceRes]); null when unknown or not the kind's destination.
+ * @param ownAddress the full address of the wallet's own destination (own
+ *   unshield / withdrawal) — a copyable "Address" row.
+ * @param blockHeight the Platform block height, or null when unknown.
+ * @param identityId the registered identity (Base58) — a copyable "Identity ID" row.
+ * @param restoredSpend a ShieldedSpend (7): the sheet adds the restore note.
  */
 data class PlatformActivityDetail(
     @StringRes val titleRes: Int,
     val iconType: Int,
     val principalDuffs: Long,
     val outgoing: Boolean,
+    val signless: Boolean,
     val feeDuffs: Long?,
     val timestampMs: Long,
-    val pending: Boolean,
+    @StringRes val statusRes: Int,
     val memo: String?,
+    @StringRes val routeRes: Int?,
     @StringRes val fromBalanceRes: Int?,
-    @StringRes val toBalanceRes: Int?
+    @StringRes val toBalanceRes: Int?,
+    val toAddress: String? = null,
+    val ownAddress: String? = null,
+    val blockHeight: Long? = null,
+    val identityId: String? = null,
+    val restoredSpend: Boolean = false
 ) {
-    /** Value-free: a detail carries amounts and a memo, which must never reach a log. */
-    override fun toString(): String = "PlatformActivityDetail(titleRes=$titleRes, pending=$pending)"
+    /** Value-free: a detail carries amounts, addresses, ids and a memo, which must never reach a log. */
+    override fun toString(): String = "PlatformActivityDetail(titleRes=$titleRes, statusRes=$statusRes)"
 }
 
 /**
- * Map an entry to its detail-sheet model, or null for every entry that has no
- * Home row (the same rules and the same [ownership] as
- * [planShieldedHistoryRowOrSkip], including the fee-unknown and overflow
- * fail-closed cases) — a sheet is never built from data the row would not show.
+ * The sheet's "Type" text: the memo when there is one, else the route, else the
+ * shortened destination, else "Shielded" — the Home row's route pill. Pure.
  */
-fun platformActivityDetailOf(entry: ShieldedActivityEntry, ownership: CounterpartyOwnership): PlatformActivityDetail? {
+fun platformActivityTypeText(detail: PlatformActivityDetail, resolveString: (Int) -> String): String =
+    detail.memo?.takeIf { it.isNotBlank() }
+        ?: detail.routeRes?.let(resolveString)
+        ?: detail.toAddress?.let(::shortenForRow)
+        ?: resolveString(R.string.transaction_route_shielded)
+
+/**
+ * Map an entry to its detail-sheet model, or null for every entry that has no
+ * Home row (the same rules, [ownership], [destinationAddress] and
+ * [noteValues] as [planShieldedHistoryRowOrSkip]) — a sheet is never built from
+ * data the row would not show.
+ */
+fun platformActivityDetailOf(
+    entry: ShieldedActivityEntry,
+    ownership: CounterpartyOwnership,
+    destinationAddress: String? = null,
+    noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY
+): PlatformActivityDetail? {
     val spec = kindSpec(entry, ownership) ?: return null
-    if (signedTotalDuffs(entry, spec.outgoing) is SignedTotal.Skip) return null
+    val principal = principalDuffsOrNull(entry, spec.outgoing, noteValues) ?: return null
     return PlatformActivityDetail(
         titleRes = spec.detailTitleRes,
         iconType = spec.iconType,
-        principalDuffs = creditsToDash(entry.amountCredits).duffs,
+        principalDuffs = principal,
         outgoing = spec.outgoing,
-        feeDuffs = entry.feeCredits?.let { creditsToDash(it).duffs },
+        signless = spec.signless,
+        feeDuffs = entry.feeCredits?.let { creditsToDash(it).duffs }?.takeIf { it > 0 },
         timestampMs = entry.timestampMs,
-        pending = entry.status != ShieldedActivityStatus.CONFIRMED,
+        statusRes = rowStatusRes(entry, spec) ?: R.string.transaction_details_status_confirmed,
         memo = entry.memo,
+        routeRes = spec.routeRes,
         fromBalanceRes = spec.fromBalanceRes,
-        toBalanceRes = spec.toBalanceRes
+        toBalanceRes = spec.toBalanceRes,
+        toAddress = destinationAddress.takeIf { spec.destination == DestinationRole.COUNTERPARTY },
+        ownAddress = destinationAddress.takeIf { spec.destination == DestinationRole.OWN },
+        blockHeight = entry.blockHeight,
+        identityId = entry.identityId.takeIf { spec.showsIdentityId && it.size == IDENTITY_ID_BYTES }
+            ?.let { Base58.encode(it) },
+        restoredSpend = entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND
     )
 }
 

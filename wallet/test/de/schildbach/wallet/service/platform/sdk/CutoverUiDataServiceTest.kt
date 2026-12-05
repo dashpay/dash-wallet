@@ -203,26 +203,33 @@ class CutoverUiDataServiceTest {
 
     @Test
     fun rowPlan_shieldAndUnshieldCarryTransferIcon() {
-        // Shield: an INTERNAL asset lock classified SHIELD — "Shielded" title,
-        // the double-arrows transfer icon, still in the Sent filter bucket.
+        // Shield: an INTERNAL asset lock classified SHIELD — "Internal Transfer"
+        // routed "Transparent → Shielded", signless, the double-arrows transfer
+        // icon, still in the Sent filter bucket (its value keeps its sign).
         val shield = planL1TxRow(
             record(net = -300_000, context = 1, direction = 2),
             AssetLockKind.SHIELD
         )
-        assertEquals(R.string.transaction_row_shielded, shield.titleRes)
+        assertEquals(R.string.transaction_row_internal_transfer, shield.titleRes)
+        assertEquals(R.string.transaction_route_transparent_to_shielded, shield.routeLabelRes)
+        assertTrue(shield.signless)
+        assertTrue(shield.valueDuffs < 0)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, shield.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, shield.iconBgType)
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, shield.filterFlags)
         assertFalse(shield.isIncoming)
 
-        // Unshield: the INCOMING AssetUnlock — "Unshielded" title, the same
-        // transfer treatment, positive value in the Received filter bucket,
-        // and NON-incoming so it can never fire a coins-received notification.
+        // Unshield: the INCOMING AssetUnlock — "Internal Transfer" routed
+        // "Shielded → Transparent", signless, the same transfer treatment,
+        // positive value in the Received filter bucket, and NON-incoming so it
+        // can never fire a coins-received notification.
         val unshield = planL1TxRow(
             record(net = 300_000, context = 1, direction = 0),
             AssetLockKind.UNSHIELD
         )
-        assertEquals(R.string.transaction_row_unshielded, unshield.titleRes)
+        assertEquals(R.string.transaction_row_internal_transfer, unshield.titleRes)
+        assertEquals(R.string.transaction_route_shielded_to_transparent, unshield.routeLabelRes)
+        assertTrue(unshield.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, unshield.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, unshield.iconBgType)
         assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, unshield.filterFlags)
@@ -241,6 +248,8 @@ class CutoverUiDataServiceTest {
             AssetLockKind.UNSHIELD_EXTERNAL
         )
         assertEquals(R.string.transaction_row_withdrawal, plan.titleRes)
+        assertNull(plan.routeLabelRes)
+        assertFalse(plan.signless)
         assertEquals(TxDisplayCacheEntry.ICON_RECEIVED, plan.iconType)
         assertEquals(TxDisplayCacheEntry.BG_RECEIVED, plan.iconBgType)
         assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, plan.filterFlags)
@@ -292,7 +301,8 @@ class CutoverUiDataServiceTest {
         )
         // A shield keeps its pool-transfer treatment.
         val shield = planL1TxRow(outgoingAssetLock(), AssetLockKind.SHIELD)
-        assertEquals(R.string.transaction_row_shielded, shield.titleRes)
+        assertEquals(R.string.transaction_row_internal_transfer, shield.titleRes)
+        assertTrue(shield.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, shield.iconType)
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, shield.filterFlags)
     }
@@ -1229,7 +1239,9 @@ class CutoverUiDataServiceTest {
         )
         assertEquals(1, plan.updates.size)
         val row = plan.updates.first()
-        assertEquals(resolve(R.string.transaction_row_shielded), row.title)
+        assertEquals(resolve(R.string.transaction_row_internal_transfer), row.title)
+        assertEquals(resolve(R.string.transaction_route_transparent_to_shielded), row.routeLabel)
+        assertTrue(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, row.iconBgType)
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
@@ -1262,7 +1274,9 @@ class CutoverUiDataServiceTest {
         )
         assertEquals(1, plan.updates.size)
         val row = plan.updates.first()
-        assertEquals(resolve(R.string.transaction_row_unshielded), row.title)
+        assertEquals(resolve(R.string.transaction_row_internal_transfer), row.title)
+        assertEquals(resolve(R.string.transaction_route_shielded_to_transparent), row.routeLabel)
+        assertTrue(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, row.iconBgType)
         assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, row.filterFlags)
@@ -1311,12 +1325,121 @@ class CutoverUiDataServiceTest {
         )
         assertEquals(1, plan.inserts.size)
         val row = plan.inserts.first()
-        assertEquals(resolve(R.string.transaction_row_unshielded), row.title)
+        assertEquals(resolve(R.string.transaction_row_internal_transfer), row.title)
+        assertEquals(resolve(R.string.transaction_route_shielded_to_transparent), row.routeLabel)
+        assertTrue(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, row.iconBgType)
         assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, row.filterFlags)
         assertEquals(250_000L, row.valueSatoshis)
         assertTrue(plan.notifyIncoming.isEmpty())
+    }
+
+    // ── Asset-lock funding rows: "Pending" while the lock is in flight ──
+
+    @Test
+    fun lockInFlight_isStatusOneToThreeOnly() {
+        assertFalse(isAssetLockInFlight(null))
+        for (status in listOf(0, 4, 5, 6, -1, 7)) assertFalse("status $status", isAssetLockInFlight(status))
+        for (status in 1..3) assertTrue("status $status", isAssetLockInFlight(status))
+    }
+
+    @Test
+    fun rowPlan_pendingLock_marksEveryFundingKindButNotTheUnlocks() {
+        for (kind in listOf(
+            AssetLockKind.UPGRADE, AssetLockKind.TOPUP, AssetLockKind.INVITE,
+            AssetLockKind.PLATFORM, AssetLockKind.SHIELD, AssetLockKind.SHIELD_EXTERNAL
+        )) {
+            assertEquals(
+                "$kind internal",
+                R.string.transaction_row_status_pending,
+                planL1TxRow(record(net = -300_000, context = 1, direction = 2), kind, lockPending = true).statusRes
+            )
+            assertEquals(
+                "$kind outgoing",
+                R.string.transaction_row_status_pending,
+                planL1TxRow(outgoingAssetLock(), kind, lockPending = true).statusRes
+            )
+            assertEquals("$kind settled", -1, planL1TxRow(outgoingAssetLock(), kind, lockPending = false).statusRes)
+        }
+        // An AssetUnlock has no lock: its status is the transaction's own.
+        assertEquals(
+            -1,
+            planL1TxRow(record(net = 300_000, context = 3, direction = 0), AssetLockKind.UNSHIELD, lockPending = true).statusRes
+        )
+    }
+
+    @Test
+    fun syncPlan_lockStatusDrivesPending_andAnUnreadStatusKeepsTheRow() {
+        val r = record(firstByte = 9, net = -500_000, context = 3, direction = 2)
+        val kinds = mapOf(displayHex(9) to AssetLockKind.UPGRADE)
+        // Insert while the lock is in flight: "Pending".
+        val inserted = planL1DisplaySync(
+            listOf(r), emptyMap(), emptySet(), resolve, now,
+            kindByTxid = kinds, lockStatusByTxid = mapOf(displayHex(9) to 2)
+        ).inserts.single()
+        assertEquals(resolve(R.string.transaction_row_status_pending), inserted.statusText)
+        assertEquals(resolve(R.string.dashpay_upgrade_fee), inserted.title)
+        // The status read failed this pass (absent): the row keeps "Pending".
+        assertTrue(
+            planL1DisplaySync(
+                listOf(r), mapOf(inserted.rowId to inserted), emptySet(), resolve, now, kindByTxid = kinds
+            ).updates.isEmpty()
+        )
+        // The lock was consumed (4): "Pending" clears, nothing else changes.
+        val cleared = planL1DisplaySync(
+            listOf(r), mapOf(inserted.rowId to inserted), emptySet(), resolve, now,
+            kindByTxid = kinds, lockStatusByTxid = mapOf(displayHex(9) to 4)
+        ).updates.single()
+        assertEquals("", cleared.statusText)
+        assertEquals(inserted.copy(statusText = ""), cleared)
+        // No lock row at all is not pending either.
+        assertEquals(
+            "",
+            planL1DisplaySync(
+                listOf(r), mapOf(inserted.rowId to inserted), emptySet(), resolve, now,
+                kindByTxid = kinds, lockStatusByTxid = mapOf(displayHex(9) to null)
+            ).updates.single().statusText
+        )
+        // Idempotent once settled.
+        assertTrue(
+            planL1DisplaySync(
+                listOf(r), mapOf(cleared.rowId to cleared), emptySet(), resolve, now,
+                kindByTxid = kinds, lockStatusByTxid = mapOf(displayHex(9) to 4)
+            ).updates.isEmpty()
+        )
+    }
+
+    @Test
+    fun postCutover_aLockStatusChangeReplansItsRowLive() = runTest {
+        val lockTx = record(firstByte = 9, net = -500_000, context = 3, direction = 2)
+        val source = FakeSource(records = MutableStateFlow(listOf(lockTx)))
+        val stored = HashMap<String, TxDisplayCacheEntry>()
+        val displayDao = mockk<TxDisplayCacheDao>(relaxed = true)
+        coEvery { displayDao.getEntriesByIds(any()) } coAnswers {
+            firstArg<List<String>>().mapNotNull { stored[it] }
+        }
+        coEvery { displayDao.insertAll(any()) } coAnswers {
+            firstArg<List<TxDisplayCacheEntry>>().forEach { stored[it.rowId] = it }
+        }
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        var lockStatus: Int? = 2
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao,
+            assetLockKind = { AssetLockKind.UPGRADE },
+            assetLockStatus = { lockStatus }
+        )
+        service.start()
+        runCurrent()
+        assertEquals(resolve(R.string.transaction_row_status_pending), stored[displayHex(9)]?.statusText)
+
+        // The lock is consumed: no transaction table changes, only the lock row.
+        lockStatus = 4
+        source.lockStatusChanges.emit(setOf(displayHex(9)))
+        runCurrent()
+        assertEquals("", stored[displayHex(9)]?.statusText)
     }
 
     // ── The SDK-definitive re-stamp of PLAIN (non-contact) rows ───────
@@ -1784,6 +1907,14 @@ class CutoverUiDataServiceTest {
         val corrected = kotlinx.coroutines.flow.MutableSharedFlow<Set<String>>(extraBufferCapacity = 8)
 
         override fun observeCorrectedRecordTxids(): Flow<Set<String>> = corrected
+
+        /** Asset-lock status changes the store reports (the funding rows' "Pending" trigger). */
+        val lockStatusChanges = kotlinx.coroutines.flow.MutableSharedFlow<Set<String>>(extraBufferCapacity = 8)
+
+        override fun observeAssetLockStatusChanges(walletIdHex: String): Flow<Set<String>> = lockStatusChanges
+
+        override suspend fun recordsFor(walletIdHex: String, txidHexes: Collection<String>): List<L1TxUiRecord> =
+            records.value.filter { it.txidHex in txidHexes }
     }
 
     private fun configWithState(state: String?): DashPayConfig = mockk {
@@ -1876,7 +2007,9 @@ class CutoverUiDataServiceTest {
             scope.coroutineContext[kotlin.coroutines.ContinuationInterceptor] as? kotlinx.coroutines.test.TestDispatcher
                 ?: Dispatchers.IO,
         /** Whether the app is on screen; the reconcile ticker walks only while true. */
-        appInForeground: kotlinx.coroutines.flow.StateFlow<Boolean> = MutableStateFlow(true)
+        appInForeground: kotlinx.coroutines.flow.StateFlow<Boolean> = MutableStateFlow(true),
+        assetLockKind: suspend (String) -> AssetLockKind? = { null },
+        assetLockStatus: (suspend (String) -> Int?)? = null
     ) = CutoverUiDataService(
         source = source,
         dashPayConfig = dashPayConfig,
@@ -1907,7 +2040,9 @@ class CutoverUiDataServiceTest {
         walletBindConfirmations = walletBindConfirmations,
         nowMs = { now },
         appInForeground = appInForeground,
-        receiveRefreshDispatcher = receiveRefreshDispatcher
+        receiveRefreshDispatcher = receiveRefreshDispatcher,
+        resolveAssetLockKind = assetLockKind,
+        resolveAssetLockStatus = assetLockStatus
     )
 
     @Test

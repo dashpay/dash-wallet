@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.withTimeoutOrNull
+import org.bitcoinj.core.NetworkParameters
 import org.slf4j.LoggerFactory
 
 /** What the Platform activity detail sheet shows at a given moment. */
@@ -38,8 +39,9 @@ sealed class PlatformActivityDetailState {
 
     /**
      * Terminal: the entry cannot be shown (malformed key, no wallet became
-     * ready, the entry disappeared — e.g. it failed — the wallet changed, it no
-     * longer maps to a row, or the feed failed). The sheet closes.
+     * ready, the entry disappeared, the wallet changed, it no longer maps to a
+     * row, or the feed failed). The sheet closes. A failed entry is still shown
+     * (status "Failed").
      */
     object Unavailable : PlatformActivityDetailState()
 }
@@ -54,9 +56,10 @@ internal const val PLATFORM_ACTIVITY_READ_RETRY_MS = 5_000L
 
 /**
  * The live detail of the shielded-activity row [rowId]: follows the ACTIVE
- * wallet's activity feed so a pending entry flips to confirmed in place and a
- * failed (removed) entry closes the sheet, re-resolving the counterparty
- * ownership on every emission. Bound to the wallet of the first ready
+ * wallet's activity feed so a pending entry flips to confirmed (or failed) in
+ * place and a removed entry closes the sheet, re-resolving the counterparty
+ * ownership (and, for an entry with no recorded amount, the note values) on
+ * every emission. Bound to the wallet of the first ready
  * snapshot; a wallet change or a not-ready emission after that ends the feed
  * with [PlatformActivityDetailState.Unavailable] (the entry belonged to that
  * wallet). A failed store read ([ShieldedStoreReadException]) keeps the last
@@ -68,7 +71,8 @@ fun platformActivityDetailFeed(
     service: ShieldedBalanceService,
     rowId: String,
     readyWaitMs: Long = PLATFORM_ACTIVITY_READY_WAIT_MS,
-    readRetryDelayMs: Long = PLATFORM_ACTIVITY_READ_RETRY_MS
+    readRetryDelayMs: Long = PLATFORM_ACTIVITY_READ_RETRY_MS,
+    params: NetworkParameters = de.schildbach.wallet.Constants.NETWORK_PARAMETERS
 ): Flow<PlatformActivityDetailState> = flow {
     val key = parseShieldedHistoryRowId(rowId)
     if (key == null) {
@@ -85,7 +89,7 @@ fun platformActivityDetailFeed(
     val walletIdHex = first.walletIdHex
     emitAll(
         service.observeShieldedActivityOrNotReady().transformWhile { snapshot ->
-            val state = detailStateFor(service, snapshot, walletIdHex, key)
+            val state = detailStateFor(service, snapshot, walletIdHex, key, params)
             emit(state)
             state !is PlatformActivityDetailState.Unavailable
         }
@@ -110,14 +114,20 @@ private suspend fun detailStateFor(
     service: ShieldedBalanceService,
     snapshot: ShieldedActivitySnapshot?,
     walletIdHex: String,
-    key: ShieldedActivityRowKey
+    key: ShieldedActivityRowKey,
+    params: NetworkParameters
 ): PlatformActivityDetailState {
     if (snapshot == null || !snapshot.walletIdHex.equals(walletIdHex, ignoreCase = true)) {
         return PlatformActivityDetailState.Unavailable
     }
     val entry = snapshot.entries.firstOrNull { it.accountIndex == key.accountIndex && it.id == key.entryIdHex }
         ?: return PlatformActivityDetailState.Unavailable
-    val detail = platformActivityDetailOf(entry, service.counterpartyOwnership(walletIdHex, entry))
-        ?: return PlatformActivityDetailState.Unavailable
+    val noteValues = if (entry.amountCredits <= 0) service.noteValuesByCmx(walletIdHex) else ShieldedNoteValues.EMPTY
+    val detail = platformActivityDetailOf(
+        entry,
+        service.counterpartyOwnership(walletIdHex, entry),
+        counterpartyDisplayAddress(entry, params),
+        noteValues
+    ) ?: return PlatformActivityDetailState.Unavailable
     return PlatformActivityDetailState.Shown(detail)
 }

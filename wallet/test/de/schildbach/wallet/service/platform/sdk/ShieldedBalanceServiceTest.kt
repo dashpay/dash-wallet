@@ -1799,6 +1799,40 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
+    fun noteValuesByCmx_ownAndOutgoingNotes_failedReadThrows() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        source.notesFlow.value = listOf(note(value = 11L, nullifierSeed = 1))
+        source.spentNotesFlow.value = listOf(note(value = 22L, isSpent = true, nullifierSeed = 2))
+        source.outgoingFlow.value = listOf(
+            ShieldedOutgoingNoteEntity(
+                walletId = walletIdBytes,
+                accountIndex = 0,
+                cmx = ByteArray(32) { 9 },
+                recipient = ByteArray(43),
+                value = 33L,
+                memo = ByteArray(0),
+                blockHeight = 1L,
+                createdAt = java.util.Date(0),
+                lastUpdated = java.util.Date(0)
+            )
+        )
+        val values = service.noteValuesByCmx(walletIdHex)
+        assertEquals(mapOf("65".repeat(32) to 11L, "66".repeat(32) to 22L), values.own)
+        assertEquals(mapOf("09".repeat(32) to 33L), values.outgoing)
+        // Value-free toString.
+        assertFalse(values.toString().contains("33"))
+        // A malformed wallet id reads nothing; a failed read is never "no notes".
+        assertTrue(service.noteValuesByCmx("zz").own.isEmpty())
+        source.outgoingFailure = IllegalStateException("db closed")
+        try {
+            service.noteValuesByCmx(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+    }
+
+    @Test
     fun activityEntity_carriesNoteCmxs() {
         val cmxs = ByteArray(64) { it.toByte() }
         val entry = toShieldedActivityEntry(
@@ -1849,17 +1883,19 @@ class ShieldedBalanceServiceTest {
                 memo = textMemo("thanks!")
             ),
             activity(entryId = 3, direction = 2, status = 1, amount = 1_000L, createdAtMs = 200L),
-            // Filtered: failed status.
+            // Kept, as failed.
             activity(entryId = 4, direction = 0, status = 2, amount = 9_000L, createdAtMs = 400L),
             // Filtered: unknown direction tag.
             activity(entryId = 5, direction = 9, status = 1, amount = 9_000L, createdAtMs = 500L)
         )
         assertTrue(service.ensureShieldedReady())
 
-        val entries = service.observeShieldedActivity().first()
-        assertEquals(3, entries.size)
+        val all = service.observeShieldedActivity().first()
+        assertEquals(4, all.size)
         // Newest first.
-        assertEquals(listOf(300L, 200L, 100L), entries.map { it.timestampMs })
+        assertEquals(listOf(400L, 300L, 200L, 100L), all.map { it.timestampMs })
+        assertEquals(ShieldedActivityStatus.FAILED, all[0].status)
+        val entries = all.drop(1)
 
         val received = entries[0]
         assertEquals(ShieldedActivityDirection.IN, received.direction)
@@ -4287,10 +4323,26 @@ class ShieldedBalanceServiceTest {
     // ── Pure mapping: activity entity ─────────────────────────────────────
 
     @Test
-    fun activityEntity_failedOrUnknownDirection_isNotSurfaced() {
-        assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 2)))
+    fun activityEntity_unknownStatusOrDirection_isNotSurfaced_failedIs() {
+        // A failed entry is surfaced as such: the history shows it "Failed".
+        assertEquals(
+            ShieldedActivityStatus.FAILED,
+            toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 2))!!.status
+        )
+        assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 4)))
         assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 3, status = 1)))
         assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = -1, status = 1)))
+    }
+
+    @Test
+    fun activityEntity_carriesTheBlockHeightOnlyWhenRecorded() {
+        val base = activity(entryId = 1, direction = 1, status = 1)
+        assertNull(toShieldedActivityEntry(base)!!.blockHeight)
+        assertEquals(
+            77L,
+            toShieldedActivityEntry(base.copy(blockHeight = 77L, hasBlockHeight = true))!!.blockHeight
+        )
+        assertNull(toShieldedActivityEntry(base.copy(blockHeight = 77L, hasBlockHeight = false))!!.blockHeight)
     }
 
     @Test
