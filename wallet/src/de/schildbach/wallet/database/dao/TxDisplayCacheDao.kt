@@ -326,28 +326,76 @@ interface TxDisplayCacheDao {
      * transaction, so a reader never sees a half-applied set. L1 rows are never touched —
      * every row in [rows] must carry [TxDisplayCacheEntry.SOURCE_SHIELDED] and a
      * `shielded:` row id, so the upsert cannot overwrite an L1 row either.
+     *
+     * Each row's fiat rate is decided here, against the stored set read in this same
+     * transaction ([withShieldedRowRates]): a stored row's rate is kept, and a row
+     * without one takes the current rate ([currentFiatCode]/[currentFiatValue], both
+     * null when no rate is loaded) — the rate of the moment the row is first written,
+     * as the L1 rows get. A re-plan therefore never replaces a rate.
      */
     @Transaction
-    suspend fun replaceShieldedRows(rows: List<TxDisplayCacheEntry>): Boolean {
+    suspend fun replaceShieldedRows(
+        rows: List<TxDisplayCacheEntry>,
+        currentFiatCode: String?,
+        currentFiatValue: Long?
+    ): Boolean {
         require(rows.all { it.source == TxDisplayCacheEntry.SOURCE_SHIELDED }) {
             "replaceShieldedRows accepts shielded rows only"
         }
         val stored = getShieldedRows()
+        val rated = withShieldedRowRates(rows, stored.associateBy { it.rowId }, currentFiatCode, currentFiatValue)
         val storedSet = stored.toHashSet()
-        val wanted = rows.toHashSet()
+        val wanted = rated.toHashSet()
         if (storedSet == wanted) return false
-        if (rows.isEmpty()) {
+        if (rated.isEmpty()) {
             deleteAllShielded()
             return true
         }
         // A `NOT IN (:keepIds)` delete would bind the whole keep-set, and SQLite caps
         // bound variables (999 on older devices): diff in memory, delete in chunks.
-        val keepIds = rows.mapTo(HashSet()) { it.rowId }
-        val stale = stored.map { it.rowId }.filterNot { it in keepIds }
-        stale.chunked(DELETE_CHUNK).forEach { deleteByIds(it) }
-        val changed = rows.filterNot { it in storedSet }
+        val keepIds = rated.mapTo(HashSet()) { it.rowId }
+        val staleIds = stored.map { it.rowId }.filterNot { it in keepIds }
+        staleIds.chunked(DELETE_CHUNK).forEach { deleteByIds(it) }
+        val changed = rated.filterNot { it in storedSet }
         if (changed.isNotEmpty()) insertAll(changed)
         return true
+    }
+
+    /** The row [rowId], live (null while it does not exist). */
+    @Query("SELECT * FROM tx_display_cache WHERE rowId = :rowId LIMIT 1")
+    fun observeEntryById(rowId: String): Flow<TxDisplayCacheEntry?>
+}
+
+/**
+ * The fiat rate each planned shielded row is written with (pure). The rate is stable:
+ * a row whose stored twin in [storedById] has a rate keeps that rate, whatever the
+ * planner or the current quote says, so neither a re-plan nor a later quote nor a
+ * change of the user's currency rewrites it. A row with no stored rate takes the
+ * current rate of the selected currency ([currentFiatCode]/[currentFiatValue]), the
+ * same first-seen policy the L1 rows follow (`planL1DisplaySync`); with no current
+ * rate (both must be present) it is written as planned — no rate is invented — and
+ * a later pass fills it once a rate is loaded.
+ */
+internal fun withShieldedRowRates(
+    rows: List<TxDisplayCacheEntry>,
+    storedById: Map<String, TxDisplayCacheEntry>,
+    currentFiatCode: String?,
+    currentFiatValue: Long?
+): List<TxDisplayCacheEntry> = rows.map { row ->
+    val stored = storedById[row.rowId]
+    val storedCode = stored?.exchangeRateFiatCode
+    val storedValue = stored?.exchangeRateFiatValue
+    when {
+        storedCode != null && storedValue != null ->
+            if (row.exchangeRateFiatCode == storedCode && row.exchangeRateFiatValue == storedValue) {
+                row
+            } else {
+                row.copy(exchangeRateFiatCode = storedCode, exchangeRateFiatValue = storedValue)
+            }
+        row.exchangeRateFiatCode != null && row.exchangeRateFiatValue != null -> row
+        currentFiatCode != null && currentFiatValue != null ->
+            row.copy(exchangeRateFiatCode = currentFiatCode, exchangeRateFiatValue = currentFiatValue)
+        else -> row
     }
 }
 

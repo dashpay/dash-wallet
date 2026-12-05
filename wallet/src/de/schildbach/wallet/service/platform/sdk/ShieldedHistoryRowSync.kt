@@ -19,6 +19,7 @@ package de.schildbach.wallet.service.platform.sdk
 
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
+import de.schildbach.wallet.database.dao.ExchangeRatesDao
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import kotlinx.coroutines.CancellationException
@@ -31,11 +32,19 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
+import org.dash.wallet.common.data.WalletUIConfig
+import org.dash.wallet.common.util.Constants
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -64,7 +73,18 @@ import javax.inject.Singleton
  * changes no shielded row. Between the L1 row's insert and that debounced
  * re-plan both rows can briefly show (at most ~[replanDebounceMs] plus one
  * pass). A plan equal to the stored rows writes and signals nothing, so the
- * sync's own writes do not loop through the bus.
+ * sync's own writes do not loop through the bus. A third trigger is the current
+ * rate of the selected currency becoming available ([rateAvailability]), so rows
+ * written while no rate was loaded get one without waiting for other activity.
+ *
+ * Fiat rate (the L1 rows' policy, `planL1DisplaySync`): a row is stamped with the
+ * CURRENT rate of the selected currency ([readCurrentRate]) when it is first written
+ * or, if no rate was loaded then, on the first pass that has one; once a row has a
+ * rate it keeps it for good ([TxDisplayCacheDao.replaceShieldedRows] carries it over
+ * in the same transaction), across re-plans and currency changes. There is no
+ * historical-rate source by date, so an undated (restored) entry is stamped like any
+ * other: L1 does the same for a restored transaction without a stored rate. A failed
+ * rate read leaves the rate null for that pass; it never fails the pass or drops rows.
  *
  * Lifecycle: [start] is idempotent and once-per-process (called beside
  * [CutoverUiDataService.start]). The wallet wipe calls [stopForWalletWipe]
@@ -72,7 +92,7 @@ import javax.inject.Singleton
  * no write planned from the wiped wallet can land after the clear — and
  * [resumeAfterWalletWipe] once it is done.
  */
-@OptIn(kotlinx.coroutines.FlowPreview::class)
+@OptIn(kotlinx.coroutines.FlowPreview::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 @Singleton
 class ShieldedHistoryRowSync internal constructor(
     private val shieldedBalanceService: ShieldedBalanceService,
@@ -82,13 +102,19 @@ class ShieldedHistoryRowSync internal constructor(
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher,
     private val retryDelayMs: Long,
-    private val replanDebounceMs: Long = DEFAULT_REPLAN_DEBOUNCE_MS
+    private val replanDebounceMs: Long = DEFAULT_REPLAN_DEBOUNCE_MS,
+    /** The current rate of the selected currency, or null when none is loaded. May throw. */
+    private val readCurrentRate: suspend () -> TxStoredRate? = { null },
+    /** Whether a current rate of the selected currency is loaded; a re-plan trigger only. */
+    private val rateAvailability: Flow<Boolean> = flowOf(false)
 ) {
     @Inject
     constructor(
         shieldedBalanceService: ShieldedBalanceService,
         txDisplayCacheDao: TxDisplayCacheDao,
         displayCacheRefreshBus: DisplayCacheRefreshBus,
+        exchangeRatesDao: ExchangeRatesDao,
+        walletUIConfig: WalletUIConfig,
         @ApplicationContext context: Context
     ) : this(
         shieldedBalanceService,
@@ -97,7 +123,19 @@ class ShieldedHistoryRowSync internal constructor(
         { res -> context.getString(res) },
         CoroutineScope(SupervisorJob() + Dispatchers.IO),
         Dispatchers.IO,
-        DEFAULT_RETRY_DELAY_MS
+        DEFAULT_RETRY_DELAY_MS,
+        readCurrentRate = {
+            // The rate source the L1 rows use: the exchange_rates row of the selected
+            // currency. A failed setting read throws (no fallback currency is stamped).
+            val code = walletUIConfig.getPreservingErrors(WalletUIConfig.SELECTED_CURRENCY)
+                ?: Constants.DEFAULT_EXCHANGE_CURRENCY
+            exchangeRatesDao.getExchangeRateForCurrency(code)?.fiat?.let { TxStoredRate(it.currencyCode, it.value) }
+        },
+        rateAvailability = walletUIConfig.observePreservingErrors(WalletUIConfig.SELECTED_CURRENCY)
+            .flatMapLatest { selected ->
+                val code = selected ?: Constants.DEFAULT_EXCHANGE_CURRENCY
+                exchangeRatesDao.observeAll().map { rates -> rates.any { it.currencyCode == code } }
+            }
     )
 
     companion object {
@@ -180,7 +218,17 @@ class ShieldedHistoryRowSync internal constructor(
                 val l1Changes = displayCacheRefreshBus.changes
                     .debounce(replanDebounceMs)
                     .onStart { emit(Unit) }
-                combine(shieldedBalanceService.observeShieldedActivityOrNotReady(), l1Changes) { snapshot, _ -> snapshot }
+                // A rate becoming available re-plans so unrated rows get one; a failed
+                // availability feed only stops this trigger (logged), never the sync.
+                val rateChanges = rateAvailability
+                    .catch { t -> log.warn("shielded history rows: rate feed failed ({})", t.javaClass.simpleName) }
+                    .onStart { emit(false) }
+                    .distinctUntilChanged()
+                combine(
+                    shieldedBalanceService.observeShieldedActivityOrNotReady(),
+                    l1Changes,
+                    rateChanges
+                ) { snapshot, _, _ -> snapshot }
                     .conflate()
                     .collect { snapshot -> applySnapshot(snapshot) }
                 // The feed is not expected to complete; resubscribe after a pause if it does.
@@ -251,9 +299,24 @@ class ShieldedHistoryRowSync internal constructor(
             // Counts only — never ids, amounts or memos.
             log.info("shielded history rows: {} planned, skipped {}", plan.rows.size, plan.skipped)
         }
+        val rate = currentRateOrNull()
         currentCoroutineContext().ensureActive()
-        if (!txDisplayCacheDao.replaceShieldedRows(plan.rows)) return false
+        if (!txDisplayCacheDao.replaceShieldedRows(plan.rows, rate?.fiatCode, rate?.fiatValue)) return false
         displayCacheRefreshBus.signalChanged()
         return true
+    }
+
+    /**
+     * The current rate to stamp on rows that have none, or null (no rate loaded, or
+     * the read failed: rows stay unrated this pass and a later pass fills them).
+     */
+    private suspend fun currentRateOrNull(): TxStoredRate? = try {
+        readCurrentRate()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        // No values: the exception class only.
+        log.warn("shielded history rows: rate read failed ({}); rows keep no rate this pass", t.javaClass.simpleName)
+        null
     }
 }

@@ -60,7 +60,7 @@ class ShieldedHistoryRowSyncRetryTest {
         coEvery { service.counterpartyOwnership(any(), any()) } returns CounterpartyOwnership.UNKNOWN
         val dao = mockk<TxDisplayCacheDao>()
         var calls = 0
-        coEvery { dao.replaceShieldedRows(any()) } answers {
+        coEvery { dao.replaceShieldedRows(any(), any(), any()) } answers {
             calls++
             if (calls == 1) throw IllegalStateException("database is locked")
             true
@@ -72,16 +72,16 @@ class ShieldedHistoryRowSyncRetryTest {
 
         sync.start()
         runCurrent()
-        coVerify(exactly = 1) { dao.replaceShieldedRows(any()) }
+        coVerify(exactly = 1) { dao.replaceShieldedRows(any(), any(), any()) }
 
         // Nothing re-emits; only the retry path can bring the rows in.
         advanceTimeBy(29_999L)
         runCurrent()
-        coVerify(exactly = 1) { dao.replaceShieldedRows(any()) }
+        coVerify(exactly = 1) { dao.replaceShieldedRows(any(), any(), any()) }
         advanceTimeBy(2L)
         runCurrent()
         coVerify(exactly = 2) {
-            dao.replaceShieldedRows(match { rows -> rows.single().rowId == "shielded:0:${"01".repeat(32)}" })
+            dao.replaceShieldedRows(match { rows -> rows.single().rowId == "shielded:0:${"01".repeat(32)}" }, any(), any())
         }
     }
 
@@ -102,7 +102,7 @@ class ShieldedHistoryRowSyncRetryTest {
             CounterpartyOwnership.EXTERNAL
         }
         val dao = mockk<TxDisplayCacheDao>()
-        coEvery { dao.replaceShieldedRows(any()) } returns true
+        coEvery { dao.replaceShieldedRows(any(), any(), any()) } returns true
         val sync = ShieldedHistoryRowSync(
             service, dao, DisplayCacheRefreshBus(), { "res:$it" }, backgroundScope,
             StandardTestDispatcher(testScheduler), retryDelayMs = 30_000L
@@ -110,11 +110,11 @@ class ShieldedHistoryRowSyncRetryTest {
 
         sync.start()
         runCurrent()
-        coVerify(exactly = 0) { dao.replaceShieldedRows(any()) }
+        coVerify(exactly = 0) { dao.replaceShieldedRows(any(), any(), any()) }
 
         advanceTimeBy(30_001L)
         runCurrent()
-        coVerify(exactly = 1) { dao.replaceShieldedRows(match { it.size == 1 }) }
+        coVerify(exactly = 1) { dao.replaceShieldedRows(match { it.size == 1 }, any(), any()) }
     }
 
     @Test
@@ -126,7 +126,7 @@ class ShieldedHistoryRowSyncRetryTest {
         val planned = planShieldedHistoryRows(listOf(entry), { CounterpartyOwnership.UNKNOWN }, { "res:$it" }).rows
         val dao = mockk<TxDisplayCacheDao>()
         // The DAO reports "already exactly these rows": nothing written.
-        coEvery { dao.replaceShieldedRows(any()) } returns false
+        coEvery { dao.replaceShieldedRows(any(), any(), any()) } returns false
         val bus = spyk(DisplayCacheRefreshBus())
         val sync = ShieldedHistoryRowSync(
             service, dao, bus, { "res:$it" }, backgroundScope,
@@ -134,7 +134,7 @@ class ShieldedHistoryRowSyncRetryTest {
         )
         sync.start()
         runCurrent()
-        coVerify(exactly = 1) { dao.replaceShieldedRows(planned) }
+        coVerify(exactly = 1) { dao.replaceShieldedRows(planned, null, null) }
         verify(exactly = 0) { bus.signalChanged() }
     }
 }
