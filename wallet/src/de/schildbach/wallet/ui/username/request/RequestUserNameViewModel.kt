@@ -479,6 +479,23 @@ class RequestUserNameViewModel @Inject constructor(
         private val log = LoggerFactory.getLogger(RequestUserNameViewModel::class.java)
         private val NON_CONTEST_DOCUMENT_FEE = Coin.valueOf(1000000).value * 1000
         private const val NAME_ONLY_RETRY_NAME_CREDITS = 80_000_000L
+        private val linkWriteScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val linkWriteLock = Any()
+        private var linkWrite: Job? = null
+
+        private fun enqueueLinkWrite(write: suspend () -> Unit) = synchronized(linkWriteLock) {
+            val previous = linkWrite
+            linkWrite = linkWriteScope.launch {
+                previous?.join()
+                try {
+                    write()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("could not save the verification link choice", e)
+                }
+            }
+        }
 
         /**
          * Re-read cadence for the asset-lock funding preflight WHILE the
@@ -1404,16 +1421,6 @@ class RequestUserNameViewModel @Inject constructor(
     fun skipVerification() {
         _requestedUserNameLink.value = null
         enqueueLinkWrite { identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, "") }
-    }
-
-    private var linkWrite: Job? = null
-
-    private fun enqueueLinkWrite(write: suspend () -> Unit) {
-        val previous = linkWrite
-        linkWrite = viewModelScope.launch(Dispatchers.IO) {
-            previous?.join()
-            write()
-        }
     }
 
     private suspend fun updateConfig(submission: UsernameSubmission, writeLink: Boolean = true) {

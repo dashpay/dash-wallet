@@ -469,7 +469,7 @@ class RequestUserNameViewModelTest {
     }
 
     @Test
-    fun skipVerification_clearsTheSavedLinkAfterAnEarlierVerifyWrite() = runVmTest {
+    fun skipVerification_clearsTheSavedLinkAfterAnEarlierVerifyWriteEvenOnceTheScreenCloses() = runVmTest {
         val written = java.util.Collections.synchronizedList(mutableListOf<String>())
         val verifyWriteGate = CompletableDeferred<Unit>()
         coEvery { identityConfig.get(BlockchainIdentityConfig.IDENTITY_ID) } returns null
@@ -483,6 +483,7 @@ class RequestUserNameViewModelTest {
         viewModel.setRequestedUserNameLink("https://x.com/alice3")
         viewModel.verify()
         viewModel.skipVerification()
+        viewModel.viewModelScope.cancel()
         verifyWriteGate.complete(Unit)
 
         awaitReal("both link writes") { written.size == 2 }
