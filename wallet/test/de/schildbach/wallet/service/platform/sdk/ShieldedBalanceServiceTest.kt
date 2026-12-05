@@ -5901,13 +5901,17 @@ class ShieldedBalanceServiceTest {
                 foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L
             )
             assertTrue(service.ensureShieldedReady())
-            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
+            // Mark the pass in flight before ageing the scan, for the same reason as below.
             source.syncing = true
+            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
             delay(150)
             assertEquals(0, source.syncNowCalls.get())
 
-            source.syncing = false
+            // Make the flag unreadable before clearing it: the watchdog ticks every
+            // 10 ms on another thread, so the reverse order can expose a "readable,
+            // not syncing" window that forces a pass.
             source.syncingFailure = IllegalStateException("manager closed")
+            source.syncing = false
             delay(150)
             assertEquals(0, source.syncNowCalls.get())
 
