@@ -462,10 +462,17 @@ class CreateIdentityService : LifecycleService() {
                 identityRepository.updateIdentityCreationState(blockchainIdentityData, blockchainIdentityData.creationState, exception)
                 errorMessage = blockchainIdentityData.creationStateErrorMessage
                 if (isRetryableMissingContender(errorMessage)) {
-                    blockchainIdentityDataDao.set(
-                        BlockchainIdentityConfig.MISSING_CONTENDER_NAME,
-                        missingContenderKey(blockchainIdentityData.userId, blockchainIdentityData.username)
-                    )
+                    // best effort: without it the next miss only counts as a first miss again
+                    try {
+                        blockchainIdentityDataDao.set(
+                            BlockchainIdentityConfig.MISSING_CONTENDER_NAME,
+                            missingContenderKey(blockchainIdentityData.userId, blockchainIdentityData.username)
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        log.warn("could not record the first missing-contender error", e)
+                    }
                 }
                 if (this@CreateIdentityService::blockchainIdentity.isInitialized) {
                     identityRepository.updateBlockchainIdentityData(blockchainIdentityData, blockchainIdentity)
