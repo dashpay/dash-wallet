@@ -789,26 +789,30 @@ class ExternalSendViewModel internal constructor(
             val feeIncluded = ExternalSendConfirm(request).feeIncluded
             while (true) {
                 val fee = service.estimateFee(request.source, balanceKindOf(request.destination), request.isMax)
-                var showing = false
+                var shown: ExternalSendConfirm? = null
                 _uiState.update { state ->
                     val confirm = state.confirm
                     // Matched against the sheet's request with the fee it carries removed: an
-                    // unknown Max fee is re-read below while the same sheet is open.
+                    // unusable Max fee is re-read below while the same sheet is open.
                     if (confirm != null && confirm.request.copy(coreMaxFee = null) == request) {
-                        showing = true
                         // A Core → Core Max pays the recipient the amount minus exactly this fee,
                         // so the request carries it; a Confirm captured before it arrived no
                         // longer matches the sheet and is refused ([submit]).
                         val confirmed = if (feeIncluded) request.copy(coreMaxFee = fee?.fee) else request
-                        state.copy(confirm = confirm.copy(request = confirmed, fee = fee, feeLoading = false))
+                        val updated = confirm.copy(request = confirmed, fee = fee, feeLoading = false)
+                        shown = updated
+                        state.copy(confirm = updated)
                     } else {
                         state
                     }
                 }
-                // A Core → Core Max cannot be confirmed without its fee ([ExternalSendConfirm.canConfirm]),
-                // and nothing else re-reads it while the sheet stays open: retry it on the balance
-                // poll cadence. Every other fee is informational.
-                if (!showing || !feeIncluded || fee != null) break
+                // A Core → Core Max cannot be confirmed until its fee is known and leaves the
+                // recipient at least the dust limit ([ExternalSendConfirm.canConfirm]). The fee
+                // can be unknown, or briefly too high while the payable-coin count still counts
+                // outputs not yet attributed to an account, and nothing else re-reads it while
+                // the sheet stays open: retry it on the balance poll cadence. Every other fee is
+                // informational.
+                if (shown?.canConfirm != false) break
                 delay(maxRetryDelayMs)
             }
         }

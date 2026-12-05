@@ -718,6 +718,29 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun aCoreMax_whoseFeeIsBrieflyTooHigh_isReRead_untilItCanBeConfirmed() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = twoDash
+        // Outputs not yet attributed to an account inflate the payable-coin count: the fee read
+        // leaves the recipient nothing.
+        service.fee = FeeEstimate(twoDash, exact = false)
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onMaxClick()
+        viewModel.onAmountContinue()
+        assertFalse(requireNotNull(viewModel.uiState.value.confirm).canConfirm)
+        assertNull(viewModel.confirmedRequest())
+
+        // The attribution catches up with the balance unchanged: the re-read fee is usable.
+        service.fee = FeeEstimate(Dash(1_000), exact = false)
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+
+        assertTrue(requireNotNull(viewModel.uiState.value.confirm).canConfirm)
+        assertEquals(Dash(1_000), requireNotNull(viewModel.confirmedRequest()).coreMaxFee)
+    }
+
+    @Test
     fun aCoreMax_leavingTheRecipientLessThanTheDustLimit_cannotBeConfirmed() {
         val request = ExternalSendRequest(SendBalance.CORE, SendDestination.Core(coreAddress), twoDash, isMax = true, WALLET_A)
         fun sheet(fee: Long) = ExternalSendConfirm(
