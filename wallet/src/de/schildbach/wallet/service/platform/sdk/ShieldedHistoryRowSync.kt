@@ -200,9 +200,11 @@ class ShieldedHistoryRowSync internal constructor(
     /**
      * Apply one activity snapshot: `null` (not ready) is a no-op; a list
      * (possibly empty) replaces the shielded rows, each entry planned with its
-     * counterparty ownership resolved against the snapshot's own wallet.
+     * counterparty ownership resolved against the snapshot's own wallet, the
+     * restored own-shield duplicates dropped ([ownShieldReceivedDuplicates])
+     * and the undated entries ordered by chain position ([minNotePositionOf]).
      * Returns true when the rows were written (false when nothing changed).
-     * A failed ownership read ([ShieldedStoreReadException]) or a failed write
+     * A failed ownership, lock or note read ([ShieldedStoreReadException]) or a failed write
      * THROWS before anything is written (the replace is one transaction), so
      * the existing rows stay and [collectLoop] retries the pass.
      */
@@ -222,10 +224,28 @@ class ShieldedHistoryRowSync internal constructor(
             ownership[shieldedHistoryRowId(entry.accountIndex, entry.id)] =
                 shieldedBalanceService.counterpartyOwnership(snapshot.walletIdHex, entry)
         }
+        // Evidence reads, each only when the snapshot needs it. Each throws
+        // ShieldedStoreReadException on a failed read: nothing is written and
+        // the pass is retried, so a read failure never hides or deletes a row.
+        val ownShieldDuplicates = if (snapshot.entries.any { it.kindTag == ShieldedActivityKindTag.RECEIVED }) {
+            ownShieldReceivedDuplicates(
+                snapshot.entries,
+                shieldedBalanceService.ownShieldLockNoteCredits(snapshot.walletIdHex)
+            )
+        } else {
+            emptySet()
+        }
+        val positionsByCmx = if (snapshot.entries.any { it.timestampMs <= 0 }) {
+            shieldedBalanceService.notePositionsByCmx(snapshot.walletIdHex)
+        } else {
+            emptyMap()
+        }
         val plan = planShieldedHistoryRows(
             snapshot.entries,
             { ownership[shieldedHistoryRowId(it.accountIndex, it.id)] ?: CounterpartyOwnership.UNKNOWN },
-            resolveString
+            resolveString,
+            ownShieldDuplicates,
+            { entry -> if (entry.timestampMs <= 0) minNotePositionOf(entry, positionsByCmx) else null }
         )
         if (plan.skipped.isNotEmpty()) {
             // Counts only — never ids, amounts or memos.

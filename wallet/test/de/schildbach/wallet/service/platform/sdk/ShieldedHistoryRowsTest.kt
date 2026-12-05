@@ -61,10 +61,12 @@ class ShieldedHistoryRowsTest {
         memo: String? = null,
         timestampMs: Long = 1_700_000_000_000L,
         counterparty: ByteArray = ByteArray(0),
-        identityId: ByteArray = ByteArray(0)
+        identityId: ByteArray = ByteArray(0),
+        direction: ShieldedActivityDirection = ShieldedActivityDirection.OUT,
+        noteCmxs: ByteArray = ByteArray(0)
     ) = ShieldedActivityEntry(
         id = id,
-        direction = ShieldedActivityDirection.OUT,
+        direction = direction,
         timestampMs = timestampMs,
         memo = memo,
         kindTag = kindTag,
@@ -73,7 +75,8 @@ class ShieldedHistoryRowsTest {
         feeCredits = feeCredits,
         status = status,
         counterparty = counterparty,
-        identityId = identityId
+        identityId = identityId,
+        noteCmxs = noteCmxs
     )
 
     // ── The QA case (D-19T1-05) ────────────────────────────────────────
@@ -483,13 +486,235 @@ class ShieldedHistoryRowsTest {
             CounterpartyQuery.Undecodable,
             counterpartyQueryFor(entry(ShieldedActivityKindTag.IDENTITY_TOP_UP), decode)
         )
-        for (tag in listOf(0, 1, 2, 3, 6, 7, 8)) {
+        for (tag in listOf(0, 1, 2, 3, 6, 8)) {
             assertEquals("tag $tag", CounterpartyQuery.NotNeeded, counterpartyQueryFor(entry(tag, counterparty = p2pkh), decode))
         }
+        // 7 ShieldedSpend: looked up by its counterparty's shape, like the kind it reads as.
+        val spend = ShieldedActivityKindTag.SHIELDED_SPEND
+        assertTrue(counterpartyQueryFor(entry(spend, counterparty = p2pkh), decode) is CounterpartyQuery.CoreAddress)
+        assertTrue(
+            counterpartyQueryFor(entry(spend, counterparty = byteArrayOf(1) + hash), decode)
+                is CounterpartyQuery.PlatformAddressHash
+        )
+        assertTrue(counterpartyQueryFor(entry(spend, identityId = ByteArray(32)), decode) is CounterpartyQuery.Identity)
+        assertEquals(CounterpartyQuery.Undecodable, counterpartyQueryFor(entry(spend, counterparty = ByteArray(5)), decode))
+        assertEquals(CounterpartyQuery.NotNeeded, counterpartyQueryFor(entry(spend), decode))
+        assertEquals(CounterpartyQuery.NotNeeded, counterpartyQueryFor(entry(spend, counterparty = ByteArray(43)), decode))
+        assertEquals(
+            CounterpartyQuery.NotNeeded,
+            counterpartyQueryFor(
+                entry(spend, counterparty = p2pkh, direction = ShieldedActivityDirection.INTERNAL),
+                decode
+            )
+        )
         // Address-bearing queries never print the address.
         assertFalse(
             counterpartyQueryFor(entry(ShieldedActivityKindTag.WITHDRAWAL, counterparty = p2pkh), decode)
                 .toString().contains(decode(p2pkh)!!)
         )
+    }
+
+    // ── 7 ShieldedSpend: re-read by its counterparty ───────────────────
+
+    @Test
+    fun shieldedSpend_readsAsTheKindItsCounterpartyNames_andKeepsTheMoneyRule() {
+        val spend = ShieldedActivityKindTag.SHIELDED_SPEND
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        val platform = byteArrayOf(0) + hash
+        val identity = ByteArray(32) { 5 }
+        val sent = resolve(R.string.transaction_row_status_sent)
+        val unshielded = resolve(R.string.transaction_row_unshielded)
+
+        // Platform address → Unshield.
+        assertEquals(unshielded, planRow(entry(spend, counterparty = platform), resolve, CounterpartyOwnership.OWN)!!.title)
+        assertEquals(sent, planRow(entry(spend, counterparty = platform), resolve, CounterpartyOwnership.EXTERNAL)!!.title)
+        // Core script → Withdrawal, with the withdrawal's ownership rules.
+        assertEquals(unshielded, planRow(entry(spend, counterparty = p2pkh), resolve, CounterpartyOwnership.OWN)!!.title)
+        assertEquals(sent, planRow(entry(spend, counterparty = p2pkh), resolve, CounterpartyOwnership.EXTERNAL)!!.title)
+        assertEquals(
+            ShieldedRowPlan.Skipped(ShieldedRowSkip.KIND_NOT_SHOWN),
+            planOrSkip(entry(spend, counterparty = p2pkh), resolve, CounterpartyOwnership.OWN_PAID_ON_CORE)
+        )
+        assertEquals(
+            ShieldedRowPlan.Skipped(ShieldedRowSkip.OWNERSHIP_UNKNOWN),
+            planOrSkip(entry(spend, counterparty = p2pkh), resolve, CounterpartyOwnership.UNKNOWN)
+        )
+        // Identity → the upgrade-fee look when own, otherwise a send.
+        val ownIdentity = planRow(entry(spend, identityId = identity), resolve, CounterpartyOwnership.OWN)!!
+        assertEquals(resolve(R.string.dashpay_upgrade_fee), ownIdentity.title)
+        assertEquals(sent, planRow(entry(spend, identityId = identity), resolve, CounterpartyOwnership.EXTERNAL)!!.title)
+        // Every reclassified row is −(principal + fee), exactly.
+        for (e in listOf(entry(spend, counterparty = platform), entry(spend, identityId = identity))) {
+            assertEquals(-6_000L, planRow(e, resolve, CounterpartyOwnership.OWN)!!.valueSatoshis)
+            assertNotNull(detailOf(e))
+        }
+
+        // No recorded fee (every restored spend): no row, never a guess.
+        for (e in listOf(
+            entry(spend, counterparty = platform, feeCredits = null),
+            entry(spend, counterparty = p2pkh, feeCredits = null),
+            entry(spend, identityId = identity, feeCredits = null)
+        )) {
+            assertEquals(ShieldedRowPlan.Skipped(ShieldedRowSkip.FEE_UNKNOWN), planOrSkip(e, resolve, CounterpartyOwnership.OWN))
+            assertNull(detailOf(e))
+        }
+        // No external target — an own spend with only self-change (the live
+        // kind-7 shape: amount 0, fee known), an Orchard counterparty, or a
+        // self-transfer — stays unshown.
+        for (e in listOf(
+            entry(spend, amountCredits = 0L),
+            entry(spend, counterparty = ByteArray(43)),
+            entry(spend, counterparty = platform, direction = ShieldedActivityDirection.INTERNAL),
+            entry(spend, identityId = identity, direction = ShieldedActivityDirection.IN)
+        )) {
+            assertEquals(ShieldedRowPlan.Skipped(ShieldedRowSkip.KIND_NOT_SHOWN), planOrSkip(e, resolve, CounterpartyOwnership.OWN))
+            assertNull(detailOf(e))
+        }
+    }
+
+    @Test
+    fun shieldedSpendTarget_byShape() {
+        val spend = ShieldedActivityKindTag.SHIELDED_SPEND
+        assertEquals(ShieldedSpendTarget.PLATFORM_ADDRESS, shieldedSpendTargetOf(entry(spend, counterparty = byteArrayOf(0) + hash)))
+        assertEquals(ShieldedSpendTarget.CORE_SCRIPT, shieldedSpendTargetOf(entry(spend, counterparty = ByteArray(23))))
+        // A counterparty wins over an identity id; an identity needs exactly 32 bytes.
+        assertEquals(
+            ShieldedSpendTarget.CORE_SCRIPT,
+            shieldedSpendTargetOf(entry(spend, counterparty = ByteArray(25), identityId = ByteArray(32)))
+        )
+        assertEquals(ShieldedSpendTarget.IDENTITY, shieldedSpendTargetOf(entry(spend, identityId = ByteArray(32))))
+        assertEquals(ShieldedSpendTarget.NONE, shieldedSpendTargetOf(entry(spend, identityId = ByteArray(31))))
+        assertEquals(ShieldedSpendTarget.NONE, shieldedSpendTargetOf(entry(spend)))
+        // Only kind 7 has a target.
+        assertEquals(
+            ShieldedSpendTarget.NONE,
+            shieldedSpendTargetOf(entry(ShieldedActivityKindTag.SENT, counterparty = byteArrayOf(0) + hash))
+        )
+    }
+
+    // ── Restored own shields (Core → Shielded) ─────────────────────────
+
+    private fun received(idByte: Int, amountCredits: Long, accountIndex: Int = 0) = entry(
+        ShieldedActivityKindTag.RECEIVED,
+        amountCredits = amountCredits,
+        feeCredits = null,
+        id = "%02x".format(idByte).repeat(32),
+        accountIndex = accountIndex,
+        timestampMs = 0L,
+        direction = ShieldedActivityDirection.IN
+    )
+
+    @Test
+    fun ownShieldDuplicates_matchOnlyTheExactNoteValue_oneEntryPerLock() {
+        val note = 49_980_000L
+        val a = received(1, note)
+        val b = received(2, note)
+        val other = received(3, note + 1_000L)
+        // One lock: one of the two equal receives (row-id order), never the other amount.
+        assertEquals(setOf(shieldedHistoryRowId(0, a.id)), ownShieldReceivedDuplicates(listOf(b, other, a), listOf(note)))
+        // Two locks of that value: both.
+        assertEquals(
+            setOf(shieldedHistoryRowId(0, a.id), shieldedHistoryRowId(0, b.id)),
+            ownShieldReceivedDuplicates(listOf(a, b, other), listOf(note, note))
+        )
+        // A credit off by one is a different amount.
+        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(received(4, note - 1)), listOf(note)))
+        // No locks: nothing.
+        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(a), emptyList()))
+        // Only Received entries are ever matched.
+        assertEquals(
+            emptySet<String>(),
+            ownShieldReceivedDuplicates(listOf(entry(ShieldedActivityKindTag.SHIELD, amountCredits = note)), listOf(note))
+        )
+    }
+
+    @Test
+    fun ownShieldDuplicates_aLiveShieldEntryConsumesItsLockFirst() {
+        val note = 49_980_000L
+        val live = entry(ShieldedActivityKindTag.SHIELD_FROM_ASSET_LOCK, amountCredits = note, id = "0a".repeat(32))
+        val thirdParty = received(1, note)
+        // The lock is this live shield's: a receive of the same amount is someone else's.
+        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(live, thirdParty), listOf(note)))
+        assertEquals(
+            setOf(shieldedHistoryRowId(0, thirdParty.id)),
+            ownShieldReceivedDuplicates(listOf(live, thirdParty), listOf(note, note))
+        )
+    }
+
+    @Test
+    fun planRows_dropsOwnShieldDuplicates_andCountsThem() {
+        val duplicate = received(1, 49_980_000L)
+        val genuine = received(2, 12_000L)
+        val plan = planShieldedHistoryRows(
+            listOf(duplicate, genuine),
+            { CounterpartyOwnership.UNKNOWN },
+            resolve,
+            ownShieldReceivedDuplicates(listOf(duplicate, genuine), listOf(49_980_000L))
+        )
+        assertEquals(listOf(shieldedHistoryRowId(0, genuine.id)), plan.rows.map { it.rowId })
+        assertEquals(12L, plan.rows.single().valueSatoshis)
+        assertEquals(mapOf(ShieldedRowSkip.OWN_SHIELD_DUPLICATE to 1), plan.skipped)
+    }
+
+    @Test
+    fun shieldLockNoteCredits_isLockCreditsMinusThePoolFee() {
+        // 100_000 duffs → 100_000_000 credits − (20_000 + 50_000_000).
+        assertEquals(listOf(49_980_000L), shieldLockNoteCredits(listOf(100_000L), 20_000L))
+        // At or below the fee, non-positive, or overflowing: no note value.
+        assertEquals(emptyList<Long>(), shieldLockNoteCredits(listOf(50_020L, 50_000L, 0L, -5L, Long.MAX_VALUE), 20_000L))
+        assertEquals(listOf(1_000L), shieldLockNoteCredits(listOf(50_021L), 20_000L))
+        assertEquals(emptyList<Long>(), shieldLockNoteCredits(listOf(100_000L), -1L))
+        assertEquals(emptyList<Long>(), shieldLockNoteCredits(listOf(100_000L), Long.MAX_VALUE))
+    }
+
+    // ── Unknown dates ──────────────────────────────────────────────────
+
+    @Test
+    fun undatedEntry_sortsAfterEveryDatedRow_newestChainPositionFirst() {
+        val dated = planRow(entry(ShieldedActivityKindTag.RECEIVED, timestampMs = 1L), resolve)!!
+        val pos9 = planShieldedHistoryRowOrSkip(received(1, 1_000L), CounterpartyOwnership.UNKNOWN, resolve, 9L)
+        val pos2 = planShieldedHistoryRowOrSkip(received(2, 1_000L), CounterpartyOwnership.UNKNOWN, resolve, 2L)
+        val noPos = planShieldedHistoryRowOrSkip(received(0xff, 1_000L), CounterpartyOwnership.UNKNOWN, resolve, null)
+        val times = listOf(pos9, pos2, noPos).map { (it as ShieldedRowPlan.Row).entry.time }
+        assertTrue(times.all { it < 0 })
+        // ORDER BY time DESC: dated first, then position 9, 2, then the position-less row.
+        assertEquals(listOf(dated.time) + times, (listOf(dated.time) + times).sortedDescending())
+        // Stable: the same inputs give the same time; the account breaks a shared-entry tie.
+        assertEquals(times[0], unknownDateSortTime(received(1, 1_000L), 9L))
+        assertTrue(unknownDateSortTime(received(1, 1_000L, accountIndex = 1), 9L) != times[0])
+        // An absurd position is treated as unknown rather than overflowing the band.
+        assertTrue(unknownDateSortTime(received(1, 1_000L), Long.MAX_VALUE) < 0)
+        // A dated entry keeps its time; the position is ignored.
+        assertEquals(1L, (planShieldedHistoryRowOrSkip(entry(ShieldedActivityKindTag.RECEIVED, timestampMs = 1L), CounterpartyOwnership.OWN, resolve, 9L) as ShieldedRowPlan.Row).entry.time)
+    }
+
+    @Test
+    fun unknownDateRow_isShieldedOnly() {
+        val shieldedId = shieldedHistoryRowId(0, entryHex)
+        assertTrue(isUnknownDateHistoryRow(shieldedId, unknownDateSortTime(received(1, 1L), 3L)))
+        assertTrue(isUnknownDateHistoryRow(shieldedId, 0L))
+        assertFalse(isUnknownDateHistoryRow(shieldedId, 1L))
+        // L1 rows are never date-unknown, whatever their time.
+        assertFalse(isUnknownDateHistoryRow("cd".repeat(32), 0L))
+        assertFalse(isUnknownDateHistoryRow("cd".repeat(32), -5L))
+    }
+
+    @Test
+    fun minNotePosition_joinsTheEntrysCmxsToTheNotes() {
+        val cmxA = ByteArray(32) { 1 }
+        val cmxB = ByteArray(32) { 2 }
+        val positions = mapOf("01".repeat(32) to 40L, "02".repeat(32) to 12L)
+        assertEquals(12L, minNotePositionOf(entry(2, noteCmxs = cmxA + cmxB), positions))
+        assertEquals(40L, minNotePositionOf(entry(2, noteCmxs = cmxA + ByteArray(32) { 9 }), positions))
+        // Outgoing-only (no own note), malformed list, or no notes: unknown.
+        assertNull(minNotePositionOf(entry(2, noteCmxs = ByteArray(32) { 9 }), positions))
+        assertNull(minNotePositionOf(entry(2, noteCmxs = cmxA.copyOf(31)), positions))
+        assertNull(minNotePositionOf(entry(2), positions))
+        assertNull(minNotePositionOf(entry(2, noteCmxs = cmxA), emptyMap()))
+    }
+
+    @Test
+    fun undatedDetail_keepsTheUnknownTime() {
+        assertEquals(0L, detailOf(received(1, 1_000L))!!.timestampMs)
     }
 }

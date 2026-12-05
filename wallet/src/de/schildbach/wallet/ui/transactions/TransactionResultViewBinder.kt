@@ -328,6 +328,12 @@ class TransactionResultViewBinder(
             timestampMs = detail.timestampMs
         )
 
+        // An undated (restored / scan-derived) entry says so rather than hiding the date.
+        if (detail.timestampMs <= 0) {
+            binding.dateContainer.isVisible = true
+            binding.transactionDateAndTime.setText(R.string.transaction_date_unknown)
+        }
+
         binding.statusContainer.isVisible = detail.pending
         if (detail.pending) {
             binding.transactionStatus.setText(R.string.transaction_row_status_processing)

@@ -1737,6 +1737,64 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
+    fun ownShieldLockNoteCredits_lockValueMinusTheCurrentPoolFee_failedReadThrows() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        // No lock: empty, and the fee is not even read.
+        source.feeCredits = { throw IllegalStateException("must not be read") }
+        assertEquals(emptyList<Long>(), service.ownShieldLockNoteCredits(walletIdHex))
+
+        source.feeCredits = { 20_000L }
+        source.shieldLocks = {
+            listOf(
+                PendingWalletShieldLock("aa:0", 5, 100_000L),
+                // At or below the pool fee: it can have credited no note.
+                PendingWalletShieldLock("bb:0", 4, 50_000L)
+            )
+        }
+        // 100_000 duffs = 100_000_000 credits − (20_000 + 50_000 duffs × 1000).
+        assertEquals(listOf(49_980_000L), service.ownShieldLockNoteCredits(walletIdHex))
+        assertEquals(emptyList<Long>(), service.ownShieldLockNoteCredits("zz"))
+
+        // Unreadable is not "no locks".
+        source.shieldLocks = { throw IllegalStateException("db closed") }
+        try {
+            service.ownShieldLockNoteCredits(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+        source.shieldLocks = { listOf(PendingWalletShieldLock("aa:0", 5, 100_000L)) }
+        source.feeCredits = { throw IllegalStateException("manager gone") }
+        try {
+            service.ownShieldLockNoteCredits(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+    }
+
+    @Test
+    fun notePositionsByCmx_keysEveryNoteByCmxHex_failedReadThrows() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        source.notesFlow.value = listOf(note(value = 1L, nullifierSeed = 1).copy(position = 7L))
+        source.spentNotesFlow.value = listOf(note(value = 2L, isSpent = true, nullifierSeed = 2).copy(position = 3L))
+        assertEquals(
+            mapOf("65".repeat(32) to 7L, "66".repeat(32) to 3L),
+            service.notePositionsByCmx(walletIdHex)
+        )
+        assertEquals(emptyMap<String, Long>(), service.notePositionsByCmx("zz"))
+    }
+
+    @Test
+    fun activityEntity_carriesNoteCmxs() {
+        val cmxs = ByteArray(64) { it.toByte() }
+        val entry = toShieldedActivityEntry(
+            activity(entryId = 1, direction = 0, status = 1, kindTag = 2).copy(noteCmxs = cmxs)
+        )!!
+        assertArrayEquals(cmxs, entry.noteCmxs)
+    }
+
+    @Test
     fun activityEntity_carriesCounterpartyAndIdentity_toStringRedacts() {
         val entity = activity(entryId = 1, direction = 1, status = 1, kindTag = 5, amount = 123_456_000L)
             .copy(counterparty = byteArrayOf(9, 8, 7), identityId = ByteArray(32) { 3 })
