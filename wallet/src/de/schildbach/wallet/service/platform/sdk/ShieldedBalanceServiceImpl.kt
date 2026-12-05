@@ -1672,8 +1672,10 @@ class ShieldedBalanceServiceImpl internal constructor(
 
     /**
      * What [observeDisplayedShieldedBalance] shows, published only by this
-     * runtime's [runDisplayHold] collector; null while no collector runs (not
-     * ready, torn down, or no [sweepScope]), when the raw store passes through.
+     * runtime's [runDisplayHold] collector; null while no collector has published
+     * (not ready, torn down, no [sweepScope], or before the collector's first
+     * reading), when the raw store passes through unless a local spend is
+     * reconciling.
      */
     private val _displayState = MutableStateFlow<ShieldedDisplayState?>(null)
 
@@ -2640,12 +2642,21 @@ class ShieldedBalanceServiceImpl internal constructor(
      * already gate on [shieldedSyncStatus]; no [sweepScope]: no hold). An
      * unreadable store fails the flow, so consumers' retry paths show their
      * fail-closed placeholder instead of the last value.
+     *
+     * With nothing published yet and a local spend reconciling, it is pending
+     * (null), exactly what [decideShieldedDisplay] decides with no baseline. The
+     * collector is launched after the poller restores a reconciliation from the
+     * durable marker but its first reading can lag the poller's first READY, so
+     * the passthrough must not hand an unsettled reading to the More card,
+     * where READY outranks the reconciling flag.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeDisplayedShieldedBalance(): Flow<Dash?> =
         _displayState.flatMapLatest { state ->
             when (state) {
-                null -> observeShieldedBalance()
+                null -> _spendReconciling.flatMapLatest { reconciling ->
+                    if (reconciling) flowOf<Dash?>(null) else observeShieldedBalance()
+                }
                 is ShieldedDisplayState.Shown -> flowOf(state.balance)
                 ShieldedDisplayState.Pending -> flowOf(null)
                 ShieldedDisplayState.Unreadable -> flow<Dash?> {

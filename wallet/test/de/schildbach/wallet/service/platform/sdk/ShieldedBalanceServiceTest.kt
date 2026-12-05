@@ -42,7 +42,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.take
@@ -6048,7 +6050,8 @@ class ShieldedBalanceServiceTest {
      * B2: after a restart mid-reconcile there is no in-process baseline. Whatever the store
      * reads while the restored reconciliation runs — the reserved input still counted, a
      * zero, the change — is not shown: the display is pending (null, the card's
-     * "Syncing…"). Once the reconciliation settles the reading is published.
+     * "Syncing…"). Once the reconciliation settles the reading is published. Every emission
+     * from the restore until the settlement is recorded: none may be a raw reading.
      */
     @Test
     fun display_aRestoredReconciliation_isPendingUntilItSettles_thenShowsTheBalance() = runBlocking {
@@ -6065,18 +6068,89 @@ class ShieldedBalanceServiceTest {
                     delay(10)
                 }
             }
-            withTimeout(5_000) { service.observeDisplayedShieldedBalance().first { it == null } }
+            val emissions = java.util.Collections.synchronizedList(mutableListOf<Dash?>())
+            val recorder = sweepScope.launch {
+                service.observeDisplayedShieldedBalance().collect { emissions += it }
+            }
+            withTimeout(5_000) { while (emissions.isEmpty()) delay(10) }
 
             source.notesFlow.value = emptyList()
             delay(150)
-            assertNull("a zero is not shown", service.observeDisplayedShieldedBalance().first())
             source.notesFlow.value = listOf(changeNote)
             delay(150)
-            assertNull("nor an unsettled reading", service.observeDisplayedShieldedBalance().first())
             assertFalse(service.shieldedBalanceHeld.value)
+            assertTrue("still reconciling", service.shieldedSpendReconciling.value)
+            val unsettled = synchronized(emissions) { emissions.toList() }
+            assertTrue("no raw pre-spend, zero or unsettled reading: $unsettled", unsettled.all { it == null })
 
             settleWith(service, source, changeNote.value)
             service.awaitDisplayed(creditsToDash(changeNote.value))
+            recorder.cancel()
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * thepastaclaw: the display collector is launched separately from the settlement
+     * collector and the status poller, so its first reading can lag a successful pass that
+     * makes the status READY while the restored reconciliation is still pending. With
+     * nothing published yet the displayed flow must stay pending — never pass the raw
+     * pre-spend reading through, which the More card would show because READY outranks
+     * the reconciling flag.
+     */
+    @Test
+    fun display_aRestoredReconciliation_readyBeforeTheHoldsFirstReading_neverShowsTheRawBalance() = runBlocking {
+        // The service's own note-store subscriptions (the display hold, the persister) park
+        // until released; the test's subscription below does not.
+        val gateServiceReads = java.util.concurrent.atomic.AtomicBoolean(true)
+        val release = CompletableDeferred<Unit>()
+        val source = object : FakeSource(hasSupport = true, boundWalletId = { walletIdHex }) {
+            override fun observeUnspentNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>> =
+                if (gateServiceReads.get()) {
+                    flow {
+                        release.await()
+                        emitAll(notesFlow)
+                    }
+                } else {
+                    notesFlow
+                }
+        }
+        source.notesFlow.value = listOf(inputNote) // the store still counts the spend's input
+        val cfg = config(true)
+        coEvery { cfg.shieldedSpendReconcilePendingSinceMs() } returns 0L
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, cfg, sweepScope)
+            assertTrue(service.ensureShieldedReady())
+            withTimeout(5_000) {
+                while (!service.shieldedSpendReconciling.value || source.passResults.subscriptionCount.value == 0) {
+                    delay(10)
+                }
+            }
+            // One covering pass: READY, but the reconciliation needs two stable passes.
+            source.passResults.emit(passOk(inputNote.value))
+            withTimeout(5_000) {
+                while (service.shieldedSyncStatus.value != ShieldedSyncStatus.READY) delay(10)
+            }
+            assertTrue("still reconciling", service.shieldedSpendReconciling.value)
+
+            gateServiceReads.set(false)
+            val emissions = java.util.Collections.synchronizedList(mutableListOf<Dash?>())
+            val recorder = sweepScope.launch {
+                service.observeDisplayedShieldedBalance().collect { emissions += it }
+            }
+            withTimeout(5_000) { while (emissions.isEmpty()) delay(10) }
+            delay(100)
+            release.complete(Unit) // the hold's first reading arrives: Pending
+            delay(150)
+            assertTrue("still reconciling", service.shieldedSpendReconciling.value)
+            val unsettled = synchronized(emissions) { emissions.toList() }
+            assertTrue("the raw reading never passes through: $unsettled", unsettled.all { it == null })
+
+            settleWith(service, source, inputNote.value)
+            service.awaitDisplayed(creditsToDash(inputNote.value))
+            recorder.cancel()
         } finally {
             sweepScope.cancel()
         }
