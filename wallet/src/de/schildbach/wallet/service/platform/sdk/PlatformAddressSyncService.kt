@@ -23,6 +23,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -54,8 +57,10 @@ internal interface PlatformAddressSyncSource {
     suspend fun stop()
 
     /**
-     * Run one pass on the RUNNING loop now, without stopping or starting it. Called only
-     * while [isRunning] read true. A pass already in flight makes it a no-op SDK-side.
+     * Run one pass now and return when it ends (network-bound, seconds), without stopping or
+     * starting the loop. Called only while [isRunning] read true. Returns at once, running
+     * nothing, when a pass (the loop's or another sync-now) is already in flight. Throws when
+     * no live SDK runtime is up or the native call fails.
      */
     suspend fun syncNow()
 }
@@ -86,20 +91,16 @@ private class DashSdkPlatformAddressSyncSource(
     }
 
     /**
-     * A no-op until the Kotlin SDK exposes `PlatformWalletManager.syncPlatformAddressNow()`.
-     * Rust has it (`PlatformAddressSyncManager::sync_now`, the C FFI
-     * `platform_wallet_manager_platform_address_sync_sync_now` that iOS calls; it runs one pass
-     * on the live loop and never stops it), but the unified JNI does not bind it yet, and
-     * `PlatformWalletManager` offers only start / stop / isRunning / reset. Meanwhile the SDK's
-     * own 15 s loop picks up the change. Wiring the binding is a one-line change here:
-     * `liveManager()?.syncPlatformAddressNow()`.
+     * `PlatformWalletManager.syncPlatformAddressNow()` (platform#6414; JNI →
+     * `platform_wallet_manager_platform_address_sync_sync_now` → Rust
+     * `PlatformAddressSyncManager::sync_now`, the call iOS makes). It blocks for one whole pass
+     * over every loaded wallet on a big-stack native thread, or returns at once when the pass
+     * slot is taken. Per-wallet failures do not throw (they reach `syncEvents`); cancelling the
+     * caller does not interrupt a pass already in native code. Without a live manager this
+     * throws instead of booting the SDK, so the caller reports no pass (fail closed).
      */
     override suspend fun syncNow() {
-        log.debug("Platform address sync-now: not bound in the Kotlin SDK yet; the 15 s loop covers it")
-    }
-
-    private companion object {
-        private val log = LoggerFactory.getLogger(DashSdkPlatformAddressSyncSource::class.java)
+        checkNotNull(liveManager()) { "SDK wallet manager not running" }.syncPlatformAddressNow()
     }
 }
 
@@ -133,11 +134,19 @@ private class DashSdkPlatformAddressSyncSource(
  *
  * After a send or transfer that changes a Platform-address balance,
  * [schedulePlatformResync] asks for a pass at 0, 4 and 12 s (iOS
- * `ShieldedTransferCoordinator.schedulePlatformResync`). [syncNow] never stops
- * or starts the loop. Today it forces nothing: the Kotlin SDK does not bind the
- * SDK's sync-now yet (see `DashSdkPlatformAddressSyncSource.syncNow`), so the
- * 15 s loop picks the change up; once bound, the new balance shows within
- * seconds.
+ * `ShieldedTransferCoordinator.schedulePlatformResync`). [syncNow] runs one
+ * pass through the SDK's sync-now (`PlatformWalletManager.syncPlatformAddressNow`)
+ * and never stops or starts the loop, so the new balance shows within seconds
+ * instead of at the next 15 s tick.
+ *
+ * Sync-now fencing: the SDK's stop is cancel-only for the loop and does not
+ * gate sync-now at all (a request already dispatched runs its whole pass, and
+ * one dispatched after the stop runs too). So [syncNow] runs its pass outside
+ * [mutex] (a pass takes seconds, and must not hold up [stop] or [startIfReady])
+ * but registers it in [syncNowsInFlight] first and re-reads the generation, and
+ * [stop] waits (bounded, [syncNowDrainTimeoutMs]) for the count to reach zero.
+ * A sync-now decided before a stop therefore either sees the stop and runs
+ * nothing, or is waited out by it.
  */
 @Singleton
 class PlatformAddressSyncService internal constructor(
@@ -147,7 +156,9 @@ class PlatformAddressSyncService internal constructor(
     private val scope: CoroutineScope? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     /** The requested passes' offsets from the trigger ([RESYNC_OFFSETS_MS]); ascending. */
-    private val resyncOffsetsMs: List<Long> = RESYNC_OFFSETS_MS
+    private val resyncOffsetsMs: List<Long> = RESYNC_OFFSETS_MS,
+    /** [stop]'s bound on waiting for sync-now passes still in the SDK ([SYNC_NOW_DRAIN_TIMEOUT_MS]). */
+    private val syncNowDrainTimeoutMs: Long = SYNC_NOW_DRAIN_TIMEOUT_MS
 ) {
     @Inject
     constructor(
@@ -163,6 +174,13 @@ class PlatformAddressSyncService internal constructor(
     private val log = LoggerFactory.getLogger(PlatformAddressSyncService::class.java)
     private val mutex = Mutex()
     private val generation = AtomicLong(0)
+
+    /**
+     * [syncNow] calls admitted under [mutex] whose SDK call has not returned yet. Each one
+     * re-reads [generation] after registering here, so once [stop] has bumped the generation
+     * the count can only fall; [stop] waits (bounded) for it to reach zero.
+     */
+    private val syncNowsInFlight = MutableStateFlow(0)
 
     /** Sample before deciding to start; pass it to [startIfReady]. */
     fun stopGeneration(): Long = generation.get()
@@ -209,25 +227,39 @@ class PlatformAddressSyncService internal constructor(
     }
 
     /**
-     * Ask for one pass on the running loop now: iOS `PlatformAddressSyncCoordinator.syncNow()`
-     * through [PlatformAddressSyncSource.syncNow], which never stops or starts the loop (a no-op
-     * until the Kotlin SDK binds the SDK's sync-now). Returns false without asking when a stop
-     * arrived since the call, the wallet is not ready, the loop is not running (unlike iOS this
-     * never starts it: the loop runs only while the blockchain service does, see the class
-     * KDoc), or any of that cannot be read (fail closed). Runs on [ioDispatcher]; never throws
-     * except [CancellationException].
+     * Run one pass now: iOS `PlatformAddressSyncCoordinator.syncNow()` through
+     * [PlatformAddressSyncSource.syncNow], which never stops or starts the loop and returns when
+     * the pass ends (or at once when one is already in flight). Returns false without asking
+     * when a stop arrived since the call, the wallet is not ready, the loop is not running
+     * (unlike iOS this never starts it: the loop runs only while the blockchain service does,
+     * see the class KDoc), no live SDK runtime is up, or any of that cannot be read (fail
+     * closed); false too when the SDK call fails. The checks run under [mutex], the pass outside
+     * it, fenced by [stop] through [syncNowsInFlight] (class KDoc). Runs on [ioDispatcher];
+     * never throws except [CancellationException].
      */
     suspend fun syncNow(): Boolean {
         val expectedStopGeneration = generation.get()
         return try {
             withContext(ioDispatcher) {
-                mutex.withLock {
-                    if (generation.get() != expectedStopGeneration || !source.ready() || !source.isRunning()) {
+                val admitted = mutex.withLock {
+                    val current = generation.get() == expectedStopGeneration &&
+                        source.ready() &&
+                        source.isRunning()
+                    if (current) syncNowsInFlight.update { it + 1 }
+                    current
+                }
+                if (!admitted) return@withContext false
+                try {
+                    // Re-read after registering: a stop that bumped the generation before the
+                    // increment is seen here; one that bumps it later sees the count and waits.
+                    if (generation.get() != expectedStopGeneration) {
                         false
                     } else {
                         source.syncNow()
                         true
                     }
+                } finally {
+                    syncNowsInFlight.update { it - 1 }
                 }
             }
         } catch (e: CancellationException) {
@@ -247,7 +279,7 @@ class PlatformAddressSyncService internal constructor(
      * submitted or may-have-gone-through outcome — never a provably unsent
      * one): [syncNow] at [resyncOffsetsMs] (0, 4, 12 s), spaced because a pass
      * in flight makes a sync-now a no-op and Platform needs a moment to index.
-     * Until the SDK binding exists each [syncNow] is a no-op (see there).
+     * Each step waits for its pass to end before the next delay starts.
      * A newer call cancels and replaces the running schedule; [stop] (engine
      * teardown, and a wallet wipe through `stopSdkEngines`) cancels it, and a
      * schedule outlived by a stop ends at its next step.
@@ -273,7 +305,11 @@ class PlatformAddressSyncService internal constructor(
      * Stop the loop. Best-effort and failure-contained; never throws except
      * [CancellationException]. Waits (bounded) for an in-flight start so the
      * loop it starts is stopped too; past the bound that start stops itself.
-     * Cancels a scheduled resync ([schedulePlatformResync]).
+     * Cancels a scheduled resync ([schedulePlatformResync]), then waits
+     * (bounded, [syncNowDrainTimeoutMs]) for [syncNow] passes still in the SDK:
+     * the SDK's stop does not reach them, and nothing can interrupt a pass in
+     * native code, so waiting is the only fence. Past the bound it logs a
+     * warning and returns; such a pass ends on its own.
      */
     suspend fun stop() {
         generation.incrementAndGet()
@@ -291,10 +327,27 @@ class PlatformAddressSyncService internal constructor(
         } catch (e: Exception) {
             log.warn("Platform address sync stop failed", e)
         }
+        if (syncNowsInFlight.value > 0) {
+            val drained = withTimeoutOrNull(syncNowDrainTimeoutMs) { syncNowsInFlight.first { it == 0 } } != null
+            if (!drained) {
+                log.warn(
+                    "Platform address sync stop: a sync-now pass has not returned after {} ms; it ends on its own",
+                    syncNowDrainTimeoutMs
+                )
+            }
+        }
     }
 
     internal companion object {
         const val STOP_LOCK_TIMEOUT_MS = 10_000L
+
+        /**
+         * [stop]'s wait for sync-now passes still in the SDK. A pass is one wallet's
+         * network-bound address query (seconds); bounded so a wedged one cannot hold the
+         * engine teardown (`BlockchainServiceImpl.onCreate` gives a previous instance's
+         * whole cleanup 15 s, and the mutex wait is short now that no pass holds it).
+         */
+        const val SYNC_NOW_DRAIN_TIMEOUT_MS = 5_000L
 
         /** [schedulePlatformResync]'s requested passes, from the trigger: iOS's 0 / 4 / 12 s. */
         val RESYNC_OFFSETS_MS = listOf(0L, 4_000L, 12_000L)

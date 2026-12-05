@@ -19,6 +19,7 @@ package de.schildbach.wallet.service.platform.sdk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -46,7 +47,10 @@ class PlatformAddressSyncServiceTest {
         var startFailure: Exception? = null
         var stopFailure: Exception? = null
 
-        override suspend fun ready() = ready.invoke()
+        override suspend fun ready(): Boolean {
+            onReady()
+            return ready.invoke()
+        }
         override suspend fun isRunning(): Boolean {
             runningFailure?.let { throw it }
             return running
@@ -57,6 +61,14 @@ class PlatformAddressSyncServiceTest {
         val syncNowAt = mutableListOf<Long>()
         var clock: () -> Long = { 0L }
         var syncNowFailure: Exception? = null
+
+        /** When set, a sync-now pass parks on it (a slow, network-bound pass). */
+        var syncNowGate: CompletableDeferred<Unit>? = null
+        val syncNowEntered = CompletableDeferred<Unit>()
+        var syncNowsReturned = 0
+
+        /** Runs inside [ready] (under the service's mutex), e.g. to land a stop mid-admission. */
+        var onReady: suspend () -> Unit = {}
 
         override suspend fun start() {
             startEntered.complete(Unit)
@@ -73,6 +85,9 @@ class PlatformAddressSyncServiceTest {
         override suspend fun syncNow() {
             syncNowFailure?.let { throw it }
             syncNowAt += clock()
+            syncNowEntered.complete(Unit)
+            syncNowGate?.await()
+            syncNowsReturned++
         }
     }
 
@@ -224,6 +239,89 @@ class PlatformAddressSyncServiceTest {
         source.syncNowFailure = IllegalStateException("native sync-now failed")
         assertFalse(service.syncNow())
         assertEquals(0, source.syncNowAt.size)
+    }
+
+    /** The production source throws without a live manager (it never boots the SDK). */
+    @Test
+    fun syncNow_returnsFalse_whenNoLiveManager() = runBlocking {
+        source.running = true
+        source.syncNowFailure = IllegalStateException("SDK wallet manager not running")
+        val service = PlatformAddressSyncService(source)
+
+        assertFalse(service.syncNow())
+    }
+
+    /** A pass takes seconds; it must not hold the lock that stop() and startIfReady() wait on. */
+    @Test
+    fun syncNow_runsThePassOutsideTheLock_aSlowPassDoesNotBlockStopsLockOrStart() = runBlocking {
+        source.running = true
+        source.syncNowGate = CompletableDeferred()
+        val service = PlatformAddressSyncService(source, stopLockTimeoutMs = 1_000)
+
+        val sync = async(Dispatchers.Default) { service.syncNow() }
+        withTimeout(5_000) { source.syncNowEntered.await() }
+        // The lock is free while the pass runs: a start completes, and stop's native stop runs.
+        assertTrue(withTimeout(500) { service.startIfReady(service.stopGeneration()) })
+        val stop = async(Dispatchers.Default) { service.stop() }
+        withTimeout(500) { while (source.stops == 0) delay(5) }
+        assertEquals(1, source.stops)
+        source.syncNowGate?.complete(Unit)
+        assertTrue(sync.await())
+        stop.await()
+    }
+
+    /** stop() does not return while a sync-now pass it cannot interrupt is still in the SDK. */
+    @Test
+    fun stop_waitsForAnInFlightSyncNowPass() = runBlocking {
+        source.running = true
+        source.syncNowGate = CompletableDeferred()
+        val service = PlatformAddressSyncService(source)
+
+        val sync = async(Dispatchers.Default) { service.syncNow() }
+        withTimeout(5_000) { source.syncNowEntered.await() }
+        val stop = async(Dispatchers.Default) { service.stop() }
+        delay(100)
+        assertFalse("stop must wait out the pass", stop.isCompleted)
+        source.syncNowGate?.complete(Unit)
+        withTimeout(5_000) { stop.await() }
+        assertEquals(1, source.syncNowsReturned)
+        assertTrue(sync.await())
+    }
+
+    /** The drain is bounded: a wedged pass cannot hold the engine teardown. */
+    @Test
+    fun stop_drainIsBounded() = runBlocking {
+        source.running = true
+        source.syncNowGate = CompletableDeferred()
+        val service = PlatformAddressSyncService(source, syncNowDrainTimeoutMs = 50)
+
+        val sync = async(Dispatchers.Default) { service.syncNow() }
+        withTimeout(5_000) { source.syncNowEntered.await() }
+        withTimeout(2_000) { service.stop() }
+        assertEquals(0, source.syncNowsReturned)
+        source.syncNowGate?.complete(Unit)
+        assertTrue(sync.await())
+    }
+
+    /** A sync-now decided before a stop (here: mid-admission) runs no pass once stop() returned. */
+    @Test
+    fun syncNow_aStopDuringAdmission_runsNoPass() = runBlocking {
+        source.running = true
+        val service = PlatformAddressSyncService(source, stopLockTimeoutMs = 50)
+        var stopped = false
+        source.onReady = {
+            if (!stopped) {
+                stopped = true
+                // The lock is held by this admission, so stop() times out on it; it still
+                // bumps the generation before returning.
+                service.stop()
+            }
+        }
+
+        assertFalse(service.syncNow())
+        assertEquals(0, source.syncNowAt.size)
+        // The re-read after registering caught it (the generation check before ready() passed).
+        assertEquals(0, source.syncNowsReturned)
     }
 
     private fun TestScope.resyncService() = PlatformAddressSyncService(

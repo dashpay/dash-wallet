@@ -1071,7 +1071,7 @@ class ExternalSendServiceImpl internal constructor(
     /**
      * A send that may have changed a Platform-address balance was submitted (or may have
      * been): prod wires [PlatformAddressSyncService.schedulePlatformResync] (sync-now requests at
-     * 0 / 4 / 12 s, iOS `schedulePlatformResync`; no-ops until the Kotlin SDK binds sync-now).
+     * 0 / 4 / 12 s, iOS `schedulePlatformResync`, each one SDK pass).
      * No-op default keeps host tests inert.
      */
     private val onPlatformBalanceChanged: () -> Unit = {}
