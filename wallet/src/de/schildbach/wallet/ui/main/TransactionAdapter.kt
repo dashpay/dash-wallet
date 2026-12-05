@@ -34,6 +34,7 @@ import androidx.recyclerview.widget.RecyclerView
 import coil.load
 import coil.transform.RoundedCornersTransformation
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet.service.platform.sdk.isUnknownDateHistoryRow
 import de.schildbach.wallet.ui.transactions.TransactionGroupHeaderViewHolder
 import de.schildbach.wallet.ui.transactions.TransactionRowView
 import de.schildbach.wallet.ui.transactions.TxResourceMapper
@@ -133,7 +134,12 @@ class TransactionViewHolder(
         setSwapStatus(txView)
         setValue(txView.value, txView.hasErrors)
         setFiatValue(txView.value, txView.exchangeRate)
-        setTime(txView.time, resourceMapper.dateTimeFormat)
+        // An undated shielded row's time is only its sort key: show no time.
+        if (isUnknownDateHistoryRow(txView.id, txView.time)) {
+            binding.time.text = ""
+        } else {
+            setTime(txView.time, resourceMapper.dateTimeFormat)
+        }
         setDetails(txView.transactionAmount)
         setComment(txView.comment)
     }
@@ -427,8 +433,12 @@ private fun bindHistoryViewHolder(
             holder.binding.root.setOnClickListener { clickListener.invoke(item, position, false) }
         }
         is TransactionGroupHeaderViewHolder -> {
-            val date = item.localDate ?: return
-            holder.bind(date)
+            if (item.isDateUnknown) {
+                holder.bindDateUnknown()
+            } else {
+                val date = item.localDate ?: return
+                holder.bind(date)
+            }
             holder.binding.root.setOnClickListener { clickListener.invoke(item, position, false) }
         }
     }

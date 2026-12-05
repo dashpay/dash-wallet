@@ -170,7 +170,8 @@ internal fun toShieldedActivityEntry(entity: ShieldedActivityEntity): ShieldedAc
         feeCredits = entity.fee.takeIf { entity.hasFee && it >= 0 },
         status = status,
         counterparty = entity.counterparty.copyOf(),
-        identityId = entity.identityId.copyOf()
+        identityId = entity.identityId.copyOf(),
+        noteCmxs = entity.noteCmxs.copyOf()
     )
 }
 
@@ -1119,6 +1120,14 @@ interface ShieldedSource {
     suspend fun walletShieldLocks(walletId: ByteArray): List<PendingWalletShieldLock>
 
     /**
+     * The locked amount, in duffs, of every shielded-top-up asset lock
+     * (`fundingTypeRaw == 5`) of the wallet, ANY status — [walletShieldLocks]
+     * without the CoinJoin funding classification.
+     */
+    suspend fun walletShieldLockAmountsDuffs(walletId: ByteArray): List<Long> =
+        walletShieldLocks(walletId).map { it.amountDuffs }
+
+    /**
      * The flat shielded fee in credits for a 2-action Shield bundle
      * (consensus-pinned; the asset-lock base cost is NOT included).
      */
@@ -1355,6 +1364,12 @@ internal class DashSdkShieldedSource(
         outPointVout = outPointVout,
         recipientRaw43 = recipientRaw43
     )
+
+    override suspend fun walletShieldLockAmountsDuffs(walletId: ByteArray): List<Long> =
+        database().assetLockDao()
+            .observeByWalletAndFundingType(walletId, ASSET_LOCK_FUNDING_TYPE_SHIELDED_TOPUP)
+            .first()
+            .map { it.amountDuffs }
 
     override suspend fun walletShieldLocks(walletId: ByteArray): List<PendingWalletShieldLock> {
         val db = database()
@@ -3181,6 +3196,35 @@ class ShieldedBalanceServiceImpl internal constructor(
 
     private fun ownOrExternal(own: Boolean) =
         if (own) CounterpartyOwnership.OWN else CounterpartyOwnership.EXTERNAL
+
+    override suspend fun ownShieldLockNoteCredits(walletIdHex: String): List<Long> {
+        val walletId = walletIdFromHex(walletIdHex) ?: return emptyList()
+        val (amountsDuffs, shieldFeeCredits) = try {
+            withContext(Dispatchers.IO) {
+                val amounts = source.walletShieldLockAmountsDuffs(walletId)
+                // The fee is only needed (and only read) when there is a lock to price.
+                amounts to (if (amounts.isEmpty()) 0L else source.estimateShieldFeeCredits())
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            // Unreadable is not "no locks": the caller keeps its rows and retries.
+            throw ShieldedStoreReadException(t)
+        }
+        return shieldLockNoteCredits(amountsDuffs, shieldFeeCredits)
+    }
+
+    override suspend fun notePositionsByCmx(walletIdHex: String): Map<String, Long> {
+        val walletId = walletIdFromHex(walletIdHex) ?: return emptyMap()
+        return try {
+            withContext(Dispatchers.IO) {
+                source.observeAllNotes(walletId).first()
+                    .associate { note -> note.cmx.joinToString("") { "%02x".format(it) } to note.position }
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw ShieldedStoreReadException(t)
+        }
+    }
 
     override suspend fun shieldedReceiveAddress(): String? {
         if (!ensureShieldedReady()) return null

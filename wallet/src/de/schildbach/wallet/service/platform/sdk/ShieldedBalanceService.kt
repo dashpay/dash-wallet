@@ -39,7 +39,11 @@ enum class ShieldedActivityDirection { IN, OUT, INTERNAL }
  * @param id stable row id — the SDK's `entryId` (sha256 of the entry's
  *   visible output commitments) as lowercase hex; usable as a list key.
  * @param direction see [ShieldedActivityDirection].
- * @param timestampMs record time, Unix milliseconds.
+ * @param timestampMs record time, Unix milliseconds; `0` = UNKNOWN. The SDK
+ *   stamps live-recorded entries with the wall clock, but every scan-derived
+ *   entry (a restore, and every third-party receive) carries `created_at_ms: 0`
+ *   — chain data has no per-note time (rs-platform-wallet `activity.rs`,
+ *   `derive_activity_from_scan_data`). Never render it as the epoch.
  * @param memo decoded UTF-8 text memo, or null when the entry carries no
  *   (readable) memo. Never logged by the service.
  */
@@ -76,7 +80,13 @@ data class ShieldedActivityEntry(
      * The identity the kind carries (created / funding / topped-up identity
      * for kinds 6 / 8 / 9), empty otherwise. Never logged.
      */
-    val identityId: ByteArray = ByteArray(0)
+    val identityId: ByteArray = ByteArray(0),
+    /**
+     * The SDK's `noteCmxs`: the concatenated 32-byte commitments of the
+     * entry's wallet-visible outputs (own notes and OVK-recovered sends).
+     * Links an entry to its `shielded_notes` rows (see [minNotePositionOf]).
+     */
+    val noteCmxs: ByteArray = ByteArray(0)
 ) {
     /**
      * Principal amount (fees excluded), [amountCredits] converted from Platform
@@ -144,7 +154,12 @@ object ShieldedActivityKindTag {
     /** Type 20: pool → a new identity (username registration). */
     const val IDENTITY_CREATE = 6
 
-    /** An own spend with only self-change; its fee is not known. */
+    /**
+     * An own spend the SDK could not classify further: live, an own-change-only
+     * spend (amount 0, fee recorded); restored, the scan deriver's residual (no
+     * fee — rs-platform-wallet `activity.rs`). At the pinned SDK it never
+     * carries a counterparty.
+     */
     const val SHIELDED_SPEND = 7
 
     /** Type 21: an identity → the pool. */
@@ -404,6 +419,31 @@ interface ShieldedBalanceService {
      *   never an answer: callers keep what they show and retry.
      */
     suspend fun counterpartyOwnership(walletIdHex: String, entry: ShieldedActivityEntry): CounterpartyOwnership
+
+    /**
+     * The note value, in credits, each of [walletIdHex]'s own Core → Shielded
+     * asset locks (`fundingTypeRaw` 5, any status) put into the pool: the lock's
+     * duffs × 1000 minus the Type 18 pool fee at the network's CURRENT protocol
+     * version (`compute_minimum_shielded_fee(2) + asset_lock_base_cost`,
+     * rs-platform-wallet `fund_from_asset_lock.rs` — the recipient receives
+     * exactly `lock_value − pool_fee`). Evidence for
+     * [ownShieldReceivedDuplicates]; a lock whose value is not above the fee is
+     * left out. Empty when the wallet has no such lock. Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when the lock read or the fee estimate
+     *   fails — transient, never "no locks".
+     */
+    suspend fun ownShieldLockNoteCredits(walletIdHex: String): List<Long> = emptyList()
+
+    /**
+     * The commitment-tree position of every note (spent or not) of
+     * [walletIdHex], keyed by its cmx as lowercase hex — the chain-order
+     * evidence for entries whose date is unknown ([minNotePositionOf]). Reads
+     * off the main thread.
+     *
+     * @throws ShieldedStoreReadException when the note read fails.
+     */
+    suspend fun notePositionsByCmx(walletIdHex: String): Map<String, Long> = emptyMap()
 
     /**
      * Live [ShieldedSyncStatus] for the shielded runtime. Starts at

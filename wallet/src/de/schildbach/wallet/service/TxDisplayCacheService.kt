@@ -46,6 +46,7 @@ import de.schildbach.wallet.transactions.coinjoin.CoinJoinTxWrapperFactory
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.main.HistoryRowView
+import de.schildbach.wallet.ui.main.historyGroupHeaderOf
 import de.schildbach.wallet.ui.transactions.TransactionRowView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -222,13 +223,12 @@ class TxDisplayCacheService @Inject constructor(
                                 ) as HistoryRowView
                             }
                             .insertSeparators { before: HistoryRowView?, after: HistoryRowView? ->
-                                val afterDate = (after as? TransactionRowView)?.let {
-                                    Instant.ofEpochMilli(it.time).atZone(ZoneId.systemDefault()).toLocalDate()
-                                } ?: return@insertSeparators null
-                                val beforeDate = (before as? TransactionRowView)?.let {
-                                    Instant.ofEpochMilli(it.time).atZone(ZoneId.systemDefault()).toLocalDate()
-                                }
-                                if (beforeDate != afterDate) HistoryRowView(null, afterDate) else null
+                                // A dated header per local day, then one trailing "Date unknown"
+                                // header for the undated shielded rows (they sort last).
+                                val afterHeader = (after as? TransactionRowView)?.let { historyGroupHeaderOf(it) }
+                                    ?: return@insertSeparators null
+                                val beforeHeader = (before as? TransactionRowView)?.let { historyGroupHeaderOf(it) }
+                                if (beforeHeader != afterHeader) afterHeader else null
                             }
                     }
                 }
@@ -249,17 +249,16 @@ class TxDisplayCacheService @Inject constructor(
             if (cachedRows.isNotEmpty()) {
                 val contacts = contactsByTxId
                 val historyRows = ArrayList<HistoryRowView>(cachedRows.size + 32)
-                var prevDate: LocalDate? = null
+                var prevHeader: HistoryRowView? = null
                 for (entry in cachedRows) {
                     val txRow = entry.toTransactionRowView(
                         contacts[entry.rowId],
                         iconBitmapForEntryCold(entry)
                     )
-                    val date = Instant.ofEpochMilli(txRow.time)
-                        .atZone(ZoneId.systemDefault()).toLocalDate()
-                    if (date != prevDate) {
-                        historyRows.add(HistoryRowView(null, date))
-                        prevDate = date
+                    val header = historyGroupHeaderOf(txRow)
+                    if (header != prevHeader) {
+                        historyRows.add(header)
+                        prevHeader = header
                     }
                     historyRows.add(txRow)
                 }

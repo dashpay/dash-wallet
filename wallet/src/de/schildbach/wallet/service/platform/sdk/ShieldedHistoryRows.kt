@@ -60,6 +60,26 @@ import org.bitcoinj.script.ScriptPattern
 // ShieldFromIdentity (8) are own by construction — the wallet signed both
 // ends (its own Platform addresses / the identity it creates / its own
 // identity) — and Received (2) / Sent (3) are external by construction.
+//
+// Restored own shields ([ownShieldReceivedDuplicates]): a restored wallet has
+// lost its live ShieldFromAssetLock (1) entries, and the SDK's scan deriver
+// re-records each of those notes as a Received (2) — right next to the L1
+// "Shielded" row of the same asset lock, a double count. Such a Received is
+// dropped when its amount is EXACTLY the note value one of the wallet's own
+// shield locks (funding type 5) credited; each lock accounts for at most one
+// entry, and the live kind-1 entries still on file consume their locks first.
+//
+// ShieldedSpend (7) is re-read by its counterparty ([shieldedSpendTargetOf]):
+// a Platform address → as an Unshield (4), a Core script → as a Withdrawal (5),
+// an identity → an identity funding (6 when own, otherwise a send). It keeps
+// the money rule: no recorded fee, no row. At the pinned SDK every kind-7 entry
+// is counterparty-less (the live own-change spends and the restore deriver's
+// residuals), so they all stay skipped.
+//
+// Unknown dates: entries whose SDK time is 0 (every scan-derived one) carry
+// [unknownDateSortTime] — a negative sentinel ordered by chain position — so
+// Room's `ORDER BY time DESC` puts them in a trailing "Date unknown" group
+// ([isUnknownDateHistoryRow]) without a schema change.
 
 /** Prefix of every shielded-activity row id in `tx_display_cache`. */
 const val SHIELDED_HISTORY_ROW_PREFIX = "shielded:"
@@ -188,17 +208,69 @@ internal fun counterpartyQueryFor(
     coreScriptToAddress: (ByteArray) -> String?
 ): CounterpartyQuery =
     when (entry.kindTag) {
-        ShieldedActivityKindTag.UNSHIELD ->
-            platformAddressHashOf(entry.counterparty)?.let { CounterpartyQuery.PlatformAddressHash(it) }
-                ?: CounterpartyQuery.Undecodable
-        ShieldedActivityKindTag.WITHDRAWAL ->
-            coreScriptToAddress(entry.counterparty)?.let { CounterpartyQuery.CoreAddress(it) }
-                ?: CounterpartyQuery.Undecodable
-        ShieldedActivityKindTag.IDENTITY_TOP_UP ->
-            entry.identityId.takeIf { it.size == IDENTITY_ID_BYTES }?.let { CounterpartyQuery.Identity(it.copyOf()) }
-                ?: CounterpartyQuery.Undecodable
+        ShieldedActivityKindTag.UNSHIELD -> platformAddressQuery(entry)
+        ShieldedActivityKindTag.WITHDRAWAL -> coreAddressQuery(entry, coreScriptToAddress)
+        ShieldedActivityKindTag.IDENTITY_TOP_UP -> identityQuery(entry)
+        ShieldedActivityKindTag.SHIELDED_SPEND -> when (shieldedSpendTargetOf(entry)) {
+            ShieldedSpendTarget.PLATFORM_ADDRESS -> platformAddressQuery(entry)
+            ShieldedSpendTarget.CORE_SCRIPT -> coreAddressQuery(entry, coreScriptToAddress)
+            ShieldedSpendTarget.IDENTITY -> identityQuery(entry)
+            ShieldedSpendTarget.NONE -> CounterpartyQuery.NotNeeded
+        }
         else -> CounterpartyQuery.NotNeeded
     }
+
+private fun platformAddressQuery(entry: ShieldedActivityEntry): CounterpartyQuery =
+    platformAddressHashOf(entry.counterparty)?.let { CounterpartyQuery.PlatformAddressHash(it) }
+        ?: CounterpartyQuery.Undecodable
+
+private fun coreAddressQuery(entry: ShieldedActivityEntry, coreScriptToAddress: (ByteArray) -> String?): CounterpartyQuery =
+    coreScriptToAddress(entry.counterparty)?.let { CounterpartyQuery.CoreAddress(it) }
+        ?: CounterpartyQuery.Undecodable
+
+private fun identityQuery(entry: ShieldedActivityEntry): CounterpartyQuery =
+    entry.identityId.takeIf { it.size == IDENTITY_ID_BYTES }?.let { CounterpartyQuery.Identity(it.copyOf()) }
+        ?: CounterpartyQuery.Undecodable
+
+/** Byte length of a raw Orchard payment address (a shielded recipient, never a Core script). */
+private const val ORCHARD_ADDRESS_BYTES = 43
+
+/** Where a ShieldedSpend (7) sent its value, read from its counterparty's shape ([shieldedSpendTargetOf]). */
+internal enum class ShieldedSpendTarget {
+    /** A serialized Platform address (21 bytes): read as an Unshield (4). */
+    PLATFORM_ADDRESS,
+
+    /** Any other non-Orchard counterparty: a Core output script, read as a Withdrawal (5). */
+    CORE_SCRIPT,
+
+    /** No counterparty but a 32-byte identity id: an identity funding (create / top-up). */
+    IDENTITY,
+
+    /** No usable target (no counterparty, an Orchard address, not outgoing): stays unshown. */
+    NONE
+}
+
+/**
+ * The target of a ShieldedSpend (7) entry, by the shape of its counterparty —
+ * the same order dashwallet-ios uses: a Platform address, then a Core script,
+ * then a 32-byte identity id. Only an OUTGOING (`direction` OUT) entry has a
+ * target; a self-transfer (the restore deriver's unlinked self-pay) and an
+ * Orchard counterparty are [ShieldedSpendTarget.NONE]. Pure. Whether a Core
+ * script decodes is left to the ownership lookup: an undecodable one is
+ * [CounterpartyOwnership.UNKNOWN], which a withdrawal never renders.
+ */
+internal fun shieldedSpendTargetOf(entry: ShieldedActivityEntry): ShieldedSpendTarget {
+    if (entry.kindTag != ShieldedActivityKindTag.SHIELDED_SPEND || entry.direction != ShieldedActivityDirection.OUT) {
+        return ShieldedSpendTarget.NONE
+    }
+    val counterparty = entry.counterparty
+    return when {
+        platformAddressHashOf(counterparty) != null -> ShieldedSpendTarget.PLATFORM_ADDRESS
+        counterparty.isNotEmpty() && counterparty.size != ORCHARD_ADDRESS_BYTES -> ShieldedSpendTarget.CORE_SCRIPT
+        counterparty.isEmpty() && entry.identityId.size == IDENTITY_ID_BYTES -> ShieldedSpendTarget.IDENTITY
+        else -> ShieldedSpendTarget.NONE
+    }
+}
 
 /**
  * How one surfaced kind renders. [outgoing] = it lowers the Home total by principal + fee.
@@ -227,12 +299,40 @@ private val SENT_TO_OTHER = ShieldedKindSpec(
 )
 
 /**
+ * How [entry] renders given its counterparty's [ownership], or null for no
+ * row. A ShieldedSpend (7) renders as the kind its target reads as
+ * ([shieldedSpendTargetOf]): an Unshield, a Withdrawal, or an identity funding
+ * (the upgrade-fee look when the identity is provably OWN — a create and a
+ * top-up cannot be told apart — otherwise a send); with no target it has no
+ * row (an own spend with only self-change).
+ */
+private fun kindSpec(entry: ShieldedActivityEntry, ownership: CounterpartyOwnership): ShieldedKindSpec? =
+    if (entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND) {
+        when (shieldedSpendTargetOf(entry)) {
+            ShieldedSpendTarget.PLATFORM_ADDRESS -> kindSpec(ShieldedActivityKindTag.UNSHIELD, ownership)
+            ShieldedSpendTarget.CORE_SCRIPT -> kindSpec(ShieldedActivityKindTag.WITHDRAWAL, ownership)
+            ShieldedSpendTarget.IDENTITY ->
+                if (ownership.isOwn()) fixedKindSpec(ShieldedActivityKindTag.IDENTITY_CREATE) else SENT_TO_OTHER
+            ShieldedSpendTarget.NONE -> null
+        }
+    } else {
+        kindSpec(entry.kindTag, ownership)
+    }
+
+/**
+ * Whether [entry] renders as a withdrawal — a 5, or a 7 whose target is a
+ * Core script — whose UNKNOWN destination owner means no row.
+ */
+private fun isWithdrawalLike(entry: ShieldedActivityEntry) =
+    entry.kindTag == ShieldedActivityKindTag.WITHDRAWAL ||
+        shieldedSpendTargetOf(entry) == ShieldedSpendTarget.CORE_SCRIPT
+
+/**
  * How [kindTag] renders given its counterparty's [ownership], or null for no
  * row: 1 ShieldFromAssetLock and a 5 Withdrawal already paid on Core (their
  * Core tx is the row — see the de-dup rule above), a 5 Withdrawal of UNKNOWN
- * destination,
- * 7 ShieldedSpend (own spend with only self-change, fee unknown: no honest
- * amount) and any tag this app does not know. An Unshield (4) or identity
+ * destination, 7 ShieldedSpend (handled by the entry-level [kindSpec]) and
+ * any tag this app does not know. An Unshield (4) or identity
  * top-up (9) that is not provably OWN renders as [SENT_TO_OTHER] — its value
  * is the same either way, only the internal-move label would be wrong.
  */
@@ -307,7 +407,14 @@ enum class ShieldedRowSkip {
     OVERFLOW,
 
     /** A withdrawal whose destination's owner is unknown: skipped rather than risk a double count. */
-    OWNERSHIP_UNKNOWN
+    OWNERSHIP_UNKNOWN,
+
+    /**
+     * A Received (2) that is the restore scan's re-record of one of the
+     * wallet's own Core → Shielded shields, whose L1 row already shows it
+     * ([ownShieldReceivedDuplicates]).
+     */
+    OWN_SHIELD_DUPLICATE
 }
 
 /** Result of planning one entry: a row, or the reason there is none. */
@@ -347,16 +454,19 @@ private fun signedTotalDuffs(entry: ShieldedActivityEntry, outgoing: Boolean): S
  * not show a wrong amount), as does an overflowing sum. Pending and Unknown
  * entries render as in flight ("Sending" for a send, otherwise a "Processing"
  * status); Failed entries never reach here (the mapping drops them, so the
- * sync deletes their row on its next pass).
+ * sync deletes their row on its next pass). An entry whose time is unknown
+ * gets the [unknownDateSortTime] sentinel, ordered by [minNotePosition]
+ * ([minNotePositionOf]; null when no own note is linked).
  */
 internal fun planShieldedHistoryRowOrSkip(
     entry: ShieldedActivityEntry,
     ownership: CounterpartyOwnership,
-    resolveString: (Int) -> String
+    resolveString: (Int) -> String,
+    minNotePosition: Long? = null
 ): ShieldedRowPlan {
-    val spec = kindSpec(entry.kindTag, ownership)
+    val spec = kindSpec(entry, ownership)
         ?: return ShieldedRowPlan.Skipped(
-            if (entry.kindTag == ShieldedActivityKindTag.WITHDRAWAL && ownership == CounterpartyOwnership.UNKNOWN) {
+            if (isWithdrawalLike(entry) && ownership == CounterpartyOwnership.UNKNOWN) {
                 ShieldedRowSkip.OWNERSHIP_UNKNOWN
             } else {
                 ShieldedRowSkip.KIND_NOT_SHOWN
@@ -380,7 +490,7 @@ internal fun planShieldedHistoryRowOrSkip(
             statusText = statusText,
             comment = "",
             transactionAmount = 1,
-            time = entry.timestampMs,
+            time = historyRowTime(entry, minNotePosition),
             hasErrors = false,
             service = null,
             swapStatus = null,
@@ -406,17 +516,25 @@ internal data class ShieldedHistoryPlan(
 /**
  * Plan all rows of one activity snapshot (pure). [ownership] is each entry's
  * resolved [CounterpartyOwnership] (an entry it does not answer for is
- * [CounterpartyOwnership.UNKNOWN]). Duplicate keys keep the first entry.
+ * [CounterpartyOwnership.UNKNOWN]). [ownShieldDuplicates] are the row ids
+ * [ownShieldReceivedDuplicates] found; [minNotePosition] each entry's chain
+ * position ([minNotePositionOf]). Duplicate keys keep the first entry.
  */
 internal fun planShieldedHistoryRows(
     entries: List<ShieldedActivityEntry>,
     ownership: (ShieldedActivityEntry) -> CounterpartyOwnership,
-    resolveString: (Int) -> String
+    resolveString: (Int) -> String,
+    ownShieldDuplicates: Set<String> = emptySet(),
+    minNotePosition: (ShieldedActivityEntry) -> Long? = { null }
 ): ShieldedHistoryPlan {
     val rows = LinkedHashMap<String, TxDisplayCacheEntry>()
     val skipped = HashMap<ShieldedRowSkip, Int>()
     for (entry in entries) {
-        when (val plan = planShieldedHistoryRowOrSkip(entry, ownership(entry), resolveString)) {
+        if (shieldedHistoryRowId(entry.accountIndex, entry.id) in ownShieldDuplicates) {
+            skipped.merge(ShieldedRowSkip.OWN_SHIELD_DUPLICATE, 1, Int::plus)
+            continue
+        }
+        when (val plan = planShieldedHistoryRowOrSkip(entry, ownership(entry), resolveString, minNotePosition(entry))) {
             is ShieldedRowPlan.Row -> rows.putIfAbsent(plan.entry.rowId, plan.entry)
             is ShieldedRowPlan.Skipped -> skipped.merge(plan.reason, 1, Int::plus)
         }
@@ -436,6 +554,7 @@ internal fun planShieldedHistoryRows(
  * @param principalDuffs |principal| (fees excluded).
  * @param outgoing true when the entry lowered the Home total ("−" sign).
  * @param feeDuffs the fee, or null when the SDK recorded none.
+ * @param timestampMs the record time, or `<= 0` when unknown (shown as such).
  * @param fromBalanceRes / [toBalanceRes] balance names for the From / To
  *   rows; null where the counterparty is external (another wallet).
  */
@@ -462,7 +581,7 @@ data class PlatformActivityDetail(
  * fail-closed cases) — a sheet is never built from data the row would not show.
  */
 fun platformActivityDetailOf(entry: ShieldedActivityEntry, ownership: CounterpartyOwnership): PlatformActivityDetail? {
-    val spec = kindSpec(entry.kindTag, ownership) ?: return null
+    val spec = kindSpec(entry, ownership) ?: return null
     if (signedTotalDuffs(entry, spec.outgoing) is SignedTotal.Skip) return null
     return PlatformActivityDetail(
         titleRes = spec.detailTitleRes,
@@ -477,3 +596,156 @@ fun platformActivityDetailOf(entry: ShieldedActivityEntry, ownership: Counterpar
         toBalanceRes = spec.toBalanceRes
     )
 }
+
+// ── Restored own shields ──────────────────────────────────────────────
+
+/**
+ * The note value, in credits, each own shield lock of [amountsDuffs] put into
+ * the pool: `lock credits − (shieldFeeCredits + asset_lock_base_cost)`, the
+ * exact `shield_amount = lock_value − pool_fee` rs-platform-wallet's
+ * `fund_from_asset_lock.rs` pays the recipient, where
+ * `pool_fee = compute_minimum_shielded_fee(2) + asset_lock_base_cost` and
+ * [shieldFeeCredits] is the SDK's 2-action `FeeKind.TransferOrShield` estimate
+ * (the same derivation as [shieldPoolFeeDuffs], kept in credits here so it is
+ * exact). A lock that overflows or is not above the fee is left out (it can
+ * have credited no note). Pure.
+ */
+internal fun shieldLockNoteCredits(amountsDuffs: List<Long>, shieldFeeCredits: Long): List<Long> {
+    if (amountsDuffs.isEmpty() || shieldFeeCredits < 0) return emptyList()
+    val poolFee = try {
+        Math.addExact(
+            shieldFeeCredits,
+            Math.multiplyExact(ShieldedBalanceServiceImpl.ASSET_LOCK_BASE_COST_DUFFS, CREDITS_PER_DUFF)
+        )
+    } catch (e: ArithmeticException) {
+        return emptyList()
+    }
+    return amountsDuffs.mapNotNull { duffs ->
+        val credits = try {
+            Math.multiplyExact(duffs, CREDITS_PER_DUFF)
+        } catch (e: ArithmeticException) {
+            return@mapNotNull null
+        }
+        (credits - poolFee).takeIf { duffs > 0 && it > 0 }
+    }
+}
+
+/**
+ * The row ids of the Received (2) entries that are a restored wallet's own
+ * Core → Shielded shields — rendered already by the asset lock's L1 "Shielded"
+ * row — so they get no shielded row. Pure.
+ *
+ * Evidence (the most exact the SDK store holds; see [ownShieldLockNoteCredits]):
+ * a restore loses the live ShieldFromAssetLock (1) entry, and the scan deriver
+ * re-records its note as Received with `amount` = the note's value
+ * (rs-platform-wallet `activity.rs`, `derive_activity_from_scan_data`) — and
+ * that value is exactly [ownShieldNoteCredits] of one of the wallet's own
+ * funding-type-5 locks. Nothing else links the two: the Type 18 note carries
+ * no reference to its lock, and the restored entry has no date or height.
+ *
+ * Matching is by EXACT credit amount, one lock per entry:
+ * 1. each surfaced kind-1 entry (its live record is still on file, so no
+ *    duplicate Received exists for it) consumes a lock of its own amount;
+ * 2. each Received, in row-id order, consumes a remaining lock of its exact
+ *    amount and is reported.
+ *
+ * A Received of any other amount is never matched. Residual risk: a genuine
+ * third-party receive of EXACTLY a remaining lock's note value, while that
+ * lock's own Received is absent (a scan batch merged it with another note, or
+ * the lock shielded to ANOTHER wallet — funding type 5 cannot tell), is hidden.
+ * A fee-constant change between the shield and now makes the lock match
+ * nothing: the duplicate then shows (a double count, never a hidden receive).
+ */
+internal fun ownShieldReceivedDuplicates(
+    entries: List<ShieldedActivityEntry>,
+    ownShieldNoteCredits: List<Long>
+): Set<String> {
+    if (ownShieldNoteCredits.isEmpty()) return emptySet()
+    val remaining = HashMap<Long, Int>()
+    ownShieldNoteCredits.forEach { remaining.merge(it, 1, Int::plus) }
+    fun consume(amount: Long): Boolean {
+        val left = remaining[amount] ?: return false
+        if (left <= 1) remaining.remove(amount) else remaining[amount] = left - 1
+        return true
+    }
+    entries.filter { it.kindTag == ShieldedActivityKindTag.SHIELD_FROM_ASSET_LOCK }
+        .forEach { consume(it.amountCredits) }
+    val duplicates = LinkedHashSet<String>()
+    entries.filter { it.kindTag == ShieldedActivityKindTag.RECEIVED }
+        .map { shieldedHistoryRowId(it.accountIndex, it.id) to it.amountCredits }
+        .distinctBy { it.first }
+        .sortedBy { it.first }
+        .forEach { (rowId, amount) -> if (consume(amount)) duplicates += rowId }
+    return duplicates
+}
+
+// ── Unknown dates ─────────────────────────────────────────────────────
+
+/** Byte length of one note commitment in [ShieldedActivityEntry.noteCmxs]. */
+private const val NOTE_CMX_BYTES = 32
+
+/**
+ * The smallest commitment-tree position among [entry]'s own notes — the SDK's
+ * `min_note_position` chain-order key for undatable restored entries
+ * (rs-platform-wallet `activity.rs`: tree positions are append-only chain
+ * order), rebuilt app-side because the Kotlin SDK does not persist it: the
+ * entry's [ShieldedActivityEntry.noteCmxs] joined to [positionsByCmx]
+ * ([ShieldedBalanceService.notePositionsByCmx]). Null when no cmx is an own
+ * note (an outgoing-only send) or the cmx list is malformed. Pure.
+ */
+internal fun minNotePositionOf(entry: ShieldedActivityEntry, positionsByCmx: Map<String, Long>): Long? {
+    val cmxs = entry.noteCmxs
+    if (cmxs.isEmpty() || cmxs.size % NOTE_CMX_BYTES != 0 || positionsByCmx.isEmpty()) return null
+    return (0 until cmxs.size / NOTE_CMX_BYTES)
+        .mapNotNull { i ->
+            val hex = buildString(NOTE_CMX_BYTES * 2) {
+                for (b in i * NOTE_CMX_BYTES until (i + 1) * NOTE_CMX_BYTES) append("%02x".format(cmxs[b]))
+            }
+            positionsByCmx[hex]
+        }
+        .filter { it >= 0 }
+        .minOrNull()
+}
+
+/** Base of the [unknownDateSortTime] band: far below any real time (all values stay negative). */
+private const val UNKNOWN_DATE_TIME_BASE = -(1L shl 62)
+
+/** Positioned entries sort above (newer than) every unpositioned one. */
+private const val UNKNOWN_DATE_POSITIONED_OFFSET = 1L shl 48
+
+/** Upper bound (exclusive) of a usable tree position (Orchard's tree holds 2^32 leaves). */
+private const val MAX_SORTABLE_NOTE_POSITION = 1L shl 39
+
+/**
+ * The `tx_display_cache.time` of a shielded row whose real time is unknown: a
+ * NEGATIVE sentinel, so `ORDER BY time DESC` puts every such row after every
+ * dated (L1 or shielded) row, in a stable order among themselves — the newest
+ * chain position first, then the rows with no known position by entry id.
+ * The account index breaks ties (an intra-wallet transfer's two entries share
+ * one entry id and its notes). Never a date: [isUnknownDateHistoryRow].
+ * Pure.
+ */
+internal fun unknownDateSortTime(entry: ShieldedActivityEntry, minNotePosition: Long?): Long {
+    val account = (entry.accountIndex and 0xff).toLong()
+    val position = minNotePosition?.takeIf { it in 0 until MAX_SORTABLE_NOTE_POSITION }
+    val key = if (position != null) {
+        UNKNOWN_DATE_POSITIONED_OFFSET + (position shl 8)
+    } else {
+        // The entry id's first 32 bits: stable across passes and devices.
+        val prefix = entry.id.take(8).toLongOrNull(16) ?: 0L
+        prefix shl 8
+    }
+    return UNKNOWN_DATE_TIME_BASE + key + account
+}
+
+/** The row time of [entry]: its record time, or [unknownDateSortTime] when that is unknown. */
+private fun historyRowTime(entry: ShieldedActivityEntry, minNotePosition: Long?): Long =
+    if (entry.timestampMs > 0) entry.timestampMs else unknownDateSortTime(entry, minNotePosition)
+
+/**
+ * Whether a Home history row's date is unknown: a shielded-activity row whose
+ * time is not a real one ([unknownDateSortTime], or 0 as written before it).
+ * L1 rows are never date-unknown, whatever their time.
+ */
+fun isUnknownDateHistoryRow(rowId: String, time: Long): Boolean =
+    time <= 0 && isShieldedActivityRowId(rowId)
