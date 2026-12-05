@@ -86,7 +86,12 @@ data class TxDisplayCacheEntry(
      *  Persisted so that the reconstructed [DashPayProfile] in [toTransactionRowView] carries the
      *  correct userId instead of accidentally re-using [rowId] (which is a transaction hex). */
     val contactUserId: String?,
-    /** Bitmask used for SQL-side filtering. See [FLAG_SENT], [FLAG_RECEIVED], [FLAG_GIFT_CARD]. */
+    /**
+     * Bitmask used for SQL-side filtering: the Home filter categories the row belongs to
+     * ([FLAG_SENT], [FLAG_RECEIVED], [FLAG_REWARDS], [FLAG_MASTERNODE], [FLAG_GIFT_CARD],
+     * [FLAG_SHIELDED_SENT], [FLAG_SHIELDED_RECEIVED]) plus [FLAG_COINJOIN]. A row with no
+     * category bit shows only when every offered category is selected.
+     */
     val filterFlags: Int = 0,
     /** Hex id of the merchant/service icon bitmap in the `icon_bitmaps` table, or null if none.
      *  The bitmap itself is not cached here — it is re-loaded at display time from the
@@ -138,6 +143,39 @@ data class TxDisplayCacheEntry(
         const val FLAG_RECEIVED  = 2
         const val FLAG_GIFT_CARD = 4
         const val FLAG_COINJOIN = 8
+
+        /** A coinbase payout (mining or masternode reward): never [FLAG_RECEIVED] too. Schema 25. */
+        const val FLAG_REWARDS = 16
+
+        /** A masternode special tx (ProRegTx, ProUpServTx, ProUpRegTx, ProUpRevTx), and nothing else. Schema 25. */
+        const val FLAG_MASTERNODE = 32
+
+        /**
+         * Value leaving the shielded pool, or a Core asset lock paying into Shielded
+         * (dashwallet-ios `TransactionFilterCategory.shieldedSent`). Schema 25.
+         */
+        const val FLAG_SHIELDED_SENT = 64
+
+        /**
+         * Value arriving in the shielded pool, or this wallet's own withdrawal from Shielded
+         * paid out on Core (dashwallet-ios `.shieldedReceived`; never [FLAG_RECEIVED] too). Schema 25.
+         */
+        const val FLAG_SHIELDED_RECEIVED = 128
+
+        /**
+         * The category bits whose meaning is "what kind of movement this is": every flag
+         * except [FLAG_GIFT_CARD] and [FLAG_COINJOIN], which decorate a row independently.
+         * [withExclusiveCategories] replaces exactly these.
+         */
+        const val MOVEMENT_CATEGORY_FLAGS = FLAG_SENT or FLAG_RECEIVED or FLAG_REWARDS or FLAG_MASTERNODE or
+            FLAG_SHIELDED_SENT or FLAG_SHIELDED_RECEIVED
+
+        /**
+         * [flags] with its movement categories ([MOVEMENT_CATEGORY_FLAGS]) replaced by
+         * [categories]; the gift-card and CoinJoin bits are kept. Pure.
+         */
+        fun withExclusiveCategories(flags: Int, categories: Int): Int =
+            (flags and MOVEMENT_CATEGORY_FLAGS.inv()) or (categories and MOVEMENT_CATEGORY_FLAGS)
 
         // ── Background type constants ────────────────────────────────────────────────
         const val BG_RECEIVED = 0

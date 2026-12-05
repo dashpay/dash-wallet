@@ -429,6 +429,17 @@
     <string name="sent_transactions">Sent</string>
     <!-- History screen's Filter button label while a non-"All" direction is active, e.g. "Filter: Sent". -->
     <string name="filter_button_label">Filter: %1$s</string>
+    <!-- History screen's Filter button label while several (not all) filter categories are checked, e.g. "Filter (3)". -->
+    <string name="filter_button_label_count">Filter (%1$d)</string>
+    <!-- Home transaction filter categories (multi-select sheet). -->
+    <string name="transaction_filter_rewards">Rewards</string>
+    <string name="transaction_filter_masternode">Masternode</string>
+    <string name="transaction_filter_shielded_sent">Shielded sent</string>
+    <string name="transaction_filter_shielded_received">Shielded received</string>
+    <!-- Button on a filter row that checks only that category. -->
+    <string name="transaction_filter_only">Only</string>
+    <!-- Accessibility label of a filter row's "Only" button, e.g. "Show only Sent". -->
+    <string name="transaction_filter_only_description">Show only %1$s</string>
     <string name="services_portal_subtitle_error" translatable="false">Keys are missing for these services. See CONFIGURATION FOR UPHOLD AND COINBASE in README.md for more information.</string>
     <string name="serious_error_title">Serious Error</string>
     <string name="serious_error_unknown">Please contact support.</string>

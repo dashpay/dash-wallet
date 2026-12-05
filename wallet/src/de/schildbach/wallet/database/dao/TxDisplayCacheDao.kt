@@ -35,12 +35,34 @@ interface TxDisplayCacheDao {
     }
 
     /**
-     * Room-native PagingSource filtered by [filterFlag].
-     * Pass [filterFlag] = 0 for ALL (no WHERE filtering).
-     * Pass [TxDisplayCacheEntry.FLAG_SENT], [FLAG_RECEIVED], or [FLAG_GIFT_CARD] for filtered views.
+     * Room-native PagingSource of the Home history, filtered by the category [mask]
+     * ([de.schildbach.wallet.transactions.TxFilterUiState.queryMask]): a row shows when its
+     * [TxDisplayCacheEntry.filterFlags] share a bit with [mask]. [mask] = 0 is the "every
+     * offered category selected" fast path: no filtering, so the rows that fit no category
+     * (internal transfers, CoinJoin groups) show too.
      */
-    @Query("SELECT * FROM tx_display_cache WHERE (:filterFlag = 0 OR (filterFlags & :filterFlag) != 0) ORDER BY time DESC")
-    fun pagingSource(filterFlag: Int): PagingSource<Int, TxDisplayCacheEntry>
+    @Query("SELECT * FROM tx_display_cache WHERE (:mask = 0 OR (filterFlags & :mask) != 0) ORDER BY time DESC")
+    fun pagingSource(mask: Int): PagingSource<Int, TxDisplayCacheEntry>
+
+    /**
+     * Whether any row, L1 or shielded, carries [flag] — the filter sheet's gate for the
+     * Rewards ([TxDisplayCacheEntry.FLAG_REWARDS]) and Masternode
+     * ([TxDisplayCacheEntry.FLAG_MASTERNODE]) rows. An EXISTS probe: at most one row is
+     * looked at. Re-emits on every table change; Room runs the query off the main thread.
+     */
+    @Query("SELECT EXISTS(SELECT 1 FROM tx_display_cache WHERE (filterFlags & :flag) != 0)")
+    fun observeAnyRowWithFlag(flag: Int): Flow<Boolean>
+
+    /**
+     * Set the row [rowId]'s filter flags to [newFlags], only while they are still
+     * [expectedFlags]: a flags-only compare-and-set, so a writer that re-authored the row
+     * since it was read is never undone. Returns the number of rows updated (0 when the
+     * row is gone or changed meanwhile).
+     */
+    @Query(
+        "UPDATE tx_display_cache SET filterFlags = :newFlags WHERE rowId = :rowId AND filterFlags = :expectedFlags"
+    )
+    suspend fun updateFilterFlagsIfUnchanged(rowId: String, expectedFlags: Int, newFlags: Int): Int
 
     /**
      * Number of L1 ([TxDisplayCacheEntry.SOURCE_L1]) rows. Shielded rows are excluded:
