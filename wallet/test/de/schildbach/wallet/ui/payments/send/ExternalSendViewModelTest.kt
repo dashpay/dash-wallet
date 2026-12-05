@@ -664,8 +664,8 @@ class ExternalSendViewModelTest {
     /**
      * thepastaclaw (#1724): the money-path readiness rule is re-checked after authentication. A
      * shielded spend that begins reconciling while the PIN is up makes the shielded balance
-     * unknown (null); the captured request is then not sent and the sheet stays. Once the
-     * balance is known again the same captured request sends.
+     * unknown (null); the captured request is then not sent and the sheet closes back to the
+     * amount step. Once the balance is known again, re-opening the sheet sends once.
      */
     @Test
     fun submit_isRefusedWhileTheSourceBalanceBecameUnknown_andSendsOnceItIsKnownAgain() {
@@ -682,11 +682,16 @@ class ExternalSendViewModelTest {
         shielded.value = null
         assertFalse(viewModel.submit(captured))
         assertTrue(service.sends.isEmpty())
-        assertEquals(captured, viewModel.uiState.value.confirm?.request)
+        assertNull("the refused sheet closes", viewModel.uiState.value.confirm)
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+        assertFalse("no sheet: a stale captured request is refused", viewModel.submit(captured))
+        assertTrue(service.sends.isEmpty())
 
         shielded.value = twoDash
-        assertTrue(viewModel.submit(captured))
-        assertEquals(listOf(captured), service.sends)
+        viewModel.onAmountContinue()
+        val reopened = requireNotNull(viewModel.confirmedRequest())
+        assertTrue(viewModel.submit(reopened))
+        assertEquals(listOf(reopened), service.sends)
         assertNull(viewModel.uiState.value.confirm)
     }
 

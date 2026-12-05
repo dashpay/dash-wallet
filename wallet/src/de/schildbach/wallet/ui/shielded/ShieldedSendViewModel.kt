@@ -235,9 +235,19 @@ class ShieldedSendViewModel @Inject constructor(
         _uiState.value = _uiState.value.copy(showConfirm = false)
     }
 
-    /** Same SdkWriteResult mapping as the internal transfer — see [ShieldedTransferViewModel.onConfirm]. */
+    /**
+     * Same SdkWriteResult mapping as the internal transfer — see [ShieldedTransferViewModel.onConfirm].
+     *
+     * A Confirm while the shielded balance is unknown ([ShieldedSendUIState.sendableBalance] null:
+     * not READY, or a spend reconciling) submits nothing and closes the sheet, returning the user
+     * to the editor where Continue is disabled — not a Confirm that silently does nothing.
+     */
     fun onConfirm() {
         val state = _uiState.value
+        if (state.showConfirm && state.sendableBalance == null) {
+            _uiState.value = state.copy(showConfirm = false)
+            return
+        }
         if (!state.canContinue || !state.showConfirm) return
         val address = state.address.trim()
         val amount = state.amount

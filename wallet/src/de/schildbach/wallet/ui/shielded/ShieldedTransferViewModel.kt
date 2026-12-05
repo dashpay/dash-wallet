@@ -480,7 +480,7 @@ data class ShieldedTransferUIState(
      * which then can count a spend's reserved inputs) and becomes continuable again once it
      * settles. Gates both [canContinue] and [ShieldedTransferViewModel.onConfirm]: a confirm
      * sheet opened while sendable keeps its captured amount (no live amount re-validation), but
-     * it is not submitted while this is false — Confirm does nothing until it is true again.
+     * it is not submitted while this is false — Confirm closes the sheet instead.
      */
     val sourceBalanceSendable: Boolean
         get() = direction != ShieldedTransferDirection.FromShielded ||
@@ -911,10 +911,15 @@ class ShieldedTransferViewModel @Inject constructor(
      * (Shielded → Dash Wallet only while the shielded balance is READY and no spend reconciles).
      * It says nothing about the amount, only whether the shielded inputs are known at all, so a
      * sheet opened before a reconciliation started cannot submit against inputs it treats as unknown.
+     * That refusal closes the sheet, so the user lands back on the editor instead of re-authenticating
+     * against a Confirm that does nothing.
      */
     fun onConfirm(confirmedAmount: Dash) {
         val state = _uiState.value
-        if (!state.canSubmit || !state.sourceBalanceSendable || !state.showConfirm || !confirmedAmount.isPositive) {
+        if (!state.canSubmit || !state.showConfirm || !confirmedAmount.isPositive) return
+        if (!state.sourceBalanceSendable) {
+            // Back to the editor (Continue disabled, balance Syncing), not a Confirm that does nothing.
+            _uiState.value = state.copy(showConfirm = false)
             return
         }
         _uiState.value = state.copy(showConfirm = false)

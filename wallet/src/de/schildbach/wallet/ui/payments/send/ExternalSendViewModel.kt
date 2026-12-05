@@ -797,12 +797,17 @@ class ExternalSendViewModel internal constructor(
      * sheet (the sheet was dismissed or replaced while authenticating), and while the source
      * balance is unknown — e.g. a shielded spend began reconciling during authentication
      * (`sendableShieldedBalance`). Only that readiness is re-checked, not the live amount: the
-     * captured [request] is what the user authorized. A refusal leaves the sheet up.
+     * captured [request] is what the user authorized. That refusal closes the sheet (as
+     * [onDismissConfirm]), so the user lands back on the amount step instead of re-authenticating
+     * against a Confirm that does nothing.
      */
     fun submit(request: ExternalSendRequest): Boolean {
         val state = _uiState.value
         if (state.confirm?.request != request) return false
-        if (state.balance == null) return false
+        if (state.balance == null) {
+            onDismissConfirm()
+            return false
+        }
         if (!executor.submit(request)) return false
         _uiState.update { it.copy(confirm = null) }
         return true

@@ -598,8 +598,14 @@ class ShieldedTransferViewModelTest {
             vm.onConfirm(captured)
             coVerify(exactly = 0) { shieldedService.withdrawToCore(any(), any()) }
             assertEquals(ShieldedSubmitState.Idle, vm.uiState.value.submitState)
+            assertFalse("the refused sheet closes back to the editor", vm.uiState.value.showConfirm)
+            assertTrue("the Max selection itself is kept", vm.uiState.value.maxSelected)
+            vm.onConfirm(captured) // a stale second Confirm with no sheet does nothing
+            coVerify(exactly = 0) { shieldedService.withdrawToCore(any(), any()) }
 
             spendReconciling.value = false
+            vm.onContinue()
+            assertTrue(vm.uiState.value.showConfirm)
             vm.onConfirm(captured)
             coVerify(exactly = 1) { shieldedService.withdrawToCore(UNSHIELD_DESTINATION_BASE58, Dash.parse("15.5")) }
             assertEquals(ShieldedSubmitState.Success, vm.uiState.value.submitState)
@@ -617,8 +623,10 @@ class ShieldedTransferViewModelTest {
         spendReconciling.value = true
         vm.onConfirm(captured)
         coVerify(exactly = 0) { shieldedService.withdrawToCore(any(), any()) }
+        assertFalse(vm.uiState.value.showConfirm)
 
         spendReconciling.value = false
+        vm.onContinue()
         vm.onConfirm(captured)
         coVerify(exactly = 1) { shieldedService.withdrawToCore(UNSHIELD_DESTINATION_BASE58, Dash.parse("1")) }
     }

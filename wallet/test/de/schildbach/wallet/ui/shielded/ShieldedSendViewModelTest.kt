@@ -126,16 +126,23 @@ class ShieldedSendViewModelTest {
         vm.onContinue()
         assertTrue(vm.uiState.value.showConfirm)
 
-        // A reconciliation starts with the confirm sheet up: the stale Max must not be submitted.
+        // A reconciliation starts with the confirm sheet up: the stale Max must not be submitted,
+        // and the sheet closes back to the editor (Continue disabled there).
         reconciling.value = true
         assertEquals(balance, vm.uiState.value.amount)
         assertFalse(vm.uiState.value.canContinue)
         vm.onConfirm()
         coVerify(exactly = 0) { shieldedService.transferShielded(any(), any(), any()) }
+        assertFalse(vm.uiState.value.showConfirm)
+        assertEquals(ShieldedSubmitState.Idle, vm.uiState.value.submitState)
+        vm.onContinue()
+        assertFalse(vm.uiState.value.showConfirm)
 
-        // Settled again: the same flow submits.
+        // Settled again: re-opening the sheet submits, once.
         reconciling.value = false
         assertTrue(vm.uiState.value.canContinue)
+        vm.onContinue()
+        assertTrue(vm.uiState.value.showConfirm)
         vm.onConfirm()
         coVerify(exactly = 1) { shieldedService.transferShielded(address, balance, null) }
     }
