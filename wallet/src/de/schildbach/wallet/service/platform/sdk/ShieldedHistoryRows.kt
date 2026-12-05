@@ -885,13 +885,29 @@ internal fun planShieldedHistoryRowOrSkip(
             contactDisplayName = null,
             contactAvatarUrl = null,
             contactUserId = null,
-            filterFlags = if (spec.outgoing) TxDisplayCacheEntry.FLAG_SENT else TxDisplayCacheEntry.FLAG_RECEIVED,
+            filterFlags = shieldedRowFilterFlags(entry.direction, spec.outgoing),
             customIconId = null,
             source = TxDisplayCacheEntry.SOURCE_SHIELDED,
             routeLabel = routeLabelOf(spec, entry, shownAddress, resolveString),
             signless = spec.signless
         )
     )
+}
+
+/**
+ * The Home filter categories of a shielded-activity row (dashwallet-ios
+ * `passesShieldedFilter`): only the shielded ones, never plain Sent/Received, which mean
+ * Core movements. A self-transfer inside the pool ([ShieldedActivityDirection.INTERNAL])
+ * is both; otherwise the side the row's sign shows: [outgoing] (the pool balance went
+ * down) is Shielded sent, anything else Shielded received. A move between the pool and
+ * another own balance therefore takes the pool's side (a Platform → Shielded shield is
+ * Shielded received, an own unshield Shielded sent), as on iOS. Pure.
+ */
+internal fun shieldedRowFilterFlags(direction: ShieldedActivityDirection, outgoing: Boolean): Int = when {
+    direction == ShieldedActivityDirection.INTERNAL ->
+        TxDisplayCacheEntry.FLAG_SHIELDED_SENT or TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED
+    outgoing -> TxDisplayCacheEntry.FLAG_SHIELDED_SENT
+    else -> TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED
 }
 
 /** Every row planned from one activity snapshot, plus value-free skip counts for the log. */
