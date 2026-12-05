@@ -328,7 +328,7 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
         val invite: InvitationLinkData? = intent?.getParcelableExtra(EXTRA_INVITE)
         lifecycleScope.launch {
             invite?.let {
-                log.info("saving invite for later: ${invite?.link}")
+                log.info("saving invite for later: {}", invite)
                 inviteHandlerViewModel.receiveInvite(it, true)
             }
         }
@@ -412,7 +412,7 @@ class OnboardingActivity : RestoreFromFileActivity(), WalletLoadAware {
             log.info("handling invite: already processing invite")
             InviteHandler(this, viewModel.analytics).showInviteWhileOnboardingInProgressDialog()
         } else if (invite != null) {
-            log.info("saving invite for later: ${invite.link}")
+            log.info("saving invite for later: {}", invite)
             lifecycleScope.launch {
                 inviteHandlerViewModel.receiveInvite(invite, true)
             }
