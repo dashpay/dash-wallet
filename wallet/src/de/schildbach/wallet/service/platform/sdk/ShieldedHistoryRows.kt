@@ -42,8 +42,9 @@ import org.bitcoinj.script.ScriptPattern
 //   so its L1 row always exists first — always skipped.
 // - Withdrawal (5, pool → Core) to one of the wallet's OWN Core addresses:
 //   the Core AssetUnlock payout can wait minutes in Platform's withdrawal
-//   queue. Until the SDK holds the wallet's output paying that address
-//   ([CounterpartyOwnership.OWN_PAID_ON_CORE]) the entry renders here as an
+//   queue. Until the SDK holds a wallet receipt on that address that pays THIS
+//   withdrawal ([withdrawalsPaidOnCore]: amount and time, one receipt per
+//   withdrawal; [CounterpartyOwnership.OWN_PAID_ON_CORE]) the entry renders here as an
 //   own "Unshielded" move; once it does, the L1 "Unshielded" row takes over
 //   and this row is dropped on the next re-plan (the sync re-plans on L1
 //   display writes too, so the overlap is at most one debounce window).
@@ -131,8 +132,9 @@ enum class CounterpartyOwnership {
     OWN,
 
     /**
-     * Withdrawals only: an OWN Core address, and the SDK already holds the
-     * wallet's output paying it — the L1 row renders the operation.
+     * Withdrawals only: an OWN Core address, and the SDK holds a wallet receipt on
+     * it that pays THIS withdrawal ([withdrawalsPaidOnCore]) — the L1 row renders
+     * the operation.
      */
     OWN_PAID_ON_CORE,
     EXTERNAL,
@@ -144,6 +146,108 @@ enum class CounterpartyOwnership {
  * condition, never an answer. Carries no values (the cause may; log its class only).
  */
 class ShieldedStoreReadException(cause: Throwable) : Exception("shielded store read failed", cause)
+
+/**
+ * One wallet Core transaction RECEIVING on an own withdrawal's destination address: the
+ * total it pays that address and its time (0 = unknown). Amount data: never logged.
+ */
+data class CoreReceiptCandidate(val amountDuffs: Long, val timestampMs: Long) {
+    override fun toString() = "CoreReceiptCandidate(…)"
+}
+
+/**
+ * An own withdrawal (not failed) awaiting its Core payout to one address: [key] names the
+ * entry, [timestampMs] is its time (0 = unknown) and [expectedAmountsDuffs] the payout
+ * amounts it can have (empty when its principal is unknown). Amount data: never logged.
+ */
+internal data class AwaitingCoreReceipt(
+    val key: String,
+    val timestampMs: Long,
+    val expectedAmountsDuffs: Set<Long>
+) {
+    override fun toString() = "AwaitingCoreReceipt(…)"
+}
+
+/** The receipt window around a withdrawal's time: one hour before to a day after (dashwallet-ios). */
+private const val CORE_RECEIPT_WINDOW_BEFORE_MS = 3_600_000L
+private const val CORE_RECEIPT_WINDOW_AFTER_MS = 86_400_000L
+
+private fun isWithinCoreReceiptWindow(receiptMs: Long, activityMs: Long): Boolean {
+    if (receiptMs <= 0 || activityMs <= 0) return false
+    val delta = receiptMs - activityMs
+    return delta >= -CORE_RECEIPT_WINDOW_BEFORE_MS && delta <= CORE_RECEIPT_WINDOW_AFTER_MS
+}
+
+/**
+ * The payout amounts (duffs) an own withdrawal of [principalCredits] can have: the principal
+ * itself, or the principal less the asset unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]),
+ * which Platform carves out of the withdrawn amount. Empty when the principal is unknown (0).
+ */
+internal fun expectedWithdrawalPayoutsDuffs(principalCredits: Long): Set<Long> {
+    if (principalCredits <= 0) return emptySet()
+    val gross = principalCredits / CREDITS_PER_DUFF
+    return setOfNotNull(gross, (gross - WITHDRAWAL_CORE_FEE_DUFFS).takeIf { it > 0 })
+}
+
+/**
+ * dashwallet-ios `CoreWithdrawalReceiptMatchPolicy.selectedIndex`: which of [candidates]
+ * (receipts on the withdrawal's address) pays the withdrawal, or null when none can be
+ * picked without guessing. A single candidate is taken as is (the destination is a fresh
+ * receive address; restored times and reconstructed amounts may be off). With several: the
+ * one candidate of an expected amount inside the window, else the one candidate of an
+ * expected amount, else the one candidate inside the window. An unknown time is never
+ * inside the window. With [strict], only the amount rules apply. Pure.
+ */
+internal fun selectCoreReceiptIndex(
+    expectedAmountsDuffs: Set<Long>,
+    activityTimeMs: Long,
+    candidates: List<CoreReceiptCandidate>,
+    strict: Boolean = false
+): Int? {
+    if (candidates.isEmpty()) return null
+    if (candidates.size == 1 && !strict) return 0
+    val inWindow = candidates.indices.filter { isWithinCoreReceiptWindow(candidates[it].timestampMs, activityTimeMs) }
+    if (expectedAmountsDuffs.isNotEmpty()) {
+        inWindow.filter { candidates[it].amountDuffs in expectedAmountsDuffs }.singleOrNull()?.let { return it }
+        candidates.indices.filter { candidates[it].amountDuffs in expectedAmountsDuffs }.singleOrNull()
+            ?.let { return it }
+    }
+    if (strict) return null
+    return inWindow.singleOrNull()
+}
+
+/**
+ * Which of [withdrawals] (every own, non-failed withdrawal to ONE address) are paid by
+ * [receipts] (the wallet's receipts on that address), each receipt paying at most one
+ * withdrawal: two withdrawals to one address are never both hidden by one payout. Earliest
+ * withdrawal first (Platform's queue order; unknown times last); a first pass assigns only by
+ * amount ([selectCoreReceiptIndex] `strict`), a second applies the full policy to what is
+ * left. Returns the paid [AwaitingCoreReceipt.key]s. Pure.
+ */
+internal fun withdrawalsPaidOnCore(
+    withdrawals: List<AwaitingCoreReceipt>,
+    receipts: List<CoreReceiptCandidate>
+): Set<String> {
+    val order = withdrawals.sortedWith(
+        compareBy<AwaitingCoreReceipt> { it.timestampMs <= 0 }.thenBy { it.timestampMs }.thenBy { it.key }
+    )
+    val remaining = receipts.toMutableList()
+    val paid = LinkedHashSet<String>()
+    for (strict in listOf(true, false)) {
+        for (withdrawal in order) {
+            if (withdrawal.key in paid || remaining.isEmpty()) continue
+            val index = selectCoreReceiptIndex(
+                withdrawal.expectedAmountsDuffs,
+                withdrawal.timestampMs,
+                remaining,
+                strict
+            ) ?: continue
+            remaining.removeAt(index)
+            paid.add(withdrawal.key)
+        }
+    }
+    return paid
+}
 
 /** What has to be looked up to resolve one entry's [CounterpartyOwnership]. */
 sealed class CounterpartyQuery {

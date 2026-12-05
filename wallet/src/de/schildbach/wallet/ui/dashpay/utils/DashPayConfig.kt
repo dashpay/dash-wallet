@@ -358,26 +358,6 @@ open class DashPayConfig @Inject constructor(
         val SHIELD_LOCKS_PLATFORM_CONSUMED = stringSetPreferencesKey("shield_locks_platform_consumed")
 
         /**
-         * Orchard recipients (raw 43 bytes, lowercase hex) a Core → Shielded External Send
-         * paid: written before the SDK builds the lock, so the lock's history row reads as a
-         * send, never as the own-pool "Internal Transfer"
-         * ([de.schildbach.wallet.service.platform.sdk.ShieldRecipientStore]). Never logged.
-         */
-        val EXTERNAL_SHIELD_RECIPIENTS = stringSetPreferencesKey("external_shield_recipients")
-
-        /** Display txids (lowercase hex) of the asset locks those External Sends built. */
-        val EXTERNAL_SHIELD_LOCK_TXIDS = stringSetPreferencesKey("external_shield_lock_txids")
-
-        /**
-         * A Core → Shielded External Send is inside its SDK call: set with its recipient,
-         * cleared once the call returns. A bare flag.
-         */
-        val EXTERNAL_SHIELD_SEND_IN_FLIGHT = booleanPreferencesKey("external_shield_send_in_flight")
-
-        /** The wallet's own Orchard addresses (raw 43 bytes, lowercase hex) the app has derived. */
-        val OWN_SHIELDED_ADDRESSES = stringSetPreferencesKey("own_shielded_addresses")
-
-        /**
          * Phase 3c of the dashj → Kotlin SDK migration
          * (`docs/kotlin-sdk-migration-plan.md`): route read-only DPNS
          * username resolution/search through the Dash Platform Kotlin SDK

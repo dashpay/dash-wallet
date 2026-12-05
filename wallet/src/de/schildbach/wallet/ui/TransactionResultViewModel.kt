@@ -26,6 +26,7 @@ import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.dao.TopUpsDao
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.database.entity.TopUp
+import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.AssetLockKind
 import de.schildbach.wallet.service.platform.sdk.AssetLockKindResolver
@@ -83,6 +84,7 @@ class TransactionResultViewModel @Inject constructor(
     private val sdkTopUpRecoveryService: SdkTopUpRecoveryService,
     private val shieldedBalanceService: ShieldedBalanceService,
     private val txDisplayCacheDao: TxDisplayCacheDao,
+    private val displayCacheRefreshBus: DisplayCacheRefreshBus,
     val analytics: AnalyticsService,
     val walletApplication: WalletApplication
 ) : ViewModel() {
@@ -159,7 +161,12 @@ class TransactionResultViewModel @Inject constructor(
     fun loadPlatformActivity(rowId: String) {
         if (platformActivityLoad != null) return
         platformActivityLoad = viewModelScope.launch(Dispatchers.IO) {
-            platformActivityDetailFeed(shieldedBalanceService, rowId).collect { state ->
+            platformActivityDetailFeed(
+                shieldedBalanceService,
+                rowId,
+                // L1 display writes: an own withdrawal's Core payout closes its sheet.
+                refreshSignals = displayCacheRefreshBus.changes
+            ).collect { state ->
                 when (state) {
                     is PlatformActivityDetailState.Shown -> _platformActivityDetail.value = state.detail
                     PlatformActivityDetailState.Unavailable -> {

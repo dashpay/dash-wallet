@@ -1010,11 +1010,13 @@ interface ShieldedSource {
     suspend fun isOwnCoreAddress(walletId: ByteArray, address: String): Boolean
 
     /**
-     * Whether the SDK holds an output of [walletId] paying the Core [address]
-     * (a `txos` row of that wallet) — i.e. the wallet's L1 history already
-     * shows a payment to it.
+     * The transactions RECEIVING on the Core [address] for [walletId] — one per txid:
+     * the total of the wallet's `txos` paying [address] and the transaction's time.
+     * Only incoming transactions (`transactions.direction` 0): change of the wallet's own
+     * send is not a receipt. The SDK's not-yet-written parent stubs (no time at all) are
+     * left out until the transaction lands.
      */
-    suspend fun walletHoldsOutputTo(walletId: ByteArray, address: String): Boolean
+    suspend fun coreReceiptsTo(walletId: ByteArray, address: String): List<CoreReceiptCandidate>
 
     /** Whether [walletId] has a `platform_addresses` row with [addressHash]. */
     suspend fun isOwnPlatformAddress(walletId: ByteArray, addressHash: ByteArray): Boolean
@@ -1245,13 +1247,27 @@ internal class DashSdkShieldedSource(
         return db.accountDao().getById(accountId)?.walletId?.contentEquals(walletId) == true
     }
 
-    override suspend fun walletHoldsOutputTo(walletId: ByteArray, address: String): Boolean =
+    override suspend fun coreReceiptsTo(walletId: ByteArray, address: String): List<CoreReceiptCandidate> =
         database().openHelper.readableDatabase.query(
             androidx.sqlite.db.SimpleSQLiteQuery(
-                "SELECT 1 FROM txos WHERE walletId = ? AND address = ? LIMIT 1",
+                "SELECT SUM(t.amount), tx.firstSeen, tx.blockTimestamp FROM txos t " +
+                    "JOIN transactions tx ON tx.txid = t.txid " +
+                    "WHERE t.walletId = ? AND t.address = ? AND tx.direction = 0 " +
+                    "AND (tx.firstSeen > 0 OR tx.blockTimestamp > 0) " +
+                    "GROUP BY t.txid",
                 arrayOf<Any>(walletId, address)
             )
-        ).use { it.moveToFirst() }
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    // The L1 row's own time rule (l1TxUiRecord): first seen, else the block time.
+                    val firstSeenSec = c.getLong(1)
+                    val blockSec = c.getLong(2)
+                    val timeMs = if (firstSeenSec > 0) firstSeenSec * 1000L else blockSec * 1000L
+                    add(CoreReceiptCandidate(c.getLong(0), timeMs))
+                }
+            }
+        }
 
     override suspend fun isOwnPlatformAddress(walletId: ByteArray, addressHash: ByteArray): Boolean =
         database().platformAddressDao().getByWalletAndAddressHash(walletId, addressHash) != null
@@ -1677,14 +1693,7 @@ class ShieldedBalanceServiceImpl internal constructor(
      * makes every such lookup [CounterpartyOwnership.UNKNOWN] — fail closed.
      * Prod reads [Constants.NETWORK_PARAMETERS] lazily, on each call.
      */
-    private val coreScriptToAddress: (ByteArray) -> String? = { null },
-    /**
-     * Whose Orchard address each wallet shield pays: an External Send's recipient is
-     * recorded before its lock is built, the wallet's own default address whenever it is
-     * derived — the durable evidence [AssetLockKindResolver] classifies the lock's history
-     * row by ([classifyShieldLock]). Shares [DashPayConfig]'s keys with the resolver's.
-     */
-    private val shieldRecipientStore: ShieldRecipientStore = DashPayConfigShieldRecipientStore(dashPayConfig)
+    private val coreScriptToAddress: (ByteArray) -> String? = { null }
 ) : ShieldedBalanceService {
 
     @Inject
@@ -1895,9 +1904,6 @@ class ShieldedBalanceServiceImpl internal constructor(
             // time: a sweep still running covers this trigger too.
             if (sweepJob?.isActive != true) {
                 sweepJob = sweepScope?.launch {
-                    // The wallet's own default address, for the shield-lock history
-                    // classification ([classifyShieldLock]): known before any row needs it.
-                    recordOwnDefaultShieldedAddress()
                     runCatching { resumePendingWalletShieldsInner() }
                         .onFailure {
                             if (it is CancellationException) throw it
@@ -3178,7 +3184,8 @@ class ShieldedBalanceServiceImpl internal constructor(
                     is CounterpartyQuery.CoreAddress -> when {
                         !source.isOwnCoreAddress(walletId, query.address) -> CounterpartyOwnership.EXTERNAL
                         // Paid on Core already: the L1 row renders the withdrawal.
-                        source.walletHoldsOutputTo(walletId, query.address) -> CounterpartyOwnership.OWN_PAID_ON_CORE
+                        isOwnWithdrawalPaidOnCore(walletId, entry, query.address) ->
+                            CounterpartyOwnership.OWN_PAID_ON_CORE
                         else -> CounterpartyOwnership.OWN
                     }
                     is CounterpartyQuery.PlatformAddressHash ->
@@ -3193,6 +3200,41 @@ class ShieldedBalanceServiceImpl internal constructor(
             // re-planning (and so deleting) the row on a guess.
             throw ShieldedStoreReadException(t)
         }
+    }
+
+    /**
+     * Whether a wallet receipt on the own Core [address] pays [entry] (dashwallet-ios
+     * `hasMatchingCoreReceipt`): matched by amount and time against the receipts on that
+     * address, with every other own, non-failed withdrawal to it competing for them, so one
+     * payout settles at most one withdrawal ([withdrawalsPaidOnCore]). A failed withdrawal is
+     * never paid (its status is the SDK's; a later scan may correct it). Store reads; a
+     * failure propagates (the caller maps it to [ShieldedStoreReadException]).
+     */
+    private suspend fun isOwnWithdrawalPaidOnCore(
+        walletId: ByteArray,
+        entry: ShieldedActivityEntry,
+        address: String
+    ): Boolean {
+        if (entry.status == ShieldedActivityStatus.FAILED) return false
+        val receipts = source.coreReceiptsTo(walletId, address)
+        if (receipts.isEmpty()) return false
+        val entryKey = shieldedHistoryRowId(entry.accountIndex, entry.id)
+        val awaiting = source.observeActivity(walletId).first()
+            .asSequence()
+            .mapNotNull(::toShieldedActivityEntry)
+            .filter { it.status != ShieldedActivityStatus.FAILED }
+            .filter { sibling ->
+                val query = counterpartyQueryFor(sibling, coreScriptToAddress)
+                query is CounterpartyQuery.CoreAddress && query.address == address
+            }
+            .associateBy { shieldedHistoryRowId(it.accountIndex, it.id) }
+            .toMutableMap()
+        // The entry itself competes even when the store's list no longer has it.
+        awaiting[entryKey] = entry
+        val withdrawals = awaiting.map { (key, e) ->
+            AwaitingCoreReceipt(key, e.timestampMs, expectedWithdrawalPayoutsDuffs(e.amountCredits))
+        }
+        return entryKey in withdrawalsPaidOnCore(withdrawals, receipts)
     }
 
     private fun ownOrExternal(own: Boolean) =
@@ -3248,7 +3290,6 @@ class ShieldedBalanceServiceImpl internal constructor(
         val walletId = readyWalletIdHex.value?.let(::walletIdFromHex) ?: return null
         return try {
             source.shieldedDefaultAddress(walletId)
-                ?.also { recordOwnShieldedAddress(it) }
                 ?.let { raw -> encodeOrchardAddress(raw, displayHrp()) }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
@@ -3515,17 +3556,12 @@ class ShieldedBalanceServiceImpl internal constructor(
             )
         }
 
-        val recipient = externalRecipientRaw43 ?: run {
-            val own = try {
-                source.shieldedDefaultAddress(walletId)
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                return notBroadcast(operation, "shielded address lookup failed", t)
-            } ?: return notBroadcast(operation, "wallet has no bound shielded address", null)
-            // Before the lock exists: its row then reads as the own-pool transfer.
-            recordOwnShieldedAddress(own)
-            own
-        }
+        val recipient = externalRecipientRaw43 ?: try {
+            source.shieldedDefaultAddress(walletId)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            return notBroadcast(operation, "shielded address lookup failed", t)
+        } ?: return notBroadcast(operation, "wallet has no bound shielded address", null)
 
         // Do not queue a fresh CoinJoin drain behind a recovery sweep. A
         // persisted CoinJoin-funded lock already owns those inputs, even if
@@ -3634,23 +3670,10 @@ class ShieldedBalanceServiceImpl internal constructor(
                     // route) then runs to completion: a cancellation in between would
                     // leave a "submitted" record for a shield that never went out.
                     withContext(if (fundingPath != null) NonCancellable else EmptyCoroutineContext) {
-                        // A payment to someone else's Orchard address: record the recipient
-                        // (and the send in flight) durably BEFORE the SDK builds the lock, so
-                        // its history row can never be planned as the own-pool "Internal
-                        // Transfer" ([classifyShieldLock]). Nothing is submitted if it fails.
-                        if (externalRecipientRaw43 != null) {
-                            try {
-                                shieldRecipientStore.beginExternalSend(externalRecipientRaw43)
-                            } catch (t: Throwable) {
-                                if (t is CancellationException) throw t
-                                return@withContext notBroadcast(operation, "could not record the shielded recipient", t)
-                            }
-                        }
                         try {
                             onSubmitting()
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
-                            if (externalRecipientRaw43 != null) endExternalShieldSend(null)
                             return@withContext notBroadcast(operation, "could not record the submission checkpoint", t)
                         }
                         mark.submitting()
@@ -3673,8 +3696,8 @@ class ShieldedBalanceServiceImpl internal constructor(
                             // The new lock is the outPointHex absent from lockedBefore; its txid
                             // part (before ':') is ALREADY display hex (AssetLockEntity keys on
                             // display). It is reported to [onLockTxId] (External Send's result
-                            // screen) and, for a payment to someone else, recorded with the
-                            // recipient ([endExternalShieldSend]).
+                            // screen). Its history row is classified from the recipient the SDK
+                            // recorded with the lock row ([classifyShieldLock]).
                             val lockTxId = try {
                                 source.walletShieldLocks(walletId)
                                     .map { it.outPointHex }
@@ -3687,13 +3710,9 @@ class ShieldedBalanceServiceImpl internal constructor(
                                 null
                             }
                             lockTxId?.let(onLockTxId)
-                            if (externalRecipientRaw43 != null) endExternalShieldSend(lockTxId)
                             SdkWriteResult.Broadcast(ShieldFromWalletOutcome.COMPLETED)
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
-                            if (externalRecipientRaw43 != null) {
-                                endExternalShieldSend(newShieldLockTxIdOrNull(walletId, lockedBefore, externalRecipientRaw43))
-                            }
                             classifyWalletShieldFailure(
                                 operation, walletId, lockedBefore, t,
                                 externalRecipient = externalRecipientRaw43 != null
@@ -3706,73 +3725,6 @@ class ShieldedBalanceServiceImpl internal constructor(
                 endSpend()
             }
         }
-    }
-
-    /**
-     * [recordOwnShieldedAddress] of the ready wallet's default address. Best-effort; a
-     * runtime that is not ready records nothing.
-     */
-    private suspend fun recordOwnDefaultShieldedAddress() {
-        val walletId = readyWalletIdHex.value?.let(::walletIdFromHex) ?: return
-        val own = try {
-            source.shieldedDefaultAddress(walletId)
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            log.warn("own shielded address lookup failed ({})", safeErrorSummary(t))
-            null
-        } ?: return
-        recordOwnShieldedAddress(own)
-    }
-
-    /**
-     * Record [raw43] as one of the wallet's own Orchard addresses — the evidence that keeps
-     * a lock into the wallet's own pool on the "Internal Transfer" reading
-     * ([classifyShieldLock]). Best-effort: without it such a lock reads "Shielded transfer",
-     * never a payment. Address data: never logged.
-     */
-    private suspend fun recordOwnShieldedAddress(raw43: ByteArray) {
-        try {
-            shieldRecipientStore.recordOwnAddress(raw43)
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            log.warn("own shielded address could not be recorded ({})", safeErrorSummary(t))
-        }
-    }
-
-    /**
-     * The External Send's SDK call returned: record the lock it built ([lockTxId], null
-     * when it cannot be named — the recipient recorded before the call still classifies
-     * it) and clear the in-flight mark. Best-effort: a failure leaves the mark set, which
-     * only holds unconsumed recipient-less locks on "Shielded transfer".
-     */
-    private suspend fun endExternalShieldSend(lockTxId: String?) {
-        try {
-            shieldRecipientStore.endExternalSend(lockTxId)
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            log.warn("external shielded send could not be recorded as finished ({})", safeErrorSummary(t))
-        }
-    }
-
-    /**
-     * After a failed External Send attempt: the display txid of the lock it built, when one
-     * is tracked that was not there before ([lockedBefore]) and pays [recipientRaw43] (or
-     * recorded no recipient yet). Null when none, or the read fails.
-     */
-    private suspend fun newShieldLockTxIdOrNull(
-        walletId: ByteArray,
-        lockedBefore: Set<String>,
-        recipientRaw43: ByteArray
-    ): String? = try {
-        source.walletShieldLocks(walletId)
-            .firstOrNull { lock ->
-                lock.outPointHex !in lockedBefore &&
-                    (lock.shieldedRecipientRaw43 == null || lock.shieldedRecipientRaw43.contentEquals(recipientRaw43))
-            }
-            ?.outPointHex?.substringBefore(':')?.takeIf { it.length == 64 }
-    } catch (t: Throwable) {
-        if (t is CancellationException) throw t
-        null
     }
 
     /**
@@ -3897,7 +3849,7 @@ class ShieldedBalanceServiceImpl internal constructor(
                 if (!defaultLookedUp) {
                     defaultLookedUp = true
                     cachedDefault = try {
-                        source.shieldedDefaultAddress(walletId)?.also { recordOwnShieldedAddress(it) }
+                        source.shieldedDefaultAddress(walletId)
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
                         log.warn("pending wallet-shield sweep: shielded address lookup failed", t)

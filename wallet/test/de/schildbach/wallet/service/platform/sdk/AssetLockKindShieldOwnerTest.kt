@@ -38,9 +38,10 @@ import java.io.IOException
 /**
  * Who a Core → Shielded asset lock (funding type 5) pays: the wallet's own pool
  * ("Internal Transfer"), someone else (a send: "Sending"/"Sent") or an owner the app
- * cannot tell ("Shielded transfer"). Field case: an External Send Core → someone else's
- * Shielded address showed "Internal Transfer · Transparent → Shielded" until an in-memory
- * seed landed, and again after every restart.
+ * cannot tell ("Shielded transfer"). Decided when the row is built, from the recipient the
+ * SDK recorded with the lock row against the wallet's CURRENT default Orchard address — no
+ * app-side record, so nothing of a wiped wallet can make a later send read as own
+ * (pre-review finding 3).
  */
 class AssetLockKindShieldOwnerTest {
 
@@ -48,95 +49,28 @@ class AssetLockKindShieldOwnerTest {
     private val walletIdHex = "cd".repeat(32)
     private val foreign = ByteArray(43) { (it + 1).toByte() }
     private val own = ByteArray(43) { 7 }
-    private val anotherOwnDiversifier = ByteArray(43) { 9 }
-
-    private fun record(
-        externalRecipients: Set<ByteArray> = emptySet(),
-        externalLockTxids: Set<String> = emptySet(),
-        ownAddresses: Set<ByteArray> = setOf(own),
-        inFlight: Boolean = false
-    ) = ShieldRecipientRecord(
-        externalRecipients.mapTo(HashSet(), ::wireHexOf),
-        externalLockTxids,
-        ownAddresses.mapTo(HashSet(), ::wireHexOf),
-        inFlight
-    )
 
     // ── The pure classification ────────────────────────────────────────
 
     @Test
-    fun ownRecipient_isTheOwnShield() {
-        assertEquals(AssetLockKind.SHIELD, classifyShieldLock(hex, own, 2, record()))
+    fun theDefaultAddress_isTheOwnShield() {
+        assertEquals(AssetLockKind.SHIELD, classifyShieldLock(own.copyOf(), own))
     }
 
     @Test
-    fun ownRecipient_winsEvenWhenAnExternalSendPaidIt() {
-        // dashwallet-ios: is_own_shielded_address first — an External Send to the wallet's
-        // own address is an own transfer.
-        val r = record(externalRecipients = setOf(own), externalLockTxids = setOf(hex))
-        assertEquals(AssetLockKind.SHIELD, classifyShieldLock(hex, own, 4, r))
-    }
-
-    @Test
-    fun externalRecipient_isASend_pendingOrConsumed() {
-        val r = record(externalRecipients = setOf(foreign))
-        assertEquals(AssetLockKind.SHIELD_EXTERNAL, classifyShieldLock(hex, foreign, 2, r))
-        assertEquals(AssetLockKind.SHIELD_EXTERNAL, classifyShieldLock(hex, foreign, 4, r))
-    }
-
-    @Test
-    fun externalLockTxid_isASend_evenBeforeTheSdkRecordsTheRecipient() {
-        val r = record(externalLockTxids = setOf(hex))
-        assertEquals(AssetLockKind.SHIELD_EXTERNAL, classifyShieldLock(hex.uppercase(), null, 1, r))
-    }
-
-    @Test
-    fun unknownRecipient_isUndecided_neverGuessedExternal() {
-        // Could be an own address with another diversifier: never "Sent", never Internal.
-        assertEquals(
-            AssetLockKind.SHIELD_UNDECIDED,
-            classifyShieldLock(hex, anotherOwnDiversifier, 4, record())
-        )
-    }
-
-    @Test
-    fun unknownRecipient_withNoOwnAddressKnownYet_cannotBeDecided() {
-        assertNull(classifyShieldLock(hex, foreign, 4, record(ownAddresses = emptySet())))
-    }
-
-    @Test
-    fun noRecordedRecipient_whileAnExternalSendIsInFlight_isUndecided() {
-        val r = record(inFlight = true)
-        assertEquals(AssetLockKind.SHIELD_UNDECIDED, classifyShieldLock(hex, null, 1, r))
-        assertEquals(AssetLockKind.SHIELD_UNDECIDED, classifyShieldLock(hex, null, null, r))
-        // A consumed lock is not that send's fresh lock.
-        assertEquals(AssetLockKind.SHIELD, classifyShieldLock(hex, null, 4, r))
-    }
-
-    @Test
-    fun noRecordedRecipient_nothingInFlight_isTheOwnShield() {
-        assertEquals(AssetLockKind.SHIELD, classifyShieldLock(hex, null, 4, record()))
+    fun anotherRecipient_isASend() {
+        assertEquals(AssetLockKind.SHIELD_EXTERNAL, classifyShieldLock(foreign, own))
     }
 
     @Test
     fun malformedRecipient_isUndecided() {
-        assertEquals(AssetLockKind.SHIELD_UNDECIDED, classifyShieldLock(hex, ByteArray(42), 4, record()))
+        assertEquals(AssetLockKind.SHIELD_UNDECIDED, classifyShieldLock(ByteArray(42), own))
     }
 
     @Test
     fun shieldLockConsumed_isFourOrSix() {
         assertEquals(listOf(4, 6), (0..7).filter { isShieldLockConsumed(it) })
         assertEquals(false, isShieldLockConsumed(null))
-    }
-
-    @Test
-    fun malformedStoredRecord_isAFailedRead() {
-        try {
-            ShieldRecipientRecord.decode(setOf("zz"), null, null, null)
-            fail("a malformed record must not decode")
-        } catch (e: IllegalStateException) {
-            // expected
-        }
     }
 
     // ── The resolver ───────────────────────────────────────────────────
@@ -166,62 +100,58 @@ class AssetLockKindShieldOwnerTest {
         every { loadedWalletIds() } returns setOf(walletIdHex)
     }
 
-    private fun resolver(store: ShieldRecipientStore) = AssetLockKindResolver(
+    /** The wallet's default Orchard address, as the SDK answers it now (per wallet id hex). */
+    private var defaultAddress: suspend (String) -> ByteArray? = { id -> if (id == walletIdHex) own else null }
+
+    private fun resolver() = AssetLockKindResolver(
         mockk<BlockchainIdentityConfig> {
             coEvery { get(BlockchainIdentityConfig.ASSET_LOCK_TXID) } returns null
         },
         mockk<TopUpsDao> { coEvery { getByTxId(any()) } returns null },
         mockk<InvitationsDao> { coEvery { loadByUsername(any()) } returns null },
         sdkService,
-        store,
+        defaultShieldedAddress = { walletId -> defaultAddress(wireHexOf(walletId)) },
         shieldedDisplayHrp = { "tdash" }
     )
 
     @Test
     fun externalPending_andConsumed_resolveToTheSend() = runTest {
-        val store = InMemoryShieldRecipientStore(record(externalRecipients = setOf(foreign)))
         lockRows = { listOf(lockRow(foreign, 2)) }
-        assertEquals(AssetLockKind.SHIELD_EXTERNAL, resolver(store).kindForOrThrow(hex))
+        assertEquals(AssetLockKind.SHIELD_EXTERNAL, resolver().kindForOrThrow(hex))
         lockRows = { listOf(lockRow(foreign, 4)) }
-        assertEquals(AssetLockKind.SHIELD_EXTERNAL, resolver(store).kindForOrThrow(hex))
+        assertEquals(AssetLockKind.SHIELD_EXTERNAL, resolver().kindForOrThrow(hex))
     }
 
     @Test
     fun ownRecipient_resolvesToTheOwnShield() = runTest {
         lockRows = { listOf(lockRow(own, 4)) }
-        assertEquals(AssetLockKind.SHIELD, resolver(InMemoryShieldRecipientStore(record())).kindForOrThrow(hex))
+        assertEquals(AssetLockKind.SHIELD, resolver().kindForOrThrow(hex))
     }
 
     @Test
-    fun undecidedRecipient_resolvesToShieldedTransfer() = runTest {
-        lockRows = { listOf(lockRow(foreign, 4)) }
-        assertEquals(
-            AssetLockKind.SHIELD_UNDECIDED,
-            resolver(InMemoryShieldRecipientStore(record())).kindForOrThrow(hex)
-        )
+    fun noRecordedRecipient_isUndecided_neverTheOwnShield() = runTest {
+        lockRows = { listOf(lockRow(null, 4)) }
+        assertEquals(AssetLockKind.SHIELD_UNDECIDED, resolver().kindForOrThrow(hex))
     }
 
     @Test
-    fun aRestart_withNoInMemorySeed_stillReadsTheSend() = runTest {
-        // The authoring process recorded the send; a NEW resolver (a restart: no seed) over
-        // the same durable record still classifies the lock as the send.
-        val store = InMemoryShieldRecipientStore()
-        store.beginExternalSend(foreign)
-        store.endExternalSend(hex)
-        lockRows = { listOf(lockRow(foreign, 4)) }
-
-        assertEquals(AssetLockKind.SHIELD_EXTERNAL, resolver(store).kindFor(hex))
+    fun afterAWipe_theOldWalletsAddress_isNotOwn() = runTest {
+        // The old wallet's default address was `own`; the restored/new wallet's is another.
+        // A send from the new wallet to the old address is a send, not an Internal Transfer.
+        val newDefault = ByteArray(43) { 3 }
+        defaultAddress = { newDefault }
+        lockRows = { listOf(lockRow(own, 2)) }
+        assertEquals(AssetLockKind.SHIELD_EXTERNAL, resolver().kindForOrThrow(hex))
     }
 
     @Test
-    fun recordReadFailure_isUndecided_neverTheOwnShield() = runTest {
+    fun defaultAddressReadFailure_isUndecided_neverGuessed() = runTest {
         lockRows = { listOf(lockRow(foreign, 4)) }
-        val store = InMemoryShieldRecipientStore(record(externalRecipients = setOf(foreign)), IOException("datastore"))
-        val resolver = resolver(store)
-
+        defaultAddress = { throw IOException("sdk") }
+        val resolver = resolver()
         try {
             resolver.kindForOrThrow(hex)
-            fail("an unreadable record must not decide the kind")
+            fail("an unreadable default address must not decide the kind")
         } catch (e: AssetLockKindUnavailableException) {
             assertEquals(AssetLockKind.SHIELD_UNDECIDED, e.fallbackKind)
         }
@@ -229,12 +159,22 @@ class AssetLockKindShieldOwnerTest {
     }
 
     @Test
+    fun noDefaultAddress_isUndecidedThisPass() = runTest {
+        lockRows = { listOf(lockRow(own, 4)) }
+        defaultAddress = { null }
+        try {
+            resolver().kindForOrThrow(hex)
+            fail("an owner the app cannot tell now must not be decided")
+        } catch (e: AssetLockKindUnavailableException) {
+            assertEquals(AssetLockKind.SHIELD_UNDECIDED, e.fallbackKind)
+        }
+    }
+
+    @Test
     fun sdkLockReadFailure_isUndecided_neverTheOwnShield() = runTest {
         lockRows = { throw IOException("sdk db") }
-        val resolver = resolver(InMemoryShieldRecipientStore(record(externalRecipients = setOf(foreign))))
-
         try {
-            resolver.kindForOrThrow(hex)
+            resolver().kindForOrThrow(hex)
             fail("an unreadable lock must not decide the kind")
         } catch (e: AssetLockKindUnavailableException) {
             assertEquals(AssetLockKind.SHIELD_UNDECIDED, e.fallbackKind)
@@ -245,7 +185,7 @@ class AssetLockKindShieldOwnerTest {
     fun unknownActiveWallet_isUndecided() = runTest {
         every { sdkService.loadedWalletIds() } returns emptySet()
         try {
-            resolver(InMemoryShieldRecipientStore(record())).kindForOrThrow(hex)
+            resolver().kindForOrThrow(hex)
             fail("a lock of an unnamed wallet must not decide the kind")
         } catch (e: AssetLockKindUnavailableException) {
             assertEquals(AssetLockKind.SHIELD_UNDECIDED, e.fallbackKind)
@@ -253,30 +193,9 @@ class AssetLockKindShieldOwnerTest {
     }
 
     @Test
-    fun noOwnAddressKnownYet_isUndecidedThisPass() = runTest {
-        lockRows = { listOf(lockRow(own, 4)) }
-        try {
-            resolver(InMemoryShieldRecipientStore(record(ownAddresses = emptySet()))).kindForOrThrow(hex)
-            fail("an owner the app cannot tell yet must not be decided")
-        } catch (e: AssetLockKindUnavailableException) {
-            assertEquals(AssetLockKind.SHIELD_UNDECIDED, e.fallbackKind)
-        }
-    }
-
-    @Test
-    fun anExternalSendInFlight_beforeTheLockRow_isNeverAnInternalMove() = runTest {
-        // The SDK has the lock transaction but not its asset_locks row yet.
-        fundingType = null
-        assertEquals(
-            AssetLockKind.SHIELD_UNDECIDED,
-            resolver(InMemoryShieldRecipientStore(record(inFlight = true))).kindForOrThrow(hex)
-        )
-    }
-
-    @Test
     fun aGenericReadFailure_throwsUnavailable_andKindForKeepsTheOldNull() = runTest {
         coEvery { assetLockDao.fundingTypeForTxid(any()) } throws IOException("sdk db")
-        val resolver = resolver(InMemoryShieldRecipientStore(record()))
+        val resolver = resolver()
         try {
             resolver.kindForOrThrow(hex)
             fail("a failed read must not decide the kind")
@@ -289,7 +208,7 @@ class AssetLockKindShieldOwnerTest {
     @Test
     fun shieldLockDetail_encodesTheRecipient_andSumsTheLock() = runTest {
         lockRows = { listOf(lockRow(foreign, 2, 60_000L), lockRow(null, 4, 40_000L)) }
-        val detail = resolver(InMemoryShieldRecipientStore()).shieldLockDetailFor(hex)
+        val detail = resolver().shieldLockDetailFor(hex)
 
         assertEquals(encodeOrchardAddress(foreign, "tdash"), detail?.recipientAddress)
         assertEquals(100_000L, detail?.amountDuffs)
@@ -299,7 +218,6 @@ class AssetLockKindShieldOwnerTest {
     @Test
     fun shieldLockDetail_noLockRow_isNull() = runTest {
         lockRows = { emptyList() }
-        assertNull(resolver(InMemoryShieldRecipientStore()).shieldLockDetailFor(hex))
+        assertNull(resolver().shieldLockDetailFor(hex))
     }
-
 }
