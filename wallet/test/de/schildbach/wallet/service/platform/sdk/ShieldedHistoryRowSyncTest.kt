@@ -64,6 +64,14 @@ class ShieldedHistoryRowSyncTest {
     private var ownership = CounterpartyOwnership.OWN
     private val bus = DisplayCacheRefreshBus()
 
+    /** The own shield locks' note values ([ShieldedBalanceService.ownShieldLockNoteCredits]); may throw. */
+    @Volatile
+    private var lockCredits: () -> List<Long> = { emptyList() }
+
+    /** The notes' tree positions by cmx hex ([ShieldedBalanceService.notePositionsByCmx]); may throw. */
+    @Volatile
+    private var positions: () -> Map<String, Long> = { emptyMap() }
+
     @Before
     fun setUp() {
         db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
@@ -83,6 +91,8 @@ class ShieldedHistoryRowSyncTest {
         val service = mockk<ShieldedBalanceService>()
         every { service.observeShieldedActivityOrNotReady() } returns activity
         coEvery { service.counterpartyOwnership(any(), any()) } answers { ownership }
+        coEvery { service.ownShieldLockNoteCredits(any()) } answers { lockCredits() }
+        coEvery { service.notePositionsByCmx(any()) } answers { positions() }
         return ShieldedHistoryRowSync(
             service, dao, bus, { "res:$it" }, scope, Dispatchers.IO, retryDelayMs = 10L, replanDebounceMs = 10L
         )
@@ -331,5 +341,94 @@ class ShieldedHistoryRowSyncTest {
             ShieldedActivitySnapshot(walletA, listOf(entry("05".repeat(32), kindTag = ShieldedActivityKindTag.WITHDRAWAL)))
         )
         assertEquals(emptySet<String>(), ids())
+    }
+
+    private fun receivedEntry(id: String, amountCredits: Long, cmx: ByteArray = ByteArray(0)) = ShieldedActivityEntry(
+        id = id,
+        direction = ShieldedActivityDirection.IN,
+        timestampMs = 0L, // scan-derived: the SDK's unknown-time sentinel
+        memo = null,
+        kindTag = ShieldedActivityKindTag.RECEIVED,
+        accountIndex = 0,
+        amountCredits = amountCredits,
+        feeCredits = null,
+        status = ShieldedActivityStatus.CONFIRMED,
+        noteCmxs = cmx
+    )
+
+    @Test
+    fun restoredOwnShield_receivedDuplicateIsDropped_aGenuineReceiveIsKept() = runBlocking {
+        val own = "01".repeat(32)
+        val genuine = "02".repeat(32)
+        val snapshot = ShieldedActivitySnapshot(
+            walletA,
+            listOf(receivedEntry(own, 49_980_000L), receivedEntry(genuine, 12_345_000L))
+        )
+        lockCredits = { listOf(49_980_000L) }
+        val sync = sync()
+        assertTrue(sync.applySnapshot(snapshot))
+        assertEquals(setOf("shielded:0:$genuine"), ids())
+        assertEquals(12_345L, dao.getAll().single().valueSatoshis)
+    }
+
+    @Test
+    fun failedLockRead_throwsAndKeepsTheRows_noRowIsHiddenOnAGuess() = runBlocking {
+        val own = "01".repeat(32)
+        val genuine = "02".repeat(32)
+        val sync = sync()
+        // Before the lock evidence exists both rows show.
+        assertTrue(
+            sync.applySnapshot(
+                ShieldedActivitySnapshot(walletA, listOf(receivedEntry(own, 49_980_000L), receivedEntry(genuine, 1_000L)))
+            )
+        )
+        assertEquals(setOf("shielded:0:$own", "shielded:0:$genuine"), ids())
+
+        lockCredits = { throw ShieldedStoreReadException(IllegalStateException("db closed")) }
+        try {
+            sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(receivedEntry(own, 49_980_000L))))
+            org.junit.Assert.fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+        // Nothing of the failed pass was written.
+        assertEquals(setOf("shielded:0:$own", "shielded:0:$genuine"), ids())
+    }
+
+    @Test
+    fun undatedRows_formATrailingGroupInChainOrder_belowEveryL1Row() = runBlocking {
+        val older = "01".repeat(32)
+        val newer = "02".repeat(32)
+        val sent = "03".repeat(32) // links no own note: no position
+        positions = { mapOf("aa".repeat(32) to 2L, "bb".repeat(32) to 9L) }
+        dao.insertAll(listOf(l1Row(l1Txid)))
+        val sync = sync()
+        sync.applySnapshot(
+            ShieldedActivitySnapshot(
+                walletA,
+                listOf(
+                    receivedEntry(older, 1_000L, ByteArray(32) { 0xaa.toByte() }),
+                    entry(sent).copy(timestampMs = 0L),
+                    receivedEntry(newer, 1_000L, ByteArray(32) { 0xbb.toByte() })
+                )
+            )
+        )
+        // Room's ORDER BY time DESC: the L1 row, then the undated group newest-first.
+        assertEquals(
+            listOf(l1Txid, "shielded:0:$newer", "shielded:0:$older", "shielded:0:$sent"),
+            dao.getAll().map { it.rowId }
+        )
+        assertTrue(dao.getAll().filter { it.source == TxDisplayCacheEntry.SOURCE_SHIELDED }.all { it.time < 0 })
+        assertTrue(dao.getAll().all { isUnknownDateHistoryRow(it.rowId, it.time) == (it.rowId != l1Txid) })
+        // The L1-only oldest-time read is untouched by the sentinel.
+        assertEquals(500L, dao.oldestTimeMs())
+
+        // A failed note read keeps the rows.
+        positions = { throw ShieldedStoreReadException(IllegalStateException("db closed")) }
+        try {
+            sync.applySnapshot(ShieldedActivitySnapshot(walletA, emptyList<ShieldedActivityEntry>() + receivedEntry(older, 1_000L)))
+            org.junit.Assert.fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+        assertEquals(4, dao.getAll().size)
     }
 }

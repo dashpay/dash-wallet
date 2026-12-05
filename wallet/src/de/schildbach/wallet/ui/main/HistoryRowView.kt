@@ -17,20 +17,44 @@
 
 package de.schildbach.wallet.ui.main
 
+import de.schildbach.wallet.service.platform.sdk.isUnknownDateHistoryRow
+import de.schildbach.wallet.ui.transactions.TransactionRowView
 import org.dash.wallet.common.util.ResourceString
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 
+/**
+ * A Home history list item: a [TransactionRowView], or a group header — dated
+ * ([localDate]) or the trailing "Date unknown" group ([isDateUnknown]).
+ */
 open class HistoryRowView(
     open val title: ResourceString? = null,
-    val localDate: LocalDate? = null
+    val localDate: LocalDate? = null,
+    val isDateUnknown: Boolean = false
 ) {
     override fun equals(other: Any?): Boolean {
-        return other is HistoryRowView && other.title == title && other.localDate == localDate
+        return other is HistoryRowView && other.title == title && other.localDate == localDate &&
+            other.isDateUnknown == isDateUnknown
     }
 
     override fun hashCode(): Int {
         var result = title?.hashCode() ?: 0
         result = 31 * result + (localDate?.hashCode() ?: 0)
+        result = 31 * result + isDateUnknown.hashCode()
         return result
     }
 }
+
+/**
+ * The group header [row] belongs under: its local date, or the "Date unknown"
+ * header for a shielded row without a real time ([isUnknownDateHistoryRow];
+ * those sort after every dated row). Two rows share a group exactly when their
+ * headers are equal.
+ */
+fun historyGroupHeaderOf(row: TransactionRowView, zone: ZoneId = ZoneId.systemDefault()): HistoryRowView =
+    if (isUnknownDateHistoryRow(row.id, row.time)) {
+        HistoryRowView(null, null, isDateUnknown = true)
+    } else {
+        HistoryRowView(null, Instant.ofEpochMilli(row.time).atZone(zone).toLocalDate())
+    }
