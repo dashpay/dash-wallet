@@ -1257,8 +1257,9 @@ class SendCoinsViewModel @Inject constructor(
                 // at the flat reserve. It is the fee preview of the confirm dialog. The real
                 // send decides, and fails closed on a shortfall.
                 val feeReserve = sendCoinsTaskRunner.sdkSendFeeReserve()
-                // The least any payment costs: one coin in, the payee and change out. Only an
-                // amount that does not leave this is refused here. The reserve above assumes
+                // The least any payment costs: one coin in, the payee and change out. When the
+                // engine cannot give its Max, only an amount that does not leave this is
+                // refused here. The reserve above assumes
                 // every coin is spent, which a payment funded by one large coin does not do,
                 // so it is shown, never used to refuse.
                 val leastFee = feeReserve.coerceAtMost(Coin.valueOf(sendAllFeeReserveDuffs(1)))
@@ -1319,10 +1320,18 @@ class SendCoinsViewModel @Inject constructor(
                     return
                 }
 
-                if (amount.add(leastFee).isGreaterThan(maxOutput)) {
-                    // Same signal the dashj path raises, so the existing
-                    // insufficient-funds message and the (clamped) auto-adjust
-                    // behave identically.
+                // The engine's Max is the exact ceiling of a fixed payment: no build can pay
+                // more, and one of it or less can. Only when the engine cannot answer does the
+                // least fee above stand in for it.
+                val maxSendable = sendCoinsTaskRunner.sdkMaxSendable()
+                if (maxSendable != null) {
+                    if (amount.isGreaterThan(maxSendable)) {
+                        // Same signal the dashj path raises, so the existing
+                        // insufficient-funds message and the (clamped) auto-adjust
+                        // behave identically.
+                        throw InsufficientMoneyException(amount.subtract(maxSendable))
+                    }
+                } else if (amount.add(leastFee).isGreaterThan(maxOutput)) {
                     throw InsufficientMoneyException(amount.add(leastFee).subtract(maxOutput))
                 }
                 // Never show a fee the balance could not pay beside this amount.

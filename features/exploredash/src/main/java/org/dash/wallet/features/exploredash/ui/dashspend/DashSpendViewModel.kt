@@ -211,8 +211,11 @@ class DashSpendViewModel @Inject constructor(
     private val _feeReserve = MutableStateFlow(Constants.SEND_FEE_RESERVE)
 
     /**
-     * Fee headroom the purchase screens take off the balance
-     * ([SendPaymentService.sendFeeReserve]). The flat reserve until the first read.
+     * What the purchase screens take off the balance before comparing a card's cost with it.
+     * When the payment engine gives its Max ([SendPaymentService.maxSendable]), whatever the
+     * balance holds above that Max, so the ceiling is the Max itself: the fee, and any coins a
+     * payment cannot spend. Otherwise the fee headroom ([SendPaymentService.sendFeeReserve]).
+     * The flat reserve until the first read.
      */
     val feeReserve: StateFlow<Dash> = _feeReserve.asStateFlow()
 
@@ -246,16 +249,31 @@ class DashSpendViewModel @Inject constructor(
     fun refreshFeeReserve() {
         viewModelScope.launch {
             readFeeReserve()
-            _balance.value?.let(_balance::postValue)
+            // The newest balance the wallet reported, not [_balance]'s value: a post still
+            // pending is not in it yet, and reposting the older value would replace it.
+            latestBalance?.let(_balance::postValue)
         }
     }
+
+    /**
+     * The newest balance the wallet reported, set before it is posted. What a reserve read is
+     * taken against and what a refresh republishes. The saved balance until the first report.
+     */
+    @Volatile
+    private var latestBalance: Dash? = _balance.value
 
     /** One read at a time, so an older read never publishes over a newer one. */
     private val feeReserveRead = Mutex()
 
     private suspend fun readFeeReserve() = feeReserveRead.withLock {
         try {
-            _feeReserve.value = sendPaymentService.sendFeeReserve()
+            val balance = latestBalance
+            val max = sendPaymentService.maxSendable()
+            _feeReserve.value = if (max != null && balance != null) {
+                Dash.valueOf((balance.duffs - max.duffs).coerceAtLeast(0L))
+            } else {
+                sendPaymentService.sendFeeReserve()
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -316,6 +334,7 @@ class DashSpendViewModel @Inject constructor(
             .onEach { balance ->
                 // The reserve follows the coins the balance is made of. A failed read keeps the
                 // last one; the flat reserve until the first succeeds.
+                latestBalance = balance
                 readFeeReserve()
                 _balance.postValue(balance)
             }

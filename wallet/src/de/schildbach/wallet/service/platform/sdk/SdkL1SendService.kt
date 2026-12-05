@@ -361,50 +361,25 @@ internal fun sendAllFloorDuffs(
 ): Long = (spendableDuffs - reserveDuffs).coerceAtLeast(1L)
 
 /**
- * The fee reserve to withhold from a MAX Maya deposit, mirroring the
- * shielded max-shield reserve
- * ([de.schildbach.wallet.ui.shielded.assetLockMaxFeeReserve]) rather than
- * inventing a second sizing rule.
- *
- * A max deposit selects (essentially) every spendable UTXO, so the fee is
- * bounded by transaction size: ~148 vbytes per input, plus the deposit's own
- * outputs — vault (~34) + the OP_RETURN carrying [memoSizeBytes] + change
- * (~34) + overhead — priced at [L1_FEE_RATE_DUFFS_PER_KB] and doubled as a
- * safety margin. Unlike the shielded
- * formula's flat 300-byte allowance this can size the data carrier exactly,
- * because a Maya quote always knows its memo length.
- *
- * Over-reserving is LOSSLESS: the deposit is a fixed-amount send, so the
- * builder returns the unused remainder as change. Under-reserving is the
- * failing direction — the build comes up short at fee and is refused — so
- * [spendableUtxoCount] must be the POST-CUTOVER overlaid count
- * (`CutoverUiDataService`), never the held dashj wallet's frozen one, and the
- * result is clamped to the fee of 1000 bytes so a degenerate count still
- * reserves something meaningful.
- *
- * ## Why a reserve rather than a drain
- *
- * A drain (`SelectionStrategy.ALL`) produced a transaction with NO
- * wallet-owned output — vault, data carrier, no change. Compact block filters
- * match on wallet script pubkeys only, so such a transaction is never matched
- * in a block, its context never reaches `CONTEXT_IN_BLOCK`, and the wallet
- * counts the spent inputs as spendable forever (mainnet `a5c99aec…`,
- * `1f608a9a…`). Leaving change restores a wallet-owned output, so the deposit
- * confirms and settles like any other send. Revisit once the SDK computes MAX
- * internally in the wallet engine — at which point the engine, not this
- * arithmetic, should own the amount.
+ * The change a MAX Maya deposit keeps. A deposit with no wallet-owned output is never matched
+ * by compact block filters (they match wallet script pubkeys only), so its context never
+ * reaches `CONTEXT_IN_BLOCK` and the wallet keeps counting the spent inputs as spendable
+ * (mainnet `a5c99aec…`, `1f608a9a…`). Well above key-wallet's 546-duff change dust, so the
+ * builder keeps the change output rather than dropping it into the fee.
  */
-/**
- * The input count a MAX Maya reserve is sized for at minimum. Guards against a
- * frozen/stale post-cutover UTXO count under-reserving: over-reserving leaves a
- * little more behind as change, under-reserving refuses the deposit.
- */
-internal const val MAYA_MAX_RESERVE_MIN_INPUTS = 64
+internal const val MAYA_MAX_CHANGE_DUFFS = 10_000L
 
-internal fun mayaMaxFeeReserveDuffs(spendableUtxoCount: Int, memoSizeBytes: Int): Long {
-    val inputBytes = spendableUtxoCount.coerceAtLeast(0).toLong() * 148L
-    val outputBytes = 34L + memoSizeBytes.coerceAtLeast(0).toLong() + 11L + 34L + 10L
-    return l1FeeDuffs((inputBytes + outputBytes) * 2L).coerceAtLeast(l1FeeDuffs(1000L))
+/**
+ * The MAX Maya deposit from the engine's Max ([pooledMaxDuffs], one output, no change): less
+ * the fee of the deposit's two extra outputs, the OP_RETURN carrying [memoSizeBytes] (8 value +
+ * 1 script length + OP_RETURN + up to 2 push bytes + the memo) and the 34-byte P2PKH change,
+ * and less [MAYA_MAX_CHANGE_DUFFS] for the change itself. Each output is priced on its own and
+ * rounded up, never under the engine's per-piece rounding. 0 when nothing is left.
+ */
+internal fun mayaMaxDepositDuffs(pooledMaxDuffs: Long, memoSizeBytes: Int): Long {
+    val opReturnOutputFee = l1FeeDuffs(8L + 1L + 1L + 2L + memoSizeBytes.coerceAtLeast(0).toLong())
+    val changeOutputFee = l1FeeDuffs(34L)
+    return (pooledMaxDuffs - opReturnOutputFee - changeOutputFee - MAYA_MAX_CHANGE_DUFFS).coerceAtLeast(0L)
 }
 
 /**
@@ -669,12 +644,25 @@ interface SdkL1SendSource {
      * accounts `ALL_SPENDABLE` pools (BIP44 + BIP32 at the funding index,
      * every DashPay receival account — never CoinJoin, never watch-only;
      * [POOLED_SPENDABLE_UTXO_COUNT_SQL]), for the size-based fee reserves
-     * ([sendAllFeeReserveDuffs], [mayaMaxFeeReserveDuffs]).
+     * ([sendAllFeeReserveDuffs]).
      * Null when the enumeration is unavailable or fails (the caller falls
      * back to the flat reserve) — a read failure must never fail the send.
      * Default null: sources without a TXO store.
      */
     suspend fun pooledSpendableUtxoCount(walletIdHex: String): Int? = null
+
+    /**
+     * The engine's own Max: the largest single payment the `ALL_SPENDABLE` funding set can make
+     * at the SDK's default fee rate, net of that fee (`ManagedCoreWallet.pooledMaxSendable`,
+     * SDK 5.2.0-int03, dashpay/platform#6534). It prices one output and no change, leaves out
+     * coins worth no more than their own input fee, and counts at most the 500 largest coins,
+     * so it is the amount an ORDINARY payment with default coin selection can send, never what
+     * a `SelectionStrategy.ALL` drain delivers. Inputs another in-flight build has reserved are
+     * not subtracted: the build stays the final check. 0 when nothing above dust can be sent.
+     * Null when it cannot be read; never throws but a cancellation. Default null: sources
+     * without an engine.
+     */
+    suspend fun pooledMaxSendableDuffs(walletIdHex: String): Long? = null
 
     /**
      * Run [block] while holding this source's app-owned core-send lock.
@@ -685,8 +673,9 @@ interface SdkL1SendSource {
      * mutex owned by the SDK binary (the pinned v41int2 AAR exposes no such
      * accessor); the cross-path double-select backstop is the Rust engine's
      * atomic UTXO reservation. The mutex is NOT reentrant: [block] must not
-     * nest another [withCoreSendLock] — the only permitted call inside is
-     * [sendAllToAddress], which never touches this lock. Default: runs
+     * nest another [withCoreSendLock] — the only permitted calls inside are
+     * [sendAllToAddress] and, for a Max sent as a fixed payment,
+     * [sendToAddress]; neither touches this lock. Default: runs
      * [block] directly (sources that don't serialize a drain).
      */
     suspend fun <T> withCoreSendLock(walletIdHex: String, block: suspend () -> T): T = block()
@@ -1062,6 +1051,23 @@ internal class DashSdkL1SendSource(
         }
     }
 
+    override suspend fun pooledMaxSendableDuffs(walletIdHex: String): Long? {
+        // An engine read under its wallet-manager lock, so off the caller's thread. Contained:
+        // null on any failure, and each caller decides what an unknown maximum means.
+        return try {
+            service.ensureStarted()
+            val manager = service.walletManagerOrNull() ?: return null
+            val wallet = manager.wallets.value[walletIdHex] ?: return null
+            withContext(Dispatchers.IO) {
+                wallet.coreWallet().use { core -> core.pooledMaxSendable() }
+            }.takeIf { it >= 0L }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("SDK l1Send: pooled max-sendable read failed", t)
+            null
+        }
+    }
+
     override suspend fun buildDeferredPayment(
         walletIdHex: String,
         recipients: List<Pair<String, Long>>
@@ -1096,12 +1102,11 @@ internal class DashSdkL1SendSource(
         // documented vault=VOUT0 / memo=VOUT1 shape; an over-long memo
         // throws pre-reservation.
         // Every deposit names its own amount, max included: a MAX deposit is
-        // `spendable − reserve` ([maxMayaDepositDuffs]), an ordinary
-        // fixed-amount send. No SelectionStrategy override, so the build keeps
-        // a change output — which is what lets compact block filters match it
-        // and the transaction settle (see [mayaMaxFeeReserveDuffs] for why a
-        // changeless drain could not). Reinstate the drain only when the SDK
-        // computes MAX internally in the wallet engine.
+        // the engine's Max less the outputs and change ([maxMayaDepositDuffs]),
+        // an ordinary fixed-amount send. No SelectionStrategy override, so the
+        // build keeps a change output — which is what lets compact block
+        // filters match it and the transaction settle (see
+        // [MAYA_MAX_CHANGE_DUFFS] for why a changeless drain could not).
         val signed = wallet.buildSignedPayment(
             recipients = listOf(vaultAddressBase58 to vaultDuffs),
             network = toSdkNetwork(Constants.NETWORK_PARAMETERS),
@@ -1346,22 +1351,6 @@ class SdkL1SendService internal constructor(
      */
     private val hasAppLockedSpendableOutputs: () -> Boolean = { true },
     /**
-     * Wallet-wide spendable UTXO count, the FALLBACK for sizing the MAX Maya
-     * deposit's fee reserve ([mayaMaxFeeReserveDuffs]) when the pooled count
-     * ([SdkL1SendSource.pooledSpendableUtxoCount]) cannot be read. It includes
-     * CoinJoin coins, which the deposit cannot spend, so it only errs high.
-     *
-     * SDK-only by construction: [CutoverUiSource.currentSpendableUtxoCount],
-     * a COUNT over exactly the `txos` rows whose amounts the balance sums.
-     * NOT dashj's `calculateAllSpendCandidates` — this branch deletes that leg.
-     *
-     * Falls back to [MAYA_MAX_RESERVE_MIN_INPUTS] when the count is
-     * unavailable: over-reserving is lossless (the remainder returns as
-     * change) whereas under-reserving refuses the deposit, so the fallback
-     * errs high.
-     */
-    private val spendableUtxoCount: suspend (String) -> Int = { MAYA_MAX_RESERVE_MIN_INPUTS },
-    /**
      * CoinJoin-drain guard ([drainCoinJoinAccountTo]), the narrow sibling of
      * [hasAppLockedSpendableOutputs]: does the held dashj wallet track any
      * app-locked output ON THE DIP-9 CoinJoin keychain? The CoinJoin drain
@@ -1446,16 +1435,6 @@ class SdkL1SendService internal constructor(
             wallet == null || wallet.calculateAllSpendCandidates(true, true).any {
                 wallet.isLockedOutput(it.outPointFor)
             }
-        },
-        spendableUtxoCount = { walletIdHex ->
-            // Same SDK source the cutover UI reads, constructed from the
-            // DashSdkService this service already injects — so no new DI edge
-            // and no cycle (CutoverUiDataService does not depend on this
-            // service). Null means "unavailable", not "zero", so fall back
-            // high rather than under-reserving.
-            // No walker runs for this read, so no stored net can be repaired.
-            DashSdkCutoverUiSource(sdkService, onStoredNetsRepaired = {}).currentSpendableUtxoCount(walletIdHex)
-                ?: MAYA_MAX_RESERVE_MIN_INPUTS
         },
         hasAppLockedCoinJoinOutputs = {
             // Narrow the same dashj-authoritative lock check to the CoinJoin
@@ -1579,7 +1558,9 @@ class SdkL1SendService internal constructor(
      * The fee a Max preview shows for a send-all of [spendableDuffs], or null when no send-all
      * of it can deliver anything.
      *
-     * An ESTIMATE, never a gate. It is [sendAllFeeDuffs] for the coins the pooled send-all can
+     * Normally [spendableDuffs] less the engine's Max ([pooledMaxSendableDuffsOrNull]), the
+     * amount a Max send pays out; a Max of 0 is null. Otherwise an ESTIMATE, never a gate:
+     * [sendAllFeeDuffs] for the coins the pooled send-all can
      * spend ([SdkL1SendSource.pooledSpendableUtxoCount]), not capped, since a send-all spends
      * every one of them. The count can still be too high for a moment: a coin received since
      * the last block has no account yet and is counted whatever it is. The preview then
@@ -1589,9 +1570,31 @@ class SdkL1SendService internal constructor(
      * even that is refused: no coin set can deliver from it.
      */
     suspend fun sendAllFeePreviewDuffs(spendableDuffs: Long): Long? {
+        // The engine's Max is what a Max send pays out ([sendToAddress]), so the preview's fee
+        // is whatever it leaves of the balance: the delivered amount the sheet shows is then
+        // the amount sent. The count estimate below only when the engine cannot answer, or
+        // answers with more than this balance (a balance read at another moment).
+        when (val max = pooledMaxSendableDuffsOrNull()) {
+            null -> Unit
+            0L -> return null
+            else -> if (max < spendableDuffs) return spendableDuffs - max
+        }
         val oneCoin = sendAllFeeDuffs(1)
         if (spendableDuffs <= oneCoin) return null
         return sendAllFeeDuffs(pooledUtxoCountOrNull()).takeIf { it < spendableDuffs } ?: oneCoin
+    }
+
+    /**
+     * The engine's Max for the bound wallet ([SdkL1SendSource.pooledMaxSendableDuffs]): the
+     * largest fixed payment it can make right now, net of its fee. Null when the wallet is not
+     * bound or the engine cannot answer. Reads only; throws nothing but a cancellation.
+     */
+    suspend fun pooledMaxSendableDuffsOrNull(): Long? = try {
+        source.boundWalletIdOrNull()?.let { source.pooledMaxSendableDuffs(it) }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        log.warn("SDK l1Send: pooled max-sendable read failed", t)
+        null
     }
 
     /**
@@ -1613,7 +1616,10 @@ class SdkL1SendService internal constructor(
      *
      * @param emptyWallet dashj's send-all mode. PRE-CUTOVER it stays on
      *   dashj (NotBroadcast — today's behavior, byte-identical).
-     *   POST-CUTOVER it routes through the SDK drain
+     *   POST-CUTOVER it pays the engine's own Max
+     *   ([SdkL1SendSource.pooledMaxSendableDuffs], at most [amount]) as an
+     *   ordinary payment under the core-send lock. Only when the engine
+     *   cannot give its Max does it route through the SDK drain
      *   ([SdkL1SendSource.sendAllToAddress] / [CoreSendAllNative]:
      *   `SelectionStrategy::All` over the POOLED `ALL_SPENDABLE` funding
      *   set — BIP44 + BIP32 + every DashPay receival account in ONE
@@ -1719,7 +1725,24 @@ class SdkL1SendService internal constructor(
             }
         }
 
-        val sendAllFloor = if (emptyWallet) {
+        // A Max is sent as an ORDINARY payment of the engine's own Max
+        // ([SdkL1SendSource.pooledMaxSendableDuffs]): default coin selection, so a coin worth
+        // less than its input fee is left behind rather than lowering the payment, and a
+        // wallet of more than 500 coins still sends its largest 500 instead of failing. Never
+        // more than [amount], the balance the user confirmed: coins that arrived since stay.
+        // Read before the hold, like the floor below, so a failure is NotBroadcast. The drain
+        // stays the fallback when the engine cannot answer.
+        val maxPayDuffs: Long? = if (emptyWallet) {
+            when (val max = source.pooledMaxSendableDuffs(walletIdHex)) {
+                null -> null
+                0L -> return notBroadcast(operation, "nothing above dust is sendable at the fee", null)
+                else -> minOf(max, amount.duffs)
+            }
+        } else {
+            null
+        }
+
+        val sendAllFloor = if (emptyWallet && maxPayDuffs == null) {
             // Send-all floor (iOS-validated max pattern): pooled spendable −
             // size-based fee reserve. The pooled ALL_SPENDABLE drain delivers
             // BIP44 + BIP32 + every DashPay receival account in ONE
@@ -1773,7 +1796,15 @@ class SdkL1SendService internal constructor(
             // was decided for.
             boundWalletRefusal(walletIdHex)?.let { return@withSharedOrNotBroadcast notBroadcast(operation, it, null) }
             try {
-                val txidHex = if (sendAllFloor != null) {
+                val txidHex = if (maxPayDuffs != null) {
+                    // Under the core-send lock, as the drain is, so a Max never interleaves
+                    // with a drain. A shortfall here (another payment took coins since the
+                    // read) is the engine's pre-broadcast insufficient-funds: NotBroadcast.
+                    source.withCoreSendLock(walletIdHex) {
+                        mark.submitting()
+                        source.sendToAddress(walletIdHex, address, maxPayDuffs)
+                    }
+                } else if (sendAllFloor != null) {
                     // ONE core-send-lock acquisition across BOTH drain attempts:
                     // a concurrent plain send serializes on the same mutex, so
                     // it can no longer slip between the floor attempt and the
@@ -1806,7 +1837,10 @@ class SdkL1SendService internal constructor(
                     mark.submitting()
                     source.sendToAddress(walletIdHex, address, amount.duffs)
                 }
-                log.info("SDK {}: broadcast {} duffs to {}…, txid {}", operation, amount.duffs, address.take(8), txidHex)
+                log.info(
+                    "SDK {}: broadcast {} duffs to {}…, txid {}",
+                    operation, maxPayDuffs ?: amount.duffs, address.take(8), txidHex
+                )
                 // Parity-decider guard, never affects the send result.
                 runCatching { onSelfSpendBroadcast() }
                     .onFailure { log.warn("failed to record the self-spend marker", it) }
@@ -2175,17 +2209,16 @@ class SdkL1SendService internal constructor(
         seamOutputLockRegistry.outputsAppLocked("SDK $operation", hasAppLockedSpendableOutputs)
 
     /**
-     * The largest amount a MAYACHAIN deposit can pay a vault right now:
-     * spendable balance MINUS a fee reserve ([mayaMaxFeeReserveDuffs]).
+     * The largest amount a MAYACHAIN deposit can pay a vault right now: the
+     * engine's Max ([SdkL1SendSource.pooledMaxSendableDuffs]) less the deposit's
+     * two extra outputs and the change it must keep ([mayaMaxDepositDuffs]).
      *
      * The deposit built from this figure is an ORDINARY fixed-amount send, not
      * a drain: the app names the amount and the transaction pays exactly that,
      * so quote and payment are equal by construction — there is no
-     * under-delivery gap for NEAR Intents to refuse. The reserve's unused
-     * remainder comes back as change, which is what makes over-reserving
-     * lossless. Same system as the shielded max-shield reserve and Buy
-     * Credits; a MAX sell therefore leaves a small remnant rather than
-     * emptying the wallet to zero, which is deliberate and not surfaced.
+     * under-delivery gap for NEAR Intents to refuse. A MAX sell leaves
+     * [MAYA_MAX_CHANGE_DUFFS] behind as change rather than emptying the wallet
+     * to zero, which is deliberate and not surfaced.
      *
      * ## Why not a drain
      *
@@ -2198,17 +2231,18 @@ class SdkL1SendService internal constructor(
      * "Sending" forever). Change restores that output and the deposit settles
      * like any other send.
      *
-     * Revisit when the SDK computes MAX internally in the wallet engine — the
-     * engine should own the amount, not this arithmetic. Until then, do not
-     * reintroduce `SelectionStrategy.ALL` here.
+     * The engine's Max prices one output and no change, which is the drain's
+     * shape, so this takes it as the starting point only. Do not reintroduce
+     * `SelectionStrategy.ALL` here.
      *
      * [memoSizeBytes] defaults to the 80-byte OP_RETURN ceiling and sizes the
-     * reserve's data carrier, so a shorter real memo only over-reserves
-     * slightly — the safe direction.
+     * data carrier, so a shorter real memo only leaves slightly more change —
+     * the safe direction.
      *
-     * Returns 0 when the reserve exceeds the spendable balance (the caller
-     * surfaces "not enough funds" rather than quoting a negative amount).
-     * Throws like [buildDeferredMayaDeposit] on gate/bind failures.
+     * Returns 0 when nothing is left after the outputs and the change (the
+     * caller surfaces "not enough funds" rather than quoting a negative
+     * amount). Throws like [buildDeferredMayaDeposit] on gate/bind failures,
+     * and when the engine cannot give its Max.
      */
     suspend fun maxMayaDepositDuffs(memoSizeBytes: Int = MAX_MAYA_MEMO_BYTES): Long {
         require(memoSizeBytes in 1..MAX_MAYA_MEMO_BYTES) {
@@ -2236,17 +2270,17 @@ class SdkL1SendService internal constructor(
         check(!hasProtectedOutputs("l1MayaMaxDeposit")) {
             "wallet has app-locked outputs (CrowdNode); a max swap deposit would spend them"
         }
-        val spendable = source.spendableBalanceDuffs(walletIdHex)
-        // The coins the deposit can spend, the same set [spendable] sums. The wallet-wide
-        // count includes CoinJoin coins, and enough of them made the reserve exceed the
-        // balance and the maximum read zero. It stays as the fallback when the pooled count
-        // cannot be read: too high a reserve leaves change, too low refuses the deposit.
-        val utxoCount = pooledUtxoCountOrNull() ?: spendableUtxoCount(walletIdHex)
-        val reserve = mayaMaxFeeReserveDuffs(utxoCount, memoSizeBytes)
-        val max = (spendable - reserve).coerceAtLeast(0L)
+        // The engine's Max over the coins the deposit spends (ALL_SPENDABLE, as the build). No
+        // fallback: a balance and a coin count read separately can describe different coin
+        // sets (a wallet-wide balance includes CoinJoin), and a maximum built from them names
+        // a deposit the build refuses. Refusing to quote is the honest answer.
+        val pooledMax = checkNotNull(source.pooledMaxSendableDuffs(walletIdHex)) {
+            "the engine's maximum is unavailable"
+        }
+        val max = mayaMaxDepositDuffs(pooledMax, memoSizeBytes)
         log.info(
-            "SDK l1MayaMaxDeposit: max deposit {} duffs (spendable {}, reserve {}, {} utxos, {}-byte memo)",
-            max, spendable, reserve, utxoCount, memoSizeBytes
+            "SDK l1MayaMaxDeposit: max deposit {} duffs (engine max {}, {}-byte memo)",
+            max, pooledMax, memoSizeBytes
         )
         return max
     }

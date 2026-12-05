@@ -991,6 +991,25 @@ class SendCoinsTaskRunner @Inject constructor(
         sdkL1SendService.sendAllFeePreviewDuffs(spendable.value)?.let { Coin.valueOf(it) }
 
     /**
+     * The engine's Max: the largest fixed payment the SDK can make now, net of its fee
+     * ([SdkL1SendService.pooledMaxSendableDuffsOrNull]). No build can pay more; one of this or
+     * less can, unless another payment holds the coins. Null when the engine cannot answer.
+     */
+    suspend fun sdkMaxSendable(): Coin? =
+        sdkL1SendService.pooledMaxSendableDuffsOrNull()?.let { Coin.valueOf(it) }
+
+    /**
+     * [sdkMaxSendable] for callers outside the wallet module, once the cutover is committed.
+     * Null before it (dashj builds the payment) and when the engine cannot answer.
+     */
+    override suspend fun maxSendable(): Dash? =
+        if (sdkL1SendService.cutoverCommitted()) {
+            sdkL1SendService.pooledMaxSendableDuffsOrNull()?.let { Dash.valueOf(it) }
+        } else {
+            null
+        }
+
+    /**
      * [isCutoverCommitted] as it changes: the current value, then each change;
      * `null` while the state cannot be read (retried until it can — see
      * [SdkL1SendService.cutoverCommittedFlow]). Fail closed on `null`.
