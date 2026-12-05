@@ -42,6 +42,8 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.WalletDataProvider
@@ -222,7 +224,8 @@ class DashSpendViewModel @Inject constructor(
                 // discounted payment and its fee both come out of the balance. Negative when
                 // the balance is below the reserve, and left so: the amount screen reads a
                 // zero ceiling as "no limit".
-                val payable = balance.duffs - _feeReserve.value.duffs
+                // A balance equal to the reserve leaves nothing: one duff short, not zero.
+                val payable = (balance.duffs - _feeReserve.value.duffs).let { if (it == 0L) -1L else it }
                 Dash.valueOf((payable / (1.0 - d)).toLong())
             }
         }
@@ -247,7 +250,10 @@ class DashSpendViewModel @Inject constructor(
         }
     }
 
-    private suspend fun readFeeReserve() {
+    /** One read at a time, so an older read never publishes over a newer one. */
+    private val feeReserveRead = Mutex()
+
+    private suspend fun readFeeReserve() = feeReserveRead.withLock {
         try {
             _feeReserve.value = sendPaymentService.sendFeeReserve()
         } catch (e: CancellationException) {

@@ -434,6 +434,9 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
     private fun DenominationsBottomContainer() {
         val merchant = viewModel.giftCardMerchant.collectAsState().value ?: return
         val isReplaying = viewModel.isBlockchainReplaying.collectAsStateWithLifecycle()
+        // Collected so the button is evaluated again when the reserve changes:
+        // exceedsBalance() reads it through the view model.
+        val feeReserve = viewModel.feeReserve.collectAsStateWithLifecycle()
 
         val colors = LocalDashColors.current
         Box(
@@ -453,7 +456,7 @@ class PurchaseGiftCardFragment : Fragment(R.layout.fragment_purchase_ctxspend_gi
                 denominations = merchant.denominations,
                 currency = Currency.getInstance(Constants.USD_CURRENCY),
                 selectedDenomination = selectedDenomination.value.keys.firstOrNull()?.toBigDecimal()?.toDouble(),
-                canContinue = !exceedsBalance() && !isReplaying.value,
+                canContinue = feeReserve.value.let { !exceedsBalance() } && !isReplaying.value,
                 onDenominationSelected = { denomination ->
                     val fiat = FiatValue.parseFiat(Constants.USD_CURRENCY, denomination.toString())
                     val quantity = selectedDenomination.value.values.firstOrNull() ?: 1
