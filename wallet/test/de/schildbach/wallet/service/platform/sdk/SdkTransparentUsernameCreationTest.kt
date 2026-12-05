@@ -1235,6 +1235,91 @@ class SdkTransparentUsernameCreationTest {
     }
 
     @Test
+    fun `a Skip requested while a retry is being checked is saved before the retry records itself`() = runTest {
+        val source = source(lockAfterFailure = null)
+        coEvery { source.registerDpnsName(walletIdHex, identityId, "alice3") } returns "alice3.dash"
+        val events = mutableListOf<String>()
+        val journal = de.schildbach.wallet.service.platform.InMemoryRequestedNameJournal()
+        val recording = object : de.schildbach.wallet.service.platform.RequestedNameJournal by journal {
+            override suspend fun beginNameOnlyRetry(request: de.schildbach.wallet.service.platform.RequestedNameContext) {
+                events += "retry recorded"
+                journal.beginNameOnlyRetry(request)
+            }
+        }
+        val checking = CompletableDeferred<Unit>()
+        val skipSave = CompletableDeferred<Unit>()
+        var failSkip = false
+        val appScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+        try {
+            val creation = instance(
+                source,
+                recording,
+                RetryRun(),
+                appScope,
+                nameAlreadyTaken = { _, _ -> checking.await(); false },
+                saveRequestedLink = {
+                    skipSave.await()
+                    if (failSkip) throw java.io.IOException("disk full")
+                    events += "link saved: '$it'"
+                }
+            )
+            failSkip = true
+            val retry = async { creation.retryNameForExistingIdentity(identityIdBase58, "alice3", null) }
+            runCurrent()
+            val skip = requireNotNull(creation.saveVerificationLink(""))
+            checking.complete(Unit)
+            runCurrent()
+            assertTrue("the retry must wait for the Skip: $events", events.isEmpty())
+
+            skipSave.complete(Unit)
+            assertFalse(skip.await())
+            assertFalse("a failed Skip refuses the retry that keeps the saved link", retry.await())
+            assertTrue(events.isEmpty())
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    @Test
+    fun `a successful Skip requested during a retry check lands before the retry records itself`() = runTest {
+        val source = source(lockAfterFailure = null)
+        coEvery { source.registerDpnsName(walletIdHex, identityId, "alice3") } returns "alice3.dash"
+        val events = mutableListOf<String>()
+        val journal = de.schildbach.wallet.service.platform.InMemoryRequestedNameJournal()
+        val recording = object : de.schildbach.wallet.service.platform.RequestedNameJournal by journal {
+            override suspend fun beginNameOnlyRetry(request: de.schildbach.wallet.service.platform.RequestedNameContext) {
+                events += "retry recorded"
+                journal.beginNameOnlyRetry(request)
+            }
+        }
+        val checking = CompletableDeferred<Unit>()
+        val skipSave = CompletableDeferred<Unit>()
+        val appScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+        try {
+            val creation = instance(
+                source,
+                recording,
+                RetryRun(),
+                appScope,
+                nameAlreadyTaken = { _, _ -> checking.await(); false },
+                saveRequestedLink = { skipSave.await(); events += "link saved: '$it'" }
+            )
+            val retry = async { creation.retryNameForExistingIdentity(identityIdBase58, "alice3", null) }
+            runCurrent()
+            requireNotNull(creation.saveVerificationLink(""))
+            checking.complete(Unit)
+            runCurrent()
+            assertTrue(events.isEmpty())
+
+            skipSave.complete(Unit)
+            assertTrue(retry.await())
+            assertEquals(listOf("link saved: ''", "retry recorded"), events)
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    @Test
     fun `a failed follow-up write after a saved link does not refuse a later retry`() = runTest {
         val source = source(lockAfterFailure = null)
         coEvery { source.registerDpnsName(walletIdHex, identityId, "alice3") } returns "alice3.dash"

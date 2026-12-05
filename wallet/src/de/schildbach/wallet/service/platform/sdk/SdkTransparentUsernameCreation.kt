@@ -671,7 +671,6 @@ class SdkTransparentUsernameCreation internal constructor(
 
     private val linkSaveLock = Any()
     private var linkSave: Job? = null
-    private var linkSaveCount = 0L
 
     @Volatile
     private var lastLinkSaveFailed = false
@@ -681,9 +680,8 @@ class SdkTransparentUsernameCreation internal constructor(
      * on the application scope, so closing the screen does not cancel it, and holds a wipe-fence
      * permit taken here, so Reset Wallet waits for it and a save requested after the wipe began
      * is refused. [alsoWrite] runs after the link is saved; its failure is only logged. Completes
-     * with whether the link was saved, or is null when refused. A name-only retry waits for these
-     * saves before it reads the saved link, and one that keeps the saved link is refused while
-     * the latest save failed and no later retry recorded its own link.
+     * with whether the link was saved, or is null when refused. A name-only retry records itself
+     * in the same queue ([recordAfterLinkSaves]).
      */
     fun saveVerificationLink(link: String, alsoWrite: suspend () -> Unit = {}): Deferred<Boolean>? {
         val scope = executorScope ?: return null
@@ -713,23 +711,32 @@ class SdkTransparentUsernameCreation internal constructor(
             }
             save.invokeOnCompletion { secretWriteFence.release() }
             linkSave = save
-            linkSaveCount++
             return save
         }
     }
 
-    /** Waits for every queued link save; returns how many had been requested. */
-    private suspend fun awaitVerificationLinkSaves(): Long {
-        val (save, count) = synchronized(linkSaveLock) { linkSave to linkSaveCount }
-        save?.join()
-        return count
-    }
-
-    /** A retry recorded its own link: it supersedes a failed save, unless a newer save was requested since. */
-    private fun explicitLinkRecorded(savesSeen: Long) {
-        synchronized(linkSaveLock) {
-            if (linkSaveCount == savesSeen) lastLinkSaveFailed = false
+    /**
+     * Runs a name-only retry's record write in the link-save queue: after every save requested
+     * before it, and before any requested after it, so the link it keeps is the latest choice.
+     * Returns false, writing nothing, when the retry keeps the saved link and the latest save
+     * failed. A retry that records its own link supersedes that failure.
+     */
+    private suspend fun recordAfterLinkSaves(
+        scope: CoroutineScope,
+        keepsSavedLink: Boolean,
+        write: suspend () -> Unit
+    ): Boolean {
+        val entry = synchronized(linkSaveLock) {
+            val previous = linkSave
+            scope.async(ioDispatcher) {
+                previous?.join()
+                if (keepsSavedLink && lastLinkSaveFailed) return@async false
+                write()
+                if (!keepsSavedLink) lastLinkSaveFailed = false
+                true
+            }.also { linkSave = it }
         }
+        return entry.await()
     }
 
     /**
@@ -2015,11 +2022,6 @@ class SdkTransparentUsernameCreation internal constructor(
         release: () -> Unit,
         handedToJob: AtomicBoolean
     ): Boolean {
-        val linkSavesSeen = awaitVerificationLinkSaves()
-        if (verificationLink == null && lastLinkSaveFailed) {
-            log.warn("name-only retry refused: the last verification link choice was not saved")
-            return false
-        }
         // Resolved before accepting, failing closed: a refusal touches nothing and shows the
         // screen's error, so no stamped error can send a later "Try again" anywhere else.
         val resolved = try {
@@ -2054,8 +2056,8 @@ class SdkTransparentUsernameCreation internal constructor(
         // would leave a pending retry with nothing submitting it. The section is short (one store
         // write, then non-suspending launch/track/start) and the wipe fence still refuses it.
         return withContext(NonCancellable) {
-            try {
-                withContext(ioDispatcher) {
+            val recorded = try {
+                recordAfterLinkSaves(scope, keepsSavedLink = verificationLink == null) {
                     // not after a wipe started: the write would outlive the wallet it belongs to
                     secretWriteFence.withSecretWritePermit("name-only retry record") {
                         nameJournal.beginNameOnlyRetry(
@@ -2069,7 +2071,10 @@ class SdkTransparentUsernameCreation internal constructor(
                 log.warn("name-only retry refused: could not record it", e)
                 return@withContext false
             }
-            if (verificationLink != null) explicitLinkRecorded(linkSavesSeen)
+            if (!recorded) {
+                log.warn("name-only retry refused: the last verification link choice was not saved")
+                return@withContext false
+            }
             // LAZY + tracked before start: the job can never run unfenced.
             val job = scope.launch(start = CoroutineStart.LAZY) {
                 try {
