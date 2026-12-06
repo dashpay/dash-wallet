@@ -609,6 +609,10 @@ class DashSdkServiceImpl @Inject constructor(
         // leave "not started", never a half-closed runtime.
         runtime = null
         var reloaded: SdkRuntime? = null
+        // The replacement's store, once made: on a failure it is the one to close, since the old
+        // store is closed already and the replacement's manager runs on the database and handle
+        // closed below.
+        var replacementStore: WalletManagerStore? = null
         try {
             // The manager's own suspending close propagates failure and quiesces every callback
             // task, the persistence writer included: after it nothing writes a wallet row.
@@ -620,6 +624,7 @@ class DashSdkServiceImpl @Inject constructor(
                 current.database.invalidationTracker.refreshVersionsAsync()
             }
             val walletManagerStore = WalletManagerStore(current.database, current.walletStorage)
+            replacementStore = walletManagerStore
             val walletManager = walletManagerStore.activate(toSdkNetwork(Constants.NETWORK_PARAMETERS), current.sdk)
             val restored = walletManager.loadPersistedWallets()
             reloaded = SdkRuntime(current.database, current.walletStorage, walletManagerStore, current.sdk, walletManager)
@@ -631,6 +636,8 @@ class DashSdkServiceImpl @Inject constructor(
             withContext(NonCancellable) {
                 runCatching { current.walletManagerStore.closeAll() }
                     .onFailure { log.warn("failed to close wallet managers", it) }
+                runCatching { replacementStore?.closeAll() }
+                    .onFailure { log.warn("failed to close the replacement wallet managers", it) }
                 runCatching { current.sdk.close() }.onFailure { log.warn("failed to close SDK handle", it) }
                 runCatching { current.database.close() }.onFailure { log.warn("failed to close SDK database", it) }
             }

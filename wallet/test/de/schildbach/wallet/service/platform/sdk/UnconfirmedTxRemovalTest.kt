@@ -681,6 +681,19 @@ class UnconfirmedTxRemovalTest {
     }
 
     @Test
+    fun aRemovedTransactionFoundAgainBeforeTheCleanupKeepsItsPendingPayment() = runBlocking {
+        // found anew by the engines (mined, say) between the reload and the cleanup
+        seedStuckPayment(context = TX_CONTEXT_CHAIN_LOCKED, blockHeight = 130)
+        config.add(owed.copy(excised = true))
+        coEvery { binder.oweSpvRescanForReset() } returns true
+
+        service().finishOwed()
+
+        coVerify(exactly = 0) { verifier.discardRemovedByUser(any()) }
+        assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
+    }
+
+    @Test
     fun unappliedRemovalsAreToldApartFromAppliedOnes() = runBlocking {
         val service = service()
         assertFalse(service.hasUnapplied())

@@ -528,6 +528,13 @@ class UnconfirmedTxRemovalService @Inject constructor(
             log.warn("removed transaction {} is InstantSend-locked; its pending payment is kept", removal.txIdHex)
             return
         }
+        // Likewise one the engines, started again after the reload, have found anew (in a block,
+        // say) before this ran: it is not gone, and the watch settles its record on that evidence.
+        if (!isGone(removal.txIdHex)) {
+            config.remove(removal)
+            log.warn("removed transaction {} is back in the SDK store; its pending payment is kept", removal.txIdHex)
+            return
+        }
         // Last, as it is the step that can be left half done: a record whose removal did not
         // land is retried by the verifier itself, and this removal is forgotten at the next call
         // (the next start) once it has.
