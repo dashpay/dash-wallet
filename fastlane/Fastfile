@@ -66,12 +66,13 @@ def retained_version_codes(options)
   codes.map(&:to_i).uniq
 end
 
-# The build being shipped is the highest code on the internal track. A release
-# there can also list the retained 11.9.x code, and the order Play returns them
-# in is not ours to rely on.
-def newest_internal_version_code
-  version_code = google_play_track_version_codes(track: "internal").max
-  UI.user_error!("No version codes on the internal track, nothing to promote") if version_code.nil?
+# The newest build on a track is its highest version code: Play only accepts a
+# release whose build is newer than the one before it. A release can also list
+# the retained 11.9.x code, which is lower, and the order Play returns the
+# codes in is not ours to rely on.
+def newest_version_code(track)
+  version_code = google_play_track_version_codes(track: track).max
+  UI.user_error!("No version codes on the #{track} track") if version_code.nil?
   version_code
 end
 
@@ -246,7 +247,7 @@ platform :android do
 	promote_play_release(
 		from: 'internal',
 		to: 'production',
-		version_code: newest_internal_version_code,
+		version_code: newest_version_code('internal'),
 		rollout: rollout,
 		retain: retained_version_codes(options)
 	)
@@ -261,22 +262,18 @@ platform :android do
 	end
 
 	# Changing the rollout edits the production release in place, so the
-	# retained code it was promoted with stays in it. The release is the one
-	# holding the newest internal build; pass version_code: when the internal
-	# track has already moved on to the next build.
-	version_code = options[:version_code] ? options[:version_code].to_i : newest_internal_version_code
-
-	# Supply looks up the release notes by this code, so it has to be the build
-	# being rolled out. A retained code is in the same release and would match,
-	# and its (missing) changelog would replace the notes.
-	if (PLAY_RETAINED_VERSION_CODES | retained_version_codes(options)).include?(version_code)
-		UI.user_error!("version_code: #{version_code} is a retained build, pass the code of the build being rolled out")
-	end
-
+	# retained code it was promoted with stays in it. The release being rolled
+	# out holds the newest build on production; the internal track is not
+	# consulted, it can already hold the next build. Supply also looks up the
+	# release notes by this code, so it must be that build's and never a
+	# retained one. No uploads: a SUPPLY_AAB/SUPPLY_APK setting or a stray
+	# bundle would turn this into an upload to production.
 	supply(
 		track: 'production',
 		rollout: rollout,
-		version_code: version_code
+		version_code: newest_version_code('production'),
+		skip_upload_apk: true,
+		skip_upload_aab: true
 	)
   end
 
