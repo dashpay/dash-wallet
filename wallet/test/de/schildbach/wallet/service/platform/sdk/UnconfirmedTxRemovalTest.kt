@@ -213,6 +213,28 @@ class UnconfirmedTxRemovalTest {
     }
 
     @Test
+    fun excisionDeletesItsInputReservationsEvenWithoutTheForeignKey() {
+        seedStuckPayment()
+        fun reserve(spender: ByteArray, linked: Boolean) = exec(
+            "INSERT INTO pending_inputs (outpoint, inputIndex, spendingTxid, spendingTransactionTxid, walletId, " +
+                "createdAt) VALUES (?, 0, ?, ?, ?, 0)",
+            spentOutpoint, spender, if (linked) spender else null, walletId
+        )
+        reserve(stuckTxid, linked = false)
+        reserve(stuckTxid, linked = true)
+        // another transaction's reservation stays
+        reserve(fundingTxid, linked = false)
+
+        assertEquals(UnconfirmedTxExcision.EXCISED, exciseUnconfirmedTransaction(store, walletId, stuckTxid))
+
+        fun reservations(spender: ByteArray) = store.query(
+            "SELECT COUNT(*) FROM pending_inputs WHERE spendingTxid = x'${spender.hex()}'"
+        ).use { it.moveToFirst(); it.getInt(0) }
+        assertEquals(0, reservations(stuckTxid))
+        assertEquals(1, reservations(fundingTxid))
+    }
+
+    @Test
     fun excisionIsSafeToRepeat() {
         seedStuckPayment()
         exciseUnconfirmedTransaction(store, walletId, stuckTxid)

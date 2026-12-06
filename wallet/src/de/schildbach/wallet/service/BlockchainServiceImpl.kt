@@ -3359,6 +3359,9 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
         }
     }
 
+    /** One [applyUnconfirmedTxRemovals] at a time, from its engine stop to its engine start. */
+    private val applyTxRemovalsMutex = Mutex()
+
     /**
      * ACTION_APPLY_TX_REMOVALS, sent by the Remove button once a removal is recorded: when the
      * SDK owns L1, stops the SDK engines, reloads the SDK wallets from the database without the
@@ -3367,9 +3370,10 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
      * the engines again and settles what the removal left (`finishOwed`, which also owes the
      * recovery filter rescan). Never throws except cancellation; nothing is reloaded before the
      * cutover or when the ownership cannot be read, and the removal then stays owed for the next
-     * start.
+     * start. Serialized whole ([applyTxRemovalsMutex]): a second command never stops, reloads or
+     * starts the engines in the middle of another's sequence.
      */
-    private suspend fun applyUnconfirmedTxRemovals() {
+    private suspend fun applyUnconfirmedTxRemovals() = applyTxRemovalsMutex.withLock {
         val sdkOwnsL1 = try {
             cutoverCoordinator.sdkOwnsL1Flow().first()
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -3378,11 +3382,10 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
             log.warn("could not read the L1 ownership; not applying the transaction removals now", e)
             false
         }
-        if (!sdkOwnsL1) return
+        if (!sdkOwnsL1) return@withLock
         platformSyncService.stopSdkEngines()
         // The manager is replaced under the funding lock held exclusive: no send selects coins or
-        // consumes a reservation while it is swapped, and a second removal command cannot
-        // interleave with this one. Exclusive is fail-fast, so a send under way is waited out
+        // consumes a reservation while it is swapped. Exclusive is fail-fast, so a send under way is waited out
         // here, a bounded number of times; failing that, the removal stays owed for the next start.
         var applied = false
         for (attempt in 1..APPLY_TX_REMOVALS_ATTEMPTS) {

@@ -197,9 +197,9 @@ internal enum class UnconfirmedTxExcision {
 
 /**
  * Removes the unconfirmed transaction [wireTxid] of [walletId] from the SDK store, in one
- * database transaction: the TXOs it spent become unspent again, then its row is deleted, which
- * takes its own outputs and its pending-input placeholders with it (foreign keys of the SDK
- * schema).
+ * database transaction: the TXOs it spent become unspent again, its input reservations
+ * (`pending_inputs`) are deleted, then its row, which takes its own outputs with it (a foreign
+ * key of the SDK schema).
  *
  * The state is read again inside the transaction, so a row that gained a block since the removal
  * was asked for is kept, and so is one whose output another transaction still in the store
@@ -226,6 +226,12 @@ internal fun exciseUnconfirmedTransaction(
                 db.execSQL(
                     "UPDATE txos SET isSpent = 0, spendingTxid = NULL, spendingInputIndex = NULL " +
                         "WHERE walletId = ? AND spendingTxid = ?",
+                    arrayOf<Any?>(walletId, wireTxid)
+                )
+                // Its input reservations go too, also those whose foreign key the SDK left NULL
+                // (the scalar spendingTxid is the one always set): the cascade below misses those.
+                db.execSQL(
+                    "DELETE FROM pending_inputs WHERE walletId = ? AND spendingTxid = ?",
                     arrayOf<Any?>(walletId, wireTxid)
                 )
                 db.execSQL("DELETE FROM transactions WHERE txid = ?", arrayOf<Any?>(wireTxid))
