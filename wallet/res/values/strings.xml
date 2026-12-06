@@ -311,7 +311,7 @@
     <string name="preferences_report_issue_title">Report issue</string>
     <string name="preferences_initiate_reset_title">Rescan blockchain</string>
     <string name="preferences_initiate_reset_summary">Rescan blockchain, transactions and wallet balance. Replay will take a while, so only do this if you know why.</string>
-    <string name="preferences_initiate_reset_dialog_message">Would you like to rescan the blockchain?\n\nThis will temporarily hide your wallet balance and remove transactions. Both will recover as the blockchain sync progresses. Make sure you\'ve got a reliable connection to the internet.</string>
+    <string name="preferences_initiate_reset_dialog_message">Would you like to rescan the blockchain?\n\nThis will temporarily hide your wallet balance and remove transactions. Both will recover as the blockchain sync progresses. Transactions the network has not confirmed are dropped and return only if the network still has them. Make sure you\'ve got a reliable connection to the internet.</string>
     <string name="preferences_initiate_reset_dialog_positive">Rescan</string>
     <string name="rescan_blockchain_dialog_title">Are you sure you want to rescan blockchain?</string>
     <string name="rescan_blockchain_dialog_message">This will temporarily hide your wallet balance and remove transactions. Both will recover as blockchain sync progresses. Make sure you\'ve got a reliable connection to the internet.</string>

@@ -20,10 +20,16 @@ package de.schildbach.wallet.service.platform.sdk
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet.data.UnconfirmedTxRemovalConfig
 import de.schildbach.wallet_test.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -43,6 +49,7 @@ import org.dashfoundation.dashsdk.wallet.WalletManagerStore
 import org.slf4j.LoggerFactory
 import java.io.File
 import javax.inject.Inject
+import javax.inject.Provider
 import javax.inject.Singleton
 
 /**
@@ -486,7 +493,13 @@ class DashSdkServiceImpl @Inject constructor(
      * Holds [currentProtocolVersion] monotonic per network (MO-1069 quote/fund
      * agreement). Construction-inert: it reads its persisted mark lazily.
      */
-    private val protocolVersionLatch: ProtocolVersionLatch
+    private val protocolVersionLatch: ProtocolVersionLatch,
+    /**
+     * The removals of unconfirmed transactions the user asked for, applied to the database in
+     * [bootstrap] before the wallets are loaded from it ([applyOwedUnconfirmedTxRemovals]). A
+     * provider, so construction stays inert; null (host tests) applies none.
+     */
+    private val unconfirmedTxRemovals: Provider<UnconfirmedTxRemovalConfig>? = null
 ) : DashSdkService {
 
     /** Everything with a native or persistence footprint lives here. */
@@ -574,6 +587,56 @@ class DashSdkServiceImpl @Inject constructor(
                 runtime = bootstrap()
             }
         }
+    }
+
+    private val _walletManagerGeneration = MutableStateFlow(0L)
+    override val walletManagerGeneration: StateFlow<Long> = _walletManagerGeneration.asStateFlow()
+
+    override suspend fun reloadWalletManager(): Boolean = lock.withLock {
+        val current = runtime ?: return@withLock false
+        if (secretWriteFence.isSdkRuntimeHalted) {
+            log.warn("not reloading the SDK wallet manager: a wallet wipe holds the runtime")
+            return@withLock false
+        }
+        log.info("reloading the SDK wallet manager from the database")
+        // Gone first: nothing may reach the manager while it closes, and a failure below must
+        // leave "not started", never a half-closed runtime.
+        runtime = null
+        var reloaded: SdkRuntime? = null
+        try {
+            // The manager's own suspending close propagates failure and quiesces every callback
+            // task, the persistence writer included: after it nothing writes a wallet row.
+            current.walletManager.closeSuspending()
+            check(current.walletManager.isClosed) { "the wallet manager did not close" }
+            current.walletManagerStore.closeAll()
+            unconfirmedTxRemovals?.let { removals ->
+                val store = current.database.openHelper
+                withContext(Dispatchers.IO) {
+                    applyOwedUnconfirmedTxRemovals(removals.get(), store.writableDatabase)
+                }
+                // The rows were changed outside Room's own transactions.
+                current.database.invalidationTracker.refreshVersionsAsync()
+            }
+            val walletManagerStore = WalletManagerStore(current.database, current.walletStorage)
+            val walletManager = walletManagerStore.activate(toSdkNetwork(Constants.NETWORK_PARAMETERS), current.sdk)
+            val restored = walletManager.loadPersistedWallets()
+            reloaded = SdkRuntime(current.database, current.walletStorage, walletManagerStore, current.sdk, walletManager)
+            log.info("SDK wallet manager reloaded: restored {} wallet(s)", restored.size)
+        } catch (t: Throwable) {
+            // Whatever state the managers are in, close the rest too: the next ensureStarted
+            // bootstraps a whole new runtime from the same database.
+            log.error("SDK wallet manager reload failed; tearing the runtime down for a fresh start", t)
+            withContext(NonCancellable) {
+                runCatching { current.walletManagerStore.closeAll() }
+                    .onFailure { log.warn("failed to close wallet managers", it) }
+                runCatching { current.sdk.close() }.onFailure { log.warn("failed to close SDK handle", it) }
+                runCatching { current.database.close() }.onFailure { log.warn("failed to close SDK database", it) }
+            }
+            if (t is CancellationException) throw t
+        }
+        runtime = reloaded
+        _walletManagerGeneration.update { it + 1 }
+        true
     }
 
     override suspend fun quiesceForWalletWipe(timeoutMs: Long): Boolean {
@@ -1759,6 +1822,15 @@ class DashSdkServiceImpl @Inject constructor(
         var sdk: Sdk? = null
         try {
             database = DashDatabase.create(context)
+            // The one point at which a transaction can be taken out of the store for good: the
+            // database is open and no wallet manager exists yet, so no engine has loaded its
+            // rows and nothing writes them back.
+            unconfirmedTxRemovals?.let { removals ->
+                val store = database.openHelper
+                withContext(Dispatchers.IO) {
+                    applyOwedUnconfirmedTxRemovals(removals.get(), store.writableDatabase)
+                }
+            }
             val walletStorage = WalletStorage(context, KeySecurityPolicy.DEVICE_BOUND)
             val walletManagerStore = WalletManagerStore(database, walletStorage)
 

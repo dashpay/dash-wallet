@@ -1082,6 +1082,74 @@ class PendingDirectPaymentVerifier @Inject constructor(
     }
 
     /**
+     * Settles the payment of [txId] after the user removed its transaction from this device
+     * ("Remove if Not on Network", [de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService]):
+     * the watch is stopped, the inputs unlocked, any reservation given back and the record
+     * forgotten, so it no longer holds back new payments ([hasUnprotectedPendingPayment]) or its
+     * own invoice.
+     *
+     * The user decided this on a block explorer's word that the network does not have the
+     * transaction. Its signatures are not revoked by that: a payee that kept it can still
+     * broadcast it. Nothing watches for that any more; ordinary sync then shows the payment, and
+     * the metadata recorded for it, which is left in place, still applies.
+     *
+     * Acts only on a record that is provably the installed wallet's, inside the same boundary
+     * every other settlement uses (a shared funding hold, then the record lock).
+     *
+     * @return true when nothing of [txId] is pending any more, also when there never was a record;
+     *   false when it could not be settled now (a wipe under way, a record that is not provably
+     *   this wallet's, an unreadable store) and the caller should ask again later
+     */
+    suspend fun discardRemovedByUser(txId: Sha256Hash): Boolean {
+        val origin = walletData.wallet ?: return false
+        var heldReservation: SdkDeferredPayment? = null
+        val settled = try {
+            whileOwned(origin) {
+                recordMutex.withLock {
+                    if (!stillOwnedBy(origin)) {
+                        return@withLock false
+                    }
+                    val stored = config.getAllOrThrow().firstOrNull { it.txId == txId }
+                    if (stored == null || txId in pendingRemovals) {
+                        return@withLock true
+                    }
+                    if (!belongsTo(stored, origin, walletIdentity(origin))) {
+                        log.warn("pending payment {} is not provably this wallet's; not discarding it", txId)
+                        return@withLock false
+                    }
+                    jobs.remove(txId)?.cancel()
+                    heldReservation = reservations.remove(txId)
+                    unlockInputs(origin, Transaction(origin.params, stored.txBytes))
+                    removeRecord(txId)
+                    true
+                }
+            } ?: false
+        } catch (e: WalletWipedException) {
+            false
+        } catch (e: WalletWipedCancellationException) {
+            currentCoroutineContext().ensureActive()
+            false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.error("could not discard the pending payment of removed transaction {}", txId, e)
+            false
+        }
+        if (settled) {
+            // Given back to the engine outside the record lock, as release() does.
+            heldReservation?.let { reservation ->
+                try {
+                    whileOwned(origin) { engine.release(reservation) }
+                } catch (e: WalletWipedException) {
+                    log.info("not giving back the reservation of {}: its wallet is being wiped", txId)
+                }
+            }
+            log.info("pending payment {} discarded: the user removed its transaction", txId)
+        }
+        return settled
+    }
+
+    /**
      * True if there is any evidence that the network knows about [tx]: it is in the wallet with a
      * network source, has an InstantSend or ChainLock, was announced by at least one peer, or the
      * SDK engine has observed it. The dashj signals need connected dashj peers, which there are

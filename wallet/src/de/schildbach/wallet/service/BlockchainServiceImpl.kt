@@ -820,6 +820,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
 
     @Inject lateinit var serviceConfig: BlockchainServiceConfig
     @Inject lateinit var pendingDirectPaymentVerifier: PendingDirectPaymentVerifier
+    @Inject lateinit var unconfirmedTxRemovalService: de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService
     @Inject lateinit var analyticsService: AnalyticsService
     @Inject lateinit var securityFunctions: AuthenticationManager
     @Inject lateinit var cutoverCoordinator: de.schildbach.wallet.service.platform.sdk.CutoverCoordinator
@@ -2879,6 +2880,8 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
 
                 // re-lock inputs of BIP70 payments with an unknown result and keep watching for them
                 pendingDirectPaymentVerifier.resume()
+                // finish the removals of unconfirmed transactions whose rows went at this start
+                serviceScope.launch { unconfirmedTxRemovalService.finishOwed() }
                 peerConnectivityListener = PeerConnectivityListener()
                 blockchainStateDataProvider.setConnectedPeerCount(0)
                 broadcastPeerState(0)
@@ -3354,6 +3357,28 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     }
 
     /**
+     * The reload half of ACTION_RESET_BLOCKCHAIN when the SDK owns L1: stops the SDK engines,
+     * drops the wallet's unconfirmed transactions and reloads the SDK wallets from the database
+     * ([de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService.applyDuringRescan]).
+     * The caller starts the engines again. Never throws except cancellation; returns whether the
+     * engines were stopped, false before the cutover or when the ownership cannot be read.
+     */
+    private suspend fun reloadSdkWalletsForResetIfCutOver(): Boolean {
+        val sdkOwnsL1 = try {
+            cutoverCoordinator.sdkOwnsL1Flow().first()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("could not read the L1 ownership; not reloading the SDK wallets for the reset", e)
+            false
+        }
+        if (!sdkOwnsL1) return false
+        platformSyncService.stopSdkEngines()
+        unconfirmedTxRemovalService.applyDuringRescan()
+        return true
+    }
+
+    /**
      * The SDK half of ACTION_RESET_BLOCKCHAIN: when the SDK owns L1
      * (cutover committed + SDK L1 engine enabled), owe the SPV filter
      * rescan durably ([SdkWalletBinder.oweSpvRescanForReset]) so the
@@ -3476,9 +3501,21 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                     // last-known balance from being overwritten mid-replay.
                     // Without an owed replay the databases are kept on
                     // shutdown, since nothing would repopulate them.
+                    // Before the rescan is owed: the wallet's unconfirmed transactions are dropped
+                    // and the SDK wallets reloaded from the database without them, so the scan
+                    // that follows runs on the rebuilt wallet and restores the ones that are in
+                    // a block. Done here, not on shutdown: the stop below can be refused by a
+                    // newer start, and the SDK rescan itself runs in the live engine either way.
+                    val sdkReloadedForReset = reloadSdkWalletsForResetIfCutOver()
                     sdkRescanOwedForReset = oweSdkRescanForResetIfCutOver()
                     if (!sdkRescanOwedForReset) {
                         log.warn("no SDK replay owed for blockchain reset; rescan databases will be kept")
+                    }
+                    if (sdkReloadedForReset) {
+                        // The engines were stopped for the reload: start them again (the bind
+                        // pass arms the owed rescan), then settle what the removals left.
+                        platformSyncService.resume()
+                        unconfirmedTxRemovalService.finishOwed()
                     }
                     // The reset happens on shutdown, so a refused stop stays owed.
                     // On Main, serialised with onStartCommand like the other stops.

@@ -32,6 +32,8 @@ import de.schildbach.wallet.service.platform.sdk.CutoverUiDataService
 import de.schildbach.wallet.service.platform.sdk.SdkTopUpRecoveryService
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetailProvider
+import de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalRequest
+import de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService
 import de.schildbach.wallet.service.platform.sdk.toDefaultMetadata
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -76,6 +78,7 @@ class TransactionResultViewModel @Inject constructor(
     private val cutoverUiDataService: CutoverUiDataService,
     private val assetLockKindResolver: AssetLockKindResolver,
     private val sdkTopUpRecoveryService: SdkTopUpRecoveryService,
+    private val unconfirmedTxRemovalService: UnconfirmedTxRemovalService,
     val analytics: AnalyticsService,
     val walletApplication: WalletApplication
 ) : ViewModel() {
@@ -147,10 +150,54 @@ class TransactionResultViewModel @Inject constructor(
     val contact: LiveData<DashPayProfile?>
         get() = _contact
 
+    /**
+     * "Remove if Not on Network" for the transaction on this sheet: whether it is offered, and
+     * the request the user made, if any. One state, so a recreated sheet shows the same thing.
+     */
+    data class RemovalUiState(
+        /** The wallet holds this transaction as an unconfirmed payment of its own. */
+        val offered: Boolean = false,
+        /** A request is being checked against the block explorer. */
+        val inProgress: Boolean = false,
+        /** The answer to the last request, until the sheet has shown it ([removalResultShown]). */
+        val result: UnconfirmedTxRemovalRequest? = null
+    )
+
+    private val _removalState = MutableStateFlow(RemovalUiState())
+    val removalState: StateFlow<RemovalUiState> = _removalState.asStateFlow()
+
+    private var removalTxId: Sha256Hash? = null
+
+    /**
+     * Asks for the removal of this sheet's transaction. Runs in the ViewModel's scope, so closing
+     * or rotating the sheet does not abandon a request whose explorer check is under way.
+     */
+    fun requestRemoval() {
+        val txId = removalTxId ?: return
+        if (_removalState.value.inProgress) return
+        _removalState.update { it.copy(inProgress = true, result = null) }
+        viewModelScope.launch {
+            val result = unconfirmedTxRemovalService.request(txId.toString())
+            // Read again rather than assumed: only a recorded removal withdraws the offer.
+            val offered = unconfirmedTxRemovalService.isOffered(txId.toString())
+            _removalState.update { it.copy(offered = offered, inProgress = false, result = result) }
+        }
+    }
+
+    /** The sheet has shown [RemovalUiState.result]; it is not shown again. */
+    fun removalResultShown() {
+        _removalState.update { it.copy(result = null) }
+    }
+
     var topUpError: Boolean = false
     var topUpComplete: Boolean = false
     fun init(txId: Sha256Hash?) {
         txId?.let {
+            removalTxId = txId
+            viewModelScope.launch {
+                val offered = unconfirmedTxRemovalService.isOffered(txId.toString())
+                _removalState.update { it.copy(offered = offered) }
+            }
             // should this be viewModelScope.launch(Dispatchers.IO) and not use withContext
             viewModelScope.launch {
                 val tx = withContext(Dispatchers.IO) { walletData.wallet!!.getTransaction(txId) }

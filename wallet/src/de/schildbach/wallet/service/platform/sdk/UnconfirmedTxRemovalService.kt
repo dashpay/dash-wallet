@@ -1,0 +1,508 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package de.schildbach.wallet.service.platform.sdk
+
+import androidx.sqlite.db.SupportSQLiteDatabase
+import dagger.Lazy
+import de.schildbach.wallet.Constants
+import de.schildbach.wallet.data.OwedUnconfirmedTxRemoval
+import de.schildbach.wallet.data.UnconfirmedTxRemovalConfig
+import de.schildbach.wallet.database.dao.InstantSendLockDao
+import de.schildbach.wallet.database.dao.TxDisplayCacheDao
+import de.schildbach.wallet.payments.PendingDirectPaymentVerifier
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.bitcoinj.core.NetworkParameters
+import org.bitcoinj.core.Sha256Hash
+import org.dash.wallet.common.util.get
+import org.slf4j.LoggerFactory
+import java.util.Locale
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/** What a block explorer says about a transaction. */
+enum class ExplorerTxStatus {
+    /** The explorer has it, in its mempool or in a block. */
+    KNOWN,
+
+    /** The explorer answered and does not have it. */
+    UNKNOWN,
+
+    /** No usable answer: unreachable, an error, or no explorer for this network. */
+    UNAVAILABLE
+}
+
+/** Asks a block explorer whether it has a transaction. Never throws, except cancellation. */
+fun interface TransactionExplorer {
+    suspend fun lookup(txIdHex: String): ExplorerTxStatus
+}
+
+/**
+ * The network's Insight API: 200 means it has the transaction, 404 that it does not. Anything
+ * else, a transport failure included, is [ExplorerTxStatus.UNAVAILABLE], never a guess.
+ */
+class InsightTransactionExplorer @Inject constructor() : TransactionExplorer {
+    override suspend fun lookup(txIdHex: String): ExplorerTxStatus {
+        val base = when (Constants.NETWORK_PARAMETERS.id) {
+            NetworkParameters.ID_MAINNET -> "https://insight.dash.org/insight-api/tx/"
+            NetworkParameters.ID_TESTNET -> "https://insight.testnet.networks.dash.org/insight-api/tx/"
+            else -> return ExplorerTxStatus.UNAVAILABLE
+        }
+        return try {
+            org.dash.wallet.common.util.Constants.HTTP_CLIENT.get(base + txIdHex).use { response -> insightTxStatus(response.code) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Type only: the message of a transport failure carries the URL, and with it the txid.
+            log.warn("explorer lookup failed ({})", e.javaClass.simpleName)
+            ExplorerTxStatus.UNAVAILABLE
+        }
+    }
+
+    private companion object {
+        private val log = LoggerFactory.getLogger(InsightTransactionExplorer::class.java)
+    }
+}
+
+/** How an Insight `GET /tx/<txid>` status code reads. Pure. */
+internal fun insightTxStatus(httpCode: Int): ExplorerTxStatus = when (httpCode) {
+    200 -> ExplorerTxStatus.KNOWN
+    404 -> ExplorerTxStatus.UNKNOWN
+    else -> ExplorerTxStatus.UNAVAILABLE
+}
+
+/** The answer to a removal the user asked for. Only [RECORDED] changed anything. */
+enum class UnconfirmedTxRemovalRequest {
+    /** The removal is recorded; a Rescan Blockchain (or, failing that, the next start) applies it. */
+    RECORDED,
+
+    /** The wallet does not hold it as an unconfirmed payment of its own (any more). */
+    NOT_ELIGIBLE,
+
+    /** A block explorer has the transaction: it is on the network and stays. */
+    ON_NETWORK,
+
+    /** No block explorer could be asked, so nothing proves it is not on the network. */
+    EXPLORER_UNAVAILABLE,
+
+    /** The wallet's own state could not be read or the removal could not be recorded. */
+    FAILED
+}
+
+/**
+ * Runs before the SDK loads its wallets: applies every owed removal that has not reached the SDK
+ * store yet (see `UnconfirmedTxRemoval.kt` for why it has to happen here).
+ *
+ * The transactions of a chain go children first: a transaction is excised only once no other
+ * owed transaction still in the store spends one of its outputs. Deleting a parent first would
+ * take the coin its child spends with it, and a child with no output of its own in this wallet
+ * would then no longer be recognisable as the wallet's.
+ *
+ * Fail closed throughout: an owed-removals store that cannot be read deletes nothing, and a
+ * removal whose rows could not be deleted, or whose progress could not be recorded, stays owed
+ * for the next start, together with everything not yet applied (its parents must not be judged
+ * with it still in the store). A transaction that gained a block meanwhile, or that something
+ * not being removed spends, is kept and its removal dropped. Never throws except cancellation,
+ * so it cannot stop the SDK from starting.
+ */
+internal suspend fun applyOwedUnconfirmedTxRemovals(config: UnconfirmedTxRemovalConfig, db: SupportSQLiteDatabase) {
+    val log = LoggerFactory.getLogger("de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemoval")
+    var pending = try {
+        config.getAllOrThrow().filterNot { it.excised }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.error("owed transaction removals could not be read; removing nothing", e)
+        return
+    }
+    try {
+        while (pending.isNotEmpty()) {
+            val ready = pending.filter { removal ->
+                val others = pending.filter { it !== removal && it.walletIdHex == removal.walletIdHex }
+                    .map { it.txIdHex }.toSet()
+                others.isEmpty() || spendersOf(db, removal).none { it in others }
+            }
+            if (ready.isEmpty()) {
+                // unreachable: transactions cannot spend one another in a circle
+                log.error("{} owed transaction removal(s) depend on one another; leaving them", pending.size)
+                return
+            }
+            for (removal in ready) {
+                val walletId = requireNotNull(walletIdFromHex(removal.walletIdHex)) { "malformed wallet id" }
+                val wireTxid = requireNotNull(wireTxidBytesOrNull(removal.txIdHex)) { "malformed transaction id" }
+                when (val outcome = exciseUnconfirmedTransaction(db, walletId, wireTxid)) {
+                    UnconfirmedTxExcision.EXCISED, UnconfirmedTxExcision.ALREADY_GONE -> {
+                        config.markExcised(removal)
+                        log.info("unconfirmed transaction {} removed from the SDK store ({})", removal.txIdHex, outcome)
+                    }
+                    UnconfirmedTxExcision.KEPT_CONFIRMED,
+                    UnconfirmedTxExcision.KEPT_NOT_THIS_WALLET,
+                    UnconfirmedTxExcision.KEPT_SPENT_BY_ANOTHER -> {
+                        config.remove(removal)
+                        log.info("transaction {} kept, its removal is dropped ({})", removal.txIdHex, outcome)
+                    }
+                }
+            }
+            pending = pending - ready.toSet()
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.error("could not apply an owed transaction removal; what is left stays owed", e)
+    }
+}
+
+/** The transactions the store has as spending an output of [removal]'s transaction, as display hex. */
+private fun spendersOf(db: SupportSQLiteDatabase, removal: OwedUnconfirmedTxRemoval): List<String> {
+    val walletId = requireNotNull(walletIdFromHex(removal.walletIdHex)) { "malformed wallet id" }
+    val wireTxid = requireNotNull(wireTxidBytesOrNull(removal.txIdHex)) { "malformed transaction id" }
+    return walletSpendersOf(db, walletId, wireTxid).map(::displayTxidHex)
+}
+
+/**
+ * "Remove if Not on Network" for an unconfirmed transaction of this wallet and the chain of dead
+ * transactions it belongs to (`UnconfirmedTxRemoval.kt`).
+ *
+ * A payment the network never accepted keeps the coins it spent out of reach, and when it was
+ * made through a payment request it blocks every further payment
+ * ([PendingDirectPaymentVerifier.hasUnprotectedPendingPayment]) for as long as it has neither an
+ * InstantSend lock nor a block. Removing it frees both.
+ *
+ * In three steps, each safe to repeat and each leaving the next one owed across a process death:
+ * 1. [request] checks that the wallet holds it unconfirmed and that a block explorer does not have
+ *    it, then records the removal ([UnconfirmedTxRemovalConfig]). Nothing is deleted yet.
+ * 2. [applyOwedUnconfirmedTxRemovals] deletes its rows from the SDK store while no engine holds
+ *    them: in the Rescan Blockchain the request is followed by ([applyDuringRescan]), or,
+ *    should the process die first, before the wallets load at the next start.
+ * 3. [finishOwed] then settles the app's own records and arms a filter rescan from before the
+ *    transaction was first seen, which restores it should it be in a block after all.
+ *
+ * Not removed: the copy the frozen dashj wallet may hold, and the transaction's metadata (memo,
+ * service, gift card). If the payment does reach the network later, ordinary sync brings it back
+ * and that metadata still applies.
+ */
+@Singleton
+class UnconfirmedTxRemovalService @Inject constructor(
+    private val sdkService: DashSdkService,
+    private val config: UnconfirmedTxRemovalConfig,
+    private val instantSendLockDao: InstantSendLockDao,
+    private val txDisplayCacheDao: TxDisplayCacheDao,
+    private val pendingPaymentVerifier: Lazy<PendingDirectPaymentVerifier>,
+    private val cutoverCoordinator: CutoverCoordinator,
+    private val explorer: TransactionExplorer,
+    private val walletBinder: Lazy<SdkWalletBinder>,
+    private val dashPayConfig: DashPayConfig
+) {
+    private val requestMutex = Mutex()
+    private val finishMutex = Mutex()
+
+    /** One transaction of a removal: what is recorded for it. */
+    private class Member(val txId: String, val firstSeenSecs: Long)
+
+    /** What the wallet's own state says about a removal of [txId]: the wallet, and the store to read. */
+    private class Candidate(
+        val walletIdHex: String,
+        val walletId: ByteArray,
+        val store: SupportSQLiteDatabase,
+        val member: Member
+    )
+
+    /** A chain could not be collected, with the answer to give. */
+    private class RefusedException(val answer: UnconfirmedTxRemovalRequest) : Exception()
+
+    /**
+     * Whether the removal can be offered for [txIdHex] right now: the SDK owns L1, the wallet
+     * holds it as an unconfirmed transaction of a removable kind, and no removal of it is owed
+     * already. False whenever any of that cannot be read. Does not ask the explorer.
+     */
+    suspend fun isOffered(txIdHex: String): Boolean = try {
+        candidateOrNull(normalized(txIdHex)) != null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("could not tell whether a transaction can be removed; not offering it", e)
+        false
+    }
+
+    /**
+     * Records the removal of [txIdHex] if it qualifies and a block explorer does not have it,
+     * together with the rest of its chain ([collectChain]). The wallet's state is read again
+     * after the explorer answered, since that wait can be long enough for a block to arrive or
+     * for the wallet to be replaced; what changed in between is caught once more when the rows
+     * are deleted ([exciseUnconfirmedTransaction]).
+     */
+    suspend fun request(txIdHex: String): UnconfirmedTxRemovalRequest = requestMutex.withLock {
+        val txId = normalized(txIdHex)
+        try {
+            val before = candidateOrNull(txId) ?: return@withLock UnconfirmedTxRemovalRequest.NOT_ELIGIBLE
+            when (explorer.lookup(txId)) {
+                ExplorerTxStatus.KNOWN -> return@withLock UnconfirmedTxRemovalRequest.ON_NETWORK
+                ExplorerTxStatus.UNAVAILABLE -> return@withLock UnconfirmedTxRemovalRequest.EXPLORER_UNAVAILABLE
+                ExplorerTxStatus.UNKNOWN -> Unit
+            }
+            val chain = collectChain(before)
+            val now = candidateOrNull(txId)
+            if (now == null || now.walletIdHex != before.walletIdHex) {
+                return@withLock UnconfirmedTxRemovalRequest.NOT_ELIGIBLE
+            }
+            config.addAll(chain.map { OwedUnconfirmedTxRemoval(now.walletIdHex, it.txId, it.firstSeenSecs) })
+            log.info(
+                "removal of unconfirmed transaction {} recorded with {} dependent transaction(s); " +
+                    "it is applied by the next blockchain rescan, or at the next start",
+                txId,
+                chain.size - 1
+            )
+            UnconfirmedTxRemovalRequest.RECORDED
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RefusedException) {
+            e.answer
+        } catch (e: Exception) {
+            log.error("could not record the removal of an unconfirmed transaction", e)
+            UnconfirmedTxRemovalRequest.FAILED
+        }
+    }
+
+    /**
+     * Everything that has to go with [picked], which the explorer has already said the network
+     * does not have:
+     * - going up, each unconfirmed transaction that created a coin a member spends, when the
+     *   explorer does not have it either. One the explorer knows is alive: it stays, and so does
+     *   everything above it;
+     * - going down, every transaction that spends a coin a member created. With its input gone it
+     *   can never confirm, and left behind it would keep [exciseUnconfirmedTransaction] from
+     *   deleting the member. The explorer is asked all the same: one it knows contradicts the
+     *   answer given for its parent, and the whole removal is refused.
+     *
+     * Every member must qualify by itself ([unconfirmedTxRemovalEligibility]); a chain that
+     * reaches one that does not (an asset lock funded by a dead coin, say) is refused rather than
+     * half removed.
+     *
+     * @throws RefusedException when the chain cannot be removed as a whole
+     */
+    private suspend fun collectChain(picked: Candidate): List<Member> {
+        val members = LinkedHashMap<String, Member>().apply { put(picked.member.txId, picked.member) }
+        val alive = HashSet<String>()
+        val queue = ArrayDeque(listOf(picked.member.txId))
+        while (queue.isNotEmpty()) {
+            val current = requireNotNull(wireTxidBytesOrNull(queue.removeFirst()))
+            val (parents, children) = withContext(Dispatchers.IO) {
+                walletParentsOf(picked.store, picked.walletId, current).map(::displayTxidHex) to
+                    walletSpendersOf(picked.store, picked.walletId, current).map(::displayTxidHex)
+            }
+            for (parent in parents) {
+                if (parent in members || parent in alive) continue
+                // A confirmed parent is the ordinary case: the coin is real and simply becomes unspent.
+                val member = memberOrNull(picked, parent) ?: continue
+                when (explorer.lookup(parent)) {
+                    ExplorerTxStatus.KNOWN -> alive += parent
+                    ExplorerTxStatus.UNAVAILABLE ->
+                        throw RefusedException(UnconfirmedTxRemovalRequest.EXPLORER_UNAVAILABLE)
+                    ExplorerTxStatus.UNKNOWN -> {
+                        members[parent] = member
+                        queue += parent
+                    }
+                }
+            }
+            for (child in children) {
+                if (child in members) continue
+                val member = memberOrNull(picked, child)
+                    ?: throw RefusedException(UnconfirmedTxRemovalRequest.NOT_ELIGIBLE)
+                when (explorer.lookup(child)) {
+                    ExplorerTxStatus.KNOWN -> throw RefusedException(UnconfirmedTxRemovalRequest.ON_NETWORK)
+                    ExplorerTxStatus.UNAVAILABLE ->
+                        throw RefusedException(UnconfirmedTxRemovalRequest.EXPLORER_UNAVAILABLE)
+                    ExplorerTxStatus.UNKNOWN -> {
+                        members[child] = member
+                        queue += child
+                    }
+                }
+            }
+            if (members.size > MAX_CHAIN) {
+                log.warn("an unconfirmed transaction's chain is longer than {}; not removing it", MAX_CHAIN)
+                throw RefusedException(UnconfirmedTxRemovalRequest.NOT_ELIGIBLE)
+            }
+        }
+        return members.values.toList()
+    }
+
+    /**
+     * Rescan Blockchain's part in removing unconfirmed transactions, for a caller that has
+     * stopped the SDK engines and starts them again afterwards (the rescan command):
+     * 1. every unconfirmed transaction of the loaded wallet that qualifies by itself is recorded
+     *    for removal ([recordEveryUnconfirmed]). No explorer is asked: the filter rescan the
+     *    command owes next restores the ones that are in a block, and the engine's mempool sync the
+     *    ones the network still holds. One that the network has dropped stays gone, which is the
+     *    point; one that only this device still knew about is gone too, and its payee, if it kept
+     *    the signed transaction, can still broadcast it;
+     * 2. the SDK wallet manager is reloaded from the database
+     *    ([DashSdkService.reloadWalletManager]), which applies what is owed, those and anything
+     *    the user asked for earlier, without a process restart.
+     *
+     * The reload runs on every rescan, with or without something to drop: a rescan is the
+     * user asking for the wallet's state to be rebuilt, and what the engine holds in memory only
+     * (reservations, pending-spend holds) is part of that state. Never throws except
+     * cancellation: what could not be recorded is simply not dropped, and what could not be
+     * applied stays owed and is applied at the next process start instead.
+     */
+    suspend fun applyDuringRescan() {
+        try {
+            recordEveryUnconfirmed()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.error("could not record the unconfirmed transactions to drop at this rescan", e)
+        }
+        try {
+            val reloaded = sdkService.reloadWalletManager()
+            if (reloaded) {
+                walletBinder.get().resetForRuntimeReload()
+            }
+            log.info("rescan: SDK wallet manager {}", if (reloaded) "reloaded" else "not running, nothing reloaded")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.error("could not reload the SDK wallets for the rescan; owed removals stay owed", e)
+        }
+    }
+
+    /**
+     * Records the removal of every unconfirmed transaction of the loaded wallet that qualifies
+     * ([unconfirmedTxRemovalEligibility]: not InstantSend-locked, and of a removable kind), in
+     * one write. Does nothing unless the SDK owns L1 and exactly one wallet is loaded.
+     *
+     * @throws Exception when the wallet's state or the lock table cannot be read; nothing is
+     *   recorded then
+     */
+    private suspend fun recordEveryUnconfirmed() {
+        if (!cutoverCoordinator.sdkOwnsL1Flow().first()) return
+        val db = sdkService.databaseOrNull() ?: return
+        val walletIdHex = sdkService.loadedWalletIds().singleOrNull()?.lowercase(Locale.ROOT) ?: return
+        val walletId = walletIdFromHex(walletIdHex) ?: return
+        val store = withContext(Dispatchers.IO) { db.openHelper.readableDatabase }
+        val unconfirmed = withContext(Dispatchers.IO) { unconfirmedWalletTxids(store, walletId) }.map(::displayTxidHex)
+        val members = unconfirmed.mapNotNull { eligibleMemberOrNull(store, walletId, it) }
+        if (members.isEmpty()) return
+        config.addAll(members.map { OwedUnconfirmedTxRemoval(walletIdHex, it.txId, it.firstSeenSecs) })
+        log.info("rescan: {} unconfirmed transaction(s) recorded for removal", members.size)
+    }
+
+    /**
+     * Finishes every removal whose rows are already gone from the SDK store: the pending-payment
+     * record is settled, the history row deleted and a filter rescan armed, in that order, and
+     * only then is the removal forgotten. A step that cannot be done leaves the removal owed; the
+     * next call starts over, and every step is safe to repeat. Never throws except cancellation.
+     */
+    suspend fun finishOwed() = finishMutex.withLock {
+        try {
+            val excised = config.getAllOrThrow().filter { it.excised }
+            if (excised.isEmpty()) return@withLock
+            sdkService.ensureStarted()
+            val loaded = sdkService.loadedWalletIds().map { it.lowercase(Locale.ROOT) }
+            for (removal in excised) {
+                // Only for the wallet that is loaded now: another wallet's removal waits for it.
+                if (removal.walletIdHex !in loaded) continue
+                finish(removal)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.error("could not finish the owed transaction removals; they stay owed", e)
+        }
+    }
+
+    private suspend fun finish(removal: OwedUnconfirmedTxRemoval) {
+        if (!pendingPaymentVerifier.get().discardRemovedByUser(Sha256Hash.wrap(removal.txIdHex))) {
+            log.warn("the pending payment of removed transaction {} is not settled yet", removal.txIdHex)
+            return
+        }
+        txDisplayCacheDao.deleteByIds(listOf(removal.txIdHex))
+        // The safety net that restores a removed transaction that is in a block after all. Not
+        // needed while a Rescan Blockchain is owed: that one rescans from the wallet's birth,
+        // which is never later than this one's start.
+        if (!fullRescanOwed()) {
+            // An unknown first-seen time rescans from the wallet's birth (null).
+            if (!sdkService.armSpvRescan(removal.walletIdHex, removal.firstSeenSecs.takeIf { it > 0 })) {
+                log.warn("the recovery rescan for removed transaction {} could not be armed yet", removal.txIdHex)
+                return
+            }
+        }
+        config.remove(removal)
+        log.info("removal of unconfirmed transaction {} finished", removal.txIdHex)
+    }
+
+    /**
+     * Whether a Rescan Blockchain's rewind to the wallet's birth is owed
+     * ([DashPayConfig.SDK_RECOVERY_RESCAN_OWED]). An unreadable flag reads as not owed, so the
+     * removal arms its own rescan: rescanning twice is only slower.
+     */
+    private suspend fun fullRescanOwed(): Boolean = try {
+        dashPayConfig.getPreservingErrors(DashPayConfig.SDK_RECOVERY_RESCAN_OWED) == true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("could not read whether a full rescan is owed; arming the removal's own rescan", e)
+        false
+    }
+
+    /** [txId] as the transaction a removal is asked for, or null when it cannot be. Throws on an unreadable state. */
+    private suspend fun candidateOrNull(txId: String): Candidate? {
+        if (!cutoverCoordinator.sdkOwnsL1Flow().first()) return null
+        val db = sdkService.databaseOrNull() ?: return null
+        val walletIdHex = sdkService.loadedWalletIds().singleOrNull()?.lowercase(Locale.ROOT) ?: return null
+        val walletId = walletIdFromHex(walletIdHex) ?: return null
+        if (config.getAllOrThrow().any { it.walletIdHex == walletIdHex && it.txIdHex == txId }) return null
+        val store = withContext(Dispatchers.IO) { db.openHelper.readableDatabase }
+        val member = eligibleMemberOrNull(store, walletId, txId) ?: return null
+        return Candidate(walletIdHex, walletId, store, member)
+    }
+
+    /** [txId] as a member of [picked]'s chain when it qualifies for removal by itself, else null. */
+    private suspend fun memberOrNull(picked: Candidate, txId: String): Member? =
+        eligibleMemberOrNull(picked.store, picked.walletId, txId)
+
+    private suspend fun eligibleMemberOrNull(store: SupportSQLiteDatabase, walletId: ByteArray, txId: String): Member? {
+        val wireTxid = wireTxidBytesOrNull(txId) ?: return null
+        val locked = instantSendLockDao.getLockedTxIds(listOf(txId)).isNotEmpty()
+        return withContext(Dispatchers.IO) {
+            val row = readUnconfirmedTxRemovalRow(store, wireTxid)
+            val touchesWallet = row != null && countWalletCoinsTouchedBy(store, walletId, wireTxid) > 0
+            if (row != null &&
+                unconfirmedTxRemovalEligibility(row, locked, touchesWallet) == UnconfirmedTxRemovalEligibility.ELIGIBLE
+            ) {
+                Member(txId, row.firstSeenSecs)
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun normalized(txIdHex: String) = txIdHex.lowercase(Locale.ROOT)
+
+    private companion object {
+        private val log = LoggerFactory.getLogger(UnconfirmedTxRemovalService::class.java)
+
+        /** More transactions than any real chain of unconfirmed wallet payments; bounds the explorer calls. */
+        private const val MAX_CHAIN = 25
+    }
+}

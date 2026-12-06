@@ -552,6 +552,44 @@ class PendingDirectPaymentVerifierTest {
     }
 
     @Test
+    fun `discarding a payment the user removed frees the inputs, the record and the funding gate`() = runBlocking {
+        val tx = createTransaction()
+        verifier.quarantine(tx, paymentUrl, "CTXSpend")
+        assertTrue("no reservation is held, so it blocks SDK funding", verifier.hasUnprotectedPendingPayment())
+
+        assertTrue(verifier.discardRemovedByUser(tx.txId))
+
+        tx.inputs.forEach { assertFalse(wallet.isLockedOutput(it.outpoint)) }
+        coVerify { config.remove(tx.txId) }
+        assertFalse(verifier.isTracked(tx.txId))
+        assertFalse(verifier.hasUnprotectedPendingPayment())
+        // its metadata stays: should the payee still broadcast it, sync shows it with what was recorded
+        coVerify(exactly = 0) { metadataProvider.forgetTransaction(any()) }
+    }
+
+    @Test
+    fun `discarding a removed transaction that has no pending payment is already settled`() = runBlocking {
+        assertTrue(verifier.discardRemovedByUser(createTransaction().txId))
+        coVerify(exactly = 0) { config.remove(any()) }
+    }
+
+    @Test
+    fun `a removed transaction's payment is not discarded on an unreadable or foreign record`() = runBlocking {
+        val tx = createTransaction()
+        verifier.quarantine(tx, paymentUrl, "CTXSpend")
+        val stored = config.getAllOrThrow().single()
+
+        coEvery { config.getAllOrThrow() } returns listOf(stored.copy(walletId = "ff".repeat(32)))
+        assertFalse("another wallet's record", verifier.discardRemovedByUser(tx.txId))
+
+        coEvery { config.getAllOrThrow() } throws IllegalStateException("unreadable")
+        assertFalse("an unreadable store is not an empty one", verifier.discardRemovedByUser(tx.txId))
+
+        coVerify(exactly = 0) { config.remove(any()) }
+        tx.inputs.forEach { assertTrue(wallet.isLockedOutput(it.outpoint)) }
+    }
+
+    @Test
     fun `awaitRestored blocks until persisted quarantines have their locks back`() = runBlocking {
         val tx = createTransaction()
         val gate = CompletableDeferred<Unit>()

@@ -26,6 +26,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.dao.DashPayProfileDao
 import de.schildbach.wallet.service.PackageInfoProvider
+import de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalRequest
 import de.schildbach.wallet.ui.TransactionResultViewModel
 import de.schildbach.wallet.ui.compose_views.ComposeBottomSheet
 import de.schildbach.wallet.ui.dashpay.transactions.PrivateMemoDialog
@@ -113,6 +114,18 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
         }
 
         viewModel.init(txId)
+        contentBinding.removeTransactionCard.setOnClickListener { confirmRemoval() }
+        viewModel.removalState.observe(viewLifecycleOwner) { state ->
+            contentBinding.removeTransactionCard.isVisible = state.offered || state.inProgress
+            contentBinding.removeTransactionCard.isEnabled = !state.inProgress
+            contentBinding.removeTransaction.setText(
+                if (state.inProgress) R.string.transaction_remove_checking else R.string.transaction_remove_not_on_network
+            )
+            state.result?.let { result ->
+                viewModel.removalResultShown()
+                showRemovalResult(result)
+            }
+        }
         viewModel.transaction.filterNotNull().observe(viewLifecycleOwner) { tx ->
             // the transactionResultViewBinder.bind is called later
 
@@ -293,6 +306,58 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
 
     private fun imitateUserInteraction() {
         requireActivity().onUserInteraction()
+    }
+
+    private fun confirmRemoval() {
+        AdaptiveDialog.create(
+            null,
+            getString(R.string.transaction_remove_confirm_title),
+            getString(R.string.transaction_remove_confirm_message),
+            getString(R.string.button_cancel),
+            getString(R.string.transaction_remove_confirm_button)
+        ).show(requireActivity()) { confirmed ->
+            if (confirmed == true) {
+                viewModel.requestRemoval()
+            }
+        }
+    }
+
+    /**
+     * A recorded removal is applied by a Rescan Blockchain, which reloads the wallet without the
+     * transaction and then scans the chain again
+     * ([de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService]). Declining is
+     * safe: the removal stays recorded for the next rescan or the next start, whichever is first.
+     */
+    private fun showRemovalResult(result: UnconfirmedTxRemovalRequest) {
+        val activity = requireActivity()
+        if (result == UnconfirmedTxRemovalRequest.RECORDED) {
+            AdaptiveDialog.create(
+                null,
+                getString(R.string.transaction_remove_recorded_title),
+                getString(R.string.transaction_remove_recorded_message),
+                getString(R.string.button_close),
+                getString(R.string.transaction_remove_rescan_button)
+            ).show(activity) { rescan ->
+                if (rescan == true) {
+                    log.info("rescanning to apply the removal of an unconfirmed transaction")
+                    viewModel.rescanBlockchain()
+                    dismissAllowingStateLoss()
+                }
+            }
+            return
+        }
+        val message = when (result) {
+            UnconfirmedTxRemovalRequest.ON_NETWORK -> R.string.transaction_remove_on_network
+            UnconfirmedTxRemovalRequest.EXPLORER_UNAVAILABLE -> R.string.transaction_remove_explorer_unavailable
+            UnconfirmedTxRemovalRequest.NOT_ELIGIBLE -> R.string.transaction_remove_not_eligible
+            else -> R.string.transaction_remove_failed
+        }
+        AdaptiveDialog.create(
+            null,
+            getString(R.string.transaction_remove_failed_title),
+            getString(message),
+            getString(R.string.button_close)
+        ).show(activity)
     }
 
     private fun rescanBlockchain() {
