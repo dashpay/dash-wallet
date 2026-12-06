@@ -785,19 +785,37 @@ class ExternalSendViewModel internal constructor(
 
     /**
      * The request the confirm sheet shows, captured BEFORE authentication so the send is
-     * exactly what the user confirmed; null when there is nothing to confirm.
+     * exactly what the user confirmed; null when there is nothing to confirm. When the source
+     * balance became unknown with the sheet up (e.g. a shielded spend began reconciling), the
+     * sheet is closed (as [onDismissConfirm]) and null returned, so Confirm returns the user to
+     * the amount step instead of doing nothing; [submit] re-checks the same after authentication.
      */
     fun confirmedRequest(): ExternalSendRequest? {
         val state = _uiState.value
-        return state.confirm?.request?.takeIf { state.canContinueAmount }
+        val request = state.confirm?.request ?: return null
+        if (state.balance == null) {
+            onDismissConfirm()
+            return null
+        }
+        return request.takeIf { state.canContinueAmount }
     }
 
     /**
      * Authenticated: send [request]. Refused unless it is still the request on the confirm
-     * sheet (the sheet was dismissed or replaced while authenticating).
+     * sheet (the sheet was dismissed or replaced while authenticating), and while the source
+     * balance is unknown — e.g. a shielded spend began reconciling during authentication
+     * (`sendableShieldedBalance`). Only that readiness is re-checked, not the live amount: the
+     * captured [request] is what the user authorized. That refusal closes the sheet (as
+     * [onDismissConfirm]), so the user lands back on the amount step instead of re-authenticating
+     * against a Confirm that does nothing.
      */
     fun submit(request: ExternalSendRequest): Boolean {
-        if (_uiState.value.confirm?.request != request) return false
+        val state = _uiState.value
+        if (state.confirm?.request != request) return false
+        if (state.balance == null) {
+            onDismissConfirm()
+            return false
+        }
         if (!executor.submit(request)) return false
         _uiState.update { it.copy(confirm = null) }
         return true

@@ -91,11 +91,13 @@ class ShieldedTransferViewModelTest {
     // flows directly (both are observed live, not read once).
     private val poolSyncStatus = MutableStateFlow(ShieldedSyncStatus.READY)
     private val walletShieldingAvailable = MutableStateFlow(true)
+    private val spendReconciling = MutableStateFlow(false)
     private val shieldedService = mockk<ShieldedBalanceService> {
         coEvery { ensureShieldedReady() } returns true
         every { observeWalletShieldingAvailable() } returns walletShieldingAvailable
         every { observeShieldedBalance() } returns flowOf(Dash.parse("15.5"))
         every { shieldedSyncStatus } returns poolSyncStatus
+        every { shieldedSpendReconciling } returns spendReconciling
     }
     private val unshieldDestination =
         Address.fromBase58(TestNet3Params.get(), UNSHIELD_DESTINATION_BASE58)
@@ -510,6 +512,152 @@ class ShieldedTransferViewModelTest {
                     "available $availableCredits, required $requiredCredits"
             )
         )
+
+    /**
+     * thepastaclaw (S1): while a shielded spend reconciles the note store can still count
+     * its reserved inputs, so Max from the pool is unavailable (the External Send rule,
+     * `sendableShieldedBalance`); once it settles Max fills in the balance again.
+     */
+    @Test
+    fun maxFromShielded_isUnavailableWhileASpendReconciles() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onSwapDirection()
+        spendReconciling.value = true
+
+        vm.onMaxClick()
+        assertFalse(vm.uiState.value.maxSelected)
+        assertEquals("0", vm.uiState.value.amountText)
+
+        spendReconciling.value = false
+        vm.onMaxClick()
+        assertTrue(vm.uiState.value.maxSelected)
+        assertEquals(Dash.parse("15.5"), vm.uiState.value.amount)
+    }
+
+    /**
+     * thepastaclaw (#1724): a Max selected while READY stayed continuable when a reconciliation
+     * started afterwards, with [ShieldedTransferUIState.amount] still resolving to the raw pool
+     * balance. The active proposal is gated live: not continuable while reconciling (Continue
+     * opens no confirm sheet), continuable again once it settles.
+     */
+    @Test
+    fun maxFromShielded_selectedWhileReady_cannotContinueOnceASpendReconciles() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onSwapDirection()
+        vm.onMaxClick()
+        assertTrue(vm.uiState.value.maxSelected)
+        assertTrue(vm.uiState.value.canContinue)
+
+        spendReconciling.value = true
+        assertTrue("the selection itself is kept", vm.uiState.value.maxSelected)
+        assertFalse(vm.uiState.value.sourceBalanceSendable)
+        assertFalse(vm.uiState.value.canContinue)
+        vm.onContinue()
+        assertFalse("the raw balance is not offered for confirmation", vm.uiState.value.showConfirm)
+
+        spendReconciling.value = false
+        assertTrue(vm.uiState.value.canContinue)
+        vm.onContinue()
+        assertTrue(vm.uiState.value.showConfirm)
+    }
+
+    /** The External Send rule: an unknown shielded balance blocks a typed amount from the pool too. */
+    @Test
+    fun typedAmountFromShielded_cannotContinueWhileASpendReconciles() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onSwapDirection()
+        vm.onKeyInput("1")
+        assertTrue(vm.uiState.value.canContinue)
+
+        spendReconciling.value = true
+        assertFalse(vm.uiState.value.canContinue)
+
+        spendReconciling.value = false
+        assertTrue(vm.uiState.value.canContinue)
+    }
+
+    /**
+     * thepastaclaw (#1724): a confirm sheet opened while the pool was sendable kept an enabled
+     * Confirm after a reconciliation started, and [ShieldedTransferViewModel.onConfirm] checked
+     * only `canSubmit`. The captured amount is still not re-validated, but nothing is submitted
+     * while the shielded inputs are unknown; once the reconciliation settles the same captured
+     * amount submits.
+     */
+    @Test
+    fun maxFromShielded_confirmSheetOpenWhenASpendStartsReconciling_doesNotSubmitUntilItSettles() =
+        runTest(dispatcher) {
+            coEvery { shieldedService.withdrawToCore(any(), any()) } returns SdkWriteResult.Broadcast(Unit)
+            val vm = viewModel()
+            vm.onSwapDirection()
+            vm.onMaxClick()
+            vm.onContinue()
+            assertTrue(vm.uiState.value.showConfirm)
+            val captured = vm.uiState.value.amount
+
+            spendReconciling.value = true
+            vm.onConfirm(captured)
+            coVerify(exactly = 0) { shieldedService.withdrawToCore(any(), any()) }
+            assertEquals(ShieldedSubmitState.Idle, vm.uiState.value.submitState)
+            assertFalse("the refused sheet closes back to the editor", vm.uiState.value.showConfirm)
+            assertTrue("the Max selection itself is kept", vm.uiState.value.maxSelected)
+            vm.onConfirm(captured) // a stale second Confirm with no sheet does nothing
+            coVerify(exactly = 0) { shieldedService.withdrawToCore(any(), any()) }
+
+            spendReconciling.value = false
+            vm.onContinue()
+            assertTrue(vm.uiState.value.showConfirm)
+            vm.onConfirm(captured)
+            coVerify(exactly = 1) { shieldedService.withdrawToCore(UNSHIELD_DESTINATION_BASE58, Dash.parse("15.5")) }
+            assertEquals(ShieldedSubmitState.Success, vm.uiState.value.submitState)
+        }
+
+    @Test
+    fun typedAmountFromShielded_confirmSheetOpenWhenASpendStartsReconciling_doesNotSubmit() = runTest(dispatcher) {
+        coEvery { shieldedService.withdrawToCore(any(), any()) } returns SdkWriteResult.Broadcast(Unit)
+        val vm = viewModel()
+        vm.onSwapDirection()
+        vm.onKeyInput("1")
+        vm.onContinue()
+        val captured = vm.uiState.value.amount
+
+        spendReconciling.value = true
+        vm.onConfirm(captured)
+        coVerify(exactly = 0) { shieldedService.withdrawToCore(any(), any()) }
+        assertFalse(vm.uiState.value.showConfirm)
+
+        spendReconciling.value = false
+        vm.onContinue()
+        vm.onConfirm(captured)
+        coVerify(exactly = 1) { shieldedService.withdrawToCore(UNSHIELD_DESTINATION_BASE58, Dash.parse("1")) }
+    }
+
+    @Test
+    fun toShielded_confirm_isNotGatedByAShieldedReconciliation() = runTest(dispatcher) {
+        coEvery { shieldedService.shieldFromWallet(any()) } returns
+            SdkWriteResult.Broadcast(ShieldFromWalletOutcome.COMPLETED)
+        val vm = viewModel()
+        vm.onKeyInput("1")
+        vm.onContinue()
+        spendReconciling.value = true
+        vm.onConfirm(vm.uiState.value.amount)
+        coVerify(exactly = 1) { shieldedService.shieldFromWallet(Dash.parse("1")) }
+    }
+
+    @Test
+    fun typedAmountToShielded_isNotGatedByAShieldedReconciliation() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onKeyInput("1")
+        spendReconciling.value = true
+        assertTrue(vm.uiState.value.canContinue)
+    }
+
+    @Test
+    fun maxToShielded_isNotGatedByAShieldedReconciliation() = runTest(dispatcher) {
+        val vm = viewModel()
+        spendReconciling.value = true
+        vm.onMaxClick()
+        assertTrue(vm.uiState.value.maxSelected)
+    }
 
     @Test
     fun maxFromShielded_confirm_isMaxSpend_executorRetriesFeeAdjusted() = runTest(dispatcher) {
@@ -999,6 +1147,51 @@ class ShieldedTransferViewModelTest {
         vm.onConfirm(captured)
 
         coVerify(exactly = 0) { shieldedService.shieldFromWallet(any()) }
+        assertFalse("the refused sheet closes back to the editor", vm.uiState.value.showConfirm)
+        assertEquals(ShieldedSubmitState.Idle, vm.uiState.value.submitState)
+    }
+
+    @Test
+    fun onConfirm_fromShielded_poolLeavesReadyWithTheSheetOpen_closesItWithoutSubmitting() = runTest(dispatcher) {
+        coEvery { shieldedService.withdrawToCore(any(), any()) } returns SdkWriteResult.Broadcast(Unit)
+        val vm = viewModel()
+        vm.onSwapDirection()
+        vm.onKeyInput("1")
+        vm.onContinue()
+        assertTrue(vm.uiState.value.showConfirm)
+        val captured = vm.uiState.value.amount
+
+        poolSyncStatus.value = ShieldedSyncStatus.SYNCING
+        vm.onConfirm(captured)
+        coVerify(exactly = 0) { shieldedService.withdrawToCore(any(), any()) }
+        assertFalse(vm.uiState.value.showConfirm)
+
+        poolSyncStatus.value = ShieldedSyncStatus.READY
+        vm.onContinue()
+        vm.onConfirm(captured)
+        coVerify(exactly = 1) { shieldedService.withdrawToCore(UNSHIELD_DESTINATION_BASE58, Dash.parse("1")) }
+    }
+
+    @Test
+    fun onConfirm_whileASubmitIsProving_changesNothing() = runTest(dispatcher) {
+        val gate = CompletableDeferred<SdkWriteResult<ShieldFromWalletOutcome>>()
+        coEvery { shieldedService.shieldFromWallet(any()) } coAnswers { gate.await() }
+        val vm = viewModel()
+        vm.typeAmountAndConfirm()
+        assertEquals(ShieldedSubmitState.Proving, vm.uiState.value.submitState)
+
+        val before = vm.uiState.value
+        vm.onConfirm(Dash.parse("1"))
+        assertEquals(before, vm.uiState.value)
+        // Not-ready while in flight: still nothing (the in-flight refusal comes first).
+        poolSyncStatus.value = ShieldedSyncStatus.SYNCING
+        val afterPoolChange = vm.uiState.value
+        vm.onConfirm(Dash.parse("1"))
+        assertEquals(afterPoolChange, vm.uiState.value)
+        assertEquals(ShieldedSubmitState.Proving, vm.uiState.value.submitState)
+        coVerify(exactly = 1) { shieldedService.shieldFromWallet(any()) }
+
+        gate.complete(SdkWriteResult.Broadcast(ShieldFromWalletOutcome.COMPLETED))
     }
 
     @Test
