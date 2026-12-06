@@ -151,6 +151,12 @@ data class L1TxUiRecord(
     val isCoinbase: Boolean get() = transactionTypeKind == TX_TYPE_KIND_COINBASE
 
     /**
+     * A masternode special transaction: provider registration, registrar update, service
+     * update or revocation (dashwallet-ios `isMasternodeTransaction`).
+     */
+    val isMasternodeSpecialTx: Boolean get() = transactionTypeKind in TX_TYPE_KINDS_MASTERNODE
+
+    /**
      * The SDK's TXO-parent STUB, not a transaction yet. When an output lands
      * before its transaction, the SDK writes `TransactionEntity(txid,
      * ByteArray(0))` so the TXO foreign key holds: context 0, direction 0,
@@ -248,6 +254,117 @@ internal data class L1TxRowPlan(
 )
 
 internal fun planL1TxRow(
+    record: L1TxUiRecord,
+    assetLockKind: AssetLockKind? = null,
+    contact: ResolvedTxContact? = null,
+    contactSignedNet: Long? = null,
+    lockPending: Boolean = false,
+    lockStatusRaw: Int? = null,
+    shieldRecipientAddress: String? = null
+): L1TxRowPlan {
+    val shape = planL1TxRowShape(
+        record, assetLockKind, contact, contactSignedNet, lockPending, lockStatusRaw, shieldRecipientAddress
+    )
+    val flags = l1CategoryFlags(
+        shape.filterFlags,
+        record,
+        assetLockKind,
+        contactShaped = contact != null && contactSignedNet != null
+    )
+    return if (flags == shape.filterFlags) shape else shape.copy(filterFlags = flags)
+}
+
+/**
+ * The SDK record's Home filter categories applied to [flags] (dashwallet-ios
+ * `categories(of:)` parity). Decided by what the record and its asset-lock [kind] prove;
+ * anything else returns [flags] unchanged (the plain Sent/Received shapes, a record whose
+ * `transactionTypeKind` is not known yet, an asset lock whose kind was not resolved this
+ * pass, a contact-shaped row), so a row is never re-flagged from missing evidence:
+ * - a coinbase: Rewards only (never Received);
+ * - a masternode special tx (ProRegTx, ProUpServTx, ProUpRegTx, ProUpRevTx): Masternode only;
+ * - a proven plain internal transfer ([isProvenPlainInternal]): no movement category at
+ *   all, so it shows only under "All". This repairs a self-payment the dashj writer cached
+ *   with Sent before the cutover; the SDK row shape already writes 0 for one;
+ * - the own Core → Shielded shield ([AssetLockKind.SHIELD]): Shielded sent only (iOS: an
+ *   own pool move is `.moved`, which adds no Sent);
+ * - a Core → Shielded payment to someone else or to an owner the app cannot tell
+ *   ([AssetLockKind.isShieldSend]): Shielded sent AND Sent (iOS: a shielded transfer whose
+ *   direction is sent);
+ * - the own Shielded → Core withdrawal payout ([AssetLockKind.UNSHIELD]): Shielded received
+ *   only (iOS carves a shielded withdrawal receipt out of Received);
+ * - an AssetUnlock this wallet's pool did not author ([AssetLockKind.UNSHIELD_EXTERNAL]):
+ *   Received only. It carries no source (a Platform withdrawal looks the same), and iOS
+ *   counts only the app's own withdrawals as Shielded received.
+ * Only the movement bits ([TxDisplayCacheEntry.MOVEMENT_CATEGORY_FLAGS]) are replaced: the
+ * gift-card and CoinJoin bits stay. Idempotent. Pure.
+ *
+ * [contactShaped]: the row is, or may be, a DashPay contact payment, whose Sent/Received
+ * comes from the engine's signed net rather than from the record's direction (see
+ * [planL1TxRowShape]). Such a row is never cleared as an internal transfer.
+ */
+internal fun l1CategoryFlags(flags: Int, record: L1TxUiRecord, kind: AssetLockKind?, contactShaped: Boolean): Int {
+    val categories = when {
+        record.isCoinbase -> TxDisplayCacheEntry.FLAG_REWARDS
+        record.isMasternodeSpecialTx -> TxDisplayCacheEntry.FLAG_MASTERNODE
+        isProvenPlainInternal(record, kind, contactShaped) -> 0
+        // A kind counts only on the direction its row shape applies it to: a lock
+        // (shield) is never INCOMING, an AssetUnlock (unshield) is always INCOMING.
+        record.direction == L1TxUiDirection.INCOMING -> when (kind) {
+            AssetLockKind.UNSHIELD -> TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED
+            AssetLockKind.UNSHIELD_EXTERNAL -> TxDisplayCacheEntry.FLAG_RECEIVED
+            else -> return flags
+        }
+        else -> when (kind) {
+            AssetLockKind.SHIELD -> TxDisplayCacheEntry.FLAG_SHIELDED_SENT
+            AssetLockKind.SHIELD_EXTERNAL, AssetLockKind.SHIELD_UNDECIDED ->
+                TxDisplayCacheEntry.FLAG_SHIELDED_SENT or TxDisplayCacheEntry.FLAG_SENT
+            else -> return flags
+        }
+    }
+    return TxDisplayCacheEntry.withExclusiveCategories(flags, categories)
+}
+
+/**
+ * The `transactionTypeKind`s a plain internal transfer can have: a Standard transaction or a
+ * CoinJoin round. Anything else (an asset lock or unlock, the not-yet-populated sentinel, a
+ * kind this app does not know) is not proof of a plain self-move.
+ */
+private val TX_TYPE_KINDS_PLAIN_INTERNAL: Set<Int> = setOf(TX_TYPE_KIND_STANDARD, TX_TYPE_KIND_COINJOIN)
+
+/**
+ * Whether [record] is PROVEN to be a plain internal transfer: the case where
+ * [planL1TxRowShape] renders "Internal" with no filter category (an INTERNAL/COINJOIN
+ * direction, no asset-lock [kind], not a contact-shaped row), narrowed by the record's
+ * type kind. The shape takes a null [kind] as "plain"; here a null kind is not enough,
+ * because an asset lock or unlock whose kind was not resolved this pass also arrives with a
+ * null kind and must keep its Sent. So the type kind must be known and one of
+ * [TX_TYPE_KINDS_PLAIN_INTERNAL]; an unknown type kind (the per-account event feed) proves
+ * nothing. Coinbase and masternode records never get here ([l1CategoryFlags] decides them
+ * first). Pure.
+ */
+internal fun isProvenPlainInternal(record: L1TxUiRecord, kind: AssetLockKind?, contactShaped: Boolean): Boolean =
+    !contactShaped &&
+        kind == null &&
+        (record.direction == L1TxUiDirection.INTERNAL || record.direction == L1TxUiDirection.COINJOIN) &&
+        record.transactionTypeKind in TX_TYPE_KINDS_PLAIN_INTERNAL
+
+/**
+ * [existing] with [l1CategoryFlags] applied to its filter flags; [existing] itself when nothing
+ * changes. [contactShaped] as in [l1CategoryFlags]: pass true when this pass resolved a contact
+ * for the txid or the cached row already carries one.
+ */
+internal fun withL1CategoryFlags(
+    existing: TxDisplayCacheEntry,
+    record: L1TxUiRecord,
+    kind: AssetLockKind?,
+    contactShaped: Boolean
+): TxDisplayCacheEntry {
+    val flags = l1CategoryFlags(existing.filterFlags, record, kind, contactShaped)
+    return if (flags == existing.filterFlags) existing else existing.copy(filterFlags = flags)
+}
+
+/** The row shape of [planL1TxRow], before its filter categories ([l1CategoryFlags]). */
+private fun planL1TxRowShape(
     record: L1TxUiRecord,
     // The Platform-funding role of an INTERNAL/COINJOIN- or OUTGOING-recorded
     // asset lock, resolved app-side before this pure planner runs (null for a
@@ -366,8 +483,8 @@ internal fun planL1TxRow(
         // render it as the SENT Platform action it funded, not "Internal".
         // The shield/unshield pair are pool self-transfers, not payments, so
         // per the product spec they carry the INTERNAL (double-arrows)
-        // transfer icon; the fee-like kinds keep the sent arrow. Both keep
-        // FLAG_SENT so the shield stays findable under the Sent filter.
+        // transfer icon; the fee-like kinds keep the sent arrow. The shape carries
+        // FLAG_SENT; [l1CategoryFlags] then gives the shield kinds their Shielded categories.
         L1TxRowPlan(
             rowId = record.txidHex,
             titleRes = assetLockRowTitleRes(assetLockKind, lockStatusRaw),
@@ -426,9 +543,9 @@ internal fun planL1TxRow(
         // notification (planL1DisplaySync's notify guard is keyed on
         // isIncoming). Per the product spec the row carries the INTERNAL
         // (double-arrows) transfer treatment — same icon+background as the
-        // "Internal"/shield rows — while keeping its positive value and
-        // FLAG_RECEIVED (the transparent balance really does go up, so it
-        // stays findable under the Received filter).
+        // "Internal"/shield rows — while keeping its positive value. The shape
+        // carries FLAG_RECEIVED; [l1CategoryFlags] turns it into Shielded received
+        // (dashwallet-ios carves an own withdrawal receipt out of Received).
         L1TxRowPlan(
             rowId = record.txidHex,
             titleRes = assetLockRowTitleRes(assetLockKind),
@@ -1101,7 +1218,21 @@ internal fun planL1DisplaySync(
         //
         // The one edit EVERY row takes, the never-touch rows included: a time that is
         // impossible for the record's block (see [redatedFromBlock]).
-        val redated = redatedFromBlock(existing, record)
+        // Every existing row also takes its filter categories from the record
+        // ([l1CategoryFlags]): flags only, and only what the record and its resolved kind
+        // prove. This is how rows cached before the categories existed (schema < 25) or
+        // authored by the per-account event feed (no type kind) get them, and how a
+        // self-payment the dashj writer cached with Sent before the cutover loses it (a
+        // proven plain internal transfer fits no category). A contact row, resolved this
+        // pass or already attributed, is never cleared as internal: its direction is the
+        // engine's signed net, not the record's. An undecided kind never reaches this loop
+        // (its txid is left out of the pass).
+        val redated = withL1CategoryFlags(
+            redatedFromBlock(existing, record),
+            record,
+            kindByTxid[record.txidHex],
+            contactShaped = contact != null || existing.contactUserId != null || existing.contactUsername != null
+        )
         if (existing.hasErrors || existing.swapStatus != null ||
             (existing.filterFlags and TxDisplayCacheEntry.FLAG_GIFT_CARD) != 0 ||
             (existing.filterFlags and TxDisplayCacheEntry.FLAG_COINJOIN) != 0

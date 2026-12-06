@@ -70,7 +70,7 @@ import org.dash.wallet.integrations.maya.data.SwapOrderDao
         SwapOrder::class,
         InstantSendLockEntry::class
     ],
-    version = 24, // if increasing version, we need migrations to preserve tx/addr metadata,
+    version = 25, // if increasing version, we need migrations to preserve tx/addr metadata,
     exportSchema = true
 )
 @TypeConverters(RoomConverters::class, BlockchainStateRoomConverters::class)

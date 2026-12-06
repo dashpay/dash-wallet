@@ -30,7 +30,6 @@ import de.schildbach.wallet.database.AppDatabase
 import de.schildbach.wallet.database.dao.DashPayProfileDao
 import de.schildbach.wallet.database.dao.InvitationsDao
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
-import de.schildbach.wallet.transactions.TxFilterType
 import androidx.datastore.preferences.core.Preferences
 import androidx.lifecycle.viewModelScope
 import de.schildbach.wallet.data.UsernameSearchResult
@@ -60,6 +59,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
+import de.schildbach.wallet.transactions.TxFilterCategory
+import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import kotlinx.coroutines.test.*
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.Sha256Hash
@@ -313,8 +315,7 @@ class MainViewModelTest {
 
         mockkStatic(WorkManager::class)
         every { WorkManager.getInstance(any()) } returns workManagerMock
-        every { savedStateMock.get<TxFilterType>(eq("tx_direction")) } returns TxFilterType.ALL
-        every { savedStateMock.set<TxFilterType>(any(), any()) } just runs
+        every { savedStateMock.remove<Any>(any()) } returns null
     }
 
     @Test(timeout = 1000)
@@ -723,5 +724,90 @@ class MainViewModelTest {
                 "Dispatchers.IO) and keep property initializers off the wallet.",
             onMain.isEmpty()
         )
+    }
+
+    private fun newViewModel() = MainViewModel(
+        analyticsService,
+        configMock,
+        uiConfigMock,
+        exchangeRatesMock,
+        walletDataMock,
+        walletApp,
+        identityRepository,
+        platformRepo,
+        platformService,
+        platformSyncService,
+        blockchainIdentityConfigMock,
+        savedStateMock,
+        blockchainStateMock,
+        biometricHelper,
+        deviceInfoProvider,
+        invitationsDaoMock,
+        usernameRequestDaoMock,
+        userAgentDaoMock,
+        dashPayProfileDaoMock,
+        mockDashPayConfig,
+        dashPayContactRequestDao,
+        txDisplayCacheService,
+        coinJoinFundsMigrationService,
+        l1SyncStatusService,
+        contactRequestNotificationService,
+        swapProvider,
+        sdkBindRetryService,
+        shieldedBalanceService
+    )
+
+    /**
+     * The Home filter: starts unfiltered (nothing restored from saved state), takes the
+     * Rewards/Masternode gates from the history, and hands every selection's query mask
+     * to the history service as it changes — Only, toggle, the last-box rule and All.
+     */
+    @Test(timeout = 5000)
+    fun `transaction filter starts unfiltered, follows the gates and applies each change live`() = runBlocking {
+        val gates = MutableStateFlow(de.schildbach.wallet.transactions.TxFilterGates())
+        every { txDisplayCacheService.observeFilterGates() } returns gates
+        every { analyticsService.logEvent(any(), any()) } returns Unit
+
+        val viewModel = newViewModel()
+        // The filter an earlier version saved is dropped, never read back.
+        io.mockk.verify { savedStateMock.remove<Any>("tx_direction") }
+        io.mockk.verify(exactly = 0) { savedStateMock.get<Any>("tx_direction") }
+        io.mockk.verify { txDisplayCacheService.setFilter(0) }
+        assertTrue(viewModel.txFilterState.value.allSelected)
+
+        gates.value = de.schildbach.wallet.transactions.TxFilterGates(hasRewards = true, hasMasternode = false)
+        kotlinx.coroutines.withTimeout(4000) { viewModel.txFilterState.first { it.gates.hasRewards } }
+        assertEquals(
+            listOf(
+                TxFilterCategory.SENT, TxFilterCategory.RECEIVED, TxFilterCategory.REWARDS,
+                TxFilterCategory.GIFT_CARD, TxFilterCategory.SHIELDED_SENT, TxFilterCategory.SHIELDED_RECEIVED
+            ),
+            viewModel.txFilterState.value.offered
+        )
+        // "All" keeps covering the newly offered row.
+        assertTrue(viewModel.txFilterState.value.allSelected)
+
+        viewModel.selectOnlyTxFilter(TxFilterCategory.REWARDS)
+        io.mockk.verify { txDisplayCacheService.setFilter(TxDisplayCacheEntry.FLAG_REWARDS) }
+        // A gated category is never named to analytics: it would reveal the history.
+        io.mockk.verify {
+            analyticsService.logEvent(
+                org.dash.wallet.common.services.analytics.AnalyticsConstants.Home.TRANSACTION_FILTER,
+                mapOf(org.dash.wallet.common.services.analytics.AnalyticsConstants.Parameter.VALUE to "multiple")
+            )
+        }
+
+        // The last checked box stays checked: no change, no new mask.
+        viewModel.toggleTxFilter(TxFilterCategory.REWARDS)
+        assertEquals(setOf(TxFilterCategory.REWARDS), viewModel.txFilterState.value.selected)
+
+        viewModel.toggleTxFilter(TxFilterCategory.SHIELDED_SENT)
+        io.mockk.verify {
+            txDisplayCacheService.setFilter(TxDisplayCacheEntry.FLAG_REWARDS or TxDisplayCacheEntry.FLAG_SHIELDED_SENT)
+        }
+
+        viewModel.selectAllTxFilters()
+        assertTrue(viewModel.txFilterState.value.allSelected)
+        io.mockk.verify(exactly = 2) { txDisplayCacheService.setFilter(0) }
     }
 }
