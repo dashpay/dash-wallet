@@ -180,6 +180,10 @@ class DashSpendViewModel @Inject constructor(
 
         /** Reads of the fee reserve before one whose balance moved under it is kept. */
         private const val FEE_RESERVE_READ_ATTEMPTS = 3
+
+        /** Decimal places a card discount is priced to: discounts are whole hundredths of a percent. */
+        private const val DISCOUNT_SCALE = 6
+
         private const val MERCHANT_ID_KEY = "merchant_id"
         private const val BALANCE_KEY = "balance"
         private const val SELECTED_PROVIDER_KEY = "selected_provider"
@@ -289,8 +293,14 @@ class DashSpendViewModel @Inject constructor(
             denomination.toBigDecimal()
                 .multiply(quantity.toBigDecimal())
                 // In decimal: 1.0 - 0.0247 is 0.9753000000000001 as a double, a cent over the
-                // price the confirmation shows once rounded up.
-                .multiply(BigDecimal.ONE.subtract(getGiftCardDiscount(denomination).toBigDecimal()))
+                // price the confirmation shows once rounded up. The discount itself can carry a
+                // double's error too (PiggyCards' (4.3 - 1.5) / 100 is 0.027999999999999997);
+                // discounts are whole hundredths of a percent, so six places drop only that.
+                .multiply(
+                    BigDecimal.ONE.subtract(
+                        getGiftCardDiscount(denomination).toBigDecimal().setScale(DISCOUNT_SCALE, RoundingMode.HALF_UP)
+                    )
+                )
         }.setScale(2, RoundingMode.UP)
         val cost = rate.fiatToDash(FiatValue.parseFiat(Constants.USD_CURRENCY, payableFiat.toPlainString()))
         return if (cost.isGreaterThan(ceiling)) CartCheck.TOO_BIG else CartCheck.FITS

@@ -265,6 +265,30 @@ class DashSpendViewModelTest {
     }
 
     @Test
+    fun theCart_isPricedAtTheDiscountWithoutItsDoubleError() = runBlocking {
+        // PiggyCards' 4.3% less its 1.5% fee is (4.3 - 1.5) / 100 = 0.027999999999999997 as a
+        // double: taken as is, a $100 card rounds up to $97.21. A $97.20 ceiling must take it.
+        val piggyCards = mock<DashSpendRepository> {
+            on { getGiftCardDiscount(any(), eq(100.0)) } doReturn (4.3 - 1.5) / 100
+        }
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn Dash.valueOf(97_200_000L)
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(
+            piggyCards,
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.selectedProvider = GiftCardProviderType.PiggyCards
+        viewModel.setGiftCardMerchant(merchant())
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "100"), 1)
+        assertEquals(DashSpendViewModel.CartCheck.FITS, viewModel.checkCartAgainstCeiling())
+    }
+
+    @Test
     fun theCart_isNotChecked_whenTheEngineBuildsThePayment_andItsMaxIsUnknown() = runBlocking {
         // During a DashPay rewind the shown total is held and the Max cannot be read: the held
         // total less the fee reserve is not what the engine can spend, so no order is placed.
