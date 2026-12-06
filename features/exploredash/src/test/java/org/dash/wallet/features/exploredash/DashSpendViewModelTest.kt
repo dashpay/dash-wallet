@@ -289,6 +289,25 @@ class DashSpendViewModelTest {
     }
 
     @Test
+    fun theCartPrice_isTheDecimalPrice_theConfirmationShowsAndCheckoutChecks() {
+        // As doubles, 500 * (1 - 0.0247) rounds up to $487.66; checkout must not charge a cent
+        // the confirmation did not show, nor show one it does not charge.
+        val repository = mock<DashSpendRepository> {
+            on { getGiftCardDiscount(any(), eq(500.0)) } doReturn 0.0247
+            on { getGiftCardDiscount(any(), eq(25.0)) } doReturn (4.3 - 1.5) / 100
+        }
+        val viewModel = viewModel(repository)
+        viewModel.selectedProvider = GiftCardProviderType.PiggyCards
+        viewModel.setGiftCardMerchant(merchant())
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "500"), 1)
+        assertEquals(java.math.BigDecimal("487.65"), viewModel.cartPrice())
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "25"), 3)
+        assertEquals(java.math.BigDecimal("72.90"), viewModel.cartPrice())
+    }
+
+    @Test
     fun theCart_isNotChecked_whenTheEngineBuildsThePayment_andItsMaxIsUnknown() = runBlocking {
         // During a DashPay rewind the shown total is held and the Max cannot be read: the held
         // total less the fee reserve is not what the engine can spend, so no order is placed.

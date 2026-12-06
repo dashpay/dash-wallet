@@ -279,8 +279,7 @@ class DashSpendViewModel @Inject constructor(
      * placed against one read before the confirmation, and only this read counts: one that fails,
      * or that finds no Max where the engine builds the payment
      * ([SendPaymentService.paysWithinMaxSendable]), is [CartCheck.UNKNOWN], not the last snapshot.
-     * The cart is priced as the confirmation prices it: each denomination at its own discount
-     * ([getGiftCardDiscount]), not the merchant's best.
+     * The cart is priced at [cartPrice], the price the confirmation shows.
      */
     suspend fun checkCartAgainstCeiling(): CartCheck {
         val funds = readFeeReserve() ?: return CartCheck.UNKNOWN
@@ -289,11 +288,21 @@ class DashSpendViewModel @Inject constructor(
         if (!funds.readAgainstMax && sendPaymentService.paysWithinMaxSendable()) return CartCheck.UNKNOWN
         val rate = _exchangeRate.value ?: return CartCheck.UNKNOWN
         val ceiling = funds.ceiling ?: return CartCheck.UNKNOWN
-        val payableFiat = giftCardOrderInfo.value.entries.sumOf { (denomination, quantity) ->
+        val cost = rate.fiatToDash(FiatValue.parseFiat(Constants.USD_CURRENCY, cartPrice().toPlainString()))
+        return if (cost.isGreaterThan(ceiling)) CartCheck.TOO_BIG else CartCheck.FITS
+    }
+
+    /**
+     * What the cart costs in USD, rounded up to the cent: each denomination at its own discount
+     * ([getGiftCardDiscount]), not the merchant's best. The one price the confirmation shows and
+     * checkout checks against the ceiling, so the two never differ by a cent.
+     */
+    fun cartPrice(): BigDecimal =
+        giftCardOrderInfo.value.entries.sumOf { (denomination, quantity) ->
             denomination.toBigDecimal()
                 .multiply(quantity.toBigDecimal())
-                // In decimal: 1.0 - 0.0247 is 0.9753000000000001 as a double, a cent over the
-                // price the confirmation shows once rounded up. The discount itself can carry a
+                // In decimal: 1.0 - 0.0247 is 0.9753000000000001 as a double, which rounds a
+                // $500 card up to $487.66 instead of $487.65. The discount itself can carry a
                 // double's error too (PiggyCards' (4.3 - 1.5) / 100 is 0.027999999999999997);
                 // discounts are whole hundredths of a percent, so six places drop only that.
                 .multiply(
@@ -302,9 +311,6 @@ class DashSpendViewModel @Inject constructor(
                     )
                 )
         }.setScale(2, RoundingMode.UP)
-        val cost = rate.fiatToDash(FiatValue.parseFiat(Constants.USD_CURRENCY, payableFiat.toPlainString()))
-        return if (cost.isGreaterThan(ceiling)) CartCheck.TOO_BIG else CartCheck.FITS
-    }
 
     /**
      * Reads the fee reserve again and republishes the balance, so a screen that opens after a

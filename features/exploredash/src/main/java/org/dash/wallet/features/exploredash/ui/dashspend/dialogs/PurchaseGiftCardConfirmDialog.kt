@@ -92,7 +92,6 @@ import org.dash.wallet.features.exploredash.ui.explore.MerchantLogo
 import org.dash.wallet.features.exploredash.utils.SavingsFormatting
 import org.dash.wallet.features.exploredash.utils.exploreViewModels
 import org.slf4j.LoggerFactory
-import java.math.RoundingMode
 import java.text.NumberFormat
 import java.util.Currency
 import javax.inject.Inject
@@ -213,12 +212,8 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
             }
         }
 
-        val discountedValue = orderTotalAmount - savingsFraction * orderTotalAmount
-        val youPayText = currencyFormat.format(
-            discountedValue.toBigDecimal()
-                .setScale(USD_CURRENCY.defaultFractionDigits, RoundingMode.UP)
-                .toDouble()
-        )
+        // The price checkout checks against the ceiling, so the two never differ by a cent.
+        val youPayText = currencyFormat.format(viewModel.cartPrice())
 
         val breakdownLines = breakdown?.lineSequence()?.count() ?: 0
         // Expand when there are multiple breakdown lines, or when the available height is too
