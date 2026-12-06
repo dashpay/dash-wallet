@@ -19,8 +19,10 @@ package de.schildbach.wallet.ui.payments.send
 
 import androidx.lifecycle.SavedStateHandle
 import de.schildbach.wallet.service.platform.sdk.Bech32m
+import de.schildbach.wallet.service.platform.sdk.CORE_MIN_IDENTITY_TOP_UP_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
@@ -106,6 +108,16 @@ class ExternalSendViewModelTest {
         override fun observeHasIdentity(): Flow<Boolean?> = hasIdentity
         override suspend fun isOwnIdentity(identityIdBase58: String): Boolean? = ownIdentity
         override suspend fun resolveIdentity(identityIdBase58: String): IdentityResolution = resolution
+
+        var topUpRoute: CoreTopUpRoute = CoreTopUpRoute.NEW_LOCK
+
+        /** When set for an identity, [coreTopUpRoute] answers from it (a slow lock lookup). */
+        val topUpRouteGates = mutableMapOf<String, CompletableDeferred<CoreTopUpRoute>>()
+        val topUpRouteReads = mutableListOf<String>()
+        override suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute {
+            topUpRouteReads += identityIdBase58
+            return topUpRouteGates[identityIdBase58]?.await() ?: topUpRoute
+        }
         /** When set, [estimateFee] suspends on it (a slow fee read). */
         var feeGate: CompletableDeferred<Unit>? = null
         var lastFeeIsMax: Boolean? = null
@@ -1965,5 +1977,138 @@ class ExternalSendViewModelTest {
         assertEquals(AmountEntryProblem.BelowMinimum(minimum), amountEntryProblem(Dash(499), false, minimum))
         assertNull(amountEntryProblem(Dash(500), false, minimum))
         assertNull(amountEntryProblem(Dash(1), false, null))
+    }
+
+    // ── amount entry: the Core identity top-up minimum (a new lock only) ─────
+
+    private val otherIdentityId = Base58.encode(ByteArray(32) { (it + 1).toByte() })
+
+    /** Core → the user's own identity [id] on the amount page, 1 DASH on Core. */
+    private fun coreTopUpViewModel(id: String = identityId): ExternalSendViewModel {
+        service.ownIdentity = true
+        service.balances.getValue(SendBalance.CORE).value = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(id)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        assertEquals(SendSupport.SUPPORTED, viewModel.uiState.value.supportOf(SendBalance.CORE))
+        return viewModel
+    }
+
+    @Test
+    fun coreToIdentity_aFreshTopUpBelowTheTopUpMinimum_isBlockedAndSaysWhy_andNeverOpensTheSheet() {
+        service.topUpRoute = CoreTopUpRoute.NEW_LOCK
+        val viewModel = coreTopUpViewModel()
+        assertEquals(listOf(identityId), service.topUpRouteReads)
+        assertEquals(CoreTopUpRoute.NEW_LOCK, viewModel.uiState.value.coreTopUpRoute)
+        // 50 499 duffs: reached the confirm sheet and failed at send time before.
+        viewModel.type("0.00050499")
+        assertEquals(
+            AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)),
+            viewModel.uiState.value.amountProblem
+        )
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+        viewModel.onAmountContinue()
+        assertNull(viewModel.uiState.value.confirm)
+
+        // Exactly the minimum: Continue opens the sheet.
+        viewModel.onKeyInput("back_long")
+        viewModel.type("0.000505")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+        viewModel.onAmountContinue()
+        assertEquals(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS), viewModel.uiState.value.confirm?.request?.amount)
+    }
+
+    @Test
+    fun coreToIdentity_withAResumableLock_isNotHeldToTheTopUpMinimum() {
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        val viewModel = coreTopUpViewModel()
+        viewModel.type("0.0001")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+        viewModel.onAmountContinue()
+        assertEquals(Dash(10_000), viewModel.uiState.value.confirm?.request?.amount)
+    }
+
+    @Test
+    fun coreToIdentity_anUnknownRoute_isNotBlocked_theSendDecides() {
+        service.topUpRoute = CoreTopUpRoute.UNKNOWN
+        val viewModel = coreTopUpViewModel()
+        viewModel.type("0.0001")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun coreToIdentity_whileTheRouteIsUnread_aBelowMinimumAmountIsNotBlocked_untilANewLockIsKnown() {
+        // A read that never returns (SDK not started) must not leave Continue off without a word:
+        // an unread route is unknown, and the send decides.
+        val gate = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGates[identityId] = gate
+        val viewModel = coreTopUpViewModel()
+        assertNull(viewModel.uiState.value.coreTopUpRoute)
+        viewModel.type("0.0001")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+
+        // Once a new lock is known, the same amount is blocked and says why.
+        gate.complete(CoreTopUpRoute.NEW_LOCK)
+        assertEquals(
+            AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)),
+            viewModel.uiState.value.amountProblem
+        )
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun coreToIdentity_aRouteReadForAnEarlierIdentity_neverAppliesToTheNewOne() {
+        val first = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGates[identityId] = first
+        val viewModel = coreTopUpViewModel()
+        // The user goes back and picks another own identity, which has a resumable lock.
+        service.topUpRouteGates[otherIdentityId] = CompletableDeferred(CoreTopUpRoute.RESUMES_LOCK)
+        viewModel.onBack()
+        viewModel.goToAmount(otherIdentityId)
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, viewModel.uiState.value.coreTopUpRoute)
+        // The first identity's late answer is dropped.
+        first.complete(CoreTopUpRoute.NEW_LOCK)
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, viewModel.uiState.value.coreTopUpRoute)
+        viewModel.type("0.0001")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun coreToIdentity_aNotSentOutcome_readsTheRouteAgain() {
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED)
+        val viewModel = coreTopUpViewModel()
+        viewModel.type("0.0001")
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        assertTrue(viewModel.submit(request))
+        // The earlier lock was completed instead: the next top-up builds a new one.
+        service.topUpRoute = CoreTopUpRoute.NEW_LOCK
+        viewModel.onResultAcknowledged()
+        assertEquals(CoreTopUpRoute.NEW_LOCK, viewModel.uiState.value.coreTopUpRoute)
+        assertEquals(
+            AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)),
+            viewModel.uiState.value.amountProblem
+        )
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun theTopUpMinimum_appliesOnlyToCoreToIdentity() {
+        val toIdentity = SendDestination.Identity(identityId)
+        for (source in listOf(SendBalance.PLATFORM, SendBalance.SHIELDED)) {
+            val state = amountState(source, toIdentity, Dash(10_000)).copy(coreTopUpRoute = CoreTopUpRoute.NEW_LOCK)
+            assertNull(state.amountProblem)
+            assertTrue(state.canContinueAmount)
+        }
+        val toPlatform = amountState(SendBalance.CORE, SendDestination.Platform(platformAddress), Dash(10_000))
+            .copy(coreTopUpRoute = CoreTopUpRoute.NEW_LOCK)
+        assertNull(toPlatform.amountProblem)
+        assertTrue(toPlatform.canContinueAmount)
     }
 }

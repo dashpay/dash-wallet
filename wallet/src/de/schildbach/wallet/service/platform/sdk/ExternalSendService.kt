@@ -138,6 +138,15 @@ interface ExternalSendService {
     suspend fun resolveIdentity(identityIdBase58: String): IdentityResolution
 
     /**
+     * Whether a Core → Identity send to [identityIdBase58] would now build a new top-up asset
+     * lock, and so needs at least [CORE_MIN_IDENTITY_TOP_UP_DUFFS] ([coreTopUpMinimumAmount]),
+     * or resume an earlier unresolved one (any amount). [CoreTopUpRoute.UNKNOWN] when it cannot
+     * be told; the send then decides. The amount pages' preflight, off the main thread; never
+     * throws (except cancellation). See [SdkTransparentTopUp.coreTopUpRoute].
+     */
+    suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute
+
+    /**
      * Fee for a send from [source] into a [destinationKind] balance ([balanceKindOf] of the
      * destination), or null when it cannot be known before the send (never fabricated). [isMax]:
      * the send is the pair's Max, which for Core → Core spends every coin a payment can spend

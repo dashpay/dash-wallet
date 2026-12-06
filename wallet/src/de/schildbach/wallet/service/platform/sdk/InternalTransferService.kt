@@ -53,6 +53,14 @@ interface InternalTransferService {
     suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash?
 
     /**
+     * Whether a Core → Identity transfer would now build a new top-up lock for the user's own
+     * identity (held to [CORE_MIN_IDENTITY_TOP_UP_DUFFS]) or resume an earlier unresolved one;
+     * [CoreTopUpRoute.UNKNOWN] when it cannot be told ([ExternalSendService.coreTopUpRoute]).
+     * Off the main thread; never throws (except cancellation).
+     */
+    suspend fun coreTopUpRoute(): CoreTopUpRoute
+
+    /**
      * Move [amount] from [from] to the wallet's own [to] balance. The caller has ALREADY
      * authenticated and passes exactly what the user confirmed, including
      * [expectedWalletIdHex] ([currentWalletIdOrNull] at confirmation). The implementation

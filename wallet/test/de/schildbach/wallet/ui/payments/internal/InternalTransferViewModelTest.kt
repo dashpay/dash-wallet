@@ -18,6 +18,8 @@
 package de.schildbach.wallet.ui.payments.internal
 
 import androidx.lifecycle.SavedStateHandle
+import de.schildbach.wallet.service.platform.sdk.CORE_MIN_IDENTITY_TOP_UP_DUFFS
+import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendServiceImpl
 import de.schildbach.wallet.service.platform.sdk.FeeEstimate
@@ -93,6 +95,16 @@ class InternalTransferViewModelTest {
         override fun currentWalletIdOrNull(): String? = walletId
         override suspend fun estimateFee(from: SendBalance, to: SendBalance) = fee
         override suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash? = max[from to to]
+
+        var topUpRoute: CoreTopUpRoute = CoreTopUpRoute.NEW_LOCK
+
+        /** When set, the next [coreTopUpRoute] reads answer from it (a slow lock lookup). */
+        var topUpRouteGate: CompletableDeferred<CoreTopUpRoute>? = null
+        var topUpRouteReads = 0
+        override suspend fun coreTopUpRoute(): CoreTopUpRoute {
+            topUpRouteReads++
+            return topUpRouteGate?.await() ?: topUpRoute
+        }
         override suspend fun transfer(
             from: SendBalance,
             to: SendBalance,
@@ -1059,5 +1071,116 @@ class InternalTransferViewModelTest {
         assertTrue(viewModel.state.canContinue)
         viewModel.onContinue()
         assertEquals(Dash(500), viewModel.state.confirm?.request?.amount)
+    }
+
+    // ── amount entry: the Core identity top-up minimum (a new lock only) ─────
+
+    /** Core → Identity on show, 1 DASH on Core. */
+    private fun coreToIdentityViewModel(): InternalTransferViewModel {
+        service.balances.getValue(CORE).value = oneDash
+        val viewModel = buildViewModel()
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(IDENTITY)
+        assertEquals(CORE to IDENTITY, viewModel.state.from to viewModel.state.to)
+        assertEquals(InternalTransferSupport.SUPPORTED, viewModel.state.support)
+        return viewModel
+    }
+
+    @Test
+    fun `Core to Identity, a fresh top-up below the top-up minimum is blocked and says why`() {
+        service.topUpRoute = CoreTopUpRoute.NEW_LOCK
+        val viewModel = coreToIdentityViewModel()
+        assertEquals(CoreTopUpRoute.NEW_LOCK, viewModel.state.coreTopUpRoute)
+        viewModel.type("0.00050499")
+        assertEquals(AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)), viewModel.state.amountProblem)
+        assertFalse(viewModel.state.canContinue)
+        viewModel.onContinue()
+        assertNull(viewModel.state.confirm)
+
+        viewModel.onKeyInput("back_long")
+        viewModel.type("0.000505")
+        assertNull(viewModel.state.amountProblem)
+        assertTrue(viewModel.state.canContinue)
+        viewModel.onContinue()
+        assertEquals(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS), viewModel.state.confirm?.request?.amount)
+    }
+
+    @Test
+    fun `Core to Identity with a resumable lock is not held to the top-up minimum`() {
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        val viewModel = coreToIdentityViewModel()
+        viewModel.type("0.0001")
+        assertNull(viewModel.state.amountProblem)
+        assertTrue(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `Core to Identity with an unknown route is not blocked, the transfer decides`() {
+        service.topUpRoute = CoreTopUpRoute.UNKNOWN
+        val viewModel = coreToIdentityViewModel()
+        viewModel.type("0.0001")
+        assertNull(viewModel.state.amountProblem)
+        assertTrue(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `while the route is unread a below-minimum amount is not blocked, and a late answer for an earlier pair is dropped`() {
+        val gate = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGate = gate
+        val viewModel = coreToIdentityViewModel()
+        viewModel.type("0.0001")
+        // Unread is unknown: no minimum, the transfer decides (a hung read never blocks silently).
+        assertNull(viewModel.state.coreTopUpRoute)
+        assertNull(viewModel.state.amountProblem)
+        assertTrue(viewModel.state.canContinue)
+
+        // The pair changes before the answer lands: the answer is dropped.
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(PLATFORM)
+        gate.complete(CoreTopUpRoute.NEW_LOCK)
+        assertNull(viewModel.state.coreTopUpRoute)
+        assertNull(viewModel.state.amountProblem)
+
+        // Back to Core → Identity: read again, for this pair.
+        service.topUpRouteGate = null
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(IDENTITY)
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, viewModel.state.coreTopUpRoute)
+        assertTrue(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `the route is read again when the page shows and after an outcome`() {
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        val viewModel = coreToIdentityViewModel()
+        val reads = service.topUpRouteReads
+        viewModel.onPageVisible(false)
+        service.topUpRoute = CoreTopUpRoute.NEW_LOCK
+        viewModel.onPageVisible(true)
+        assertEquals(reads + 1, service.topUpRouteReads)
+        assertEquals(CoreTopUpRoute.NEW_LOCK, viewModel.state.coreTopUpRoute)
+
+        // An earlier lock was completed instead of this transfer: the route is read again.
+        viewModel.type("0.001")
+        service.result = ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED)
+        viewModel.onContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        assertTrue(viewModel.submit(request))
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        viewModel.onResultAcknowledged()
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, viewModel.state.coreTopUpRoute)
+    }
+
+    @Test
+    fun `the top-up minimum applies only to Core to Identity`() {
+        for (from in listOf(PLATFORM, SHIELDED)) {
+            val state = amountState(from, IDENTITY, Dash(10_000)).copy(coreTopUpRoute = CoreTopUpRoute.NEW_LOCK)
+            assertNull(state.amountProblem)
+            assertTrue(state.canContinue)
+        }
+        val state = amountState(CORE, PLATFORM, Dash(10_000)).copy(coreTopUpRoute = CoreTopUpRoute.NEW_LOCK)
+        assertNull(state.amountProblem)
+        assertTrue(state.canContinue)
     }
 }

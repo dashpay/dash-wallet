@@ -389,7 +389,8 @@ internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isM
  * - Platform → Identity: DPP's [PLATFORM_MIN_IDENTITY_FUNDING_CREDITS] (200 duffs).
  * - Every other pair: null. Core → Core is no withdrawal; its dust limit
  *   ([CORE_PAYMENT_DUST_LIMIT_DUFFS]) is applied to a Max by the Max computation, and the Core
- *   top-up minimum ([CORE_MIN_IDENTITY_TOP_UP_DUFFS]) gates only a new lock, not a resumed one.
+ *   top-up minimum ([CORE_MIN_IDENTITY_TOP_UP_DUFFS]) gates only a new lock, not a resumed one,
+ *   so the amount pages add it per destination ([coreTopUpMinimumAmount]).
  */
 internal fun minimumSendAmount(source: SendBalance, destinationKind: SendBalance, isMax: Boolean): Dash? {
     val credits = when (destinationKind) {
@@ -404,6 +405,23 @@ internal fun minimumSendAmount(source: SendBalance, destinationKind: SendBalance
     }
     return credits?.let { Dash(ceilCreditsToDuffs(it)) }
 }
+
+/**
+ * The Core identity top-up's minimum for a [source] → [destinationKind] pair, given what the
+ * top-up would do now ([route], [ExternalSendService.coreTopUpRoute]): [CORE_MIN_IDENTITY_TOP_UP_DUFFS]
+ * for a Core → Identity send that builds a new lock ([CoreTopUpRoute.NEW_LOCK]). Null for every
+ * other pair, for a resumed lock, and while the route is unknown or not yet read (null, treated as
+ * [CoreTopUpRoute.UNKNOWN]: nothing waits for it): only a confirmed new lock is held to it on the
+ * amount page; otherwise [SdkTransparentTopUp]'s send-time check decides. Not part of
+ * [minimumSendAmount] (static, and applied again by the send); the send's own check stays in
+ * [SdkTransparentTopUp].
+ */
+internal fun coreTopUpMinimumAmount(source: SendBalance, destinationKind: SendBalance, route: CoreTopUpRoute?): Dash? =
+    if (source == SendBalance.CORE && destinationKind == SendBalance.IDENTITY && route == CoreTopUpRoute.NEW_LOCK) {
+        Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)
+    } else {
+        null
+    }
 
 /** Whether a pair can be sent, and if not, why (the UI maps each to its own copy). */
 enum class SendSupport {

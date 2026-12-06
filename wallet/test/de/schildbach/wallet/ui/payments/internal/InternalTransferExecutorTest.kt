@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.ui.payments.internal
 
+import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.InternalTransferService
@@ -55,6 +56,7 @@ class InternalTransferExecutorTest {
         override fun currentWalletIdOrNull(): String? = null
         override suspend fun estimateFee(from: SendBalance, to: SendBalance): FeeEstimate? = null
         override suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash? = null
+        override suspend fun coreTopUpRoute(): CoreTopUpRoute = CoreTopUpRoute.UNKNOWN
         override suspend fun transfer(
             from: SendBalance,
             to: SendBalance,

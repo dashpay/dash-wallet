@@ -575,4 +575,20 @@ class ExternalSendModelsTest {
         assertTrue(coreWithdrawalCreditsOrNull(typed.duffs * CREDITS_PER_DUFF) != null)
         assertNull(coreWithdrawalCreditsOrNull((typed.duffs - 1) * CREDITS_PER_DUFF))
     }
+
+    @Test
+    fun coreTopUpMinimum_appliesOnlyToANewCoreToIdentityLock() {
+        val minimum = Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)
+        for (source in SendBalance.entries) {
+            for (destination in SendBalance.entries) {
+                for (route in CoreTopUpRoute.entries + listOf<CoreTopUpRoute?>(null)) {
+                    val expected = minimum.takeIf {
+                        source == SendBalance.CORE && destination == SendBalance.IDENTITY &&
+                            route == CoreTopUpRoute.NEW_LOCK
+                    }
+                    assertEquals("$source → $destination $route", expected, coreTopUpMinimumAmount(source, destination, route))
+                }
+            }
+        }
+    }
 }
