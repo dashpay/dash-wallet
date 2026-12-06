@@ -640,6 +640,41 @@ class UnconfirmedTxRemovalTest {
     }
 
     @Test
+    fun aRescanLeavesOutADeadParentAndAllItsChildrenWhenOneChildCannotBeRemoved() = runBlocking {
+        // the dead withdrawal pays two coins: the stuck payment spends one, an unconfirmed move
+        // inside the wallet (not removable) the other
+        seedPaymentOfADeadWithdrawal()
+        val moveTxid = requireNotNull(wireTxidBytesOrNull("d4".repeat(32)))
+        val secondDeadCoin = deadParentTxid + byteArrayOf(1, 0, 0, 0)
+        insertTx(moveTxid, direction = 2)
+        insertTxo(secondDeadCoin, deadParentTxid, walletId, spentBy = moveTxid)
+
+        service().applyDuringRescan()
+
+        // removing the payment alone would leave the parent, kept by the move, with its first
+        // coin unspent again: a phantom coin
+        assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
+    }
+
+    @Test
+    fun aFailurePartWayThroughAChainDeletesNothingAndKeepsItAllOwed() = runBlocking {
+        seedPaymentOfADeadWithdrawal()
+        config.addAll(listOf(owedParent, owed))
+        // the child goes first and succeeds; the parent's delete then fails
+        exec(
+            "CREATE TRIGGER fail_parent BEFORE DELETE ON transactions " +
+                "WHEN OLD.txid = x'${deadParentTxid.hex()}' BEGIN SELECT RAISE(ABORT, 'disk'); END"
+        )
+
+        applyOwed()
+
+        assertEquals("the child is back with the parent", 1, txCount(stuckTxid))
+        assertEquals(1, txCount(deadParentTxid))
+        assertEquals("the dead coin is still spent by the child", 1 to false, txoState(deadCoin))
+        assertEquals(setOf(owedParent, owed), config.getAllOrThrow().toSet())
+    }
+
+    @Test
     fun theBinderAndTheReservationsAreResetEvenWhenTheReloadIsCancelled() = runBlocking {
         coEvery { sdk.reloadWalletManager() } throws kotlinx.coroutines.CancellationException("stopped")
 

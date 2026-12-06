@@ -119,10 +119,10 @@ enum class UnconfirmedTxRemovalRequest {
  * take the coin its child spends with it, and a child with no output of its own in this wallet
  * would then no longer be recognisable as the wallet's.
  *
- * Fail closed throughout: an owed-removals store that cannot be read deletes nothing, and a
- * removal whose rows could not be deleted, or whose progress could not be recorded, stays owed
- * for the next start, together with everything not yet applied (its parents must not be judged
- * with it still in the store). A transaction that gained a block meanwhile, or that something
+ * Fail closed throughout: an owed-removals store or a lock table that cannot be read deletes
+ * nothing, every deletion happens in one SQL transaction so a failure part-way deletes nothing
+ * either, and a removal whose progress could not be recorded afterwards stays owed for the next
+ * start, which finds its rows gone or kept again and records that. A transaction that gained a block meanwhile, or that something
  * not being removed spends, or that the app has recorded an InstantSend lock for, is kept and its
  * removal dropped. Never throws except cancellation,
  * so it cannot stop the SDK from starting.
@@ -148,46 +148,64 @@ internal suspend fun applyOwedUnconfirmedTxRemovals(
         return
     }
     try {
-        while (pending.isNotEmpty()) {
-            val ready = pending.filter { removal ->
-                val others = pending.filter { it !== removal && it.walletIdHex == removal.walletIdHex }
-                    .map { it.txIdHex }.toSet()
-                others.isEmpty() || spendersOf(db, removal).none { it in others }
+        if (pending.isEmpty()) return
+        // A lookup that fails ends here below: nothing is deleted, all of it stays owed.
+        val locked = instantSendLocked(pending.map { it.txIdHex }).toSet()
+        val outcomes = LinkedHashMap<OwedUnconfirmedTxRemoval, UnconfirmedTxExcision?>()
+        // Every pass in one SQL transaction: a failure part-way rolls the whole chain back, so a
+        // child is never gone while the dead parent whose coin it spent is still there unspent.
+        db.beginTransaction()
+        try {
+            while (pending.isNotEmpty()) {
+                val ready = pending.filter { removal ->
+                    val others = pending.filter { it !== removal && it.walletIdHex == removal.walletIdHex }
+                        .map { it.txIdHex }.toSet()
+                    others.isEmpty() || spendersOf(db, removal).none { it in others }
+                }
+                if (ready.isEmpty()) {
+                    // unreachable: transactions cannot spend one another in a circle
+                    log.error("{} owed transaction removal(s) depend on one another; leaving them", pending.size)
+                    break
+                }
+                for (removal in ready) {
+                    if (removal.txIdHex in locked) {
+                        outcomes[removal] = null
+                        continue
+                    }
+                    val walletId = requireNotNull(walletIdFromHex(removal.walletIdHex)) { "malformed wallet id" }
+                    val wireTxid = requireNotNull(wireTxidBytesOrNull(removal.txIdHex)) { "malformed transaction id" }
+                    outcomes[removal] = exciseUnconfirmedTransaction(db, walletId, wireTxid)
+                }
+                pending = pending - ready.toSet()
             }
-            if (ready.isEmpty()) {
-                // unreachable: transactions cannot spend one another in a circle
-                log.error("{} owed transaction removal(s) depend on one another; leaving them", pending.size)
-                return
-            }
-            // A lookup that fails ends this pass below: nothing more is deleted, all of it stays owed.
-            val locked = instantSendLocked(ready.map { it.txIdHex }).toSet()
-            for (removal in ready) {
-                if (removal.txIdHex in locked) {
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        // Recorded only once the rows are committed. A write that fails here leaves the rest
+        // owed: the next start finds those rows gone (ALREADY_GONE) or kept again, and records it.
+        for ((removal, outcome) in outcomes) {
+            when (outcome) {
+                null -> {
                     config.remove(removal)
                     log.info("transaction {} is InstantSend-locked; kept, its removal is dropped", removal.txIdHex)
-                    continue
                 }
-                val walletId = requireNotNull(walletIdFromHex(removal.walletIdHex)) { "malformed wallet id" }
-                val wireTxid = requireNotNull(wireTxidBytesOrNull(removal.txIdHex)) { "malformed transaction id" }
-                when (val outcome = exciseUnconfirmedTransaction(db, walletId, wireTxid)) {
-                    UnconfirmedTxExcision.EXCISED, UnconfirmedTxExcision.ALREADY_GONE -> {
-                        config.markExcised(removal)
-                        log.info("unconfirmed transaction {} removed from the SDK store ({})", removal.txIdHex, outcome)
-                    }
-                    UnconfirmedTxExcision.KEPT_CONFIRMED,
-                    UnconfirmedTxExcision.KEPT_NOT_THIS_WALLET,
-                    UnconfirmedTxExcision.KEPT_SPENT_BY_ANOTHER -> {
-                        config.remove(removal)
-                        log.info("transaction {} kept, its removal is dropped ({})", removal.txIdHex, outcome)
-                    }
+                UnconfirmedTxExcision.EXCISED, UnconfirmedTxExcision.ALREADY_GONE -> {
+                    config.markExcised(removal)
+                    log.info("unconfirmed transaction {} removed from the SDK store ({})", removal.txIdHex, outcome)
+                }
+                UnconfirmedTxExcision.KEPT_CONFIRMED,
+                UnconfirmedTxExcision.KEPT_NOT_THIS_WALLET,
+                UnconfirmedTxExcision.KEPT_SPENT_BY_ANOTHER -> {
+                    config.remove(removal)
+                    log.info("transaction {} kept, its removal is dropped ({})", removal.txIdHex, outcome)
                 }
             }
-            pending = pending - ready.toSet()
         }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        log.error("could not apply an owed transaction removal; what is left stays owed", e)
+        log.error("could not apply the owed transaction removals; they stay owed", e)
     }
 }
 
@@ -435,17 +453,24 @@ class UnconfirmedTxRemovalService @Inject constructor(
         assessed.forEach { (txId, assessment) -> assessment.second?.let { members[txId] = it } }
         // A transaction whose unconfirmed parent stays (it cannot be removed, or was left out here)
         // stays too: removing it alone would hand that parent's maybe-dead coin back to coin
-        // selection. Repeated until nothing more drops out, as a left-out one can be a parent.
-        val parentsOf = withContext(Dispatchers.IO) {
-            members.keys.associateWith { txId ->
-                walletParentsOf(store, walletId, requireNotNull(wireTxidBytesOrNull(txId))).map(::displayTxidHex)
+        // selection. A transaction that something staying spends stays as well: it could not be
+        // deleted from under that spender, and its other children must then stay with it. Repeated
+        // until nothing more drops out, as a left-out one can be a parent or a spender.
+        val parentsOf = HashMap<String, List<String>>()
+        val spendersOf = HashMap<String, List<String>>()
+        withContext(Dispatchers.IO) {
+            members.keys.forEach { txId ->
+                val wireTxid = requireNotNull(wireTxidBytesOrNull(txId))
+                parentsOf[txId] = walletParentsOf(store, walletId, wireTxid).map(::displayTxidHex)
+                spendersOf[txId] = walletSpendersOf(store, walletId, wireTxid).map(::displayTxidHex)
             }
         }
         do {
             val leftOut = members.keys.filter { txId ->
-                parentsOf.getValue(txId).any { parent ->
-                    parent !in members && assessed[parent]?.let { !mayStayBehind(it.first) } == true
-                }
+                spendersOf.getValue(txId).any { it !in members } ||
+                    parentsOf.getValue(txId).any { parent ->
+                        parent !in members && assessed[parent]?.let { !mayStayBehind(it.first) } == true
+                    }
             }
             leftOut.forEach { members.remove(it) }
         } while (leftOut.isNotEmpty())
