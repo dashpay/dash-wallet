@@ -3357,25 +3357,31 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     }
 
     /**
-     * The reload half of ACTION_RESET_BLOCKCHAIN when the SDK owns L1: stops the SDK engines,
-     * drops the wallet's unconfirmed transactions and reloads the SDK wallets from the database
-     * ([de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService.applyDuringRescan]).
-     * The caller starts the engines again. Never throws except cancellation; returns whether the
-     * engines were stopped, false before the cutover or when the ownership cannot be read.
+     * ACTION_APPLY_TX_REMOVALS, sent by the Remove button once a removal is recorded: when the
+     * SDK owns L1, stops the SDK engines, reloads the SDK wallets from the database without the
+     * removed transactions
+     * ([de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService.applyNow]), starts
+     * the engines again and settles what the removal left (`finishOwed`, which also owes the
+     * recovery filter rescan). Never throws except cancellation; nothing is reloaded before the
+     * cutover or when the ownership cannot be read, and the removal then stays owed for the next
+     * start.
      */
-    private suspend fun reloadSdkWalletsForResetIfCutOver(): Boolean {
+    private suspend fun applyUnconfirmedTxRemovals() {
         val sdkOwnsL1 = try {
             cutoverCoordinator.sdkOwnsL1Flow().first()
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn("could not read the L1 ownership; not reloading the SDK wallets for the reset", e)
+            log.warn("could not read the L1 ownership; not applying the transaction removals now", e)
             false
         }
-        if (!sdkOwnsL1) return false
+        if (!sdkOwnsL1) return
         platformSyncService.stopSdkEngines()
-        unconfirmedTxRemovalService.applyDuringRescan()
-        return true
+        unconfirmedTxRemovalService.applyNow()
+        // Not in a finally: a cancellation here is the service going away, and its next start
+        // starts the engines (and applies whatever is still owed) anyway.
+        platformSyncService.resume()
+        unconfirmedTxRemovalService.finishOwed()
     }
 
     /**
@@ -3491,6 +3497,9 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                         notificationAddresses.clear()
                         nm!!.cancel(Constants.NOTIFICATION_ID_COINS_RECEIVED)
                     }
+                } else if (BlockchainService.ACTION_APPLY_TX_REMOVALS == action) {
+                    log.info("applying the recorded removals of unconfirmed transactions")
+                    applyUnconfirmedTxRemovals()
                 } else if (BlockchainService.ACTION_RESET_BLOCKCHAIN == action) {
                     log.info("will reset blockchain state on service shutdown")
                     resetBlockchainOnShutdown = true
@@ -3501,21 +3510,9 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                     // last-known balance from being overwritten mid-replay.
                     // Without an owed replay the databases are kept on
                     // shutdown, since nothing would repopulate them.
-                    // Before the rescan is owed: the wallet's unconfirmed transactions are dropped
-                    // and the SDK wallets reloaded from the database without them, so the scan
-                    // that follows runs on the rebuilt wallet and restores the ones that are in
-                    // a block. Done here, not on shutdown: the stop below can be refused by a
-                    // newer start, and the SDK rescan itself runs in the live engine either way.
-                    val sdkReloadedForReset = reloadSdkWalletsForResetIfCutOver()
                     sdkRescanOwedForReset = oweSdkRescanForResetIfCutOver()
                     if (!sdkRescanOwedForReset) {
                         log.warn("no SDK replay owed for blockchain reset; rescan databases will be kept")
-                    }
-                    if (sdkReloadedForReset) {
-                        // The engines were stopped for the reload: start them again (the bind
-                        // pass arms the owed rescan), then settle what the removals left.
-                        platformSyncService.resume()
-                        unconfirmedTxRemovalService.finishOwed()
                     }
                     // The reset happens on shutdown, so a refused stop stays owed.
                     // On Main, serialised with onStartCommand like the other stops.

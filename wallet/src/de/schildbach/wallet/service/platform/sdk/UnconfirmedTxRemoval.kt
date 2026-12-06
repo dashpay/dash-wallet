@@ -33,17 +33,14 @@ import androidx.sqlite.db.SupportSQLiteDatabase
  * unconfirmed transactions it depends on that the network does not have either, and everything
  * unconfirmed that spends any of them (`UnconfirmedTxRemovalService.request`).
  *
- * A Rescan Blockchain goes further and drops every unconfirmed transaction of the wallet without
- * asking an explorer (`UnconfirmedTxRemovalService.applyDuringRescan`): the rescan that follows
- * restores the ones that are in a block, and the engine's mempool sync the ones the network
- * still holds.
- *
  * The SDK has no call that removes a transaction. What it has is the load path: at start-up the
  * engine rebuilds its transactions, UTXOs and spent outpoints from the rows of the SDK database
  * (`PlatformWalletManager.loadPersistedWallets`). So the removal is done on those rows, and only
- * at the one point where no engine exists to write them back: after the database is opened and
- * before the wallets are loaded ([DashSdkServiceImpl]'s bootstrap). A removal the user asks for
- * is therefore only recorded ([OwedUnconfirmedTxRemoval]); the rows go on the next process start.
+ * at a point where no engine exists to write them back: after the database is opened and before
+ * the wallets are loaded, at start-up ([DashSdkServiceImpl]'s bootstrap) or in an in-place
+ * reload of the wallet manager. A removal the user asks for is therefore recorded first
+ * ([OwedUnconfirmedTxRemoval]), and the blockchain service then reloads the wallets at once; a
+ * process death in between leaves it to the next start.
  */
 
 /** The SDK `transactions.context` of a row no block and no InstantSend lock has confirmed. */
@@ -168,19 +165,6 @@ internal fun walletSpendersOf(db: SupportSQLiteDatabase, walletId: ByteArray, wi
         db,
         "SELECT DISTINCT spendingTxid FROM txos WHERE walletId = ? AND txid = ? AND spendingTxid IS NOT NULL",
         walletId, wireTxid
-    )
-
-/**
- * Every transaction the store holds without a block or a lock in its row that spends or pays a
- * coin of [walletId]: what a Rescan Blockchain drops, subject to each one qualifying by itself
- * ([unconfirmedTxRemovalEligibility]).
- */
-internal fun unconfirmedWalletTxids(db: SupportSQLiteDatabase, walletId: ByteArray): List<ByteArray> =
-    queryTxids(
-        db,
-        "SELECT t.txid FROM transactions t WHERE t.context = $TX_CONTEXT_MEMPOOL AND t.blockHeight <= 0 " +
-            "AND EXISTS (SELECT 1 FROM txos o WHERE o.walletId = ? AND (o.txid = t.txid OR o.spendingTxid = t.txid))",
-        walletId
     )
 
 private fun queryTxids(db: SupportSQLiteDatabase, sql: String, vararg args: Any?): List<ByteArray> =

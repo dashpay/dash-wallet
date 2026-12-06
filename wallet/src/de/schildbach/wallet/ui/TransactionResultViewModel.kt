@@ -16,6 +16,7 @@
 
 package de.schildbach.wallet.ui
 
+import android.content.Intent
 import androidx.lifecycle.*
 import androidx.work.WorkInfo
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -25,6 +26,8 @@ import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.dao.TopUpsDao
 import de.schildbach.wallet.database.entity.TopUp
+import de.schildbach.wallet.service.BlockchainService
+import de.schildbach.wallet.service.BlockchainServiceImpl
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.AssetLockKind
 import de.schildbach.wallet.service.platform.sdk.AssetLockKindResolver
@@ -53,6 +56,7 @@ import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.integrations.maya.data.SwapOrderDao
 import javax.inject.Inject
+import kotlin.time.Duration.Companion.seconds
 import de.schildbach.wallet.util.format
 import de.schildbach.wallet.util.setAmount
 import de.schildbach.wallet.util.setFiatAmount
@@ -84,6 +88,9 @@ class TransactionResultViewModel @Inject constructor(
 ) : ViewModel() {
     companion object {
         private val log = org.slf4j.LoggerFactory.getLogger(TransactionResultViewModel::class.java)
+
+        /** How long the sheet waits for a removal to finish before saying it finishes by itself. */
+        private val REMOVAL_WAIT = 60.seconds
     }
 
     val dashFormat: MonetaryFormat = configuration.format.noCode()
@@ -150,18 +157,35 @@ class TransactionResultViewModel @Inject constructor(
     val contact: LiveData<DashPayProfile?>
         get() = _contact
 
+    /** How a removal the user asked for ended, for the sheet to show once. */
+    enum class RemovalOutcome {
+        /** The transaction is gone and its coins are spendable again. */
+        REMOVED,
+
+        /** Recorded and being applied, but not finished within [REMOVAL_WAIT]; it finishes by itself. */
+        FINISHING,
+        ON_NETWORK,
+        EXPLORER_UNAVAILABLE,
+        NOT_ELIGIBLE,
+        FAILED
+    }
+
     /**
      * "Remove if Not on Network" for the transaction on this sheet: whether it is offered, and
-     * the request the user made, if any. One state, so a recreated sheet shows the same thing.
+     * the removal the user asked for, if any. One state, so a recreated sheet shows the same thing.
      */
     data class RemovalUiState(
         /** The wallet holds this transaction as an unconfirmed payment of its own. */
         val offered: Boolean = false,
-        /** A request is being checked against the block explorer. */
-        val inProgress: Boolean = false,
-        /** The answer to the last request, until the sheet has shown it ([removalResultShown]). */
-        val result: UnconfirmedTxRemovalRequest? = null
-    )
+        /** A removal is being checked against the block explorer. */
+        val checking: Boolean = false,
+        /** The explorer said the network does not have it, and the wallet is removing it. */
+        val removing: Boolean = false,
+        /** How the last removal ended, until the sheet has shown it ([removalResultShown]). */
+        val result: RemovalOutcome? = null
+    ) {
+        val inProgress: Boolean get() = checking || removing
+    }
 
     private val _removalState = MutableStateFlow(RemovalUiState())
     val removalState: StateFlow<RemovalUiState> = _removalState.asStateFlow()
@@ -169,19 +193,45 @@ class TransactionResultViewModel @Inject constructor(
     private var removalTxId: Sha256Hash? = null
 
     /**
-     * Asks for the removal of this sheet's transaction. Runs in the ViewModel's scope, so closing
-     * or rotating the sheet does not abandon a request whose explorer check is under way.
+     * Removes this sheet's transaction in one go, as the button says: asks the explorer and
+     * records the removal ([UnconfirmedTxRemovalService.request]), then has the blockchain service
+     * reload the wallet without it (`ACTION_APPLY_TX_REMOVALS`) and waits for that to finish.
+     * Runs in the ViewModel's scope, so rotating the sheet does not abandon it; the removal itself
+     * runs in the service and finishes even if the sheet is closed.
      */
     fun requestRemoval() {
-        val txId = removalTxId ?: return
+        val txId = removalTxId?.toString() ?: return
         if (_removalState.value.inProgress) return
-        _removalState.update { it.copy(inProgress = true, result = null) }
+        _removalState.update { it.copy(checking = true, result = null) }
         viewModelScope.launch {
-            val result = unconfirmedTxRemovalService.request(txId.toString())
-            // Read again rather than assumed: only a recorded removal withdraws the offer.
-            val offered = unconfirmedTxRemovalService.isOffered(txId.toString())
-            _removalState.update { it.copy(offered = offered, inProgress = false, result = result) }
+            val outcome = when (unconfirmedTxRemovalService.request(txId)) {
+                UnconfirmedTxRemovalRequest.RECORDED -> {
+                    _removalState.update { it.copy(checking = false, removing = true) }
+                    applyRecordedRemoval(txId)
+                }
+                UnconfirmedTxRemovalRequest.ON_NETWORK -> RemovalOutcome.ON_NETWORK
+                UnconfirmedTxRemovalRequest.EXPLORER_UNAVAILABLE -> RemovalOutcome.EXPLORER_UNAVAILABLE
+                UnconfirmedTxRemovalRequest.NOT_ELIGIBLE -> RemovalOutcome.NOT_ELIGIBLE
+                UnconfirmedTxRemovalRequest.FAILED -> RemovalOutcome.FAILED
+            }
+            // Read again rather than assumed: a removed or recorded transaction is not offered.
+            val offered = unconfirmedTxRemovalService.isOffered(txId)
+            _removalState.update { it.copy(offered = offered, checking = false, removing = false, result = outcome) }
         }
+    }
+
+    private suspend fun applyRecordedRemoval(txId: String): RemovalOutcome {
+        try {
+            walletApplication.startService(
+                Intent(BlockchainService.ACTION_APPLY_TX_REMOVALS, null, walletApplication, BlockchainServiceImpl::class.java)
+            )
+        } catch (e: Exception) {
+            // Not started now (a background-start refusal, say): the next start applies it.
+            log.warn("could not ask the blockchain service to apply the removal now", e)
+            return RemovalOutcome.FINISHING
+        }
+        val finished = withTimeoutOrNull(REMOVAL_WAIT) { unconfirmedTxRemovalService.awaitFinished(txId) }
+        return if (finished != null) RemovalOutcome.REMOVED else RemovalOutcome.FINISHING
     }
 
     /** The sheet has shown [RemovalUiState.result]; it is not shown again. */

@@ -26,8 +26,8 @@ import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.dao.DashPayProfileDao
 import de.schildbach.wallet.service.PackageInfoProvider
-import de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalRequest
 import de.schildbach.wallet.ui.TransactionResultViewModel
+import de.schildbach.wallet.ui.TransactionResultViewModel.RemovalOutcome
 import de.schildbach.wallet.ui.compose_views.ComposeBottomSheet
 import de.schildbach.wallet.ui.dashpay.transactions.PrivateMemoDialog
 import de.schildbach.wallet.ui.dashpay.user.DashPayUserBottomSheet
@@ -119,7 +119,11 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
             contentBinding.removeTransactionCard.isVisible = state.offered || state.inProgress
             contentBinding.removeTransactionCard.isEnabled = !state.inProgress
             contentBinding.removeTransaction.setText(
-                if (state.inProgress) R.string.transaction_remove_checking else R.string.transaction_remove_not_on_network
+                when {
+                    state.checking -> R.string.transaction_remove_checking
+                    state.removing -> R.string.transaction_remove_removing
+                    else -> R.string.transaction_remove_not_on_network
+                }
             )
             state.result?.let { result ->
                 viewModel.removalResultShown()
@@ -322,42 +326,23 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
         }
     }
 
-    /**
-     * A recorded removal is applied by a Rescan Blockchain, which reloads the wallet without the
-     * transaction and then scans the chain again
-     * ([de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService]). Declining is
-     * safe: the removal stays recorded for the next rescan or the next start, whichever is first.
-     */
-    private fun showRemovalResult(result: UnconfirmedTxRemovalRequest) {
+    private fun showRemovalResult(result: TransactionResultViewModel.RemovalOutcome) {
         val activity = requireActivity()
-        if (result == UnconfirmedTxRemovalRequest.RECORDED) {
-            AdaptiveDialog.create(
-                null,
-                getString(R.string.transaction_remove_recorded_title),
-                getString(R.string.transaction_remove_recorded_message),
-                getString(R.string.button_close),
-                getString(R.string.transaction_remove_rescan_button)
-            ).show(activity) { rescan ->
-                if (rescan == true) {
-                    log.info("rescanning to apply the removal of an unconfirmed transaction")
-                    viewModel.rescanBlockchain()
-                    dismissAllowingStateLoss()
-                }
+        val (title, message) = when (result) {
+            RemovalOutcome.REMOVED -> R.string.transaction_remove_done_title to R.string.transaction_remove_done_message
+            RemovalOutcome.FINISHING -> R.string.transaction_remove_done_title to R.string.transaction_remove_finishing
+            RemovalOutcome.ON_NETWORK -> R.string.transaction_remove_failed_title to R.string.transaction_remove_on_network
+            RemovalOutcome.EXPLORER_UNAVAILABLE ->
+                R.string.transaction_remove_failed_title to R.string.transaction_remove_explorer_unavailable
+            RemovalOutcome.NOT_ELIGIBLE -> R.string.transaction_remove_failed_title to R.string.transaction_remove_not_eligible
+            RemovalOutcome.FAILED -> R.string.transaction_remove_failed_title to R.string.transaction_remove_failed
+        }
+        AdaptiveDialog.create(null, getString(title), getString(message), getString(R.string.button_close)).show(activity) {
+            // The transaction is gone (or going): this sheet shows nothing that is still true.
+            if (result == RemovalOutcome.REMOVED || result == RemovalOutcome.FINISHING) {
+                dismissAllowingStateLoss()
             }
-            return
         }
-        val message = when (result) {
-            UnconfirmedTxRemovalRequest.ON_NETWORK -> R.string.transaction_remove_on_network
-            UnconfirmedTxRemovalRequest.EXPLORER_UNAVAILABLE -> R.string.transaction_remove_explorer_unavailable
-            UnconfirmedTxRemovalRequest.NOT_ELIGIBLE -> R.string.transaction_remove_not_eligible
-            else -> R.string.transaction_remove_failed
-        }
-        AdaptiveDialog.create(
-            null,
-            getString(R.string.transaction_remove_failed_title),
-            getString(message),
-            getString(R.string.button_close)
-        ).show(activity)
     }
 
     private fun rescanBlockchain() {

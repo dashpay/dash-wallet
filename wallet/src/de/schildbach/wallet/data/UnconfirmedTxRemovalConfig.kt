@@ -20,7 +20,9 @@ package de.schildbach.wallet.data
 import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.BaseConfig
 import org.json.JSONArray
@@ -103,6 +105,15 @@ open class UnconfirmedTxRemovalConfig @Inject constructor(
      */
     open suspend fun getAllOrThrow(): List<OwedUnconfirmedTxRemoval> =
         parse(appContext.dataStore.data.first()[OWED_REMOVALS])
+
+    /**
+     * Every owed removal, as it changes.
+     *
+     * @throws Exception (in the flow) when the store cannot be read, or holds anything that does
+     *   not decode
+     */
+    open fun observeAllOrThrow(): Flow<List<OwedUnconfirmedTxRemoval>> =
+        appContext.dataStore.data.map { parse(it[OWED_REMOVALS]) }
 
     /** Records [removal]; one for the same wallet and transaction is replaced. */
     open suspend fun add(removal: OwedUnconfirmedTxRemoval) = addAll(listOf(removal))

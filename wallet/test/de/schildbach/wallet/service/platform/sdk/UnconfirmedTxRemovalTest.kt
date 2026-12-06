@@ -32,6 +32,7 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.bitcoinj.core.Sha256Hash
 import org.dash.wallet.common.WalletDataProvider
 import org.dashfoundation.dashsdk.persistence.DashDatabase
@@ -504,68 +505,18 @@ class UnconfirmedTxRemovalTest {
         assertFalse("a confirmed transaction", service.isOffered(fundingTxIdHex))
     }
 
-// --- Rescan Blockchain drops every unconfirmed transaction -----------------------------------
+// --- applying right away, for the Remove button --------------------------------------------
 
     @Test
-    fun aRescanRecordsEveryUnconfirmedTransactionWithoutAskingAnExplorer() = runBlocking {
-        seedPaymentOfADeadWithdrawal()
-        // a confirmed receive stays
-        insertTx(fundingTxid, context = TX_CONTEXT_CHAIN_LOCKED, blockHeight = 100, direction = TX_DIRECTION_INCOMING)
-        insertTxo(spentOutpoint, fundingTxid, walletId)
-        explorerAnswer = ExplorerTxStatus.KNOWN
-        coEvery { sdk.reloadWalletManager() } returns true
-
-        service().applyDuringRescan()
-
-        assertEquals(setOf(owed, owedParent), config.getAllOrThrow().toSet())
-        coVerify(exactly = 1) { sdk.reloadWalletManager() }
-        coVerify(exactly = 1) { binder.resetForRuntimeReload() }
-    }
-
-    @Test
-    fun aRescanKeepsLockedTransactionsAndKindsThatCannotBeRemoved() = runBlocking {
-        // InstantSend-locked in the app's own table
-        seedStuckPayment()
-        // an unconfirmed asset lock funded by a wallet coin
-        val assetLock = requireNotNull(wireTxidBytesOrNull("a5".repeat(32)))
-        insertTx(assetLock, kind = TX_TYPE_KIND_ASSET_LOCK)
-        insertTxo(assetLock + byteArrayOf(0, 0, 0, 0), assetLock, walletId)
-        val service = service()
-        coEvery { locks.getLockedTxIds(listOf(stuckTxIdHex)) } returns listOf(stuckTxIdHex)
-
-        service.applyDuringRescan()
-
-        assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
-    }
-
-    @Test
-    fun aRescanReloadsTheWalletsEvenWithNothingToDrop() = runBlocking {
-        insertTx(fundingTxid, context = TX_CONTEXT_CHAIN_LOCKED, blockHeight = 100, direction = TX_DIRECTION_INCOMING)
-        insertTxo(spentOutpoint, fundingTxid, walletId)
-        val service = service()
-
-        coEvery { sdk.reloadWalletManager() } returns true
-
-        service.applyDuringRescan()
-
-        assertEquals("nothing is recorded for a wallet with nothing unconfirmed",
-            emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
-        coVerify(exactly = 1) { sdk.reloadWalletManager() }
-        coVerify(exactly = 1) { binder.resetForRuntimeReload() }
-    }
-
-    @Test
-    fun aRescanStillAppliesWhatTheUserAskedForWhenTheStoreCannotBeRead() = runBlocking {
+    fun applyingReloadsTheWalletsAndResetsWhatKnewTheOldManager() = runBlocking {
         config.add(owed)
-        val service = service()
-        coEvery { locks.getLockedTxIds(any()) } throws IllegalStateException("unreadable")
-        seedStuckPayment()
         coEvery { sdk.reloadWalletManager() } returns true
 
-        service.applyDuringRescan()
+        service().applyNow()
 
-        assertEquals("nothing more was recorded", listOf(owed), config.getAllOrThrow())
         coVerify(exactly = 1) { sdk.reloadWalletManager() }
+        coVerify(exactly = 1) { binder.resetForRuntimeReload() }
+        coVerify(exactly = 1) { verifier.forgetEngineReservations() }
     }
 
     @Test
@@ -573,19 +524,38 @@ class UnconfirmedTxRemovalTest {
         config.add(owed)
         coEvery { sdk.reloadWalletManager() } returns false
 
-        service().applyDuringRescan()
+        service().applyNow()
 
         assertEquals("still owed, for the next start", listOf(owed), config.getAllOrThrow())
     }
 
     @Test
-    fun aFailedReloadDoesNotEscapeTheRescan() = runBlocking {
+    fun aFailedReloadDoesNotEscape() = runBlocking {
         config.add(owed)
         coEvery { sdk.reloadWalletManager() } throws IllegalStateException("native")
 
-        service().applyDuringRescan()
+        service().applyNow()
 
         assertEquals(listOf(owed), config.getAllOrThrow())
+    }
+
+    @Test
+    fun waitingForARemovalEndsOnlyOnceItIsNoLongerOwed() = runBlocking {
+        config.addAll(listOf(owed, owedParent))
+        val service = service()
+
+        assertEquals(
+            "still owed: the wait goes on",
+            null,
+            withTimeoutOrNull(300) { service.awaitFinished(stuckTxIdHex.uppercase()) }
+        )
+
+        config.remove(owed)
+        assertEquals(
+            "finished, though its parent is still owed",
+            Unit,
+            withTimeoutOrNull(5_000) { service.awaitFinished(stuckTxIdHex) }
+        )
     }
 
 // --- review fixes ----------------------------------------------------------------------------
@@ -631,32 +601,6 @@ class UnconfirmedTxRemovalTest {
     }
 
     @Test
-    fun aRescanLeavesOutAChildWhoseUnconfirmedParentCannotBeRemoved() = runBlocking {
-        seedPaymentOfAnUnconfirmedInternalMove()
-
-        service().applyDuringRescan()
-
-        assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
-    }
-
-    @Test
-    fun aRescanLeavesOutADeadParentAndAllItsChildrenWhenOneChildCannotBeRemoved() = runBlocking {
-        // the dead withdrawal pays two coins: the stuck payment spends one, an unconfirmed move
-        // inside the wallet (not removable) the other
-        seedPaymentOfADeadWithdrawal()
-        val moveTxid = requireNotNull(wireTxidBytesOrNull("d4".repeat(32)))
-        val secondDeadCoin = deadParentTxid + byteArrayOf(1, 0, 0, 0)
-        insertTx(moveTxid, direction = 2)
-        insertTxo(secondDeadCoin, deadParentTxid, walletId, spentBy = moveTxid)
-
-        service().applyDuringRescan()
-
-        // removing the payment alone would leave the parent, kept by the move, with its first
-        // coin unspent again: a phantom coin
-        assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
-    }
-
-    @Test
     fun aFailurePartWayThroughAChainDeletesNothingAndKeepsItAllOwed() = runBlocking {
         seedPaymentOfADeadWithdrawal()
         config.addAll(listOf(owedParent, owed))
@@ -679,7 +623,7 @@ class UnconfirmedTxRemovalTest {
         coEvery { sdk.reloadWalletManager() } throws kotlinx.coroutines.CancellationException("stopped")
 
         try {
-            service().applyDuringRescan()
+            service().applyNow()
             org.junit.Assert.fail("the cancellation must propagate")
         } catch (e: kotlinx.coroutines.CancellationException) {
             // expected
