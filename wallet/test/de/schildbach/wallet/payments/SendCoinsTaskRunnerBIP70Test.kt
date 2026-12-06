@@ -147,6 +147,9 @@ class SendCoinsTaskRunnerBIP70Test {
         // which is not a decodable address — default to "no refund address"
         // (omitted refund_to); tests that exercise refund_to override this.
         coEvery { sdkL1SendService.refundAddressOrNull() } returns null
+        // The relaxed default for a Long?-returning suspend fun is 0, which reads as "nothing is
+        // sendable": every purchase screen built here would get a zero ceiling. Unknown instead.
+        coEvery { sdkL1SendService.pooledMaxSendableDuffsOrNull() } returns null
         bridgedTransactionFactory = mockk(relaxed = true)
         // wallet = mockk(relaxed = true)
 

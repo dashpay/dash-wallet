@@ -76,7 +76,11 @@ class SdkL1SendServiceTest {
         var externalAddress: String? = null,
         // Interface default: enumeration unavailable → the service uses the
         // flat SEND_ALL_FEE_RESERVE_DUFFS fallback reserve.
-        var onPooledUtxoCount: () -> Int? = { null }
+        var onPooledUtxoCount: () -> Int? = { null },
+        // Interface default: the engine cannot give its Max → the drain stays the send-all.
+        var onPooledMax: () -> Long? = { null },
+        // Interface default: the strict pooled balance is unavailable.
+        var onPooledBalance: () -> Long? = { null }
     ) : SdkL1SendSource {
         var boundCalls = 0
         var sendCalls = 0
@@ -179,6 +183,19 @@ class SdkL1SendServiceTest {
         override suspend fun pooledSpendableUtxoCount(walletIdHex: String): Int? {
             pooledUtxoCountCalls++
             return onPooledUtxoCount()
+        }
+
+        var pooledMaxCalls = 0
+        var pooledBalanceCalls = 0
+
+        override suspend fun pooledSpendableBalanceDuffs(walletIdHex: String): Long? {
+            pooledBalanceCalls++
+            return onPooledBalance()
+        }
+
+        override suspend fun pooledMaxSendableDuffs(walletIdHex: String): Long? {
+            pooledMaxCalls++
+            return onPooledMax()
         }
 
         override suspend fun sendAllToAddress(
@@ -1575,6 +1592,45 @@ class SdkL1SendServiceTest {
         assertEquals(null, service.sendAllFeePreviewDuffs(0L))
     }
 
+    @Test
+    fun sendAll_staysOnTheDrain_evenWhenTheEngineGivesItsMax() = runBlocking {
+        // The engine's Max is the amount of a fixed payment, not what a drain delivers; Send
+        // Max keeps the drain and its preview keeps the coin-count estimate.
+        val source = drainReadySource(spendable = 5_000_000L).apply { onPooledMax = { 4_980_000L } }
+        val service = service(source, enabled = false, cutoverState = "CUT_OVER")
+        val result = service.sendToAddress(validAddress, Dash(5_000_000L), emptyWallet = true)
+        assertEquals(SdkWriteResult.Broadcast(txid), result)
+        assertEquals(1, source.sendAllCalls)
+        assertEquals(0, source.sendCalls)
+        source.onPooledUtxoCount = { 1 }
+        assertEquals(19_200L, service.sendAllFeePreviewDuffs(5_000_000L))
+    }
+
+    @Test
+    fun theEngineMax_isUnknown_whileTheScanIsBehindTheTip() = runBlocking {
+        // Mid-replay the engine's ledger is being rebuilt behind a held balance: its Max can be
+        // partial or inflated, so it is not given until the scan is at the tip again.
+        val source = drainReadySource().apply { onPooledMax = { 4_980_000L } }
+        assertEquals(4_980_000L, service(source).pooledMaxSendableDuffsOrNull())
+        val behind = service(
+            source,
+            progress = { caughtUpProgress().copy(filterHeight = 1_400_000, overallPercent = 0.978) }
+        )
+        assertEquals(null, behind.pooledMaxSendableDuffsOrNull())
+    }
+
+    @Test
+    fun theEngineMax_isUnknown_whenARewindBeginsWhileItIsRead() = runBlocking {
+        var progress = caughtUpProgress()
+        val source = drainReadySource().apply {
+            onPooledMax = {
+                progress = caughtUpProgress().copy(filterHeight = 1_400_000, overallPercent = 0.978)
+                4_980_000L
+            }
+        }
+        assertEquals(null, service(source, progress = { progress }).pooledMaxSendableDuffsOrNull())
+    }
+
     // ── Step B fix round: the app-locked-output drain guard ──────────────
 
     @Test
@@ -1891,6 +1947,7 @@ class SdkL1SendServiceTest {
     private fun mayaSource(spendable: Long, feeDuffs: Long, deliverable: Long = 0L) = FakeSource(
         boundWalletId = { walletId },
         onSpendable = { spendable },
+        onPooledBalance = { spendable },
         onMayaDepositFee = { _, _ -> feeDuffs },
         externalAddress = validAddress
     ).apply { drainDeliverable = deliverable }
@@ -1927,6 +1984,20 @@ class SdkL1SendServiceTest {
         val expected = 1_000_000L - mayaMaxFeeReserveDuffs(2, SdkL1SendService.MAX_MAYA_MEMO_BYTES)
         assertEquals(expected, service(source, utxoCount = { 402 }).maxMayaDepositDuffs())
         assertTrue(expected > 0L)
+    }
+
+    @Test
+    fun maxMayaDepositIsRefused_whenThePooledBalanceIsUnreadable() = runBlocking {
+        // The wallet-wide balance includes CoinJoin; a maximum taken from it, less a reserve
+        // sized for the pooled coins, names a deposit the build cannot fund.
+        val source = mayaSource(spendable = 5_000_000L, feeDuffs = 500L).apply { onPooledBalance = { null } }
+        try {
+            service(source).maxMayaDepositDuffs()
+            fail("expected no Max quote without the pooled balance")
+        } catch (e: IllegalStateException) {
+            assertTrue(e.message!!.contains("pooled spendable balance is unavailable"))
+        }
+        assertEquals("never the wallet-wide fallback", 0, source.spendableCalls)
     }
 
     @Test
