@@ -81,6 +81,7 @@ class SendCoinsViewModelOutcomeUnknownTest {
         val runner = mockk<SendCoinsTaskRunner>(relaxed = true)
         // One input and two outputs at the send fee rate.
         coEvery { runner.sdkSendFeeReserve() } returns Coin.valueOf(22_600)
+        coEvery { runner.sdkMaxSendable() } returns null
         coEvery { runner.sdkSendAllFee(any()) } returns Coin.valueOf(19_200)
         coEvery { runner.isCutoverCommitted() } returns true
         every { runner.observeCutoverCommitted() } returns flowOf(true)
