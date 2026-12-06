@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.money.Dash
 import org.junit.Assert.assertEquals
@@ -30,10 +31,11 @@ import org.junit.Test
 
 /**
  * The shielded amount the home header adds to the L1 total
- * ([homeShieldedBalance]): the live balance when READY and settled, otherwise
- * unknown (null) — never the transient zero the pool reads while not READY,
- * never a known-stale amount after a local spend, and never the install-wide
- * last-known balance (it can't be proven to belong to the loaded wallet).
+ * ([homeShieldedBalance]): the raw store balance when READY and no shielded
+ * spend is reconciling, otherwise unknown (null) — never the transient zero
+ * the pool reads while not READY, never a pre-spend amount that live Core may
+ * already count, and never the install-wide last-known balance (it can't be
+ * proven to belong to the loaded wallet).
  */
 class HomeShieldedBalanceTest {
 
@@ -56,10 +58,37 @@ class HomeShieldedBalanceTest {
         assertEquals(live, homeShieldedBalance(ShieldedSyncStatus.READY, live, false))
     }
 
+    /**
+     * thepastaclaw (B1): the header ADDS this amount to live Core. After a
+     * Shielded → own-Core withdrawal Core can see the payout before the store
+     * reflects the debit, so a pre-spend figure would be counted twice: while
+     * a spend reconciles the amount is pending, even when READY.
+     */
     @Test
-    fun `READY during post-spend reconciliation is unknown`() {
-        // READY persists through later sync passes, so it does not mean the spend has settled
+    fun `reconciling and READY is pending`() {
         assertNull(homeShieldedBalance(ShieldedSyncStatus.READY, live, true))
+        assertNull(homeShieldedBalance(ShieldedSyncStatus.SYNCING, live, true))
+    }
+
+    @Test
+    fun `the flow is pending while a spend reconciles, then shows the settled balance`() = runBlocking {
+        val reconciling = kotlinx.coroutines.flow.MutableStateFlow(true)
+        val values = mutableListOf<Dash?>()
+        val job = launch {
+            homeShieldedBalanceFlow(
+                enabledFlag = flowOf(true),
+                live = { flowOf(live) },
+                status = { flowOf(ShieldedSyncStatus.READY) },
+                reconciling = { reconciling },
+                onError = { _, _ -> },
+                retryDelayMs = { 0L }
+            ).collect { values += it }
+        }
+        kotlinx.coroutines.withTimeout(5_000) { while (values.isEmpty()) kotlinx.coroutines.delay(5) }
+        reconciling.value = false
+        kotlinx.coroutines.withTimeout(5_000) { while (values.size < 2) kotlinx.coroutines.delay(5) }
+        job.cancel()
+        assertEquals(listOf<Dash?>(null, live), values)
     }
 
     @Test
@@ -74,7 +103,7 @@ class HomeShieldedBalanceTest {
         enabledFlag = enabledFlag,
         live = { flowOf(Dash(500L)) },
         status = { flowOf(ShieldedSyncStatus.READY) },
-        maybeStale = { flowOf(false) },
+        reconciling = { flowOf(false) },
         onError = { _, _ -> },
         retryDelayMs = { 0L }
     )
@@ -111,7 +140,7 @@ class HomeShieldedBalanceTest {
                 }
             },
             status = { flowOf(ShieldedSyncStatus.READY) },
-            maybeStale = { flowOf(false) },
+            reconciling = { flowOf(false) },
             onError = { _, _ -> },
             retryDelayMs = { 0L }
         ).take(2).toList()
