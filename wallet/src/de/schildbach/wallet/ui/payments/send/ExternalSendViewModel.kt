@@ -108,14 +108,15 @@ internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isM
 /**
  * Whether the confirm sheet's Total of a send from [source] into [destinationKind] adds the fee
  * to the amount. False, as in the iOS wallet, for Platform → Platform / Shielded / Identity and
- * Identity → Core / Platform: their Total is the amount (what the recipient receives), and their
- * fee row is an approximation shown beside it. True for every other pair, Platform → Core
- * included (the withdrawal's fee is charged on top of the amount). Shared by the External Send
+ * Identity → Platform: their Total is the amount (what the recipient receives), and their fee
+ * row is an approximation shown beside it. True for every other pair, Platform → Core and
+ * Identity → Core included: a withdrawal to Core is charged its fee on top of the amount, the
+ * asset unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]) among it. Shared by the External Send
  * and Internal Transfer confirm sheets.
  */
 internal fun confirmFeeAddedToTotal(source: SendBalance, destinationKind: SendBalance): Boolean = when (source) {
     SendBalance.PLATFORM -> destinationKind == SendBalance.CORE
-    SendBalance.IDENTITY -> destinationKind != SendBalance.CORE && destinationKind != SendBalance.PLATFORM
+    SendBalance.IDENTITY -> destinationKind != SendBalance.PLATFORM
     SendBalance.CORE, SendBalance.SHIELDED -> true
 }
 

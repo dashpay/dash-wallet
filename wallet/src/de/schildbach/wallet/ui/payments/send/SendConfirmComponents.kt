@@ -131,7 +131,7 @@ internal fun SheetOverlay(onDismiss: () -> Unit, content: @Composable ColumnScop
  * @param total what leaves the balance; null while unknown.
  * @param feeIncluded the fee comes OUT of the amount (a Core → Core Max): [total] is exact.
  * @param feeAddedToTotal false when [total] is the amount alone (Platform → Platform / Shielded /
- *   Identity, Identity → Core / Platform, as in the iOS wallet): it is shown while the fee is
+ *   Identity, Identity → Platform, as in the iOS wallet): it is shown while the fee is
  *   loading or unknown. True: [total] adds the fee and is shown only once the fee is.
  * @param totalShownPlain [total] is shown without "~" even though the fee is approximate (Platform
  *   and Identity sources, as in the iOS wallet).

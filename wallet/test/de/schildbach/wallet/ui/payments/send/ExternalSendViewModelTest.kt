@@ -1249,9 +1249,9 @@ class ExternalSendViewModelTest {
             assertFalse(confirm.coreFeeIncluded)
             assertEquals(oneDash, confirm.recipientAmount)
         }
-        // Platform → Core adds the fee (unknown → no total); Identity → Core's Total is the amount.
+        // Platform / Identity → Core add the fee (unknown → no total).
         assertNull(ExternalSendConfirm(ExternalSendRequest(SendBalance.PLATFORM, toCore, oneDash, false, WALLET_A), null, false).total)
-        assertEquals(oneDash, ExternalSendConfirm(ExternalSendRequest(SendBalance.IDENTITY, toCore, oneDash, false, WALLET_A), null, false).total)
+        assertNull(ExternalSendConfirm(ExternalSendRequest(SendBalance.IDENTITY, toCore, oneDash, false, WALLET_A), null, false).total)
     }
 
     @Test
@@ -1269,7 +1269,6 @@ class ExternalSendViewModelTest {
             SendBalance.PLATFORM to platform,
             SendBalance.PLATFORM to shielded,
             SendBalance.PLATFORM to identity,
-            SendBalance.IDENTITY to core,
             SendBalance.IDENTITY to platform
         )) {
             for (isMax in listOf(false, true)) {
@@ -1281,11 +1280,16 @@ class ExternalSendViewModelTest {
                 assertTrue("$source → $destination", c.canConfirm)
             }
         }
-        // Platform → Core: amount + fee (the fee is charged on top), shown plain.
-        val platformToCore = confirm(SendBalance.PLATFORM, core)
-        assertTrue(platformToCore.feeAddedToTotal)
-        assertTrue(platformToCore.totalShownPlain)
-        assertEquals(oneDash + Dash(100_000), platformToCore.total)
+        // Platform / Identity → Core: amount + fee (the fee, the Core fee among it, is charged on
+        // top), shown plain.
+        for (source in listOf(SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+            val toCore = confirm(source, core)
+            assertTrue("$source → Core", toCore.feeAddedToTotal)
+            assertTrue("$source → Core", toCore.totalShownPlain)
+            assertFalse("$source → Core", toCore.coreFeeIncluded)
+            assertEquals("$source → Core", oneDash, toCore.recipientAmount)
+            assertEquals("$source → Core", oneDash + Dash(100_000), toCore.total)
+        }
         // Identity → Shielded / Identity: unchanged (amount + fee, which is unknown).
         for (destination in listOf(shielded, identity)) {
             val c = ExternalSendConfirm(ExternalSendRequest(SendBalance.IDENTITY, destination, oneDash, false, WALLET_A), null, false)

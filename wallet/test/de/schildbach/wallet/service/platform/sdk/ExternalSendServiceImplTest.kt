@@ -1018,8 +1018,11 @@ class ExternalSendServiceImplTest {
         assertEquals(approx(2_001L), service.estimateFee(SendBalance.PLATFORM, balanceKindOf(shielded)))
         // Platform → Identity: the observed top-up fee, 41_500_000 credits.
         assertEquals(approx(41_500L), service.estimateFee(SendBalance.PLATFORM, balanceKindOf(ownIdentity)))
-        // Identity → Core: DPP's credit_withdrawal minimum, 400_000_000 credits.
-        assertEquals(approx(400_000L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
+        // Identity → Core: DPP's credit_withdrawal minimum, 400_000_000 credits, + the 190-duff
+        // Core fee withdrawn on top of the amount (as Platform → Core): 400_190_000 credits.
+        assertEquals(400_190_000L, IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS + WITHDRAWAL_CORE_FEE_CREDITS)
+        assertEquals(approx(400_000L + WITHDRAWAL_CORE_FEE_DUFFS), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
+        assertEquals(approx(400_190L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
         // Identity → Platform: credit_transfer_to_addresses 500_000 + one output 6_000_000 credits.
         assertEquals(approx(6_500L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(platform)))
         // No iOS figure: unchanged.

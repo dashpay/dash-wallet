@@ -191,9 +191,11 @@ internal const val PLATFORM_TO_PLATFORM_FEE_ESTIMATE_CREDITS = 100_000_000L
 internal const val PLATFORM_TO_IDENTITY_FEE_ESTIMATE_CREDITS = 41_500_000L
 
 /**
- * The approximate fee, in credits, the confirm sheet shows for an Identity → Core withdrawal:
- * DPP's `credit_withdrawal` minimum fee (`STATE_TRANSITION_MIN_FEES_VERSION1`), the iOS wallet's
- * figure, which it calls a lower bound. Display only (Rust meters the real fee at execution).
+ * The approximate Platform fee, in credits, of an Identity → Core withdrawal: DPP's
+ * `credit_withdrawal` minimum fee (`STATE_TRANSITION_MIN_FEES_VERSION1`), the iOS wallet's
+ * figure, which it calls a lower bound. The confirm sheet shows it plus
+ * [WITHDRAWAL_CORE_FEE_CREDITS], the asset unlock's Core fee the send withdraws on top of the
+ * amount. Display only (Rust meters the real fee at execution).
  */
 internal const val IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS = 400_000_000L
 
@@ -1362,7 +1364,8 @@ class ExternalSendServiceImpl internal constructor(
      *   - Platform → Platform: [PLATFORM_TO_PLATFORM_FEE_ESTIMATE_CREDITS].
      *   - Platform → Shielded: the SDK's 2-action shielded fee ([ShieldedFeeKind.TRANSFER]).
      *   - Platform → Identity: [PLATFORM_TO_IDENTITY_FEE_ESTIMATE_CREDITS].
-     *   - Identity → Core: [IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS].
+     *   - Identity → Core: [IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS], plus the asset unlock's
+     *     [WITHDRAWAL_CORE_FEE_CREDITS], withdrawn on top of the amount (as Platform → Core).
      *   - Identity → Platform: [IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS].
      *   - Identity → Shielded, Identity → Identity: no figure (the iOS wallet shows none), null.
      */
@@ -1405,7 +1408,12 @@ class ExternalSendServiceImpl internal constructor(
                 SendBalance.IDENTITY -> approximateCreditsFee(PLATFORM_TO_IDENTITY_FEE_ESTIMATE_CREDITS)
             }
             SendBalance.IDENTITY -> when (destinationKind) {
-                SendBalance.CORE -> approximateCreditsFee(IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS)
+                // DPP carves the asset unlock's Core fee out of the withdrawn amount, so the
+                // send withdraws it on top of the amount ([sendFromIdentity]): count it in the
+                // fee, as Platform → Core does.
+                SendBalance.CORE -> approximateCreditsFee(
+                    Math.addExact(IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS, WITHDRAWAL_CORE_FEE_CREDITS)
+                )
                 SendBalance.PLATFORM -> approximateCreditsFee(IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS)
                 SendBalance.SHIELDED, SendBalance.IDENTITY -> null
             }

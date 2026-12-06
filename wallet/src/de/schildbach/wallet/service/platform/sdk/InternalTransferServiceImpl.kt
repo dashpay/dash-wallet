@@ -257,7 +257,8 @@ class InternalTransferServiceImpl internal constructor(
      * pool fee (on top), Core → Platform the L1 lock reserve plus the Platform-fee margin (on
      * top), Core → Identity the L1 lock reserve (on top), Shielded → * the flat single-note pool
      * fee, Platform → * and Identity → Core / Platform the iOS wallet's approximate figures (Rust
-     * meters the real fee at execution). Identity → Shielded is this class's own self route (no
+     * meters the real fee at execution; Platform / Identity → Core add the asset unlock's Core
+     * fee, withdrawn on top). Identity → Shielded is this class's own self route (no
      * External Send pair), so null here.
      */
     override suspend fun estimateFee(from: SendBalance, to: SendBalance): FeeEstimate? =
