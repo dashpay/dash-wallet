@@ -31,6 +31,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.Context
@@ -41,6 +42,7 @@ import org.bitcoinj.script.ScriptBuilder
 import org.dashfoundation.dashsdk.persistence.DashDatabase
 import org.dashfoundation.dashsdk.persistence.dao.AssetLockDao
 import org.dashfoundation.dashsdk.persistence.dao.TransactionDao
+import org.dashfoundation.dashsdk.persistence.entities.AssetLockEntity
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -154,15 +156,25 @@ class AssetLockKindResolverWalletScopeTest {
     }
 
     @Test
-    fun shieldFundingType_withoutASeed_resolvesToTheOwnShield() = runTest {
-        // The documented limit: funding type 5 cannot tell own from third-party, so
-        // after a restart (no seed) an external shield reads SHIELD again.
+    fun shieldFundingType_withoutARecordedRecipient_isUndecided() = runTest {
+        // A lock the SDK recorded no recipient for (tracked before recipients were
+        // recorded): its owner cannot be told, so "Shielded transfer", never Internal.
         every { db.assetLockDao() } returns mockk<AssetLockDao> {
             coEvery { fundingTypeForTxid(hex) } returns 5
+            every { observeByWalletAndFundingType(any(), 5) } returns flowOf(
+                listOf(
+                    mockk<AssetLockEntity> {
+                        every { outPointHex } returns "$hex:0"
+                        every { statusRaw } returns 4
+                        every { amountDuffs } returns 100_000L
+                        every { shieldedRecipientRaw43 } returns null
+                    }
+                )
+            )
         }
         every { sdkService.loadedWalletIds() } returns setOf(walletIdHex)
 
-        assertEquals(AssetLockKind.SHIELD, resolver().kindFor(hex))
+        assertEquals(AssetLockKind.SHIELD_UNDECIDED, resolver().kindFor(hex))
     }
 
     @Test

@@ -69,6 +69,9 @@ enum class NotSentReason {
      */
     EARLIER_TOP_UP_COMPLETED,
 
+    /** Shielded → Shielded to the wallet's own Shielded address: not a payment, refused. */
+    OWN_SHIELDED_ADDRESS,
+
     /** Anything else refused before submission (including the wallet changing under the send). */
     GENERIC
 }
