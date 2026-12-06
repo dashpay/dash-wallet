@@ -688,6 +688,39 @@ class InternalTransferViewModelTest {
     }
 
     @Test
+    fun `Platform and Identity sources show the iOS Total plain, and Core and Shielded are unchanged`() {
+        val fee = FeeEstimate(Dash(100_000), exact = false)
+        for (from in SendBalance.entries) {
+            for (to in SendBalance.entries) {
+                if (from == to) continue
+                for (isMax in listOf(false, true)) {
+                    val confirm = InternalTransferConfirm(InternalTransferRequest(from, to, oneDash, isMax, WALLET_A), fee, false)
+                    val pair = "$from → $to (max=$isMax)"
+                    val amountOnly = (from == PLATFORM && to != CORE) || (from == IDENTITY && (to == CORE || to == PLATFORM))
+                    assertEquals(pair, !amountOnly, confirm.feeAddedToTotal)
+                    assertEquals(pair, from == PLATFORM || from == IDENTITY, confirm.totalShownPlain)
+                    val expected = when {
+                        amountOnly -> oneDash
+                        confirm.coreFeeIncluded -> oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS) + fee.fee
+                        else -> oneDash + fee.fee
+                    }
+                    assertEquals(pair, expected, confirm.total)
+                    // An amount-only Total is known while the fee is loading or unknown.
+                    val noFee = confirm.copy(fee = null, feeLoading = false)
+                    assertEquals(pair, if (amountOnly) oneDash else null, noFee.total)
+                }
+            }
+        }
+        // Platform → Core: amount + fee; Identity → Core / Platform and Platform → Identity: the amount.
+        val req = { from: SendBalance, to: SendBalance -> InternalTransferRequest(from, to, oneDash, false, WALLET_A) }
+        assertEquals(oneDash + fee.fee, InternalTransferConfirm(req(PLATFORM, CORE), fee, false).total)
+        assertEquals(oneDash, InternalTransferConfirm(req(IDENTITY, CORE), fee, false).total)
+        assertEquals(oneDash, InternalTransferConfirm(req(IDENTITY, PLATFORM), fee, false).total)
+        assertEquals(oneDash, InternalTransferConfirm(req(PLATFORM, IDENTITY), fee, false).total)
+        assertEquals(oneDash, InternalTransferConfirm(req(PLATFORM, SHIELDED), fee, false).total)
+    }
+
+    @Test
     fun `submit runs exactly the confirmed request and mirrors the executor`() {
         service.balances.getValue(CORE).value = twoDash
         service.gate = CompletableDeferred()

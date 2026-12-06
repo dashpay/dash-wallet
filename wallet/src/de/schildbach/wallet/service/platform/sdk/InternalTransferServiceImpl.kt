@@ -255,9 +255,10 @@ class InternalTransferServiceImpl internal constructor(
      * Every supported pair's figure depends only on the pair, so the External Send's per-pair
      * estimate applies ([ExternalSendService.estimateFee]): Core → Shielded the shield
      * pool fee (on top), Core → Platform the L1 lock reserve plus the Platform-fee margin (on
-     * top), Shielded → * the flat single-note pool fee; Core → Identity, Platform → * and
-     * Identity → * are metered by Rust at execution, so null. Identity → Shielded is this
-     * class's own self route (no External Send pair), so null here, like every identity source.
+     * top), Core → Identity the L1 lock reserve (on top), Shielded → * the flat single-note pool
+     * fee, Platform → * and Identity → Core / Platform the iOS wallet's approximate figures (Rust
+     * meters the real fee at execution). Identity → Shielded is this class's own self route (no
+     * External Send pair), so null here.
      */
     override suspend fun estimateFee(from: SendBalance, to: SendBalance): FeeEstimate? =
         if (from != to && !isIdentitySelfShield(from, to)) externalSendService.estimateFee(from, to) else null

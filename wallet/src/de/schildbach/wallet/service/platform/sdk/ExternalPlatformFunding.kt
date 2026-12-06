@@ -46,6 +46,13 @@ import org.bitcoinj.core.Utils
 internal const val PLATFORM_FUNDING_FEE_MARGIN_DUFFS = 62_000L
 
 /**
+ * DPP's `address_funds_transfer_output_cost` (state-transition min fees v1): the minimum fee, in
+ * credits, of each Platform-address output of a transition (6 000 duffs). Part of
+ * [PLATFORM_FUNDING_FEE_MARGIN_DUFFS] and of [IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS].
+ */
+internal const val PLATFORM_ADDRESS_OUTPUT_COST_CREDITS = 6_000_000L
+
+/**
  * The smallest explicit Platform output, in credits (`min_output_amount`, dpp
  * state-transition versions v1–v4). A smaller payee output would be rejected by Platform
  * AFTER the lock is broadcast, so the send refuses it before building anything.
