@@ -23,6 +23,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
+import de.schildbach.wallet.service.platform.sdk.CORE_TOP_UP_ROUTE_WAIT_MS
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
@@ -34,6 +35,7 @@ import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.awaitsCoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
 import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
@@ -68,6 +70,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
@@ -457,6 +460,9 @@ class ExternalSendViewModel internal constructor(
     private var identityJob: Job? = null
     private var ownIdentityJob: Job? = null
     private var topUpRouteJob: Job? = null
+
+    /** A Continue waiting for the Core top-up route ([onAmountContinue]); further taps are ignored. */
+    private var continueJob: Job? = null
     private var feeJob: Job? = null
 
     init {
@@ -620,6 +626,7 @@ class ExternalSendViewModel internal constructor(
         }
         savedState[KEY_STEP] = ExternalSendStep.AMOUNT.name
         saveAmount()
+        continueJob?.cancel()
         if (!sameDestination || _uiState.value.identityResolution == null) {
             checkIdentity(destination)
         }
@@ -833,22 +840,63 @@ class ExternalSendViewModel internal constructor(
      * [destination] is still the one shown, so a stale route never applies to another identity.
      * The route on show is kept until the new one lands: it was read for this same identity.
      */
-    private fun checkCoreTopUpRoute(destination: SendDestination) {
+    private fun checkCoreTopUpRoute(destination: SendDestination): Job? {
         topUpRouteJob?.cancel()
-        if (destination !is SendDestination.Identity) return
+        topUpRouteJob = null
+        if (destination !is SendDestination.Identity) return null
         val id = destination.identityIdBase58
-        topUpRouteJob = viewModelScope.launch {
+        return viewModelScope.launch {
             val route = service.coreTopUpRoute(id)
             _uiState.update { if (it.destination == destination) it.copy(coreTopUpRoute = route) else it }
-        }
+        }.also { topUpRouteJob = it }
+    }
+
+    /**
+     * [request]'s amount is below the least its pair accepts now: the static minimum, or the Core
+     * top-up minimum once a new lock is known for the shown destination ([coreTopUpMinimumAmount]).
+     * A route that lands while the sheet is open is applied here, so Confirm closes the sheet
+     * instead of doing nothing.
+     */
+    private fun belowMinimumNow(request: ExternalSendRequest): Boolean {
+        val state = _uiState.value
+        val kind = balanceKindOf(request.destination)
+        val route = state.coreTopUpRoute.takeIf { state.destination == request.destination }
+        val minimum = minimumSendAmount(request.source, kind, request.isMax)
+            ?: coreTopUpMinimumAmount(request.source, kind, route)
+        return minimum != null && request.amount.isLessThan(minimum)
     }
 
     // ── Confirm and send ─────────────────────────────────────────────────────
 
+    /**
+     * Continue: opens the confirm sheet. A Core → Identity amount below the top-up minimum whose
+     * route is not read yet ([awaitsCoreTopUpRoute]) first waits for that read (started if none is
+     * running), at most [CORE_TOP_UP_ROUTE_WAIT_MS]: a new lock then leaves the page showing
+     * [AmountEntryProblem.BelowMinimum] and no sheet; a resumable lock, an unknown route or the
+     * timeout opens the sheet. Taps while waiting are ignored, and the wait is dropped if the
+     * destination, source or amount changed meanwhile.
+     */
     fun onAmountContinue() {
+        if (continueJob?.isActive == true) return
         val state = _uiState.value
         if (!state.canContinueAmount) return
         val destination = state.destination ?: return
+        if (!awaitsCoreTopUpRoute(state.source, balanceKindOf(destination), state.coreTopUpRoute, state.amount)) {
+            openConfirm(state, destination)
+            return
+        }
+        val read = topUpRouteJob?.takeIf { it.isActive } ?: checkCoreTopUpRoute(destination)
+        continueJob = viewModelScope.launch {
+            withTimeoutOrNull(CORE_TOP_UP_ROUTE_WAIT_MS) { read?.join() }
+            val now = _uiState.value
+            val unchanged = now.destination == destination && now.source == state.source &&
+                now.amount == state.amount && now.isMax == state.isMax && now.confirm == null
+            // A new lock makes canContinueAmount false and the page says why.
+            if (unchanged && now.canContinueAmount) openConfirm(now, destination)
+        }
+    }
+
+    private fun openConfirm(state: ExternalSendUIState, destination: SendDestination) {
         // The SDK wallet is captured here, without suspending: the send is refused unless the
         // same wallet is still bound when it runs.
         val request = ExternalSendRequest(
@@ -904,11 +952,19 @@ class ExternalSendViewModel internal constructor(
      * balance became unknown with the sheet up (e.g. a shielded spend began reconciling), the
      * sheet is closed (as [onDismissConfirm]) and null returned, so Confirm returns the user to
      * the amount step instead of doing nothing; [submit] re-checks the same after authentication.
+     * So is a request below its pair's minimum as known now ([belowMinimumNow]: a Core top-up
+     * route that landed after the sheet opened), and the amount page then shows BelowMinimum.
      */
     fun confirmedRequest(): ExternalSendRequest? {
         val state = _uiState.value
         val confirm = state.confirm ?: return null
         if (state.balance == null) {
+            onDismissConfirm()
+            return null
+        }
+        // A route read after the sheet opened (Continue's wait timed out) can rule the amount
+        // out: back to the amount page, which says why.
+        if (belowMinimumNow(confirm.request)) {
             onDismissConfirm()
             return null
         }
@@ -922,12 +978,13 @@ class ExternalSendViewModel internal constructor(
      * (`sendableShieldedBalance`). Only that readiness is re-checked, not the live amount: the
      * captured [request] is what the user authorized. That refusal closes the sheet (as
      * [onDismissConfirm]), so the user lands back on the amount step instead of re-authenticating
-     * against a Confirm that does nothing.
+     * against a Confirm that does nothing. The same for a request below its pair's minimum as
+     * known now ([belowMinimumNow]).
      */
     fun submit(request: ExternalSendRequest): Boolean {
         val state = _uiState.value
         if (state.confirm?.request != request) return false
-        if (state.balance == null) {
+        if (state.balance == null || belowMinimumNow(request)) {
             onDismissConfirm()
             return false
         }
@@ -990,6 +1047,7 @@ class ExternalSendViewModel internal constructor(
                 true
             }
             state.step == ExternalSendStep.AMOUNT -> {
+                continueJob?.cancel()
                 _uiState.update { it.copy(step = ExternalSendStep.ADDRESS) }
                 savedState[KEY_STEP] = ExternalSendStep.ADDRESS.name
                 true

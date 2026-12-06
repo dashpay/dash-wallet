@@ -21,6 +21,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import de.schildbach.wallet.service.platform.sdk.CORE_TOP_UP_ROUTE_WAIT_MS
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendServiceImpl
@@ -29,6 +30,7 @@ import de.schildbach.wallet.service.platform.sdk.InternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.InternalTransferService
 import de.schildbach.wallet.service.platform.sdk.InternalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.SendBalance
+import de.schildbach.wallet.service.platform.sdk.awaitsCoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
 import de.schildbach.wallet.service.platform.sdk.defaultInternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
@@ -62,6 +64,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
@@ -277,6 +280,9 @@ class InternalTransferViewModel @Inject constructor(
     private var balanceGeneration = 0
     private var topUpRouteJob: Job? = null
     private var topUpRouteGeneration = 0
+
+    /** A Continue waiting for the Core top-up route ([onContinue]); further taps are ignored. */
+    private var continueJob: Job? = null
 
     /**
      * The page is on show ([onPageVisible]): the From balance and Max are read (Platform and
@@ -533,20 +539,20 @@ class InternalTransferViewModel @Inject constructor(
      * lands. The route on show is kept until the new one lands: it was read for this same pair
      * (a pair change clears it, [setPair]).
      */
-    private fun checkCoreTopUpRoute() {
+    private fun checkCoreTopUpRoute(): Job? {
         topUpRouteJob?.cancel()
         topUpRouteJob = null
         val generation = ++topUpRouteGeneration
         val state = _uiState.value
-        if (state.from != SendBalance.CORE || state.to != SendBalance.IDENTITY) return
-        topUpRouteJob = viewModelScope.launch {
+        if (state.from != SendBalance.CORE || state.to != SendBalance.IDENTITY) return null
+        return viewModelScope.launch {
             val route = service.coreTopUpRoute()
             if (generation == topUpRouteGeneration) {
                 _uiState.update {
                     if (it.from == SendBalance.CORE && it.to == SendBalance.IDENTITY) it.copy(coreTopUpRoute = route) else it
                 }
             }
-        }
+        }.also { topUpRouteJob = it }
     }
 
     // ── Amount ───────────────────────────────────────────────────────────────
@@ -598,9 +604,34 @@ class InternalTransferViewModel @Inject constructor(
 
     // ── Confirm and transfer ─────────────────────────────────────────────────
 
+    /**
+     * Continue: opens the confirm sheet. A Core → Identity amount below the top-up minimum whose
+     * route is not read yet ([awaitsCoreTopUpRoute]) first waits for that read (started if none is
+     * running), at most [CORE_TOP_UP_ROUTE_WAIT_MS]: a new lock then leaves the page showing
+     * [AmountEntryProblem.BelowMinimum] and no sheet; a resumable lock, an unknown route or the
+     * timeout opens the sheet. Taps while waiting are ignored, and the wait is dropped if the
+     * pair or amount changed meanwhile.
+     */
     fun onContinue() {
+        if (continueJob?.isActive == true) return
         val state = _uiState.value
         if (!state.canContinue) return
+        if (!awaitsCoreTopUpRoute(state.from, state.to, state.coreTopUpRoute, state.amount)) {
+            openConfirm(state)
+            return
+        }
+        val read = topUpRouteJob?.takeIf { it.isActive } ?: checkCoreTopUpRoute()
+        continueJob = viewModelScope.launch {
+            withTimeoutOrNull(CORE_TOP_UP_ROUTE_WAIT_MS) { read?.join() }
+            val now = _uiState.value
+            val unchanged = now.from == state.from && now.to == state.to &&
+                now.amount == state.amount && now.isMax == state.isMax && now.confirm == null
+            // A new lock makes canContinue false and the page says why.
+            if (unchanged && now.canContinue) openConfirm(now)
+        }
+    }
+
+    private fun openConfirm(state: InternalTransferUIState) {
         // The SDK wallet is captured here, without suspending: the transfer is refused unless the
         // same wallet is still bound when it runs. The own destination is resolved by the service.
         val request = InternalTransferRequest(
@@ -677,7 +708,9 @@ class InternalTransferViewModel @Inject constructor(
      * Whether the captured [request] can still be sent: it is the selected, supported pair, the
      * form is idle, the same SDK wallet is bound, and the From balance is known and covers the
      * captured amount (Max when known, as for Continue). Otherwise the confirm sheet is closed
-     * with [InternalTransferUIState.confirmRefused] set.
+     * with [InternalTransferUIState.confirmRefused] set. A captured amount below the pair's minimum
+     * as known now (a Core top-up route that landed after the sheet opened, [coreTopUpMinimumAmount])
+     * also closes the sheet, without confirmRefused, so the page shows BelowMinimum instead.
      */
     private fun stillValid(request: InternalTransferRequest): Boolean {
         val state = _uiState.value
@@ -692,6 +725,14 @@ class InternalTransferViewModel @Inject constructor(
             limit != null &&
             !request.amount.isGreaterThan(limit) &&
             service.currentWalletIdOrNull() == request.expectedWalletIdHex
+        val minimum = minimumSendAmount(request.from, request.to, request.isMax)
+            ?: coreTopUpMinimumAmount(request.from, request.to, state.coreTopUpRoute)
+        if (valid && minimum != null && request.amount.isLessThan(minimum)) {
+            feeJob?.cancel()
+            _uiState.update { if (it.confirm?.request == request) it.copy(confirm = null) else it }
+            if (_uiState.value.confirm == null) dropRetainedValues()
+            return false
+        }
         if (!valid) {
             feeJob?.cancel()
             _uiState.update { if (it.confirm?.request == request) it.copy(confirm = null, confirmRefused = true) else it }

@@ -22,6 +22,7 @@ import de.schildbach.wallet.service.platform.sdk.Bech32m
 import de.schildbach.wallet.service.platform.sdk.CORE_MIN_IDENTITY_TOP_UP_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.CORE_TOP_UP_ROUTE_WAIT_MS
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
@@ -61,6 +62,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -121,7 +123,9 @@ class ExternalSendViewModelTest {
         /** When set, [estimateFee] suspends on it (a slow fee read). */
         var feeGate: CompletableDeferred<Unit>? = null
         var lastFeeIsMax: Boolean? = null
+        var feeReads = 0
         override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance, isMax: Boolean): FeeEstimate? {
+            feeReads++
             lastFeeIsMax = isMax
             feeGate?.await()
             return fee
@@ -2110,5 +2114,107 @@ class ExternalSendViewModelTest {
             .copy(coreTopUpRoute = CoreTopUpRoute.NEW_LOCK)
         assertNull(toPlatform.amountProblem)
         assertTrue(toPlatform.canContinueAmount)
+    }
+
+    // ── Continue with the Core top-up route unread: a bounded wait ───────────
+
+    /** Core → own identity with the route read held open and a sub-minimum amount typed. */
+    private fun waitingCoreTopUp(): Pair<ExternalSendViewModel, CompletableDeferred<CoreTopUpRoute>> {
+        val gate = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGates[identityId] = gate
+        val viewModel = coreTopUpViewModel()
+        viewModel.type("0.0001")
+        assertNull(viewModel.uiState.value.coreTopUpRoute)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+        return viewModel to gate
+    }
+
+    @Test
+    fun continue_withTheRouteUnread_waits_andANewLockKeepsThePageWithBelowMinimum() {
+        val (viewModel, gate) = waitingCoreTopUp()
+        viewModel.onAmountContinue()
+        assertNull(viewModel.uiState.value.confirm)
+        gate.complete(CoreTopUpRoute.NEW_LOCK)
+        assertNull(viewModel.uiState.value.confirm)
+        assertEquals(
+            AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)),
+            viewModel.uiState.value.amountProblem
+        )
+        assertEquals(0, service.feeReads)
+    }
+
+    @Test
+    fun continue_withTheRouteUnread_opensTheSheetOnceAResumableLockOrAnUnknownRouteLands() {
+        for (route in listOf(CoreTopUpRoute.RESUMES_LOCK, CoreTopUpRoute.UNKNOWN)) {
+            val (viewModel, gate) = waitingCoreTopUp()
+            viewModel.onAmountContinue()
+            assertNull(viewModel.uiState.value.confirm)
+            gate.complete(route)
+            assertEquals(route.name, Dash(10_000), viewModel.uiState.value.confirm?.request?.amount)
+        }
+    }
+
+    @Test
+    fun continue_withARouteReadThatNeverReturns_opensTheSheetAfterTheTimeout() {
+        val (viewModel, _) = waitingCoreTopUp()
+        viewModel.onAmountContinue()
+        mainDispatcher.scheduler.advanceTimeBy(CORE_TOP_UP_ROUTE_WAIT_MS - 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertNull(viewModel.uiState.value.confirm)
+        mainDispatcher.scheduler.advanceTimeBy(2)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(Dash(10_000), viewModel.uiState.value.confirm?.request?.amount)
+    }
+
+    @Test
+    fun continue_tappedAgainWhileWaiting_opensOneSheet() {
+        val (viewModel, gate) = waitingCoreTopUp()
+        repeat(3) { viewModel.onAmountContinue() }
+        assertEquals(1, service.topUpRouteReads.size)
+        gate.complete(CoreTopUpRoute.RESUMES_LOCK)
+        assertNotNull(viewModel.uiState.value.confirm)
+        assertEquals(1, service.feeReads)
+    }
+
+    @Test
+    fun continue_isDroppedWhenTheAmountChangesWhileWaiting() {
+        val (viewModel, gate) = waitingCoreTopUp()
+        viewModel.onAmountContinue()
+        viewModel.type("1")
+        gate.complete(CoreTopUpRoute.RESUMES_LOCK)
+        assertNull(viewModel.uiState.value.confirm)
+        // A new Continue works for the new amount.
+        viewModel.onAmountContinue()
+        assertEquals(Dash(11_000), viewModel.uiState.value.confirm?.request?.amount)
+    }
+
+    @Test
+    fun aNewLockLandingWhileTheSheetIsOpen_closesItOnConfirm_neverADeadConfirm() {
+        val (viewModel, gate) = waitingCoreTopUp()
+        viewModel.onAmountContinue()
+        mainDispatcher.scheduler.advanceTimeBy(CORE_TOP_UP_ROUTE_WAIT_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertNotNull(viewModel.uiState.value.confirm)
+        gate.complete(CoreTopUpRoute.NEW_LOCK)
+        assertNull(viewModel.confirmedRequest())
+        assertNull(viewModel.uiState.value.confirm)
+        assertEquals(
+            AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)),
+            viewModel.uiState.value.amountProblem
+        )
+        assertTrue(service.sends.isEmpty())
+    }
+
+    @Test
+    fun aNewLockLandingDuringAuthentication_refusesTheSubmit_andClosesTheSheet() {
+        val (viewModel, gate) = waitingCoreTopUp()
+        viewModel.onAmountContinue()
+        mainDispatcher.scheduler.advanceTimeBy(CORE_TOP_UP_ROUTE_WAIT_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        gate.complete(CoreTopUpRoute.NEW_LOCK)
+        assertFalse(viewModel.submit(request))
+        assertNull(viewModel.uiState.value.confirm)
+        assertTrue(service.sends.isEmpty())
     }
 }

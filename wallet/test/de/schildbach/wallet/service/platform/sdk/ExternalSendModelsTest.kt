@@ -591,4 +591,17 @@ class ExternalSendModelsTest {
             }
         }
     }
+
+    @Test
+    fun awaitsCoreTopUpRoute_onlyABelowMinimumCoreToIdentityAmount_whileTheRouteIsUnread() {
+        val below = Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS - 1)
+        val atMinimum = Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)
+        assertTrue(awaitsCoreTopUpRoute(SendBalance.CORE, SendBalance.IDENTITY, null, below))
+        assertFalse(awaitsCoreTopUpRoute(SendBalance.CORE, SendBalance.IDENTITY, null, atMinimum))
+        for (route in CoreTopUpRoute.entries) {
+            assertFalse(awaitsCoreTopUpRoute(SendBalance.CORE, SendBalance.IDENTITY, route, below))
+        }
+        assertFalse(awaitsCoreTopUpRoute(SendBalance.PLATFORM, SendBalance.IDENTITY, null, below))
+        assertFalse(awaitsCoreTopUpRoute(SendBalance.CORE, SendBalance.PLATFORM, null, below))
+    }
 }
