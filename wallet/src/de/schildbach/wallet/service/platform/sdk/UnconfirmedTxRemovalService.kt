@@ -530,7 +530,7 @@ class UnconfirmedTxRemovalService @Inject constructor(
         }
         // Likewise one the engines, started again after the reload, have found anew (in a block,
         // say) before this ran: it is not gone, and the watch settles its record on that evidence.
-        if (!isGone(removal.txIdHex)) {
+        if (presentInStoreOrThrow(removal.txIdHex)) {
             config.remove(removal)
             log.warn("removed transaction {} is back in the SDK store; its pending payment is kept", removal.txIdHex)
             return
@@ -544,6 +544,18 @@ class UnconfirmedTxRemovalService @Inject constructor(
         }
         config.remove(removal)
         log.info("removal of unconfirmed transaction {} finished", removal.txIdHex)
+    }
+
+    /**
+     * Whether the SDK store has [txIdHex] again. Strict: an unreadable store throws, so the
+     * removal stays owed rather than reading as either answer.
+     */
+    private suspend fun presentInStoreOrThrow(txIdHex: String): Boolean {
+        val wireTxid = requireNotNull(wireTxidBytesOrNull(normalized(txIdHex))) { "malformed transaction id" }
+        val db = checkNotNull(sdkService.databaseOrNull()) { "the SDK database is not open" }
+        return withContext(Dispatchers.IO) {
+            readUnconfirmedTxRemovalRow(db.openHelper.readableDatabase, wireTxid) != null
+        }
     }
 
     /**

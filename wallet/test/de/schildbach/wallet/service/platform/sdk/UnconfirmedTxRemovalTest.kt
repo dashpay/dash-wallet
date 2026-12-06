@@ -694,6 +694,19 @@ class UnconfirmedTxRemovalTest {
     }
 
     @Test
+    fun aRemovalStaysOwedWhenTheStoreCannotBeReadAtCleanup() = runBlocking {
+        config.add(owed.copy(excised = true))
+        val service = service()
+        coEvery { binder.oweSpvRescanForReset() } returns true
+        every { sdk.databaseOrNull() } returns null
+
+        service.finishOwed()
+
+        coVerify(exactly = 0) { verifier.discardRemovedByUser(any()) }
+        assertEquals("still owed", listOf(owed.copy(excised = true)), config.getAllOrThrow())
+    }
+
+    @Test
     fun unappliedRemovalsAreToldApartFromAppliedOnes() = runBlocking {
         val service = service()
         assertFalse(service.hasUnapplied())

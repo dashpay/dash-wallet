@@ -3401,6 +3401,10 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
             val swapped = application.fundingSelectionLock.tryExclusive {
                 platformSyncService.stopSdkEngines()
                 unconfirmedTxRemovalService.applyNow()
+                // Again: a start kick already past its cancel point (the service's own start, say)
+                // may have started the engines on the old manager meanwhile, and a running engine
+                // would make the start below a no-op for the new one.
+                platformSyncService.stopSdkEngines()
             }
             if (swapped != null) {
                 applied = true
