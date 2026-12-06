@@ -2084,7 +2084,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                 peerGroup = PeerGroup(Constants.NETWORK_PARAMETERS, blockChain, headerChain)
                 if (Constants.SUPPORTS_PLATFORM) {
                     platformRepo.platform.setMasternodeListManager(dashSystemService.system.masternodeListManager)
-                    platformSyncService.resume()
+                    resumeSdkEnginesAtStart()
                 }
                 if (resetMNListsOnPeerGroupStart) {
                     resetMNListsOnPeerGroupStart = false
@@ -2883,16 +2883,8 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
 
                 // re-lock inputs of BIP70 payments with an unknown result and keep watching for them
                 pendingDirectPaymentVerifier.resume()
-                // Finish the removals of unconfirmed transactions whose rows went at this start.
-                // A removal still to be applied with the SDK runtime already open (only this
-                // service restarted, not the process) is applied as the Remove button does it.
-                serviceScope.launch {
-                    if (unconfirmedTxRemovalService.hasUnapplied()) {
-                        applyUnconfirmedTxRemovals()
-                    } else {
-                        unconfirmedTxRemovalService.finishOwed()
-                    }
-                }
+                // (Owed removals of unconfirmed transactions are applied where this start starts
+                // the SDK engines: resumeSdkEnginesAtStart.)
                 peerConnectivityListener = PeerConnectivityListener()
                 blockchainStateDataProvider.setConnectedPeerCount(0)
                 broadcastPeerState(0)
@@ -3229,7 +3221,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                     // harmlessly re-kicks what init() already started. Scoped to the
                     // post-cutover branch: the pre-cutover path keeps its original
                     // resume()-at-peergroup-start behavior, unchanged.
-                    platformSyncService.resume()
+                    resumeSdkEnginesAtStart()
                 }
 
                 // FIX 2: keep the DASHJ_SYNC_DIAGNOSTIC toggle effective on a LIVE
@@ -3367,6 +3359,23 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
         }
     }
 
+    /**
+     * Starts the SDK engines for this service start ([PlatformSyncService.resume]), after applying
+     * a removal of unconfirmed transactions still owed (only this service restarted, not the
+     * process, so the SDK runtime is open with the rows). One sequence, so no start kick is issued
+     * while [applyUnconfirmedTxRemovals] stops the engines and reloads the wallet manager: a kick
+     * issued then would start the engine on the manager being closed. The engines are started
+     * whatever the removal did (the call is idempotent), and the removals whose rows are gone are
+     * then settled.
+     */
+    private fun resumeSdkEnginesAtStart() {
+        serviceScope.launch {
+            if (unconfirmedTxRemovalService.hasUnapplied()) applyUnconfirmedTxRemovals()
+            platformSyncService.resume()
+            unconfirmedTxRemovalService.finishOwed()
+        }
+    }
+
     /** One [applyUnconfirmedTxRemovals] at a time, from its engine stop to its engine start. */
     private val applyTxRemovalsMutex = Mutex()
 
@@ -3401,7 +3410,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
             val swapped = application.fundingSelectionLock.tryExclusive {
                 platformSyncService.stopSdkEngines()
                 unconfirmedTxRemovalService.applyNow()
-                // Again: a start kick already past its cancel point (the service's own start, say)
+                // Again: a start kick issued before this sequence and already past its cancel point
                 // may have started the engines on the old manager meanwhile, and a running engine
                 // would make the start below a no-op for the new one.
                 platformSyncService.stopSdkEngines()
