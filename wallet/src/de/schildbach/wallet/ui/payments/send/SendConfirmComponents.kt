@@ -482,5 +482,6 @@ internal fun notSentMessageFor(reason: NotSentReason): Int = when (reason) {
     NotSentReason.IN_PROGRESS -> R.string.external_send_not_sent_in_progress
     NotSentReason.BALANCE_CHANGED -> R.string.external_send_not_sent_balance_changed
     NotSentReason.EARLIER_TOP_UP_COMPLETED -> R.string.external_send_not_sent_earlier_top_up_completed
+    NotSentReason.OWN_SHIELDED_ADDRESS -> R.string.external_send_not_sent_own_shielded_address
     NotSentReason.GENERIC -> R.string.external_send_not_sent_generic
 }

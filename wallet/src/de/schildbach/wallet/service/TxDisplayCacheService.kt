@@ -46,6 +46,7 @@ import de.schildbach.wallet.transactions.coinjoin.CoinJoinTxWrapperFactory
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.main.HistoryRowView
+import de.schildbach.wallet.ui.main.historyGroupHeaderOf
 import de.schildbach.wallet.ui.transactions.TransactionRowView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -222,13 +223,12 @@ class TxDisplayCacheService @Inject constructor(
                                 ) as HistoryRowView
                             }
                             .insertSeparators { before: HistoryRowView?, after: HistoryRowView? ->
-                                val afterDate = (after as? TransactionRowView)?.let {
-                                    Instant.ofEpochMilli(it.time).atZone(ZoneId.systemDefault()).toLocalDate()
-                                } ?: return@insertSeparators null
-                                val beforeDate = (before as? TransactionRowView)?.let {
-                                    Instant.ofEpochMilli(it.time).atZone(ZoneId.systemDefault()).toLocalDate()
-                                }
-                                if (beforeDate != afterDate) HistoryRowView(null, afterDate) else null
+                                // A dated header per local day, then one trailing "Date unknown"
+                                // header for the undated shielded rows (they sort last).
+                                val afterHeader = (after as? TransactionRowView)?.let { historyGroupHeaderOf(it) }
+                                    ?: return@insertSeparators null
+                                val beforeHeader = (before as? TransactionRowView)?.let { historyGroupHeaderOf(it) }
+                                if (beforeHeader != afterHeader) afterHeader else null
                             }
                     }
                 }
@@ -249,17 +249,16 @@ class TxDisplayCacheService @Inject constructor(
             if (cachedRows.isNotEmpty()) {
                 val contacts = contactsByTxId
                 val historyRows = ArrayList<HistoryRowView>(cachedRows.size + 32)
-                var prevDate: LocalDate? = null
+                var prevHeader: HistoryRowView? = null
                 for (entry in cachedRows) {
                     val txRow = entry.toTransactionRowView(
                         contacts[entry.rowId],
                         iconBitmapForEntryCold(entry)
                     )
-                    val date = Instant.ofEpochMilli(txRow.time)
-                        .atZone(ZoneId.systemDefault()).toLocalDate()
-                    if (date != prevDate) {
-                        historyRows.add(HistoryRowView(null, date))
-                        prevDate = date
+                    val header = historyGroupHeaderOf(txRow)
+                    if (header != prevHeader) {
+                        historyRows.add(header)
+                        prevHeader = header
                     }
                     historyRows.add(txRow)
                 }
@@ -977,7 +976,8 @@ class TxDisplayCacheService @Inject constructor(
      * rescan) the cutover state is read under that lock and nothing is cleared
      * once it is committed: the SDK writes under the same lock from then on, so a
      * cutover that commits after an earlier check cannot have its rows deleted.
-     * A wallet wipe clears whatever the state.
+     * A wallet wipe clears whatever the state, and also the shielded-activity rows;
+     * a rescan clears the L1 rows only.
      *
      * The lock also orders the group-memo marker reset against a reconcile in
      * flight. The marker is a group count: left as it is, the next wallet's
@@ -988,7 +988,14 @@ class TxDisplayCacheService @Inject constructor(
             if (onlyIfDashjOwns && !rescanMayClearHistoryCache(cutoverCommittedOrUnknown())) {
                 return@withLock false
             }
-            txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
+            if (onlyIfDashjOwns) {
+                // A rescan re-derives the L1 rows only: the shielded-activity rows are
+                // not dashj-derived, and nothing dashj-side would write them back.
+                txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
+            } else {
+                // A wallet wipe: every row, L1 and shielded, with the memberships.
+                txDisplayCacheDao.clearAllWithMemberships()
+            }
             groupMemosReconciledForGroupCount = -1
             true
         }
@@ -1132,6 +1139,16 @@ class TxDisplayCacheService @Inject constructor(
                 .onFailure { log.warn("could not request the SDK reconcile", it) }
         }
         _txDataSource.value = TxDataSource.RoomLive
+        // The filter flag set above reaches the live Pager only through a new
+        // PagingSource. Room invalidates the current one only when this rebuild changed
+        // a row, and it often changes none: mode NONE writes nothing, and a REPLACE or
+        // SEED_MISSING of a wallet with no L1 rows (a shielded-only history; getCount()
+        // counts L1 rows only, so every filter change of such a wallet lands here)
+        // changes nothing either. Invalidate it explicitly, as the fast path does. When
+        // the live Pager is only being created now (the source was Empty), there is no
+        // current source or a stale one, and invalidating it is harmless: the factory
+        // reads the flag set above either way.
+        _currentPagingSource.value?.invalidate()
     }
 
     private fun groupEntriesOf(wrappers: Collection<TransactionWrapper>): List<TxGroupCacheEntry> =

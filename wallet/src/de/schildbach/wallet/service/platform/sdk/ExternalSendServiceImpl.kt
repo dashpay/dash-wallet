@@ -123,6 +123,7 @@ internal fun notSentReasonFor(result: SdkWriteResult.NotBroadcast): NotSentReaso
             "does not cover the shield pool fee"
         ) -> NotSentReason.INSUFFICIENT_FUNDS
         result.reason == "flag off" || any("L1 shadow flag off") -> NotSentReason.NOT_SUPPORTED
+        any(REASON_OWN_SHIELDED_RECIPIENT) -> NotSentReason.OWN_SHIELDED_ADDRESS
         else -> NotSentReason.GENERIC
     }
 }

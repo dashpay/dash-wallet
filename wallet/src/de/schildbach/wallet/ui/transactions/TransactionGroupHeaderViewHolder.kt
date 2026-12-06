@@ -52,4 +52,10 @@ class TransactionGroupHeaderViewHolder(
         val formatter = DateTimeFormatter.ofPattern("EEEE")
         binding.dateWeekday.text = formatter.format(date)
     }
+
+    /** The trailing group of shielded rows whose real date is unknown (restored / scan-derived). */
+    fun bindDateUnknown() {
+        binding.dateTitle.setText(R.string.transaction_date_unknown)
+        binding.dateWeekday.text = ""
+    }
 }
