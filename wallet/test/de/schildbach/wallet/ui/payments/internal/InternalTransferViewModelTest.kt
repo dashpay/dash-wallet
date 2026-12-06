@@ -50,8 +50,10 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.data.entity.ExchangeRate
+import org.dash.wallet.common.data.entity.BlockchainState
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.services.ExchangeRatesProvider
+import org.dash.wallet.common.services.BlockchainStateProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -63,6 +65,13 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class InternalTransferViewModelTest {
+
+    private val chainState = MutableStateFlow<BlockchainState?>(BlockchainState().apply { percentageSync = 100 })
+    private val firstSyncDone = MutableStateFlow(true)
+    private val blockchainStateProvider = mockk<BlockchainStateProvider> {
+        every { observeState() } returns chainState
+        every { observeFirstSyncDone() } returns firstSyncDone
+    }
 
     private companion object {
         const val WALLET_A = "wallet-a"
@@ -139,7 +148,7 @@ class InternalTransferViewModelTest {
             every { observeExchangeRate(any()) } returns rate
         }
         // The page on show, as the fragment reports when it resumes.
-        return InternalTransferViewModel(service, executor, walletUIConfig, rates, savedState)
+        return InternalTransferViewModel(service, executor, walletUIConfig, rates, blockchainStateProvider, savedState)
             .also { it.onPageVisible(true) }
     }
 
@@ -364,6 +373,60 @@ class InternalTransferViewModelTest {
     }
 
     // ── amount ───────────────────────────────────────────────────────────────
+
+    @Test
+    fun `rescan blocks Core fixed and Max before confirm but not Shielded and tip reopens Core`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to SHIELDED] = oneDash
+        service.balances.getValue(SHIELDED).value = twoDash
+        service.max[SHIELDED to CORE] = twoDash
+        service.balances.getValue(PLATFORM).value = twoDash
+        service.max[PLATFORM to CORE] = twoDash
+        service.max[CORE to PLATFORM] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.type("1")
+        assertTrue(viewModel.state.canContinue)
+        viewModel.onContinue()
+        assertTrue(viewModel.state.confirm != null)
+
+        firstSyncDone.value = false
+        chainState.value = BlockchainState(replaying = true).apply { percentageSync = 60 }
+        assertTrue(viewModel.state.syncBlocksSend)
+        assertFalse(viewModel.state.canContinue)
+        assertNull(viewModel.confirmedRequest())
+        assertNull(viewModel.state.confirm)
+        viewModel.onContinue()
+        assertNull(viewModel.state.confirm)
+
+        viewModel.onSwap()
+        assertFalse(viewModel.state.syncBlocksSend)
+        assertTrue(viewModel.state.canContinue)
+
+        viewModel.onShowPicker(InternalTransferPicker.FROM)
+        viewModel.onBalancePicked(PLATFORM)
+        assertEquals(PLATFORM, viewModel.state.from)
+        assertFalse(viewModel.state.syncBlocksSend)
+        assertTrue(viewModel.state.canContinue)
+
+        viewModel.onSwap()
+        viewModel.onMaxClick()
+        assertFalse(viewModel.state.canContinue)
+        chainState.value = BlockchainState().apply { percentageSync = 100 }
+        assertTrue(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `ordinary catch-up allows Core fixed but blocks Max`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to SHIELDED] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.type("1")
+        chainState.value = BlockchainState(replaying = true).apply { percentageSync = 60 }
+        assertTrue(viewModel.state.canContinue)
+        viewModel.onMaxClick()
+        assertTrue(viewModel.state.syncBlocksSend)
+        assertFalse(viewModel.state.canContinue)
+    }
 
     @Test
     fun `Max is the service's max for the pair`() {

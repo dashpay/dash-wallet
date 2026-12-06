@@ -3683,7 +3683,9 @@ class L1ShadowSyncService internal constructor(
      */
     private suspend fun recordFirstSyncDone(walletIdHex: String): Boolean = try {
         firstSyncRecordMutex.withLock {
-            if (!firstSyncRecordingAllowed || !readCutoverCommitted()) {
+            if (!firstSyncRecordingAllowed || !readCutoverCommitted() ||
+                dashPayConfig.get(DashPayConfig.SDK_RECOVERY_RESCAN_OWED) == true
+            ) {
                 false
             } else {
                 dashPayConfig.set(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET, walletIdHex)
@@ -3762,14 +3764,18 @@ class L1ShadowSyncService internal constructor(
      * Removes the first-sync record before the SDK wallet's rows, or the wallet, are deleted:
      * the scan that rebuilds them is a first scan again. False when it could not be removed,
      * in which case nothing may be deleted. The session running now does not write the record
-     * again ([firstSyncRecordingAllowed]); the next one may.
+     * again ([firstSyncRecordingAllowed]); the next one may. Clear the published bit under
+     * [progressPublishMutex] so an in-flight sample cannot restore it after this returns.
      */
-    private suspend fun forgetFirstSyncDone(what: String): Boolean = try {
-        firstSyncRecordMutex.withLock {
-            // First, and kept even if the removal fails: only the next session writes it again.
-            firstSyncRecordingAllowed = false
-            dashPayConfig.remove(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET)
-            firstSyncDoneWalletIdHex = null
+    internal suspend fun forgetFirstSyncDone(what: String): Boolean = try {
+        progressPublishMutex.withLock {
+            firstSyncRecordMutex.withLock {
+                // First, and kept even if removal fails: only the next session writes it again.
+                firstSyncRecordingAllowed = false
+                dashPayConfig.remove(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET)
+                firstSyncDoneWalletIdHex = null
+            }
+            _progress.value = _progress.value.copy(firstSyncDone = false)
         }
         true
     } catch (e: CancellationException) {
