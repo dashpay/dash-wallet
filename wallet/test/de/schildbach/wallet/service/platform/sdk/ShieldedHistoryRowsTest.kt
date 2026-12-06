@@ -96,7 +96,7 @@ class ShieldedHistoryRowsTest {
         assertFalse(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, row.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_SENT, row.filterFlags)
         assertEquals(TxDisplayCacheEntry.SOURCE_SHIELDED, row.source)
         assertEquals("shielded:0:$entryHex", row.rowId)
         assertEquals(1, row.transactionAmount)
@@ -126,37 +126,37 @@ class ShieldedHistoryRowsTest {
         val expected = mapOf(
             ShieldedActivityKindTag.SHIELD to Expect(
                 R.string.transaction_row_shielded, TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT,
-                +1, TxDisplayCacheEntry.FLAG_RECEIVED, R.string.transaction_route_platform_to_shielded, true
+                +1, TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED, R.string.transaction_route_platform_to_shielded, true
             ),
             ShieldedActivityKindTag.RECEIVED to Expect(
                 R.string.transaction_row_status_received, TxDisplayCacheEntry.ICON_RECEIVED,
-                TxDisplayCacheEntry.BG_RECEIVED, +1, TxDisplayCacheEntry.FLAG_RECEIVED,
+                TxDisplayCacheEntry.BG_RECEIVED, +1, TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED,
                 R.string.transaction_route_shielded, false
             ),
             ShieldedActivityKindTag.SENT to Expect(
                 R.string.transaction_row_status_sent, TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT,
-                -1, TxDisplayCacheEntry.FLAG_SENT, R.string.transaction_route_shielded, false
+                -1, TxDisplayCacheEntry.FLAG_SHIELDED_SENT, R.string.transaction_route_shielded, false
             ),
             ShieldedActivityKindTag.UNSHIELD to Expect(
                 R.string.transaction_row_unshielded, TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT,
-                -1, TxDisplayCacheEntry.FLAG_SENT, R.string.transaction_route_shielded_to_platform, true
+                -1, TxDisplayCacheEntry.FLAG_SHIELDED_SENT, R.string.transaction_route_shielded_to_platform, true
             ),
             ShieldedActivityKindTag.WITHDRAWAL to Expect(
                 R.string.transaction_row_internal_transfer, TxDisplayCacheEntry.ICON_INTERNAL,
-                TxDisplayCacheEntry.BG_SENT, -1, TxDisplayCacheEntry.FLAG_SENT,
+                TxDisplayCacheEntry.BG_SENT, -1, TxDisplayCacheEntry.FLAG_SHIELDED_SENT,
                 R.string.transaction_route_shielded_to_transparent, true
             ),
             ShieldedActivityKindTag.IDENTITY_CREATE to Expect(
                 R.string.transaction_row_identity_registration, TxDisplayCacheEntry.ICON_SENT,
-                TxDisplayCacheEntry.BG_SENT, -1, TxDisplayCacheEntry.FLAG_SENT, R.string.transaction_route_shielded, false
+                TxDisplayCacheEntry.BG_SENT, -1, TxDisplayCacheEntry.FLAG_SHIELDED_SENT, R.string.transaction_route_shielded, false
             ),
             ShieldedActivityKindTag.SHIELD_FROM_IDENTITY to Expect(
                 R.string.transaction_row_shielded, TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT,
-                +1, TxDisplayCacheEntry.FLAG_RECEIVED, R.string.transaction_route_identity_to_shielded, true
+                +1, TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED, R.string.transaction_route_identity_to_shielded, true
             ),
             ShieldedActivityKindTag.IDENTITY_TOP_UP to Expect(
                 R.string.transaction_row_identity_top_up, TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT,
-                -1, TxDisplayCacheEntry.FLAG_SENT, R.string.transaction_route_shielded, false
+                -1, TxDisplayCacheEntry.FLAG_SHIELDED_SENT, R.string.transaction_route_shielded, false
             )
         )
         for ((tag, e) in expected) {
@@ -514,7 +514,7 @@ class ShieldedHistoryRowsTest {
             assertEquals(label, c.title, row.title)
             assertEquals(label, c.icon, row.iconType)
             assertEquals(label, TxDisplayCacheEntry.BG_SENT, row.iconBgType)
-            assertEquals(label, TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
+            assertEquals(label, TxDisplayCacheEntry.FLAG_SHIELDED_SENT, row.filterFlags)
             // −principal whoever the counterparty is (a withdrawal's recorded gross).
             assertEquals(label, -5_000L, row.valueSatoshis)
             // Own unshield / withdrawal moves are signless; a top-up and every send are signed.
