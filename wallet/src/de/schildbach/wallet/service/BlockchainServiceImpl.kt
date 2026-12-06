@@ -256,6 +256,9 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     }
 
     companion object {
+        /** How often, a second apart, a removal waits for a payment under way to let go of the funding lock. */
+        private const val APPLY_TX_REMOVALS_ATTEMPTS = 30
+        private const val APPLY_TX_REMOVALS_RETRY_MS = 1_000L
         private const val MINIMUM_PEER_COUNT = 16
         // The idle thresholds, the history ring size and the idle RULE now
         // live in SyncActivityIdleDetector.kt (same package) so they are
@@ -820,6 +823,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
 
     @Inject lateinit var serviceConfig: BlockchainServiceConfig
     @Inject lateinit var pendingDirectPaymentVerifier: PendingDirectPaymentVerifier
+    @Inject lateinit var unconfirmedTxRemovalService: de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService
     @Inject lateinit var analyticsService: AnalyticsService
     @Inject lateinit var securityFunctions: AuthenticationManager
     @Inject lateinit var cutoverCoordinator: de.schildbach.wallet.service.platform.sdk.CutoverCoordinator
@@ -2879,6 +2883,8 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
 
                 // re-lock inputs of BIP70 payments with an unknown result and keep watching for them
                 pendingDirectPaymentVerifier.resume()
+                // finish the removals of unconfirmed transactions whose rows went at this start
+                serviceScope.launch { unconfirmedTxRemovalService.finishOwed() }
                 peerConnectivityListener = PeerConnectivityListener()
                 blockchainStateDataProvider.setConnectedPeerCount(0)
                 broadcastPeerState(0)
@@ -3353,6 +3359,51 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
         }
     }
 
+    /** One [applyUnconfirmedTxRemovals] at a time, from its engine stop to its engine start. */
+    private val applyTxRemovalsMutex = Mutex()
+
+    /**
+     * ACTION_APPLY_TX_REMOVALS, sent by the Remove button once a removal is recorded: when the
+     * SDK owns L1, stops the SDK engines, reloads the SDK wallets from the database without the
+     * removed transactions
+     * ([de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService.applyNow]), starts
+     * the engines again and settles what the removal left (`finishOwed`, which also owes the
+     * recovery filter rescan). Never throws except cancellation; nothing is reloaded before the
+     * cutover or when the ownership cannot be read, and the removal then stays owed for the next
+     * start. Serialized whole ([applyTxRemovalsMutex]): a second command never stops, reloads or
+     * starts the engines in the middle of another's sequence.
+     */
+    private suspend fun applyUnconfirmedTxRemovals() = applyTxRemovalsMutex.withLock {
+        val sdkOwnsL1 = try {
+            cutoverCoordinator.sdkOwnsL1Flow().first()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("could not read the L1 ownership; not applying the transaction removals now", e)
+            false
+        }
+        if (!sdkOwnsL1) return@withLock
+        platformSyncService.stopSdkEngines()
+        // The manager is replaced under the funding lock held exclusive: no send selects coins or
+        // consumes a reservation while it is swapped. Exclusive is fail-fast, so a send under way is waited out
+        // here, a bounded number of times; failing that, the removal stays owed for the next start.
+        var applied = false
+        for (attempt in 1..APPLY_TX_REMOVALS_ATTEMPTS) {
+            if (application.fundingSelectionLock.tryExclusive { unconfirmedTxRemovalService.applyNow() } != null) {
+                applied = true
+                break
+            }
+            delay(APPLY_TX_REMOVALS_RETRY_MS)
+        }
+        if (!applied) {
+            log.warn("a payment kept the funding lock; the transaction removals are applied at the next start")
+        }
+        // Not in a finally: a cancellation here is the service going away, and its next start
+        // starts the engines (and applies whatever is still owed) anyway.
+        platformSyncService.resume()
+        if (applied) unconfirmedTxRemovalService.finishOwed()
+    }
+
     /**
      * The SDK half of ACTION_RESET_BLOCKCHAIN: when the SDK owns L1
      * (cutover committed + SDK L1 engine enabled), owe the SPV filter
@@ -3466,6 +3517,9 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                         notificationAddresses.clear()
                         nm!!.cancel(Constants.NOTIFICATION_ID_COINS_RECEIVED)
                     }
+                } else if (BlockchainService.ACTION_APPLY_TX_REMOVALS == action) {
+                    log.info("applying the recorded removals of unconfirmed transactions")
+                    applyUnconfirmedTxRemovals()
                 } else if (BlockchainService.ACTION_RESET_BLOCKCHAIN == action) {
                     log.info("will reset blockchain state on service shutdown")
                     resetBlockchainOnShutdown = true
