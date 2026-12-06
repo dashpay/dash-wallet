@@ -363,6 +363,10 @@ class SendCoinsViewModel @Inject constructor(
         }
     }
 
+    /** Whether [outcome] must be checked again: a balance, engine or sync move since it was decided. */
+    private fun isStale(outcome: DryRunOutcome?): Boolean =
+        isBalanceStale(outcome) || isEngineStale(outcome) || isSyncStale(outcome)
+
     /** Whether [outcome] rests on a Max read, or its absence, in an earlier sync state. */
     private fun isSyncStale(outcome: DryRunOutcome?): Boolean =
         outcome?.maxSyncRevision?.let { it != syncRevision } == true
@@ -734,7 +738,10 @@ class SendCoinsViewModel @Inject constructor(
         if (sentUndelivered()) {
             throw SendRefusedException("an earlier send went out and awaits the screen; nothing was sent")
         }
-        if (!sendInFlight.compareAndSet(false, true)) {
+        // Under dryRunLock, as a dry run's clearing is ([clearDryRunUnlessSending]): one queued
+        // before this claim either cleared first (and the send sees no confirmed outcome) or
+        // sees the claim and leaves the outcome this send adopts.
+        if (!synchronized(dryRunLock) { sendInFlight.compareAndSet(false, true) }) {
             throw SendRefusedException("a send is already in progress; nothing was sent")
         }
         // Saved with the screen's state: should the process die before this send ends, the
@@ -1000,7 +1007,7 @@ class SendCoinsViewModel @Inject constructor(
         _state.postValue(State.INPUT)
         if (refreshContactOnReset.getAndSet(false)) {
             refreshContactPayment()
-        } else if (currentDryRun() == null || isSyncStale(currentOutcome())) {
+        } else if (currentDryRun() == null || isStale(currentOutcome())) {
             scheduleDryRun()
         }
     }
@@ -1183,6 +1190,15 @@ class SendCoinsViewModel @Inject constructor(
         }
     }
 
+    /**
+     * [clearDryRun], unless a send has claimed the outcome it confirmed ([sendInFlight]): a dry
+     * run queued before the send (a sync or balance move) would clear it from under the send.
+     * Null then; [resetState] checks the payment again once the send is over.
+     */
+    private fun clearDryRunUnlessSending(): Long? = synchronized(dryRunLock) {
+        if (sendInFlight.get()) null else clearDryRun()
+    }
+
     /** Clears the outcome and supersedes any running dry run; returns the new generation. */
     private fun clearDryRun(): Long = synchronized(dryRunLock) {
         dryRunOutcome = null
@@ -1251,7 +1267,10 @@ class SendCoinsViewModel @Inject constructor(
     }
 
     private suspend fun executeDryrun(amount: Coin) {
-        val generation = clearDryRun()
+        val generation = clearDryRunUnlessSending() ?: run {
+            log.info("a send is in progress; its dry run is kept, and checked again on return to input")
+            return
+        }
         // The payee this dry run checks — read after clearing: a resolution
         // that publishes later clears again and runs its own dry run.
         val resolved = payee.get()

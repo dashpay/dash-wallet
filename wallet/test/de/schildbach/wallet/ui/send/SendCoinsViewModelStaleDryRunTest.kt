@@ -563,6 +563,47 @@ class SendCoinsViewModelStaleDryRunTest {
     }
 
     @Test
+    fun aRecheckQueuedBeforeSubmission_doesNotClearTheConfirmedDryRun() {
+        // The sync move queues a re-check while the payment is still being entered; the user
+        // confirms before it runs. When it runs, the send has claimed the outcome it confirmed.
+        val sends = Sends()
+        val runner = runner(sends, DryRunGate(), cutover = true)
+        val waiting = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        coEvery { runner.awaitPaymentReadiness() } coAnswers {
+            waiting.countDown()
+            check(release.await(10, TimeUnit.SECONDS)) { "readiness never released" }
+        }
+        val catchingUp = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 60 }
+        val chain = MutableStateFlow<org.dash.wallet.common.data.entity.BlockchainState?>(catchingUp)
+        val viewModel = buildViewModel(runner, MutableStateFlow(balance), chainState = chain, firstSyncDone = true)
+        open(viewModel, payee1, Coin.COIN)
+        val confirmed = viewModel.currentDryRun()
+
+        chain.value = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 100 }
+        // The sync observer runs and queues its re-check on the main thread, which has not run yet.
+        shadowOf(Looper.getMainLooper()).runOneTask()
+
+        var failure: Throwable? = null
+        val sending = thread {
+            try {
+                runBlocking { viewModel.signAndSendPayment(Coin.COIN, null, confirmed) }
+            } catch (t: Throwable) {
+                failure = t
+            }
+        }
+        assertTrue(waiting.await(10, TimeUnit.SECONDS))
+        idle() // the queued re-check runs now
+        Thread.sleep(300) // its dry run, on IO
+        idle()
+        release.countDown()
+        sending.join(10_000)
+
+        assertEquals(null, failure)
+        assertEquals(1, sends.sent.size)
+    }
+
+    @Test
     fun aPaymentRefusedOnAPartialEngineMax_isCheckedAgain_whenTheSyncStateMovesDuringTheRead() {
         // The replay ends while the Max is being read: no outcome is published yet, so the
         // sync observer has nothing to check again. The refusal must catch it when it publishes.
