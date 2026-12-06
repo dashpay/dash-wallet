@@ -115,7 +115,11 @@ class AppDatabaseMigration22to23Test {
         createVersion22()
         val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
             // Room opens at the CURRENT version, so the later steps run too.
-            .addMigrations(AppDatabaseMigrations.migration22to23, AppDatabaseMigrations.migration23to24)
+            .addMigrations(
+                AppDatabaseMigrations.migration22to23,
+                AppDatabaseMigrations.migration23to24,
+                AppDatabaseMigrations.migration24to25
+            )
             .allowMainThreadQueries()
             .build()
         try {
@@ -123,7 +127,7 @@ class AppDatabaseMigration22to23Test {
             assertEquals(1, rows.size)
             assertEquals(TxDisplayCacheEntry.SOURCE_L1, rows.single().source)
             assertEquals(1, db.txDisplayCacheDao().getCount())
-            assertEquals(24, db.openHelper.readableDatabase.version)
+            assertEquals(25, db.openHelper.readableDatabase.version)
         } finally {
             db.close()
         }

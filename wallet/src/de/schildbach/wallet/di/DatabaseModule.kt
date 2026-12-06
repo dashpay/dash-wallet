@@ -53,7 +53,8 @@ object DatabaseModule {
                 AppDatabaseMigrations.migration20to21,
                 AppDatabaseMigrations.migration21to22,
                 AppDatabaseMigrations.migration22to23,
-                AppDatabaseMigrations.migration23to24
+                AppDatabaseMigrations.migration23to24,
+                AppDatabaseMigrations.migration24to25
             )
             .addCallback(AppDatabaseMigrations.removeCrowdNodeCacheRows)
             // destructive migrations are used from versions 1 to 11
