@@ -105,29 +105,6 @@ sealed class ExternalSendStatus {
 internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isMax: Boolean): Boolean =
     isMax && toCore && source == SendBalance.SHIELDED
 
-/**
- * Whether the confirm sheet's Total of a send from [source] into [destinationKind] adds the fee
- * to the amount. False, as in the iOS wallet, for Platform → Platform / Shielded / Identity and
- * Identity → Platform: their Total is the amount (what the recipient receives), and their fee
- * row is an approximation shown beside it. True for every other pair, Platform → Core and
- * Identity → Core included: a withdrawal to Core is charged its fee on top of the amount, the
- * asset unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]) among it. Shared by the External Send
- * and Internal Transfer confirm sheets.
- */
-internal fun confirmFeeAddedToTotal(source: SendBalance, destinationKind: SendBalance): Boolean = when (source) {
-    SendBalance.PLATFORM -> destinationKind == SendBalance.CORE
-    SendBalance.IDENTITY -> destinationKind != SendBalance.PLATFORM
-    SendBalance.CORE, SendBalance.SHIELDED -> true
-}
-
-/**
- * Whether the confirm sheet shows the Total of a send from [source] as a plain amount, without
- * the "~" of an approximate fee: Platform and Identity sources, as the iOS wallet shows them.
- * Core and Shielded sources keep the "~" while their fee is approximate.
- */
-internal fun confirmTotalShownPlain(source: SendBalance): Boolean =
-    source == SendBalance.PLATFORM || source == SendBalance.IDENTITY
-
 /** A Core → Core pair. */
 internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
     source == SendBalance.CORE && destinationKind == SendBalance.CORE
@@ -195,25 +172,12 @@ data class ExternalSendConfirm(
             else -> request.amount
         }
 
-    /** Whether [total] adds the fee to the amount ([confirmFeeAddedToTotal]). */
-    val feeAddedToTotal: Boolean
-        get() = confirmFeeAddedToTotal(request.source, balanceKindOf(request.destination))
-
-    /** Whether the sheet shows [total] without "~" ([confirmTotalShownPlain]). */
-    val totalShownPlain: Boolean
-        get() = confirmTotalShownPlain(request.source)
-
     /**
-     * The confirm sheet's Total: what the recipient receives plus the fee (null while the fee is
-     * unknown); for a Core → Core Max the amount (at most: the fee is a reserve); for a pair whose
-     * fee is not added ([feeAddedToTotal] false) the amount alone, known while the fee is not.
+     * What leaves the balance: what the recipient receives plus the fee (null while the fee is
+     * unknown), or for a Core → Core Max the amount (at most: the fee is a reserve).
      */
     val total: Dash?
-        get() = when {
-            feeIncluded -> request.amount
-            !feeAddedToTotal -> recipientAmount
-            else -> recipientAmount?.let { amount -> fee?.let { amount + it.fee } }
-        }
+        get() = if (feeIncluded) request.amount else recipientAmount?.let { amount -> fee?.let { amount + it.fee } }
 
     /**
      * Whether Confirm may capture [request]. A Core → Core Max pays exactly the recipient figure,

@@ -165,9 +165,7 @@ private fun ConfirmSheet(uiState: InternalTransferUIState, confirm: InternalTran
         feeIncluded = false,
         notes = internalConfirmNotes(request.from, request.to),
         onDismiss = actions.onDismissConfirm,
-        onConfirm = actions.onConfirm,
-        feeAddedToTotal = confirm.feeAddedToTotal,
-        totalShownPlain = confirm.totalShownPlain
+        onConfirm = actions.onConfirm
     )
 }
 

@@ -130,11 +130,6 @@ internal fun SheetOverlay(onDismiss: () -> Unit, content: @Composable ColumnScop
  * @param fee null with [feeLoading] false = cannot be known before the send (never fabricated).
  * @param total what leaves the balance; null while unknown.
  * @param feeIncluded the fee comes OUT of the amount (a Core → Core Max): [total] is exact.
- * @param feeAddedToTotal false when [total] is the amount alone (Platform → Platform / Shielded /
- *   Identity, Identity → Platform, as in the iOS wallet): it is shown while the fee is
- *   loading or unknown. True: [total] adds the fee and is shown only once the fee is.
- * @param totalShownPlain [total] is shown without "~" even though the fee is approximate (Platform
- *   and Identity sources, as in the iOS wallet).
  * @param notes the System messages under the rows, in order.
  * @param confirmEnabled false while what Confirm would send is not known yet (a Core → Core
  *   Max's fee): Confirm is shown disabled.
@@ -153,9 +148,7 @@ internal fun SendConfirmSheet(
     notes: List<ConfirmNote>,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
-    confirmEnabled: Boolean = true,
-    feeAddedToTotal: Boolean = true,
-    totalShownPlain: Boolean = false
+    confirmEnabled: Boolean = true
 ) {
     val unknown = stringResource(R.string.external_send_value_unknown)
     SheetOverlay(onDismiss = onDismiss) {
@@ -185,13 +178,9 @@ internal fun SendConfirmSheet(
                 )
                 DashValueRow(
                     label = stringResource(R.string.external_send_total),
-                    // A Core → Core Max's total is the confirmed amount itself, and a pair whose fee is
-                    // not added shows the amount alone; otherwise amount + fee, once the fee is known.
-                    value = total?.takeIf { shownFee != null || feeIncluded || !feeAddedToTotal }?.let { value ->
-                        approximate(
-                            value.toDisplayString(),
-                            !feeIncluded && !totalShownPlain && shownFee?.exact != true
-                        )
+                    // A Core → Core Max's total is the confirmed amount itself; otherwise amount + fee.
+                    value = total?.takeIf { shownFee != null || feeIncluded }?.let { value ->
+                        approximate(value.toDisplayString(), !feeIncluded && shownFee?.exact != true)
                     },
                     unknown = unknown
                 )

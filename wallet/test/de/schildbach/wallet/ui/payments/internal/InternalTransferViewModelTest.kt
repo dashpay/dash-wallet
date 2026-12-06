@@ -688,7 +688,7 @@ class InternalTransferViewModelTest {
     }
 
     @Test
-    fun `Platform and Identity sources show the iOS Total plain, and Core and Shielded are unchanged`() {
+    fun `every pair's Total is amount plus fee, once the fee is known`() {
         val fee = FeeEstimate(Dash(100_000), exact = false)
         for (from in SendBalance.entries) {
             for (to in SendBalance.entries) {
@@ -696,30 +696,30 @@ class InternalTransferViewModelTest {
                 for (isMax in listOf(false, true)) {
                     val confirm = InternalTransferConfirm(InternalTransferRequest(from, to, oneDash, isMax, WALLET_A), fee, false)
                     val pair = "$from → $to (max=$isMax)"
-                    val amountOnly = (from == PLATFORM && to != CORE) || (from == IDENTITY && to == PLATFORM)
-                    assertEquals(pair, !amountOnly, confirm.feeAddedToTotal)
-                    assertEquals(pair, from == PLATFORM || from == IDENTITY, confirm.totalShownPlain)
-                    val expected = when {
-                        amountOnly -> oneDash
-                        confirm.coreFeeIncluded -> oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS) + fee.fee
-                        else -> oneDash + fee.fee
+                    val expected = if (confirm.coreFeeIncluded) {
+                        oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS) + fee.fee
+                    } else {
+                        oneDash + fee.fee
                     }
                     assertEquals(pair, expected, confirm.total)
-                    // An amount-only Total is known while the fee is loading or unknown.
-                    val noFee = confirm.copy(fee = null, feeLoading = false)
-                    assertEquals(pair, if (amountOnly) oneDash else null, noFee.total)
+                    // No Total while the fee is loading or unknown.
+                    assertNull(pair, confirm.copy(fee = null, feeLoading = false).total)
                 }
             }
         }
-        // Platform / Identity → Core: amount + fee, shown plain; Identity → Platform and
-        // Platform → Identity: the amount.
+        // Platform → Platform / Shielded / Identity and Identity → Platform / Core: the fee is
+        // paid on top of the amount (the sheet passes feeIncluded = false, so with an inexact fee
+        // the Total shows "~").
         val req = { from: SendBalance, to: SendBalance -> InternalTransferRequest(from, to, oneDash, false, WALLET_A) }
-        assertEquals(oneDash + fee.fee, InternalTransferConfirm(req(PLATFORM, CORE), fee, false).total)
-        assertEquals(oneDash + fee.fee, InternalTransferConfirm(req(IDENTITY, CORE), fee, false).total)
-        assertTrue(InternalTransferConfirm(req(IDENTITY, CORE), fee, false).totalShownPlain)
-        assertEquals(oneDash, InternalTransferConfirm(req(IDENTITY, PLATFORM), fee, false).total)
-        assertEquals(oneDash, InternalTransferConfirm(req(PLATFORM, IDENTITY), fee, false).total)
-        assertEquals(oneDash, InternalTransferConfirm(req(PLATFORM, SHIELDED), fee, false).total)
+        for ((from, to) in listOf(
+            PLATFORM to CORE,
+            PLATFORM to SHIELDED,
+            PLATFORM to IDENTITY,
+            IDENTITY to CORE,
+            IDENTITY to PLATFORM
+        )) {
+            assertEquals("$from → $to", oneDash + fee.fee, InternalTransferConfirm(req(from, to), fee, false).total)
+        }
     }
 
     @Test

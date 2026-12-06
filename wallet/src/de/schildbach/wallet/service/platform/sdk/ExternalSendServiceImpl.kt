@@ -1353,8 +1353,8 @@ class ExternalSendServiceImpl internal constructor(
      *   Shielded → Core adds the asset unlock's [WITHDRAWAL_CORE_FEE_DUFFS], withdrawn on top
      *   of the amount.
      * - Platform → *, Identity → *: Rust meters the real fee at execution, so each figure is an
-     *   approximation the confirm sheet shows like the iOS wallet does (never exact, never read
-     *   by the send):
+     *   approximation (the iOS wallet's figures; never exact, never read by the send). The source
+     *   pays it on top of the amount, so the confirm sheet's Total is amount + fee, with "~":
      *   - Platform → Core: the SDK withdrawal preflight's fee
      *     ([ExternalSendSource.platformWithdrawalPreflight], the fee payer's reserve for every
      *     withdrawable address, so an upper bound for the inputs the send picks), rounded up to
