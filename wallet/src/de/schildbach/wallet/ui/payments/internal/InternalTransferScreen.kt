@@ -409,6 +409,8 @@ private fun DirectionRow(
 private fun PairStatus(uiState: InternalTransferUIState) {
     val colors = LocalDashColors.current
     when {
+        uiState.syncBlocksSend ->
+            StatusText(stringResource(R.string.send_coins_fragment_hint_replaying), colors.red)
         uiState.support != InternalTransferSupport.SUPPORTED && uiState.shieldedEnabled != null ->
             StatusText(stringResource(R.string.internal_transfer_unavailable), colors.textSecondary)
         uiState.confirmRefused ->

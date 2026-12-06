@@ -54,10 +54,12 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.data.entity.ExchangeRate
+import org.dash.wallet.common.data.entity.BlockchainState
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.payments.parsers.Base58
 import org.dash.wallet.common.services.ExchangeRatesProvider
+import org.dash.wallet.common.services.BlockchainStateProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -70,6 +72,13 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ExternalSendViewModelTest {
+
+    private val chainState = MutableStateFlow<BlockchainState?>(BlockchainState().apply { percentageSync = 100 })
+    private val firstSyncDone = MutableStateFlow(true)
+    private val blockchainStateProvider = mockk<BlockchainStateProvider> {
+        every { observeState() } returns chainState
+        every { observeFirstSyncDone() } returns firstSyncDone
+    }
 
     private val network = AddressNetwork.DASH_TESTNET
     private val hash20 = ByteArray(20) { (it + 1).toByte() }
@@ -224,7 +233,7 @@ class ExternalSendViewModelTest {
         val rates = mockk<ExchangeRatesProvider> {
             every { observeExchangeRate(any()) } returns flowOf(rate)
         }
-        return ExternalSendViewModel(service, executor, walletUIConfig, rates, savedState, network)
+        return ExternalSendViewModel(service, executor, walletUIConfig, rates, blockchainStateProvider, savedState, network)
     }
 
     private fun ExternalSendViewModel.goToAmount(address: String) {
@@ -419,6 +428,58 @@ class ExternalSendViewModelTest {
     }
 
     // ── Continue gating ──────────────────────────────────────────────────────
+
+    @Test
+    fun rescan_blocksCoreBeforeConfirm_butNotShielded_andTipReopensIt() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = oneDash
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = twoDash
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
+        service.max[SendBalance.PLATFORM] = twoDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.type("1")
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+        viewModel.onAmountContinue()
+        assertTrue(viewModel.uiState.value.confirm != null)
+
+        firstSyncDone.value = false
+        chainState.value = BlockchainState(replaying = true).apply { percentageSync = 60 }
+        assertTrue(viewModel.uiState.value.syncBlocksSend)
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+        assertNull(viewModel.confirmedRequest())
+        assertNull(viewModel.uiState.value.confirm)
+        viewModel.onAmountContinue()
+        assertNull(viewModel.uiState.value.confirm)
+
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        assertFalse(viewModel.uiState.value.syncBlocksSend)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+
+        viewModel.onSourceSelected(SendBalance.PLATFORM)
+        assertFalse(viewModel.uiState.value.syncBlocksSend)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+
+        viewModel.onSourceSelected(SendBalance.CORE)
+        chainState.value = BlockchainState().apply { percentageSync = 100 }
+        assertFalse(viewModel.uiState.value.syncBlocksSend)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun ordinaryCatchUp_allowsCoreFixedAmount_butBlocksMax() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.type("1")
+        chainState.value = BlockchainState(replaying = true).apply { percentageSync = 60 }
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+        viewModel.onMaxClick()
+        assertTrue(viewModel.uiState.value.syncBlocksSend)
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+    }
 
     @Test
     fun continue_needsAKnownBalance_andAnAmountWithinIt() {

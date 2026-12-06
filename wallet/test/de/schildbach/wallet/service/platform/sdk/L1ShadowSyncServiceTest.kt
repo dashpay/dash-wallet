@@ -304,6 +304,7 @@ class L1ShadowSyncServiceTest {
             firstSyncReadGate?.await()
             firstSyncRecord
         }
+        coEvery { it.get(DashPayConfig.SDK_RECOVERY_RESCAN_OWED) } answers { recoveryRescanOwed }
         coEvery { it.set(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET, any()) } answers {
             firstSyncRecord = secondArg()
             Unit
@@ -316,6 +317,7 @@ class L1ShadowSyncServiceTest {
 
     /** The saved first-sync record ([DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET]) of [config]. */
     @Volatile private var firstSyncRecord: String? = null
+    @Volatile private var recoveryRescanOwed: Boolean? = null
 
     /** Completed when the record is first read; a read waits on [firstSyncReadGate] when it is set. */
     private val firstSyncReadStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
@@ -1490,6 +1492,43 @@ class L1ShadowSyncServiceTest {
         source.progressFlow.value = behindTip()
         withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
         assertTrue(service.progress.value.firstSyncDone)
+        assertTrue(evaluateWalletFundingGate(service.progress.value).allowed)
+    }
+
+    @Test
+    fun rescan_clearsFirstSync_andWaitsForRewindAndTipBeforeRecordingAgain() = runBlocking {
+        firstSyncRecord = walletIdHex
+        val source = FakeSource(boundWalletId = walletIdHex)
+        source.walletSyncedHeight = 100
+        val service = service(source, cutoverState = "CUT_OVER")
+        assertTrue(service.startIfEnabled())
+        source.progressFlow.value = atTip()
+        withTimeout(5_000) { while (!service.progress.value.firstSyncDone) delay(5) }
+
+        assertTrue(service.forgetFirstSyncDone("blockchain rescan"))
+        recoveryRescanOwed = true
+        source.progressFlow.value = behindTip()
+        withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
+        assertFalse(service.progress.value.firstSyncDone)
+        assertFalse(evaluateWalletFundingGate(service.progress.value).allowed)
+
+        service.stop()
+        assertTrue(service.startIfEnabled())
+        // The first snapshot can still report the old tip before the rewind becomes visible.
+        source.progressFlow.value = behindTip()
+        withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
+        source.progressFlow.value = atTip()
+        withTimeout(5_000) { while (service.progress.value.phase != ShadowSyncPhase.SYNCED) delay(5) }
+        assertNull(firstSyncRecord)
+        assertFalse(service.progress.value.firstSyncDone)
+
+        recoveryRescanOwed = false
+        source.progressFlow.value = behindTip()
+        withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
+        assertFalse(evaluateWalletFundingGate(service.progress.value).allowed)
+        source.progressFlow.value = atTip()
+        withTimeout(5_000) { while (!service.progress.value.firstSyncDone) delay(5) }
+        assertEquals(walletIdHex, firstSyncRecord)
         assertTrue(evaluateWalletFundingGate(service.progress.value).allowed)
     }
 

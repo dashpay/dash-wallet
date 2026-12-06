@@ -284,7 +284,7 @@ private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendAction
             belowAmount = {
                 Spacer(modifier = Modifier.height(20.dp))
                 FromToCards(uiState, actions)
-                AmountProblemText(uiState.amountProblem)
+                if (!uiState.syncBlocksSend) AmountProblemText(uiState.amountProblem)
                 IdentityStatus(uiState, actions.onRetryIdentity)
             },
             primaryButton = {
@@ -450,6 +450,10 @@ private fun DirectionRow(
 /** The identity check (AC8) under the cards: checking, not found, or a retry. */
 @Composable
 private fun IdentityStatus(uiState: ExternalSendUIState, onRetry: () -> Unit) {
+    if (uiState.syncBlocksSend) {
+        StatusText(stringResource(R.string.send_coins_fragment_hint_replaying), LocalDashColors.current.red)
+        return
+    }
     if (uiState.destination !is SendDestination.Identity) return
     val colors = LocalDashColors.current
     when (uiState.identityResolution) {
