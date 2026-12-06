@@ -499,7 +499,13 @@ class DashSdkServiceImpl @Inject constructor(
      * [bootstrap] before the wallets are loaded from it ([applyOwedUnconfirmedTxRemovals]). A
      * provider, so construction stays inert; null (host tests) applies none.
      */
-    private val unconfirmedTxRemovals: Provider<UnconfirmedTxRemovalConfig>? = null
+    private val unconfirmedTxRemovals: Provider<UnconfirmedTxRemovalConfig>? = null,
+    /**
+     * The app's InstantSend lock table, asked right before the owed removals delete anything
+     * ([applyOwedUnconfirmedTxRemovals]). A provider, so construction stays inert; null (host
+     * tests) applies no removals at all.
+     */
+    private val instantSendLocks: Provider<de.schildbach.wallet.database.dao.InstantSendLockDao>? = null
 ) : DashSdkService {
 
     /** Everything with a native or persistence footprint lives here. */
@@ -609,11 +615,7 @@ class DashSdkServiceImpl @Inject constructor(
             current.walletManager.closeSuspending()
             check(current.walletManager.isClosed) { "the wallet manager did not close" }
             current.walletManagerStore.closeAll()
-            unconfirmedTxRemovals?.let { removals ->
-                val store = current.database.openHelper
-                withContext(Dispatchers.IO) {
-                    applyOwedUnconfirmedTxRemovals(removals.get(), store.writableDatabase)
-                }
+            if (applyOwedRemovals(current.database)) {
                 // The rows were changed outside Room's own transactions.
                 current.database.invalidationTracker.refreshVersionsAsync()
             }
@@ -633,10 +635,29 @@ class DashSdkServiceImpl @Inject constructor(
                 runCatching { current.database.close() }.onFailure { log.warn("failed to close SDK database", it) }
             }
             if (t is CancellationException) throw t
+        } finally {
+            // Whatever happened, the manager everyone held is gone: publish what replaced it (or
+            // nothing, for the next ensureStarted), and tell the collectors to subscribe again.
+            runtime = reloaded
+            _walletManagerGeneration.update { it + 1 }
         }
-        runtime = reloaded
-        _walletManagerGeneration.update { it + 1 }
         true
+    }
+
+    /**
+     * Applies the owed removals of unconfirmed transactions to [database]; only while no wallet
+     * manager holds its rows. Returns whether it ran (both collaborators wired).
+     */
+    private suspend fun applyOwedRemovals(database: DashDatabase): Boolean {
+        val removals = unconfirmedTxRemovals ?: return false
+        val locks = instantSendLocks ?: return false
+        val store = database.openHelper
+        withContext(Dispatchers.IO) {
+            applyOwedUnconfirmedTxRemovals(removals.get(), store.writableDatabase) { txIds ->
+                locks.get().getLockedTxIds(txIds)
+            }
+        }
+        return true
     }
 
     override suspend fun quiesceForWalletWipe(timeoutMs: Long): Boolean {
@@ -1825,12 +1846,7 @@ class DashSdkServiceImpl @Inject constructor(
             // The one point at which a transaction can be taken out of the store for good: the
             // database is open and no wallet manager exists yet, so no engine has loaded its
             // rows and nothing writes them back.
-            unconfirmedTxRemovals?.let { removals ->
-                val store = database.openHelper
-                withContext(Dispatchers.IO) {
-                    applyOwedUnconfirmedTxRemovals(removals.get(), store.writableDatabase)
-                }
-            }
+            applyOwedRemovals(database)
             val walletStorage = WalletStorage(context, KeySecurityPolicy.DEVICE_BOUND)
             val walletManagerStore = WalletManagerStore(database, walletStorage)
 

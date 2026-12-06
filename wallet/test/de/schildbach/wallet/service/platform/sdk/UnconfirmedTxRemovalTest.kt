@@ -78,6 +78,12 @@ class UnconfirmedTxRemovalTest {
 
     private val store get() = db.openHelper.writableDatabase
 
+    /** Transactions the app's InstantSend lock table holds. */
+    private var lockedInApp = emptySet<String>()
+
+    private suspend fun applyOwed() =
+        applyOwedUnconfirmedTxRemovals(config, store) { ids -> ids.filter { it in lockedInApp } }
+
     @Before
     fun setup() {
         db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), DashDatabase::class.java)
@@ -161,7 +167,6 @@ class UnconfirmedTxRemovalTest {
         assertEquals("a receive", eligible, eligibility(row(direction = TX_DIRECTION_INCOMING)))
         // a withdrawal's Core transaction: a receive of a special kind, which Platform can replace
         assertEquals(eligible, eligibility(row(direction = TX_DIRECTION_INCOMING, kind = 9)))
-        assertEquals(eligible, eligibility(row(direction = TX_DIRECTION_INCOMING, kind = TX_TYPE_KIND_UNKNOWN)))
 
         assertEquals(UnconfirmedTxRemovalEligibility.NOT_FOUND, eligibility(null))
         val confirmed = UnconfirmedTxRemovalEligibility.CONFIRMED
@@ -176,7 +181,8 @@ class UnconfirmedTxRemovalTest {
         assertEquals("an outgoing kind not yet known", notRemovable, eligibility(row(kind = TX_TYPE_KIND_UNKNOWN)))
         assertEquals("a move inside the wallet", notRemovable, eligibility(row(direction = 2)))
         assertEquals("a CoinJoin step", notRemovable, eligibility(row(direction = 3)))
-        for (kind in listOf(TX_TYPE_KIND_COINBASE, TX_TYPE_KIND_COINJOIN, TX_TYPE_KIND_ASSET_LOCK)) {
+        // not yet classified: it could be an asset lock
+        for (kind in listOf(TX_TYPE_KIND_COINBASE, TX_TYPE_KIND_COINJOIN, TX_TYPE_KIND_ASSET_LOCK, TX_TYPE_KIND_UNKNOWN)) {
             assertEquals(notRemovable, eligibility(row(direction = TX_DIRECTION_INCOMING, kind = kind)))
         }
         assertEquals(UnconfirmedTxRemovalEligibility.NOT_THIS_WALLET, eligibility(row(), touches = false))
@@ -281,7 +287,7 @@ class UnconfirmedTxRemovalTest {
             // parent first in the store: the order they are applied in must not follow it
             config.addAll(listOf(owedParent, owed))
 
-            applyOwedUnconfirmedTxRemovals(config, store)
+            applyOwed()
 
             assertEquals("change=$change", 0, txCount(stuckTxid))
             assertEquals("change=$change", 0, txCount(deadParentTxid))
@@ -300,7 +306,7 @@ class UnconfirmedTxRemovalTest {
         seedPaymentOfADeadWithdrawal()
         config.add(owedParent)
 
-        applyOwedUnconfirmedTxRemovals(config, store)
+        applyOwed()
 
         assertEquals(1, txCount(deadParentTxid))
         assertEquals(1, txCount(stuckTxid))
@@ -335,7 +341,7 @@ class UnconfirmedTxRemovalTest {
         assertEquals(UnconfirmedTxRemovalRequest.RECORDED, service().request(stuckTxIdHex))
         assertEquals(listOf(owed), config.getAllOrThrow())
 
-        applyOwedUnconfirmedTxRemovals(config, store)
+        applyOwed()
         assertEquals(1, txCount(deadParentTxid))
         assertEquals("its coin is real and unspent again", 0 to true, txoState(deadCoin))
     }
@@ -367,7 +373,7 @@ class UnconfirmedTxRemovalTest {
         seedStuckPayment()
         config.add(owed)
 
-        applyOwedUnconfirmedTxRemovals(config, store)
+        applyOwed()
 
         assertEquals(0, txCount(stuckTxid))
         assertEquals(listOf(owed.copy(excised = true)), config.getAllOrThrow())
@@ -380,7 +386,7 @@ class UnconfirmedTxRemovalTest {
         // the rows went, the mark did not land
         exciseUnconfirmedTransaction(store, walletId, stuckTxid)
 
-        applyOwedUnconfirmedTxRemovals(config, store)
+        applyOwed()
 
         assertEquals(listOf(owed.copy(excised = true)), config.getAllOrThrow())
     }
@@ -390,7 +396,7 @@ class UnconfirmedTxRemovalTest {
         seedStuckPayment(blockHeight = 120)
         config.add(owed)
 
-        applyOwedUnconfirmedTxRemovals(config, store)
+        applyOwed()
 
         assertEquals(1, txCount(stuckTxid))
         assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
@@ -401,7 +407,7 @@ class UnconfirmedTxRemovalTest {
         seedStuckPayment()
         config.set(UnconfirmedTxRemovalConfig.OWED_REMOVALS, "[{\"walletId\":\"zz\"}]")
 
-        applyOwedUnconfirmedTxRemovals(config, store)
+        applyOwed()
 
         assertEquals(1, txCount(stuckTxid))
         assertEquals(1 to false, txoState(spentOutpoint))
@@ -413,7 +419,7 @@ class UnconfirmedTxRemovalTest {
         // the transaction came back from the network after its removal
         seedStuckPayment()
 
-        applyOwedUnconfirmedTxRemovals(config, store)
+        applyOwed()
 
         assertEquals(1, txCount(stuckTxid))
     }
@@ -441,6 +447,7 @@ class UnconfirmedTxRemovalTest {
         every { sdk.databaseOrNull() } returns db
         every { sdk.loadedWalletIds() } returns setOf(walletIdHex)
         coEvery { locks.getLockedTxIds(any()) } returns emptyList()
+        coEvery { verifier.forgetEngineReservations() } returns Unit
         val coordinator = mockk<CutoverCoordinator>()
         every { coordinator.sdkOwnsL1Flow() } returns flowOf(sdkOwnsL1)
         return UnconfirmedTxRemovalService(
@@ -562,13 +569,12 @@ class UnconfirmedTxRemovalTest {
     }
 
     @Test
-    fun theBinderIsLeftAloneWhenNoManagerWasReloaded() = runBlocking {
+    fun aRemovalStaysOwedWhenNoManagerWasRunning() = runBlocking {
         config.add(owed)
         coEvery { sdk.reloadWalletManager() } returns false
 
         service().applyDuringRescan()
 
-        coVerify(exactly = 0) { binder.resetForRuntimeReload() }
         assertEquals("still owed, for the next start", listOf(owed), config.getAllOrThrow())
     }
 
@@ -582,18 +588,99 @@ class UnconfirmedTxRemovalTest {
         assertEquals(listOf(owed), config.getAllOrThrow())
     }
 
-    // --- finishing -------------------------------------------------------------------------------
+// --- review fixes ----------------------------------------------------------------------------
+
+    @Test
+    fun anOwedRemovalOfATransactionThatLockedSinceIsDroppedNotApplied() = runBlocking {
+        seedStuckPayment()
+        config.add(owed)
+        lockedInApp = setOf(stuckTxIdHex)
+
+        applyOwed()
+
+        assertEquals("the locked payment stays", 1, txCount(stuckTxid))
+        assertEquals(1 to false, txoState(spentOutpoint))
+        assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
+    }
+
+    @Test
+    fun anUnreadableLockTableDeletesNothingAndKeepsTheRemovalOwed() = runBlocking {
+        seedStuckPayment()
+        config.add(owed)
+
+        applyOwedUnconfirmedTxRemovals(config, store) { throw IllegalStateException("unreadable") }
+
+        assertEquals(1, txCount(stuckTxid))
+        assertEquals(listOf(owed), config.getAllOrThrow())
+    }
+
+    /** The stuck payment spends a coin of an unconfirmed move inside the wallet, which cannot be removed. */
+    private fun seedPaymentOfAnUnconfirmedInternalMove() {
+        insertTx(deadParentTxid, direction = 2)
+        insertTx(stuckTxid)
+        insertTxo(deadCoin, deadParentTxid, walletId, spentBy = stuckTxid)
+        insertTxo(changeOutpoint, stuckTxid, walletId)
+    }
+
+    @Test
+    fun aRequestIsRefusedWhenAnUnconfirmedParentCannotGoWithIt() = runBlocking {
+        seedPaymentOfAnUnconfirmedInternalMove()
+
+        assertEquals(UnconfirmedTxRemovalRequest.NOT_ELIGIBLE, service().request(stuckTxIdHex))
+        assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
+    }
+
+    @Test
+    fun aRescanLeavesOutAChildWhoseUnconfirmedParentCannotBeRemoved() = runBlocking {
+        seedPaymentOfAnUnconfirmedInternalMove()
+
+        service().applyDuringRescan()
+
+        assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
+    }
+
+    @Test
+    fun theBinderAndTheReservationsAreResetEvenWhenTheReloadIsCancelled() = runBlocking {
+        coEvery { sdk.reloadWalletManager() } throws kotlinx.coroutines.CancellationException("stopped")
+
+        try {
+            service().applyDuringRescan()
+            org.junit.Assert.fail("the cancellation must propagate")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // expected
+        }
+
+        coVerify(exactly = 1) { binder.resetForRuntimeReload() }
+        coVerify(exactly = 1) { verifier.forgetEngineReservations() }
+    }
+
+    @Test
+    fun aRemovalStartUpAppliesIsFinishedInTheSameCall() = runBlocking {
+        config.add(owed)
+        val service = service()
+        // the SDK's start-up applies what is owed before the wallets load
+        coEvery { sdk.ensureStarted() } coAnswers { config.markExcised(owed) }
+        coEvery { verifier.discardRemovedByUser(any()) } returns true
+        coEvery { binder.oweSpvRescanForReset() } returns true
+
+        service.finishOwed()
+
+        coVerify(exactly = 1) { verifier.discardRemovedByUser(Sha256Hash.wrap(stuckTxIdHex)) }
+        assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
+    }
+
+        // --- finishing -------------------------------------------------------------------------------
 
     @Test
     fun finishingSettlesThePaymentDropsTheRowArmsTheRescanAndForgetsTheRemoval() = runBlocking {
         config.add(owed.copy(excised = true))
         coEvery { verifier.discardRemovedByUser(Sha256Hash.wrap(stuckTxIdHex)) } returns true
-        coEvery { sdk.armSpvRescan(walletIdHex, owed.firstSeenSecs) } returns true
+        coEvery { binder.oweSpvRescanForReset() } returns true
 
         service().finishOwed()
 
         coVerify { displayCache.deleteByIds(listOf(stuckTxIdHex)) }
-        coVerify { sdk.armSpvRescan(walletIdHex, owed.firstSeenSecs) }
+        coVerify { binder.oweSpvRescanForReset() }
         assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
     }
 
@@ -605,7 +692,7 @@ class UnconfirmedTxRemovalTest {
 
         service().finishOwed()
 
-        coVerify(exactly = 0) { sdk.armSpvRescan(any(), any()) }
+        coVerify(exactly = 0) { binder.oweSpvRescanForReset() }
         coVerify { displayCache.deleteByIds(listOf(stuckTxIdHex)) }
         assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
     }
@@ -614,14 +701,14 @@ class UnconfirmedTxRemovalTest {
     fun finishingArmsItsOwnRescanWhenTheOwedFlagCannotBeRead() = runBlocking {
         config.add(owed.copy(excised = true))
         coEvery { verifier.discardRemovedByUser(any()) } returns true
-        coEvery { sdk.armSpvRescan(any(), any()) } returns true
+        coEvery { binder.oweSpvRescanForReset() } returns true
         coEvery {
             dashPayConfig.getPreservingErrors(de.schildbach.wallet.ui.dashpay.utils.DashPayConfig.SDK_RECOVERY_RESCAN_OWED)
         } throws java.io.IOException("unreadable")
 
         service().finishOwed()
 
-        coVerify(exactly = 1) { sdk.armSpvRescan(walletIdHex, owed.firstSeenSecs) }
+        coVerify(exactly = 1) { binder.oweSpvRescanForReset() }
     }
 
     @Test
@@ -635,11 +722,11 @@ class UnconfirmedTxRemovalTest {
         assertEquals(1, config.getAllOrThrow().size)
 
         coEvery { verifier.discardRemovedByUser(any()) } returns true
-        coEvery { sdk.armSpvRescan(any(), any()) } returns false
+        coEvery { binder.oweSpvRescanForReset() } returns false
         service.finishOwed()
         assertEquals("the rescan is not armed yet", 1, config.getAllOrThrow().size)
 
-        coEvery { sdk.armSpvRescan(any(), any()) } returns true
+        coEvery { binder.oweSpvRescanForReset() } returns true
         service.finishOwed()
         assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
     }

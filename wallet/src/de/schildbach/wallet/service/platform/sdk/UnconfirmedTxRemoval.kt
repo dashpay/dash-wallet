@@ -94,7 +94,8 @@ enum class UnconfirmedTxRemovalEligibility {
  * that context on Android) or a block makes it final, and a removal would then hide a payment
  * that happened. And it must be a plain payment out of the wallet, or a receive of any kind but
  * the ones [UnconfirmedTxRemovalEligibility.NOT_A_REMOVABLE_KIND] names (so a withdrawal that
- * Platform has since replaced qualifies). Pure.
+ * Platform has since replaced qualifies), and not one whose kind the store has not recorded yet.
+ * Pure.
  *
  * @param row the store's row, or null when it has none
  * @param instantSendLocked whether the app has recorded an InstantSend lock for it
@@ -114,9 +115,12 @@ internal fun unconfirmedTxRemovalEligibility(
 
 private fun isRemovableKind(row: UnconfirmedTxRemovalRow): Boolean = when (row.direction) {
     TX_DIRECTION_OUTGOING -> row.transactionTypeKind == TX_TYPE_KIND_STANDARD
+    // Not the not-yet-populated sentinel either: it could stand for any special kind, an asset
+    // lock included, whose recovery would then track and send it again.
     TX_DIRECTION_INCOMING -> row.transactionTypeKind != TX_TYPE_KIND_ASSET_LOCK &&
         row.transactionTypeKind != TX_TYPE_KIND_COINJOIN &&
-        row.transactionTypeKind != TX_TYPE_KIND_COINBASE
+        row.transactionTypeKind != TX_TYPE_KIND_COINBASE &&
+        row.transactionTypeKind != TX_TYPE_KIND_UNKNOWN
     else -> false
 }
 

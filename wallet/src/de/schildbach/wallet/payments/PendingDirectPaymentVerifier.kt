@@ -1082,6 +1082,24 @@ class PendingDirectPaymentVerifier @Inject constructor(
     }
 
     /**
+     * Forgets every SDK reservation held for a watched payment, after the SDK wallet manager was
+     * replaced in place ([de.schildbach.wallet.service.platform.sdk.DashSdkService.reloadWalletManager]).
+     * The reservations lived in the closed manager's engine and died with it, exactly as at a
+     * process death; kept here they would make [hasUnprotectedPendingPayment] trust inputs the new
+     * engine is free to select again. Dropped without a release: the engine that could take one
+     * back is gone. The payments themselves stay watched, and fresh SDK funding is refused until
+     * each resolves, as after a restart.
+     */
+    suspend fun forgetEngineReservations() {
+        val forgotten = recordMutex.withLock {
+            reservations.size.also { reservations.clear() }
+        }
+        if (forgotten > 0) {
+            log.info("forgot {} SDK reservation(s) of watched payments: the wallet manager was reloaded", forgotten)
+        }
+    }
+
+    /**
      * Settles the payment of [txId] after the user removed its transaction from this device
      * ("Remove if Not on Network", [de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService]):
      * the watch is stopped, the inputs unlocked, any reservation given back and the record
@@ -1096,22 +1114,26 @@ class PendingDirectPaymentVerifier @Inject constructor(
      * Acts only on a record that is provably the installed wallet's, inside the same boundary
      * every other settlement uses (a shared funding hold, then the record lock).
      *
-     * @return true when nothing of [txId] is pending any more, also when there never was a record;
-     *   false when it could not be settled now (a wipe under way, a record that is not provably
-     *   this wallet's, an unreadable store) and the caller should ask again later
+     * @return true when the record of [txId] is durably gone, also when there never was one; false
+     *   when it could not be settled now (a wipe under way, a record that is not provably this
+     *   wallet's, an unreadable store) or its removal has not landed on disk yet, and the caller
+     *   should ask again later
      */
     suspend fun discardRemovedByUser(txId: Sha256Hash): Boolean {
         val origin = walletData.wallet ?: return false
         var heldReservation: SdkDeferredPayment? = null
-        val settled = try {
+        var acted = false
+        val gone = try {
             whileOwned(origin) {
                 recordMutex.withLock {
                     if (!stillOwnedBy(origin)) {
                         return@withLock false
                     }
                     val stored = config.getAllOrThrow().firstOrNull { it.txId == txId }
-                    if (stored == null || txId in pendingRemovals) {
-                        return@withLock true
+                        ?: return@withLock true
+                    if (txId in pendingRemovals) {
+                        // Settled already, its record's removal not landed yet: not gone until it does.
+                        return@withLock false
                     }
                     if (!belongsTo(stored, origin, walletIdentity(origin))) {
                         log.warn("pending payment {} is not provably this wallet's; not discarding it", txId)
@@ -1120,8 +1142,11 @@ class PendingDirectPaymentVerifier @Inject constructor(
                     jobs.remove(txId)?.cancel()
                     heldReservation = reservations.remove(txId)
                     unlockInputs(origin, Transaction(origin.params, stored.txBytes))
+                    acted = true
+                    // A removal that fails is queued for retry and stays pending until it lands; the
+                    // record would come back at a restart meanwhile, so it is not gone yet.
                     removeRecord(txId)
-                    true
+                    txId !in pendingRemovals
                 }
             } ?: false
         } catch (e: WalletWipedException) {
@@ -1135,7 +1160,7 @@ class PendingDirectPaymentVerifier @Inject constructor(
             log.error("could not discard the pending payment of removed transaction {}", txId, e)
             false
         }
-        if (settled) {
+        if (acted) {
             // Given back to the engine outside the record lock, as release() does.
             heldReservation?.let { reservation ->
                 try {
@@ -1144,9 +1169,13 @@ class PendingDirectPaymentVerifier @Inject constructor(
                     log.info("not giving back the reservation of {}: its wallet is being wiped", txId)
                 }
             }
-            log.info("pending payment {} discarded: the user removed its transaction", txId)
+            log.info(
+                "pending payment {} discarded: the user removed its transaction{}",
+                txId,
+                if (gone) "" else " (its record's removal is retried)"
+            )
         }
-        return settled
+        return gone
     }
 
     /**

@@ -1473,6 +1473,36 @@ class PendingDirectPaymentVerifierTest {
     }
 
     @Test
+    fun `a reload of the SDK wallet manager drops the held reservations and leaves funding unprotected`() =
+        runBlocking {
+            val tx = createTransaction()
+            verifier.quarantine(tx, paymentUrl, "CTXSpend", reservation = reservationFor(tx))
+            assertFalse("held reservation: protected", verifier.hasUnprotectedPendingPayment())
+
+            verifier.forgetEngineReservations()
+
+            assertTrue("the reservation died with the old engine", verifier.hasUnprotectedPendingPayment())
+            assertTrue("still watched", verifier.isTracked(tx.txId))
+        }
+
+    @Test
+    fun `a discard whose record removal fails is not reported gone until the removal lands`() = runBlocking {
+        verifier.removalRetryInitialMs = 60_000L
+        val (stored, failRemovals) = storeWithFlakyRemovals()
+        val tx = createTransaction()
+        verifier.quarantine(tx, paymentUrl, "CTXSpend")
+        failRemovals.set(true)
+
+        assertFalse("the record is still on disk", verifier.discardRemovedByUser(tx.txId))
+        assertFalse("asked again before the retry lands", verifier.discardRemovedByUser(tx.txId))
+        tx.inputs.forEach { assertFalse(wallet.isLockedOutput(it.outpoint)) }
+
+        failRemovals.set(false)
+        stored.clear()
+        assertTrue("gone from disk", verifier.discardRemovedByUser(tx.txId))
+    }
+
+    @Test
     fun `a payment quarantined in this process with its reservation held is protected`() = runBlocking {
         val tx = createTransaction()
         verifier.quarantine(tx, paymentUrl, "CTXSpend", reservation = reservationFor(tx))
