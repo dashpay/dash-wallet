@@ -30,9 +30,11 @@ import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY
 import de.schildbach.wallet.service.platform.sdk.SendBalance.PLATFORM
 import de.schildbach.wallet.service.platform.sdk.SendBalance.SHIELDED
 import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
+import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
 import de.schildbach.wallet.ui.payments.send.ConfirmNote
 import de.schildbach.wallet.ui.payments.send.ExternalSendInFlightMarker
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
+import de.schildbach.wallet.ui.shielded.toKeypadString
 import de.schildbach.wallet_test.R
 import io.mockk.every
 import io.mockk.mockk
@@ -951,5 +953,111 @@ class InternalTransferViewModelTest {
         rate.value = ExchangeRate("USD", "50")
         assertEquals("100", viewModel.state.amountText)
         assertEquals(twoDash, viewModel.state.amount)
+    }
+
+    // ── amount entry: insufficient funds and the pair minimums ───────────────
+
+    /** The form for [from] → [to] with [amount] entered, a 2 DASH From balance and a 1 DASH Max. */
+    private fun amountState(from: SendBalance, to: SendBalance, amount: Dash, isMax: Boolean = false) =
+        InternalTransferUIState(
+            from = from,
+            to = to,
+            shieldedEnabled = true,
+            hasIdentity = true,
+            amountText = amount.toKeypadString(),
+            maxAmount = if (isMax) amount else null,
+            balance = twoDash,
+            maxSendable = if (isMax) amount else oneDash
+        )
+
+    private fun assertBelowMinimum(state: InternalTransferUIState, minimum: Long) {
+        assertEquals(InternalTransferSupport.SUPPORTED, state.support)
+        assertEquals(AmountEntryProblem.BelowMinimum(Dash(minimum)), state.amountProblem)
+        assertFalse(state.canContinue)
+    }
+
+    private fun assertAllowed(state: InternalTransferUIState) {
+        assertNull(state.amountProblem)
+        assertTrue(state.canContinue)
+    }
+
+    @Test
+    fun `to Platform below the Platform minimum output is blocked and says why, from Core and Identity`() {
+        for (from in listOf(CORE, IDENTITY)) {
+            assertBelowMinimum(amountState(from, PLATFORM, Dash(400)), 500)
+            assertBelowMinimum(amountState(from, PLATFORM, Dash(499)), 500)
+            assertAllowed(amountState(from, PLATFORM, Dash(500)))
+        }
+        // The unshield has no output minimum.
+        assertAllowed(amountState(SHIELDED, PLATFORM, Dash(1)))
+    }
+
+    @Test
+    fun `to Core below the withdrawal minimum is blocked and says why, from Shielded Platform and Identity`() {
+        for (from in listOf(SHIELDED, PLATFORM, IDENTITY)) {
+            assertBelowMinimum(amountState(from, CORE, Dash(999)), 1_000)
+            assertAllowed(amountState(from, CORE, Dash(1_000)))
+        }
+        // A Shielded to Core Max withdraws the amount itself: it needs the whole minimum.
+        val minimum = 1_000 + WITHDRAWAL_CORE_FEE_DUFFS
+        assertBelowMinimum(amountState(SHIELDED, CORE, Dash(minimum - 1), isMax = true), minimum)
+        assertAllowed(amountState(SHIELDED, CORE, Dash(minimum), isMax = true))
+    }
+
+    @Test
+    fun `Platform to Identity below the identity funding minimum is blocked, other pairs have no minimum`() {
+        assertBelowMinimum(amountState(PLATFORM, IDENTITY, Dash(199)), 200)
+        assertAllowed(amountState(PLATFORM, IDENTITY, Dash(200)))
+        assertAllowed(amountState(CORE, SHIELDED, Dash(1)))
+        assertAllowed(amountState(SHIELDED, IDENTITY, Dash(1)))
+    }
+
+    @Test
+    fun `a zero amount shows no problem`() {
+        val state = amountState(CORE, PLATFORM, Dash.ZERO)
+        assertNull(state.amountProblem)
+        assertFalse(state.canContinue)
+    }
+
+    @Test
+    fun `an amount above the balance is insufficient even while the Max that bounds the pair is unknown`() {
+        // QA: 9.5 DASH typed against 2.7112818; Platform to Core with its Max not read.
+        for (to in listOf(CORE, IDENTITY)) {
+            val state = amountState(PLATFORM, to, Dash(950_000_000L)).copy(balance = Dash(271_128_180L), maxSendable = null)
+            assertNull(state.limit)
+            assertTrue(state.insufficientBalance)
+            assertEquals(AmountEntryProblem.InsufficientFunds, state.amountProblem)
+            assertFalse(state.canContinue)
+            val under = state.copy(amountText = "1")
+            assertFalse(under.insufficientBalance)
+            assertNull(under.amountProblem)
+            assertFalse("unknown Max still blocks", under.canContinue)
+        }
+    }
+
+    @Test
+    fun `insufficient funds is reported before the minimum`() {
+        val state = amountState(IDENTITY, PLATFORM, Dash(400)).copy(balance = Dash(300), maxSendable = null)
+        assertEquals(AmountEntryProblem.InsufficientFunds, state.amountProblem)
+        assertFalse(state.canContinue)
+    }
+
+    @Test
+    fun `a typed amount below the Platform minimum never opens the confirm sheet`() {
+        service.balances.getValue(CORE).value = oneDash
+        val viewModel = buildViewModel()
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(PLATFORM)
+        assertEquals(CORE to PLATFORM, viewModel.state.from to viewModel.state.to)
+        viewModel.type("0.000004")
+        assertEquals(AmountEntryProblem.BelowMinimum(Dash(500)), viewModel.state.amountProblem)
+        viewModel.onContinue()
+        assertNull(viewModel.state.confirm)
+
+        viewModel.onKeyInput("back_long")
+        viewModel.type("0.000005")
+        assertTrue(viewModel.state.canContinue)
+        viewModel.onContinue()
+        assertEquals(Dash(500), viewModel.state.confirm?.request?.amount)
     }
 }

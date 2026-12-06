@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import de.schildbach.wallet.service.platform.sdk.InternalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.SendBalance
+import de.schildbach.wallet.ui.payments.send.AmountProblemText
 import de.schildbach.wallet.ui.payments.send.ConfirmNote
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.ResultOverlay
@@ -400,7 +401,10 @@ private fun DirectionRow(
     }
 }
 
-/** Under the cards: "Insufficient balance" (AC7), or why the pair cannot be transferred. */
+/**
+ * Under the cards: why the pair cannot be transferred, a refused Confirm, or why the amount
+ * blocks Continue ("Insufficient funds" (AC7) or below the pair's minimum, [AmountProblemText]).
+ */
 @Composable
 private fun PairStatus(uiState: InternalTransferUIState) {
     val colors = LocalDashColors.current
@@ -409,8 +413,7 @@ private fun PairStatus(uiState: InternalTransferUIState) {
             StatusText(stringResource(R.string.internal_transfer_unavailable), colors.textSecondary)
         uiState.confirmRefused ->
             StatusText(stringResource(R.string.internal_transfer_confirm_refused), colors.red)
-        uiState.insufficientBalance ->
-            StatusText(stringResource(R.string.internal_transfer_insufficient_balance), colors.red)
+        else -> AmountProblemText(uiState.amountProblem)
     }
 }
 

@@ -1568,6 +1568,12 @@ class ExternalSendServiceImpl internal constructor(
         // The destination must be a valid one of THIS network (the UI parsed it, but the
         // service does not trust that).
         if (!destinationValid(destination)) return notSent(pair, NotSentReason.GENERIC, "invalid destination")
+        // The pair's static protocol minimum, the same rule the amount pages apply
+        // ([minimumSendAmount]); the per-route checks below stay as well.
+        val minimum = minimumSendAmount(source, balanceKindOf(destination), isMax)
+        if (minimum != null && amount.isLessThan(minimum)) {
+            return notSent(pair, NotSentReason.GENERIC, "below the minimum amount of the pair")
+        }
 
         // (3) Engine ownership / flags, error-preserving.
         val committed = readOrNull("cutover state") { this.source.cutoverCommittedOrThrow() }

@@ -538,4 +538,41 @@ class ExternalSendModelsTest {
             )
         }
     }
+
+    @Test
+    fun minimumSendAmount_isTheStaticProtocolMinimumOfEachPair() {
+        val b = SendBalance.entries
+        val expected = mapOf(
+            // → Platform: DPP min_output_amount, except the unshield.
+            (SendBalance.CORE to SendBalance.PLATFORM) to 500L,
+            (SendBalance.PLATFORM to SendBalance.PLATFORM) to 500L,
+            (SendBalance.IDENTITY to SendBalance.PLATFORM) to 500L,
+            // → Core withdrawals: 1 000 duffs to the recipient + the 190-duff Core fee on top.
+            (SendBalance.SHIELDED to SendBalance.CORE) to 1_000L,
+            (SendBalance.PLATFORM to SendBalance.CORE) to 1_000L,
+            (SendBalance.IDENTITY to SendBalance.CORE) to 1_000L,
+            (SendBalance.PLATFORM to SendBalance.IDENTITY) to 200L
+        )
+        for (source in b) {
+            for (destination in b) {
+                assertEquals(
+                    "$source → $destination",
+                    expected[source to destination]?.let(::Dash),
+                    minimumSendAmount(source, destination, isMax = false)
+                )
+                val max = if (source == SendBalance.SHIELDED && destination == SendBalance.CORE) {
+                    // The Max withdraws the amount itself: the whole gross minimum.
+                    Dash(ceilCreditsToDuffs(PLATFORM_MIN_WITHDRAWAL_CREDITS))
+                } else {
+                    expected[source to destination]?.let(::Dash)
+                }
+                assertEquals("$source → $destination Max", max, minimumSendAmount(source, destination, isMax = true))
+            }
+        }
+        assertEquals(Dash(1_190), minimumSendAmount(SendBalance.SHIELDED, SendBalance.CORE, isMax = true))
+        // The typed withdrawal minimum is exactly what coreWithdrawalCreditsOrNull accepts.
+        val typed = requireNotNull(minimumSendAmount(SendBalance.PLATFORM, SendBalance.CORE, isMax = false))
+        assertTrue(coreWithdrawalCreditsOrNull(typed.duffs * CREDITS_PER_DUFF) != null)
+        assertNull(coreWithdrawalCreditsOrNull((typed.duffs - 1) * CREDITS_PER_DUFF))
+    }
 }

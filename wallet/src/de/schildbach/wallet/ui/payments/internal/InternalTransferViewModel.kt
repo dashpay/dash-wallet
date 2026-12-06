@@ -32,12 +32,15 @@ import de.schildbach.wallet.service.platform.sdk.defaultInternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
 import de.schildbach.wallet.service.platform.sdk.internalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
+import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeIncluded
+import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
 import de.schildbach.wallet.ui.payments.send.ExternalSendConfirm
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountAfterWithdrawalCoreFee
+import de.schildbach.wallet.ui.payments.send.amountEntryProblem
 import de.schildbach.wallet.ui.payments.send.maxAmountBound
-import de.schildbach.wallet.ui.payments.send.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -203,8 +206,19 @@ data class InternalTransferUIState(
         return if (maxBoundsAmount(from, to)) bound else bound ?: balance
     }
 
-    /** AC7: the amount is above Max; shown as "Insufficient balance" and blocks Continue. */
-    val insufficientBalance: Boolean get() = limit?.let { amount.isGreaterThan(it) } == true
+    /**
+     * AC7: the amount is above [limit], or above the known From [balance] even while [limit] is
+     * unknown (a pair whose Max is its bound, with that Max not read): no pair can transfer more
+     * than the From balance holds. Shown as "Insufficient funds" and blocks Continue.
+     */
+    val insufficientBalance: Boolean
+        get() = limit?.let { amount.isGreaterThan(it) } == true || balance?.let { amount.isGreaterThan(it) } == true
+
+    /** The least amount the pair accepts ([minimumSendAmount]); null without one. */
+    val minimumAmount: Dash? get() = minimumSendAmount(from, to, isMax)
+
+    /** Why Continue is blocked for the amount entered, shown under the cards ([amountEntryProblem]). */
+    val amountProblem: AmountEntryProblem? get() = amountEntryProblem(amount, insufficientBalance, minimumAmount)
 
     val canContinue: Boolean
         get() = support == InternalTransferSupport.SUPPORTED &&
@@ -212,6 +226,7 @@ data class InternalTransferUIState(
             balance != null &&
             limit != null &&
             !insufficientBalance &&
+            amountProblem == null &&
             (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
             formEditable
 }

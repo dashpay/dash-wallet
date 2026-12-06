@@ -1824,4 +1824,146 @@ class ExternalSendViewModelTest {
         buildViewModel()
         assertEquals(3, service.platformResumes)
     }
+
+    // ── amount entry: insufficient funds and the pair minimums ───────────────
+
+    /** An amount page for [source] → [destination] with [amount] typed, 2 DASH balance and Max. */
+    private fun amountState(
+        source: SendBalance,
+        destination: SendDestination,
+        amount: Dash,
+        isMax: Boolean = false
+    ) = ExternalSendUIState(
+        step = ExternalSendStep.AMOUNT,
+        destination = destination,
+        source = source,
+        hasIdentity = true,
+        destinationIsOwnIdentity = false,
+        identityResolution = IdentityResolution.Found("alice"),
+        amountText = amount.toKeypadString(),
+        maxAmount = if (isMax) amount else null,
+        balance = twoDash,
+        maxSendable = if (isMax) amount else oneDash
+    )
+
+    private fun assertBelowMinimum(state: ExternalSendUIState, minimum: Long) {
+        assertEquals(AmountEntryProblem.BelowMinimum(Dash(minimum)), state.amountProblem)
+        assertFalse(state.canContinueAmount)
+    }
+
+    private fun assertAllowed(state: ExternalSendUIState) {
+        assertNull(state.amountProblem)
+        assertTrue(state.canContinueAmount)
+    }
+
+    @Test
+    fun toPlatform_belowThePlatformMinimumOutput_isBlockedAndSaysWhy_fromCorePlatformAndIdentity() {
+        val toPlatform = SendDestination.Platform(platformAddress)
+        for (source in listOf(SendBalance.CORE, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+            // QA: 400 duffs → Platform reached the confirm sheet and failed there.
+            assertBelowMinimum(amountState(source, toPlatform, Dash(400)), 500)
+            assertBelowMinimum(amountState(source, toPlatform, Dash(499)), 500)
+            assertAllowed(amountState(source, toPlatform, Dash(500)))
+        }
+        // The unshield has no output minimum.
+        assertAllowed(amountState(SendBalance.SHIELDED, toPlatform, Dash(1)))
+    }
+
+    @Test
+    fun toCore_belowTheWithdrawalMinimum_isBlockedAndSaysWhy_fromShieldedPlatformAndIdentity() {
+        val toCore = SendDestination.Core(coreAddress)
+        for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+            // The Core fee is withdrawn on top: 1 000 + 190 = 1 190 duffs, DPP's minimum.
+            assertBelowMinimum(amountState(source, toCore, Dash(999)), 1_000)
+            assertAllowed(amountState(source, toCore, Dash(1_000)))
+        }
+        // Core → Core is no withdrawal.
+        assertAllowed(amountState(SendBalance.CORE, toCore, Dash(999)))
+    }
+
+    @Test
+    fun shieldedToCoreMax_withdrawsTheAmountItself_soItNeedsTheWholeWithdrawalMinimum() {
+        val toCore = SendDestination.Core(coreAddress)
+        val minimum = 1_000 + WITHDRAWAL_CORE_FEE_DUFFS
+        assertBelowMinimum(amountState(SendBalance.SHIELDED, toCore, Dash(minimum - 1), isMax = true), minimum)
+        assertAllowed(amountState(SendBalance.SHIELDED, toCore, Dash(minimum), isMax = true))
+        // A Platform or Identity Max pays the recipient the amount: the typed minimum applies.
+        assertAllowed(amountState(SendBalance.PLATFORM, toCore, Dash(1_000), isMax = true))
+    }
+
+    @Test
+    fun platformToIdentity_belowTheIdentityFundingMinimum_isBlocked() {
+        val toIdentity = SendDestination.Identity(identityId)
+        assertBelowMinimum(amountState(SendBalance.PLATFORM, toIdentity, Dash(199)), 200)
+        assertAllowed(amountState(SendBalance.PLATFORM, toIdentity, Dash(200)))
+        assertAllowed(amountState(SendBalance.SHIELDED, toIdentity, Dash(1)))
+    }
+
+    @Test
+    fun aZeroAmount_showsNoProblem() {
+        val state = amountState(SendBalance.CORE, SendDestination.Platform(platformAddress), Dash.ZERO)
+        assertNull(state.amountProblem)
+        assertFalse(state.canContinueAmount)
+    }
+
+    @Test
+    fun anAmountAboveTheBalance_isInsufficient_evenWhileTheMaxThatBoundsThePairIsUnknown() {
+        // QA: 9.5 DASH typed against 2.7112818 on Platform → Core; Max unknown.
+        for (destination in listOf(SendDestination.Core(coreAddress), SendDestination.Identity(identityId))) {
+            val state = amountState(SendBalance.PLATFORM, destination, Dash(950_000_000L))
+                .copy(balance = Dash(271_128_180L), maxSendable = null)
+            assertNull(state.limit)
+            assertTrue(state.exceedsBalance)
+            assertEquals(AmountEntryProblem.InsufficientFunds, state.amountProblem)
+            assertFalse(state.canContinueAmount)
+            // Under the balance it stays blocked (unknown Max), with nothing claimed.
+            val under = state.copy(amountText = "1")
+            assertFalse(under.exceedsBalance)
+            assertNull(under.amountProblem)
+            assertFalse(under.canContinueAmount)
+        }
+        // A pair bounded by its known Max: above the Max is insufficient too.
+        val overMax = amountState(SendBalance.SHIELDED, SendDestination.Shielded(shieldedAddress), Dash.COIN * 3L)
+        assertEquals(AmountEntryProblem.InsufficientFunds, overMax.amountProblem)
+    }
+
+    @Test
+    fun insufficientFunds_isReportedBeforeTheMinimum() {
+        val state = amountState(SendBalance.PLATFORM, SendDestination.Platform(platformAddress), Dash(400))
+            .copy(balance = Dash(300), maxSendable = null)
+        assertEquals(AmountEntryProblem.InsufficientFunds, state.amountProblem)
+        assertFalse(state.canContinueAmount)
+    }
+
+    @Test
+    fun aTypedAmountBelowThePlatformMinimum_neverOpensTheConfirmSheet() {
+        service.balances.getValue(SendBalance.CORE).value = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        viewModel.type("0.000004")
+        assertEquals(AmountEntryProblem.BelowMinimum(Dash(500)), viewModel.uiState.value.amountProblem)
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+        viewModel.onAmountContinue()
+        assertNull(viewModel.uiState.value.confirm)
+
+        // Exactly the minimum: Continue opens the sheet.
+        viewModel.onKeyInput("back_long")
+        assertNull(viewModel.uiState.value.amountProblem)
+        viewModel.type("0.000005")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+        viewModel.onAmountContinue()
+        assertEquals(Dash(500), viewModel.uiState.value.confirm?.request?.amount)
+    }
+
+    @Test
+    fun amountEntryProblem_order_zeroThenInsufficientThenMinimum() {
+        val minimum = Dash(500)
+        assertNull(amountEntryProblem(Dash.ZERO, insufficient = true, minimum = minimum))
+        assertEquals(AmountEntryProblem.InsufficientFunds, amountEntryProblem(Dash(1), true, minimum))
+        assertEquals(AmountEntryProblem.BelowMinimum(minimum), amountEntryProblem(Dash(499), false, minimum))
+        assertNull(amountEntryProblem(Dash(500), false, minimum))
+        assertNull(amountEntryProblem(Dash(1), false, null))
+    }
 }

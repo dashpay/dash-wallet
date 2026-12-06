@@ -39,8 +39,10 @@ import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import de.schildbach.wallet.service.platform.sdk.externalSendSupport
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
+import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -96,14 +98,28 @@ sealed class ExternalSendStatus {
 }
 
 /**
- * Whether a send from [source] to a Core address withdraws [amount][ExternalSendRequest.amount]
- * itself, with DPP taking the asset unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]) out of it:
- * a Shielded → Core Max. Every other withdrawal to Core withdraws the fee on top of the amount
- * (`ExternalSendServiceImpl.sendFromShielded`). Shared by the External Send and Internal
- * Transfer confirm sheets.
+ * Why the amount page blocks Continue for the amount entered, shown under the amount. Shared by
+ * the External Send and the Internal Transfer ([amountEntryProblem]).
  */
-internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isMax: Boolean): Boolean =
-    isMax && toCore && source == SendBalance.SHIELDED
+sealed class AmountEntryProblem {
+    /** The amount is above what the source can pay ("Insufficient funds", as the Send screen). */
+    object InsufficientFunds : AmountEntryProblem()
+
+    /** The amount is below the pair's [minimum] ([minimumSendAmount]); the send would refuse it. */
+    data class BelowMinimum(val minimum: Dash) : AmountEntryProblem()
+}
+
+/**
+ * What to say about [amount]: nothing for a zero (or empty) amount; else [insufficient] first
+ * (more than the source holds can never be sent, whatever the minimum), then an amount below
+ * [minimum]. Null when neither applies.
+ */
+internal fun amountEntryProblem(amount: Dash, insufficient: Boolean, minimum: Dash?): AmountEntryProblem? = when {
+    !amount.isPositive -> null
+    insufficient -> AmountEntryProblem.InsufficientFunds
+    minimum != null && amount.isLessThan(minimum) -> AmountEntryProblem.BelowMinimum(minimum)
+    else -> null
+}
 
 /** A Core → Core pair. */
 internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
@@ -309,8 +325,21 @@ data class ExternalSendUIState(
     private val maxIsTheBound: Boolean
         get() = destination?.let { maxBoundsAmount(source, balanceKindOf(it)) } == true
 
+    /**
+     * The amount is above [limit], or above the known [balance] even while [limit] is unknown
+     * (a pair whose Max is its bound, with that Max not read): no pair can send more than the
+     * source holds, so that is reported, not only blocked.
+     */
     val exceedsBalance: Boolean
-        get() = limit?.let { amount.isGreaterThan(it) } == true
+        get() = limit?.let { amount.isGreaterThan(it) } == true || balance?.let { amount.isGreaterThan(it) } == true
+
+    /** The least amount the selected pair accepts ([minimumSendAmount]); null without one. */
+    val minimumAmount: Dash?
+        get() = destination?.let { minimumSendAmount(source, balanceKindOf(it), isMax) }
+
+    /** Why Continue is blocked for the amount entered, shown under the amount ([amountEntryProblem]). */
+    val amountProblem: AmountEntryProblem?
+        get() = amountEntryProblem(amount, exceedsBalance, minimumAmount)
 
     /** An identity destination must be confirmed to exist (AC8); NotFound or Unknown blocks. */
     val identityBlocks: Boolean
@@ -325,6 +354,7 @@ data class ExternalSendUIState(
             balance != null &&
             limit != null &&
             !exceedsBalance &&
+            amountProblem == null &&
             (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
             !identityBlocks &&
             formEditable

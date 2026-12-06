@@ -299,6 +299,30 @@ private fun ConfirmNotes(notes: List<ConfirmNote>) {
     }
 }
 
+/**
+ * Under the From / To cards: why Continue is blocked for the amount entered
+ * ([AmountEntryProblem]), red, centred, as the other status lines of the Advanced amount pages.
+ * Nothing when [problem] is null. Shared by the External Send and the Internal Transfer.
+ */
+@Composable
+internal fun AmountProblemText(problem: AmountEntryProblem?) {
+    val text = when (problem) {
+        null -> return
+        AmountEntryProblem.InsufficientFunds -> stringResource(R.string.send_coins_error_insufficient_money)
+        is AmountEntryProblem.BelowMinimum ->
+            stringResource(R.string.advanced_send_below_minimum, problem.minimum.toDisplayString())
+    }
+    Text(
+        text = text,
+        style = MyTheme.Typography.BodySmall,
+        color = LocalDashColors.current.red,
+        textAlign = TextAlign.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp)
+    )
+}
+
 // ── Progress and outcome ────────────────────────────────────────────────────
 
 /**
