@@ -131,6 +131,12 @@ class DashSpendViewModelTest {
             } doReturn cachedPiggyCardsRow
             onBlocking { getProvidersByMerchantId(eq(merchantId)) } doReturn providers
         }
+        // Mockito answers null for an unstubbed Flow; a test that does not follow the engine's
+        // readiness gets one that never moves.
+        @Suppress("SENSELESS_COMPARISON")
+        if (sendPaymentService.observeMaxSendableReadable() == null) {
+            whenever(sendPaymentService.observeMaxSendableReadable()).thenReturn(emptyFlow())
+        }
         val repositoryFactory = mock<DashSpendRepositoryFactory> {
             on { create(eq(GiftCardProviderType.CTX)) } doReturn ctxRepository
             on { create(eq(GiftCardProviderType.PiggyCards)) } doReturn piggyCardsRepository
@@ -368,6 +374,25 @@ class DashSpendViewModelTest {
         states.value = state(false, 10)
 
         assertEquals(Dash.valueOf(20_000L), viewModel.purchaseFunds.value.feeReserve)
+    }
+
+    @Test
+    fun theCeiling_followsTheEnginesMax_whenItBecomesReadable_withNoSyncStateChange() {
+        // A reconnect at the same tip: the Room state does not move, only the engine's gate opens.
+        var max: Dash? = null
+        val readable = MutableStateFlow(false)
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doAnswer { max }
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+            on { observeMaxSendableReadable() } doReturn readable
+        }
+        val viewModel = viewModel(mock(), balance = Dash.valueOf(100_000_000L), sendPaymentService = service)
+        assertEquals(Dash.valueOf(22_600L), viewModel.purchaseFunds.value.feeReserve)
+
+        max = Dash.valueOf(90_000_000L)
+        readable.value = true
+
+        assertEquals(Dash.valueOf(10_000_000L), viewModel.purchaseFunds.value.feeReserve)
     }
 
     @Test

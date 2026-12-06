@@ -122,6 +122,12 @@ interface SendPaymentService {
      */
     suspend fun paysWithinMaxSendable(): Boolean = false
 
+    /**
+     * Whether [maxSendable] can be read now, as that changes, by the payment engine's own sync
+     * evidence. Empty by default: nothing to follow before the engine owns the coins.
+     */
+    fun observeMaxSendableReadable(): kotlinx.coroutines.flow.Flow<Boolean> = kotlinx.coroutines.flow.emptyFlow()
+
     /** Fee/total estimate for sending [amount] to [address]. */
     suspend fun estimateNetworkFee(
         address: String,

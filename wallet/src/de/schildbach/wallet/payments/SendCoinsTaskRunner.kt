@@ -999,7 +999,8 @@ class SendCoinsTaskRunner @Inject constructor(
         sdkL1SendService.pooledMaxSendableDuffsOrNull()?.let { Coin.valueOf(it) }
 
     /** Whether [sdkMaxSendable] can be read (the scan is at the tip), as that changes. */
-    fun observeMaxSendableReadable(): kotlinx.coroutines.flow.Flow<Boolean> = sdkL1SendService.fullScanReadyFlow()
+    override fun observeMaxSendableReadable(): kotlinx.coroutines.flow.Flow<Boolean> =
+        sdkL1SendService.fullScanReadyFlow()
 
     /**
      * [sdkMaxSendable] for callers outside the wallet module, once the cutover is committed.

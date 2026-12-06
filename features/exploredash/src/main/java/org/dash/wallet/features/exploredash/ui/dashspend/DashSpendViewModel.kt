@@ -444,6 +444,11 @@ class DashSpendViewModel @Inject constructor(
             .distinctUntilChanged()
             .onEach { readFeeReserve()?.balance?.let(_balance::postValue) }
             .launchIn(viewModelScope)
+        // ...and when the engine's Max becomes readable or stops being, by the engine's own
+        // evidence: a reconnect at the same height can change it with none of the above moving.
+        sendPaymentService.observeMaxSendableReadable()
+            .onEach { readFeeReserve()?.balance?.let(_balance::postValue) }
+            .launchIn(viewModelScope)
     }
 
     suspend fun purchaseGiftCard(): List<GiftCardInfo> = withContext(Dispatchers.IO) {
@@ -792,7 +797,9 @@ class DashSpendViewModel @Inject constructor(
                     // A merchant restored from Room has no provider rows (they are @Ignore'd).
                     // Keep the row this refresh resolved, so checkout can find the card's
                     // discount (getGiftCardDiscount) rather than price it at face value.
-                    val resolved = selected?.let { giftCardProviderDao.getProviderByMerchantId(merchant.merchantId!!, it) }
+                    val resolved = selected?.let { provider ->
+                        giftCardProviderDao.getProviderByMerchantId(merchant.merchantId!!, provider)
+                    }
                     merchant.giftCardProviders + listOfNotNull(resolved?.let(refresh))
                 }
 
