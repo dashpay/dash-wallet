@@ -164,6 +164,9 @@ class TransactionResultViewModel @Inject constructor(
 
         /** Recorded and being applied, but not finished within [REMOVAL_WAIT]; it finishes by itself. */
         FINISHING,
+
+        /** It confirmed or got an InstantSend lock before it could be removed, so it stays. */
+        KEPT,
         ON_NETWORK,
         EXPLORER_UNAVAILABLE,
         NOT_ELIGIBLE,
@@ -230,8 +233,13 @@ class TransactionResultViewModel @Inject constructor(
             log.warn("could not ask the blockchain service to apply the removal now", e)
             return RemovalOutcome.FINISHING
         }
-        val finished = withTimeoutOrNull(REMOVAL_WAIT) { unconfirmedTxRemovalService.awaitFinished(txId) }
-        return if (finished != null) RemovalOutcome.REMOVED else RemovalOutcome.FINISHING
+        val finished = withTimeoutOrNull(REMOVAL_WAIT) { unconfirmedTxRemovalService.awaitFinished(txId) } == true
+        return when {
+            !finished -> RemovalOutcome.FINISHING
+            // Nothing owed any more also when the removal was dropped: it confirmed or locked meanwhile.
+            unconfirmedTxRemovalService.isGone(txId) -> RemovalOutcome.REMOVED
+            else -> RemovalOutcome.KEPT
+        }
     }
 
     /** The sheet has shown [RemovalUiState.result]; it is not shown again. */

@@ -25,13 +25,12 @@ import de.schildbach.wallet.data.UnconfirmedTxRemovalConfig
 import de.schildbach.wallet.database.dao.InstantSendLockDao
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.payments.PendingDirectPaymentVerifier
+import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -151,6 +150,7 @@ internal suspend fun applyOwedUnconfirmedTxRemovals(
     }
     try {
         if (pending.isEmpty()) return
+        val owed = pending
         // A lookup that fails ends here below: nothing is deleted, all of it stays owed.
         val locked = instantSendLocked(pending.map { it.txIdHex }).toSet()
         val outcomes = LinkedHashMap<OwedUnconfirmedTxRemoval, UnconfirmedTxExcision?>()
@@ -180,9 +180,19 @@ internal suspend fun applyOwedUnconfirmedTxRemovals(
                 }
                 pending = pending - ready.toSet()
             }
-            db.setTransactionSuccessful()
+            // Something not being removed spends one of them (it arrived after the removal was
+            // asked for): that one stays, and with it the coin it spends; deleting the rest would
+            // hand that coin, maybe dead, back to coin selection. All or nothing, so nothing.
+            if (outcomes.values.none { it == UnconfirmedTxExcision.KEPT_SPENT_BY_ANOTHER }) {
+                db.setTransactionSuccessful()
+            }
         } finally {
             db.endTransaction()
+        }
+        if (outcomes.values.any { it == UnconfirmedTxExcision.KEPT_SPENT_BY_ANOTHER }) {
+            owed.forEach { config.remove(it) }
+            log.info("{} owed transaction removal(s) dropped: something not removed spends one of them", owed.size)
+            return
         }
         // Recorded only once the rows are committed. A write that fails here leaves the rest
         // owed: the next start finds those rows gone (ALREADY_GONE) or kept again, and records it.
@@ -250,7 +260,8 @@ class UnconfirmedTxRemovalService @Inject constructor(
     private val cutoverCoordinator: CutoverCoordinator,
     private val explorer: TransactionExplorer,
     private val walletBinder: Lazy<SdkWalletBinder>,
-    private val dashPayConfig: DashPayConfig
+    private val dashPayConfig: DashPayConfig,
+    private val displayCacheRefreshBus: DisplayCacheRefreshBus
 ) {
     private val requestMutex = Mutex()
     private val finishMutex = Mutex()
@@ -420,25 +431,45 @@ class UnconfirmedTxRemovalService @Inject constructor(
     }
 
     /**
-     * Suspends until no removal of [txIdHex] is owed any more: it was finished, or dropped
-     * because the transaction confirmed meanwhile. An unreadable store never reads as finished.
+     * Suspends until no removal of [txIdHex] is owed any more (it was finished, or dropped
+     * because the transaction confirmed meanwhile: [isGone] tells which) and returns true. Returns
+     * false at once when the owed removals cannot be read: that never reads as finished.
      */
-    suspend fun awaitFinished(txIdHex: String) {
+    suspend fun awaitFinished(txIdHex: String): Boolean {
         val txId = normalized(txIdHex)
-        config.observeAllOrThrow()
-            .map { owed -> owed.none { it.txIdHex == txId } }
-            .catch { e ->
-                if (e is CancellationException) throw e
-                log.warn("could not read the owed removals while waiting for one to finish", e)
-                emit(false)
-            }
-            .first { it }
+        return try {
+            config.observeAllOrThrow().first { owed -> owed.none { it.txIdHex == txId } }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("could not read the owed removals while waiting for one to finish", e)
+            false
+        }
     }
 
     /**
-     * Finishes every removal whose rows are already gone from the SDK store: the pending-payment
-     * record is durably settled, the history row deleted and a rescan from the wallet's birth
-     * durably owed, in that order, and only then is the removal forgotten. A step that cannot be done leaves the removal owed; the
+     * Whether the SDK store no longer has [txIdHex]: after [awaitFinished], what tells a removal
+     * that happened from one dropped because the transaction confirmed or locked meanwhile. False
+     * when that cannot be read.
+     */
+    suspend fun isGone(txIdHex: String): Boolean = try {
+        val wireTxid = wireTxidBytesOrNull(normalized(txIdHex))
+        val db = sdkService.databaseOrNull()
+        wireTxid != null && db != null && withContext(Dispatchers.IO) {
+            readUnconfirmedTxRemovalRow(db.openHelper.readableDatabase, wireTxid) == null
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("could not tell whether a removed transaction is gone", e)
+        false
+    }
+
+    /**
+     * Finishes every removal whose rows are already gone from the SDK store: the history row is
+     * deleted, a rescan from the wallet's birth durably owed and the pending-payment record
+     * durably settled, in that order, and only then is the removal forgotten. A step that cannot be done leaves the removal owed; the
      * next call starts over, and every step is safe to repeat. Never throws except cancellation.
      */
     suspend fun finishOwed() = finishMutex.withLock {
@@ -463,17 +494,23 @@ class UnconfirmedTxRemovalService @Inject constructor(
     }
 
     private suspend fun finish(removal: OwedUnconfirmedTxRemoval) {
-        if (!pendingPaymentVerifier.get().discardRemovedByUser(Sha256Hash.wrap(removal.txIdHex))) {
-            log.warn("the pending payment of removed transaction {} is not settled yet", removal.txIdHex)
-            return
-        }
-        txDisplayCacheDao.deleteByIds(listOf(removal.txIdHex))
+        // The history row first, under the row-write lock: an SDK display pass that read the
+        // row before the reload re-reads under that lock and finds it gone, and every pass after
+        // the reload reads an engine that no longer has the transaction.
+        displayCacheRefreshBus.rowWrites.withLock { txDisplayCacheDao.deleteByIds(listOf(removal.txIdHex)) }
         // The safety net that restores a removed transaction that is in a block after all: a
         // rescan from the wallet's birth, owed durably, the debt the binder keeps until the rewind
         // has reached disk ([SdkWalletBinder.oweSpvRescanForReset]). One already owed (a Rescan
         // Blockchain's) covers it.
         if (!fullRescanOwed() && !walletBinder.get().oweSpvRescanForReset()) {
             log.warn("the recovery rescan for removed transaction {} could not be owed yet", removal.txIdHex)
+            return
+        }
+        // Last, as it is the step that can be left half done: a record whose removal did not
+        // land is retried by the verifier itself, and this removal is forgotten at the next call
+        // (the next start) once it has.
+        if (!pendingPaymentVerifier.get().discardRemovedByUser(Sha256Hash.wrap(removal.txIdHex))) {
+            log.warn("the pending payment of removed transaction {} is not settled yet", removal.txIdHex)
             return
         }
         config.remove(removal)

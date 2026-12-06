@@ -455,7 +455,8 @@ class UnconfirmedTxRemovalTest {
             sdk, config, locks, displayCache, Lazy { verifier }, coordinator,
             { txId -> (explorerByTx[txId] ?: explorerAnswer).also { afterExplorer() } },
             Lazy { binder },
-            dashPayConfig
+            dashPayConfig,
+            de.schildbach.wallet.service.DisplayCacheRefreshBus()
         )
     }
 
@@ -553,9 +554,26 @@ class UnconfirmedTxRemovalTest {
         config.remove(owed)
         assertEquals(
             "finished, though its parent is still owed",
-            Unit,
+            true,
             withTimeoutOrNull(5_000) { service.awaitFinished(stuckTxIdHex) }
         )
+    }
+
+    @Test
+    fun waitingOnAnUnreadableStoreEndsAsNotFinished() = runBlocking {
+        config.set(UnconfirmedTxRemovalConfig.OWED_REMOVALS, "[{\"walletId\":\"zz\"}]")
+
+        assertEquals(false, withTimeoutOrNull(5_000) { service().awaitFinished(stuckTxIdHex) })
+    }
+
+    @Test
+    fun aRemovalThatEndedTellsWhetherTheTransactionIsGone() = runBlocking {
+        seedStuckPayment()
+        val service = service()
+        assertFalse("kept: it confirmed meanwhile", service.isGone(stuckTxIdHex))
+
+        exciseUnconfirmedTransaction(store, walletId, stuckTxid)
+        assertTrue(service.isGone(stuckTxIdHex))
     }
 
 // --- review fixes ----------------------------------------------------------------------------
@@ -616,6 +634,25 @@ class UnconfirmedTxRemovalTest {
         assertEquals(1, txCount(deadParentTxid))
         assertEquals("the dead coin is still spent by the child", 1 to false, txoState(deadCoin))
         assertEquals(setOf(owedParent, owed), config.getAllOrThrow().toSet())
+    }
+
+    @Test
+    fun aChainThatSomethingNotRemovedNowSpendsIsDroppedWhole() = runBlocking {
+        seedPaymentOfADeadWithdrawal()
+        config.addAll(listOf(owedParent, owed))
+        // after the removal was recorded, a transaction not being removed spends the dead
+        // withdrawal's second coin
+        val laterTxid = requireNotNull(wireTxidBytesOrNull("d4".repeat(32)))
+        val secondDeadCoin = deadParentTxid + byteArrayOf(1, 0, 0, 0)
+        insertTx(laterTxid)
+        insertTxo(secondDeadCoin, deadParentTxid, walletId, spentBy = laterTxid)
+
+        applyOwed()
+
+        assertEquals("the payment is not removed alone", 1, txCount(stuckTxid))
+        assertEquals(1, txCount(deadParentTxid))
+        assertEquals("its dead coin stays spent", 1 to false, txoState(deadCoin))
+        assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
     }
 
     @Test
@@ -695,17 +732,18 @@ class UnconfirmedTxRemovalTest {
         config.add(owed.copy(excised = true))
         val service = service()
 
-        coEvery { verifier.discardRemovedByUser(any()) } returns false
-        service.finishOwed()
-        coVerify(exactly = 0) { displayCache.deleteByIds(any()) }
-        assertEquals(1, config.getAllOrThrow().size)
-
-        coEvery { verifier.discardRemovedByUser(any()) } returns true
         coEvery { binder.oweSpvRescanForReset() } returns false
         service.finishOwed()
         assertEquals("the rescan is not armed yet", 1, config.getAllOrThrow().size)
+        coVerify(exactly = 0) { verifier.discardRemovedByUser(any()) }
 
         coEvery { binder.oweSpvRescanForReset() } returns true
+        coEvery { verifier.discardRemovedByUser(any()) } returns false
+        service.finishOwed()
+        assertEquals("the pending payment is not settled yet", 1, config.getAllOrThrow().size)
+        coVerify(atLeast = 1) { displayCache.deleteByIds(listOf(stuckTxIdHex)) }
+
+        coEvery { verifier.discardRemovedByUser(any()) } returns true
         service.finishOwed()
         assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
     }

@@ -256,6 +256,9 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     }
 
     companion object {
+        /** How often, a second apart, a removal waits for a payment under way to let go of the funding lock. */
+        private const val APPLY_TX_REMOVALS_ATTEMPTS = 30
+        private const val APPLY_TX_REMOVALS_RETRY_MS = 1_000L
         private const val MINIMUM_PEER_COUNT = 16
         // The idle thresholds, the history ring size and the idle RULE now
         // live in SyncActivityIdleDetector.kt (same package) so they are
@@ -3377,11 +3380,25 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
         }
         if (!sdkOwnsL1) return
         platformSyncService.stopSdkEngines()
-        unconfirmedTxRemovalService.applyNow()
+        // The manager is replaced under the funding lock held exclusive: no send selects coins or
+        // consumes a reservation while it is swapped, and a second removal command cannot
+        // interleave with this one. Exclusive is fail-fast, so a send under way is waited out
+        // here, a bounded number of times; failing that, the removal stays owed for the next start.
+        var applied = false
+        for (attempt in 1..APPLY_TX_REMOVALS_ATTEMPTS) {
+            if (application.fundingSelectionLock.tryExclusive { unconfirmedTxRemovalService.applyNow() } != null) {
+                applied = true
+                break
+            }
+            delay(APPLY_TX_REMOVALS_RETRY_MS)
+        }
+        if (!applied) {
+            log.warn("a payment kept the funding lock; the transaction removals are applied at the next start")
+        }
         // Not in a finally: a cancellation here is the service going away, and its next start
         // starts the engines (and applies whatever is still owed) anyway.
         platformSyncService.resume()
-        unconfirmedTxRemovalService.finishOwed()
+        if (applied) unconfirmedTxRemovalService.finishOwed()
     }
 
     /**

@@ -252,7 +252,8 @@
     <string name="transaction_remove_removing">Removing…</string>
     <string name="transaction_remove_done_title">Transaction removed</string>
     <string name="transaction_remove_done_message">The network did not have this transaction, so it was removed. The coins it tried to spend are available again.</string>
-    <string name="transaction_remove_finishing">The network does not have this transaction. Dash Wallet is removing it, which takes a moment longer than usual. The coins it tried to spend become available again once it is done.</string>
+    <string name="transaction_remove_finishing">The network does not have this transaction. Dash Wallet is removing it, which is taking longer than usual. It finishes shortly, or the next time Dash Wallet starts.</string>
+    <string name="transaction_remove_kept">The network confirmed this transaction while it was being removed, so it was kept.</string>
     <string name="transaction_remove_failed_title">Transaction not removed</string>
     <string name="transaction_remove_on_network">The network knows this transaction, so it cannot be removed. It will be confirmed once the network has processed it.</string>
     <string name="transaction_remove_explorer_unavailable">Dash Wallet could not reach a block explorer to check this transaction. Check your connection and try again.</string>
