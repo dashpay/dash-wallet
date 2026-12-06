@@ -1224,35 +1224,33 @@ class ShieldedHistoryRowsTest {
     )
 
     @Test
-    fun restoredCoreToForeignShielded_sentMatchingALock_isHidden() {
+    fun restoredCoreToForeignShielded_sentMatchingALock_isKept() {
+        // Ambiguous without SDK provenance (dashpay/platform#6566): an undated,
+        // OVK-recovered Sent of exactly a lock's note value is never hidden, so
+        // a restored Core -> someone else's Shielded payment shows both rows.
         val note = 49_980_000L
         val sent = restoredSent(0x21, note)
         val ovk = ovkRecovered(sent)
-        assertEquals(setOf(shieldedHistoryRowId(0, sent.id)), ownShieldReceivedDuplicates(listOf(sent), listOf(note), ovk))
-        // With a date it is a live send: kept.
-        val dated = restoredSent(0x22, note, timestampMs = 1_700_000_000_000L)
-        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(dated), listOf(note), ovkRecovered(dated)))
-        // Without an OVK record for its note: kept.
-        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(sent), listOf(note), setOf("00".repeat(32))))
-        // Not matching a lock's note value: kept.
-        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(sent), listOf(note + 1), ovk))
-        // A live kind-1 entry consumes the lock first: kept.
-        val live = entry(ShieldedActivityKindTag.SHIELD_FROM_ASSET_LOCK, amountCredits = note)
-        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(live, sent), listOf(note), ovk))
-        // One lock, a Received and a Sent of its value: the Received takes it.
+        assertEquals(emptySet<String>(), ownShieldReceivedDuplicates(listOf(sent), listOf(note), ovk))
+        // The lock stays available to a Received of its value, whatever the order.
         val received = received(0x7f, note)
+        val both = ovkRecovered(sent, received)
         assertEquals(
             setOf(shieldedHistoryRowId(0, received.id)),
-            ownShieldReceivedDuplicates(listOf(sent, received), listOf(note), ovkRecovered(sent, received))
+            ownShieldReceivedDuplicates(listOf(sent, received), listOf(note), both)
         )
-        // The planner drops the matched Sent.
+        assertEquals(
+            setOf(shieldedHistoryRowId(0, received.id)),
+            ownShieldReceivedDuplicates(listOf(received, sent), listOf(note), both)
+        )
+        // The planner keeps the Sent row.
         val plan = planShieldedHistoryRows(
             listOf(sent),
             { CounterpartyOwnership.UNKNOWN },
             resolve,
             ownShieldReceivedDuplicates(listOf(sent), listOf(note), ovk)
         )
-        assertTrue(plan.rows.isEmpty())
-        assertEquals(mapOf(ShieldedRowSkip.OWN_SHIELD_DUPLICATE to 1), plan.skipped)
+        assertEquals(1, plan.rows.size)
+        assertTrue(plan.skipped.isEmpty())
     }
 }

@@ -71,8 +71,10 @@ import org.bitcoinj.script.ScriptPattern
 // EXACTLY the note value one of the wallet's own shield locks (funding type 5)
 // credited; each lock accounts for at most one entry, and the live kind-1
 // entries still on file consume their locks first. A Core → someone else's
-// Shielded payment comes back the same way as an undated Sent (3) next to its
-// L1 row, and is dropped under the same rule.
+// Shielded payment comes back as an undated Sent (3) next to its L1 row and is
+// NOT dropped: an amount match cannot tell it from an unrelated Platform-funded
+// send, so both rows show (dashwallet-ios parity) until the SDK records the
+// entry's funding lock (dashpay/platform#6566).
 //
 // ShieldedSpend (7) is re-read by its counterparty ([shieldedSpendTargetOf]):
 // a Platform address → as an Unshield (4), a Core script → as a Withdrawal (5),
@@ -684,9 +686,9 @@ enum class ShieldedRowSkip {
     OWNERSHIP_UNKNOWN,
 
     /**
-     * A Received (2) or undated Sent (3) that is the restore scan's re-record of
-     * one of the wallet's own Core → Shielded asset locks (to itself or to someone
-     * else), whose L1 row already shows it ([ownShieldReceivedDuplicates]).
+     * A Received (2) that is the restore scan's re-record of one of the wallet's
+     * own Core → Shielded asset locks to itself, whose L1 row already shows it
+     * ([ownShieldReceivedDuplicates]).
      */
     OWN_SHIELD_DUPLICATE
 }
@@ -1077,10 +1079,8 @@ internal fun shieldLockNoteCredits(amountsDuffs: List<Long>, shieldFeeCredits: L
 
 /**
  * The row ids of the Received (2) entries that are a restored wallet's own
- * Core → Shielded shields, and of the undated Sent (3) entries that are its
- * Core → someone else's Shielded payments ([isRestoredForeignShieldCandidate])
- * — rendered already by the asset lock's L1 row — so they get no shielded row.
- * Pure.
+ * Core → Shielded shields — rendered already by the asset lock's L1 row — so
+ * they get no shielded row. Pure.
  *
  * Evidence (the most exact the SDK store holds; see [ownShieldLockNoteCredits]):
  * a restore loses the live ShieldFromAssetLock (1) entry, and the scan deriver
@@ -1103,19 +1103,20 @@ internal fun shieldLockNoteCredits(amountsDuffs: List<Long>, shieldFeeCredits: L
  * the wallet's own by construction (decrypted with its IVK), and the record
  * proves the wallet built them.
  *
- * A restored payment to someone else's Shielded address is re-recorded as an
- * undated Sent whose amount is the foreign note's value (the scan recovers it
- * with the wallet's OVK); it is a candidate under the same rule — every one of
- * its notes OVK-recovered — and against the same pool: every funding-type-5
- * lock of the wallet, whatever its recipient.
+ * A restored Core → someone else's Shielded payment is re-recorded as an
+ * undated Sent (3) whose amount is the foreign note's value, and is never
+ * matched: an unrelated Platform-funded send of the same value would consume
+ * the lock and be hidden, and a scan batch that merges outputs leaves the Core
+ * payment duplicated anyway. Such a payment therefore shows both the asset
+ * lock's L1 row and the shielded Sent row (dashwallet-ios does the same);
+ * exact matching needs the SDK to record the entry's funding lock
+ * (dashpay/platform#6566).
  *
  * Matching is by EXACT credit amount, one lock per entry:
  * 1. each surfaced kind-1 entry (its live record is still on file, so no
  *    duplicate exists for it) consumes a lock of its own amount;
  * 2. each candidate Received, in row-id order, consumes a remaining lock of
- *    its exact amount and is reported;
- * 3. then each candidate Sent, in row-id order, from the locks left — an own
- *    Received is matched first, as it is the commoner duplicate.
+ *    its exact amount and is reported.
  *
  * A Received of any other amount is never matched. Residual risk: a
  * third-party receive can no longer be hidden. A restored own Platform →
@@ -1143,26 +1144,13 @@ internal fun ownShieldReceivedDuplicates(
     entries.filter { it.kindTag == ShieldedActivityKindTag.SHIELD_FROM_ASSET_LOCK }
         .forEach { consume(it.amountCredits) }
     val duplicates = LinkedHashSet<String>()
-    fun consumeInRowIdOrder(candidates: List<ShieldedActivityEntry>) = candidates
-        .filter { allNotesOvkRecovered(it, ovkRecoveredCmxs) }
+    entries.filter { it.kindTag == ShieldedActivityKindTag.RECEIVED && allNotesOvkRecovered(it, ovkRecoveredCmxs) }
         .map { shieldedHistoryRowId(it.accountIndex, it.id) to it.amountCredits }
         .distinctBy { it.first }
         .sortedBy { it.first }
         .forEach { (rowId, amount) -> if (rowId !in duplicates && consume(amount)) duplicates += rowId }
-    consumeInRowIdOrder(entries.filter { it.kindTag == ShieldedActivityKindTag.RECEIVED })
-    consumeInRowIdOrder(entries.filter { isRestoredForeignShieldCandidate(it) })
     return duplicates
 }
-
-/**
- * Whether [entry] can be the restore scan's re-record of an own Core → someone
- * else's Shielded payment ([ownShieldReceivedDuplicates]): a Sent (3) with no
- * date — the scan deriver's shape (rs-platform-wallet `activity.rs`: the
- * foreign output recovered with the wallet's OVK, amount = the note value).
- * A live Sent always has a date. Pure.
- */
-internal fun isRestoredForeignShieldCandidate(entry: ShieldedActivityEntry): Boolean =
-    entry.kindTag == ShieldedActivityKindTag.SENT && entry.timestampMs <= 0
 
 /**
  * Whether [entry] links at least one note and every one of its

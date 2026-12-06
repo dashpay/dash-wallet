@@ -277,9 +277,7 @@ class ShieldedHistoryRowSync internal constructor(
         // Evidence reads, each only when the snapshot needs it. Each throws
         // ShieldedStoreReadException on a failed read: nothing is written and
         // the pass is retried, so a read failure never hides or deletes a row.
-        val ownShieldNoteCredits = if (
-            snapshot.entries.any { it.kindTag == ShieldedActivityKindTag.RECEIVED || isRestoredForeignShieldCandidate(it) }
-        ) {
+        val ownShieldNoteCredits = if (snapshot.entries.any { it.kindTag == ShieldedActivityKindTag.RECEIVED }) {
             shieldedBalanceService.ownShieldLockNoteCredits(snapshot.walletIdHex)
         } else {
             emptyList()
