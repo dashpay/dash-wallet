@@ -105,6 +105,7 @@ class BlockchainResetShutdownPolicyTest {
         var oweCalled = false
         val result = BlockchainResetShutdownPolicy.oweSdkRescan(
             sdkOwnsL1 = { false },
+            forgetFirstSync = { fail("pre-cutover must not clear first-sync record"); true },
             owe = { oweCalled = true; true },
             onFailure = { fail("no failure expected") }
         )
@@ -117,6 +118,7 @@ class BlockchainResetShutdownPolicyTest {
         assertFalse(
             BlockchainResetShutdownPolicy.oweSdkRescan(
                 sdkOwnsL1 = { true },
+                forgetFirstSync = { true },
                 owe = { false },
                 onFailure = { fail("no failure expected") }
             )
@@ -124,10 +126,37 @@ class BlockchainResetShutdownPolicyTest {
     }
 
     @Test
+    fun forget_failure_preventsOwing() = runBlocking {
+        var oweCalled = false
+        val result = BlockchainResetShutdownPolicy.oweSdkRescan(
+            sdkOwnsL1 = { true },
+            forgetFirstSync = { false },
+            owe = { oweCalled = true; true },
+            onFailure = { fail("no exception expected") }
+        )
+        assertFalse(result)
+        assertFalse(oweCalled)
+    }
+
+    @Test
+    fun forget_succeeds_beforeOwing() = runBlocking {
+        val steps = mutableListOf<String>()
+        val result = BlockchainResetShutdownPolicy.oweSdkRescan(
+            sdkOwnsL1 = { steps += "owns"; true },
+            forgetFirstSync = { steps += "forget"; true },
+            owe = { steps += "owe"; true },
+            onFailure = { fail("no exception expected") }
+        )
+        assertTrue(result)
+        assertEquals(listOf("owns", "forget", "owe"), steps)
+    }
+
+    @Test
     fun owe_true_isTrue() = runBlocking {
         assertTrue(
             BlockchainResetShutdownPolicy.oweSdkRescan(
                 sdkOwnsL1 = { true },
+                forgetFirstSync = { true },
                 owe = { true },
                 onFailure = { fail("no failure expected") }
             )
@@ -140,6 +169,7 @@ class BlockchainResetShutdownPolicyTest {
         var reported: Throwable? = null
         val result = BlockchainResetShutdownPolicy.oweSdkRescan(
             sdkOwnsL1 = { true },
+            forgetFirstSync = { true },
             owe = { throw boom },
             onFailure = { reported = it }
         )
@@ -153,6 +183,7 @@ class BlockchainResetShutdownPolicyTest {
         var reported: Throwable? = null
         val result = BlockchainResetShutdownPolicy.oweSdkRescan(
             sdkOwnsL1 = { throw boom },
+            forgetFirstSync = { fail("must not forget after a failed ownership check"); true },
             owe = { fail("must not owe after a failed ownership check"); true },
             onFailure = { reported = it }
         )
@@ -166,6 +197,7 @@ class BlockchainResetShutdownPolicyTest {
         try {
             BlockchainResetShutdownPolicy.oweSdkRescan(
                 sdkOwnsL1 = { true },
+                forgetFirstSync = { true },
                 owe = { throw cancel },
                 onFailure = { fail("cancellation must not be reported as a failure") }
             )

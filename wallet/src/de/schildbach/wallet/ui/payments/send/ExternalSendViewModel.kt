@@ -54,6 +54,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
@@ -69,6 +70,7 @@ import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.services.ExchangeRatesProvider
+import org.dash.wallet.common.services.BlockchainStateProvider
 import org.dash.wallet.common.ui.enter_amount.processAmountKeyInput
 import org.dash.wallet.common.util.toFiat
 import javax.inject.Inject
@@ -225,6 +227,8 @@ data class ExternalSendUIState(
     val rate: Fiat? = null,
     val source: SendBalance = SendBalance.CORE,
     val sourceChosenByUser: Boolean = false,
+    val fixedPaymentBlocked: Boolean = false,
+    val fullScanPending: Boolean = false,
     val hasIdentity: Boolean? = null,
     val destinationIsOwnIdentity: Boolean? = null,
     val identityResolution: IdentityResolution? = null,
@@ -272,6 +276,9 @@ data class ExternalSendUIState(
     /** Max is set: the exact [maxAmount], whatever the currency shown. */
     val isMax: Boolean
         get() = maxAmount != null
+
+    val syncBlocksSend: Boolean
+        get() = source == SendBalance.CORE && (fixedPaymentBlocked || (isMax && fullScanPending))
 
     /** The amount in Dash (fiat converted at [rate]); zero when unparseable or no rate. */
     val amount: Dash
@@ -327,6 +334,7 @@ data class ExternalSendUIState(
             !exceedsBalance &&
             (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
             !identityBlocks &&
+            !syncBlocksSend &&
             formEditable
 }
 
@@ -342,6 +350,7 @@ class ExternalSendViewModel internal constructor(
     private val executor: ExternalSendExecutor,
     walletUIConfig: WalletUIConfig,
     exchangeRates: ExchangeRatesProvider,
+    blockchainStateProvider: BlockchainStateProvider,
     private val savedState: SavedStateHandle,
     private val network: AddressNetwork,
     private val maxRetryDelayMs: Long = ExternalSendServiceImpl.BALANCE_POLL_MS
@@ -353,12 +362,14 @@ class ExternalSendViewModel internal constructor(
         executor: ExternalSendExecutor,
         walletUIConfig: WalletUIConfig,
         exchangeRates: ExchangeRatesProvider,
+        blockchainStateProvider: BlockchainStateProvider,
         savedState: SavedStateHandle
     ) : this(
         service,
         executor,
         walletUIConfig,
         exchangeRates,
+        blockchainStateProvider,
         savedState,
         AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id)
     )
@@ -417,6 +428,15 @@ class ExternalSendViewModel internal constructor(
 
     init {
         restoreOrSeed()
+        blockchainStateProvider.observeState()
+            .filterNotNull()
+            .combine(blockchainStateProvider.observeFirstSyncDone()) { state, firstSyncDone ->
+                state.blocksFixedPayment(firstSyncDone) to (state.replaying || !state.isSynced())
+            }
+            .onEach { (fixedBlocked, fullScanPending) ->
+                _uiState.update { it.copy(fixedPaymentBlocked = fixedBlocked, fullScanPending = fullScanPending) }
+            }
+            .launchIn(viewModelScope)
         if (savedState.get<Boolean>(KEY_FINISHED) == true) {
             _uiState.update { it.copy(finished = true) }
         }
@@ -845,6 +865,10 @@ class ExternalSendViewModel internal constructor(
     fun confirmedRequest(): ExternalSendRequest? {
         val state = _uiState.value
         val confirm = state.confirm ?: return null
+        if (state.syncBlocksSend) {
+            onDismissConfirm()
+            return null
+        }
         if (state.balance == null) {
             onDismissConfirm()
             return null
@@ -864,6 +888,10 @@ class ExternalSendViewModel internal constructor(
     fun submit(request: ExternalSendRequest): Boolean {
         val state = _uiState.value
         if (state.confirm?.request != request) return false
+        if (state.syncBlocksSend) {
+            onDismissConfirm()
+            return false
+        }
         if (state.balance == null) {
             onDismissConfirm()
             return false

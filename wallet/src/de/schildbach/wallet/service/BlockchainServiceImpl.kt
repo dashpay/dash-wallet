@@ -655,7 +655,8 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
      * is recorded. A failed ownership read counts as a failure.
      */
     private suspend fun oweSdkRescanIfCutOver(): Boolean = try {
-        !cutoverCoordinator.sdkOwnsL1Flow().first() || sdkWalletBinder.oweSpvRescanForReset()
+        !cutoverCoordinator.sdkOwnsL1Flow().first() ||
+            (l1ShadowSyncService.forgetFirstSyncDone("recovery reset") && sdkWalletBinder.oweSpvRescanForReset())
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (t: Throwable) {
@@ -3369,6 +3370,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     private suspend fun oweSdkRescanForResetIfCutOver(): Boolean =
         BlockchainResetShutdownPolicy.oweSdkRescan(
             sdkOwnsL1 = { cutoverCoordinator.sdkOwnsL1Flow().first() },
+            forgetFirstSync = { l1ShadowSyncService.forgetFirstSyncDone("blockchain rescan") },
             owe = { sdkWalletBinder.oweSpvRescanForReset() },
             onFailure = { t -> log.warn("SDK rescan for blockchain reset could not be owed", t) }
         )
@@ -3477,6 +3479,9 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                     // Without an owed replay the databases are kept on
                     // shutdown, since nothing would repopulate them.
                     sdkRescanOwedForReset = oweSdkRescanForResetIfCutOver()
+                    if (sdkRescanOwedForReset) {
+                        blockchainStateDataProvider.markReplayStartedForSdkTakeover()
+                    }
                     if (!sdkRescanOwedForReset) {
                         log.warn("no SDK replay owed for blockchain reset; rescan databases will be kept")
                     }

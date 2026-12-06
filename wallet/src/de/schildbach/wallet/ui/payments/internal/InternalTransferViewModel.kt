@@ -50,6 +50,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.launchIn
@@ -58,6 +59,7 @@ import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.data.WalletUIConfig
+import org.dash.wallet.common.services.BlockchainStateProvider
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
 import org.dash.wallet.common.services.ExchangeRatesProvider
@@ -133,6 +135,8 @@ data class InternalTransferUIState(
     val rate: Fiat? = null,
     val balance: Dash? = null,
     val maxSendable: Dash? = null,
+    val fixedPaymentBlocked: Boolean = false,
+    val fullScanPending: Boolean = false,
     val picker: InternalTransferPicker? = null,
     val confirm: InternalTransferConfirm? = null,
     val status: ExternalSendStatus = ExternalSendStatus.Idle,
@@ -169,6 +173,9 @@ data class InternalTransferUIState(
     }
 
     val isMax: Boolean get() = maxAmount != null
+
+    val syncBlocksSend: Boolean
+        get() = from == SendBalance.CORE && (fixedPaymentBlocked || (isMax && fullScanPending))
 
     /** The amount in Dash (fiat converted at [rate]); zero when unparseable or no rate. */
     val amount: Dash
@@ -212,6 +219,7 @@ data class InternalTransferUIState(
             balance != null &&
             limit != null &&
             !insufficientBalance &&
+            !syncBlocksSend &&
             (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
             formEditable
 }
@@ -228,6 +236,7 @@ class InternalTransferViewModel @Inject constructor(
     private val executor: InternalTransferExecutor,
     walletUIConfig: WalletUIConfig,
     exchangeRates: ExchangeRatesProvider,
+    blockchainStateProvider: BlockchainStateProvider,
     private val savedState: SavedStateHandle
 ) : ViewModel() {
 
@@ -268,6 +277,15 @@ class InternalTransferViewModel @Inject constructor(
 
     init {
         restore()
+        blockchainStateProvider.observeState()
+            .filterNotNull()
+            .combine(blockchainStateProvider.observeFirstSyncDone()) { state, firstSyncDone ->
+                state.blocksFixedPayment(firstSyncDone) to (state.replaying || !state.isSynced())
+            }
+            .onEach { (fixedBlocked, fullScanPending) ->
+                _uiState.update { it.copy(fixedPaymentBlocked = fixedBlocked, fullScanPending = fullScanPending) }
+            }
+            .launchIn(viewModelScope)
 
         service.observeShieldedEnabled()
             .onEach { enabled ->
@@ -630,6 +648,7 @@ class InternalTransferViewModel @Inject constructor(
         val limit = state.limitFor(request.isMax)
         val valid = state.from == request.from &&
             state.to == request.to &&
+            !state.syncBlocksSend &&
             state.support == InternalTransferSupport.SUPPORTED &&
             request.amount.isPositive &&
             state.balance != null &&
