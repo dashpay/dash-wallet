@@ -5920,6 +5920,37 @@ class ShieldedBalanceServiceTest {
         }
     }
 
+    /**
+     * Pre-review: two results queued back to back (the pass that spent, then one that spent
+     * nothing more, both reading zero) conflate in the display's StateFlow. The spend
+     * evidence is carried forward, so the zero is still held rather than published.
+     */
+    @Test
+    fun displayHold_aSpendResultConflatedWithALaterZeroResult_stillHolds() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope)
+            service.readyAndShowing(source, inputNote.value)
+            val shown = java.util.Collections.synchronizedList(mutableListOf<Dash?>())
+            val recorder = sweepScope.launch { service.observeDisplayedShieldedBalance().collect { shown += it } }
+
+            source.passResults.emit(passOk(0L, newlySpent = 1))
+            source.passResults.emit(passOk(0L, newlySpent = 0))
+            delay(100) // both results reach the display before Room's zero: only the later is kept
+            source.notesFlow.value = emptyList()
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            delay(600) // past the grace: the window's hold
+            assertTrue(service.shieldedBalanceHeld.value)
+            assertEquals(creditsToDash(inputNote.value), service.observeDisplayedShieldedBalance().first())
+            recorder.cancel()
+            assertFalse("the zero was never published", shown.contains(Dash.ZERO))
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
     /** A genuine spend of everything from elsewhere still ends at zero when the window ends. */
     @Test
     fun displayHold_aRemoteSpendOfEverything_endsAtZeroWhenTheWindowEnds() = runBlocking {

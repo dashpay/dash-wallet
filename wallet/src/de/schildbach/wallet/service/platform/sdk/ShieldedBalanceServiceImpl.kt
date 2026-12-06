@@ -2463,7 +2463,9 @@ class ShieldedBalanceServiceImpl internal constructor(
             // fed by the settlement collector below (the one subscription to the results).
             val passObservations = MutableStateFlow<DisplayPassObservation?>(null)
             var passSeq = 0L
-            val displayJob = launch { runDisplayHold(sessionGeneration, passObservations) }
+            // The highest seq the display matched to a zero reading or let expire.
+            val retiredPassSeq = java.util.concurrent.atomic.AtomicLong(0L)
+            val displayJob = launch { runDisplayHold(sessionGeneration, passObservations, retiredPassSeq) }
             // Settlement is driven by the SDK's per-pass RESULTS, not by polling
             // the in-flight flag: a polled busy→idle edge cannot tell a failed
             // pass from a successful one, and misses a pass that runs entirely
@@ -2474,10 +2476,18 @@ class ShieldedBalanceServiceImpl internal constructor(
                     // First, so the display matches the result to its reading without
                     // waiting for this pass's settlement reads.
                     if (isDisplayPassOfSession(result, sessionGeneration)) {
+                        // The observation is a StateFlow, so results the display has not
+                        // judged yet conflate: a newer result that also read zero carries
+                        // forward the still-offered spend evidence of the one it replaces
+                        // (never one that read above zero, never retired evidence).
+                        val readZero = result.balanceCredits == 0L
+                        val replaced = passObservations.value
+                        val carried = readZero && replaced != null && replaced.spentToZero &&
+                            replaced.seq > retiredPassSeq.get()
                         passObservations.value = DisplayPassObservation(
                             seq = ++passSeq,
-                            readZero = result.balanceCredits == 0L,
-                            spentToZero = result.spentToZero
+                            readZero = readZero,
+                            spentToZero = result.spentToZero || carried
                         )
                     }
                     recordFullScan(result, sessionGeneration)
@@ -2817,6 +2827,10 @@ class ShieldedBalanceServiceImpl internal constructor(
      *   balance was zero judges a zero reading: a result that read a balance above zero
      *   belongs to an earlier pass than the zero (the next pass's result is still on its
      *   way), so for a zero it counts as no result at all and is not consumed.
+     * - [passResults] is a StateFlow, so results not yet judged conflate. The settlement
+     *   collector carries a replaced result's spend evidence onto a newer result that
+     *   also read zero, unless that evidence is retired ([retiredPassSeq]: matched to a
+     *   zero reading or expired here). Only the latest result is ever kept.
      * - A zero with no offered result shows the last balance for at most
      *   [passResultGraceMs] ([ShieldedHoldKind.AWAITING_PASS], the same ticket and
      *   window machinery); the result that arrives decides it, and with none the zero
@@ -2838,7 +2852,8 @@ class ShieldedBalanceServiceImpl internal constructor(
      */
     private suspend fun runDisplayHold(
         sessionGeneration: Int,
-        passResults: StateFlow<DisplayPassObservation?>
+        passResults: StateFlow<DisplayPassObservation?>,
+        retiredPassSeq: java.util.concurrent.atomic.AtomicLong
     ) = coroutineScope {
         // Tickets of holds whose window ended; a combine input so the end re-evaluates.
         val windowEnded = MutableStateFlow(0L)
@@ -2857,6 +2872,7 @@ class ShieldedBalanceServiceImpl internal constructor(
                 if (pass != null) {
                     delay(passResultGraceMs)
                     offeredPass.compareAndSet(pass, null)
+                    retiredPassSeq.accumulateAndGet(pass.seq, ::maxOf)
                 }
             }
         }
@@ -2911,7 +2927,10 @@ class ShieldedBalanceServiceImpl internal constructor(
                     passSignal = passSignal
                 )
                 // A result explains the one zero it is judged with, never a later one.
-                if (unmatched != null && reading.isZero) matchedSeq = unmatched.seq
+                if (unmatched != null && reading.isZero) {
+                    matchedSeq = unmatched.seq
+                    retiredPassSeq.accumulateAndGet(unmatched.seq, ::maxOf)
+                }
                 when (decision) {
                     // Republished, so a recovery from an unreadable store shows the held value again.
                     ShieldedDisplayDecision.KEEP_HOLDING ->

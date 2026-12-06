@@ -158,7 +158,9 @@ class PlatformAddressSyncService internal constructor(
     /** The requested passes' offsets from the trigger ([RESYNC_OFFSETS_MS]); ascending. */
     private val resyncOffsetsMs: List<Long> = RESYNC_OFFSETS_MS,
     /** [stop]'s bound on waiting for sync-now passes still in the SDK ([SYNC_NOW_DRAIN_TIMEOUT_MS]). */
-    private val syncNowDrainTimeoutMs: Long = SYNC_NOW_DRAIN_TIMEOUT_MS
+    private val syncNowDrainTimeoutMs: Long = SYNC_NOW_DRAIN_TIMEOUT_MS,
+    /** Test seam: runs in [schedulePlatformResync] between its generation read and [resyncLock]. */
+    private val beforeResyncLock: () -> Unit = {}
 ) {
     @Inject
     constructor(
@@ -282,12 +284,19 @@ class PlatformAddressSyncService internal constructor(
      * Each step waits for its pass to end before the next delay starts.
      * A newer call cancels and replaces the running schedule; [stop] (engine
      * teardown, and a wallet wipe through `stopSdkEngines`) cancels it, and a
-     * schedule outlived by a stop ends at its next step.
+     * schedule outlived by a stop ends at its next step. A call that a stop
+     * overtook before it took [resyncLock] changes nothing: it must not cancel a
+     * schedule installed after that stop.
      */
     fun schedulePlatformResync() {
         val scope = scope ?: return
         val stopGeneration = generation.get()
+        beforeResyncLock()
         synchronized(resyncLock) {
+            // A stop since the read above: this call is stale. Replacing the current
+            // schedule (one installed after that stop) with a job that exits at its first
+            // generation check would lose it.
+            if (generation.get() != stopGeneration) return
             resyncJob?.cancel()
             resyncJob = scope.launch {
                 var elapsedMs = 0L

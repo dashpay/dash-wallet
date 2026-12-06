@@ -380,6 +380,40 @@ class PlatformAddressSyncServiceTest {
         assertEquals(listOf(0L), source.syncNowAt)
     }
 
+    /**
+     * Pre-review: a schedule that read the generation before a stop, then took the lock
+     * after a newer schedule was installed, cancelled that schedule and installed one that
+     * exits at its generation check — the valid resync was lost. The stale call now
+     * changes nothing.
+     */
+    @Test
+    fun schedulePlatformResync_aStaleCallOvertakenByAStop_doesNotCancelTheCurrentSchedule() = runTest {
+        source.running = true
+        lateinit var service: PlatformAddressSyncService
+        var interleave = true
+        service = PlatformAddressSyncService(
+            source,
+            scope = backgroundScope,
+            ioDispatcher = StandardTestDispatcher(testScheduler),
+            beforeResyncLock = {
+                if (interleave) {
+                    interleave = false
+                    // Between the stale call's generation read and its lock: a stop, then
+                    // a newer schedule from the next session.
+                    runBlocking { service.stop() }
+                    source.running = true
+                    service.schedulePlatformResync()
+                }
+            }
+        ).also { source.clock = { testScheduler.currentTime } }
+
+        service.schedulePlatformResync()
+        runCurrent()
+        advanceTimeBy(30_000)
+        runCurrent()
+        assertEquals(PlatformAddressSyncService.RESYNC_OFFSETS_MS, source.syncNowAt)
+    }
+
     @Test
     fun schedulePlatformResync_withoutAScope_schedulesNothing() = runBlocking {
         source.running = true
