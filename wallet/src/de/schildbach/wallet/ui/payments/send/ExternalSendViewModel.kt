@@ -22,6 +22,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
@@ -33,11 +34,13 @@ import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
+import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import de.schildbach.wallet.service.platform.sdk.externalSendSupport
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
+import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -102,6 +105,19 @@ sealed class ExternalSendStatus {
 internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isMax: Boolean): Boolean =
     isMax && toCore && source == SendBalance.SHIELDED
 
+/** A Core → Core pair. */
+internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
+    source == SendBalance.CORE && destinationKind == SendBalance.CORE
+
+/**
+ * Whether a Core → Core Max could exist for the pooled [balance]: its fee reserve is at least
+ * that of one coin with change ([sendAllFeeReserveDuffs] of one coin) and it must leave the
+ * recipient at least [CORE_PAYMENT_DUST_LIMIT_DUFFS]. Below that an unknown Max is not
+ * re-read: a new balance re-reads it anyway.
+ */
+internal fun coreToCoreMaxCanExist(balance: Dash): Boolean =
+    balance.duffs >= sendAllFeeReserveDuffs(1) + CORE_PAYMENT_DUST_LIMIT_DUFFS
+
 /** What the recipient of a [withdrawalCoreFeeIncluded] withdrawal of [amount] receives. */
 internal fun amountAfterWithdrawalCoreFee(amount: Dash): Dash = amount - Dash(WITHDRAWAL_CORE_FEE_DUFFS)
 
@@ -162,6 +178,16 @@ data class ExternalSendConfirm(
      */
     val total: Dash?
         get() = if (feeIncluded) request.amount else recipientAmount?.let { amount -> fee?.let { amount + it.fee } }
+
+    /**
+     * Whether Confirm may capture [request]. A Core → Core Max pays exactly the recipient figure,
+     * so it needs its fee ([ExternalSendRequest.coreMaxFee]) and a recipient amount of at least
+     * [CORE_PAYMENT_DUST_LIMIT_DUFFS]: without them the send refuses it, and the user would have
+     * authenticated for nothing. Every other request can be confirmed while its fee is unknown.
+     */
+    val canConfirm: Boolean
+        get() = !feeIncluded ||
+            (request.coreMaxFee != null && (recipientAmount?.duffs ?: 0L) >= CORE_PAYMENT_DUST_LIMIT_DUFFS)
 }
 
 /**
@@ -266,10 +292,16 @@ data class ExternalSendUIState(
 
     /**
      * What the amount may not exceed: the max sendable when known, else the balance; for a
-     * pair whose Max is its bound ([maxBoundsAmount]) the max sendable only (null blocks).
+     * pair whose Max is its bound ([maxBoundsAmount]) the max sendable only (null blocks). A
+     * typed Core → Core amount pays its fee on top, so it must leave the least fee of a payment
+     * out of the pooled balance ([coreToCoreAmountCeilingDuffs]); the SDK would otherwise refuse
+     * it for the fee only after the confirm sheet.
      */
     val limit: Dash?
         get() {
+            if (source == SendBalance.CORE && destination is SendDestination.Core && !isMax) {
+                return coreToCoreAmountCeilingDuffs(balance?.duffs)?.let(::Dash)
+            }
             val bound = maxAmountBound(source, destination is SendDestination.Core, isMax, maxSendable)
             return if (maxIsTheBound) bound else bound ?: balance
         }
@@ -688,8 +720,12 @@ class ExternalSendViewModel internal constructor(
                 emit(balance to max)
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and the
                 // balance feed is distinct: an unchanged balance never re-reads it. So a failed
-                // read is retried on the balance poll cadence until it is known.
-                while (max == null && maxBoundsAmount(source, destinationKind)) {
+                // read is retried on the balance poll cadence until it is known. Core → Core too:
+                // its Max is unknown while the payable-coin count behind its fee reserve cannot
+                // be read, which an unchanged balance would never re-read either; only for a
+                // balance a Max could exist for, so an empty or CoinJoin-only wallet is not polled.
+                val retryCoreMax = isCoreToCore(source, destinationKind) && coreToCoreMaxCanExist(balance)
+                while (max == null && (maxBoundsAmount(source, destinationKind) || retryCoreMax)) {
                     delay(maxRetryDelayMs)
                     max = service.maxSendable(source, destinationKind)
                     if (max != null) emit(balance to max)
@@ -762,18 +798,34 @@ class ExternalSendViewModel internal constructor(
         _uiState.update { it.copy(confirm = ExternalSendConfirm(request)) }
         feeJob?.cancel()
         feeJob = viewModelScope.launch {
-            val fee = service.estimateFee(request.source, balanceKindOf(request.destination))
-            _uiState.update { state ->
-                val confirm = state.confirm
-                if (confirm?.request == request) {
-                    // A Core → Core Max pays the recipient the amount minus exactly this fee, so
-                    // the request carries it; a Confirm captured before it arrived no longer
-                    // matches the sheet and is refused ([submit]).
-                    val confirmed = if (confirm.feeIncluded) request.copy(coreMaxFee = fee?.fee) else request
-                    state.copy(confirm = confirm.copy(request = confirmed, fee = fee, feeLoading = false))
-                } else {
-                    state
+            val feeIncluded = ExternalSendConfirm(request).feeIncluded
+            while (true) {
+                val fee = service.estimateFee(request.source, balanceKindOf(request.destination), request.isMax)
+                var shown: ExternalSendConfirm? = null
+                _uiState.update { state ->
+                    val confirm = state.confirm
+                    // Matched against the sheet's request with the fee it carries removed: an
+                    // unusable Max fee is re-read below while the same sheet is open.
+                    if (confirm != null && confirm.request.copy(coreMaxFee = null) == request) {
+                        // A Core → Core Max pays the recipient the amount minus exactly this fee,
+                        // so the request carries it; a Confirm captured before it arrived no
+                        // longer matches the sheet and is refused ([submit]).
+                        val confirmed = if (feeIncluded) request.copy(coreMaxFee = fee?.fee) else request
+                        val updated = confirm.copy(request = confirmed, fee = fee, feeLoading = false)
+                        shown = updated
+                        state.copy(confirm = updated)
+                    } else {
+                        state
+                    }
                 }
+                // A Core → Core Max cannot be confirmed until its fee is known and leaves the
+                // recipient at least the dust limit ([ExternalSendConfirm.canConfirm]). The fee
+                // can be unknown, or briefly too high while the payable-coin count still counts
+                // outputs not yet attributed to an account, and nothing else re-reads it while
+                // the sheet stays open: retry it on the balance poll cadence. Every other fee is
+                // informational.
+                if (shown?.canConfirm != false) break
+                delay(maxRetryDelayMs)
             }
         }
     }
@@ -792,12 +844,12 @@ class ExternalSendViewModel internal constructor(
      */
     fun confirmedRequest(): ExternalSendRequest? {
         val state = _uiState.value
-        val request = state.confirm?.request ?: return null
+        val confirm = state.confirm ?: return null
         if (state.balance == null) {
             onDismissConfirm()
             return null
         }
-        return request.takeIf { state.canContinueAmount }
+        return confirm.request.takeIf { state.canContinueAmount && confirm.canConfirm }
     }
 
     /**

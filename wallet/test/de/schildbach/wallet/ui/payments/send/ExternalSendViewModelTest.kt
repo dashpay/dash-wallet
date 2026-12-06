@@ -19,6 +19,9 @@ package de.schildbach.wallet.ui.payments.send
 
 import androidx.lifecycle.SavedStateHandle
 import de.schildbach.wallet.service.platform.sdk.Bech32m
+import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
+import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
@@ -105,11 +108,15 @@ class ExternalSendViewModelTest {
         override suspend fun resolveIdentity(identityIdBase58: String): IdentityResolution = resolution
         /** When set, [estimateFee] suspends on it (a slow fee read). */
         var feeGate: CompletableDeferred<Unit>? = null
-        override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance): FeeEstimate? {
+        var lastFeeIsMax: Boolean? = null
+        override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance, isMax: Boolean): FeeEstimate? {
+            lastFeeIsMax = isMax
             feeGate?.await()
             return fee
         }
+        var maxReads = 0
         override suspend fun maxSendable(source: SendBalance, destinationKind: SendBalance): Dash? {
+            maxReads++
             maxGates[source]?.await()
             return max[source]
         }
@@ -413,12 +420,37 @@ class ExternalSendViewModelTest {
 
     @Test
     fun continue_isBoundedByTheMaxSendable_whenKnown() {
-        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformP2shAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        viewModel.type("1.5")
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun coreToCore_typedAmount_mustLeaveTheLeastFeeOfAPayment() {
+        // The fee of a typed Core payment is paid on top: an amount the pooled balance covers
+        // but not with that fee is refused here, not by the SDK after the confirm sheet.
+        service.balances.getValue(SendBalance.CORE).value = oneDash
         service.max[SendBalance.CORE] = oneDash
         val viewModel = buildViewModel()
         viewModel.goToAmount(coreAddress)
-        viewModel.type("1.5")
+        viewModel.type("1")
+        assertEquals(Dash(oneDash.duffs - CORE_PAYMENT_LEAST_FEE_DUFFS), viewModel.uiState.value.limit)
+        assertTrue(viewModel.uiState.value.exceedsBalance)
         assertFalse(viewModel.uiState.value.canContinueAmount)
+
+        viewModel.onKeyInput("back")
+        viewModel.type("0.99")
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+
+        // A Max takes its fee out of the amount, so it may be the whole pooled balance.
+        viewModel.onMaxClick()
+        assertTrue(viewModel.uiState.value.isMax)
+        assertEquals(oneDash, viewModel.uiState.value.amount)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
     }
 
     @Test
@@ -549,6 +581,8 @@ class ExternalSendViewModelTest {
         )
         assertEquals(service.fee, confirm.fee)
         assertFalse(confirm.feeLoading)
+        // The Max's own fee figure was asked for (every payable coin, uncapped).
+        assertEquals(true, service.lastFeeIsMax)
         // A Core Max: the fee comes out of the amount.
         assertTrue(confirm.feeIncluded)
         assertEquals(twoDash - Dash(1_000), confirm.recipientAmount)
@@ -568,8 +602,11 @@ class ExternalSendViewModelTest {
         viewModel.onMaxClick()
         viewModel.onAmountContinue()
 
-        // Confirmed while the fee (and so the recipient amount) was still loading.
-        val early = requireNotNull(viewModel.confirmedRequest())
+        // While the fee (and so the recipient amount) is loading, Confirm captures nothing; a
+        // request taken from the sheet then is refused once the fee has arrived.
+        assertFalse(requireNotNull(viewModel.uiState.value.confirm).canConfirm)
+        assertNull(viewModel.confirmedRequest())
+        val early = requireNotNull(viewModel.uiState.value.confirm).request
         assertNull(early.coreMaxFee)
         feeGate.complete(Unit)
         assertFalse(viewModel.submit(early))
@@ -590,6 +627,7 @@ class ExternalSendViewModelTest {
         viewModel.type("1")
         viewModel.onAmountContinue()
         assertNull(requireNotNull(viewModel.confirmedRequest()).coreMaxFee)
+        assertEquals(false, service.lastFeeIsMax)
     }
 
     @Test
@@ -627,6 +665,125 @@ class ExternalSendViewModelTest {
 
         assertEquals(oneDash, viewModel.uiState.value.maxSendable)
         assertTrue(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun coreToCore_aFailedMaxRead_isRetried_whileTheBalanceIsUnchanged() {
+        // The payable-coin count behind the Max reserve could not be read: Max is unknown.
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = null
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        assertNull(viewModel.uiState.value.maxSendable)
+
+        // The count recovers with the balance unchanged (the feed is distinct): the retry
+        // brings Max back.
+        service.max[SendBalance.CORE] = twoDash
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+
+        assertEquals(twoDash, viewModel.uiState.value.maxSendable)
+        viewModel.onMaxClick()
+        assertTrue(viewModel.uiState.value.isMax)
+    }
+
+    @Test
+    fun aCoreMax_withItsFeeUnreadable_cannotBeConfirmed_andTheFeeIsReRead() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = twoDash
+        // The payable-coin count became unreadable after Max was offered: no Max fee.
+        service.fee = null
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onMaxClick()
+        viewModel.onAmountContinue()
+
+        val unknown = requireNotNull(viewModel.uiState.value.confirm)
+        assertFalse(unknown.feeLoading)
+        assertNull(unknown.recipientAmount)
+        // Confirm is disabled and captures nothing, so the user never authenticates for a send
+        // the service would refuse.
+        assertFalse(unknown.canConfirm)
+        assertNull(viewModel.confirmedRequest())
+
+        // The count recovers while the sheet is open: the fee is re-read on the poll cadence.
+        service.fee = FeeEstimate(Dash(1_000), exact = false)
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+
+        val known = requireNotNull(viewModel.uiState.value.confirm)
+        assertTrue(known.canConfirm)
+        assertEquals(twoDash - Dash(1_000), known.recipientAmount)
+        val confirmed = requireNotNull(viewModel.confirmedRequest())
+        assertEquals(Dash(1_000), confirmed.coreMaxFee)
+        assertTrue(viewModel.submit(confirmed))
+        assertEquals(Dash(1_000), service.sends.single().coreMaxFee)
+    }
+
+    @Test
+    fun aCoreMax_whoseFeeIsBrieflyTooHigh_isReRead_untilItCanBeConfirmed() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = twoDash
+        // Outputs not yet attributed to an account inflate the payable-coin count: the fee read
+        // leaves the recipient nothing.
+        service.fee = FeeEstimate(twoDash, exact = false)
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onMaxClick()
+        viewModel.onAmountContinue()
+        assertFalse(requireNotNull(viewModel.uiState.value.confirm).canConfirm)
+        assertNull(viewModel.confirmedRequest())
+
+        // The attribution catches up with the balance unchanged: the re-read fee is usable.
+        service.fee = FeeEstimate(Dash(1_000), exact = false)
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+
+        assertTrue(requireNotNull(viewModel.uiState.value.confirm).canConfirm)
+        assertEquals(Dash(1_000), requireNotNull(viewModel.confirmedRequest()).coreMaxFee)
+    }
+
+    @Test
+    fun aCoreMax_leavingTheRecipientLessThanTheDustLimit_cannotBeConfirmed() {
+        val request = ExternalSendRequest(SendBalance.CORE, SendDestination.Core(coreAddress), twoDash, isMax = true, WALLET_A)
+        fun sheet(fee: Long) = ExternalSendConfirm(
+            request.copy(coreMaxFee = Dash(fee)),
+            fee = FeeEstimate(Dash(fee), exact = false),
+            feeLoading = false
+        )
+        assertFalse(sheet(twoDash.duffs - CORE_PAYMENT_DUST_LIMIT_DUFFS + 1).canConfirm)
+        assertTrue(sheet(twoDash.duffs - CORE_PAYMENT_DUST_LIMIT_DUFFS).canConfirm)
+        // Not a Core → Core Max: the fee is informational, and an unknown one never blocks.
+        assertTrue(ExternalSendConfirm(request.copy(isMax = false), fee = null, feeLoading = false).canConfirm)
+    }
+
+    @Test
+    fun coreToCore_aBalanceNoMaxCanExistFor_isNotPolled() {
+        // An empty or CoinJoin-only wallet: the pooled balance cannot cover one coin's fee and
+        // the dust limit, so its unknown Max is not re-read on the poll cadence.
+        val smallest = Dash(sendAllFeeReserveDuffs(1) + CORE_PAYMENT_DUST_LIMIT_DUFFS)
+        assertFalse(coreToCoreMaxCanExist(Dash.ZERO))
+        assertFalse(coreToCoreMaxCanExist(smallest - Dash(1)))
+        assertTrue(coreToCoreMaxCanExist(smallest))
+        service.balances.getValue(SendBalance.CORE).value = Dash.ZERO
+        service.max[SendBalance.CORE] = null
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        mainDispatcher.scheduler.runCurrent()
+        val before = service.maxReads
+        mainDispatcher.scheduler.advanceTimeBy(3 * ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(before, service.maxReads)
+
+        // A new balance a Max could exist for is read at once, and an unknown Max for it is
+        // re-read on the poll cadence.
+        service.balances.getValue(SendBalance.CORE).value = smallest
+        mainDispatcher.scheduler.runCurrent()
+        val afterBalance = service.maxReads
+        assertTrue(afterBalance > before)
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertTrue(service.maxReads > afterBalance)
     }
 
     @Test

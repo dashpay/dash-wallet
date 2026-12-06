@@ -139,9 +139,11 @@ interface ExternalSendService {
 
     /**
      * Fee for a send from [source] into a [destinationKind] balance ([balanceKindOf] of the
-     * destination), or null when it cannot be known before the send (never fabricated).
+     * destination), or null when it cannot be known before the send (never fabricated). [isMax]:
+     * the send is the pair's Max, which for Core → Core spends every coin a payment can spend
+     * and so reserves their whole fee.
      */
-    suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance): FeeEstimate?
+    suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance, isMax: Boolean = false): FeeEstimate?
 
     /**
      * The Max amount, or null when unknown: for Core → Core the whole spendable balance,

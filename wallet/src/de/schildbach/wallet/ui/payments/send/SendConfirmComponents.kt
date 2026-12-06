@@ -131,6 +131,8 @@ internal fun SheetOverlay(onDismiss: () -> Unit, content: @Composable ColumnScop
  * @param total what leaves the balance; null while unknown.
  * @param feeIncluded the fee comes OUT of the amount (a Core → Core Max): [total] is exact.
  * @param notes the System messages under the rows, in order.
+ * @param confirmEnabled false while what Confirm would send is not known yet (a Core → Core
+ *   Max's fee): Confirm is shown disabled.
  */
 @Composable
 internal fun SendConfirmSheet(
@@ -145,7 +147,8 @@ internal fun SendConfirmSheet(
     feeIncluded: Boolean,
     notes: List<ConfirmNote>,
     onDismiss: () -> Unit,
-    onConfirm: () -> Unit
+    onConfirm: () -> Unit,
+    confirmEnabled: Boolean = true
 ) {
     val unknown = stringResource(R.string.external_send_value_unknown)
     SheetOverlay(onDismiss = onDismiss) {
@@ -202,6 +205,7 @@ internal fun SendConfirmSheet(
                 text = stringResource(R.string.button_confirm),
                 style = Style.FilledBlue,
                 size = Size.Large,
+                isEnabled = confirmEnabled,
                 onClick = onConfirm
             )
         }
