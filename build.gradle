@@ -11,6 +11,9 @@ buildscript {
         // 5.2.0-int02 = v5.2-dev at 429a000c31 plus the int42/int43 carry. It is the
         // first build with platform#6499: every Core transaction pays 100 duffs/byte,
         // and the rate is readable as CoreTransactionBuilder.defaultFeeRateSatPerKb.
+        // v5.2-dev includes the bindings External Send uses (platform#5860
+        // topUpIdentityFromAddresses, #5873 shieldedShieldToRecipient, #5896
+        // shieldedShieldFromIdentityToRecipient).
         // Its dash-sdk.db is Room schema 21, as int43's is.
         // Recipe: HashEngineering/dash-wallet-qa
         // recipes/platform/5.2.0-int02.yaml.
