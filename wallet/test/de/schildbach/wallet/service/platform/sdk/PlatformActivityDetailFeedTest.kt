@@ -65,6 +65,7 @@ class PlatformActivityDetailFeedTest {
     ): ShieldedBalanceService = mockk<ShieldedBalanceService>().also {
         every { it.observeShieldedActivityOrNotReady() } returns feed
         coEvery { it.counterpartyOwnership(any(), any()) } answers { ownership() }
+        coEvery { it.ownShieldedDefaultAddress(any()) } returns ByteArray(43) { 9 }
     }
 
     private fun PlatformActivityDetailState.statusRes() = (this as PlatformActivityDetailState.Shown).detail.statusRes
@@ -122,6 +123,40 @@ class PlatformActivityDetailFeedTest {
         val detail = (states.last() as PlatformActivityDetailState.Shown).detail
         assertEquals(3_000L, detail.principalDuffs)
         assertNull(detail.feeDuffs)
+    }
+
+    @Test
+    fun aSentToTheOwnDefaultShieldedAddress_hasNoSheet_aFailedAddressReadRetries() = runTest {
+        val toSelf = entry(ShieldedActivityStatus.CONFIRMED, kindTag = ShieldedActivityKindTag.SENT)
+            .copy(counterparty = ByteArray(43) { 9 })
+        val selfStates = mutableListOf<PlatformActivityDetailState>()
+        launch {
+            platformActivityDetailFeed(
+                service(MutableStateFlow(ShieldedActivitySnapshot(walletA, listOf(toSelf)))),
+                rowId
+            ).collect { selfStates += it }
+        }
+        runCurrent()
+        assertEquals(listOf<PlatformActivityDetailState>(PlatformActivityDetailState.Unavailable), selfStates)
+
+        // A failed own-address read is transient: nothing is shown (never an external
+        // send), and the read is retried.
+        val toOther = toSelf.copy(counterparty = ByteArray(43) { 4 })
+        var failRead = true
+        val svc = service(MutableStateFlow(ShieldedActivitySnapshot(walletA, listOf(toOther)))).also {
+            coEvery { it.ownShieldedDefaultAddress(walletA) } answers {
+                if (failRead) throw ShieldedStoreReadException(IllegalStateException("db closed"))
+                ByteArray(43) { 9 }
+            }
+        }
+        val states = mutableListOf<PlatformActivityDetailState>()
+        backgroundScope.launch { platformActivityDetailFeed(svc, rowId, readRetryDelayMs = 1_000L).collect { states += it } }
+        runCurrent()
+        assertTrue(states.isEmpty())
+        failRead = false
+        advanceTimeBy(1_001L)
+        runCurrent()
+        assertEquals(R.string.transaction_details_amount_sent, (states.last() as PlatformActivityDetailState.Shown).detail.titleRes)
     }
 
     @Test

@@ -494,6 +494,16 @@ interface ShieldedBalanceService {
     suspend fun noteValuesByCmx(walletIdHex: String): ShieldedNoteValues = ShieldedNoteValues.EMPTY
 
     /**
+     * The raw 43-byte default Orchard address (account 0) of [walletIdHex]: the evidence
+     * that a stored Sent (3) went to the wallet itself ([isOwnShieldedAddressSpend]).
+     * Address data: never log it. Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when the read fails or the address is unbound —
+     *   transient, never "not own".
+     */
+    suspend fun ownShieldedDefaultAddress(walletIdHex: String): ByteArray? = null
+
+    /**
      * Live [ShieldedSyncStatus] for the shielded runtime. Starts at
      * [ShieldedSyncStatus.NOT_READY] and stays there while the flag is off
      * (inert). After a successful [ensureShieldedReady] it reflects whether a

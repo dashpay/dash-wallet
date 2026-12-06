@@ -170,9 +170,8 @@ class ShieldedHistoryRowsTest {
             assertEquals("tag $tag route", resolve(e.route), row.routeLabel)
             assertEquals("tag $tag signless", e.signless, row.signless)
             // ±principal, never the fee; an internal move keeps its sign in the value. A
-            // withdrawal's principal is its recorded gross less the asset unlock's Core fee.
-            val principal = if (tag == ShieldedActivityKindTag.WITHDRAWAL) 5_000L - WITHDRAWAL_CORE_FEE_DUFFS else 5_000L
-            assertEquals("tag $tag value", e.sign * principal, row.valueSatoshis)
+            // withdrawal's principal is its recorded gross.
+            assertEquals("tag $tag value", e.sign * 5_000L, row.valueSatoshis)
         }
     }
 
@@ -516,9 +515,8 @@ class ShieldedHistoryRowsTest {
             assertEquals(label, c.icon, row.iconType)
             assertEquals(label, TxDisplayCacheEntry.BG_SENT, row.iconBgType)
             assertEquals(label, TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
-            // −principal whoever the counterparty is (a withdrawal's less the Core fee).
-            val principal = if (c.tag == ShieldedActivityKindTag.WITHDRAWAL) 5_000L - WITHDRAWAL_CORE_FEE_DUFFS else 5_000L
-            assertEquals(label, -principal, row.valueSatoshis)
+            // −principal whoever the counterparty is (a withdrawal's recorded gross).
+            assertEquals(label, -5_000L, row.valueSatoshis)
             // Own unshield / withdrawal moves are signless; a top-up and every send are signed.
             val ownMove = c.own == CounterpartyOwnership.OWN && c.tag != ShieldedActivityKindTag.IDENTITY_TOP_UP
             assertEquals(label, ownMove, row.signless)
@@ -531,7 +529,13 @@ class ShieldedHistoryRowsTest {
                 else -> R.string.external_send_balance_name_identity
             }
             assertEquals(label, expectedTo, detail.toBalanceRes)
-            if (c.title == sent) assertEquals(label, R.string.transaction_details_amount_sent, detail.titleRes)
+            // A withdrawal's sheet names its recorded gross as the amount withdrawn.
+            val expectedTitle = when {
+                c.tag == ShieldedActivityKindTag.WITHDRAWAL -> R.string.transaction_details_amount_withdrawn
+                c.title == sent -> R.string.transaction_details_amount_sent
+                else -> null
+            }
+            if (expectedTitle != null) assertEquals(label, expectedTitle, detail.titleRes)
         }
         // A pending send to someone else reads "Sent" with a "Pending" status.
         val pending = planRow(
@@ -1032,30 +1036,126 @@ class ShieldedHistoryRowsTest {
     // ── PR #1690 review (thepastaclaw) ─────────────────────────────────
 
     @Test
-    fun withdrawal_showsThePayoutTheRecipientReceives_notTheRecordedGross() {
+    fun withdrawal_showsTheRecordedGrossAsWithdrawn_andThePoolFeeOnly() {
+        // Before protocol v14 the whole gross pays out, from v14 the Core fee is carved out of
+        // it, and the entry does not say which: the gross is the amount withdrawn, no split.
         val gross = entry(ShieldedActivityKindTag.WITHDRAWAL, amountCredits = 5_000_000L, feeCredits = 1_000_000L)
-        val net = 5_000L - WITHDRAWAL_CORE_FEE_DUFFS
         for (own in listOf(CounterpartyOwnership.OWN, CounterpartyOwnership.EXTERNAL)) {
-            assertEquals("$own", -net, planRow(gross, resolve, own)!!.valueSatoshis)
+            assertEquals("$own", -5_000L, planRow(gross, resolve, own)!!.valueSatoshis)
             val detail = detailOf(gross, own)!!
-            assertEquals("$own", net, detail.principalDuffs)
-            // The fee row shows the pool fee and the Core fee: principal + fee left the pool.
-            assertEquals("$own", 1_000L + WITHDRAWAL_CORE_FEE_DUFFS, detail.feeDuffs)
+            assertEquals("$own", 5_000L, detail.principalDuffs)
+            assertEquals("$own", R.string.transaction_details_amount_withdrawn, detail.titleRes)
+            // The recorded pool fee only.
+            assertEquals("$own", 1_000L, detail.feeDuffs)
         }
-        // No recorded pool fee: no fee row, the principal is still net.
+        // The Home row titles are unchanged.
+        assertEquals(resolve(R.string.transaction_row_internal_transfer), planRow(gross, resolve)!!.title)
+        assertEquals(
+            resolve(R.string.transaction_row_status_sent),
+            planRow(gross, resolve, CounterpartyOwnership.EXTERNAL)!!.title
+        )
+        // No recorded pool fee: no fee row, the principal is still the gross.
         val noFee = detailOf(gross.copy(feeCredits = null))!!
-        assertEquals(net, noFee.principalDuffs)
+        assertEquals(5_000L, noFee.principalDuffs)
         assertNull(noFee.feeDuffs)
-        // Never below zero.
+        // A gross below the Core fee is shown as recorded.
         val tiny = entry(ShieldedActivityKindTag.WITHDRAWAL, amountCredits = 100_000L, feeCredits = null)
-        assertEquals(0L, planRow(tiny, resolve)!!.valueSatoshis)
-        assertEquals(0L, detailOf(tiny)!!.principalDuffs)
+        assertEquals(-100L, planRow(tiny, resolve)!!.valueSatoshis)
+        assertEquals(100L, detailOf(tiny)!!.principalDuffs)
         // A restored kind 7 to a Core script records what left the pool, not a gross: as recorded.
         val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
         val spend = entry(ShieldedActivityKindTag.SHIELDED_SPEND, counterparty = p2pkh, feeCredits = null)
         assertEquals(-5_000L, planRow(spend, resolve, CounterpartyOwnership.EXTERNAL)!!.valueSatoshis)
         // The payout matching still accepts the gross and the net.
-        assertEquals(setOf(5_000L, net), expectedWithdrawalPayoutsDuffs(gross.amountCredits))
+        assertEquals(
+            setOf(5_000L, 5_000L - WITHDRAWAL_CORE_FEE_DUFFS),
+            expectedWithdrawalPayoutsDuffs(gross.amountCredits)
+        )
+    }
+
+    @Test
+    fun outgoingNonSendKinds_areNeverRebuiltFromNotes_theirOutgoingNotesAreOnlyChange() {
+        // The restore deriver nets same-batch change out of a rho-linked spend: amount 0.
+        // Its linked outgoing notes are the wallet's change, never what left the wallet.
+        val changeNote = ByteArray(32) { 8 }
+        val values = ShieldedNoteValues(own = emptyMap(), outgoing = mapOf("08".repeat(32) to 900_000L))
+        val spend = ShieldedActivityKindTag.SHIELDED_SPEND
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        for (e in listOf(
+            entry(spend, amountCredits = 0L, feeCredits = null, noteCmxs = changeNote),
+            entry(spend, amountCredits = 0L, feeCredits = null, noteCmxs = changeNote, counterparty = ByteArray(43) { 3 }),
+            entry(spend, amountCredits = 0L, feeCredits = null, noteCmxs = changeNote, counterparty = byteArrayOf(0) + hash),
+            entry(spend, amountCredits = 0L, feeCredits = null, noteCmxs = changeNote, counterparty = p2pkh),
+            entry(spend, amountCredits = 0L, feeCredits = null, noteCmxs = changeNote, identityId = ByteArray(32) { 5 }),
+            entry(ShieldedActivityKindTag.UNSHIELD, amountCredits = 0L, noteCmxs = changeNote),
+            entry(ShieldedActivityKindTag.WITHDRAWAL, amountCredits = 0L, noteCmxs = changeNote),
+            entry(ShieldedActivityKindTag.IDENTITY_CREATE, amountCredits = 0L, noteCmxs = changeNote),
+            entry(ShieldedActivityKindTag.IDENTITY_TOP_UP, amountCredits = 0L, noteCmxs = changeNote)
+        )) {
+            val label = "kind ${e.kindTag}"
+            assertNull(label, reconstructedPrincipalCredits(e, true, values))
+            for (own in listOf(CounterpartyOwnership.OWN, CounterpartyOwnership.EXTERNAL)) {
+                assertEquals(
+                    label,
+                    ShieldedRowPlan.Skipped(ShieldedRowSkip.AMOUNT_UNKNOWN),
+                    planShieldedHistoryRowOrSkip(e, own, resolve, noteValues = values)
+                )
+                assertNull(label, platformActivityDetailOf(e, own, noteValues = values))
+            }
+        }
+        // A positive recorded amount is still shown as recorded.
+        val recorded = entry(spend, amountCredits = 2_000_000L, feeCredits = null, noteCmxs = changeNote)
+        assertEquals(-2_000L, planRow(recorded, resolve, CounterpartyOwnership.UNKNOWN)!!.valueSatoshis)
+        assertEquals(2_000L, detailOf(recorded, CounterpartyOwnership.UNKNOWN)!!.principalDuffs)
+        // A Sent (3) is still rebuilt from its outgoing note.
+        assertEquals(
+            900_000L,
+            reconstructedPrincipalCredits(entry(ShieldedActivityKindTag.SENT, amountCredits = 0L, noteCmxs = changeNote), true, values)
+        )
+    }
+
+    @Test
+    fun aSendToTheWalletsOwnDefaultShieldedAddress_isASelfTransferWithNoRow() {
+        val own = ByteArray(43) { 9 }
+        val other = ByteArray(43) { 4 }
+        val sent = ShieldedActivityKindTag.SENT
+        val spend = ShieldedActivityKindTag.SHIELDED_SPEND
+        // A Sent (3) and a 7 to the own default address: no row, no detail, in a snapshot too.
+        for (e in listOf(entry(sent, counterparty = own.copyOf()), entry(spend, counterparty = own.copyOf()))) {
+            val label = "kind ${e.kindTag}"
+            assertTrue(label, paysOrchardAddress(e))
+            assertTrue(label, isOwnShieldedAddressSpend(e, own))
+            assertEquals(
+                label,
+                ShieldedRowPlan.Skipped(ShieldedRowSkip.KIND_NOT_SHOWN),
+                planShieldedHistoryRowOrSkip(e, CounterpartyOwnership.UNKNOWN, resolve, ownShieldedAddress = own)
+            )
+            assertNull(label, platformActivityDetailOf(e, CounterpartyOwnership.UNKNOWN, ownShieldedAddress = own))
+            val plan = planShieldedHistoryRows(listOf(e), { CounterpartyOwnership.UNKNOWN }, resolve, ownShieldedAddress = own)
+            assertTrue(label, plan.rows.isEmpty())
+            assertEquals(label, mapOf(ShieldedRowSkip.KIND_NOT_SHOWN to 1), plan.skipped)
+        }
+        // To another address: a full send.
+        for (e in listOf(entry(sent, counterparty = other), entry(spend, counterparty = other))) {
+            val label = "kind ${e.kindTag}"
+            assertFalse(label, isOwnShieldedAddressSpend(e, own))
+            val row = (
+                planShieldedHistoryRowOrSkip(e, CounterpartyOwnership.UNKNOWN, resolve, ownShieldedAddress = own)
+                    as ShieldedRowPlan.Row
+                ).entry
+            assertEquals(label, -5_000L, row.valueSatoshis)
+            assertNotNull(label, platformActivityDetailOf(e, CounterpartyOwnership.UNKNOWN, ownShieldedAddress = own))
+        }
+        // Only sends to an Orchard address are matched: a Received with that counterparty, a 7
+        // that is not outgoing, and a null (not read) or malformed own address never match.
+        assertFalse(isOwnShieldedAddressSpend(entry(ShieldedActivityKindTag.RECEIVED, counterparty = own.copyOf()), own))
+        assertFalse(
+            isOwnShieldedAddressSpend(entry(spend, counterparty = own.copyOf(), direction = ShieldedActivityDirection.INTERNAL), own)
+        )
+        assertFalse(isOwnShieldedAddressSpend(entry(sent, counterparty = own.copyOf()), null))
+        assertFalse(isOwnShieldedAddressSpend(entry(sent, counterparty = ByteArray(0)), ByteArray(0)))
+        assertFalse(paysOrchardAddress(entry(ShieldedActivityKindTag.RECEIVED)))
+        assertFalse(paysOrchardAddress(entry(spend, counterparty = byteArrayOf(0) + hash)))
     }
 
     @Test

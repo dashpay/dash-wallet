@@ -84,12 +84,22 @@ import org.bitcoinj.script.ScriptPattern
 // self-pay: maybe a shield to self, maybe change) has no principal and stays
 // skipped.
 //
+// Sends to the wallet's own default Orchard address ([isOwnShieldedAddressSpend]):
+// before the transfer guard, the app could pay its own default address, which the
+// SDK recorded as a Sent (3) to someone else although the note came back. Such a
+// Sent — and a 7 to that address — is a self-transfer: no row.
+//
 // Amounts (dashwallet-ios parity): a row's value is the entry's PRINCIPAL,
 // never principal + fee — signed −/+ by direction, and flagged `signless` for
 // a move between the wallet's own balances (shown without a sign; the stored
 // sign stays for every consumer of `valueSatoshis`). An outgoing entry with no
 // recorded fee is shown; one with no principal at all takes the value of its
-// linked notes or gets no row ([reconstructedPrincipalCredits]).
+// linked notes or gets no row ([reconstructedPrincipalCredits]) — only a Sent (3)
+// is rebuilt from notes when outgoing: every other outgoing kind pays something
+// that is not a note, so its linked outgoing notes are only the wallet's change.
+// A Withdrawal (5) shows the recorded gross as the amount withdrawn: whether the
+// asset unlock's Core fee came out of it depends on the protocol version that
+// paid it, which the entry does not record.
 //
 // Unknown dates: entries whose SDK time is 0 (every scan-derived one) carry
 // [unknownDateSortTime] — a negative sentinel ordered by chain position — so
@@ -186,9 +196,10 @@ private fun isWithinCoreReceiptWindow(receiptMs: Long, activityMs: Long): Boolea
 }
 
 /**
- * The payout amounts (duffs) an own withdrawal of [principalCredits] can have: the principal
- * itself, or the principal less the asset unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]),
- * which Platform carves out of the withdrawn amount. Empty when the principal is unknown (0).
+ * The payout amounts (duffs) an own withdrawal of [principalCredits] (the recorded gross) can
+ * have: the gross itself (before protocol v14), or the gross less the asset unlock's Core fee
+ * ([WITHDRAWAL_CORE_FEE_DUFFS]), which Platform carves out of it from v14. Empty when the
+ * principal is unknown (0).
  */
 internal fun expectedWithdrawalPayoutsDuffs(principalCredits: Long): Set<Long> {
     if (principalCredits <= 0) return emptySet()
@@ -374,7 +385,9 @@ internal enum class ShieldedSpendTarget {
     /**
      * Outgoing, but no counterparty and no identity: the restore deriver's rho-linked
      * spend (an unshield, withdrawal or identity funding it could not tell apart) — an
-     * unresolved "Shielded Spend" whose recorded amount includes the fee.
+     * unresolved "Shielded Spend" whose recorded amount includes the fee. The deriver
+     * nets out change found in the same fetch batch, so that amount can be 0: then no
+     * row (its outgoing notes are only that change, never what left the wallet).
      */
     UNRESOLVED,
 
@@ -405,6 +418,28 @@ internal fun shieldedSpendTargetOf(entry: ShieldedActivityEntry): ShieldedSpendT
         else -> ShieldedSpendTarget.UNRESOLVED
     }
 }
+
+/**
+ * Whether [entry] pays an Orchard address that may be the wallet's own default one: a
+ * Sent (3), or a ShieldedSpend (7) to a shielded address. Only then is the wallet's
+ * default address read ([isOwnShieldedAddressSpend]). Pure.
+ */
+internal fun paysOrchardAddress(entry: ShieldedActivityEntry): Boolean =
+    entry.kindTag == ShieldedActivityKindTag.SENT ||
+        shieldedSpendTargetOf(entry) == ShieldedSpendTarget.SHIELDED_ADDRESS
+
+/**
+ * Whether [entry] ([paysOrchardAddress]) went to [ownShieldedAddress], the wallet's raw
+ * 43-byte default Orchard address: a self-transfer the SDK recorded as a send to someone
+ * else (the app could once pay its own default address; the note came back). Such an
+ * entry has no row. Null [ownShieldedAddress] matches nothing — callers read it, failing
+ * closed, whenever a snapshot holds an entry [paysOrchardAddress]. Pure.
+ */
+internal fun isOwnShieldedAddressSpend(entry: ShieldedActivityEntry, ownShieldedAddress: ByteArray?): Boolean =
+    ownShieldedAddress != null &&
+        ownShieldedAddress.size == ORCHARD_ADDRESS_BYTES &&
+        paysOrchardAddress(entry) &&
+        entry.counterparty.contentEquals(ownShieldedAddress)
 
 /** Which destination address a kind names in the detail sheet ([PlatformActivityDetail]). */
 private enum class DestinationRole {
@@ -486,10 +521,18 @@ private val SENT_TO_IDENTITY = SENT_TO_OTHER.copy(destination = DestinationRole.
  * (the registration look when the identity is provably OWN — a create and a
  * top-up cannot be told apart — otherwise a send) or, to an Orchard address or
  * to no recorded target, an unresolved "Shielded Spend"; a self-transfer has no
- * row (it may be change of an own spend: no principal).
+ * row (it may be change of an own spend: no principal), and neither has a Sent (3)
+ * or 7 to the wallet's own default Orchard address [ownShieldedAddress]
+ * ([isOwnShieldedAddressSpend]).
  */
-private fun kindSpec(entry: ShieldedActivityEntry, ownership: CounterpartyOwnership): ShieldedKindSpec? =
-    if (entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND) {
+private fun kindSpec(
+    entry: ShieldedActivityEntry,
+    ownership: CounterpartyOwnership,
+    ownShieldedAddress: ByteArray?
+): ShieldedKindSpec? =
+    if (isOwnShieldedAddressSpend(entry, ownShieldedAddress)) {
+        null
+    } else if (entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND) {
         when (shieldedSpendTargetOf(entry)) {
             ShieldedSpendTarget.PLATFORM_ADDRESS -> kindSpec(ShieldedActivityKindTag.UNSHIELD, ownership)
             ShieldedSpendTarget.CORE_SCRIPT -> kindSpec(ShieldedActivityKindTag.WITHDRAWAL, ownership)
@@ -525,7 +568,7 @@ private fun kindSpec(kindTag: Int, ownership: CounterpartyOwnership): ShieldedKi
     ShieldedActivityKindTag.IDENTITY_TOP_UP -> if (ownership.isOwn()) topUpOwn else SENT_TO_IDENTITY
     ShieldedActivityKindTag.WITHDRAWAL -> when (ownership) {
         CounterpartyOwnership.OWN -> withdrawalToOwnCore
-        CounterpartyOwnership.EXTERNAL -> SENT_TO_OTHER
+        CounterpartyOwnership.EXTERNAL -> WITHDRAWAL_TO_OTHER
         CounterpartyOwnership.OWN_PAID_ON_CORE, CounterpartyOwnership.UNKNOWN -> null
     }
     else -> fixedKindSpec(kindTag)
@@ -535,11 +578,20 @@ private fun CounterpartyOwnership.isOwn() =
     this == CounterpartyOwnership.OWN || this == CounterpartyOwnership.OWN_PAID_ON_CORE
 
 /**
+ * A withdrawal to someone else's Core address: "Sent", but its sheet names the
+ * recorded gross as the amount WITHDRAWN — the recipient got that or that less the
+ * asset unlock's Core fee, depending on the protocol version that paid it, which
+ * the entry does not record.
+ */
+private val WITHDRAWAL_TO_OTHER = SENT_TO_OTHER.copy(detailTitleRes = R.string.transaction_details_amount_withdrawn)
+
+/**
  * An own withdrawal still in Platform's queue (the payout has no L1 row yet):
- * an internal transfer, "Pending" until the payout lands.
+ * an internal transfer, "Pending" until the payout lands. Its sheet names the
+ * recorded gross as the amount withdrawn (see [WITHDRAWAL_TO_OTHER]).
  */
 private val withdrawalToOwnCore = ShieldedKindSpec(
-    R.string.transaction_row_internal_transfer, R.string.transaction_row_internal_transfer,
+    R.string.transaction_row_internal_transfer, R.string.transaction_details_amount_withdrawn,
     TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT, outgoing = true, signless = true,
     routeRes = R.string.transaction_route_shielded_to_transparent,
     fromBalanceRes = R.string.external_send_balance_name_shielded,
@@ -569,7 +621,8 @@ private val topUpOwn = ShieldedKindSpec(
 /**
  * A restored spend whose operation type is unknown: to an Orchard address, or with
  * no recorded target. Its amount is as recorded (a rho-linked one's includes the
- * fee, which is not split out: no fee is recorded for it).
+ * fee, which is not split out: no fee is recorded for it); with none recorded it
+ * has no row — never rebuilt from notes ([reconstructedPrincipalCredits]).
  */
 private val unresolvedShieldedSpend = ShieldedKindSpec(
     R.string.transaction_row_shielded_spend, R.string.transaction_row_shielded_spend,
@@ -614,12 +667,16 @@ private fun fixedKindSpec(kindTag: Int): ShieldedKindSpec? = when (kindTag) {
 
 /** Why [planShieldedHistoryRowOrSkip] produced no row (value-free, loggable). */
 enum class ShieldedRowSkip {
-    /** De-dup (Core tx row), no honest amount, or unknown kind — by design. */
+    /**
+     * De-dup (Core tx row), no honest amount, a self-transfer (including a send to the
+     * wallet's own default Orchard address, [isOwnShieldedAddressSpend]) or unknown
+     * kind — by design.
+     */
     KIND_NOT_SHOWN,
 
     /**
      * An outgoing kind with no principal: the SDK recorded none and no known note
-     * value rebuilds it ([reconstructedPrincipalCredits]).
+     * value rebuilds it ([reconstructedPrincipalCredits]; only a Sent (3) is rebuilt).
      */
     AMOUNT_UNKNOWN,
 
@@ -643,9 +700,13 @@ sealed class ShieldedRowPlan {
 /**
  * The principal of [entry] in credits: the SDK's recorded amount when positive,
  * otherwise rebuilt from the notes its [ShieldedActivityEntry.noteCmxs] link —
- * the OVK-recovered outgoing notes for an [outgoing] kind (what left the wallet;
- * its own notes there are change, never the principal), the wallet's own notes
- * otherwise. Null when nothing rebuilds a positive value (or the sum overflows).
+ * the wallet's own notes for an incoming kind, and for an [outgoing] one only a
+ * Sent (3), from the OVK-recovered outgoing notes (the note it paid; its own notes
+ * there are change). Every other outgoing kind — an unshield, a withdrawal, an
+ * identity funding, a ShieldedSpend (7) whatever its target — pays something that
+ * is not a note (or, for a 7 to an Orchard address, a note its recovered change
+ * cannot be told apart from), so its outgoing notes are never what left the wallet:
+ * null. Null too when nothing rebuilds a positive value (or the sum overflows).
  * Pure.
  */
 internal fun reconstructedPrincipalCredits(
@@ -654,6 +715,7 @@ internal fun reconstructedPrincipalCredits(
     noteValues: ShieldedNoteValues
 ): Long? {
     if (entry.amountCredits > 0) return entry.amountCredits
+    if (outgoing && entry.kindTag != ShieldedActivityKindTag.SENT) return null
     val values = if (outgoing) noteValues.outgoing else noteValues.own
     val cmxs = entry.noteCmxs
     if (values.isEmpty() || cmxs.isEmpty() || cmxs.size % NOTE_CMX_BYTES != 0) return null
@@ -674,31 +736,17 @@ internal fun reconstructedPrincipalCredits(
  * The principal of [entry] in duffs (floored from credits), or null when an
  * [outgoing] kind has none ([ShieldedRowSkip.AMOUNT_UNKNOWN]). Principal only:
  * a fee is never added (dashwallet-ios parity) — it is shown, when known, in
- * the detail sheet. A Withdrawal (5) records the GROSS it withdrew, out of which
- * Platform carves the asset unlock's Core fee ([withdrawalCoreFeeDuffs]): its
- * principal is what the recipient receives, the gross less that fee. An incoming
+ * the detail sheet. A Withdrawal (5) shows the GROSS it recorded, as the amount
+ * withdrawn: from protocol v14 Platform carves the asset unlock's Core fee out of
+ * it, before v14 the whole gross pays out, and the entry does not say which
+ * version paid it — so no recipient amount or fee split is invented. An incoming
  * kind with no rebuildable amount keeps its recorded 0.
  */
 private fun principalDuffsOrNull(entry: ShieldedActivityEntry, outgoing: Boolean, noteValues: ShieldedNoteValues): Long? {
     val credits = reconstructedPrincipalCredits(entry, outgoing, noteValues)
         ?: return if (outgoing) null else 0L
-    val duffs = creditsToDash(credits).duffs
-    return duffs - withdrawalCoreFeeDuffs(entry, duffs)
+    return creditsToDash(credits).duffs
 }
-
-/**
- * The asset unlock's Core fee carved out of a Withdrawal (5)'s recorded gross of
- * [grossDuffs]: [WITHDRAWAL_CORE_FEE_DUFFS] (protocol v14+, see
- * [ExternalSendServiceImpl]'s send, which withdraws the confirmed amount plus it),
- * never more than the gross; 0 for every other kind and for a withdrawal whose
- * amount was not recorded (a value rebuilt from notes is not that gross). Pure.
- */
-private fun withdrawalCoreFeeDuffs(entry: ShieldedActivityEntry, grossDuffs: Long): Long =
-    if (entry.kindTag == ShieldedActivityKindTag.WITHDRAWAL && entry.amountCredits > 0) {
-        WITHDRAWAL_CORE_FEE_DUFFS.coerceAtMost(grossDuffs.coerceAtLeast(0))
-    } else {
-        0L
-    }
 
 /**
  * The row's trailing status: "Pending" / "Failed" / "Unknown" from the SDK's
@@ -791,7 +839,9 @@ fun counterpartyDisplayAddress(entry: ShieldedActivityEntry, params: NetworkPara
  * [routeLabelOf] ([destinationAddress] = [counterpartyDisplayAddress], null
  * when unknown). An entry whose time is unknown gets the
  * [unknownDateSortTime] sentinel, ordered by [minNotePosition]
- * ([minNotePositionOf]; null when no own note is linked).
+ * ([minNotePositionOf]; null when no own note is linked). A send to
+ * [ownShieldedAddress] (the wallet's raw default Orchard address, read whenever the
+ * entry [paysOrchardAddress]) is a self-transfer: no row ([isOwnShieldedAddressSpend]).
  */
 internal fun planShieldedHistoryRowOrSkip(
     entry: ShieldedActivityEntry,
@@ -799,9 +849,10 @@ internal fun planShieldedHistoryRowOrSkip(
     resolveString: (Int) -> String,
     minNotePosition: Long? = null,
     destinationAddress: String? = null,
-    noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY
+    noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY,
+    ownShieldedAddress: ByteArray? = null
 ): ShieldedRowPlan {
-    val spec = kindSpec(entry, ownership)
+    val spec = kindSpec(entry, ownership, ownShieldedAddress)
         ?: return ShieldedRowPlan.Skipped(
             if (isWithdrawalLike(entry) && ownership == CounterpartyOwnership.UNKNOWN) {
                 ShieldedRowSkip.OWNERSHIP_UNKNOWN
@@ -854,7 +905,9 @@ internal data class ShieldedHistoryPlan(
  * [ownShieldReceivedDuplicates] found; [minNotePosition] each entry's chain
  * position ([minNotePositionOf]); [destinationAddress] each entry's
  * [counterpartyDisplayAddress]; [noteValues] the note evidence for entries with
- * no recorded principal. Duplicate keys keep the first entry.
+ * no recorded principal; [ownShieldedAddress] the wallet's raw default Orchard
+ * address ([isOwnShieldedAddressSpend]; the caller reads it whenever an entry
+ * [paysOrchardAddress]). Duplicate keys keep the first entry.
  */
 internal fun planShieldedHistoryRows(
     entries: List<ShieldedActivityEntry>,
@@ -863,7 +916,8 @@ internal fun planShieldedHistoryRows(
     ownShieldDuplicates: Set<String> = emptySet(),
     minNotePosition: (ShieldedActivityEntry) -> Long? = { null },
     destinationAddress: (ShieldedActivityEntry) -> String? = { null },
-    noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY
+    noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY,
+    ownShieldedAddress: ByteArray? = null
 ): ShieldedHistoryPlan {
     val rows = LinkedHashMap<String, TxDisplayCacheEntry>()
     val skipped = HashMap<ShieldedRowSkip, Int>()
@@ -873,7 +927,13 @@ internal fun planShieldedHistoryRows(
             continue
         }
         val plan = planShieldedHistoryRowOrSkip(
-            entry, ownership(entry), resolveString, minNotePosition(entry), destinationAddress(entry), noteValues
+            entry,
+            ownership(entry),
+            resolveString,
+            minNotePosition(entry),
+            destinationAddress(entry),
+            noteValues,
+            ownShieldedAddress
         )
         when (plan) {
             is ShieldedRowPlan.Row -> rows.putIfAbsent(plan.entry.rowId, plan.entry)
@@ -891,11 +951,12 @@ internal fun planShieldedHistoryRows(
  * `ShieldedActivityDetailsView` parity). Amounts are duffs floored from credits.
  *
  * @param principalDuffs |principal| (fees excluded) — the Home row's amount. A
- *   withdrawal's is what the recipient receives (its gross less the Core fee).
+ *   withdrawal's is the recorded gross, titled as the amount withdrawn.
  * @param outgoing true when the entry lowered the shielded balance ("−" sign).
  * @param signless an internal move: the amount is shown without a sign.
  * @param feeDuffs the fee, or null when the SDK recorded none (no fee row; the
- *   sheet also hides a zero fee). A withdrawal's includes the asset unlock's Core fee.
+ *   sheet also hides a zero fee). The recorded pool fee only: a withdrawal's asset
+ *   unlock Core fee, when its protocol version took one, is inside its gross.
  * @param timestampMs the record time, or `<= 0` when unknown (shown as such).
  * @param statusRes "Pending" / "Failed" / "Unknown" / "Confirmed".
  * @param routeRes the kind's route ("Platform → Shielded", …), or null when the
@@ -946,28 +1007,26 @@ fun platformActivityTypeText(detail: PlatformActivityDetail, resolveString: (Int
 
 /**
  * Map an entry to its detail-sheet model, or null for every entry that has no
- * Home row (the same rules, [ownership], [destinationAddress] and
- * [noteValues] as [planShieldedHistoryRowOrSkip]) — a sheet is never built from
- * data the row would not show.
+ * Home row (the same rules, [ownership], [destinationAddress], [noteValues] and
+ * [ownShieldedAddress] as [planShieldedHistoryRowOrSkip]) — a sheet is never built
+ * from data the row would not show.
  */
 fun platformActivityDetailOf(
     entry: ShieldedActivityEntry,
     ownership: CounterpartyOwnership,
     destinationAddress: String? = null,
-    noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY
+    noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY,
+    ownShieldedAddress: ByteArray? = null
 ): PlatformActivityDetail? {
-    val spec = kindSpec(entry, ownership) ?: return null
+    val spec = kindSpec(entry, ownership, ownShieldedAddress) ?: return null
     val principal = principalDuffsOrNull(entry, spec.outgoing, noteValues) ?: return null
-    // A withdrawal's Core fee is a network fee too: the fee row shows both, so principal
-    // + fee is what left the pool. Only alongside a recorded pool fee (no partial fee).
-    val coreFee = withdrawalCoreFeeDuffs(entry, creditsToDash(entry.amountCredits.coerceAtLeast(0)).duffs)
     return PlatformActivityDetail(
         titleRes = spec.detailTitleRes,
         iconType = spec.iconType,
         principalDuffs = principal,
         outgoing = spec.outgoing,
         signless = spec.signless,
-        feeDuffs = entry.feeCredits?.let { creditsToDash(it).duffs }?.takeIf { it > 0 }?.let { it + coreFee },
+        feeDuffs = entry.feeCredits?.let { creditsToDash(it).duffs }?.takeIf { it > 0 },
         timestampMs = entry.timestampMs,
         statusRes = rowStatusRes(entry, spec) ?: R.string.transaction_details_status_confirmed,
         memo = entry.memo,

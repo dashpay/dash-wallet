@@ -77,6 +77,10 @@ class ShieldedHistoryRowSyncTest {
     @Volatile
     private var noteValues: () -> ShieldedNoteValues = { ShieldedNoteValues.EMPTY }
 
+    /** The wallet's raw default Orchard address ([ShieldedBalanceService.ownShieldedDefaultAddress]); may throw. */
+    @Volatile
+    private var ownAddress: () -> ByteArray? = { ByteArray(43) { 9 } }
+
     /** The current rate of the selected currency ([ShieldedHistoryRowSync.readCurrentRate]); may throw. */
     @Volatile
     private var currentRate: () -> TxStoredRate? = { null }
@@ -107,6 +111,7 @@ class ShieldedHistoryRowSyncTest {
         coEvery { service.ownShieldLockNoteCredits(any()) } answers { lockCredits() }
         coEvery { service.notePositionsByCmx(any()) } answers { positions() }
         coEvery { service.noteValuesByCmx(any()) } answers { noteValues() }
+        coEvery { service.ownShieldedDefaultAddress(any()) } answers { ownAddress() }
         return ShieldedHistoryRowSync(
             service, dao, bus, { "res:$it" }, scope, Dispatchers.IO, retryDelayMs = 10L, replanDebounceMs = 10L,
             readCurrentRate = { currentRate() },
@@ -243,6 +248,30 @@ class ShieldedHistoryRowSyncTest {
         noteValues = { ShieldedNoteValues(own = emptyMap(), outgoing = mapOf("07".repeat(32) to 1_500_000L)) }
         sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(keep), restored)))
         assertEquals(-1_500L, dao.getEntriesByIds(listOf("shielded:0:${"09".repeat(32)}")).single().valueSatoshis)
+    }
+
+    @Test
+    fun aSentToTheOwnDefaultShieldedAddress_hasNoRow_aFailedAddressReadKeepsTheRows() = runBlocking {
+        val sync = sync()
+        val keep = "01".repeat(32)
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(entry(keep))))
+        val toSelf = entry("03".repeat(32), kindTag = ShieldedActivityKindTag.SENT).copy(counterparty = ByteArray(43) { 9 })
+        val toOther = entry("04".repeat(32), kindTag = ShieldedActivityKindTag.SENT).copy(counterparty = ByteArray(43) { 4 })
+        val snapshot = ShieldedActivitySnapshot(walletA, listOf(entry(keep), toSelf, toOther))
+
+        // The own-address read fails (or the address is unbound): nothing of the pass is
+        // written, so a send to self never renders as external.
+        ownAddress = { throw ShieldedStoreReadException(IllegalStateException("db closed")) }
+        try {
+            sync.applySnapshot(snapshot)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+        assertEquals(setOf("shielded:0:$keep"), ids())
+
+        ownAddress = { ByteArray(43) { 9 } }
+        sync.applySnapshot(snapshot)
+        assertEquals(setOf("shielded:0:$keep", "shielded:0:${"04".repeat(32)}"), ids())
     }
 
     @Test
@@ -459,8 +488,8 @@ class ShieldedHistoryRowSyncTest {
         val row = dao.getAll().single()
         assertEquals("shielded:0:$w", row.rowId)
         assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_sent}", row.title)
-        // A withdrawal shows the payout: its recorded gross less the asset unlock's Core fee.
-        assertEquals(-(2_796_148L - WITHDRAWAL_CORE_FEE_DUFFS), row.valueSatoshis)
+        // A withdrawal shows its recorded gross (the amount withdrawn).
+        assertEquals(-2_796_148L, row.valueSatoshis)
         coVerify { service.counterpartyOwnership(walletA, any()) }
     }
 
@@ -488,8 +517,8 @@ class ShieldedHistoryRowSyncTest {
         assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_pending}", row.statusText)
         assertTrue(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
-        // A withdrawal shows the payout: its recorded gross less the asset unlock's Core fee.
-        assertEquals(-(2_796_148L - WITHDRAWAL_CORE_FEE_DUFFS), row.valueSatoshis)
+        // A withdrawal shows its recorded gross (the amount withdrawn).
+        assertEquals(-2_796_148L, row.valueSatoshis)
 
         // The payout lands on Core (txo held) and the L1 writer inserts its row and
         // signals the bus — no shielded_activities change at all.

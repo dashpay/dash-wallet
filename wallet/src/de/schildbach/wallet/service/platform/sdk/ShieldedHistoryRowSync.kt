@@ -257,7 +257,7 @@ class ShieldedHistoryRowSync internal constructor(
      * Returns true when the rows were written (false when nothing changed).
      * The status of each row ("Pending" / "Failed" / …) comes from its entry, so a
      * status change re-plans through the activity emission it causes.
-     * A failed ownership, lock or note read ([ShieldedStoreReadException]; the
+     * A failed ownership, lock, note or own-address read ([ShieldedStoreReadException]; the
      * own-shield evidence includes the OVK-recovered outgoing notes) or a failed write
      * THROWS before anything is written (the replace is one transaction), so
      * the existing rows stay and [collectLoop] retries the pass.
@@ -298,6 +298,13 @@ class ShieldedHistoryRowSync internal constructor(
         } else {
             ShieldedNoteValues.EMPTY
         }
+        // The wallet's own default Orchard address, when an entry pays an Orchard address:
+        // a stored send to it is a self-transfer with no row (isOwnShieldedAddressSpend).
+        val ownShieldedAddress = if (snapshot.entries.any(::paysOrchardAddress)) {
+            shieldedBalanceService.ownShieldedDefaultAddress(snapshot.walletIdHex)
+        } else {
+            null
+        }
         val ownShieldDuplicates =
             ownShieldReceivedDuplicates(snapshot.entries, ownShieldNoteCredits, noteValues.outgoing.keys)
         val plan = planShieldedHistoryRows(
@@ -307,7 +314,8 @@ class ShieldedHistoryRowSync internal constructor(
             ownShieldDuplicates,
             { entry -> if (entry.timestampMs <= 0) minNotePositionOf(entry, positionsByCmx) else null },
             { entry -> counterpartyDisplayAddress(entry, networkParameters) },
-            noteValues
+            noteValues,
+            ownShieldedAddress
         )
         if (plan.skipped.isNotEmpty()) {
             // Counts only — never ids, amounts or memos.

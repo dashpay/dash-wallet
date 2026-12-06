@@ -66,7 +66,8 @@ internal const val PLATFORM_ACTIVITY_REFRESH_DEBOUNCE_MS = 2_000L
  * The live detail of the shielded-activity row [rowId]: follows the ACTIVE
  * wallet's activity feed so a pending entry flips to confirmed (or failed) in
  * place and a removed entry closes the sheet, re-resolving the counterparty
- * ownership (and, for an entry with no recorded amount, the note values) on
+ * ownership (and, for an entry with no recorded amount, the note values; for one
+ * paying an Orchard address, the wallet's own default address) on
  * every emission AND on every L1 display write ([refreshSignals], the
  * [de.schildbach.wallet.service.DisplayCacheRefreshBus] ticks
  * [ShieldedHistoryRowSync] re-plans on, debounced by [refreshDebounceMs]): an
@@ -142,11 +143,13 @@ private suspend fun detailStateFor(
     val entry = snapshot.entries.firstOrNull { it.accountIndex == key.accountIndex && it.id == key.entryIdHex }
         ?: return PlatformActivityDetailState.Unavailable
     val noteValues = if (entry.amountCredits <= 0) service.noteValuesByCmx(walletIdHex) else ShieldedNoteValues.EMPTY
+    val ownShieldedAddress = if (paysOrchardAddress(entry)) service.ownShieldedDefaultAddress(walletIdHex) else null
     val detail = platformActivityDetailOf(
         entry,
         service.counterpartyOwnership(walletIdHex, entry),
         counterpartyDisplayAddress(entry, params),
-        noteValues
+        noteValues,
+        ownShieldedAddress
     ) ?: return PlatformActivityDetailState.Unavailable
     return PlatformActivityDetailState.Shown(detail)
 }

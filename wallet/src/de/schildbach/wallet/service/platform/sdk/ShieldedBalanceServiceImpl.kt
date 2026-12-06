@@ -3334,6 +3334,18 @@ class ShieldedBalanceServiceImpl internal constructor(
         }
     }
 
+    override suspend fun ownShieldedDefaultAddress(walletIdHex: String): ByteArray? {
+        val walletId = walletIdFromHex(walletIdHex) ?: return null
+        val raw = try {
+            withContext(Dispatchers.IO) { source.shieldedDefaultAddress(walletId) }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw ShieldedStoreReadException(t)
+        }
+        // A ready wallet has a bound address: unbound is not an answer either.
+        return raw ?: throw ShieldedStoreReadException(IllegalStateException("shielded address unbound"))
+    }
+
     override suspend fun shieldedReceiveAddress(): String? {
         if (!ensureShieldedReady()) return null
         val walletId = readyWalletIdHex.value?.let(::walletIdFromHex) ?: return null
