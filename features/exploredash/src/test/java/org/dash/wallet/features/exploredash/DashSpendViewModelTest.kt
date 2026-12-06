@@ -21,13 +21,16 @@ import androidx.arch.core.executor.testing.InstantTaskExecutorRule
 import androidx.lifecycle.SavedStateHandle
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.common.data.entity.BlockchainState
 import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.money.FiatValue
 import org.dash.wallet.common.services.BlockchainStateProvider
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.services.NetworkStateInt
@@ -116,7 +119,11 @@ class DashSpendViewModelTest {
     private fun viewModel(
         piggyCardsRepository: DashSpendRepository,
         ctxRepository: DashSpendRepository = mock(),
-        providers: List<GiftCardProvider> = listOf(cachedCtxRow, cachedPiggyCardsRow)
+        providers: List<GiftCardProvider> = listOf(cachedCtxRow, cachedPiggyCardsRow),
+        balance: Dash = Dash.ZERO,
+        sendPaymentService: SendPaymentService = mock(),
+        blockchainState: Flow<BlockchainState?> = emptyFlow(),
+        usdRate: org.dash.wallet.common.data.entity.ExchangeRate? = null
     ): DashSpendViewModel {
         val providerDao = mock<GiftCardProviderDao> {
             onBlocking {
@@ -124,16 +131,24 @@ class DashSpendViewModelTest {
             } doReturn cachedPiggyCardsRow
             onBlocking { getProvidersByMerchantId(eq(merchantId)) } doReturn providers
         }
+        // Mockito answers null for an unstubbed Flow; a test that does not follow the engine's
+        // readiness gets one that never moves.
+        @Suppress("SENSELESS_COMPARISON")
+        if (sendPaymentService.observeMaxSendableReadable() == null) {
+            whenever(sendPaymentService.observeMaxSendableReadable()).thenReturn(emptyFlow())
+        }
         val repositoryFactory = mock<DashSpendRepositoryFactory> {
             on { create(eq(GiftCardProviderType.CTX)) } doReturn ctxRepository
             on { create(eq(GiftCardProviderType.PiggyCards)) } doReturn piggyCardsRepository
         }
 
         return DashSpendViewModel(
-            mock<WalletDataProvider> { on { observeTotalBalance() } doReturn flowOf(Dash.ZERO) },
-            mock<ExchangeRatesProvider> { on { observeExchangeRate(any()) } doReturn emptyFlow() },
+            mock<WalletDataProvider> { on { observeTotalBalance() } doReturn flowOf(balance) },
+            mock<ExchangeRatesProvider> {
+                on { observeExchangeRate(any()) } doReturn (usdRate?.let { flowOf(it) } ?: emptyFlow())
+            },
             mock<Configuration>(),
-            mock<SendPaymentService>(),
+            sendPaymentService,
             repositoryFactory,
             mock<TransactionMetadataProvider>(),
             mock<GiftCardDao>(),
@@ -144,7 +159,7 @@ class DashSpendViewModelTest {
             mock<MerchantDao>(),
             mock<CTXSpendConfig>(),
             mock<BlockchainStateProvider> {
-                on { observeState() } doReturn emptyFlow()
+                on { observeState() } doReturn blockchainState
                 on { observeFirstSyncDone() } doReturn emptyFlow()
             },
             // nothing outstanding: these tests are about merchant details, and the view model
@@ -153,6 +168,242 @@ class DashSpendViewModelTest {
                 on { observeUnresolvedGiftCardPurchase() } doReturn flowOf(false)
             }
         )
+    }
+
+    @Test
+    fun theCeiling_isTheEnginesMax_whenItIsKnown() {
+        // 1 DASH, of which the payment engine can pay at most 0.9: the rest is the fee and
+        // coins a payment cannot spend. A card is compared with the 0.9, not the 1.
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn Dash.valueOf(90_000_000L)
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(mock(), balance = Dash.valueOf(100_000_000L), sendPaymentService = service)
+
+        // One snapshot: the reserve and the balance it was read against.
+        assertEquals(
+            DashSpendViewModel.PurchaseFunds(
+                Dash.valueOf(100_000_000L),
+                Dash.valueOf(10_000_000L),
+                readAgainstMax = true
+            ),
+            viewModel.purchaseFunds.value
+        )
+        assertEquals(Dash.valueOf(90_000_000L), viewModel.purchaseFunds.value.ceiling)
+    }
+
+    @Test
+    fun theCart_isCheckedAgainstTheCeilingReadAtConfirmation() = runBlocking {
+        // 1 DASH at $100, of which the engine can pay 0.5: a $40 cart fits, a $60 one does not,
+        // whatever the amount screen showed before the Max fell.
+        var max = Dash.valueOf(100_000_000L)
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doAnswer { max }
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(
+            mock(),
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.setGiftCardMerchant(merchant())
+        max = Dash.valueOf(50_000_000L)
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "40"), 1)
+        assertEquals(DashSpendViewModel.CartCheck.FITS, viewModel.checkCartAgainstCeiling())
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "60"), 1)
+        assertEquals(DashSpendViewModel.CartCheck.TOO_BIG, viewModel.checkCartAgainstCeiling())
+    }
+
+    @Test
+    fun theCart_isPricedAtEachDenominationsOwnDiscount() = runBlocking {
+        // $50 payable; the $54 card is 2% off ($52.92) though another card is 10% off. Priced at
+        // the merchant's best discount ($48.60) it would pass; at its own it does not.
+        val piggyCards = mock<DashSpendRepository> {
+            on { getGiftCardDiscount(any(), eq(54.0)) } doReturn 0.02
+        }
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn Dash.valueOf(50_000_000L)
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(
+            piggyCards,
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.selectedProvider = GiftCardProviderType.PiggyCards
+        viewModel.setGiftCardMerchant(merchant().apply { savingsPercentage = 1000 })
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "54"), 1)
+        assertEquals(DashSpendViewModel.CartCheck.TOO_BIG, viewModel.checkCartAgainstCeiling())
+    }
+
+    @Test
+    fun theCart_isPricedInDecimal_asTheConfirmationShowsIt() = runBlocking {
+        // A $100 card at 2.47% off is $97.53. In doubles 1 - 0.0247 is 0.9753000000000001, which
+        // rounded up is $97.54: a ceiling of exactly $97.53 must still take the card.
+        val piggyCards = mock<DashSpendRepository> {
+            on { getGiftCardDiscount(any(), eq(100.0)) } doReturn 0.0247
+        }
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn Dash.valueOf(97_530_000L)
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(
+            piggyCards,
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.selectedProvider = GiftCardProviderType.PiggyCards
+        viewModel.setGiftCardMerchant(merchant())
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "100"), 1)
+        assertEquals(DashSpendViewModel.CartCheck.FITS, viewModel.checkCartAgainstCeiling())
+    }
+
+    @Test
+    fun theCart_isNotChecked_whenTheEngineBuildsThePayment_andItsMaxIsUnknown() = runBlocking {
+        // During a DashPay rewind the shown total is held and the Max cannot be read: the held
+        // total less the fee reserve is not what the engine can spend, so no order is placed.
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn null
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+            onBlocking { paysWithinMaxSendable() } doReturn true
+        }
+        val viewModel = viewModel(
+            mock(),
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.setGiftCardMerchant(merchant())
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "10"), 1)
+        assertEquals(DashSpendViewModel.CartCheck.UNKNOWN, viewModel.checkCartAgainstCeiling())
+    }
+
+    @Test
+    fun theCart_isCheckedAgainstTheFeeReserve_beforeTheEngineBuildsThePayment() = runBlocking {
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn null
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+            onBlocking { paysWithinMaxSendable() } doReturn false
+        }
+        val viewModel = viewModel(
+            mock(),
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.setGiftCardMerchant(merchant())
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "10"), 1)
+        assertEquals(DashSpendViewModel.CartCheck.FITS, viewModel.checkCartAgainstCeiling())
+    }
+
+    @Test
+    fun theCart_isNotChecked_againstTheLastSnapshot_whenTheReadAtConfirmationFails() = runBlocking {
+        var fail = false
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doAnswer {
+                if (fail) throw IllegalStateException("engine unavailable") else Dash.valueOf(100_000_000L)
+            }
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(
+            mock(),
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.setGiftCardMerchant(merchant())
+        fail = true
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "10"), 1)
+        assertEquals(DashSpendViewModel.CartCheck.UNKNOWN, viewModel.checkCartAgainstCeiling())
+    }
+
+    @Test
+    fun aRestoredMerchant_keepsTheProviderRowItsRefreshResolved_soCheckoutFindsTheDiscount() = runBlocking {
+        // Restored from Room, the merchant has no provider rows (@Ignore). The refresh resolves
+        // the row through the DAO; without it checkout would price the card at face value.
+        val piggyCards = mock<DashSpendRepository> {
+            onBlocking { getMerchant(eq("piggycards-source")) } doReturn liveRangeCard
+            on { getGiftCardDiscount(eq("piggycards-source"), any()) } doReturn 0.05
+        }
+        val viewModel = viewModel(piggyCards)
+        viewModel.selectedProvider = GiftCardProviderType.PiggyCards
+
+        val updated = viewModel.updateMerchantDetails(merchant().apply { giftCardProviders = emptyList() })
+        viewModel.setGiftCardMerchant(updated)
+
+        assertEquals(175, updated.giftCardProviders.single().savingsPercentage)
+        assertEquals(0.05, viewModel.getGiftCardDiscount(100.0), 0.0)
+    }
+
+    @Test
+    fun theCeiling_followsTheEnginesMax_whenTheSyncStateMoves_andTheBalanceDoesNot() {
+        // Mid-replay the engine's Max is partial; the total is held, so it never changes.
+        var max = Dash.ZERO
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doAnswer { max }
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        fun state(replaying: Boolean, height: Int) = org.dash.wallet.common.data.entity.BlockchainState(
+            null,
+            height,
+            replaying,
+            mutableSetOf(),
+            0,
+            0,
+            100
+        )
+        val states = MutableStateFlow<org.dash.wallet.common.data.entity.BlockchainState?>(state(true, 10))
+        val viewModel = viewModel(
+            mock(),
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            blockchainState = states
+        )
+        assertEquals(Dash.valueOf(100_000_000L), viewModel.purchaseFunds.value.feeReserve)
+
+        max = Dash.valueOf(99_980_000L)
+        states.value = state(false, 10)
+
+        assertEquals(Dash.valueOf(20_000L), viewModel.purchaseFunds.value.feeReserve)
+    }
+
+    @Test
+    fun theCeiling_followsTheEnginesMax_whenItBecomesReadable_withNoSyncStateChange() {
+        // A reconnect at the same tip: the Room state does not move, only the engine's gate opens.
+        var max: Dash? = null
+        val readable = MutableStateFlow(false)
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doAnswer { max }
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+            on { observeMaxSendableReadable() } doReturn readable
+        }
+        val viewModel = viewModel(mock(), balance = Dash.valueOf(100_000_000L), sendPaymentService = service)
+        assertEquals(Dash.valueOf(22_600L), viewModel.purchaseFunds.value.feeReserve)
+
+        max = Dash.valueOf(90_000_000L)
+        readable.value = true
+
+        assertEquals(Dash.valueOf(10_000_000L), viewModel.purchaseFunds.value.feeReserve)
+    }
+
+    @Test
+    fun theCeiling_holdsBackTheFeeReserve_whenTheEnginesMaxIsUnknown() {
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn null
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(mock(), balance = Dash.valueOf(100_000_000L), sendPaymentService = service)
+
+        assertEquals(Dash.valueOf(22_600L), viewModel.purchaseFunds.value.feeReserve)
     }
 
     @Test

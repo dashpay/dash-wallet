@@ -44,7 +44,6 @@ import org.dash.wallet.features.exploredash.network.service.piggycards.PiggyCard
 import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardShoppingCart
 import org.dash.wallet.features.exploredash.utils.PiggyCardsConfig
 import org.slf4j.LoggerFactory
-import java.text.NumberFormat
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import javax.inject.Inject
@@ -538,13 +537,11 @@ class PiggyCardsRepository @Inject constructor(
         return config.getSecuredData(PiggyCardsConfig.PREFS_KEY_EMAIL)
     }
 
-    private val numberFormat = NumberFormat.getNumberInstance().apply {
-        minimumFractionDigits = 0
-    }
-
     override fun getGiftCardDiscount(merchantId: String, denomination: Double): Double {
+        // Matched by value, as the order matches its product ("100.00" is a $100 card, and the
+        // locale's "1,000" is not the API's "1000"): a missed match prices the card undiscounted.
         return giftCardMap[merchantId]?.find {
-            it.isFixed && it.denomination == numberFormat.format(denomination) || !it.isFixed
+            !it.isFixed || it.denomination.toBigDecimalOrNull()?.compareTo(denomination.toBigDecimal()) == 0
         }?.discountPercentage?.let {
             (it - SERVICE_FEE_PERCENT) / 100.0
         } ?: 0.0
