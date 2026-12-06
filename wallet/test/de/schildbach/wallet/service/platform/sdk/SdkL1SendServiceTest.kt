@@ -1619,6 +1619,18 @@ class SdkL1SendServiceTest {
         assertEquals(null, behind.pooledMaxSendableDuffsOrNull())
     }
 
+    @Test
+    fun theEngineMax_isUnknown_whenARewindBeginsWhileItIsRead() = runBlocking {
+        var progress = caughtUpProgress()
+        val source = drainReadySource().apply {
+            onPooledMax = {
+                progress = caughtUpProgress().copy(filterHeight = 1_400_000, overallPercent = 0.978)
+                4_980_000L
+            }
+        }
+        assertEquals(null, service(source, progress = { progress }).pooledMaxSendableDuffsOrNull())
+    }
+
     // ── Step B fix round: the app-locked-output drain guard ──────────────
 
     @Test

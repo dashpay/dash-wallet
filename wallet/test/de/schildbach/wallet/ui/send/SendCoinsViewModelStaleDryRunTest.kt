@@ -125,6 +125,7 @@ class SendCoinsViewModelStaleDryRunTest {
         val runner = mockk<SendCoinsTaskRunner>(relaxed = true)
         coEvery { runner.sdkSendFeeReserve() } returns feeReserve
         coEvery { runner.sdkMaxSendable() } returns maxSendable
+        every { runner.observeMaxSendableReadable() } returns emptyFlow()
         coEvery { runner.sdkSendAllFee(any()) } returns Coin.valueOf(19_200)
         if (modeService != null) {
             coEvery { runner.isCutoverCommitted() } coAnswers { modeService.cutoverCommitted() }
@@ -499,6 +500,27 @@ class SendCoinsViewModelStaleDryRunTest {
         chain.value = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 100 }
 
         awaitCondition("refused once the scan is at the tip") { viewModel.isInsufficientFunds }
+        assertEquals(false, viewModel.dryRunSuccessful.value)
+    }
+
+    @Test
+    fun aPaymentPassedWithoutTheEngineMax_isCheckedAgain_whenTheEnginesMaxBecomesReadable() {
+        // A reconnect at the same tip: the Room state (replay flag, height, progress) does not
+        // move, only the engine's own full-scan gate opens and its Max becomes readable.
+        var max: Coin? = null
+        val readable = MutableStateFlow(false)
+        val runner = runner(Sends(), DryRunGate(), cutover = true)
+        coEvery { runner.sdkMaxSendable() } coAnswers { max }
+        every { runner.observeMaxSendableReadable() } returns readable
+        val synced = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 100 }
+        val chain = MutableStateFlow<org.dash.wallet.common.data.entity.BlockchainState?>(synced)
+        val viewModel = buildViewModel(runner, MutableStateFlow(balance), chainState = chain, firstSyncDone = true)
+        open(viewModel, payee1, balance.subtract(Coin.valueOf(100_000)))
+
+        max = balance.subtract(Coin.valueOf(500_000))
+        readable.value = true
+
+        awaitCondition("refused once the engine's Max is readable") { viewModel.isInsufficientFunds }
         assertEquals(false, viewModel.dryRunSuccessful.value)
     }
 

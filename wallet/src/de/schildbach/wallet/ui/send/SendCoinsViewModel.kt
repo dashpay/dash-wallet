@@ -351,6 +351,14 @@ class SendCoinsViewModel @Inject constructor(
     @Volatile
     private var syncRevision = 0L
 
+    /** Moves [syncRevision] and checks again a dry run decided by, or without, the engine's Max. */
+    private fun onSyncStateMoved() {
+        syncRevision++
+        if (dryRunOutcome?.maxSyncRevision != null) {
+            scheduleDryRun()
+        }
+    }
+
     /**
      * The latest dry run's outcome; null while one is running ([executeDryrun]
      * clears it first) or when there is nothing to check. Written under
@@ -543,12 +551,12 @@ class SendCoinsViewModel @Inject constructor(
             // stay put while it does, and the engine's Max becomes readable then.
             .map { Triple(it.replaying, it.bestChainHeight, it.percentageSync == 100) }
             .distinctUntilChanged()
-            .onEach {
-                syncRevision++
-                if (dryRunOutcome?.maxSyncRevision != null) {
-                    scheduleDryRun()
-                }
-            }
+            .onEach { onSyncStateMoved() }
+            .launchIn(viewModelScope)
+        // ...and when the engine's Max becomes readable or stops being, by the engine's own
+        // evidence: a reconnect at the same height can reopen it with none of the above moving.
+        sendCoinsTaskRunner.observeMaxSendableReadable()
+            .onEach { onSyncStateMoved() }
             .launchIn(viewModelScope)
 
         // DISPLAY-only "max sendable" feed. Post-cutover the dashj max-output balance

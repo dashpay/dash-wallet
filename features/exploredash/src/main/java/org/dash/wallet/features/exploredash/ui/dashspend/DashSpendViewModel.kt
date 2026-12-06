@@ -222,7 +222,12 @@ class DashSpendViewModel @Inject constructor(
      * any coins a payment cannot spend. Otherwise the fee headroom
      * ([SendPaymentService.sendFeeReserve]). The flat reserve until the first read.
      */
-    data class PurchaseFunds(val balance: Dash?, val feeReserve: Dash) {
+    data class PurchaseFunds(
+        val balance: Dash?,
+        val feeReserve: Dash,
+        /** Whether [feeReserve] was taken against the engine's Max read with [balance]. */
+        val readAgainstMax: Boolean = false
+    ) {
         /**
          * What is left of [balance] for a purchase once [feeReserve] is held back; zero when the
          * balance does not cover it, null while the balance is unknown. The purchase screens
@@ -251,18 +256,35 @@ class DashSpendViewModel @Inject constructor(
         Dash.valueOf((payable / (1.0 - merchant.savingsFraction)).toLong())
     }
 
+    /** What [checkCartAgainstCeiling] found. */
+    enum class CartCheck {
+        FITS,
+        TOO_BIG,
+
+        /**
+         * The ceiling cannot be told now: the reserve read failed, or the engine builds the
+         * payment and could not give its Max (the scan is not at the tip, as during a DashPay
+         * rewind, when the shown balance is held and is not what the engine can spend).
+         */
+        UNKNOWN
+    }
+
     /**
      * Whether the cart can still be paid for, checked once the user has authenticated and before
-     * the provider is asked for an order: the reserve is read again first, so an order is not
-     * placed against a ceiling read before the confirmation. The cart is priced as the
-     * confirmation prices it: each denomination at its own discount ([getGiftCardDiscount]), not
-     * the merchant's best. False when it cannot be told (no balance or exchange rate).
+     * the provider is asked for an order. The ceiling is read again here, so an order is never
+     * placed against one read before the confirmation, and only this read counts: one that fails,
+     * or that finds no Max where the engine builds the payment
+     * ([SendPaymentService.paysWithinMaxSendable]), is [CartCheck.UNKNOWN], not the last snapshot.
+     * The cart is priced as the confirmation prices it: each denomination at its own discount
+     * ([getGiftCardDiscount]), not the merchant's best.
      */
-    suspend fun cartFitsPurchaseCeiling(): Boolean {
+    suspend fun checkCartAgainstCeiling(): CartCheck {
+        val funds = readFeeReserve() ?: return CartCheck.UNKNOWN
         // Reposted as the other reads do, so the amount screen's limit follows this read too.
-        readFeeReserve()?.let(_balance::postValue)
-        val rate = _exchangeRate.value ?: return false
-        val ceiling = _purchaseFunds.value.ceiling ?: return false
+        funds.balance?.let(_balance::postValue)
+        if (!funds.readAgainstMax && sendPaymentService.paysWithinMaxSendable()) return CartCheck.UNKNOWN
+        val rate = _exchangeRate.value ?: return CartCheck.UNKNOWN
+        val ceiling = funds.ceiling ?: return CartCheck.UNKNOWN
         val payableFiat = giftCardOrderInfo.value.entries.sumOf { (denomination, quantity) ->
             denomination.toBigDecimal()
                 .multiply(quantity.toBigDecimal())
@@ -271,7 +293,7 @@ class DashSpendViewModel @Inject constructor(
                 .multiply(BigDecimal.ONE.subtract(getGiftCardDiscount(denomination).toBigDecimal()))
         }.setScale(2, RoundingMode.UP)
         val cost = rate.fiatToDash(FiatValue.parseFiat(Constants.USD_CURRENCY, payableFiat.toPlainString()))
-        return !cost.isGreaterThan(ceiling)
+        return if (cost.isGreaterThan(ceiling)) CartCheck.TOO_BIG else CartCheck.FITS
     }
 
     /**
@@ -283,7 +305,7 @@ class DashSpendViewModel @Inject constructor(
             // The balance the reserve was taken against, not [_balance]'s value: a post still
             // pending is not in it yet, and reposting the older value would replace it. A newer
             // balance is posted after this by the collector, which reads its own reserve first.
-            readFeeReserve()?.let(_balance::postValue)
+            readFeeReserve()?.balance?.let(_balance::postValue)
         }
     }
 
@@ -298,37 +320,37 @@ class DashSpendViewModel @Inject constructor(
     private val feeReserveRead = Mutex()
 
     /**
-     * Reads the reserve against [latestBalance] and returns that balance. Taken against the
-     * engine's Max, the reserve is only right for the balance it was read with, so a read that
-     * the balance overtakes is repeated (a few times; a balance that keeps moving is followed by
-     * the collector's own reads).
+     * Reads the reserve against [latestBalance], publishes it and returns it; null when the read
+     * failed. Taken against the engine's Max, the reserve is only right for the balance it was
+     * read with, so a read that the balance overtakes is repeated (a few times; a balance that
+     * keeps moving is followed by the collector's own reads).
      */
-    private suspend fun readFeeReserve(): Dash? = feeReserveRead.withLock {
+    private suspend fun readFeeReserve(): PurchaseFunds? = feeReserveRead.withLock {
         try {
-            var balance = latestBalance
-            var reserve = reserveFor(balance)
+            var funds = fundsFor(latestBalance)
             repeat(FEE_RESERVE_READ_ATTEMPTS - 1) {
-                if (latestBalance == balance) return@repeat
-                balance = latestBalance
-                reserve = reserveFor(balance)
+                if (latestBalance == funds.balance) return@repeat
+                funds = fundsFor(latestBalance)
             }
-            _purchaseFunds.value = PurchaseFunds(balance, reserve)
-            balance
+            _purchaseFunds.value = funds
+            funds
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            // The amount screen follows the new balance with the last reserve; it is only a
+            // guide. Checkout does not use this: it reads again ([checkCartAgainstCeiling]).
             log.warn("could not read the send fee reserve; keeping {}", _purchaseFunds.value.feeReserve, e)
-            _purchaseFunds.value = _purchaseFunds.value.copy(balance = latestBalance)
+            _purchaseFunds.value = _purchaseFunds.value.copy(balance = latestBalance, readAgainstMax = false)
             null
         }
     }
 
-    private suspend fun reserveFor(balance: Dash?): Dash {
+    private suspend fun fundsFor(balance: Dash?): PurchaseFunds {
         val max = sendPaymentService.maxSendable()
         return if (max != null && balance != null) {
-            Dash.valueOf((balance.duffs - max.duffs).coerceAtLeast(0L))
+            PurchaseFunds(balance, Dash.valueOf((balance.duffs - max.duffs).coerceAtLeast(0L)), readAgainstMax = true)
         } else {
-            sendPaymentService.sendFeeReserve()
+            PurchaseFunds(balance, sendPaymentService.sendFeeReserve())
         }
     }
 
@@ -420,7 +442,7 @@ class DashSpendViewModel @Inject constructor(
             // stay put while it does, and the engine's Max becomes readable then.
             .map { Triple(it.replaying, it.bestChainHeight, it.percentageSync == 100) }
             .distinctUntilChanged()
-            .onEach { readFeeReserve()?.let(_balance::postValue) }
+            .onEach { readFeeReserve()?.balance?.let(_balance::postValue) }
             .launchIn(viewModelScope)
     }
 
@@ -756,16 +778,22 @@ class DashSpendViewModel @Inject constructor(
                 // provider's API currently sells (e.g. a merchant switching between fixed
                 // cards and a min-max range card), so it must be replaced here — the
                 // purchase screen decides the Fixed/Flexible mode from this row.
-                val updatedProviders = merchant.giftCardProviders.map { giftCardProvider ->
-                    if (giftCardProvider.provider == selectedProvider?.name) {
-                        giftCardProvider.copy(
-                            savingsPercentage = apiResponse.savingsPercentage,
-                            active = apiResponse.enabled,
-                            denominationsType = apiResponse.denominationsType
-                        )
-                    } else {
-                        giftCardProvider
-                    }
+                val refresh = { giftCardProvider: GiftCardProvider ->
+                    giftCardProvider.copy(
+                        savingsPercentage = apiResponse.savingsPercentage,
+                        active = apiResponse.enabled,
+                        denominationsType = apiResponse.denominationsType
+                    )
+                }
+                val selected = selectedProvider?.name
+                val updatedProviders = if (merchant.giftCardProviders.any { it.provider == selected }) {
+                    merchant.giftCardProviders.map { if (it.provider == selected) refresh(it) else it }
+                } else {
+                    // A merchant restored from Room has no provider rows (they are @Ignore'd).
+                    // Keep the row this refresh resolved, so checkout can find the card's
+                    // discount (getGiftCardDiscount) rather than price it at face value.
+                    val resolved = selected?.let { giftCardProviderDao.getProviderByMerchantId(merchant.merchantId!!, it) }
+                    merchant.giftCardProviders + listOfNotNull(resolved?.let(refresh))
                 }
 
                 return@withContext merchant.deepCopy(

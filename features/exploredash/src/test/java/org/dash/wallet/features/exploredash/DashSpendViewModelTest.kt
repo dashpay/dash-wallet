@@ -51,7 +51,6 @@ import org.dash.wallet.features.exploredash.ui.dashspend.DashSpendViewModel
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestRule
@@ -177,7 +176,11 @@ class DashSpendViewModelTest {
 
         // One snapshot: the reserve and the balance it was read against.
         assertEquals(
-            DashSpendViewModel.PurchaseFunds(Dash.valueOf(100_000_000L), Dash.valueOf(10_000_000L)),
+            DashSpendViewModel.PurchaseFunds(
+                Dash.valueOf(100_000_000L),
+                Dash.valueOf(10_000_000L),
+                readAgainstMax = true
+            ),
             viewModel.purchaseFunds.value
         )
         assertEquals(Dash.valueOf(90_000_000L), viewModel.purchaseFunds.value.ceiling)
@@ -202,9 +205,9 @@ class DashSpendViewModelTest {
         max = Dash.valueOf(50_000_000L)
 
         viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "40"), 1)
-        assertTrue(viewModel.cartFitsPurchaseCeiling())
+        assertEquals(DashSpendViewModel.CartCheck.FITS, viewModel.checkCartAgainstCeiling())
         viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "60"), 1)
-        assertFalse(viewModel.cartFitsPurchaseCeiling())
+        assertEquals(DashSpendViewModel.CartCheck.TOO_BIG, viewModel.checkCartAgainstCeiling())
     }
 
     @Test
@@ -228,7 +231,7 @@ class DashSpendViewModelTest {
         viewModel.setGiftCardMerchant(merchant().apply { savingsPercentage = 1000 })
 
         viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "54"), 1)
-        assertFalse(viewModel.cartFitsPurchaseCeiling())
+        assertEquals(DashSpendViewModel.CartCheck.TOO_BIG, viewModel.checkCartAgainstCeiling())
     }
 
     @Test
@@ -252,7 +255,87 @@ class DashSpendViewModelTest {
         viewModel.setGiftCardMerchant(merchant())
 
         viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "100"), 1)
-        assertTrue(viewModel.cartFitsPurchaseCeiling())
+        assertEquals(DashSpendViewModel.CartCheck.FITS, viewModel.checkCartAgainstCeiling())
+    }
+
+    @Test
+    fun theCart_isNotChecked_whenTheEngineBuildsThePayment_andItsMaxIsUnknown() = runBlocking {
+        // During a DashPay rewind the shown total is held and the Max cannot be read: the held
+        // total less the fee reserve is not what the engine can spend, so no order is placed.
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn null
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+            onBlocking { paysWithinMaxSendable() } doReturn true
+        }
+        val viewModel = viewModel(
+            mock(),
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.setGiftCardMerchant(merchant())
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "10"), 1)
+        assertEquals(DashSpendViewModel.CartCheck.UNKNOWN, viewModel.checkCartAgainstCeiling())
+    }
+
+    @Test
+    fun theCart_isCheckedAgainstTheFeeReserve_beforeTheEngineBuildsThePayment() = runBlocking {
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doReturn null
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+            onBlocking { paysWithinMaxSendable() } doReturn false
+        }
+        val viewModel = viewModel(
+            mock(),
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.setGiftCardMerchant(merchant())
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "10"), 1)
+        assertEquals(DashSpendViewModel.CartCheck.FITS, viewModel.checkCartAgainstCeiling())
+    }
+
+    @Test
+    fun theCart_isNotChecked_againstTheLastSnapshot_whenTheReadAtConfirmationFails() = runBlocking {
+        var fail = false
+        val service = mock<SendPaymentService> {
+            onBlocking { maxSendable() } doAnswer {
+                if (fail) throw IllegalStateException("engine unavailable") else Dash.valueOf(100_000_000L)
+            }
+            onBlocking { sendFeeReserve() } doReturn Dash.valueOf(22_600L)
+        }
+        val viewModel = viewModel(
+            mock(),
+            balance = Dash.valueOf(100_000_000L),
+            sendPaymentService = service,
+            usdRate = org.dash.wallet.common.data.entity.ExchangeRate("USD", "100")
+        )
+        viewModel.setGiftCardMerchant(merchant())
+        fail = true
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "10"), 1)
+        assertEquals(DashSpendViewModel.CartCheck.UNKNOWN, viewModel.checkCartAgainstCeiling())
+    }
+
+    @Test
+    fun aRestoredMerchant_keepsTheProviderRowItsRefreshResolved_soCheckoutFindsTheDiscount() = runBlocking {
+        // Restored from Room, the merchant has no provider rows (@Ignore). The refresh resolves
+        // the row through the DAO; without it checkout would price the card at face value.
+        val piggyCards = mock<DashSpendRepository> {
+            onBlocking { getMerchant(eq("piggycards-source")) } doReturn liveRangeCard
+            on { getGiftCardDiscount(eq("piggycards-source"), any()) } doReturn 0.05
+        }
+        val viewModel = viewModel(piggyCards)
+        viewModel.selectedProvider = GiftCardProviderType.PiggyCards
+
+        val updated = viewModel.updateMerchantDetails(merchant().apply { giftCardProviders = emptyList() })
+        viewModel.setGiftCardMerchant(updated)
+
+        assertEquals(175, updated.giftCardProviders.single().savingsPercentage)
+        assertEquals(0.05, viewModel.getGiftCardDiscount(100.0), 0.0)
     }
 
     @Test

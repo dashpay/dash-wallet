@@ -114,6 +114,14 @@ interface SendPaymentService {
      */
     suspend fun maxSendable(): Dash? = null
 
+    /**
+     * Whether payments are built by the engine whose [maxSendable] is the ceiling. When true, a
+     * null [maxSendable] means the ceiling is not known now (the scan is not at the tip, or the
+     * engine cannot answer), not that [sendFeeReserve] bounds it: the shown balance can then be
+     * more than the engine can spend. False by default, and before the engine owns the coins.
+     */
+    suspend fun paysWithinMaxSendable(): Boolean = false
+
     /** Fee/total estimate for sending [amount] to [address]. */
     suspend fun estimateNetworkFee(
         address: String,

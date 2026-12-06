@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
@@ -1371,6 +1372,11 @@ class SdkL1SendService internal constructor(
      */
     private val l1Progress: () -> ShadowSyncProgress = { ShadowSyncProgress.IDLE },
     /**
+     * [l1Progress] as it changes, for [fullScanReadyFlow]. The default never leaves IDLE: the
+     * gate stays closed, as [l1Progress]'s does.
+     */
+    private val l1ProgressFlow: () -> Flow<ShadowSyncProgress> = { flowOf(ShadowSyncProgress.IDLE) },
+    /**
      * Send-all guard (funds-critical): does the HELD dashj wallet still
      * track ANY app-locked output ([org.bitcoinj.wallet.Wallet.lockOutput] —
      * CrowdNode locks the outputs paying its account address) among its
@@ -1479,6 +1485,7 @@ class SdkL1SendService internal constructor(
             }
         },
         l1Progress = { l1ShadowSyncService.progress.value },
+        l1ProgressFlow = { l1ShadowSyncService.progress },
         hasAppLockedSpendableOutputs = {
             // The held dashj wallet stays the AUTHORITY on app-side locks
             // post-cutover (CrowdNode locks via WalletDataAdapter →
@@ -1654,6 +1661,8 @@ class SdkL1SendService internal constructor(
             null
         } else {
             source.boundWalletIdOrNull()?.let { source.pooledMaxSendableDuffs(it) }
+                // A rewind that began while the native read ran is not caught by the probe above.
+                ?.takeIf { probeFullScanGate().allowed }
         }
     } catch (t: Throwable) {
         if (t is CancellationException) throw t
@@ -1672,6 +1681,16 @@ class SdkL1SendService internal constructor(
      */
     internal fun probeFullScanGate(): WalletFundingGate =
         evaluateWalletFundingGate(safeProgress().copy(firstSyncDone = false))
+
+    /**
+     * Whether [probeFullScanGate] is open, as the engine's progress changes: when the engine's
+     * Max ([pooledMaxSendableDuffsOrNull]) becomes readable or stops being. The engine's own
+     * evidence, not the Room blockchain state: a reconnect at the same height can reopen the
+     * gate with no change to the replay flag or the height there.
+     */
+    fun fullScanReadyFlow(): Flow<Boolean> = l1ProgressFlow()
+        .map { evaluateWalletFundingGate(it.copy(firstSyncDone = false)).allowed }
+        .distinctUntilChanged()
 
     /**
      * Attempt the SDK L1 send. One broadcast attempt, classified by

@@ -998,6 +998,9 @@ class SendCoinsTaskRunner @Inject constructor(
     suspend fun sdkMaxSendable(): Coin? =
         sdkL1SendService.pooledMaxSendableDuffsOrNull()?.let { Coin.valueOf(it) }
 
+    /** Whether [sdkMaxSendable] can be read (the scan is at the tip), as that changes. */
+    fun observeMaxSendableReadable(): kotlinx.coroutines.flow.Flow<Boolean> = sdkL1SendService.fullScanReadyFlow()
+
     /**
      * [sdkMaxSendable] for callers outside the wallet module, once the cutover is committed.
      * Null before it (dashj builds the payment) and when the engine cannot answer.
@@ -1008,6 +1011,9 @@ class SendCoinsTaskRunner @Inject constructor(
         } else {
             null
         }
+
+    /** True once the cutover is committed: the SDK builds the payment. An unreadable state fails closed. */
+    override suspend fun paysWithinMaxSendable(): Boolean = sdkL1SendService.cutoverCommittedOrUnknown() ?: true
 
     /**
      * [isCutoverCommitted] as it changes: the current value, then each change;
