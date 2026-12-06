@@ -21,6 +21,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendServiceImpl
 import de.schildbach.wallet.service.platform.sdk.FeeEstimate
@@ -28,16 +29,20 @@ import de.schildbach.wallet.service.platform.sdk.InternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.InternalTransferService
 import de.schildbach.wallet.service.platform.sdk.InternalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.SendBalance
+import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
 import de.schildbach.wallet.service.platform.sdk.defaultInternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
 import de.schildbach.wallet.service.platform.sdk.internalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
+import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeIncluded
+import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
 import de.schildbach.wallet.ui.payments.send.ExternalSendConfirm
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountAfterWithdrawalCoreFee
+import de.schildbach.wallet.ui.payments.send.amountEntryProblem
 import de.schildbach.wallet.ui.payments.send.maxAmountBound
-import de.schildbach.wallet.ui.payments.send.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -115,6 +120,10 @@ data class InternalTransferConfirm(
  * @property confirmRefused Confirm was refused because the captured request no longer fits the
  *   balance or pair (see [InternalTransferViewModel.confirmedRequest]); the sheet was closed and
  *   the form says so until the user edits it or continues again.
+ * @property coreTopUpRoute for Core → Identity, what a top-up of the user's own identity would do
+ *   now ([InternalTransferService.coreTopUpRoute]): a new lock is held to the top-up minimum
+ *   ([coreTopUpMinimumAmount]). Null until read (treated as unknown: no minimum, the transfer
+ *   decides) and for every other pair.
  * @property lockScreenShown the app's lock screen covers the activity: the outcome is not shown,
  *   nor acknowledged, until the wallet is unlocked, and Back does not close the covered sheets or
  *   outcome (see [InternalTransferViewModel.onLockScreen]).
@@ -138,6 +147,7 @@ data class InternalTransferUIState(
     val status: ExternalSendStatus = ExternalSendStatus.Idle,
     val sendingHidden: Boolean = false,
     val confirmRefused: Boolean = false,
+    val coreTopUpRoute: CoreTopUpRoute? = null,
     val lockScreenShown: Boolean = false
 ) {
     val pair: InternalTransferPair get() = InternalTransferPair(from, to)
@@ -203,8 +213,23 @@ data class InternalTransferUIState(
         return if (maxBoundsAmount(from, to)) bound else bound ?: balance
     }
 
-    /** AC7: the amount is above Max; shown as "Insufficient balance" and blocks Continue. */
-    val insufficientBalance: Boolean get() = limit?.let { amount.isGreaterThan(it) } == true
+    /**
+     * AC7: the amount is above [limit], or above the known From [balance] even while [limit] is
+     * unknown (a pair whose Max is its bound, with that Max not read): no pair can transfer more
+     * than the From balance holds. Shown as "Insufficient funds" and blocks Continue.
+     */
+    val insufficientBalance: Boolean
+        get() = limit?.let { amount.isGreaterThan(it) } == true || balance?.let { amount.isGreaterThan(it) } == true
+
+    /**
+     * The least amount the pair accepts ([minimumSendAmount]), or for a Core top-up that builds a
+     * new lock the top-up minimum ([coreTopUpMinimumAmount]); null without one.
+     */
+    val minimumAmount: Dash?
+        get() = minimumSendAmount(from, to, isMax) ?: coreTopUpMinimumAmount(from, to, coreTopUpRoute)
+
+    /** Why Continue is blocked for the amount entered, shown under the cards ([amountEntryProblem]). */
+    val amountProblem: AmountEntryProblem? get() = amountEntryProblem(amount, insufficientBalance, minimumAmount)
 
     val canContinue: Boolean
         get() = support == InternalTransferSupport.SUPPORTED &&
@@ -212,6 +237,7 @@ data class InternalTransferUIState(
             balance != null &&
             limit != null &&
             !insufficientBalance &&
+            amountProblem == null &&
             (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
             formEditable
 }
@@ -249,6 +275,8 @@ class InternalTransferViewModel @Inject constructor(
 
     private var balanceJob: Job? = null
     private var balanceGeneration = 0
+    private var topUpRouteJob: Job? = null
+    private var topUpRouteGeneration = 0
 
     /**
      * The page is on show ([onPageVisible]): the From balance and Max are read (Platform and
@@ -330,6 +358,9 @@ class InternalTransferViewModel @Inject constructor(
             balanceJob?.cancel()
             balanceJob = null
             ++balanceGeneration
+            topUpRouteJob?.cancel()
+            topUpRouteJob = null
+            ++topUpRouteGeneration
             val keep = _uiState.value.confirm != null
             balanceRetained = keep
             maxRetained = keep
@@ -440,7 +471,8 @@ class InternalTransferViewModel @Inject constructor(
                 // A dropped Max keeps its exact amount (no longer Max): its text may be rounded fiat.
                 pinnedAmount = if (changed && it.isMax) it.amount else it.pinnedAmount,
                 balance = if (fromChanged) null else it.balance,
-                maxSendable = if (changed) null else it.maxSendable
+                maxSendable = if (changed) null else it.maxSendable,
+                coreTopUpRoute = if (changed) null else it.coreTopUpRoute
             )
         }
         savedState[KEY_FROM] = pair.from.name
@@ -491,6 +523,30 @@ class InternalTransferViewModel @Inject constructor(
                 }
             }
             .launchIn(viewModelScope)
+        checkCoreTopUpRoute()
+    }
+
+    /**
+     * Read [InternalTransferUIState.coreTopUpRoute] for a Core → Identity pair (off the main
+     * thread, in the service), on each pair change and each time the page shows. A read for an
+     * earlier pair is cancelled and its generation no longer matches, so a stale route never
+     * lands. The route on show is kept until the new one lands: it was read for this same pair
+     * (a pair change clears it, [setPair]).
+     */
+    private fun checkCoreTopUpRoute() {
+        topUpRouteJob?.cancel()
+        topUpRouteJob = null
+        val generation = ++topUpRouteGeneration
+        val state = _uiState.value
+        if (state.from != SendBalance.CORE || state.to != SendBalance.IDENTITY) return
+        topUpRouteJob = viewModelScope.launch {
+            val route = service.coreTopUpRoute()
+            if (generation == topUpRouteGeneration) {
+                _uiState.update {
+                    if (it.from == SendBalance.CORE && it.to == SendBalance.IDENTITY) it.copy(coreTopUpRoute = route) else it
+                }
+            }
+        }
     }
 
     // ── Amount ───────────────────────────────────────────────────────────────
@@ -658,6 +714,8 @@ class InternalTransferViewModel @Inject constructor(
         }
         saveAmount()
         executor.acknowledge()
+        // The transfer may have built or completed a top-up lock: read the route again.
+        if (pageVisible) checkCoreTopUpRoute()
     }
 
     /** Close on the sending overlay: the transfer continues on the app scope. */

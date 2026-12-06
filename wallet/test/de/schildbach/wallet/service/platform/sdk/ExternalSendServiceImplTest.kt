@@ -182,6 +182,12 @@ class ExternalSendServiceImplTest {
             return shieldFromCoreResult(amount)
         }
 
+        var topUpRoute: () -> CoreTopUpRoute = { CoreTopUpRoute.NEW_LOCK }
+        override suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute {
+            calls += "coreTopUpRoute"
+            return topUpRoute()
+        }
+
         override suspend fun coreTopUpIdentity(
             identityIdBase58: String,
             amountDuffs: Long
@@ -580,6 +586,38 @@ class ExternalSendServiceImplTest {
         assertNull(service(source).maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
         // Other destinations keep the plain positive bound.
         assertEquals(Dash(1_189L), service(source).maxSendable(SendBalance.SHIELDED, balanceKindOf(shielded)))
+    }
+
+    /**
+     * The pairs whose protocol minimum had no send-time check of their own (DPP rejected them only
+     * while validating the signed transition) are refused before any call, by [minimumSendAmount].
+     */
+    @Test
+    fun belowThePairMinimum_isNotSent_withNoCall_andTheMinimumItselfIsSent() = runBlocking {
+        val cases = listOf(
+            // source, destination, isMax, minimum duffs, the write the minimum makes
+            Triple(SendBalance.PLATFORM to platform, false, 500L) to "platformTransfer",
+            Triple(SendBalance.IDENTITY to platform, false, 500L) to "identityTransferToAddress",
+            Triple(SendBalance.SHIELDED to core, false, 1_000L) to "shieldedWithdrawToCore",
+            Triple(SendBalance.SHIELDED to core, true, 1_190L) to "shieldedWithdrawToCore"
+        )
+        for ((case, call) in cases) {
+            val (pair, isMax, minimum) = case
+            val (from, to) = pair
+            val below = source()
+            assertEquals(
+                "$from → $to Max=$isMax",
+                ExternalSendResult.NotSent(NotSentReason.GENERIC),
+                service(below).send(from, to, Dash(minimum - 1), isMax)
+            )
+            assertTrue(below.calls.isEmpty())
+            val at = source()
+            assertEquals(ExternalSendResult.Sent(null), service(at).send(from, to, Dash(minimum), isMax))
+            assertEquals(listOf(call), at.calls)
+        }
+        // The unshield has no output minimum.
+        val unshield = source()
+        assertEquals(ExternalSendResult.Sent(null), service(unshield).send(SendBalance.SHIELDED, platform, Dash(1L), false))
     }
 
     @Test
@@ -1448,6 +1486,20 @@ class ExternalSendServiceImplTest {
         // Max stays unavailable for Core → Identity.
         source.utxoCount = 2
         assertNull(service.maxSendable(SendBalance.CORE, balanceKindOf(ownIdentity)))
+    }
+
+    @Test
+    fun coreTopUpRoute_isTheTopUpsOwn_andAFailedLookupIsUnknown() = runBlocking {
+        val source = source()
+        val service = service(source)
+        for (route in CoreTopUpRoute.entries) {
+            source.topUpRoute = { route }
+            assertEquals(route, service.coreTopUpRoute(ownIdBase58))
+        }
+        source.topUpRoute = { throw java.io.IOException("sdk") }
+        assertEquals(CoreTopUpRoute.UNKNOWN, service.coreTopUpRoute(ownIdBase58))
+        // A read only: nothing is sent.
+        assertEquals(List(CoreTopUpRoute.entries.size + 1) { "coreTopUpRoute" }, source.calls)
     }
 
     @Test

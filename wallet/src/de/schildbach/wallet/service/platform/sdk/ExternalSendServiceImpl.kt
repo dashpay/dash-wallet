@@ -646,6 +646,9 @@ internal interface ExternalSendSource {
         amount: Dash
     ): SdkWriteResult<ShieldToAddressOutcome>
     suspend fun coreTopUpIdentity(identityIdBase58: String, amountDuffs: Long): SdkWriteResult<TopUpOutcome>
+
+    /** [SdkTransparentTopUp.coreTopUpRoute]: never throws (except cancellation). */
+    suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute
     suspend fun platformTransfer(walletIdHex: String, to: PlatformAddressBytes, amountCredits: Long)
     /** Platform addresses → an identity [walletIdHex] MANAGES (`topUpFromAddresses`). */
     suspend fun platformTopUpIdentity(walletIdHex: String, identityId: ByteArray, inputs: List<FundingInput>)
@@ -910,6 +913,9 @@ internal class DashSdkExternalSendSource(
 
     override suspend fun coreTopUpIdentity(identityIdBase58: String, amountDuffs: Long): SdkWriteResult<TopUpOutcome> =
         transparentTopUp.topUpReportingLockTxId(identityIdBase58, amountDuffs, newUserIntent = true)
+
+    override suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute =
+        transparentTopUp.coreTopUpRoute(identityIdBase58)
 
     override suspend fun platformTransfer(walletIdHex: String, to: PlatformAddressBytes, amountCredits: Long) {
         val manager = manager()
@@ -1286,6 +1292,15 @@ class ExternalSendServiceImpl internal constructor(
         return IdentityResolution.Found(username)
     }
 
+    override suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute = try {
+        withContext(ioDispatcher) { source.coreTopUpRoute(identityIdBase58) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("external send: top-up preflight failed; unknown ({})", safeErrorSummary(e))
+        CoreTopUpRoute.UNKNOWN
+    }
+
     override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance, isMax: Boolean): FeeEstimate? =
         try {
             withContext(ioDispatcher) { estimateFeeInner(source, destinationKind, isMax) }
@@ -1568,6 +1583,12 @@ class ExternalSendServiceImpl internal constructor(
         // The destination must be a valid one of THIS network (the UI parsed it, but the
         // service does not trust that).
         if (!destinationValid(destination)) return notSent(pair, NotSentReason.GENERIC, "invalid destination")
+        // The pair's static protocol minimum, the same rule the amount pages apply
+        // ([minimumSendAmount]); the per-route checks below stay as well.
+        val minimum = minimumSendAmount(source, balanceKindOf(destination), isMax)
+        if (minimum != null && amount.isLessThan(minimum)) {
+            return notSent(pair, NotSentReason.GENERIC, "below the minimum amount of the pair")
+        }
 
         // (3) Engine ownership / flags, error-preserving.
         val committed = readOrNull("cutover state") { this.source.cutoverCommittedOrThrow() }

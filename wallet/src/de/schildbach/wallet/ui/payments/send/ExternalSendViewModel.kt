@@ -23,6 +23,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
+import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
@@ -35,12 +36,15 @@ import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
+import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import de.schildbach.wallet.service.platform.sdk.externalSendSupport
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
+import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -96,14 +100,28 @@ sealed class ExternalSendStatus {
 }
 
 /**
- * Whether a send from [source] to a Core address withdraws [amount][ExternalSendRequest.amount]
- * itself, with DPP taking the asset unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]) out of it:
- * a Shielded → Core Max. Every other withdrawal to Core withdraws the fee on top of the amount
- * (`ExternalSendServiceImpl.sendFromShielded`). Shared by the External Send and Internal
- * Transfer confirm sheets.
+ * Why the amount page blocks Continue for the amount entered, shown under the amount. Shared by
+ * the External Send and the Internal Transfer ([amountEntryProblem]).
  */
-internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isMax: Boolean): Boolean =
-    isMax && toCore && source == SendBalance.SHIELDED
+sealed class AmountEntryProblem {
+    /** The amount is above what the source can pay ("Insufficient funds", as the Send screen). */
+    object InsufficientFunds : AmountEntryProblem()
+
+    /** The amount is below the pair's [minimum] ([minimumSendAmount]); the send would refuse it. */
+    data class BelowMinimum(val minimum: Dash) : AmountEntryProblem()
+}
+
+/**
+ * What to say about [amount]: nothing for a zero (or empty) amount; else [insufficient] first
+ * (more than the source holds can never be sent, whatever the minimum), then an amount below
+ * [minimum]. Null when neither applies.
+ */
+internal fun amountEntryProblem(amount: Dash, insufficient: Boolean, minimum: Dash?): AmountEntryProblem? = when {
+    !amount.isPositive -> null
+    insufficient -> AmountEntryProblem.InsufficientFunds
+    minimum != null && amount.isLessThan(minimum) -> AmountEntryProblem.BelowMinimum(minimum)
+    else -> null
+}
 
 /** A Core → Core pair. */
 internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
@@ -203,6 +221,10 @@ data class ExternalSendConfirm(
  *   switch rounds fiat to two decimals, a dropped Max leaves its text): never re-parsed until
  *   the user edits the amount (see `ShieldedTransferViewModel`'s pinnedAmount).
  * @property identityResolution for an identity destination: null while checking.
+ * @property coreTopUpRoute for an identity destination, what a Core top-up of it would do now
+ *   ([ExternalSendService.coreTopUpRoute]): a new lock is held to the top-up minimum
+ *   ([coreTopUpMinimumAmount]). Null until read (treated as unknown: no minimum, the send decides);
+ *   read for the current destination only.
  * @property sourceChosenByUser the user picked [source] in the sheet; until then the first
  *   supported source is chosen automatically as the inputs arrive.
  * @property finished the user acknowledged a terminal outcome other than not-sent: the flow is
@@ -228,6 +250,7 @@ data class ExternalSendUIState(
     val hasIdentity: Boolean? = null,
     val destinationIsOwnIdentity: Boolean? = null,
     val identityResolution: IdentityResolution? = null,
+    val coreTopUpRoute: CoreTopUpRoute? = null,
     val balance: Dash? = null,
     val maxSendable: Dash? = null,
     val showSourceSheet: Boolean = false,
@@ -309,8 +332,27 @@ data class ExternalSendUIState(
     private val maxIsTheBound: Boolean
         get() = destination?.let { maxBoundsAmount(source, balanceKindOf(it)) } == true
 
+    /**
+     * The amount is above [limit], or above the known [balance] even while [limit] is unknown
+     * (a pair whose Max is its bound, with that Max not read): no pair can send more than the
+     * source holds, so that is reported, not only blocked.
+     */
     val exceedsBalance: Boolean
-        get() = limit?.let { amount.isGreaterThan(it) } == true
+        get() = limit?.let { amount.isGreaterThan(it) } == true || balance?.let { amount.isGreaterThan(it) } == true
+
+    /**
+     * The least amount the selected pair accepts ([minimumSendAmount]), or for a Core top-up that
+     * builds a new lock the top-up minimum ([coreTopUpMinimumAmount]); null without one.
+     */
+    val minimumAmount: Dash?
+        get() = destination?.let {
+            val kind = balanceKindOf(it)
+            minimumSendAmount(source, kind, isMax) ?: coreTopUpMinimumAmount(source, kind, coreTopUpRoute)
+        }
+
+    /** Why Continue is blocked for the amount entered, shown under the amount ([amountEntryProblem]). */
+    val amountProblem: AmountEntryProblem?
+        get() = amountEntryProblem(amount, exceedsBalance, minimumAmount)
 
     /** An identity destination must be confirmed to exist (AC8); NotFound or Unknown blocks. */
     val identityBlocks: Boolean
@@ -325,6 +367,7 @@ data class ExternalSendUIState(
             balance != null &&
             limit != null &&
             !exceedsBalance &&
+            amountProblem == null &&
             (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
             !identityBlocks &&
             formEditable
@@ -413,6 +456,7 @@ class ExternalSendViewModel internal constructor(
     private var balanceGeneration = 0
     private var identityJob: Job? = null
     private var ownIdentityJob: Job? = null
+    private var topUpRouteJob: Job? = null
     private var feeJob: Job? = null
 
     init {
@@ -561,6 +605,7 @@ class ExternalSendViewModel internal constructor(
                 destination = destination,
                 destinationIsOwnIdentity = if (sameDestination) it.destinationIsOwnIdentity else null,
                 identityResolution = if (sameDestination) it.identityResolution else null,
+                coreTopUpRoute = if (sameDestination) it.coreTopUpRoute else null,
                 sourceChosenByUser = it.sourceChosenByUser && sameDestination,
                 amountText = amount?.toKeypadString() ?: if (sameDestination) it.amountText else "0",
                 dashMode = if (amount != null) true else it.dashMode,
@@ -578,6 +623,8 @@ class ExternalSendViewModel internal constructor(
         if (!sameDestination || _uiState.value.identityResolution == null) {
             checkIdentity(destination)
         }
+        // Re-read on every entry: a lock may have been built or completed since.
+        checkCoreTopUpRoute(destination)
         if (!autoPickSource()) {
             restartBalance()
         }
@@ -780,6 +827,22 @@ class ExternalSendViewModel internal constructor(
         }
     }
 
+    /**
+     * Read [ExternalSendUIState.coreTopUpRoute] for [destination] (off the main thread, in the
+     * service). A read for an earlier destination is cancelled, and a result lands only while
+     * [destination] is still the one shown, so a stale route never applies to another identity.
+     * The route on show is kept until the new one lands: it was read for this same identity.
+     */
+    private fun checkCoreTopUpRoute(destination: SendDestination) {
+        topUpRouteJob?.cancel()
+        if (destination !is SendDestination.Identity) return
+        val id = destination.identityIdBase58
+        topUpRouteJob = viewModelScope.launch {
+            val route = service.coreTopUpRoute(id)
+            _uiState.update { if (it.destination == destination) it.copy(coreTopUpRoute = route) else it }
+        }
+    }
+
     // ── Confirm and send ─────────────────────────────────────────────────────
 
     fun onAmountContinue() {
@@ -888,6 +951,9 @@ class ExternalSendViewModel internal constructor(
         val status = _uiState.value.status as? ExternalSendStatus.Done ?: return
         if (status.result is ExternalSendResult.NotSent) {
             executor.acknowledge()
+            // The send may have built or completed a top-up lock (an earlier one completed
+            // instead, say): what the next top-up would do is read again.
+            _uiState.value.destination?.let(::checkCoreTopUpRoute)
             // Max is chosen again deliberately; the amount it was stays exact.
             _uiState.update {
                 it.copy(
