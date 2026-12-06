@@ -262,16 +262,14 @@ platform :android do
 	end
 
 	# Changing the rollout edits the production release in place, so the
-	# retained code it was promoted with stays in it. The release being rolled
-	# out holds the newest build on production; the internal track is not
-	# consulted, it can already hold the next build. Supply also looks up the
-	# release notes by this code, so it must be that build's and never a
-	# retained one. No uploads: a SUPPLY_AAB/SUPPLY_APK setting or a stray
-	# bundle would turn this into an upload to production.
+	# retained code it was promoted with stays in it. The release is found by
+	# the newest internal build's code, as this lane always has. No uploads: a
+	# SUPPLY_AAB/SUPPLY_APK setting or a stray bundle would turn this into an
+	# upload to production.
 	supply(
 		track: 'production',
 		rollout: rollout,
-		version_code: newest_version_code('production'),
+		version_code: newest_version_code('internal'),
 		skip_upload_apk: true,
 		skip_upload_aab: true
 	)
