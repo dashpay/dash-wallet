@@ -351,13 +351,21 @@ class SendCoinsViewModel @Inject constructor(
     @Volatile
     private var syncRevision = 0L
 
-    /** Moves [syncRevision] and checks again a dry run decided by, or without, the engine's Max. */
+    /**
+     * Moves [syncRevision] and checks again a dry run decided by, or without, the engine's Max.
+     * Only while the user is entering the payment: once submission has adopted the outcome, a
+     * re-run would clear it from under the send. [resetState] checks it again on return to INPUT.
+     */
     private fun onSyncStateMoved() {
         syncRevision++
-        if (dryRunOutcome?.maxSyncRevision != null) {
+        if (isSyncStale(dryRunOutcome) && !sendInFlight.get() && state.value == State.INPUT) {
             scheduleDryRun()
         }
     }
+
+    /** Whether [outcome] rests on a Max read, or its absence, in an earlier sync state. */
+    private fun isSyncStale(outcome: DryRunOutcome?): Boolean =
+        outcome?.maxSyncRevision?.let { it != syncRevision } == true
 
     /**
      * The latest dry run's outcome; null while one is running ([executeDryrun]
@@ -992,7 +1000,7 @@ class SendCoinsViewModel @Inject constructor(
         _state.postValue(State.INPUT)
         if (refreshContactOnReset.getAndSet(false)) {
             refreshContactPayment()
-        } else if (currentDryRun() == null) {
+        } else if (currentDryRun() == null || isSyncStale(currentOutcome())) {
             scheduleDryRun()
         }
     }
@@ -1228,7 +1236,7 @@ class SendCoinsViewModel @Inject constructor(
             engineRerunFor = observed
         }
         // Likewise for the sync state: an outcome resting on a Max read before it moved.
-        val syncStale = outcome?.maxSyncRevision?.let { it != syncRevision } == true
+        val syncStale = isSyncStale(outcome)
         if (balanceStale || rerunForEngine || syncStale) {
             log.info(
                 "the {} changed during the dry run; checking the payment again",

@@ -525,6 +525,44 @@ class SendCoinsViewModelStaleDryRunTest {
     }
 
     @Test
+    fun aSyncMove_duringSubmission_doesNotClearTheConfirmedDryRun() {
+        // A pass made without the Max during catch-up is confirmed and submitted. The scan
+        // reaching the tip while the send waits must not re-run the dry run from under it.
+        val sends = Sends()
+        val runner = runner(sends, DryRunGate(), cutover = true)
+        val waiting = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        coEvery { runner.awaitPaymentReadiness() } coAnswers {
+            waiting.countDown()
+            check(release.await(10, TimeUnit.SECONDS)) { "readiness never released" }
+        }
+        val catchingUp = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 60 }
+        val chain = MutableStateFlow<org.dash.wallet.common.data.entity.BlockchainState?>(catchingUp)
+        val viewModel = buildViewModel(runner, MutableStateFlow(balance), chainState = chain, firstSyncDone = true)
+        open(viewModel, payee1, Coin.COIN)
+        val confirmed = viewModel.currentDryRun()
+
+        var failure: Throwable? = null
+        val sending = thread {
+            try {
+                runBlocking { viewModel.signAndSendPayment(Coin.COIN, null, confirmed) }
+            } catch (t: Throwable) {
+                failure = t
+            }
+        }
+        assertTrue(waiting.await(10, TimeUnit.SECONDS))
+        chain.value = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 100 }
+        idle()
+        Thread.sleep(300) // a re-run, if one were scheduled, runs on IO
+        idle()
+        release.countDown()
+        sending.join(10_000)
+
+        assertEquals(null, failure)
+        assertEquals(1, sends.sent.size)
+    }
+
+    @Test
     fun aPaymentRefusedOnAPartialEngineMax_isCheckedAgain_whenTheSyncStateMovesDuringTheRead() {
         // The replay ends while the Max is being read: no outcome is published yet, so the
         // sync observer has nothing to check again. The refusal must catch it when it publishes.
