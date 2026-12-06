@@ -297,6 +297,13 @@ internal const val TX_TYPE_KIND_COINJOIN = 1
  */
 internal const val TX_TYPE_KIND_ASSET_LOCK = 6
 
+/**
+ * Rust `TransactionType` discriminant for an AssetUnlock — a Platform withdrawal's
+ * Core payout (rs-platform-wallet-ffi `core_wallet_types.rs`). The SDK records it
+ * INCOMING (direction 0) and it has no `asset_locks` row.
+ */
+internal const val TX_TYPE_KIND_ASSET_UNLOCK = 7
+
 /** Rust `TransactionType` discriminant for a Coinbase — a mining or masternode payout. */
 internal const val TX_TYPE_KIND_COINBASE = 8
 
