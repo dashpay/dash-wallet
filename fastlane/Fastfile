@@ -108,7 +108,10 @@ def promote_play_release(from:, to:, version_code:, rollout:, retain:)
   Dir.chdir('..') do
     Supply.config = FastlaneCore::Configuration.create(
       Supply::Options.available_options,
-      { track: from, track_promote_to: to, rollout: rollout.to_s, version_code: version_code }
+      # No uploads: a SUPPLY_AAB/SUPPLY_APK setting or a stray bundle in the
+      # checkout would send supply down its upload path instead of the promote.
+      { track: from, track_promote_to: to, rollout: rollout.to_s, version_code: version_code,
+        skip_upload_apk: true, skip_upload_aab: true }
     )
     uploader.new.perform_upload
   end
@@ -262,6 +265,13 @@ platform :android do
 	# holding the newest internal build; pass version_code: when the internal
 	# track has already moved on to the next build.
 	version_code = options[:version_code] ? options[:version_code].to_i : newest_internal_version_code
+
+	# Supply looks up the release notes by this code, so it has to be the build
+	# being rolled out. A retained code is in the same release and would match,
+	# and its (missing) changelog would replace the notes.
+	if (PLAY_RETAINED_VERSION_CODES | retained_version_codes(options)).include?(version_code)
+		UI.user_error!("version_code: #{version_code} is a retained build, pass the code of the build being rolled out")
+	end
 
 	supply(
 		track: 'production',
