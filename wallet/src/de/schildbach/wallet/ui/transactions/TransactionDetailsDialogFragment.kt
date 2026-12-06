@@ -27,6 +27,7 @@ import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.dao.DashPayProfileDao
 import de.schildbach.wallet.service.PackageInfoProvider
 import de.schildbach.wallet.ui.TransactionResultViewModel
+import de.schildbach.wallet.ui.TransactionResultViewModel.RemovalOutcome
 import de.schildbach.wallet.ui.compose_views.ComposeBottomSheet
 import de.schildbach.wallet.ui.dashpay.transactions.PrivateMemoDialog
 import de.schildbach.wallet.ui.dashpay.user.DashPayUserBottomSheet
@@ -113,6 +114,22 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
         }
 
         viewModel.init(txId)
+        contentBinding.removeTransactionCard.setOnClickListener { confirmRemoval() }
+        viewModel.removalState.observe(viewLifecycleOwner) { state ->
+            contentBinding.removeTransactionCard.isVisible = state.offered || state.inProgress
+            contentBinding.removeTransactionCard.isEnabled = !state.inProgress
+            contentBinding.removeTransaction.setText(
+                when {
+                    state.checking -> R.string.transaction_remove_checking
+                    state.removing -> R.string.transaction_remove_removing
+                    else -> R.string.transaction_remove_not_on_network
+                }
+            )
+            state.result?.let { result ->
+                viewModel.removalResultShown()
+                showRemovalResult(result)
+            }
+        }
         viewModel.transaction.filterNotNull().observe(viewLifecycleOwner) { tx ->
             // the transactionResultViewBinder.bind is called later
 
@@ -293,6 +310,40 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
 
     private fun imitateUserInteraction() {
         requireActivity().onUserInteraction()
+    }
+
+    private fun confirmRemoval() {
+        AdaptiveDialog.create(
+            null,
+            getString(R.string.transaction_remove_confirm_title),
+            getString(R.string.transaction_remove_confirm_message),
+            getString(R.string.button_cancel),
+            getString(R.string.transaction_remove_confirm_button)
+        ).show(requireActivity()) { confirmed ->
+            if (confirmed == true) {
+                viewModel.requestRemoval()
+            }
+        }
+    }
+
+    private fun showRemovalResult(result: TransactionResultViewModel.RemovalOutcome) {
+        val activity = requireActivity()
+        val (title, message) = when (result) {
+            RemovalOutcome.REMOVED -> R.string.transaction_remove_done_title to R.string.transaction_remove_done_message
+            RemovalOutcome.FINISHING -> R.string.transaction_remove_finishing_title to R.string.transaction_remove_finishing
+            RemovalOutcome.KEPT -> R.string.transaction_remove_failed_title to R.string.transaction_remove_kept
+            RemovalOutcome.ON_NETWORK -> R.string.transaction_remove_failed_title to R.string.transaction_remove_on_network
+            RemovalOutcome.EXPLORER_UNAVAILABLE ->
+                R.string.transaction_remove_failed_title to R.string.transaction_remove_explorer_unavailable
+            RemovalOutcome.NOT_ELIGIBLE -> R.string.transaction_remove_failed_title to R.string.transaction_remove_not_eligible
+            RemovalOutcome.FAILED -> R.string.transaction_remove_failed_title to R.string.transaction_remove_failed
+        }
+        AdaptiveDialog.create(null, getString(title), getString(message), getString(R.string.button_close)).show(activity) {
+            // The transaction is gone (or going): this sheet shows nothing that is still true.
+            if (result == RemovalOutcome.REMOVED || result == RemovalOutcome.FINISHING) {
+                dismissAllowingStateLoss()
+            }
+        }
     }
 
     private fun rescanBlockchain() {

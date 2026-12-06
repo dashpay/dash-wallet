@@ -172,6 +172,11 @@ abstract class AppModule {
     ): PendingPaymentEngine
 
     @Binds
+    abstract fun bindTransactionExplorer(
+        explorer: de.schildbach.wallet.service.platform.sdk.InsightTransactionExplorer
+    ): de.schildbach.wallet.service.platform.sdk.TransactionExplorer
+
+    @Binds
     abstract fun bindConfirmTransactionService(
         confirmTransactionLauncher: ConfirmTransactionLauncher
     ): ConfirmTransactionService
