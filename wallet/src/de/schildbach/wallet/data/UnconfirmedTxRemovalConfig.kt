@@ -136,6 +136,11 @@ open class UnconfirmedTxRemovalConfig @Inject constructor(
         stored.filterNot { it.isFor(removal) }
     }
 
+    /** Forgets every one of [removals] in one write, so a chain is never left partly owed. */
+    open suspend fun removeAll(removals: List<OwedUnconfirmedTxRemoval>) = rewrite { stored ->
+        stored.filterNot { old -> removals.any { it.isFor(old) } }
+    }
+
     private fun OwedUnconfirmedTxRemoval.isFor(other: OwedUnconfirmedTxRemoval) =
         walletIdHex == other.walletIdHex && txIdHex == other.txIdHex
 

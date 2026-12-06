@@ -330,7 +330,7 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
         val activity = requireActivity()
         val (title, message) = when (result) {
             RemovalOutcome.REMOVED -> R.string.transaction_remove_done_title to R.string.transaction_remove_done_message
-            RemovalOutcome.FINISHING -> R.string.transaction_remove_done_title to R.string.transaction_remove_finishing
+            RemovalOutcome.FINISHING -> R.string.transaction_remove_finishing_title to R.string.transaction_remove_finishing
             RemovalOutcome.KEPT -> R.string.transaction_remove_failed_title to R.string.transaction_remove_kept
             RemovalOutcome.ON_NETWORK -> R.string.transaction_remove_failed_title to R.string.transaction_remove_on_network
             RemovalOutcome.EXPLORER_UNAVAILABLE ->

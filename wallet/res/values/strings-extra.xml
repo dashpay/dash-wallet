@@ -246,14 +246,15 @@
     <string name="transaction_result_view_on_explorer">View in Block Explorer</string>
     <string name="transaction_remove_not_on_network">Remove if Not on Network</string>
     <string name="transaction_remove_confirm_title">Remove this transaction?</string>
-    <string name="transaction_remove_confirm_message">Dash Wallet first asks a block explorer about this transaction. If the network does not have it, it is removed from this device together with any unconfirmed transaction it depends on that the network does not have either. Coins it tried to spend become available again. Nothing is sent to the network. If the transaction reaches the network later, it will appear again.</string>
+    <string name="transaction_remove_confirm_message">Dash Wallet first asks a block explorer about this transaction. If the network does not have it, it is removed from this device together with any unconfirmed transaction it depends on that the network does not have either, and any unconfirmed transaction that spends one of those. Coins it tried to spend become available again. Nothing is sent to the network. If the transaction reaches the network later, it will appear again.</string>
     <string name="transaction_remove_confirm_button">Remove</string>
     <string name="transaction_remove_checking">Checking the network…</string>
     <string name="transaction_remove_removing">Removing…</string>
     <string name="transaction_remove_done_title">Transaction removed</string>
     <string name="transaction_remove_done_message">The network did not have this transaction, so it was removed. The coins it tried to spend are available again.</string>
     <string name="transaction_remove_finishing">The network does not have this transaction. Dash Wallet is removing it, which is taking longer than usual. It finishes shortly, or the next time Dash Wallet starts.</string>
-    <string name="transaction_remove_kept">The network confirmed this transaction while it was being removed, so it was kept.</string>
+    <string name="transaction_remove_kept">Dash Wallet kept this transaction: it was confirmed while it was being removed, or another transaction now depends on it.</string>
+    <string name="transaction_remove_finishing_title">Removing transaction</string>
     <string name="transaction_remove_failed_title">Transaction not removed</string>
     <string name="transaction_remove_on_network">The network knows this transaction, so it cannot be removed. It will be confirmed once the network has processed it.</string>
     <string name="transaction_remove_explorer_unavailable">Dash Wallet could not reach a block explorer to check this transaction. Check your connection and try again.</string>

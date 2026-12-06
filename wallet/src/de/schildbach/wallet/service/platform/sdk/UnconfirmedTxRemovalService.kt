@@ -190,7 +190,8 @@ internal suspend fun applyOwedUnconfirmedTxRemovals(
             db.endTransaction()
         }
         if (outcomes.values.any { it == UnconfirmedTxExcision.KEPT_SPENT_BY_ANOTHER }) {
-            owed.forEach { config.remove(it) }
+            // In one write: a process death part-way must never leave part of a chain owed.
+            config.removeAll(owed)
             log.info("{} owed transaction removal(s) dropped: something not removed spends one of them", owed.size)
             return
         }
@@ -363,17 +364,16 @@ class UnconfirmedTxRemovalService @Inject constructor(
             for (parent in parents) {
                 if (parent in members || parent in alive) continue
                 // A confirmed parent is the ordinary case: the coin is real and simply becomes unspent.
-                // An unconfirmed one that cannot go with it refuses the whole removal.
                 val (eligibility, member) = assess(picked.store, picked.walletId, parent)
-                if (member == null) {
-                    if (mayStayBehind(eligibility)) continue
-                    throw RefusedException(UnconfirmedTxRemovalRequest.NOT_ELIGIBLE)
-                }
+                if (member == null && mayStayBehind(eligibility)) continue
+                // An unconfirmed one the explorer knows is alive and stays, whatever its kind. One
+                // the explorer does not know must go with the child, so it must qualify for that.
                 when (explorer.lookup(parent)) {
                     ExplorerTxStatus.KNOWN -> alive += parent
                     ExplorerTxStatus.UNAVAILABLE ->
                         throw RefusedException(UnconfirmedTxRemovalRequest.EXPLORER_UNAVAILABLE)
                     ExplorerTxStatus.UNKNOWN -> {
+                        if (member == null) throw RefusedException(UnconfirmedTxRemovalRequest.NOT_ELIGIBLE)
                         members[parent] = member
                         queue += parent
                     }
@@ -428,6 +428,20 @@ class UnconfirmedTxRemovalService @Inject constructor(
                 pendingPaymentVerifier.get().forgetEngineReservations()
             }
         }
+    }
+
+    /**
+     * Whether a removal is owed whose rows are still in the SDK store: the blockchain service then
+     * applies it with a reload ([applyNow]) rather than only finishing what was applied. True
+     * when the owed removals cannot be read, so the reload, which is safe to run, is not skipped.
+     */
+    suspend fun hasUnapplied(): Boolean = try {
+        config.getAllOrThrow().any { !it.excised }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("could not read the owed transaction removals; applying them to be safe", e)
+        true
     }
 
     /**
@@ -504,6 +518,14 @@ class UnconfirmedTxRemovalService @Inject constructor(
         // Blockchain's) covers it.
         if (!fullRescanOwed() && !walletBinder.get().oweSpvRescanForReset()) {
             log.warn("the recovery rescan for removed transaction {} could not be owed yet", removal.txIdHex)
+            return
+        }
+        // An InstantSend lock that the app recorded after the last check before the deletion:
+        // the payment has happened. Its pending record stays, and the watch settles it as paid
+        // on that lock; the rescan above restores the transaction once it is mined.
+        if (instantSendLockDao.getLockedTxIds(listOf(removal.txIdHex)).isNotEmpty()) {
+            config.remove(removal)
+            log.warn("removed transaction {} is InstantSend-locked; its pending payment is kept", removal.txIdHex)
             return
         }
         // Last, as it is the step that can be left half done: a record whose removal did not

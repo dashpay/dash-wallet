@@ -165,7 +165,7 @@ class TransactionResultViewModel @Inject constructor(
         /** Recorded and being applied, but not finished within [REMOVAL_WAIT]; it finishes by itself. */
         FINISHING,
 
-        /** It confirmed or got an InstantSend lock before it could be removed, so it stays. */
+        /** Kept: it confirmed or locked before it could be removed, or something not removed now spends it. */
         KEPT,
         ON_NETWORK,
         EXPLORER_UNAVAILABLE,

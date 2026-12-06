@@ -659,6 +659,40 @@ class UnconfirmedTxRemovalTest {
     }
 
     @Test
+    fun aParentThatCannotBeRemovedStaysWhenTheExplorerKnowsIt() = runBlocking {
+        seedPaymentOfAnUnconfirmedInternalMove()
+        explorerByTx = mapOf(deadParentTxIdHex to ExplorerTxStatus.KNOWN)
+
+        assertEquals(UnconfirmedTxRemovalRequest.RECORDED, service().request(stuckTxIdHex))
+        assertEquals("only the payment; the move the network has stays", listOf(owed), config.getAllOrThrow())
+    }
+
+    @Test
+    fun aRemovedTransactionThatLockedMeanwhileKeepsItsPendingPayment() = runBlocking {
+        config.add(owed.copy(excised = true))
+        val service = service()
+        coEvery { binder.oweSpvRescanForReset() } returns true
+        coEvery { locks.getLockedTxIds(listOf(stuckTxIdHex)) } returns listOf(stuckTxIdHex)
+
+        service.finishOwed()
+
+        coVerify(exactly = 0) { verifier.discardRemovedByUser(any()) }
+        assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
+    }
+
+    @Test
+    fun unappliedRemovalsAreToldApartFromAppliedOnes() = runBlocking {
+        val service = service()
+        assertFalse(service.hasUnapplied())
+        config.add(owed.copy(excised = true))
+        assertFalse("applied: only finishing is left", service.hasUnapplied())
+        config.add(owedParent)
+        assertTrue(service.hasUnapplied())
+        config.set(UnconfirmedTxRemovalConfig.OWED_REMOVALS, "not json")
+        assertTrue("unreadable reads as unapplied", service.hasUnapplied())
+    }
+
+    @Test
     fun aChainThatSomethingNotRemovedNowSpendsIsDroppedWhole() = runBlocking {
         seedPaymentOfADeadWithdrawal()
         config.addAll(listOf(owedParent, owed))

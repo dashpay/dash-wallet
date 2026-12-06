@@ -2883,8 +2883,16 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
 
                 // re-lock inputs of BIP70 payments with an unknown result and keep watching for them
                 pendingDirectPaymentVerifier.resume()
-                // finish the removals of unconfirmed transactions whose rows went at this start
-                serviceScope.launch { unconfirmedTxRemovalService.finishOwed() }
+                // Finish the removals of unconfirmed transactions whose rows went at this start.
+                // A removal still to be applied with the SDK runtime already open (only this
+                // service restarted, not the process) is applied as the Remove button does it.
+                serviceScope.launch {
+                    if (unconfirmedTxRemovalService.hasUnapplied()) {
+                        applyUnconfirmedTxRemovals()
+                    } else {
+                        unconfirmedTxRemovalService.finishOwed()
+                    }
+                }
                 peerConnectivityListener = PeerConnectivityListener()
                 blockchainStateDataProvider.setConnectedPeerCount(0)
                 broadcastPeerState(0)
@@ -3383,13 +3391,18 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
             false
         }
         if (!sdkOwnsL1) return@withLock
-        platformSyncService.stopSdkEngines()
-        // The manager is replaced under the funding lock held exclusive: no send selects coins or
-        // consumes a reservation while it is swapped. Exclusive is fail-fast, so a send under way is waited out
-        // here, a bounded number of times; failing that, the removal stays owed for the next start.
+        // The engines are stopped and the manager replaced only under the funding lock held
+        // exclusive, which a payment under way holds shared: nothing selecting coins, broadcasting
+        // or consuming a reservation is cut off, and no send runs across the swap. Exclusive is
+        // fail-fast, so a payment under way is waited out here a bounded number of times; failing
+        // that, the engines are left running and the removal stays owed for the next start.
         var applied = false
         for (attempt in 1..APPLY_TX_REMOVALS_ATTEMPTS) {
-            if (application.fundingSelectionLock.tryExclusive { unconfirmedTxRemovalService.applyNow() } != null) {
+            val swapped = application.fundingSelectionLock.tryExclusive {
+                platformSyncService.stopSdkEngines()
+                unconfirmedTxRemovalService.applyNow()
+            }
+            if (swapped != null) {
                 applied = true
                 break
             }
@@ -3397,11 +3410,12 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
         }
         if (!applied) {
             log.warn("a payment kept the funding lock; the transaction removals are applied at the next start")
+            return@withLock
         }
         // Not in a finally: a cancellation here is the service going away, and its next start
         // starts the engines (and applies whatever is still owed) anyway.
         platformSyncService.resume()
-        if (applied) unconfirmedTxRemovalService.finishOwed()
+        unconfirmedTxRemovalService.finishOwed()
     }
 
     /**

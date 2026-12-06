@@ -129,6 +129,8 @@ class SdkBlockchainStateService internal constructor(
         // is only ever touched once the cutover gate is active.
         // Follows the manager across an in-place reload ([DashSdkService.reloadWalletManager]):
         // the old manager's flow never emits again.
+        // A failure is caught per manager, so it ends only that manager's feed: the next reload
+        // still starts a new one (the consumer's own catch would end the whole subscription).
         tipUnixSeconds = sdkService.walletManagerGeneration.flatMapLatest {
             flow {
                 sdkService.ensureStarted()
@@ -136,6 +138,11 @@ class SdkBlockchainStateService internal constructor(
                     "SDK wallet manager missing after ensureStarted()"
                 }
                 emitAll(manager.spvTipUnixSecondsFlow)
+            }.catch { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                LoggerFactory.getLogger(SdkBlockchainStateService::class.java)
+                    .warn("SPV tip timestamp feed failed for this wallet manager; falling back to the estimator", e)
+                emit(0L)
             }
         },
         applyUpdate = blockchainStateDataProvider::updateSdkBlockchainState,
