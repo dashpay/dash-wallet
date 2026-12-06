@@ -36,6 +36,8 @@ import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.ui.payments.send.ExternalSendConfirm
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountAfterWithdrawalCoreFee
+import de.schildbach.wallet.ui.payments.send.confirmFeeAddedToTotal
+import de.schildbach.wallet.ui.payments.send.confirmTotalShownPlain
 import de.schildbach.wallet.ui.payments.send.maxAmountBound
 import de.schildbach.wallet.ui.payments.send.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
@@ -89,11 +91,21 @@ data class InternalTransferConfirm(
     val recipientAmount: Dash
         get() = if (coreFeeIncluded) amountAfterWithdrawalCoreFee(request.amount) else request.amount
 
+    /** Whether [total] adds the fee to the amount ([confirmFeeAddedToTotal]). */
+    val feeAddedToTotal: Boolean
+        get() = confirmFeeAddedToTotal(request.from, request.to)
+
+    /** Whether the sheet shows [total] without "~" ([confirmTotalShownPlain]). */
+    val totalShownPlain: Boolean
+        get() = confirmTotalShownPlain(request.from)
+
     /**
-     * What leaves the From balance: what the To balance receives plus the fee (for Shielded → Core
-     * the estimate includes the Core fee), null while the fee is unknown.
+     * The confirm sheet's Total: what the To balance receives plus the fee (for Shielded → Core
+     * the estimate includes the Core fee), null while the fee is unknown; for a pair whose fee is
+     * not added ([feeAddedToTotal] false) the amount alone, known while the fee is not.
      */
-    val total: Dash? get() = fee?.let { recipientAmount + it.fee }
+    val total: Dash?
+        get() = if (feeAddedToTotal) fee?.let { recipientAmount + it.fee } else recipientAmount
 }
 
 /**
