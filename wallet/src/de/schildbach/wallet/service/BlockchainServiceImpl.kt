@@ -2051,7 +2051,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
         }
 
         @SuppressLint("Wakelock")
-        private fun checkService() {
+        private suspend fun checkService() {
             log.info("check()")
             val wallet = application.wallet
             if (impediments.isEmpty() && peerGroup == null) {
@@ -2084,7 +2084,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                 peerGroup = PeerGroup(Constants.NETWORK_PARAMETERS, blockChain, headerChain)
                 if (Constants.SUPPORTS_PLATFORM) {
                     platformRepo.platform.setMasternodeListManager(dashSystemService.system.masternodeListManager)
-                    resumeSdkEnginesAtStart()
+                    resumeSdkEngines()
                 }
                 if (resetMNListsOnPeerGroupStart) {
                     resetMNListsOnPeerGroupStart = false
@@ -2883,8 +2883,20 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
 
                 // re-lock inputs of BIP70 payments with an unknown result and keep watching for them
                 pendingDirectPaymentVerifier.resume()
-                // (Owed removals of unconfirmed transactions are applied where this start starts
-                // the SDK engines: resumeSdkEnginesAtStart.)
+                // Finish the removals of unconfirmed transactions whose rows went at this start.
+                // A removal still to be applied with the SDK runtime already open (only this
+                // service restarted, not the process) is applied as the Remove button does it.
+                // Under the removal lock, as is every engine start of this service
+                // (resumeSdkEngines): no start is issued while a removal reloads the manager.
+                serviceScope.launch {
+                    applyTxRemovalsMutex.withLock {
+                        if (unconfirmedTxRemovalService.hasUnapplied()) {
+                            applyOwedTxRemovalsLocked()
+                        } else {
+                            unconfirmedTxRemovalService.finishOwed()
+                        }
+                    }
+                }
                 peerConnectivityListener = PeerConnectivityListener()
                 blockchainStateDataProvider.setConnectedPeerCount(0)
                 broadcastPeerState(0)
@@ -3221,7 +3233,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                     // harmlessly re-kicks what init() already started. Scoped to the
                     // post-cutover branch: the pre-cutover path keeps its original
                     // resume()-at-peergroup-start behavior, unchanged.
-                    resumeSdkEnginesAtStart()
+                    resumeSdkEngines()
                 }
 
                 // FIX 2: keep the DASHJ_SYNC_DIAGNOSTIC toggle effective on a LIVE
@@ -3360,23 +3372,19 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     }
 
     /**
-     * Starts the SDK engines for this service start ([PlatformSyncService.resume]), after applying
-     * a removal of unconfirmed transactions still owed (only this service restarted, not the
-     * process, so the SDK runtime is open with the rows). One sequence, so no start kick is issued
-     * while [applyUnconfirmedTxRemovals] stops the engines and reloads the wallet manager: a kick
-     * issued then would start the engine on the manager being closed. The engines are started
-     * whatever the removal did (the call is idempotent), and the removals whose rows are gone are
-     * then settled.
+     * Starts the SDK engines for this service start ([PlatformSyncService.resume]) under
+     * [applyTxRemovalsMutex]: a start kick issued while a removal stops the engines and reloads
+     * the wallet manager would start the engine on the manager being closed. Called inline from
+     * the start's own work, which teardown waits for.
      */
-    private fun resumeSdkEnginesAtStart() {
-        serviceScope.launch {
-            if (unconfirmedTxRemovalService.hasUnapplied()) applyUnconfirmedTxRemovals()
-            platformSyncService.resume()
-            unconfirmedTxRemovalService.finishOwed()
-        }
+    private suspend fun resumeSdkEngines() = applyTxRemovalsMutex.withLock {
+        platformSyncService.resume()
     }
 
-    /** One [applyUnconfirmedTxRemovals] at a time, from its engine stop to its engine start. */
+    /**
+     * One [applyUnconfirmedTxRemovals] at a time, from its engine stop to its engine start, and no
+     * engine start of this service ([resumeSdkEngines]) in the middle of one.
+     */
     private val applyTxRemovalsMutex = Mutex()
 
     /**
@@ -3390,7 +3398,10 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
      * start. Serialized whole ([applyTxRemovalsMutex]): a second command never stops, reloads or
      * starts the engines in the middle of another's sequence.
      */
-    private suspend fun applyUnconfirmedTxRemovals() = applyTxRemovalsMutex.withLock {
+    private suspend fun applyUnconfirmedTxRemovals() = applyTxRemovalsMutex.withLock { applyOwedTxRemovalsLocked() }
+
+    /** [applyUnconfirmedTxRemovals]'s sequence; the caller holds [applyTxRemovalsMutex]. */
+    private suspend fun applyOwedTxRemovalsLocked() {
         val sdkOwnsL1 = try {
             cutoverCoordinator.sdkOwnsL1Flow().first()
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -3399,7 +3410,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
             log.warn("could not read the L1 ownership; not applying the transaction removals now", e)
             false
         }
-        if (!sdkOwnsL1) return@withLock
+        if (!sdkOwnsL1) return
         // The engines are stopped and the manager replaced only under the funding lock held
         // exclusive, which a payment under way holds shared: nothing selecting coins, broadcasting
         // or consuming a reservation is cut off, and no send runs across the swap. Exclusive is
@@ -3423,7 +3434,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
         }
         if (!applied) {
             log.warn("a payment kept the funding lock; the transaction removals are applied at the next start")
-            return@withLock
+            return
         }
         // Not in a finally: a cancellation here is the service going away, and its next start
         // starts the engines (and applies whatever is still owed) anyway.
