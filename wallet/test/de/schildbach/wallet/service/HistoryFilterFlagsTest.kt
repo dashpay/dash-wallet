@@ -30,6 +30,7 @@ import de.schildbach.wallet.service.platform.sdk.AssetLockKind
 import de.schildbach.wallet.service.platform.sdk.L1TxUiDirection
 import de.schildbach.wallet.service.platform.sdk.L1TxUiRecord
 import de.schildbach.wallet.service.platform.sdk.L1TxUiStatus
+import de.schildbach.wallet.service.platform.sdk.ResolvedTxContact
 import de.schildbach.wallet.service.platform.sdk.ShieldedActivityDirection
 import de.schildbach.wallet.service.platform.sdk.TX_TYPE_KIND_ASSET_LOCK
 import de.schildbach.wallet.service.platform.sdk.TX_TYPE_KIND_COINBASE
@@ -154,8 +155,8 @@ class HistoryFilterFlagsTest {
         assertEquals(FLAG_SHIELDED_RECEIVED, planL1TxRow(unlock, AssetLockKind.UNSHIELD).filterFlags)
         assertEquals(FLAG_RECEIVED, planL1TxRow(unlock, AssetLockKind.UNSHIELD_EXTERNAL).filterFlags)
         // A kind on a direction its shape does not apply it to changes nothing.
-        assertEquals(FLAG_SENT, l1CategoryFlags(FLAG_SENT, lockOut, AssetLockKind.UNSHIELD))
-        assertEquals(FLAG_RECEIVED, l1CategoryFlags(FLAG_RECEIVED, unlock, AssetLockKind.SHIELD))
+        assertEquals(FLAG_SENT, l1CategoryFlags(FLAG_SENT, lockOut, AssetLockKind.UNSHIELD, false))
+        assertEquals(FLAG_RECEIVED, l1CategoryFlags(FLAG_RECEIVED, unlock, AssetLockKind.SHIELD, false))
     }
 
     @Test
@@ -163,15 +164,74 @@ class HistoryFilterFlagsTest {
         val coinbase = record(L1TxUiDirection.INCOMING, 1_000L, TX_TYPE_KIND_COINBASE)
         assertEquals(
             FLAG_COINJOIN or FLAG_REWARDS,
-            l1CategoryFlags(FLAG_COINJOIN or FLAG_RECEIVED, coinbase, null)
+            l1CategoryFlags(FLAG_COINJOIN or FLAG_RECEIVED, coinbase, null, false)
         )
         val lock = record(L1TxUiDirection.INTERNAL, -241L, TX_TYPE_KIND_ASSET_LOCK)
         assertEquals(
             FLAG_GIFT_CARD or FLAG_SHIELDED_SENT,
-            l1CategoryFlags(FLAG_GIFT_CARD or FLAG_SENT, lock, AssetLockKind.SHIELD)
+            l1CategoryFlags(FLAG_GIFT_CARD or FLAG_SENT, lock, AssetLockKind.SHIELD, false)
         )
         // A kind change replaces the previous kind's categories.
-        assertEquals(FLAG_SHIELDED_SENT, l1CategoryFlags(FLAG_SENT or FLAG_SHIELDED_SENT, lock, AssetLockKind.SHIELD))
+        assertEquals(FLAG_SHIELDED_SENT, l1CategoryFlags(FLAG_SENT or FLAG_SHIELDED_SENT, lock, AssetLockKind.SHIELD, false))
+    }
+
+    // ── Proven plain internal transfers: no movement category ─────────
+
+    @Test
+    fun plainInternal_clearsAStaleSentOrReceived_keepsGiftCardAndCoinJoin_idempotent() {
+        for (direction in listOf(L1TxUiDirection.INTERNAL, L1TxUiDirection.COINJOIN)) {
+            for (typeKind in listOf(TX_TYPE_KIND_STANDARD, TX_TYPE_KIND_COINJOIN)) {
+                val internal = record(direction, -200L, typeKind)
+                val label = "$direction/$typeKind"
+                assertEquals(label, 0, l1CategoryFlags(FLAG_SENT, internal, null, false))
+                assertEquals(label, 0, l1CategoryFlags(FLAG_SENT or FLAG_RECEIVED, internal, null, false))
+                assertEquals(label, FLAG_COINJOIN, l1CategoryFlags(FLAG_COINJOIN or FLAG_SENT, internal, null, false))
+                assertEquals(label, FLAG_GIFT_CARD, l1CategoryFlags(FLAG_GIFT_CARD or FLAG_SENT, internal, null, false))
+                // Idempotent.
+                assertEquals(label, 0, l1CategoryFlags(0, internal, null, false))
+                assertEquals(label, FLAG_COINJOIN, l1CategoryFlags(FLAG_COINJOIN, internal, null, false))
+            }
+        }
+    }
+
+    @Test
+    fun internalWithoutProof_keepsItsFlags() {
+        // An asset lock / unlock recorded INTERNAL whose kind is unresolved: never cleared.
+        val lock = record(L1TxUiDirection.INTERNAL, -241L, TX_TYPE_KIND_ASSET_LOCK)
+        assertEquals(FLAG_SENT, l1CategoryFlags(FLAG_SENT, lock, null, false))
+        val unlock = record(L1TxUiDirection.INTERNAL, -241L, 7)
+        assertEquals(FLAG_SENT, l1CategoryFlags(FLAG_SENT, unlock, null, false))
+        // A type kind not known yet (the per-account event feed), or one this app does not know.
+        val unknown = record(L1TxUiDirection.INTERNAL, -200L, TX_TYPE_KIND_UNKNOWN)
+        assertEquals(FLAG_SENT, l1CategoryFlags(FLAG_SENT, unknown, null, false))
+        val future = record(L1TxUiDirection.INTERNAL, -200L, 9)
+        assertEquals(FLAG_SENT, l1CategoryFlags(FLAG_SENT, future, null, false))
+        // A contact-shaped row takes its direction from the engine's signed net.
+        val internal = record(L1TxUiDirection.INTERNAL, -200L)
+        assertEquals(FLAG_SENT, l1CategoryFlags(FLAG_SENT, internal, null, true))
+        // Plain sends and receives are unaffected.
+        assertEquals(FLAG_SENT, l1CategoryFlags(FLAG_SENT, record(L1TxUiDirection.OUTGOING, -1_000L), null, false))
+        assertEquals(FLAG_RECEIVED, l1CategoryFlags(FLAG_RECEIVED, record(L1TxUiDirection.INCOMING, 1_000L), null, false))
+    }
+
+    @Test
+    fun internalCoinbaseAndMasternode_keepTheirOwnCategory() {
+        val coinbase = record(L1TxUiDirection.INTERNAL, 1_000L, TX_TYPE_KIND_COINBASE)
+        assertEquals(FLAG_REWARDS, l1CategoryFlags(FLAG_SENT, coinbase, null, false))
+        for (kind in listOf(2, 3, 4, 5)) {
+            val mn = record(L1TxUiDirection.INTERNAL, -200L, kind)
+            assertEquals("kind $kind", FLAG_MASTERNODE, l1CategoryFlags(FLAG_SENT, mn, null, false))
+        }
+    }
+
+    @Test
+    fun contactRowWithInternalRecord_keepsItsSignedNetDirection() {
+        val internal = record(L1TxUiDirection.INTERNAL, -200L)
+        val contact = ResolvedTxContact(username = "name", displayName = null, avatarUrl = null, userId = "user")
+        assertEquals(FLAG_SENT, planL1TxRow(internal, contact = contact, contactSignedNet = -100_000L).filterFlags)
+        assertEquals(FLAG_RECEIVED, planL1TxRow(internal, contact = contact, contactSignedNet = 100_000L).filterFlags)
+        // No engine net: the shape falls through to "Internal", which fits no category.
+        assertEquals(0, planL1TxRow(internal, contact = contact, contactSignedNet = null).filterFlags)
     }
 
     // ── SDK display pass: re-flag of rows cached before the categories ──
@@ -201,6 +261,50 @@ class HistoryFilterFlagsTest {
             kindByTxid = mapOf(txid to AssetLockKind.SHIELD)
         )
         assertEquals(FLAG_COINJOIN or FLAG_SHIELDED_SENT, plan.updates.single().filterFlags)
+    }
+
+    @Test
+    fun displayPass_clearsTheSentOfAPreCutoverInternalRow_idempotent() {
+        // The dashj writer cached a self-payment as "Internal" with Sent; nothing else
+        // rewrites a non-plain title, so the category pass is what repairs it.
+        // Net includes the 200-duff fee; the row shows the fee-free value.
+        val internal = record(L1TxUiDirection.INTERNAL, -10_200L)
+        val row = cached(resolve(R.string.transaction_row_status_sent_internally), FLAG_SENT, value = -10_000L)
+            .copy(iconType = TxDisplayCacheEntry.ICON_INTERNAL, iconBgType = TxDisplayCacheEntry.BG_SENT)
+        val plan = planL1DisplaySync(listOf(internal), mapOf(txid to row), emptySet(), resolve, now)
+        assertEquals(row.copy(filterFlags = 0), plan.updates.single())
+        val again = planL1DisplaySync(listOf(internal), mapOf(txid to plan.updates.single()), emptySet(), resolve, now)
+        assertTrue(again.updates.isEmpty())
+
+        // A CoinJoin row keeps its CoinJoin bit, a gift-card row its gift-card bit.
+        val mixing = cached("Mixing", FLAG_COINJOIN or FLAG_SENT)
+        val mixed = planL1DisplaySync(
+            listOf(record(L1TxUiDirection.COINJOIN, -200L, TX_TYPE_KIND_COINJOIN)),
+            mapOf(txid to mixing), emptySet(), resolve, now
+        )
+        assertEquals(FLAG_COINJOIN, mixed.updates.single().filterFlags)
+        val giftCard = row.copy(filterFlags = FLAG_GIFT_CARD or FLAG_SENT)
+        val gift = planL1DisplaySync(listOf(internal), mapOf(txid to giftCard), emptySet(), resolve, now)
+        assertEquals(FLAG_GIFT_CARD, gift.updates.single().filterFlags)
+    }
+
+    @Test
+    fun displayPass_leavesAnInternalRowWithoutProofOrWithAContact() {
+        val row = cached(resolve(R.string.transaction_row_status_sent_internally), FLAG_SENT, value = -200L)
+            .copy(iconType = TxDisplayCacheEntry.ICON_INTERNAL, iconBgType = TxDisplayCacheEntry.BG_SENT)
+        for (typeKind in listOf(TX_TYPE_KIND_UNKNOWN, TX_TYPE_KIND_ASSET_LOCK, 7)) {
+            val plan = planL1DisplaySync(
+                listOf(record(L1TxUiDirection.INTERNAL, -200L, typeKind)), mapOf(txid to row), emptySet(), resolve, now
+            )
+            assertTrue("type $typeKind", plan.updates.all { it.filterFlags == FLAG_SENT })
+        }
+        // A cached contact payment whose record reads INTERNAL keeps its Sent.
+        val contactRow = cached(resolve(R.string.transaction_row_status_sent), FLAG_SENT, value = -100_000L)
+            .copy(contactUserId = "user", contactUsername = "name")
+        val plan = planL1DisplaySync(
+            listOf(record(L1TxUiDirection.INTERNAL, -200L)), mapOf(txid to contactRow), emptySet(), resolve, now
+        )
+        assertTrue(plan.updates.all { it.filterFlags == FLAG_SENT })
     }
 
     @Test
