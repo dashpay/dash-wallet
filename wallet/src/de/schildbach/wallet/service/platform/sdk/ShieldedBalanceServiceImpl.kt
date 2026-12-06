@@ -18,7 +18,9 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import android.content.Context
+import android.os.SystemClock
 import dagger.hilt.android.qualifiers.ApplicationContext
+import de.schildbach.wallet.AppForegroundMonitor
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlin.coroutines.EmptyCoroutineContext
@@ -27,6 +29,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -35,6 +38,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
@@ -44,6 +49,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -53,6 +60,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.bitcoinj.core.Transaction
 import org.bitcoinj.core.Utils
 import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.util.readRetryDelayMs
 import org.dashfoundation.dashsdk.Network
 import org.dashfoundation.dashsdk.Sdk
 import org.dashfoundation.dashsdk.errors.DashSdkError
@@ -67,6 +75,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -436,6 +445,197 @@ internal fun mapShieldedSyncStatus(
 }
 
 /**
+ * When to force a shielded pass on top of the SDK's own ~60-second loop — the
+ * iOS `ShieldedSyncFreshnessPolicy` (`PlatformAddressSyncCoordinator.swift`),
+ * pure and host-testable. Spends from another device on the same seed raise no
+ * local signal, and a stalled or failing loop would otherwise leave the
+ * balance old for minutes, so a watchdog checks the age of the last full scan.
+ *
+ * All times are MONOTONIC milliseconds (`SystemClock.elapsedRealtime`), never
+ * the wall clock: a clock step must not make a scan look fresh or ancient.
+ * The baseline is the last SUCCEEDED (not skipped) pass of the bound wallet,
+ * or, before the first one, when monitoring started. Nothing is forced while
+ * a pass is running or a forced refresh is already in flight.
+ */
+internal object ShieldedSyncFreshnessPolicy {
+    /** How often the foreground watchdog checks the scan age. */
+    const val WATCHDOG_INTERVAL_MS = 15_000L
+
+    /** The watchdog forces a pass once the last full scan is this old. */
+    const val MAXIMUM_FULL_SCAN_AGE_MS = 90_000L
+
+    /** Coming to the foreground forces a pass once the last full scan is this old. */
+    const val FOREGROUND_FRESHNESS_GRACE_MS = 30_000L
+
+    fun shouldRefreshForWatchdog(
+        nowMs: Long,
+        lastFullScanAtMs: Long?,
+        monitoringStartedAtMs: Long,
+        isSyncing: Boolean,
+        refreshInFlight: Boolean
+    ): Boolean = isOlderThan(
+        MAXIMUM_FULL_SCAN_AGE_MS, nowMs, lastFullScanAtMs, monitoringStartedAtMs, isSyncing, refreshInFlight
+    )
+
+    fun shouldRefreshOnForeground(
+        nowMs: Long,
+        lastFullScanAtMs: Long?,
+        monitoringStartedAtMs: Long,
+        isSyncing: Boolean,
+        refreshInFlight: Boolean
+    ): Boolean = isOlderThan(
+        FOREGROUND_FRESHNESS_GRACE_MS, nowMs, lastFullScanAtMs, monitoringStartedAtMs, isSyncing, refreshInFlight
+    )
+
+    private fun isOlderThan(
+        thresholdMs: Long,
+        nowMs: Long,
+        lastFullScanAtMs: Long?,
+        monitoringStartedAtMs: Long,
+        isSyncing: Boolean,
+        refreshInFlight: Boolean
+    ): Boolean {
+        if (isSyncing || refreshInFlight) return false
+        val baselineMs = lastFullScanAtMs ?: monitoringStartedAtMs
+        return nowMs - baselineMs >= thresholdMs
+    }
+}
+
+/** What [ShieldedBalanceServiceImpl.observeDisplayedShieldedBalance] currently shows. */
+internal sealed class ShieldedDisplayState {
+    data class Shown(val balance: Dash) : ShieldedDisplayState()
+
+    /** The note store can't be read: consumers fail closed. */
+    object Unreadable : ShieldedDisplayState()
+
+    /**
+     * A local spend is reconciling and this runtime has no in-process baseline (a
+     * reconciliation restored from the durable marker after a restart, or nothing
+     * published yet): the store reading is not trusted, so consumers show "Syncing…".
+     */
+    object Pending : ShieldedDisplayState()
+}
+
+/** What the display-hold state machine does with one reading (see [decideShieldedDisplay]). */
+internal enum class ShieldedDisplayDecision {
+    /** Show the store reading (and end any hold). */
+    PUBLISH,
+
+    /** Start holding the last published balance through a local spend's transient zero. */
+    START_HOLD,
+
+    /**
+     * Start holding the last published balance through a zero that a successful pass
+     * reported as a spend ([ShieldedPassSignal.SPENT_TO_ZERO]), with no local spend involved.
+     */
+    START_PASS_HOLD,
+
+    /**
+     * Keep showing the last published balance for a short grace while the pass result
+     * that explains a zero is still on its way ([ShieldedHoldKind.AWAITING_PASS]).
+     */
+    AWAIT_PASS_RESULT,
+
+    /** Keep showing the held balance. */
+    KEEP_HOLDING,
+
+    /** Show nothing yet ([ShieldedDisplayState.Pending]); the reading does not become the baseline. */
+    PENDING
+}
+
+/** Why the display is holding the last published balance (see [decideShieldedDisplay]). */
+internal enum class ShieldedHoldKind {
+    /** A local spend's transient zero; also released when the reconciliation settles. */
+    RECONCILIATION,
+
+    /** A zero from a pass that reported newly spent notes; released only by the store or the window. */
+    PASS_EVIDENCE,
+
+    /** A zero outside a local spend, waiting (a short grace) for the pass result that explains it. */
+    AWAITING_PASS
+}
+
+/** What the latest completed pass, not yet matched to a reading, says about a zero reading. */
+internal enum class ShieldedPassSignal {
+    /**
+     * No unmatched pass result within the grace that read zero itself (a result that
+     * read above zero is an earlier pass's and explains no zero).
+     */
+    NONE,
+
+    /** A successful pass of this wallet spent notes and read zero ([ShieldedPassResult.spentToZero]). */
+    SPENT_TO_ZERO,
+
+    /** A completed pass that read zero without spending notes: it explains the zero as a real one. */
+    OTHER
+}
+
+/**
+ * The display half of the shielded balance — the iOS
+ * `handleShieldedBalanceResult` hold rule, pure and host-testable.
+ *
+ * A spend's spent nullifiers and its change note can land in the note store in
+ * different passes (a spend that straddles a chunk boundary has its nullifier
+ * processed before its change note), so mid-spend the store can read ZERO for
+ * a wallet that still has funds. Showing that zero makes the funds look gone;
+ * showing "Syncing…" for the whole reconciliation (up to a minute on testnet)
+ * hides a balance the user just saw. So, with a [storeReading] of zero after a
+ * published balance above zero ([lastPublished]):
+ *
+ * - A local spend is [reconciling] (which includes one still in flight): START_HOLD.
+ * - Otherwise the pass result decides, the iOS `balance == 0 && newlySpent > 0 &&
+ *   previous > 0` rule. The note store commits a pass before the SDK emits that
+ *   pass's result, but the two reach this collector in either order, so:
+ *   [ShieldedPassSignal.SPENT_TO_ZERO] (a same-seed spend from another device or
+ *   another app, a partly scanned spend): START_PASS_HOLD;
+ *   [ShieldedPassSignal.OTHER]: PUBLISH; no result yet: AWAIT_PASS_RESULT, a
+ *   short bounded grace that shows the last balance until a result arrives
+ *   ([holdWindowEnded] then publishes the zero).
+ *
+ * Every other reading publishes at once, nonzero intermediate readings included.
+ *
+ * - Holding ([hold]): release (publish the reading) as soon as the store reads
+ *   above zero or the bounded window has ended ([holdWindowEnded]) — a genuine
+ *   spend of everything must end at zero. A [ShieldedHoldKind.RECONCILIATION]
+ *   hold is also released when the reconciliation settles; a
+ *   [ShieldedHoldKind.PASS_EVIDENCE] hold has no reconciliation to wait for, so
+ *   only the store and the window end it. A [ShieldedHoldKind.AWAITING_PASS]
+ *   grace is re-decided on every input like a fresh reading.
+ * - Not holding, [reconciling], and no in-process baseline ([lastPublished]
+ *   null: a reconciliation restored from the durable marker after a restart,
+ *   or one that began before this runtime published anything): PENDING. The
+ *   store can still count the spend's reserved inputs or read an intermediate
+ *   balance, and there is no earlier figure that is known to be right, so
+ *   nothing is shown (and nothing becomes the baseline) until the
+ *   reconciliation settles.
+ */
+internal fun decideShieldedDisplay(
+    storeReading: Dash,
+    reconciling: Boolean,
+    lastPublished: Dash?,
+    hold: ShieldedHoldKind?,
+    holdWindowEnded: Boolean,
+    passSignal: ShieldedPassSignal
+): ShieldedDisplayDecision = when {
+    hold == ShieldedHoldKind.RECONCILIATION || hold == ShieldedHoldKind.PASS_EVIDENCE ->
+        if (storeReading.isPositive || holdWindowEnded || (hold == ShieldedHoldKind.RECONCILIATION && !reconciling)) {
+            ShieldedDisplayDecision.PUBLISH
+        } else {
+            ShieldedDisplayDecision.KEEP_HOLDING
+        }
+    reconciling && lastPublished == null -> ShieldedDisplayDecision.PENDING
+    storeReading.isZero && lastPublished != null && lastPublished.isPositive -> when {
+        reconciling -> ShieldedDisplayDecision.START_HOLD
+        passSignal == ShieldedPassSignal.SPENT_TO_ZERO -> ShieldedDisplayDecision.START_PASS_HOLD
+        passSignal == ShieldedPassSignal.OTHER -> ShieldedDisplayDecision.PUBLISH
+        hold == ShieldedHoldKind.AWAITING_PASS && holdWindowEnded -> ShieldedDisplayDecision.PUBLISH
+        hold == ShieldedHoldKind.AWAITING_PASS -> ShieldedDisplayDecision.KEEP_HOLDING
+        else -> ShieldedDisplayDecision.AWAIT_PASS_RESULT
+    }
+    else -> ShieldedDisplayDecision.PUBLISH
+}
+
+/**
  * App-neutral view of one tracked shielded-top-up asset lock
  * (`asset_locks` row with `fundingTypeRaw == 5`).
  * [statusRaw]: 0 Built, 1 Broadcast, 2 InstantSendLocked, 3 ChainLocked,
@@ -448,12 +648,24 @@ internal fun mapShieldedSyncStatus(
  * [balanceCredits] is the balance THAT pass observed (the SDK's per-pass
  * spendable total, credits) — settlement compares these, never a later
  * re-read, so buffered results can't make two different passes look stable.
+ *
+ * [newlySpent] is how many of this wallet's notes the pass found spent (the
+ * SDK's wallet-scoped count): with a zero [balanceCredits] it is the display
+ * hold's evidence that a zero came from a spend ([decideShieldedDisplay]).
  */
 class ShieldedPassResult(
     val walletId: ByteArray,
     val outcome: Outcome,
-    val balanceCredits: Long
+    val balanceCredits: Long,
+    val newlySpent: Int
 ) {
+    /**
+     * The iOS `balance == 0 && newlySpent > 0` evidence: a successful pass that
+     * spent notes of this wallet and left it reading zero.
+     */
+    val spentToZero: Boolean
+        get() = outcome == Outcome.SUCCEEDED && newlySpent > 0 && balanceCredits == 0L
+
     enum class Outcome {
         /** The pass walked Platform and succeeded: settlement evidence. */
         SUCCEEDED,
@@ -485,8 +697,41 @@ data class PendingWalletShieldLock(
      * That answer is unauthenticated (it does not prove this wallet's credit exists), so it only
      * stops automatic resume retries ([retrySuppressed]); it never makes a lock settled.
      */
-    val platformConsumed: Boolean = false
+    val platformConsumed: Boolean = false,
+    /**
+     * The raw 43-byte Orchard recipient the SDK recorded for this lock when it was built
+     * (`AssetLockEntity.shieldedRecipientRaw43`): the sender's own address for a self-shield,
+     * the payee's for an External Send. A resume must pay it (the SDK refuses any other with
+     * `AssetLockRecipientMismatch`). Null for a lock tracked before the SDK recorded recipients;
+     * only such a lock is resumed to the wallet's default address. Kept out of [toString].
+     */
+    val shieldedRecipientRaw43: ByteArray? = null
 ) {
+    override fun equals(other: Any?): Boolean =
+        other is PendingWalletShieldLock &&
+            outPointHex == other.outPointHex &&
+            statusRaw == other.statusRaw &&
+            amountDuffs == other.amountDuffs &&
+            coinJoinFunded == other.coinJoinFunded &&
+            platformConsumed == other.platformConsumed &&
+            shieldedRecipientRaw43.contentEquals(other.shieldedRecipientRaw43)
+
+    override fun hashCode(): Int {
+        var result = outPointHex.hashCode()
+        result = 31 * result + statusRaw
+        result = 31 * result + amountDuffs.hashCode()
+        result = 31 * result + coinJoinFunded.hashCode()
+        result = 31 * result + platformConsumed.hashCode()
+        result = 31 * result + shieldedRecipientRaw43.contentHashCode()
+        return result
+    }
+
+    /** Never prints the recipient. */
+    override fun toString(): String =
+        "PendingWalletShieldLock(outPointHex=$outPointHex, statusRaw=$statusRaw, amountDuffs=$amountDuffs, " +
+            "coinJoinFunded=$coinJoinFunded, platformConsumed=$platformConsumed, " +
+            "recipientRecorded=${shieldedRecipientRaw43 != null})"
+
     /**
      * Resumable = pending: the SDK row is not `Consumed` (4), the ONLY terminal
      * status. Includes `Built` (0): a persisted Built row only survives an
@@ -598,6 +843,59 @@ internal fun classifyCoinJoinFunding(
 // ── Source seam ───────────────────────────────────────────────────────
 
 /**
+ * The lowest-[index] row of [rows] that is not [isUsed], or null when every row is used (or
+ * there are none). No fallback to a used row: see [ShieldedSource.unusedPlatformAddressOrNull].
+ */
+internal fun <T, K : Comparable<K>> lowestUnusedOrNull(rows: List<T>, isUsed: (T) -> Boolean, index: (T) -> K): T? =
+    rows.filter { !isUsed(it) }.minByOrNull(index)
+
+/**
+ * The row Receive advertises ([ShieldedBalanceService.platformReceiveAddress]): [lowestUnusedOrNull]
+ * over the rows that are not [isReserved] — held by a pending Core → Platform funding
+ * ([reservedPlatformAddressHashes]), whose sweep is about to credit them, so they are never shown
+ * to payers (checklist 4.15). The one rule both Receive and [unadvertisedOwnRowOrNull] use, so the
+ * row a self-payment avoids is the row Receive actually shows. Pure — host-testable.
+ */
+internal fun <T, K : Comparable<K>> advertisedRowOrNull(
+    rows: List<T>,
+    isUsed: (T) -> Boolean,
+    isReserved: (T) -> Boolean,
+    index: (T) -> K
+): T? = lowestUnusedOrNull(rows.filterNot(isReserved), isUsed, index)
+
+/**
+ * An own Platform address row for a SELF-payment (internal transfer destination, self-unshield
+ * target, asset-lock remainder) that Receive never advertises (checklist 4.15): never the row
+ * [advertisedRowOrNull] picks over ALL of [rows] with the same [isReserved] (the one
+ * [ShieldedBalanceService.platformReceiveAddress] shows), so pass the wallet's whole address list,
+ * not a pre-filtered one. Never an [isReserved] row either: a pending Core → Platform funding is
+ * still to credit it. Among the other rows that are [eligible]: the lowest-index UNUSED one. Never
+ * a used row: a used address was advertised and paid before, so a payer who had it could link the
+ * self-payment to the wallet. Null when there is no such row; every caller then refuses before
+ * submitting anything. Pure — host-testable.
+ */
+internal fun <T, K : Comparable<K>> unadvertisedOwnRowOrNull(
+    rows: List<T>,
+    isUsed: (T) -> Boolean,
+    isReserved: (T) -> Boolean,
+    index: (T) -> K,
+    eligible: (T) -> Boolean = { true }
+): T? {
+    val advertised = advertisedRowOrNull(rows, isUsed, isReserved, index)
+    return rows.filter { it !== advertised && !isUsed(it) && !isReserved(it) && eligible(it) }.minByOrNull(index)
+}
+
+/**
+ * An own Platform address row picked for a self-payment ([ShieldedSource.ownPlatformAddressOrNull]):
+ * its bech32m [address] and [reservationHashHex], the hex P2PKH hash the reservation sets
+ * ([reservedPlatformAddressHashes], [isReservedPlatformRow]) key it on — null for a row that is
+ * not P2PKH, which no reservation can hold. Never logged: [toString] is redacted.
+ */
+class OwnPlatformAddress(val address: String, val reservationHashHex: String?) {
+    override fun toString(): String = "OwnPlatformAddress(<redacted>)"
+}
+
+/**
  * Seam over the Kotlin SDK's shielded surface
  * ([org.dashfoundation.dashsdk.wallet.PlatformWalletManager]'s shielded
  * section + the shielded Room DAOs + [ShieldedProver]), so the
@@ -693,14 +991,56 @@ interface ShieldedSource {
     suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray?
 
     /**
-     * The wallet's own DIP-17 Platform receive address (bech32m) — the
-     * unshield-to-self target. Null when the SDK's address store has no
-     * row for the wallet yet.
+     * An own DIP-17 Platform address (bech32m) for self-payments — the
+     * unshield-to-self target and the internal transfers' Platform
+     * destination — that is never the one Receive advertises
+     * ([unadvertisedOwnRowOrNull]), never a used one and never one held by
+     * [reservedHashes] ([reservedPlatformAddressHashes]). Null when the SDK's
+     * address store has no such row for the wallet.
      */
-    suspend fun ownPlatformAddressOrNull(walletId: ByteArray): String?
+    suspend fun ownPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): OwnPlatformAddress?
+
+    /**
+     * The wallet's lowest-index UNUSED DIP-17 Platform address (bech32m) not held by
+     * [reservedHashes] ([advertisedRowOrNull]), or null when the SDK's address store has no such
+     * row for the wallet. Neither this nor [ownPlatformAddressOrNull] ever returns a used address:
+     * this one is shown to payers, and reusing an address would link their payments.
+     */
+    suspend fun unusedPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String?
 
     /** Type 15: shield credits into the wallet's own pool. Blocks for the proof. */
     suspend fun shield(walletId: ByteArray, amountCredits: Long)
+
+    /**
+     * Type 15 to a THIRD PARTY: shield credits from the wallet's Platform payment addresses
+     * to [recipientRaw43] (the SDK refuses an address of this wallet's own shielded account).
+     * Blocks for the proof. Default throws: only the production source (and fakes that
+     * exercise it) need it.
+     */
+    suspend fun shieldToRecipient(walletId: ByteArray, recipientRaw43: ByteArray, amountCredits: Long): Unit =
+        throw UnsupportedOperationException("shield to a recipient not supported by this source")
+
+    /**
+     * Type 21 to a THIRD PARTY: shield credits from the managed identity [identityId]
+     * (32 bytes) to [recipientRaw43]. Blocks for the proof. Default throws: only the
+     * production source (and fakes that exercise it) need it.
+     */
+    suspend fun shieldFromIdentityToRecipient(
+        walletId: ByteArray,
+        identityId: ByteArray,
+        recipientRaw43: ByteArray,
+        amountCredits: Long
+    ): Unit = throw UnsupportedOperationException("identity shield to a recipient not supported by this source")
+
+    /**
+     * Type 21 self-shield: shield credits from the managed identity [identityId] (32 bytes)
+     * into this wallet's OWN shielded pool (account 0's default Orchard address; the SDK has no
+     * recipient parameter here and refuses an own address on the to-recipient entry point).
+     * Blocks for the proof. Default throws: only the production source (and fakes that
+     * exercise it) need it.
+     */
+    suspend fun shieldFromIdentity(walletId: ByteArray, identityId: ByteArray, amountCredits: Long): Unit =
+        throw UnsupportedOperationException("identity self-shield not supported by this source")
 
     /**
      * Type 18: build an L1 asset lock of [amountDuffs] from the SDK
@@ -760,6 +1100,20 @@ interface ShieldedSource {
 
     /** Type 19: shielded → Core L1. Blocks for the proof. */
     suspend fun withdraw(walletId: ByteArray, toCoreAddress: String, amountCredits: Long, coreFeePerByte: Int)
+
+    /**
+     * Type 22: shielded → existing identity [identityId] (32 bytes). Blocks for the proof.
+     * Default throws: only the production source (and fakes that exercise it) need it.
+     */
+    suspend fun identityTopUpFromPool(walletId: ByteArray, identityId: ByteArray, amountCredits: Long): Unit =
+        throw UnsupportedOperationException("identity top-up from the pool not supported by this source")
+
+    /**
+     * The flat 2-action pool fee in credits for [kind]. Default throws: only the
+     * production source (and fakes that exercise it) need it.
+     */
+    suspend fun estimateSpendFeeCredits(kind: ShieldedFeeKind): Long =
+        throw UnsupportedOperationException("fee estimate not supported by this source")
 }
 
 /** Production [ShieldedSource]: boots the SDK on demand. */
@@ -817,7 +1171,7 @@ internal class DashSdkShieldedSource(
                         it.skipped || it.cooldownSkip -> ShieldedPassResult.Outcome.SKIPPED
                         else -> ShieldedPassResult.Outcome.SUCCEEDED
                     }
-                    ShieldedPassResult(it.walletId, outcome, it.balance)
+                    ShieldedPassResult(it.walletId, outcome, it.balance, it.newlySpent)
                 }
         )
     }
@@ -845,19 +1199,69 @@ internal class DashSdkShieldedSource(
     override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? =
         manager().shieldedDefaultAddress(walletId, account = 0)
 
-    override suspend fun ownPlatformAddressOrNull(walletId: ByteArray): String? {
-        // Mirror the example app's nextPlatformReceiveAddress: lowest
-        // unused DIP-17 index; fall back to the lowest-index row of any
-        // state (reusing our OWN used address is harmless for a
-        // self-unshield, and better than failing).
+    override suspend fun ownPlatformAddressOrNull(
+        walletId: ByteArray,
+        reservedHashes: Set<String>
+    ): OwnPlatformAddress? {
+        // Never the row Receive advertises (unusedPlatformAddressOrNull): a self-payment must
+        // not land on the address shown to payers (checklist 4.15).
         val rows = database().platformAddressDao().observeByWallet(walletId).first()
-        val row = rows.filter { !it.isUsed }.minByOrNull { it.addressIndex }
-            ?: rows.minByOrNull { it.addressIndex }
-        return row?.address
+        return unadvertisedOwnRowOrNull(
+            rows,
+            isUsed = { it.isUsed },
+            isReserved = { isReservedPlatformRow(reservedHashes, it.addressType, it.addressHash) },
+            index = { it.addressIndex }
+        )?.let { row ->
+            OwnPlatformAddress(row.address, Utils.HEX.encode(row.addressHash).takeIf { row.addressType == 0 })
+        }
+    }
+
+    override suspend fun unusedPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String? {
+        val rows = database().platformAddressDao().observeByWallet(walletId).first()
+        return advertisedRowOrNull(
+            rows,
+            isUsed = { it.isUsed },
+            isReserved = { isReservedPlatformRow(reservedHashes, it.addressType, it.addressHash) },
+            index = { it.addressIndex }
+        )?.address
     }
 
     override suspend fun shield(walletId: ByteArray, amountCredits: Long) =
         manager().shieldedShield(walletId = walletId, amount = amountCredits)
+
+    override suspend fun shieldToRecipient(walletId: ByteArray, recipientRaw43: ByteArray, amountCredits: Long) =
+        manager().shieldedShieldToRecipient(
+            walletId = walletId,
+            recipientRaw43 = recipientRaw43,
+            amount = amountCredits
+        )
+
+    override suspend fun shieldFromIdentityToRecipient(
+        walletId: ByteArray,
+        identityId: ByteArray,
+        recipientRaw43: ByteArray,
+        amountCredits: Long
+    ) {
+        // The proven post-debit identity balance is not needed: the identity balance
+        // reads re-fetch it.
+        manager().shieldedShieldFromIdentityToRecipient(
+            walletId = walletId,
+            identityId = identityId,
+            recipientRaw43 = recipientRaw43,
+            amount = amountCredits
+        )
+    }
+
+    override suspend fun shieldFromIdentity(walletId: ByteArray, identityId: ByteArray, amountCredits: Long) {
+        // As [shieldFromIdentityToRecipient]: the proven post-debit identity balance is not
+        // needed, the identity balance reads re-fetch it. Account 0 (the SDK default), the
+        // account [shieldedDefaultAddress] and every other shielded write here use.
+        manager().shieldedShieldFromIdentity(
+            walletId = walletId,
+            identityId = identityId,
+            amount = amountCredits
+        )
+    }
 
     override suspend fun fundFromAssetLock(
         walletId: ByteArray,
@@ -905,7 +1309,11 @@ internal class DashSdkShieldedSource(
         val rows = db.assetLockDao()
             .observeByWalletAndFundingType(walletId, ASSET_LOCK_FUNDING_TYPE_SHIELDED_TOPUP)
             .first()
-        val locks = rows.map { PendingWalletShieldLock(it.outPointHex, it.statusRaw, it.amountDuffs) }
+        val locks = rows.map {
+            PendingWalletShieldLock(
+                it.outPointHex, it.statusRaw, it.amountDuffs, shieldedRecipientRaw43 = it.shieldedRecipientRaw43
+            )
+        }
         if (locks.none { it.resumable }) return locks
         // Only resumable locks matter to the CoinJoin drain guard; classify
         // them by whether their transaction spends CoinJoin account-0 TXOs.
@@ -973,6 +1381,24 @@ internal class DashSdkShieldedSource(
         amount = amountCredits,
         coreFeePerByte = coreFeePerByte
     )
+
+    override suspend fun identityTopUpFromPool(walletId: ByteArray, identityId: ByteArray, amountCredits: Long) =
+        manager().shieldedIdentityTopUpFromPool(
+            walletId = walletId,
+            identityId = identityId,
+            amount = amountCredits
+        )
+
+    override suspend fun estimateSpendFeeCredits(kind: ShieldedFeeKind): Long =
+        manager().estimateShieldedFee(
+            when (kind) {
+                ShieldedFeeKind.TRANSFER -> ShieldedProver.FeeKind.TransferOrShield
+                ShieldedFeeKind.UNSHIELD -> ShieldedProver.FeeKind.Unshield
+                ShieldedFeeKind.WITHDRAWAL -> ShieldedProver.FeeKind.Withdrawal
+                ShieldedFeeKind.IDENTITY_TOP_UP -> ShieldedProver.FeeKind.IdentityTopUpFromPool
+            },
+            SHIELD_NUM_ACTIONS
+        )
 }
 
 /**
@@ -1099,7 +1525,8 @@ class ShieldedBalanceServiceImpl internal constructor(
      */
     private val sweepScope: CoroutineScope? = null,
     /**
-     * Seed the asset-lock kind ([AssetLockKind.SHIELD]) in-memory the instant a
+     * Seed the asset-lock kind ([AssetLockKind.SHIELD], or [AssetLockKind.SHIELD_EXTERNAL]
+     * for a shield to another wallet's address) in-memory the instant a
      * wallet-shield's funding lock is known, so the first engine-feed
      * classification of this L1 lock already reads "Shielded" instead of
      * momentarily "Internal" — mirroring the transparent/invite paths. No-op
@@ -1112,6 +1539,11 @@ class ShieldedBalanceServiceImpl internal constructor(
      * test can exercise the bound without waiting the production five seconds.
      */
     private val stopLockTimeoutMs: Long = STOP_LOCK_TIMEOUT_MS,
+    /**
+     * How long [stopNativeLoop] waits for a forced pass to return after a native stop before
+     * stopping again; see [stopNativeLoop]. Injectable so a test can run the rounds quickly.
+     */
+    private val forcedSyncDrainSliceMs: Long = FORCED_SYNC_DRAIN_SLICE_MS,
     /**
      * Test seam: runs inside the bring-up, holding [lock], after ready is
      * published and verified — the window where the thread can stall (a slow
@@ -1147,7 +1579,38 @@ class ShieldedBalanceServiceImpl internal constructor(
      * was read, before the readiness-coverage decision — where a stopped
      * session's collector can still be running. No-op in production.
      */
-    private val afterCoverageRead: suspend () -> Unit = {}
+    private val afterCoverageRead: suspend () -> Unit = {},
+    /**
+     * The Core → Platform funding store ([ExternalSendServiceImpl]'s, over the same
+     * [DashPayConfig] keys): its pending addresses are never advertised nor picked for a
+     * self-payment ([reservedPlatformAddressHashes]).
+     */
+    private val platformFundingStore: PlatformFundingStore = DashPayConfigPlatformFundingStore(dashPayConfig),
+    /**
+     * MONOTONIC clock (millis) for the freshness watchdog ([ShieldedSyncFreshnessPolicy]);
+     * prod wires `SystemClock.elapsedRealtime`. Distinct from [clock], the wall clock for
+     * spend rows. The host default is `System.nanoTime`, also monotonic.
+     */
+    private val elapsedRealtime: () -> Long = { System.nanoTime() / 1_000_000L },
+    /**
+     * Whether the app is visible; the freshness watchdog runs only while it is. Prod wires
+     * [AppForegroundMonitor.isForeground] (also the default, which stays false on the host
+     * JVM, so existing tests never see a forced pass).
+     */
+    private val foreground: () -> StateFlow<Boolean> = { AppForegroundMonitor.isForeground },
+    /** [ShieldedSyncFreshnessPolicy.WATCHDOG_INTERVAL_MS]; injectable so a test need not wait 15 s. */
+    private val watchdogIntervalMs: Long = ShieldedSyncFreshnessPolicy.WATCHDOG_INTERVAL_MS,
+    /** The display hold's fixed window ([DISPLAY_HOLD_WINDOW_MS]); injectable for tests. */
+    private val displayHoldWindowMs: Long = DISPLAY_HOLD_WINDOW_MS,
+    /** The display's pass-result grace ([PASS_RESULT_GRACE_MS]); injectable for tests. */
+    private val passResultGraceMs: Long = PASS_RESULT_GRACE_MS,
+    /** The display collector's retry delay after a store read error; injectable for tests. */
+    private val displayReadRetryDelayMs: (Long) -> Long = ::readRetryDelayMs,
+    /**
+     * A shielded write that moves credits to or from a Platform address was submitted (or may
+     * have been): prod wires [PlatformAddressSyncService.schedulePlatformResync]. No-op default.
+     */
+    private val onPlatformBalanceChanged: () -> Unit = {}
 ) : ShieldedBalanceService {
 
     @Inject
@@ -1160,7 +1623,8 @@ class ShieldedBalanceServiceImpl internal constructor(
         assetLockKindResolver: AssetLockKindResolver,
         walletData: de.schildbach.wallet.data.WalletData,
         seamOutputLockRegistry: SeamOutputLockRegistry,
-        fundingGate: de.schildbach.wallet.payments.PendingPaymentFundingGate
+        fundingGate: de.schildbach.wallet.payments.PendingPaymentFundingGate,
+        platformAddressSyncService: dagger.Lazy<PlatformAddressSyncService>
     ) : this(
         source = DashSdkShieldedSource(sdkService),
         dashPayConfig = dashPayConfig,
@@ -1184,7 +1648,9 @@ class ShieldedBalanceServiceImpl internal constructor(
         sweepScope = applicationScope,
         seedAssetLockKind = { displayHex, kind -> assetLockKindResolver.seed(displayHex, kind) },
         freshFundingBlocked = { fundingGate.isFreshFundingBlocked() },
-        fundingSelection = fundingGate.selectionLock
+        fundingSelection = fundingGate.selectionLock,
+        elapsedRealtime = SystemClock::elapsedRealtime,
+        onPlatformBalanceChanged = { platformAddressSyncService.get().schedulePlatformResync() }
     )
 
     /** Serializes [ensureShieldedReady]/[stop] — the single-flight guarantee. */
@@ -1260,13 +1726,32 @@ class ShieldedBalanceServiceImpl internal constructor(
     }
 
     /**
-     * "The last-known balance is stale" latch — see [shieldedBalanceMaybeStale].
-     * Set the moment a successful local spend broadcasts (its note-store
-     * change has not landed yet), cleared once [onShieldedPassCompleted]
-     * sees the reconciliation settle.
+     * "A local spend is reconciling" latch: set by [beginLocalSpend] (before the
+     * SDK spend call, together with the durable reconcile marker), cleared once
+     * [onShieldedPassCompleted] sees the reconciliation settle. It gates
+     * PERSISTENCE ([startBalancePersistence] never caches a pre- or mid-spend
+     * balance) and arms the display hold ([decideShieldedDisplay]); it no longer
+     * turns display surfaces into "Syncing…". In-memory only: a new process
+     * restores it from the durable marker in [startSyncStatusPolling].
      */
-    private val _shieldedBalanceMaybeStale = MutableStateFlow(false)
-    override val shieldedBalanceMaybeStale: StateFlow<Boolean> = _shieldedBalanceMaybeStale.asStateFlow()
+    private val _spendReconciling = MutableStateFlow(false)
+
+    override val shieldedSpendReconciling: StateFlow<Boolean> = _spendReconciling.asStateFlow()
+
+    /** True while a local spend's SDK call is running ([spendsInFlight] > 0); the hold window waits for it. */
+    private val _localSpendInFlight = MutableStateFlow(false)
+
+    /**
+     * What [observeDisplayedShieldedBalance] shows, published only by this
+     * runtime's [runDisplayHold] collector; null while no collector has published
+     * (not ready, torn down, no [sweepScope], or before the collector's first
+     * reading), when the raw store passes through unless a local spend is
+     * reconciling.
+     */
+    private val _displayState = MutableStateFlow<ShieldedDisplayState?>(null)
+
+    private val _shieldedBalanceHeld = MutableStateFlow(false)
+    override val shieldedBalanceHeld: StateFlow<Boolean> = _shieldedBalanceHeld.asStateFlow()
 
     /**
      * Background pending-shield completions — see [walletShieldResumed].
@@ -1288,6 +1773,28 @@ class ShieldedBalanceServiceImpl internal constructor(
      * Like the two jobs above, written and cancelled only under [readyMonitor].
      */
     private var sweepJob: Job? = null
+
+    /** The foreground freshness watchdog ([startFreshnessWatchdog]); written and cancelled only under [readyMonitor]. */
+    private var freshnessJob: Job? = null
+
+    /**
+     * [elapsedRealtime] of the bound runtime's last SUCCEEDED (not skipped) pass, or null
+     * before its first — the watchdog's baseline. Written under [readyMonitor] by the
+     * current session's collector only; reset by [tearDownReadyState].
+     */
+    @Volatile
+    private var lastFullScanAtMs: Long? = null
+
+    /** A watchdog-forced pass is running ([ShieldedSyncFreshnessPolicy]'s refreshInFlight). */
+    private val freshnessRefreshInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * Forced passes ([forcedShieldedSync]) that were admitted for a published runtime and
+     * whose `syncShieldedNow()` has not returned yet. Incremented only under [readyMonitor]
+     * while that runtime is current, so once [tearDownReadyState] has run the count can only
+     * fall; [stopNativeLoop] does not return while it is above zero (bounded).
+     */
+    private val forcedSyncsInFlight = MutableStateFlow(0)
 
     override suspend fun lastKnownShieldedBalance(): Dash? = try {
         dashPayConfig.getLastShieldedBalanceDuffs()?.let { Dash(it) }
@@ -1352,6 +1859,10 @@ class ShieldedBalanceServiceImpl internal constructor(
         // last-known amount survives process death and the More card can
         // render it instantly on the next open (see [startBalancePersistence]).
         startBalancePersistence()
+        // Force a pass when the last full scan is old while the app is
+        // visible (the iOS freshness watchdog). The display hold (the iOS
+        // hold rule) starts inside the status poller, after its restore.
+        startFreshnessWatchdog()
         return true
     }
 
@@ -1744,15 +2255,95 @@ class ShieldedBalanceServiceImpl internal constructor(
      * recording it. A failed stop keeps the ownership, so the next [stop]
      * tries again instead of returning early, and the next bring-up retries it
      * before starting a loop ([retryFailedNativeStopLocked]). Callers hold [lock].
+     *
+     * Forced passes ([forcedShieldedSync]) are fenced through the stop: it does not return
+     * while one is still inside the SDK, so once it has returned no forced pass can be
+     * admitted on the stopped manager. The SDK's quiesce fences only a pass that already
+     * holds its pass slot. A forced `syncShieldedNow()` takes its cancellation token and the
+     * slot on the runtime worker it was dispatched to
+     * (`platform_wallet_manager_shielded_sync_sync_now` → `block_on_worker` →
+     * `ShieldedSyncManager::sync_now` → `SyncLoop::admit`), so a request dispatched but not
+     * yet admitted when the quiesce runs finds the gate reopened afterwards and runs a whole
+     * pass under a fresh, uncancelled token. Every caller has taken this runtime's ready latch
+     * down first (or none is published), so no new forced pass is admitted while this runs;
+     * the count can only fall.
+     *
+     * Order: stop FIRST, then wait. The stop cancels and drains a forced pass that already
+     * holds the slot, so it returns at once; waiting before the stop would instead wait out a
+     * whole pass (tens of seconds). Nothing in the SDK makes a forced call wait for the slot
+     * (a busy slot returns an empty summary at once), so the wait cannot deadlock on the loop
+     * pass. A request admitted after the stop is cancelled by the next one: each round waits
+     * [forcedSyncDrainSliceMs] for the count to reach zero and stops again if it has not.
+     *
+     * Bounded at [FORCED_SYNC_DRAIN_ROUNDS] extra stops, so a call that never returns cannot
+     * hold the teardown forever (`BlockchainServiceImpl.onCreate` gives a previous instance's
+     * cleanup 15 s). The rounds end on a successful stop, which drained the slot, so a call
+     * still out after them is not running a pass: it has not been admitted yet (parked on the
+     * IO dispatcher, the manager lookup or a runtime worker).
+     * The loop is stopped, so the ownership is cleared as usual; a warning records that such
+     * a call could still run one pass when it reaches the SDK. A failed native stop ends the
+     * rounds at once (the SDK reports a pass it could not drain; the gate stays latched).
      */
     private suspend fun stopNativeLoop() {
         val owner = loopOwnerGeneration.get()
         val stopped = withContext(NonCancellable) {
-            runCatching { source.stopShieldedSync() }
-                .onFailure { log.warn("failed to stop the shielded sync loop; the next stop() or bring-up retries it", it) }
-                .isSuccess
+            var stopped = nativeStopOnce()
+            var stops = 1
+            while (stopped && forcedSyncsInFlight.value > 0) {
+                val returned = withTimeoutOrNull(forcedSyncDrainSliceMs) {
+                    forcedSyncsInFlight.first { it == 0 }
+                } != null
+                if (returned) break
+                // Cancels and drains whatever pass a late-admitted forced call started.
+                stopped = nativeStopOnce()
+                if (++stops > FORCED_SYNC_DRAIN_ROUNDS && stopped && forcedSyncsInFlight.value > 0) {
+                    log.warn(
+                        "shielded stop: a forced pass has not returned after {} native stops; if it has not " +
+                            "reached the SDK yet it can still run one pass there",
+                        stops
+                    )
+                    break
+                }
+            }
+            stopped
         }
         if (stopped) loopOwnerGeneration.compareAndSet(owner, NO_GENERATION)
+    }
+
+    /** One native stop (the SDK's quiesce); false, logged, when it failed. The caller is non-cancellable. */
+    private suspend fun nativeStopOnce(): Boolean = try {
+        source.stopShieldedSync()
+        true
+    } catch (t: Throwable) {
+        log.warn("failed to stop the shielded sync loop; the next stop() or bring-up retries it ({})", safeErrorSummary(t))
+        false
+    }
+
+    /**
+     * The single entry for every forced pass (settlement kicks, the post-spend immediate
+     * sync, the freshness watchdog): calls `syncShieldedNow()` only while the runtime it
+     * belongs to is still the published one — [sessionGeneration], or any published runtime
+     * when null — and registers the call in [forcedSyncsInFlight] under [readyMonitor], so
+     * [stopNativeLoop] can fence it. Returns false, with
+     * nothing called, when that runtime is gone. Failures propagate to the caller.
+     */
+    private suspend fun forcedShieldedSync(sessionGeneration: Int?): Boolean {
+        val admitted = synchronized(readyMonitor) {
+            val current = if (sessionGeneration == null) {
+                readyWalletIdHex.value != null && readyGeneration.get() != NO_GENERATION
+            } else {
+                isCurrentSessionLocked(sessionGeneration)
+            }
+            if (current) forcedSyncsInFlight.update { it + 1 }
+            current
+        }
+        if (!admitted) return false
+        try {
+            source.syncShieldedNow()
+        } finally {
+            forcedSyncsInFlight.update { it - 1 }
+        }
+        return true
     }
 
     /**
@@ -1803,8 +2394,15 @@ class ShieldedBalanceServiceImpl internal constructor(
         // bring-up restarts the driver; it must not force passes meanwhile.
         settlementKickJob?.cancel()
         settlementKickJob = null
+        // The display hold and the watchdog belong to this runtime: no held
+        // value or forced pass survives it (a wipe reaches here through stop()).
+        freshnessJob?.cancel()
+        freshnessJob = null
+        lastFullScanAtMs = null
+        _displayState.value = null
+        _shieldedBalanceHeld.value = false
         publishSyncStatus(ShieldedSyncStatus.NOT_READY)
-        _shieldedBalanceMaybeStale.value = false
+        _spendReconciling.value = false
     }
 
     /**
@@ -1858,6 +2456,16 @@ class ShieldedBalanceServiceImpl internal constructor(
                 // reconciliation; restartReconciliation keeps the earlier since.
                 reconcileMutex.withLock { restartReconciliation(pendingSinceMs) }
             }
+            // The display hold starts only now, so its first reading is judged
+            // with the restored flag: a pre-restore reading must never become
+            // its baseline (a restored reconciliation shows "Syncing…").
+            // This session's completed passes, for the display hold's pass-result rule;
+            // fed by the settlement collector below (the one subscription to the results).
+            val passObservations = MutableStateFlow<DisplayPassObservation?>(null)
+            var passSeq = 0L
+            // The highest seq the display matched to a zero reading or let expire.
+            val retiredPassSeq = java.util.concurrent.atomic.AtomicLong(0L)
+            val displayJob = launch { runDisplayHold(sessionGeneration, passObservations, retiredPassSeq) }
             // Settlement is driven by the SDK's per-pass RESULTS, not by polling
             // the in-flight flag: a polled busy→idle edge cannot tell a failed
             // pass from a successful one, and misses a pass that runs entirely
@@ -1865,6 +2473,24 @@ class ShieldedBalanceServiceImpl internal constructor(
             // completes and a later bring-up can start a fresh poller.
             val settlementJob = launch {
                 source.shieldedSyncResults().collect { result ->
+                    // First, so the display matches the result to its reading without
+                    // waiting for this pass's settlement reads.
+                    if (isDisplayPassOfSession(result, sessionGeneration)) {
+                        // The observation is a StateFlow, so results the display has not
+                        // judged yet conflate: a newer result that also read zero carries
+                        // forward the still-offered spend evidence of the one it replaces
+                        // (never one that read above zero, never retired evidence).
+                        val readZero = result.balanceCredits == 0L
+                        val replaced = passObservations.value
+                        val carried = readZero && replaced != null && replaced.spentToZero &&
+                            replaced.seq > retiredPassSeq.get()
+                        passObservations.value = DisplayPassObservation(
+                            seq = ++passSeq,
+                            readZero = readZero,
+                            spentToZero = result.spentToZero || carried
+                        )
+                    }
+                    recordFullScan(result, sessionGeneration)
                     if (onShieldedPassCompleted(result)) ledgerCovered.set(true)
                 }
             }
@@ -1897,6 +2523,7 @@ class ShieldedBalanceServiceImpl internal constructor(
                 delay(SYNC_STATUS_POLL_INTERVAL_MS)
             }
             settlementJob.cancel()
+            displayJob.cancel()
         }
     }
 
@@ -1962,7 +2589,7 @@ class ShieldedBalanceServiceImpl internal constructor(
         if (!result.walletId.contentEquals(boundWalletId)) return false
         if (result.outcome == ShieldedPassResult.Outcome.SKIPPED) return false
         val (generation, sinceMs) = reconcileMutex.withLock {
-            reconcileGeneration to reconcileSinceMs.takeIf { _shieldedBalanceMaybeStale.value }
+            reconcileGeneration to reconcileSinceMs.takeIf { _spendReconciling.value }
         }
         val passCredits = result.balanceCredits.takeIf { result.outcome == ShieldedPassResult.Outcome.SUCCEEDED }
         // The displayed sum and the gate's unspent set / known cmxs come from
@@ -2015,14 +2642,14 @@ class ShieldedBalanceServiceImpl internal constructor(
                 // show a balance the persister then refuses to cache, and the
                 // next bring-up would restore the reconciliation anyway. The
                 // streak is kept, so the next stable pass retries the clear.
-                val markerCleared = !_shieldedBalanceMaybeStale.value ||
+                val markerCleared = !_spendReconciling.value ||
                     runCatching { dashPayConfig.clearShieldedSpendReconcilePending() }
                         .onFailure {
                             if (it is CancellationException) throw it
                             log.warn("failed to clear the pending shielded spend reconciliation", it)
                         }
                         .isSuccess
-                if (markerCleared) _shieldedBalanceMaybeStale.value = false
+                if (markerCleared) _spendReconciling.value = false
             }
             // A failed pass (null) resets the streak; a successful one seeds it
             // with the balance it observed.
@@ -2058,7 +2685,7 @@ class ShieldedBalanceServiceImpl internal constructor(
             combine(
                 observeShieldedBalance(),
                 _shieldedSyncStatus,
-                _shieldedBalanceMaybeStale
+                _spendReconciling
             ) { balance, status, stale ->
                 Triple(balance, status, stale)
             }.collect { (balance, status, stale) ->
@@ -2100,6 +2727,325 @@ class ShieldedBalanceServiceImpl internal constructor(
                     .map { notes -> creditsToDash(notes.sumOf { it.value }) }
             }
         }
+
+    /**
+     * The display form of [observeShieldedBalance] — see the interface. While
+     * this runtime's [runDisplayHold] collector runs it is that collector's
+     * published value (held, live, or null while pending); otherwise the raw
+     * store passes through (not ready: the `Dash.ZERO` placeholder consumers
+     * already gate on [shieldedSyncStatus]; no [sweepScope]: no hold). An
+     * unreadable store fails the flow, so consumers' retry paths show their
+     * fail-closed placeholder instead of the last value.
+     *
+     * With nothing published yet and a local spend reconciling, it is pending
+     * (null), exactly what [decideShieldedDisplay] decides with no baseline. The
+     * collector is launched after the poller restores a reconciliation from the
+     * durable marker but its first reading can lag the poller's first READY, so
+     * the passthrough must not hand an unsettled reading to the More card,
+     * where READY outranks the reconciling flag.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override fun observeDisplayedShieldedBalance(): Flow<Dash?> =
+        _displayState.flatMapLatest { state ->
+            when (state) {
+                null -> _spendReconciling.flatMapLatest { reconciling ->
+                    if (reconciling) flowOf<Dash?>(null) else observeShieldedBalance()
+                }
+                is ShieldedDisplayState.Shown -> flowOf(state.balance)
+                ShieldedDisplayState.Pending -> flowOf(null)
+                ShieldedDisplayState.Unreadable -> flow<Dash?> {
+                    throw java.io.IOException("the shielded note store is unreadable")
+                }
+            }
+        }
+
+    /** Whether [sessionGeneration] is still the published runtime. Caller holds [readyMonitor]. */
+    private fun isCurrentSessionLocked(sessionGeneration: Int): Boolean =
+        readyWalletIdHex.value != null && readyGeneration.get() == sessionGeneration
+
+    /**
+     * Whether [result] is a completed (not skipped) pass of the bound wallet while
+     * [sessionGeneration] is the published runtime — the results the display hold
+     * matches to readings. Skipped passes touch no notes, so they explain no reading.
+     */
+    private fun isDisplayPassOfSession(result: ShieldedPassResult, sessionGeneration: Int): Boolean {
+        if (result.outcome == ShieldedPassResult.Outcome.SKIPPED) return false
+        val bound = readyWalletIdHex.value?.let(::walletIdFromHex) ?: return false
+        if (!result.walletId.contentEquals(bound)) return false
+        return synchronized(readyMonitor) { isCurrentSessionLocked(sessionGeneration) }
+    }
+
+    /** A SUCCEEDED pass of the bound wallet moves the watchdog baseline, for the current session only. */
+    private fun recordFullScan(result: ShieldedPassResult, sessionGeneration: Int) {
+        if (result.outcome != ShieldedPassResult.Outcome.SUCCEEDED) return
+        val bound = readyWalletIdHex.value?.let(::walletIdFromHex) ?: return
+        if (!result.walletId.contentEquals(bound)) return
+        val now = elapsedRealtime()
+        synchronized(readyMonitor) {
+            if (isCurrentSessionLocked(sessionGeneration)) lastFullScanAtMs = now
+        }
+    }
+
+    /**
+     * One completed pass of this session ([isDisplayPassOfSession]), numbered in arrival
+     * order. [readZero]: the pass's own balance was zero — only such a pass can explain a
+     * zero reading; [spentToZero]: it also spent notes ([ShieldedPassResult.spentToZero]).
+     */
+    private class DisplayPassObservation(val seq: Long, val readZero: Boolean, val spentToZero: Boolean)
+
+    /** One evaluation's inputs in [runDisplayHold]. */
+    private data class DisplayHoldInputs(
+        val reading: Dash,
+        val reconciling: Boolean,
+        val windowEnded: Long,
+        val pass: DisplayPassObservation?
+    )
+
+    /**
+     * Run the display hold ([decideShieldedDisplay]) for the runtime of
+     * [sessionGeneration], so a spend's transient zero does not blank a funded
+     * balance and a reconciliation no longer shows "Syncing…" for up to a minute.
+     * Launched by this session's [startSyncStatusPolling] job AFTER it restored a
+     * pending reconciliation from the durable marker, so the first reading is
+     * judged with the restored flag (a pre-restore reading must not become the
+     * baseline); cancelled with that job ([tearDownReadyState]).
+     *
+     * The hold state (last published value, hold ticket and kind, window job, the
+     * last matched pass) is local to this collector — per runtime, in-memory only,
+     * never persisted ([startBalancePersistence] stays gated on [_spendReconciling]);
+     * [tearDownReadyState] clears what it published. A restored reconciliation has no
+     * in-process baseline, so it publishes [ShieldedDisplayState.Pending] until it settles.
+     *
+     * Outside a local spend, a zero is held only on the evidence of [passResults]
+     * (this session's completed passes of the bound wallet). The SDK commits a pass's
+     * notes to Room before it emits the pass's result, but Room re-queries
+     * asynchronously, so the reading and the result arrive here in either order:
+     * - The latest result is offered for [passResultGraceMs] after it arrives, and is
+     *   matched to (consumed by) the first ZERO reading judged with it — a result judged
+     *   with a nonzero reading (it arrived first) stays offered for the zero to come. A
+     *   consumed or expired result can't hold a later zero. Only a result whose OWN
+     *   balance was zero judges a zero reading: a result that read a balance above zero
+     *   belongs to an earlier pass than the zero (the next pass's result is still on its
+     *   way), so for a zero it counts as no result at all and is not consumed.
+     * - [passResults] is a StateFlow, so results not yet judged conflate. The settlement
+     *   collector carries a replaced result's spend evidence onto a newer result that
+     *   also read zero, unless that evidence is retired ([retiredPassSeq]: matched to a
+     *   zero reading or expired here). Only the latest result is ever kept.
+     * - A zero with no offered result shows the last balance for at most
+     *   [passResultGraceMs] ([ShieldedHoldKind.AWAITING_PASS], the same ticket and
+     *   window machinery); the result that arrives decides it, and with none the zero
+     *   is published when the grace ends.
+     * A pass hold ([ShieldedHoldKind.PASS_EVIDENCE]) then runs the same bounded window
+     * as a local spend's: a genuine spend of everything ends at zero when it ends.
+     *
+     * The hold is purely local display state with a fixed deadline
+     * ([runDisplayHoldWindow]): it forces no passes, so whether a hold started
+     * (that is, whether the balance read zero) never changes what the wallet
+     * asks the network. Post-spend passes come from the balance-independent
+     * settlement driver ([startSettlementKicks]) and [requestImmediateShieldedSync].
+     *
+     * A read error publishes [ShieldedDisplayState.Unreadable] (no held or old
+     * value stands in for an unreadable store) but keeps the active hold's
+     * baseline, ticket and ORIGINAL deadline: a recovery before the deadline that
+     * still reads zero shows the held value again, a positive reading publishes,
+     * and the deadline still ends the hold.
+     */
+    private suspend fun runDisplayHold(
+        sessionGeneration: Int,
+        passResults: StateFlow<DisplayPassObservation?>,
+        retiredPassSeq: java.util.concurrent.atomic.AtomicLong
+    ) = coroutineScope {
+        // Tickets of holds whose window ended; a combine input so the end re-evaluates.
+        val windowEnded = MutableStateFlow(0L)
+        var tickets = 0L
+        var holdTicket = 0L
+        var holdKind: ShieldedHoldKind? = null
+        var holdWindow: Job? = null
+        var lastPublished: Dash? = null
+        // The seq of the last pass result matched to a zero reading.
+        var matchedSeq = 0L
+        // The latest pass result while it is offered (its grace), then null.
+        val offeredPass = MutableStateFlow<DisplayPassObservation?>(null)
+        val passGrace = launch {
+            passResults.collectLatest { pass ->
+                offeredPass.value = pass
+                if (pass != null) {
+                    delay(passResultGraceMs)
+                    offeredPass.compareAndSet(pass, null)
+                    retiredPassSeq.accumulateAndGet(pass.seq, ::maxOf)
+                }
+            }
+        }
+
+        fun publish(state: ShieldedDisplayState, held: Boolean): Boolean = synchronized(readyMonitor) {
+            if (!isCurrentSessionLocked(sessionGeneration)) return@synchronized false
+            _displayState.value = state
+            _shieldedBalanceHeld.value = held
+            true
+        }
+
+        fun endHold() {
+            holdWindow?.cancel()
+            holdWindow = null
+            holdTicket = 0L
+            holdKind = null
+        }
+
+        try {
+            combine(
+                observeShieldedBalance(),
+                _spendReconciling,
+                windowEnded,
+                offeredPass,
+                ::DisplayHoldInputs
+            ).retryWhen { e, attempt ->
+                if (e is CancellationException) return@retryWhen false
+                log.warn("shielded display balance unreadable; retrying ({})", safeErrorSummary(e))
+                // Fail closed while unreadable; the hold itself (baseline, ticket, deadline) stays.
+                if (!publish(ShieldedDisplayState.Unreadable, held = false)) return@retryWhen false
+                delay(displayReadRetryDelayMs(attempt))
+                true
+            }.catch { e ->
+                // Not retried: this runtime is gone (or the collector is cancelled); end quietly.
+                if (e is CancellationException) throw e
+            }.collect { (reading, reconciling, ended, pass) ->
+                val kind = holdKind
+                // A pass that read above zero can't explain a zero reading (it is an
+                // earlier pass's result): for the zero it is no result yet.
+                val unmatched = pass?.takeIf { it.seq > matchedSeq && it.readZero }
+                val passSignal = when {
+                    unmatched == null -> ShieldedPassSignal.NONE
+                    unmatched.spentToZero -> ShieldedPassSignal.SPENT_TO_ZERO
+                    else -> ShieldedPassSignal.OTHER
+                }
+                val decision = decideShieldedDisplay(
+                    storeReading = reading,
+                    reconciling = reconciling,
+                    lastPublished = lastPublished,
+                    hold = kind,
+                    holdWindowEnded = kind != null && ended == holdTicket,
+                    passSignal = passSignal
+                )
+                // A result explains the one zero it is judged with, never a later one.
+                if (unmatched != null && reading.isZero) {
+                    matchedSeq = unmatched.seq
+                    retiredPassSeq.accumulateAndGet(unmatched.seq, ::maxOf)
+                }
+                when (decision) {
+                    // Republished, so a recovery from an unreadable store shows the held value again.
+                    ShieldedDisplayDecision.KEEP_HOLDING ->
+                        lastPublished?.let { publish(ShieldedDisplayState.Shown(it), held = true) }
+                    ShieldedDisplayDecision.PENDING -> publish(ShieldedDisplayState.Pending, held = false)
+                    ShieldedDisplayDecision.START_HOLD, ShieldedDisplayDecision.START_PASS_HOLD -> {
+                        val held = lastPublished ?: return@collect
+                        // An AWAITING_PASS grace becomes the hold, with a fresh window.
+                        if (kind != null) endHold()
+                        val ticket = ++tickets
+                        if (!publish(ShieldedDisplayState.Shown(held), held = true)) return@collect
+                        holdKind = if (decision == ShieldedDisplayDecision.START_HOLD) {
+                            log.info("holding the shielded balance through a transient post-spend zero")
+                            ShieldedHoldKind.RECONCILIATION
+                        } else {
+                            log.info("holding the shielded balance through a zero from a pass that spent notes")
+                            ShieldedHoldKind.PASS_EVIDENCE
+                        }
+                        holdTicket = ticket
+                        holdWindow = launch { runDisplayHoldWindow(ticket, windowEnded) }
+                    }
+                    ShieldedDisplayDecision.AWAIT_PASS_RESULT -> {
+                        val held = lastPublished ?: return@collect
+                        val ticket = ++tickets
+                        if (!publish(ShieldedDisplayState.Shown(held), held = true)) return@collect
+                        holdKind = ShieldedHoldKind.AWAITING_PASS
+                        holdTicket = ticket
+                        holdWindow = launch {
+                            delay(passResultGraceMs)
+                            windowEnded.value = ticket
+                        }
+                    }
+                    ShieldedDisplayDecision.PUBLISH -> {
+                        if (kind != null) endHold()
+                        if (publish(ShieldedDisplayState.Shown(reading), held = false)) lastPublished = reading
+                    }
+                }
+            }
+        } finally {
+            passGrace.cancel()
+        }
+    }
+
+    /**
+     * The bounded window of one display hold (see [runDisplayHold]), run in the hold's own
+     * job; ends by publishing [ticket]. A fixed deadline, [displayHoldWindowMs] after no local
+     * spend is in flight (iOS only ever sees the zero after the spend returned): nothing in it
+     * forces a pass or waits on the network. Cancelling the hold's job (release, teardown)
+     * ends it without publishing.
+     */
+    private suspend fun runDisplayHoldWindow(ticket: Long, windowEnded: MutableStateFlow<Long>) {
+        _localSpendInFlight.first { !it }
+        delay(displayHoldWindowMs)
+        log.info("shielded display hold window ended; publishing the store reading")
+        windowEnded.value = ticket
+    }
+
+    /**
+     * The iOS freshness watchdog ([ShieldedSyncFreshnessPolicy]) for the runtime
+     * just published: while the app is in the foreground, force a pass on each
+     * entry when the last full scan is over 30 s old, then every
+     * [watchdogIntervalMs] when it is over 90 s old. In the background nothing
+     * runs ([collectLatest] cancels the loop on the foreground → background
+     * edge). Idempotent and scoped to [sweepScope]; [tearDownReadyState] (so
+     * [stop], and a wallet wipe through it) cancels it. Caller holds
+     * [readyMonitor] with this runtime published.
+     */
+    private fun startFreshnessWatchdog() {
+        val scope = sweepScope ?: return
+        if (freshnessJob?.isActive == true) return
+        val sessionGeneration = readyGeneration.get()
+        val monitoringStartedAtMs = elapsedRealtime()
+        freshnessJob = scope.launch {
+            foreground().collectLatest { visible ->
+                if (!visible) return@collectLatest
+                refreshShieldedIfStale(sessionGeneration, monitoringStartedAtMs, onForeground = true)
+                while (true) {
+                    delay(watchdogIntervalMs)
+                    refreshShieldedIfStale(sessionGeneration, monitoringStartedAtMs, onForeground = false)
+                }
+            }
+        }
+    }
+
+    /** One watchdog check; forces at most one pass at a time. An unreadable syncing flag forces nothing. */
+    private suspend fun refreshShieldedIfStale(sessionGeneration: Int, monitoringStartedAtMs: Long, onForeground: Boolean) {
+        if (!synchronized(readyMonitor) { isCurrentSessionLocked(sessionGeneration) }) return
+        val syncing = try {
+            source.isShieldedSyncing()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("shielded freshness check skipped: syncing state unreadable ({})", safeErrorSummary(e))
+            return
+        }
+        val now = elapsedRealtime()
+        val lastScan = lastFullScanAtMs
+        val inFlight = freshnessRefreshInFlight.get()
+        val stale = if (onForeground) {
+            ShieldedSyncFreshnessPolicy.shouldRefreshOnForeground(now, lastScan, monitoringStartedAtMs, syncing, inFlight)
+        } else {
+            ShieldedSyncFreshnessPolicy.shouldRefreshForWatchdog(now, lastScan, monitoringStartedAtMs, syncing, inFlight)
+        }
+        if (!stale || !freshnessRefreshInFlight.compareAndSet(false, true)) return
+        try {
+            log.info("shielded balance is stale ({}); forcing a pass", if (onForeground) "foreground" else "watchdog")
+            forcedShieldedSync(sessionGeneration)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("forced shielded freshness pass failed ({})", safeErrorSummary(e))
+        } finally {
+            freshnessRefreshInFlight.set(false)
+        }
+    }
 
     override suspend fun isFundingNoteAnchoredForDenomination(denomination: Dash): Boolean {
         // Snapshot read only — never force a bring-up here (the gate is polled
@@ -2148,10 +3094,70 @@ class ShieldedBalanceServiceImpl internal constructor(
         }
     }
 
-    override suspend fun shieldFromCredits(amount: Dash): SdkWriteResult<Unit> =
-        runShieldedWrite("shieldFromCredits", amount) { walletId, credits ->
-            source.shield(walletId, credits)
+    override suspend fun platformReceiveAddress(): String? {
+        if (!ensureShieldedReady()) return null
+        val walletId = readyWalletIdHex.value?.let(::walletIdFromHex) ?: return null
+        return try {
+            // A pending Core → Platform funding's own addresses and an in-flight self-unshield's
+            // destination are skipped; unreadable → null. Under the selection lock, so it never
+            // reads the reservations before an unshield's pick and the rows after it.
+            selfPaymentAddressLock.withLock {
+                source.unusedPlatformAddressOrNull(walletId, reservedOwnPlatformHashes())
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("failed to read the platform receive address", t)
+            null
         }
+    }
+
+    /** The hold is never released: see [heldSelfPaymentHashes]. */
+    override suspend fun <T> withHeldOwnPlatformAddress(
+        walletIdHex: String,
+        block: suspend (address: String?) -> T
+    ): T {
+        val held = walletIdFromHex(walletIdHex)?.let { walletId ->
+            try {
+                pickAndHoldOwnPlatformAddress(walletId)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                log.warn("failed to read the wallet's own platform address", t)
+                null
+            }
+        }
+        // A row that is not P2PKH cannot be held: refused like no row at all.
+        val hashHex = held?.reservationHashHex
+        // Held for the process lifetime, whatever [block] returns or throws.
+        return block(held?.address?.takeIf { hashHex != null })
+    }
+
+    override suspend fun shieldFromCredits(amount: Dash, expectedWalletIdHex: String?): SdkWriteResult<Unit> =
+        shieldFromCreditsInternal(amount, expectedWalletIdHex)
+
+    private suspend fun shieldFromCreditsInternal(amount: Dash, expectedWalletIdHex: String?): SdkWriteResult<Unit> =
+        runShieldedWrite("shieldFromCredits", amount, expectedWalletIdHex) { walletId, credits ->
+            source.shield(walletId, credits)
+        }.alsoResyncPlatform()
+
+    /**
+     * A Platform-address side that was submitted or may have been: schedule the Platform-address
+     * resync (iOS `schedulePlatformResync`). Only on the own-address writes ([shieldFromCredits],
+     * [unshieldToCredits]), whose callers (the invite overage top-up, the Internal Platform ↔
+     * Shielded transfers of [InternalTransferServiceImpl]) bypass External Send. The
+     * address-taking [shieldFromCreditsToAddress] / [unshieldToPlatformAddress] are reached only
+     * through [ExternalSendServiceImpl] (External Send and the Advanced-mode transfers it serves),
+     * whose `send` schedules it when the Platform side is this wallet's ([changesPlatformBalance]:
+     * a Platform source, or a known own destination; a third party's address is left to the
+     * ordinary cadence), so each route schedules at most once.
+     */
+    private fun <T> SdkWriteResult<T>.alsoResyncPlatform(): SdkWriteResult<T> = also {
+        if (it is SdkWriteResult.NotBroadcast) return@also
+        try {
+            onPlatformBalanceChanged()
+        } catch (e: Exception) {
+            log.warn("platform address resync not scheduled ({})", safeErrorSummary(e))
+        }
+    }
 
     // ── Dash Wallet → Shielded (Type 18, staged) ──────────────────────
 
@@ -2195,8 +3201,11 @@ class ShieldedBalanceServiceImpl internal constructor(
             }
             .distinctUntilChanged()
 
-    override suspend fun shieldFromWallet(amount: Dash): SdkWriteResult<ShieldFromWalletOutcome> =
-        shieldFromWalletInternal(amount, fundingPath = null)
+    override suspend fun shieldFromWallet(
+        amount: Dash,
+        expectedWalletIdHex: String?
+    ): SdkWriteResult<ShieldFromWalletOutcome> =
+        shieldFromWalletInternal(amount, fundingPath = null, expectedWalletIdHex = expectedWalletIdHex)
 
     /** Tracked locks with [PendingWalletShieldLock.platformConsumed] applied; unreadable → none (fail closed). */
     private suspend fun trackedShieldLocks(walletId: ByteArray): List<PendingWalletShieldLock> {
@@ -2269,7 +3278,18 @@ class ShieldedBalanceServiceImpl internal constructor(
         amount: Dash,
         fundingPath: String?,
         expectedWalletIdHex: String? = null,
-        onSubmitting: suspend () -> Unit = {}
+        onSubmitting: suspend () -> Unit = {},
+        /**
+         * An external Orchard recipient (raw 43 bytes) instead of the wallet's own default
+         * address — [shieldFromWalletToAddress]. Changes the stage (b) classification, see
+         * [classifyWalletShieldFailure].
+         */
+        externalRecipientRaw43: ByteArray? = null,
+        /**
+         * Receives the display txid of the lock this call built, after a COMPLETED attempt,
+         * when it can be identified (best-effort; [shieldFromWalletToAddress]). Never throws.
+         */
+        onLockTxId: (String) -> Unit = {}
     ): SdkWriteResult<ShieldFromWalletOutcome> {
         val operation = if (fundingPath == null) "shieldFromWallet" else "shieldMixedFundsFromWallet"
         if (!isEnabled()) return SdkWriteResult.NotBroadcast("flag off")
@@ -2332,7 +3352,7 @@ class ShieldedBalanceServiceImpl internal constructor(
             )
         }
 
-        val recipient = try {
+        val recipient = externalRecipientRaw43 ?: try {
             source.shieldedDefaultAddress(walletId)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
@@ -2469,19 +3489,34 @@ class ShieldedBalanceServiceImpl internal constructor(
                                 endSpend()
                             }
                             kickImmediateShieldedSync()
-                            // Seed the funding lock's kind as SHIELD (best-effort, post-
-                            // success) so the L1 asset lock renders "Shielded" on first
-                            // classification instead of "Internal". The new lock is the
+                            // Seed the funding lock's kind (best-effort, post-success) so
+                            // the L1 asset lock renders "Shielded" on first classification
+                            // instead of "Internal": SHIELD (a self-transfer) for the
+                            // wallet's own pool, SHIELD_EXTERNAL (a send) when the Orchard
+                            // recipient is another wallet's. Only this path knows which, so
+                            // after a restart the funding-type fallback reads SHIELD for
+                            // both (see [AssetLockKind.SHIELD_EXTERNAL]). The new lock is the
                             // outPointHex absent from lockedBefore; its txid part (before
                             // ':') is ALREADY display hex (AssetLockEntity keys on display),
-                            // so it is the resolver's seed key directly.
+                            // so it is the resolver's seed key directly. The same txid is
+                            // reported to [onLockTxId] (External Send's result screen).
                             try {
                                 source.walletShieldLocks(walletId)
                                     .map { it.outPointHex }
                                     .firstOrNull { it !in lockedBefore }
                                     ?.substringBefore(':')
                                     ?.takeIf { it.length == 64 }
-                                    ?.let { seedAssetLockKind(it, AssetLockKind.SHIELD) }
+                                    ?.let {
+                                        onLockTxId(it)
+                                        seedAssetLockKind(
+                                            it,
+                                            if (externalRecipientRaw43 != null) {
+                                                AssetLockKind.SHIELD_EXTERNAL
+                                            } else {
+                                                AssetLockKind.SHIELD
+                                            }
+                                        )
+                                    }
                             } catch (t: Throwable) {
                                 if (t is CancellationException) throw t
                                 log.warn("shield funding-lock kind seed failed; the row may momentarily read Internal", t)
@@ -2489,7 +3524,10 @@ class ShieldedBalanceServiceImpl internal constructor(
                             SdkWriteResult.Broadcast(ShieldFromWalletOutcome.COMPLETED)
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
-                            classifyWalletShieldFailure(operation, walletId, lockedBefore, t)
+                            classifyWalletShieldFailure(
+                                operation, walletId, lockedBefore, t,
+                                externalRecipient = externalRecipientRaw43 != null
+                            )
                         }
                     }
                     )
@@ -2514,33 +3552,55 @@ class ShieldedBalanceServiceImpl internal constructor(
         operation: String,
         walletId: ByteArray,
         lockedBefore: Set<String>,
-        failure: Throwable
+        failure: Throwable,
+        /**
+         * The lock pays someone else ([shieldFromWalletToAddress]). The resume sweep pays the
+         * recipient the SDK recorded for the lock, so SHIELD_PENDING_RETRY ("the payment
+         * finishes automatically") is reported only when stage (b) provably did not submit; a
+         * stage (b) failure that may have reached Platform stays Ambiguous.
+         */
+        externalRecipient: Boolean = false
     ): SdkWriteResult<ShieldFromWalletOutcome> {
         val newLocks = try {
             trackedShieldLocks(walletId).filter { it.outPointHex !in lockedBefore && it.resumable }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            log.error("shielded {} failed and the tracked-lock evidence is unreadable", operation, failure)
+            log.error("shielded {} failed and the tracked-lock evidence is unreadable ({})", operation, safeErrorSummary(failure))
+            return SdkWriteResult.Ambiguous(failure)
+        }
+        if (newLocks.isNotEmpty() && externalRecipient &&
+            classifyBroadcastFailure(failure) !is SdkWriteResult.NotBroadcast
+        ) {
+            log.error(
+                "shielded {}: the L1 asset lock is out and the shield transition to the external " +
+                    "recipient may have been submitted — outcome unconfirmed; if it was not, the " +
+                    "pending-shield sweep completes it to the recorded recipient ({})",
+                operation,
+                safeErrorSummary(failure)
+            )
             return SdkWriteResult.Ambiguous(failure)
         }
         if (newLocks.isNotEmpty()) {
             log.error(
                 "shielded {}: the L1 asset lock is out ({} tracked outpoint(s)) but the shield " +
-                    "transition did not complete — it will be resumed automatically",
-                operation, newLocks.size, failure
+                    "transition did not complete — it will be resumed automatically ({})",
+                operation,
+                newLocks.size,
+                safeErrorSummary(failure)
             )
             return SdkWriteResult.Broadcast(ShieldFromWalletOutcome.SHIELD_PENDING_RETRY)
         }
         return when (val classified = classifyBroadcastFailure(failure)) {
             is SdkWriteResult.NotBroadcast -> {
-                log.warn("shielded {} rejected pre-broadcast (no lock tracked)", operation, failure)
+                log.warn("shielded {} rejected pre-broadcast (no lock tracked) ({})", operation, safeErrorSummary(failure))
                 classified
             }
             else -> {
                 log.error(
                     "shielded {} outcome unconfirmed and no lock tracked (yet) — the pending-shield " +
-                        "sweep recovers any lock once the SDK persists it",
-                    operation, failure
+                        "sweep recovers any lock once the SDK persists it ({})",
+                    operation,
+                    safeErrorSummary(failure)
                 )
                 SdkWriteResult.Ambiguous(failure)
             }
@@ -2591,15 +3651,27 @@ class ShieldedBalanceServiceImpl internal constructor(
             }
             if (pending.isEmpty()) return 0
 
-            val recipient = try {
-                source.shieldedDefaultAddress(walletId)
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                log.warn("pending wallet-shield sweep: shielded address lookup failed", t)
-                null
-            } ?: return 0
+            // The wallet's default address, looked up at most once per sweep and only when
+            // needed: to resume a lock with no recorded recipient, and to tell whether a
+            // resumed lock paid this wallet's own pool. Null when the lookup fails.
+            var defaultLookedUp = false
+            var cachedDefault: ByteArray? = null
+            suspend fun defaultAddress(): ByteArray? {
+                if (!defaultLookedUp) {
+                    defaultLookedUp = true
+                    cachedDefault = try {
+                        source.shieldedDefaultAddress(walletId)
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        log.warn("pending wallet-shield sweep: shielded address lookup failed", t)
+                        null
+                    }
+                }
+                return cachedDefault
+            }
 
             var resumed = 0
+            var resumedToOwnPool = 0
             for (lock in pending) {
                 val attempts = attempted.getOrDefault(lock.outPointHex, 0)
                 // An explicit user retry gets one attempt past the budget;
@@ -2615,6 +3687,14 @@ class ShieldedBalanceServiceImpl internal constructor(
                 val outPoint = parseOutPointHex(lock.outPointHex)
                 if (outPoint == null) {
                     log.warn("pending wallet-shield lock has a malformed outpoint key; skipping")
+                    continue
+                }
+                // The recipient the SDK recorded when it built the lock (an External Send's payee,
+                // or this wallet's own address); only a lock tracked before recipients were
+                // recorded falls back to the wallet's default address.
+                val recipient = lock.shieldedRecipientRaw43 ?: defaultAddress()
+                if (recipient == null) {
+                    log.warn("pending wallet-shield lock {} not resumed: no shielded address to resume to", lock.outPointHex)
                     continue
                 }
                 // The pending reconciliation is durable before the resume
@@ -2634,6 +3714,9 @@ class ShieldedBalanceServiceImpl internal constructor(
                         endLocalSpend(spendStartedAtMs)
                     }
                     resumed++
+                    if (lock.shieldedRecipientRaw43 == null || recipient.contentEquals(defaultAddress())) {
+                        resumedToOwnPool++
+                    }
                     log.info("pending wallet-shield lock {} resumed and consumed", lock.outPointHex)
                     // An earlier (unauthenticated) already-consumed answer no longer stands.
                     if (lock.platformConsumed) forgetPlatformConsumed(listOf(lock.outPointHex))
@@ -2664,8 +3747,10 @@ class ShieldedBalanceServiceImpl internal constructor(
             // with no UI attached — publish it so the app can say so (see
             // [walletShieldResumed]). tryEmit: announcing must never block
             // or fail the sweep.
-            if (resumed > 0 && !_walletShieldResumed.tryEmit(resumed)) {
-                log.warn("pending wallet-shield completion event dropped ({} resumed)", resumed)
+            // Only locks that paid this wallet's own pool: an External Send's lock paid its
+            // payee, and the announcement says the user's shielded balance is updated.
+            if (resumedToOwnPool > 0 && !_walletShieldResumed.tryEmit(resumedToOwnPool)) {
+                log.warn("pending wallet-shield completion event dropped ({} resumed)", resumedToOwnPool)
             }
             resumed
         }
@@ -2689,6 +3774,135 @@ class ShieldedBalanceServiceImpl internal constructor(
         toAddress: String,
         amount: Dash,
         memo: String?
+    ): SdkWriteResult<Unit> = transferShieldedInternal(toAddress, amount, memo, expectedWalletIdHex = null)
+
+    override suspend fun transferShieldedExternal(
+        toAddress: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> = transferShieldedInternal(toAddress, amount, memo = null, expectedWalletIdHex)
+
+    override suspend fun withdrawToCoreExternal(
+        addressBase58: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> = withdrawToCoreInternal(addressBase58, amount, expectedWalletIdHex)
+
+    override suspend fun unshieldToPlatformAddress(
+        toPlatformAddress: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> {
+        val target = toPlatformAddress.trim()
+        if (target.isEmpty()) {
+            return notBroadcast("unshieldToPlatformAddress", "empty platform address", null)
+        }
+        return runShieldedWrite("unshieldToPlatformAddress", amount, expectedWalletIdHex) { walletId, credits ->
+            source.unshield(walletId, target, credits)
+        }
+    }
+
+    override suspend fun topUpIdentityFromShielded(
+        identityId: ByteArray,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> {
+        if (identityId.size != IDENTITY_ID_LENGTH) {
+            return notBroadcast("topUpIdentityFromShielded", "identity id is not 32 bytes", null)
+        }
+        val target = identityId.copyOf()
+        return runShieldedWrite("topUpIdentityFromShielded", amount, expectedWalletIdHex) { walletId, credits ->
+            source.identityTopUpFromPool(walletId, target, credits)
+        }
+    }
+
+    override suspend fun shieldFromCreditsToAddress(
+        toShieldedAddress: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> {
+        val recipientRaw43 = decodeOrchardAddress(toShieldedAddress, displayHrpSafe())
+            ?: return notBroadcast("shieldFromCreditsToAddress", "malformed or wrong-network shielded address", null)
+        return runShieldedWrite("shieldFromCreditsToAddress", amount, expectedWalletIdHex) { walletId, credits ->
+            source.shieldToRecipient(walletId, recipientRaw43, credits)
+        }
+    }
+
+    override suspend fun shieldFromIdentityToAddress(
+        identityId: ByteArray,
+        toShieldedAddress: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> {
+        if (identityId.size != IDENTITY_ID_LENGTH) {
+            return notBroadcast("shieldFromIdentityToAddress", "identity id is not 32 bytes", null)
+        }
+        val recipientRaw43 = decodeOrchardAddress(toShieldedAddress, displayHrpSafe())
+            ?: return notBroadcast("shieldFromIdentityToAddress", "malformed or wrong-network shielded address", null)
+        val fromId = identityId.copyOf()
+        return runShieldedWrite("shieldFromIdentityToAddress", amount, expectedWalletIdHex) { walletId, credits ->
+            source.shieldFromIdentityToRecipient(walletId, fromId, recipientRaw43, credits)
+        }
+    }
+
+    override suspend fun shieldFromIdentity(
+        identityId: ByteArray,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> {
+        if (identityId.size != IDENTITY_ID_LENGTH) {
+            return notBroadcast("shieldFromIdentity", "identity id is not 32 bytes", null)
+        }
+        val fromId = identityId.copyOf()
+        return runShieldedWrite("shieldFromIdentity", amount, expectedWalletIdHex) { walletId, credits ->
+            source.shieldFromIdentity(walletId, fromId, credits)
+        }
+    }
+
+    override suspend fun shieldFromWalletToAddress(
+        toShieldedAddress: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<ShieldToAddressOutcome> {
+        val recipientRaw43 = decodeOrchardAddress(toShieldedAddress, displayHrpSafe())
+            ?: return notBroadcast("shieldFromWallet", "malformed or wrong-network shielded address", null)
+        val lockTxId = AtomicReference<String?>(null)
+        return when (
+            val result = shieldFromWalletInternal(
+                amount,
+                fundingPath = null,
+                expectedWalletIdHex = expectedWalletIdHex,
+                externalRecipientRaw43 = recipientRaw43,
+                onLockTxId = { lockTxId.set(it) }
+            )
+        ) {
+            is SdkWriteResult.Broadcast -> SdkWriteResult.Broadcast(
+                ShieldToAddressOutcome(
+                    result.value,
+                    lockTxId.get().takeIf { result.value == ShieldFromWalletOutcome.COMPLETED }
+                )
+            )
+            is SdkWriteResult.NotBroadcast -> result
+            is SdkWriteResult.Ambiguous -> result
+        }
+    }
+
+    override suspend fun estimateShieldedFeeCredits(kind: ShieldedFeeKind): Long? {
+        if (!isEnabled()) return null
+        return try {
+            source.estimateSpendFeeCredits(kind).takeIf { it >= 0 }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("shielded fee estimate failed; the fee is unknown ({})", safeErrorSummary(t))
+            null
+        }
+    }
+
+    private suspend fun transferShieldedInternal(
+        toAddress: String,
+        amount: Dash,
+        memo: String?,
+        expectedWalletIdHex: String?
     ): SdkWriteResult<Unit> {
         // Pure preflights first — provably nothing submitted.
         val recipientRaw43 = decodeOrchardAddress(toAddress, displayHrpSafe())
@@ -2697,28 +3911,169 @@ class ShieldedBalanceServiceImpl internal constructor(
         if (cleanMemo != null && cleanMemo.toByteArray(Charsets.UTF_8).size > MAX_SHIELDED_MEMO_BYTES) {
             return notBroadcast("transferShielded", "memo exceeds $MAX_SHIELDED_MEMO_BYTES UTF-8 bytes", null)
         }
-        return runShieldedWrite("transferShielded", amount) { walletId, credits ->
+        return runShieldedWrite("transferShielded", amount, expectedWalletIdHex) { walletId, credits ->
             source.transfer(walletId, recipientRaw43, credits, cleanMemo)
         }
     }
 
-    override suspend fun unshieldToCredits(amount: Dash): SdkWriteResult<Unit> =
-        runShieldedWrite("unshieldToCredits", amount) { walletId, credits ->
-            val target = try {
-                source.ownPlatformAddressOrNull(walletId)
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                throw PreBroadcastRejection("platform address lookup failed", t)
-            } ?: throw PreBroadcastRejection("no platform receive address in the SDK store yet")
+    override suspend fun unshieldToCredits(amount: Dash, expectedWalletIdHex: String?): SdkWriteResult<Unit> =
+        unshieldToCreditsInternal(amount, expectedWalletIdHex)
+
+    private suspend fun unshieldToCreditsInternal(
+        amount: Dash,
+        expectedWalletIdHex: String?,
+        scope: SelfUnshieldScope? = null
+    ): SdkWriteResult<Unit> =
+        runShieldedWrite("unshieldToCredits", amount, expectedWalletIdHex) { walletId, credits ->
+            // Held for the process lifetime, whatever the outcome (see [heldSelfPaymentHashes]).
+            val target = scope?.destination?.let { held ->
+                if (!held.walletId.contentEquals(walletId)) {
+                    throw PreBroadcastRejection("the held unshield destination belongs to another wallet")
+                }
+                held.address
+            } ?: reserveSelfUnshieldDestination(walletId).first.also { picked ->
+                scope?.destination = HeldUnshieldDestination(walletId.copyOf(), picked)
+            }
             source.unshield(walletId, target, credits)
+        }.alsoResyncPlatform()
+
+    /** The hold is never released: see [heldSelfPaymentHashes]. */
+    override suspend fun <T> withSelfUnshieldDestination(
+        expectedWalletIdHex: String?,
+        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
+    ): T {
+        val scope = SelfUnshieldScope()
+        return block { amount ->
+            scope.lock.withLock {
+                if (scope.closed) {
+                    notBroadcast("unshieldToCredits", "an earlier unshield in this scope may have gone through", null)
+                } else {
+                    unshieldToCreditsInternal(amount, expectedWalletIdHex, scope).also { result ->
+                        // Only a definitive refusal may be retried to the same destination.
+                        if (result !is SdkWriteResult.NotBroadcast) scope.closed = true
+                    }
+                }
+            }
+        }
+    }
+
+    /** A self-unshield destination held for a [withSelfUnshieldDestination] scope. Never logged. */
+    private class HeldUnshieldDestination(val walletId: ByteArray, val address: String) {
+        override fun toString(): String = "HeldUnshieldDestination(<redacted>)"
+    }
+
+    /** [withSelfUnshieldDestination]'s state; read and written under [lock]. */
+    private class SelfUnshieldScope {
+        val lock = Mutex()
+        var destination: HeldUnshieldDestination? = null
+        var closed = false
+    }
+
+    // ── Self-payment destination reservations (in memory) ──────────────
+
+    /**
+     * Makes picking a self-payment destination and holding it ([heldSelfPaymentHashes]) one step
+     * ([pickAndHoldOwnPlatformAddress]) with respect to [platformReceiveAddress] and every other
+     * pick: they read the reservations and the address rows under it, so none of them can see
+     * the reservations from before a pick and the rows from after it.
+     */
+    private val selfPaymentAddressLock = Mutex()
+
+    /**
+     * Hex P2PKH hashes of own Platform rows a self-payment picked as its destination — a
+     * self-unshield, an internal transfer's Identity / Core → Platform
+     * ([withHeldOwnPlatformAddress]), or a Core → Platform funding's remainder
+     * ([pickAndHoldOwnPlatformRow]) — in the [reservedPlatformAddressHashes] format. Receive and
+     * every own-row pick here skip them ([reservedOwnPlatformHashes]), so while the payment runs
+     * (the unshield's ~30-second proof), a sync marking the advertised row used cannot move
+     * Receive onto the address it is about to credit. Added under [selfPaymentAddressLock]; read
+     * under its own monitor. A hash also in a Core → Platform funding's durable record is fine:
+     * both sets are only ever unioned.
+     *
+     * Never removed: a hash stays held for the life of the process whatever the payment's
+     * outcome — submitted, ambiguous, cancelled, or definitively refused with nothing submitted.
+     * While it was held, Receive may have advanced past the held row and shown the next one to
+     * a payer; releasing the hold would put the held row back in front of Receive, and a retry's
+     * pick (the lowest unused row that is neither advertised nor held) would then take the row a
+     * payer has seen. A submitted payment also needs the hold until the sync marks the row used.
+     * The cost is one skipped unused row per refused attempt, until restart. In memory only:
+     * after a restart a credited row is skipped once the sync has marked it used.
+     */
+    private val heldSelfPaymentHashes = HashSet<String>()
+
+    override fun heldSelfPaymentAddressHashes(): Set<String> =
+        synchronized(heldSelfPaymentHashes) { HashSet(heldSelfPaymentHashes) }
+
+    /** The hold is never released: see [heldSelfPaymentHashes]. */
+    override suspend fun <T : Any> pickAndHoldOwnPlatformRow(
+        reservedHashes: Set<String>,
+        holdHashHex: (T) -> String,
+        pick: suspend (reservedHashes: Set<String>) -> T?
+    ): T? = selfPaymentAddressLock.withLock {
+        pick(reservedHashes + reservedOwnPlatformHashes())?.also { picked ->
+            val hash = holdHashHex(picked)
+            check(hash.length == 40 && hash == hash.lowercase()) { "own platform row cannot be held" }
+            synchronized(heldSelfPaymentHashes) { heldSelfPaymentHashes.add(hash) }
+        }
+    }
+
+    /**
+     * Every own Platform address hash no self-payment may pick and Receive may not show: the
+     * pending Core → Platform fundings' ([reservedPlatformAddressHashes]) and the self-payments'
+     * held destinations ([heldSelfPaymentHashes]). Throws when the funding store is unreadable
+     * (callers fail closed). The one set every own-row read here uses; the caller holds
+     * [selfPaymentAddressLock].
+     */
+    private suspend fun reservedOwnPlatformHashes(): Set<String> =
+        platformFundingStore.reservedPlatformAddressHashes() + heldSelfPaymentAddressHashes()
+
+    /**
+     * The self-unshield destination (bech32m address, reservation hash), already held in
+     * [heldSelfPaymentHashes] when this returns. Throws [PreBroadcastRejection] when there is
+     * none, the lookup fails, or the row cannot be held (not P2PKH).
+     */
+    private suspend fun reserveSelfUnshieldDestination(walletId: ByteArray): Pair<String, String> {
+        val picked = try {
+            pickAndHoldOwnPlatformAddress(walletId)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw PreBroadcastRejection("platform address lookup failed", t)
+        } ?: throw PreBroadcastRejection("no platform receive address in the SDK store yet")
+        val hashHex = picked.reservationHashHex
+            ?: throw PreBroadcastRejection("own platform address cannot be reserved")
+        return picked.address to hashHex
+    }
+
+    /**
+     * Picks an own self-payment row of [walletId] ([ShieldedSource.ownPlatformAddressOrNull] over
+     * [reservedOwnPlatformHashes]) and, when it is P2PKH, adds it to [heldSelfPaymentHashes] — in
+     * one step under [selfPaymentAddressLock]. A non-P2PKH pick is returned with a null
+     * [OwnPlatformAddress.reservationHashHex] and NOT held: the caller must refuse it. Null when
+     * there is no such row; throws when the lookup fails. The one pick every self-payment
+     * destination here goes through (the self-unshield's and [withHeldOwnPlatformAddress]).
+     */
+    private suspend fun pickAndHoldOwnPlatformAddress(walletId: ByteArray): OwnPlatformAddress? =
+        selfPaymentAddressLock.withLock {
+            source.ownPlatformAddressOrNull(walletId, reservedOwnPlatformHashes())?.also { picked ->
+                picked.reservationHashHex?.let { hash ->
+                    synchronized(heldSelfPaymentHashes) { heldSelfPaymentHashes.add(hash) }
+                }
+            }
         }
 
-    override suspend fun withdrawToCore(addressBase58: String, amount: Dash): SdkWriteResult<Unit> {
+    override suspend fun withdrawToCore(addressBase58: String, amount: Dash): SdkWriteResult<Unit> =
+        withdrawToCoreInternal(addressBase58, amount, expectedWalletIdHex = null)
+
+    private suspend fun withdrawToCoreInternal(
+        addressBase58: String,
+        amount: Dash,
+        expectedWalletIdHex: String?
+    ): SdkWriteResult<Unit> {
         val address = addressBase58.trim()
         if (address.isEmpty()) {
             return notBroadcast("withdrawToCore", "empty core address", null)
         }
-        return runShieldedWrite("withdrawToCore", amount) { walletId, credits ->
+        return runShieldedWrite("withdrawToCore", amount, expectedWalletIdHex) { walletId, credits ->
             source.withdraw(walletId, address, credits, WITHDRAW_CORE_FEE_PER_BYTE)
         }
     }
@@ -2745,6 +4100,8 @@ class ShieldedBalanceServiceImpl internal constructor(
     private suspend fun runShieldedWrite(
         operation: String,
         amount: Dash,
+        /** When set, the ready runtime must be bound to this SDK wallet, else NotBroadcast. */
+        expectedWalletIdHex: String? = null,
         block: suspend (walletId: ByteArray, amountCredits: Long) -> Unit
     ): SdkWriteResult<Unit> {
         if (!isEnabled()) return SdkWriteResult.NotBroadcast("flag off")
@@ -2761,7 +4118,12 @@ class ShieldedBalanceServiceImpl internal constructor(
         if (!ensureShieldedReady()) {
             return notBroadcast(operation, "shielded runtime not ready", null)
         }
-        val walletId = readyWalletIdHex.value?.let(::walletIdFromHex)
+        val walletIdHex = readyWalletIdHex.value
+            ?: return notBroadcast(operation, "shielded runtime not ready", null)
+        if (expectedWalletIdHex != null && !walletIdHex.equals(expectedWalletIdHex, ignoreCase = true)) {
+            return notBroadcast(operation, "the shielded runtime is bound to another wallet", null)
+        }
+        val walletId = walletIdFromHex(walletIdHex)
             ?: return notBroadcast(operation, "shielded runtime not ready", null)
 
         // The single broadcast attempt (~30s Halo 2 proof — callers show
@@ -2800,13 +4162,13 @@ class ShieldedBalanceServiceImpl internal constructor(
             val classified = classifyBroadcastFailure(t)
             when (classified) {
                 is SdkWriteResult.NotBroadcast ->
-                    log.warn("shielded {} rejected pre-broadcast (notes released)", operation, t)
+                    log.warn("shielded {} rejected pre-broadcast (notes released) ({})", operation, safeErrorSummary(t))
                 is SdkWriteResult.Ambiguous -> {
                     log.error(
                         "shielded {} outcome unconfirmed — it MAY be on chain and the spent " +
-                            "notes stay reserved; do NOT retry (the next shielded sync reconciles)",
+                            "notes stay reserved; do NOT retry (the next shielded sync reconciles) ({})",
                         operation,
-                        t
+                        safeErrorSummary(t)
                     )
                     // The spend MAY have landed while the reserved notes still
                     // count as unspent: the reconciliation (stale + durable
@@ -2893,8 +4255,8 @@ class ShieldedBalanceServiceImpl internal constructor(
     /**
      * Start a local spend, BEFORE its SDK call: durably record the pending
      * reconciliation (drop the last-known balance, set the marker and its
-     * since in one DataStore transaction), then mark the balance STALE (see
-     * [shieldedBalanceMaybeStale]) and hold settlement until [endLocalSpend].
+     * since in one DataStore transaction), then mark the spend RECONCILING (see
+     * [_spendReconciling]) and hold settlement until [endLocalSpend].
      *
      * Returns false — with nothing changed — when the durable record can't be
      * written. The caller must then NOT spend: a spend whose invalidation
@@ -2927,6 +4289,7 @@ class ShieldedBalanceServiceImpl internal constructor(
                     .isSuccess
                 if (recorded) {
                     spendsInFlight++
+                    _localSpendInFlight.value = true
                     restartReconciliation(sinceMs)
                 }
                 recorded
@@ -2945,6 +4308,7 @@ class ShieldedBalanceServiceImpl internal constructor(
         withContext(NonCancellable) {
             reconcileMutex.withLock {
                 spendsInFlight--
+                _localSpendInFlight.value = spendsInFlight > 0
                 restartReconciliation(sinceFor(spendStartedAtMs))
             }
         }
@@ -2957,12 +4321,12 @@ class ShieldedBalanceServiceImpl internal constructor(
         reconcileGeneration++
         // An unsettled earlier spend keeps its (earlier) since: its row
         // must still be reflected before anything settles.
-        reconcileSinceMs = if (_shieldedBalanceMaybeStale.value) {
+        reconcileSinceMs = if (_spendReconciling.value) {
             minOf(reconcileSinceMs, sinceMs)
         } else {
             sinceMs
         }
-        _shieldedBalanceMaybeStale.value = true
+        _spendReconciling.value = true
         // Restart the two-pass stability window: the flag must survive
         // at least two completed passes with an unchanged balance.
         lastPassBalanceCredits = null
@@ -2999,17 +4363,22 @@ class ShieldedBalanceServiceImpl internal constructor(
         settlementKickJob?.cancel()
         settlementKickJob = null
         if (readyWalletIdHex.value == null) return
+        val sessionGeneration = readyGeneration.get()
         settlementKickJob = scope.launch {
             var completed = 0
             var failures = 0
             while (completed < SETTLEMENT_EVIDENCE_PASSES) {
                 if (reconcileMutex.withLock { reconcileGeneration } != generation) return@launch
-                val ok = runCatching { source.syncShieldedNow() }
-                    .onFailure {
-                        if (it is CancellationException) throw it
-                        log.warn("post-spend evidence pass failed; retrying", it)
-                    }
-                    .isSuccess
+                val ok = try {
+                    // Not admitted: this runtime is gone, and the next bring-up restarts the driver.
+                    if (!forcedShieldedSync(sessionGeneration)) return@launch
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("post-spend evidence pass failed; retrying ({})", safeErrorSummary(e))
+                    false
+                }
                 if (ok) {
                     completed++
                 } else {
@@ -3038,7 +4407,7 @@ class ShieldedBalanceServiceImpl internal constructor(
      * Wall-clock since (skew already subtracted) of the earliest spend in the
      * pending reconciliation — the settlement gate's activity-row cutoff (see
      * [onShieldedPassCompleted]). Guarded by [reconcileMutex]; meaningful only
-     * while [shieldedBalanceMaybeStale] is set.
+     * while [_spendReconciling] is set.
      */
     private var reconcileSinceMs = 0L
 
@@ -3084,7 +4453,8 @@ class ShieldedBalanceServiceImpl internal constructor(
 
     private suspend fun kickImmediateShieldedSync() {
         try {
-            source.syncShieldedNow()
+            // No runtime published (stopped meanwhile): nothing to refresh; the next bring-up's loop does.
+            forcedShieldedSync(sessionGeneration = null)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("post-op immediate shielded sync failed; the 60s loop will catch up", t)
@@ -3092,7 +4462,7 @@ class ShieldedBalanceServiceImpl internal constructor(
     }
 
     private fun notBroadcast(operation: String, reason: String, cause: Throwable?): SdkWriteResult.NotBroadcast {
-        log.info("shielded {} not attempted ({})", operation, reason, cause)
+        log.info("shielded {} not attempted ({}; cause: {})", operation, reason, safeErrorSummary(cause))
         return SdkWriteResult.NotBroadcast(reason, cause)
     }
 
@@ -3147,6 +4517,12 @@ class ShieldedBalanceServiceImpl internal constructor(
          */
         internal const val STOP_LOCK_TIMEOUT_MS = 5_000L
 
+        /** [stopNativeLoop]'s wait for a forced pass between two native stops. */
+        internal const val FORCED_SYNC_DRAIN_SLICE_MS = 1_000L
+
+        /** How many extra native stops [stopNativeLoop] issues for a forced pass that has not returned. */
+        internal const val FORCED_SYNC_DRAIN_ROUNDS = 3
+
         /** Poll interval of [tryLockWithin]. */
         internal const val STOP_LOCK_POLL_MS = 25L
 
@@ -3156,6 +4532,23 @@ class ShieldedBalanceServiceImpl internal constructor(
         /** How often the sync-status poller samples the pass-in-flight signal. */
         internal const val SYNC_STATUS_POLL_INTERVAL_MS = 500L
 
+
+        /**
+         * How long a display hold lasts at most, from the moment no local spend is in
+         * flight: the span of iOS `scheduleShieldedBalanceReconciliation` (its 4/12/24 s
+         * sleeps plus one 0.5 s delivery turn), covering Platform's usual indexing window.
+         * The hold forces no passes of its own (see [runDisplayHold]).
+         */
+        internal const val DISPLAY_HOLD_WINDOW_MS = 40_500L
+
+        /**
+         * How long a zero reading outside a local spend waits for the pass result that
+         * explains it, and how long a pass result stays offered to the reading it
+         * explains ([runDisplayHold]). The SDK commits a pass's notes before it emits the
+         * pass's result, so the two arrive within the Room invalidation and event
+         * delivery latency of each other; this only bounds the wait when no result comes.
+         */
+        internal const val PASS_RESULT_GRACE_MS = 2_000L
 
         /** Forced passes after a spend, so settlement evidence arrives promptly. */
         internal const val SETTLEMENT_EVIDENCE_PASSES = 2

@@ -50,7 +50,6 @@ import de.schildbach.wallet.service.platform.sdk.CoinJoinFundsMigrationService
 import de.schildbach.wallet.service.platform.sdk.MIXED_FUNDS_PROMPT_HARD_SUPPRESSED
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
-import de.schildbach.wallet.service.platform.sdk.shieldedReadRetryDelayMs
 import de.schildbach.wallet.service.L1SyncStatusService
 import de.schildbach.wallet.service.L1SyncUiStatus
 import de.schildbach.wallet.transactions.TxFilterType
@@ -103,6 +102,7 @@ import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.services.analytics.AnalyticsTimer
 import org.dash.wallet.common.transactions.TransactionWrapper
+import org.dash.wallet.common.util.readRetryDelayMs
 import org.dash.wallet.integrations.maya.api.DispatchingSwapProvider
 import org.dash.wallet.integrations.maya.utils.SwapBackend
 import org.slf4j.LoggerFactory
@@ -254,7 +254,7 @@ class MainViewModel @Inject constructor(
         .retryWhen { e, attempt ->
             log.warn("hideBalance read failed (attempt {})", attempt, e)
             emit(true)
-            delay(shieldedReadRetryDelayMs(attempt))
+            delay(readRetryDelayMs(attempt))
             true
         }
         .stateIn(
@@ -262,6 +262,21 @@ class MainViewModel @Inject constructor(
             started = SharingStarted.Eagerly,
             initialValue = true
         )
+    /**
+     * The Settings "Advanced mode" switch, which picks the payments screen (see
+     * [de.schildbach.wallet.ui.payments.paymentsRoute]). Held here so a tap on the
+     * bottom-nav payments item or a Home shortcut reads it without touching disk.
+     * False (basic mode) until the first read lands and while a read is failing:
+     * observeAdvancedMode() emits false on an error and keeps retrying, so this
+     * Eagerly-collected flow never completes.
+     */
+    val advancedMode: StateFlow<Boolean> = walletUIConfig.observeAdvancedMode()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = false
+        )
+
     private val _remindMetadata = MutableStateFlow(false)
     val remindMetadata = _remindMetadata.asStateFlow()
     val showTapToHideHint = walletUIConfig.observe(WalletUIConfig.SHOW_TAP_TO_HIDE_HINT).asLiveData()
@@ -601,9 +616,11 @@ class MainViewModel @Inject constructor(
         // unset may authorize a zero; an unreadable one is unknown.
         enabledFlag = dashPayConfig.observePreservingErrors(DashPayConfig.USE_KOTLIN_SDK_SHIELDED)
             .map { Constants.SUPPORTS_PLATFORM && it == true },
+        // The RAW store, not the display hold: Home adds it to live Core, so a
+        // held pre-spend amount could double count (see [homeShieldedBalance]).
         live = { shieldedBalanceService.observeShieldedBalance() },
         status = { shieldedBalanceService.shieldedSyncStatus },
-        maybeStale = { shieldedBalanceService.shieldedBalanceMaybeStale },
+        reconciling = { shieldedBalanceService.shieldedSpendReconciling },
         onError = { e, attempt -> log.error("home shielded balance flow error (attempt {})", attempt, e) }
     )
 
@@ -1019,17 +1036,17 @@ internal fun homeShieldedBalanceFlow(
     enabledFlag: Flow<Boolean>,
     live: () -> Flow<Dash>,
     status: () -> Flow<ShieldedSyncStatus>,
-    maybeStale: () -> Flow<Boolean>,
+    reconciling: () -> Flow<Boolean>,
     onError: (Throwable, Long) -> Unit,
-    retryDelayMs: (Long) -> Long = ::shieldedReadRetryDelayMs
+    retryDelayMs: (Long) -> Long = ::readRetryDelayMs
 ): Flow<Dash?> = enabledFlag
     .distinctUntilChanged()
     .flatMapLatest { enabled ->
         if (!enabled) {
             flowOf(Dash.ZERO)
         } else {
-            combine(live(), status(), maybeStale()) { balance, syncStatus, stale ->
-                homeShieldedBalance(syncStatus, balance, stale)
+            combine(live(), status(), reconciling()) { balance, syncStatus, spendReconciling ->
+                homeShieldedBalance(syncStatus, balance, spendReconciling)
             }
         }
     }
@@ -1049,10 +1066,14 @@ internal fun homeShieldedBalanceFlow(
  * The persisted last-known balance is deliberately NOT used here: it is one
  * install-wide value that can't be proven to belong to the loaded wallet.
  *
- * After a local shielded spend ([balanceMaybeStale]) the amount is unknown
- * until the service clears the flag (the note balance has settled) — even
- * while READY: once the first pass completes the status stays READY through
- * later sync passes, so READY alone does not mean the spend has settled.
+ * While a local shielded spend is reconciling ([spendReconciling]) the amount
+ * is unknown too, even while READY (READY persists through later passes, so
+ * it does not mean the spend has settled). The header ADDS this amount to the
+ * live Core balance: after a Shielded → own-Core withdrawal Core can see the
+ * payout before the note store reflects the debit, so any pre-spend figure —
+ * the raw store's or the More card's held display value — would count the
+ * same funds twice. [live] is therefore the raw store
+ * (`observeShieldedBalance`), never the display hold.
  *
  * Platform identity is deliberately NOT consulted: with the shielded flag
  * on, `SdkWalletBinder` binds identity-free wallets too (fund → shield →
@@ -1063,12 +1084,8 @@ internal fun homeShieldedBalanceFlow(
 internal fun homeShieldedBalance(
     status: ShieldedSyncStatus,
     live: Dash,
-    balanceMaybeStale: Boolean
-): Dash? = when {
-    balanceMaybeStale -> null
-    status == ShieldedSyncStatus.READY -> live
-    else -> null
-}
+    spendReconciling: Boolean
+): Dash? = if (status == ShieldedSyncStatus.READY && !spendReconciling) live else null
 
 /**
  * Pick the DISPLAY form of the requested username, pure and host-testable.
