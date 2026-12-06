@@ -422,13 +422,14 @@ internal fun coreMaxSendableDuffsOrNull(committed: Boolean?, pooledDuffs: Long?)
     if (committed == true) pooledDuffs else null
 
 /**
- * The least fee any Core payment pays, in duffs: one coin in, the payee and the change out
- * ([sendAllFeeReserveDuffs] of one coin), the classic Send screen's refusal figure. A fixed
- * Core → Core amount must leave at least this much of the pooled balance; the larger reserve
- * the confirm sheet shows assumes every coin is spent, which a payment funded by one large
- * coin does not do, so it is never used to refuse an amount.
+ * The least fee any Core payment pays, in duffs: one coin in and the payee out, with no change
+ * ([sendAllFeeDuffs] of one coin, `10 + 148 + 34` bytes). The engine's coin selection tries a
+ * change-free match first, so a payment of exactly the pooled balance less this fee can be
+ * built from one coin. A fixed Core → Core amount must leave at least this much of the pooled
+ * balance: no larger amount can ever be paid. It is a lower bound, not a quote: an amount
+ * below it that needs more coins, or change, can still be refused by the SDK before broadcast.
  */
-internal val CORE_PAYMENT_LEAST_FEE_DUFFS: Long = sendAllFeeReserveDuffs(1)
+internal val CORE_PAYMENT_LEAST_FEE_DUFFS: Long = sendAllFeeDuffs(1)
 
 /**
  * The largest fixed Core → Core amount the screen accepts out of [pooledDuffs]: the pooled
@@ -436,6 +437,18 @@ internal val CORE_PAYMENT_LEAST_FEE_DUFFS: Long = sendAllFeeReserveDuffs(1)
  */
 internal fun coreToCoreAmountCeilingDuffs(pooledDuffs: Long?): Long? =
     pooledDuffs?.let { (it - CORE_PAYMENT_LEAST_FEE_DUFFS).coerceAtLeast(0L) }
+
+/**
+ * The fee the confirm sheet quotes for a fixed Core → Core amount, from [allCoinsFeeDuffs], the
+ * fee of spending every coin a payment can spend with change
+ * ([ExternalSendSource.coreMaxFeeReserveDuffs]). No payment costs more, so it is a safe
+ * estimate (it errs high) while it is at most [SEND_ALL_FEE_RESERVE_DUFFS]. Above that it can
+ * overstate a small payment many times over, and no capped figure is safe either: a large
+ * payment from many small coins can need more. Null then (shown as unknown, never a figure
+ * below what the send may pay), and null when the count is unknown.
+ */
+internal fun coreTypedPaymentFeeDuffs(allCoinsFeeDuffs: Long?): Long? =
+    allCoinsFeeDuffs?.takeIf { it <= SEND_ALL_FEE_RESERVE_DUFFS }
 
 /**
  * The least amount a Core payment may pay its recipient, in duffs: the standard dust limit of
@@ -538,14 +551,6 @@ internal interface ExternalSendSource {
     fun observeCoreMaxSendableDuffs(): Flow<Long?>
 
     /**
-     * The Core payment fee reserve, in duffs: [SdkL1SendService.sendFeeReserveDuffs], the fee of
-     * spending every coin a payment can spend (CoinJoin not counted), capped at
-     * [SEND_ALL_FEE_RESERVE_DUFFS]; that flat reserve when the count is unknown. The classic
-     * Send screen's figure. Throws nothing but a cancellation.
-     */
-    suspend fun coreSendFeeReserveDuffs(): Long
-
-    /**
      * The Core → Core Max fee reserve, in duffs: [SdkL1SendService.maxPaymentFeeReserveDuffs],
      * the fee of spending every coin a payment can spend (CoinJoin not counted), uncapped; null
      * when the count is unknown (Max unavailable). Throws nothing but a cancellation.
@@ -574,7 +579,7 @@ internal interface ExternalSendSource {
     /**
      * The SDK wallet's UTXO count for the asset-lock reserves, null when unknown. It counts
      * every unspent output, CoinJoin included, so it never sizes a Core payment's fee
-     * ([coreSendFeeReserveDuffs] does).
+     * ([coreMaxFeeReserveDuffs] does).
      */
     suspend fun spendableUtxoCount(): Int?
 
@@ -770,7 +775,6 @@ internal class DashSdkExternalSendSource(
             cutoverUiDataService.sdkMaxSendable
         ) { committed, maxSendable -> coreMaxSendableDuffsOrNull(committed, maxSendable?.value) }
 
-    override suspend fun coreSendFeeReserveDuffs(): Long = sdkL1SendService.sendFeeReserveDuffs()
 
     override suspend fun coreMaxFeeReserveDuffs(): Long? = sdkL1SendService.maxPaymentFeeReserveDuffs()
 
@@ -1236,13 +1240,12 @@ class ExternalSendServiceImpl internal constructor(
         }
 
     /**
-     * - Core → Core: the classic Send screen's fee reserve
-     *   ([ExternalSendSource.coreSendFeeReserveDuffs]: the fee of spending every coin a payment
-     *   can spend, CoinJoin not counted, capped at [SEND_ALL_FEE_RESERVE_DUFFS]). A Max takes it
-     *   OUT of the amount (the recipient receives `amount − reserve`, [sendCoreToCore]); any
-     *   other send pays it on top. A Max ([isMax]) spends every one of those coins, so its
-     *   reserve is their whole fee, uncapped ([ExternalSendSource.coreMaxFeeReserveDuffs]);
-     *   null when their count is unknown. Not exact: the engine charges the fee of the coins
+     * - Core → Core: the fee of spending every coin a payment can spend, CoinJoin not counted
+     *   ([ExternalSendSource.coreMaxFeeReserveDuffs]), null when their count is unknown. A Max
+     *   ([isMax]) spends every one of those coins and takes this OUT of the amount (the
+     *   recipient receives `amount − reserve`, [sendCoreToCore]). Any other send pays it on top,
+     *   and for it the figure is an upper bound only while it is at most
+     *   [SEND_ALL_FEE_RESERVE_DUFFS] ([coreTypedPaymentFeeDuffs]); above that it is unknown. Not exact: the engine charges the fee of the coins
      *   it selects.
      * - Core → Shielded: the shield pool fee ([shieldPoolFeeDuffs]), paid ON TOP of the
      *   amount ([send] locks `amount + pool fee`, the recipient receives `amount`); the L1
@@ -1276,7 +1279,7 @@ class ExternalSendServiceImpl internal constructor(
                 SendBalance.CORE -> if (isMax) {
                     this.source.coreMaxFeeReserveDuffs()?.let { FeeEstimate(Dash(it), exact = false) }
                 } else {
-                    FeeEstimate(Dash(coreSendFeeReserveDuffs()), exact = false)
+                    coreTypedPaymentFeeDuffs(this.source.coreMaxFeeReserveDuffs())?.let { FeeEstimate(Dash(it), exact = false) }
                 }
                 SendBalance.SHIELDED -> this.source.shieldedFeeCredits(ShieldedFeeKind.TRANSFER)?.let {
                     FeeEstimate(Dash(shieldPoolFeeDuffs(it)), exact = false)
@@ -1388,9 +1391,6 @@ class ExternalSendServiceImpl internal constructor(
         val minInput = source.platformMinInputCredits(walletIdHex).takeIf { it > 0 } ?: return null
         return platformToIdentityMaxDuffs(candidates, minInput)
     }
-
-    /** The Core payment fee reserve ([ExternalSendSource.coreSendFeeReserveDuffs]). */
-    private suspend fun coreSendFeeReserveDuffs(): Long = source.coreSendFeeReserveDuffs()
 
     /**
      * The Core → Core Max (gross of the fee): the pooled max sendable, null when unknown, when

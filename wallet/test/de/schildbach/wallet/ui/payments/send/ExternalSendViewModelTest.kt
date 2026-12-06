@@ -21,6 +21,7 @@ import androidx.lifecycle.SavedStateHandle
 import de.schildbach.wallet.service.platform.sdk.Bech32m
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
@@ -760,7 +761,7 @@ class ExternalSendViewModelTest {
     fun coreToCore_aBalanceNoMaxCanExistFor_isNotPolled() {
         // An empty or CoinJoin-only wallet: the pooled balance cannot cover one coin's fee and
         // the dust limit, so its unknown Max is not re-read on the poll cadence.
-        val smallest = Dash(CORE_PAYMENT_LEAST_FEE_DUFFS + CORE_PAYMENT_DUST_LIMIT_DUFFS)
+        val smallest = Dash(sendAllFeeReserveDuffs(1) + CORE_PAYMENT_DUST_LIMIT_DUFFS)
         assertFalse(coreToCoreMaxCanExist(Dash.ZERO))
         assertFalse(coreToCoreMaxCanExist(smallest - Dash(1)))
         assertTrue(coreToCoreMaxCanExist(smallest))

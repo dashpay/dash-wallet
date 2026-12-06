@@ -23,7 +23,6 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
-import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
@@ -41,6 +40,7 @@ import de.schildbach.wallet.service.platform.sdk.externalSendSupport
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
+import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -111,12 +111,12 @@ internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Bo
 
 /**
  * Whether a Core → Core Max could exist for the pooled [balance]: its fee reserve is at least
- * the fee of one coin ([CORE_PAYMENT_LEAST_FEE_DUFFS]) and it must leave the recipient at least
- * [CORE_PAYMENT_DUST_LIMIT_DUFFS]. Below that an unknown Max is not re-read: a new balance
- * re-reads it anyway.
+ * that of one coin with change ([sendAllFeeReserveDuffs] of one coin) and it must leave the
+ * recipient at least [CORE_PAYMENT_DUST_LIMIT_DUFFS]. Below that an unknown Max is not
+ * re-read: a new balance re-reads it anyway.
  */
 internal fun coreToCoreMaxCanExist(balance: Dash): Boolean =
-    balance.duffs >= CORE_PAYMENT_LEAST_FEE_DUFFS + CORE_PAYMENT_DUST_LIMIT_DUFFS
+    balance.duffs >= sendAllFeeReserveDuffs(1) + CORE_PAYMENT_DUST_LIMIT_DUFFS
 
 /** What the recipient of a [withdrawalCoreFeeIncluded] withdrawal of [amount] receives. */
 internal fun amountAfterWithdrawalCoreFee(amount: Dash): Dash = amount - Dash(WITHDRAWAL_CORE_FEE_DUFFS)

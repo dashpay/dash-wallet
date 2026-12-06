@@ -143,10 +143,6 @@ class ExternalSendServiceImplTest {
         override suspend fun shieldedFeeCredits(kind: ShieldedFeeKind): Long? = 2_000_500L
         override suspend fun spendableUtxoCount(): Int? = utxoCount
 
-        // SdkL1SendService.sendFeeReserveDuffs over the pooled count.
-        override suspend fun coreSendFeeReserveDuffs(): Long =
-            minOf(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(pooledUtxoCount))
-
         // SdkL1SendService.maxPaymentFeeReserveDuffs: uncapped, null when the count is unknown.
         override suspend fun coreMaxFeeReserveDuffs(): Long? = pooledUtxoCount?.let { sendAllFeeReserveDuffs(it) }
 
@@ -1547,15 +1543,21 @@ class ExternalSendServiceImplTest {
         )
         assertEquals(Dash(CORE_PAYMENT_DUST_LIMIT_DUFFS), source.lastCoreAmount)
         // Unknown pooled UTXO count: no Max and no Max fee (no safe bound); a typed amount's
-        // fee is the flat reserve.
+        // fee is unknown too (a flat figure could understate it).
         source.pooledUtxoCount = null
         source.coreMax = 1_000_000_000L
         assertNull(service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
         assertNull(service.estimateFee(SendBalance.CORE, balanceKindOf(core), isMax = true))
-        assertEquals(
-            FeeEstimate(Dash(SEND_ALL_FEE_RESERVE_DUFFS), exact = false),
-            service.estimateFee(SendBalance.CORE, balanceKindOf(core))
-        )
+        assertNull(service.estimateFee(SendBalance.CORE, balanceKindOf(core)))
+    }
+
+    @Test
+    fun coreTypedPaymentFee_isTheAllCoinsFee_whileItIsAtMostTheCap_elseUnknown() {
+        assertEquals(sendAllFeeReserveDuffs(1), coreTypedPaymentFeeDuffs(sendAllFeeReserveDuffs(1)))
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, coreTypedPaymentFeeDuffs(SEND_ALL_FEE_RESERVE_DUFFS))
+        assertNull(coreTypedPaymentFeeDuffs(SEND_ALL_FEE_RESERVE_DUFFS + 1))
+        assertNull(coreTypedPaymentFeeDuffs(sendAllFeeReserveDuffs(500)))
+        assertNull(coreTypedPaymentFeeDuffs(null))
     }
 
     @Test
@@ -1591,11 +1593,10 @@ class ExternalSendServiceImplTest {
         val service = service(source)
         val allCoins = sendAllFeeReserveDuffs(100)
         assertTrue(allCoins > SEND_ALL_FEE_RESERVE_DUFFS)
-        // A typed amount's fee is the capped reserve, the classic Send screen's figure.
-        assertEquals(
-            FeeEstimate(Dash(SEND_ALL_FEE_RESERVE_DUFFS), exact = false),
-            service.estimateFee(SendBalance.CORE, balanceKindOf(core))
-        )
+        // A typed amount's fee is unknown: a large payment from these coins can cost more than
+        // the cap (4 DASH from 0.01 DASH coins needs over 400 inputs), and the whole figure
+        // would overstate a small one.
+        assertNull(service.estimateFee(SendBalance.CORE, balanceKindOf(core)))
         // The Max reserves the fee of every coin, so amount − fee funds.
         assertEquals(FeeEstimate(Dash(allCoins), exact = false), service.estimateFee(SendBalance.CORE, balanceKindOf(core), isMax = true))
         val max = requireNotNull(service.maxSendable(SendBalance.CORE, balanceKindOf(core)))
@@ -1621,7 +1622,9 @@ class ExternalSendServiceImplTest {
 
     @Test
     fun coreToCoreAmountCeiling_leavesTheLeastFeeOfAPayment() {
-        assertEquals(sendAllFeeReserveDuffs(1), CORE_PAYMENT_LEAST_FEE_DUFFS)
+        // One coin in, the payee out, no change: 1 000 000 duffs can pay 980 800 from one coin.
+        assertEquals(19_200L, CORE_PAYMENT_LEAST_FEE_DUFFS)
+        assertEquals(980_800L, coreToCoreAmountCeilingDuffs(1_000_000L))
         assertEquals(1_000_000L - CORE_PAYMENT_LEAST_FEE_DUFFS, coreToCoreAmountCeilingDuffs(1_000_000L))
         assertEquals(0L, coreToCoreAmountCeilingDuffs(CORE_PAYMENT_LEAST_FEE_DUFFS - 1))
         assertNull(coreToCoreAmountCeilingDuffs(null))
