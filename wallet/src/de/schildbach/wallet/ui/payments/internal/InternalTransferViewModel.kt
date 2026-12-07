@@ -36,14 +36,10 @@ import de.schildbach.wallet.service.platform.sdk.internalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
-import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
-import de.schildbach.wallet.ui.payments.send.ExternalSendConfirm
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
-import de.schildbach.wallet.ui.payments.send.amountAfterWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.amountEntryProblem
 import de.schildbach.wallet.ui.payments.send.isTopUpMinimumRefusal
-import de.schildbach.wallet.ui.payments.send.maxAmountBound
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -84,20 +80,15 @@ data class InternalTransferConfirm(
     val feeLoading: Boolean = true
 ) {
     /**
-     * A Shielded → Core Max withdraws [InternalTransferRequest.amount] itself and DPP takes the
-     * asset unlock's Core fee out of it (as the External Send's [ExternalSendConfirm.coreFeeIncluded]):
-     * the own Core balance receives the amount minus that fee.
+     * What the To balance receives: the amount. A withdrawal to Core, a Shielded → Core Max
+     * included, withdraws the asset unlock's Core fee on top of it.
      */
-    val coreFeeIncluded: Boolean
-        get() = withdrawalCoreFeeIncluded(request.from, request.to == SendBalance.CORE, request.isMax)
-
-    /** What the To balance receives: the amount, or for [coreFeeIncluded] the amount minus the Core fee. */
     val recipientAmount: Dash
-        get() = if (coreFeeIncluded) amountAfterWithdrawalCoreFee(request.amount) else request.amount
+        get() = request.amount
 
     /**
-     * What leaves the From balance: what the To balance receives plus the fee (for Shielded → Core
-     * the estimate includes the Core fee), null while the fee is unknown.
+     * What leaves the From balance: the amount plus the fee (for a withdrawal to Core the estimate
+     * includes the Core fee), null while the fee is unknown.
      */
     val total: Dash? get() = fee?.let { recipientAmount + it.fee }
 }
@@ -201,18 +192,11 @@ data class InternalTransferUIState(
     /**
      * What the amount may not exceed: Max (balance minus fee) when known, else the balance; for a
      * pair whose Max is its bound ([maxBoundsAmount]) Max only (null blocks): the balance would
-     * overstate what the send accepts.
+     * overstate what the send accepts. The same for a Max and a typed amount: a Shielded → Core Max
+     * is what the recipient receives, the Core fee withdrawn on top as for a typed amount.
      */
-    val limit: Dash? get() = limitFor(isMax)
-
-    /**
-     * [limit] for an amount that is ([isMax]) or is not a Max: a typed Shielded → Core amount has
-     * the Core fee withdrawn on top, so its bound is Max minus that fee ([maxAmountBound]).
-     */
-    fun limitFor(isMax: Boolean): Dash? {
-        val bound = maxAmountBound(from, to == SendBalance.CORE, isMax, maxSendable)
-        return if (maxBoundsAmount(from, to)) bound else bound ?: balance
-    }
+    val limit: Dash?
+        get() = if (maxBoundsAmount(from, to)) maxSendable else maxSendable ?: balance
 
     /**
      * AC7: the amount is above [limit], or above the known From [balance] even while [limit] is
@@ -227,7 +211,7 @@ data class InternalTransferUIState(
      * new lock the top-up minimum ([coreTopUpMinimumAmount]); null without one.
      */
     val minimumAmount: Dash?
-        get() = minimumSendAmount(from, to, isMax) ?: coreTopUpMinimumAmount(from, to, coreTopUpRoute)
+        get() = minimumSendAmount(from, to) ?: coreTopUpMinimumAmount(from, to, coreTopUpRoute)
 
     /** Why Continue is blocked for the amount entered, shown under the cards ([amountEntryProblem]). */
     val amountProblem: AmountEntryProblem? get() = amountEntryProblem(amount, insufficientBalance, minimumAmount)
@@ -709,8 +693,8 @@ class InternalTransferViewModel @Inject constructor(
     private fun stillValid(request: InternalTransferRequest): Boolean {
         val state = _uiState.value
         if (!state.formEditable) return false
-        // The bound of the CAPTURED request (Max or typed), not of the live form.
-        val limit = state.limitFor(request.isMax)
+        // A Max and a typed amount share one bound: every withdrawal to Core withdraws the Core fee on top.
+        val limit = state.limit
         val valid = state.from == request.from &&
             state.to == request.to &&
             state.support == InternalTransferSupport.SUPPORTED &&
@@ -719,7 +703,7 @@ class InternalTransferViewModel @Inject constructor(
             limit != null &&
             !request.amount.isGreaterThan(limit) &&
             service.currentWalletIdOrNull() == request.expectedWalletIdHex
-        val minimum = minimumSendAmount(request.from, request.to, request.isMax)
+        val minimum = minimumSendAmount(request.from, request.to)
             ?: coreTopUpMinimumAmount(request.from, request.to, state.coreTopUpRoute)
         if (valid && minimum != null && request.amount.isLessThan(minimum)) {
             feeJob?.cancel()

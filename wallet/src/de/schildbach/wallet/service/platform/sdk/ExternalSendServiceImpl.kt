@@ -197,7 +197,7 @@ internal const val PLATFORM_TO_IDENTITY_FEE_ESTIMATE_CREDITS = 41_500_000L
  * The approximate Platform fee, in credits, of an Identity → Core withdrawal: DPP's
  * `credit_withdrawal` minimum fee (`STATE_TRANSITION_MIN_FEES_VERSION1`), the iOS wallet's
  * figure, which it calls a lower bound. The confirm sheet shows it plus
- * [WITHDRAWAL_CORE_FEE_CREDITS], the asset unlock's Core fee the send withdraws on top of the
+ * [withdrawalCoreFeeCredits], the asset unlock's Core fee the send withdraws on top of the
  * amount. Display only (Rust meters the real fee at execution).
  */
 internal const val IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS = 400_000_000L
@@ -216,60 +216,42 @@ internal const val IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS = 500_000L + PLATFO
  */
 internal const val PLATFORM_MIN_IDENTITY_FUNDING_CREDITS = 200_000L
 
-/**
- * The Core fee rate of a Platform → Core withdrawal, duffs/byte: the minimum Fibonacci rate
- * DPP accepts, the rate the shielded withdrawal uses.
- */
-internal const val PLATFORM_WITHDRAW_CORE_FEE_PER_BYTE = ShieldedBalanceServiceImpl.WITHDRAW_CORE_FEE_PER_BYTE
-
 /** The DIP-17 Platform payment account a Platform → Core withdrawal spends from. */
 internal const val PLATFORM_WITHDRAW_ACCOUNT_INDEX = 0
 
-/** Size of an asset-unlock transaction in bytes (dashcore `ASSET_UNLOCK_TX_SIZE`). */
-private const val ASSET_UNLOCK_TX_SIZE_BYTES = 190L
+/** DPP's `min_withdrawal_amount` (rs-platform-version system limits v2–v4), in credits, before the Core fee. */
+internal const val PLATFORM_MIN_WITHDRAWAL_AMOUNT_CREDITS = 1_000_000L
 
 /**
- * The Core fee of a withdrawal's asset unlock, in duffs, at [PLATFORM_WITHDRAW_CORE_FEE_PER_BYTE]
- * (the rate every withdrawal here uses): 190 bytes × the rate. From protocol version 14 DPP
- * carves it OUT of the withdrawn amount (rs-dpp `core_fee_in_credits`) for Platform-address,
- * identity and shielded withdrawals alike, so [ExternalSendService.send] withdraws the confirmed
- * amount PLUS this fee and the recipient receives exactly the confirmed amount (a Shielded →
- * Core Max withdraws the amount itself, and the recipient receives it minus this fee).
+ * The smallest Platform → Core withdrawal, in credits, at [WithdrawalCoreFeeRate]:
+ * [PLATFORM_MIN_WITHDRAWAL_AMOUNT_CREDITS] plus the Core fee of the asset unlock, which from
+ * protocol version 14 is carved out of the withdrawn amount (rs-dpp
+ * `min_withdrawal_amount_with_core_fee`: [ASSET_UNLOCK_TX_SIZE_BYTES] × the rate × 1000 credits
+ * per duff; 28 360 000 credits at 144 duffs/byte). The SDK exposes no reader for it, and DPP
+ * would reject a smaller withdrawal only while validating the signed transition, so
+ * [ExternalSendService.send] refuses it before anything is selected or signed. It bounds the
+ * GROSS withdrawal ([coreWithdrawalCreditsOrNull]): the recipient's amount plus
+ * [withdrawalCoreFeeCredits]. Throws [IllegalStateException] when the rate is unreadable.
  */
-internal const val WITHDRAWAL_CORE_FEE_DUFFS = ASSET_UNLOCK_TX_SIZE_BYTES * PLATFORM_WITHDRAW_CORE_FEE_PER_BYTE
-
-/** [WITHDRAWAL_CORE_FEE_DUFFS] in credits. */
-internal const val WITHDRAWAL_CORE_FEE_CREDITS = WITHDRAWAL_CORE_FEE_DUFFS * CREDITS_PER_DUFF
-
-/**
- * The smallest Platform → Core withdrawal, in credits, at [PLATFORM_WITHDRAW_CORE_FEE_PER_BYTE]:
- * `min_withdrawal_amount` (1 000 000 credits, rs-platform-version system limits v2–v4) plus the
- * Core fee of the asset unlock, which from protocol version 14 is carved out of the withdrawn
- * amount (rs-dpp `min_withdrawal_amount_with_core_fee`: 190 bytes × the rate × 1000 credits per
- * duff). The SDK exposes no reader for it, and DPP would reject a smaller withdrawal only while
- * validating the signed transition, so [ExternalSendService.send] refuses it before anything is
- * selected or signed. It bounds the GROSS withdrawal ([coreWithdrawalCreditsOrNull]): the
- * recipient's amount plus [WITHDRAWAL_CORE_FEE_CREDITS].
- */
-internal const val PLATFORM_MIN_WITHDRAWAL_CREDITS = 1_000_000L + WITHDRAWAL_CORE_FEE_CREDITS
+internal fun platformMinWithdrawalCredits(): Long = PLATFORM_MIN_WITHDRAWAL_AMOUNT_CREDITS + withdrawalCoreFeeCredits()
 
 /** The largest Platform → Core withdrawal, in credits (`max_withdrawal_amount`, 500 DASH, system limits v1–v4). */
 internal const val PLATFORM_MAX_WITHDRAWAL_CREDITS = 50_000_000_000_000L
 
 /**
  * The gross amount, in credits, a Platform-address or identity withdrawal paying the recipient
- * exactly [recipientCredits] must withdraw: [recipientCredits] + [WITHDRAWAL_CORE_FEE_CREDITS]
+ * exactly [recipientCredits] must withdraw: [recipientCredits] + [withdrawalCoreFeeCredits]
  * (DPP carves the Core fee out of the withdrawn amount). Null when that sum overflows or falls
- * outside DPP's [PLATFORM_MIN_WITHDRAWAL_CREDITS]..[PLATFORM_MAX_WITHDRAWAL_CREDITS], which bound
+ * outside DPP's [platformMinWithdrawalCredits]..[PLATFORM_MAX_WITHDRAWAL_CREDITS], which bound
  * the gross amount.
  */
 internal fun coreWithdrawalCreditsOrNull(recipientCredits: Long): Long? {
     val gross = try {
-        Math.addExact(recipientCredits, WITHDRAWAL_CORE_FEE_CREDITS)
+        Math.addExact(recipientCredits, withdrawalCoreFeeCredits())
     } catch (e: ArithmeticException) {
         return null
     }
-    return gross.takeIf { it in PLATFORM_MIN_WITHDRAWAL_CREDITS..PLATFORM_MAX_WITHDRAWAL_CREDITS }
+    return gross.takeIf { it in platformMinWithdrawalCredits()..PLATFORM_MAX_WITHDRAWAL_CREDITS }
 }
 
 /** DPP's `max_address_inputs` (dpp state-transition versions v2–v4): at most this many inputs per transition. */
@@ -398,7 +380,7 @@ internal fun platformToIdentityMaxDuffs(candidates: List<FundingInput>, minInput
 /**
  * The Platform → Core Max, in duffs the RECIPIENT receives: the largest gross withdrawal
  * [maxPlatformWithdrawalCredits] allows (capped at [PLATFORM_MAX_WITHDRAWAL_CREDITS]) less
- * the Core fee DPP carves out of it ([WITHDRAWAL_CORE_FEE_CREDITS]), rounded down to whole
+ * the Core fee DPP carves out of it ([withdrawalCoreFeeCredits]), rounded down to whole
  * duffs. Null when it is below DPP's minimum withdrawal or [selectPlatformWithdrawalInputs]
  * would not take it (so the send path accepts exactly what this allows).
  */
@@ -410,7 +392,7 @@ internal fun platformToCoreMaxDuffs(
     val gross = maxPlatformWithdrawalCredits(candidates, feeReserveCredits, minInputCredits)
         ?.coerceAtMost(PLATFORM_MAX_WITHDRAWAL_CREDITS)
         ?: return null
-    val recipientDuffs = (gross - WITHDRAWAL_CORE_FEE_CREDITS).takeIf { it > 0 }?.div(CREDITS_PER_DUFF) ?: return null
+    val recipientDuffs = (gross - withdrawalCoreFeeCredits()).takeIf { it > 0 }?.div(CREDITS_PER_DUFF) ?: return null
     val sendGross = coreWithdrawalCreditsOrNull(recipientDuffs * CREDITS_PER_DUFF) ?: return null
     return recipientDuffs.takeIf {
         selectPlatformWithdrawalInputs(candidates, sendGross, feeReserveCredits, minInputCredits) != null
@@ -708,7 +690,7 @@ internal interface ExternalSendSource {
 
     /**
      * The SDK's AUTO-withdrawal preflight of [walletIdHex]'s Platform payment account
-     * ([PLATFORM_WITHDRAW_ACCOUNT_INDEX]) at [PLATFORM_WITHDRAW_CORE_FEE_PER_BYTE]
+     * ([PLATFORM_WITHDRAW_ACCOUNT_INDEX]) at [WithdrawalCoreFeeRate]
      * (`preflightWithdrawal`, an on-chain read; signs and spends nothing); throws when
      * unreadable.
      */
@@ -719,7 +701,7 @@ internal interface ExternalSendSource {
 
     /**
      * `withdrawCredits(coreAddress, inputs, …)`: withdraw exactly [inputs] (each one's credits
-     * from its address) to [coreAddress] at [PLATFORM_WITHDRAW_CORE_FEE_PER_BYTE]. Throws on
+     * from its address) to [coreAddress] at [WithdrawalCoreFeeRate]. Throws on
      * failure (classified by [classifyBroadcastFailure]).
      */
     suspend fun platformWithdraw(walletIdHex: String, coreAddress: String, inputs: List<FundingInput>)
@@ -1027,7 +1009,7 @@ internal class DashSdkExternalSendSource(
     override suspend fun platformWithdrawalPreflight(walletIdHex: String): PlatformWithdrawalPreflight {
         val preflight = wallet(walletIdHex).preflightWithdrawal(
             accountIndex = PLATFORM_WITHDRAW_ACCOUNT_INDEX,
-            coreFeePerByte = PLATFORM_WITHDRAW_CORE_FEE_PER_BYTE
+            coreFeePerByte = WithdrawalCoreFeeRate.duffsPerByte()
         )
         return PlatformWithdrawalPreflight(preflight.canWithdraw, preflight.estimatedFee)
     }
@@ -1041,7 +1023,7 @@ internal class DashSdkExternalSendSource(
             inputs = inputs.map {
                 org.dashfoundation.dashsdk.wallet.ManagedPlatformWallet.WithdrawalInput(it.addressType, it.hash, it.credits)
             },
-            coreFeePerByte = PLATFORM_WITHDRAW_CORE_FEE_PER_BYTE,
+            coreFeePerByte = WithdrawalCoreFeeRate.duffsPerByte(),
             signerHandle = manager.signerHandle,
             accountIndex = PLATFORM_WITHDRAW_ACCOUNT_INDEX
         )
@@ -1368,7 +1350,7 @@ class ExternalSendServiceImpl internal constructor(
      *   and taken out of the locked amount, so it is not included. Not exact; null when the
      *   UTXO count is unknown.
      * - Shielded → *: the flat single-note pool fee of the transition; more notes cost more.
-     *   Shielded → Core adds the asset unlock's [WITHDRAWAL_CORE_FEE_DUFFS], withdrawn on top
+     *   Shielded → Core adds the asset unlock's [withdrawalCoreFeeDuffs], withdrawn on top
      *   of the amount.
      * - Platform → *, Identity → *: Rust meters the real fee at execution, so each figure is an
      *   approximation (the iOS wallet's figures; never exact, never read by the send). The source
@@ -1376,14 +1358,14 @@ class ExternalSendServiceImpl internal constructor(
      *   - Platform → Core: the SDK withdrawal preflight's fee
      *     ([ExternalSendSource.platformWithdrawalPreflight], the fee payer's reserve for every
      *     withdrawable address, so an upper bound for the inputs the send picks), rounded up to
-     *     duffs, plus the asset unlock's [WITHDRAWAL_CORE_FEE_DUFFS], withdrawn on top of the
+     *     duffs, plus the asset unlock's [withdrawalCoreFeeDuffs], withdrawn on top of the
      *     amount. Null when no wallet is bound, the account cannot withdraw, or the preflight
      *     reports no fee.
      *   - Platform → Platform: [PLATFORM_TO_PLATFORM_FEE_ESTIMATE_CREDITS].
      *   - Platform → Shielded: the SDK's 2-action shielded fee ([ShieldedFeeKind.TRANSFER]).
      *   - Platform → Identity: [PLATFORM_TO_IDENTITY_FEE_ESTIMATE_CREDITS].
      *   - Identity → Core: [IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS], plus the asset unlock's
-     *     [WITHDRAWAL_CORE_FEE_CREDITS], withdrawn on top of the amount (as Platform → Core).
+     *     [withdrawalCoreFeeCredits], withdrawn on top of the amount (as Platform → Core).
      *   - Identity → Platform: [IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS].
      *   - Identity → Shielded, Identity → Identity: no figure (the iOS wallet shows none), null.
      */
@@ -1412,7 +1394,7 @@ class ExternalSendServiceImpl internal constructor(
             SendBalance.SHIELDED -> this.source.shieldedFeeCredits(shieldedKindFor(destinationKind))?.let {
                 val poolFee = ceilCreditsToDuffs(it)
                 val fee = if (destinationKind == SendBalance.CORE) {
-                    Math.addExact(poolFee, WITHDRAWAL_CORE_FEE_DUFFS)
+                    Math.addExact(poolFee, withdrawalCoreFeeDuffs())
                 } else {
                     poolFee
                 }
@@ -1430,7 +1412,7 @@ class ExternalSendServiceImpl internal constructor(
                 // send withdraws it on top of the amount ([sendFromIdentity]): count it in the
                 // fee, as Platform → Core does.
                 SendBalance.CORE -> approximateCreditsFee(
-                    Math.addExact(IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS, WITHDRAWAL_CORE_FEE_CREDITS)
+                    Math.addExact(IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS, withdrawalCoreFeeCredits())
                 )
                 SendBalance.PLATFORM -> approximateCreditsFee(IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS)
                 SendBalance.SHIELDED, SendBalance.IDENTITY -> null
@@ -1443,7 +1425,7 @@ class ExternalSendServiceImpl internal constructor(
 
     /**
      * The Platform → Core fee [estimateFee] shows: the SDK withdrawal preflight's fee (the reads
-     * [platformToCoreMaxDuffsOrNull] makes) rounded up to duffs, plus [WITHDRAWAL_CORE_FEE_DUFFS].
+     * [platformToCoreMaxDuffsOrNull] makes) rounded up to duffs, plus [withdrawalCoreFeeDuffs].
      * Null when no wallet is bound, the account cannot withdraw, or the preflight reports no fee;
      * throws when the read fails.
      */
@@ -1452,7 +1434,7 @@ class ExternalSendServiceImpl internal constructor(
         val preflight = source.platformWithdrawalPreflight(walletIdHex)
         if (!preflight.canWithdraw) return null
         val feeCredits = preflight.estimatedFeeCredits.takeIf { it > 0 } ?: return null
-        return Math.addExact(ceilCreditsToDuffs(feeCredits), WITHDRAWAL_CORE_FEE_DUFFS)
+        return Math.addExact(ceilCreditsToDuffs(feeCredits), withdrawalCoreFeeDuffs())
     }
 
     /**
@@ -1465,10 +1447,11 @@ class ExternalSendServiceImpl internal constructor(
      * - Core → Platform: [coreToPlatformMaxDuffsOrNull] — the same eligible balance less the
      *   L1 fee reserve and the Platform-fee margin.
      * - Shielded → *: the READY balance minus the single-note pool fee; a Max send also
-     *   retries once with the exact deficit the note selection reports. Shielded → Core
-     *   withdraws the Max itself (the recipient receives it minus [WITHDRAWAL_CORE_FEE_DUFFS]),
-     *   so it is null unless it reaches DPP's [PLATFORM_MIN_WITHDRAWAL_CREDITS] (the recipient
-     *   amount is then always positive).
+     *   retries once with the exact deficit the note selection reports. Shielded → Core is
+     *   what the RECIPIENT receives: that figure less [withdrawalCoreFeeDuffs], which the send
+     *   withdraws on top (as for a typed amount). Null unless the gross (Max + Core fee)
+     *   reaches DPP's [platformMinWithdrawalCredits], so the Max is at least
+     *   [PLATFORM_MIN_WITHDRAWAL_AMOUNT_CREDITS] (1 000 duffs).
      * - Platform → Core: [platformToCoreMaxDuffsOrNull] — what the recipient receives from the
      *   largest withdrawal the send's input selection accepts (the first-sorting input keeps
      *   the SDK preflight's fee reserve; DPP carves the Core fee out of the withdrawal). The
@@ -1495,7 +1478,11 @@ class ExternalSendServiceImpl internal constructor(
                 } else {
                     val max = balance - Dash(ceilCreditsToDuffs(feeCredits))
                     if (destinationKind == SendBalance.CORE) {
-                        max.takeIf { it.duffs >= ceilCreditsToDuffs(PLATFORM_MIN_WITHDRAWAL_CREDITS) }
+                        // What the recipient receives: the send withdraws it plus the Core fee.
+                        // Offered only when that gross reaches DPP's minimum withdrawal, i.e. the
+                        // recipient amount reaches PLATFORM_MIN_WITHDRAWAL_AMOUNT_CREDITS.
+                        max.takeIf { it.duffs >= ceilCreditsToDuffs(platformMinWithdrawalCredits()) }
+                            ?.let { it - Dash(withdrawalCoreFeeDuffs()) }
                     } else {
                         max.takeIf { it.isPositive }
                     }
@@ -1664,8 +1651,10 @@ class ExternalSendServiceImpl internal constructor(
         // service does not trust that).
         if (!destinationValid(destination)) return notSent(pair, NotSentReason.GENERIC, "invalid destination")
         // The pair's static protocol minimum, the same rule the amount pages apply
-        // ([minimumSendAmount]); the per-route checks below stay as well.
-        val minimum = minimumSendAmount(source, balanceKindOf(destination), isMax)
+        // ([minimumSendAmount]); the per-route checks below stay as well. A withdrawal to Core
+        // whose minimum is unknown (the Core fee rate unreadable) is refused below, before the
+        // write, by the rate check.
+        val minimum = minimumSendAmount(source, balanceKindOf(destination))
         if (minimum != null && amount.isLessThan(minimum)) {
             return notSent(pair, NotSentReason.GENERIC, "below the minimum amount of the pair")
         }
@@ -1737,6 +1726,14 @@ class ExternalSendServiceImpl internal constructor(
             dashToCredits(amount)
         } catch (e: ArithmeticException) {
             return notSent(pair, NotSentReason.GENERIC, "amount out of range")
+        }
+        // A withdrawal to Core pays the SDK's Core fee rate, which sizes its gross amount and
+        // which the withdrawal submits: unreadable is unknown, never a guessed rate. Read here,
+        // before anything is selected or signed (an exception escaping a write path is
+        // MayHaveGoneThrough); later reads in this process return the same cached rate.
+        if (source != SendBalance.CORE && destination is SendDestination.Core) {
+            WithdrawalCoreFeeRate.duffsPerByteOrNull()
+                ?: return notSent(pair, NotSentReason.GENERIC, "withdrawal Core fee rate unreadable")
         }
 
         // (5)+(6) The one write.
@@ -2318,11 +2315,13 @@ class ExternalSendServiceImpl internal constructor(
             }
         }
         // To Core the asset unlock's Core fee comes out of the withdrawn amount: withdraw it on
-        // top so the recipient receives exactly the confirmed amount. A Max withdraws the Max
-        // itself (the confirm sheet shows the recipient receiving it minus the Core fee).
-        val value = if (destination is SendDestination.Core && !isMax) {
+        // top so the recipient receives exactly the confirmed amount, a Max included (its
+        // [maxSendable] is already what the recipient receives: the READY balance less the pool
+        // fee and the Core fee).
+        val toCore = destination is SendDestination.Core
+        val value = if (toCore) {
             try {
-                Dash(Math.addExact(amount.duffs, WITHDRAWAL_CORE_FEE_DUFFS))
+                Dash(Math.addExact(amount.duffs, withdrawalCoreFeeDuffs()))
             } catch (e: ArithmeticException) {
                 return notSent(pair, NotSentReason.GENERIC, "amount out of range")
             }
@@ -2334,6 +2333,13 @@ class ExternalSendServiceImpl internal constructor(
         if (isMax && first is SdkWriteResult.NotBroadcast) {
             val adjustment = shieldedMaxFeeAdjustment(value, first)
             if (adjustment != null) {
+                // The retry shrinks the withdrawal by the pool-fee deficit: never below DPP's
+                // minimum withdrawal (the gross, Core fee included), which DPP would refuse only
+                // after the proof. The first attempt's NotBroadcast stands instead.
+                if (toCore && adjustment.adjustedAmount.duffs * CREDITS_PER_DUFF < platformMinWithdrawalCredits()) {
+                    log.info("external send {}: max retry would fall below the withdrawal minimum; not retried", pair)
+                    return mapWrite(pair, first)
+                }
                 log.info("external send {}: max spend short by the pool fee; retrying once", pair)
                 result = attempt(adjustment.adjustedAmount)
             }
@@ -2393,7 +2399,7 @@ class ExternalSendServiceImpl internal constructor(
      * Partial withdrawal: the inputs take exactly the gross withdrawal ([selectPlatformWithdrawalInputs]
      * over the cached address balances), the fee payer keeping the SDK preflight's estimated
      * transition fee. The Core fee of the asset unlock comes out of the withdrawn amount, so the
-     * gross withdrawal is [amountCredits] + [WITHDRAWAL_CORE_FEE_CREDITS]
+     * gross withdrawal is [amountCredits] + [withdrawalCoreFeeCredits]
      * ([coreWithdrawalCreditsOrNull], as for Identity → Core) and the recipient receives exactly
      * [amountCredits]. Every refusal here happens before anything is signed (NotSent); the SDK
      * re-checks each input against its on-chain balance before signing.

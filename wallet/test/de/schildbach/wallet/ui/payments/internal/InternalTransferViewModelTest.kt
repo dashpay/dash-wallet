@@ -31,7 +31,8 @@ import de.schildbach.wallet.service.platform.sdk.SendBalance.CORE
 import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY
 import de.schildbach.wallet.service.platform.sdk.SendBalance.PLATFORM
 import de.schildbach.wallet.service.platform.sdk.SendBalance.SHIELDED
-import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.useSdkWithdrawalCoreFeeRate
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
 import de.schildbach.wallet.ui.payments.send.ConfirmNote
 import de.schildbach.wallet.ui.payments.send.ExternalSendInFlightMarker
@@ -141,6 +142,7 @@ class InternalTransferViewModelTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(mainDispatcher)
+        useSdkWithdrawalCoreFeeRate()
         executor = InternalTransferExecutor(service, marker, CoroutineScope(UnconfinedTestDispatcher()))
     }
 
@@ -458,10 +460,10 @@ class InternalTransferViewModelTest {
     }
 
     @Test
-    fun `a Shielded to Core Max confirms the amount minus the Core fee, and sends the Max itself`() {
+    fun `a Shielded to Core Max confirms the Max as received, and the Total is amount plus fee`() {
         service.balances.getValue(SHIELDED).value = twoDash
         service.max[SHIELDED to CORE] = oneDash
-        val fee = Dash(1000 + WITHDRAWAL_CORE_FEE_DUFFS)
+        val fee = Dash(1000 + withdrawalCoreFeeDuffs())
         service.fee = FeeEstimate(fee, exact = false)
         service.gate = CompletableDeferred()
         val viewModel = buildViewModel()
@@ -470,10 +472,10 @@ class InternalTransferViewModelTest {
         viewModel.onContinue()
         val confirm = requireNotNull(viewModel.state.confirm)
         assertEquals(InternalTransferRequest(SHIELDED, CORE, oneDash, true, WALLET_A), confirm.request)
-        assertTrue(confirm.coreFeeIncluded)
-        val recipient = oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS)
-        assertEquals(recipient, confirm.recipientAmount)
-        assertEquals(recipient + fee, confirm.total)
+        // D-60S4-01: the Max is what the own Core balance receives; the fee (pool + Core fee)
+        // is on top, so the Total is the whole shielded spend.
+        assertEquals(oneDash, confirm.recipientAmount)
+        assertEquals(oneDash + fee, confirm.total)
         // Unknown while the fee is loading or unknown, as in the External Send.
         assertNull(confirm.copy(fee = null, feeLoading = true).total)
         assertNull(confirm.copy(fee = null, feeLoading = false).total)
@@ -486,7 +488,7 @@ class InternalTransferViewModelTest {
     fun `a typed Shielded to Core amount is received in full, with the fee on top`() {
         service.balances.getValue(SHIELDED).value = twoDash
         service.max[SHIELDED to CORE] = twoDash - Dash(2000)
-        val fee = Dash(1000 + WITHDRAWAL_CORE_FEE_DUFFS)
+        val fee = Dash(1000 + withdrawalCoreFeeDuffs())
         service.fee = FeeEstimate(fee, exact = false)
         val viewModel = buildViewModel()
         viewModel.onSwap() // Shielded → Core
@@ -494,32 +496,34 @@ class InternalTransferViewModelTest {
         viewModel.onContinue()
         val confirm = requireNotNull(viewModel.state.confirm)
         assertEquals(InternalTransferRequest(SHIELDED, CORE, oneDash, false, WALLET_A), confirm.request)
-        assertFalse(confirm.coreFeeIncluded)
         assertEquals(oneDash, confirm.recipientAmount)
         assertEquals(oneDash + fee, confirm.total)
     }
 
     @Test
-    fun `a typed Shielded to Core amount is bounded by Max minus the Core fee, a Max by Max itself`() {
+    fun `a typed Shielded to Core amount and a Max share the Max bound`() {
         service.balances.getValue(SHIELDED).value = twoDash
         service.max[SHIELDED to CORE] = oneDash
         val viewModel = buildViewModel()
         viewModel.onSwap() // Shielded → Core
-        // Typed: the Core fee is withdrawn on top, so the Max figure itself does not fit.
+        // The Max is net of the Core fee, so a typed amount may reach it.
         viewModel.type("1")
-        assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), viewModel.state.limit)
-        assertTrue(viewModel.state.insufficientBalance)
-        assertFalse(viewModel.state.canContinue)
-        // The Max withdraws that figure itself (the fee comes out of it).
+        assertEquals(oneDash, viewModel.state.limit)
+        assertFalse(viewModel.state.insufficientBalance)
+        assertTrue(viewModel.state.canContinue)
+        val over = buildViewModel()
+        over.onSwap()
+        over.type("1.00000001")
+        assertTrue(over.state.insufficientBalance)
+        assertFalse(over.state.canContinue)
         viewModel.onMaxClick()
         assertEquals(oneDash, viewModel.state.limit)
         assertTrue(viewModel.state.canContinue)
         viewModel.onContinue()
         val request = requireNotNull(viewModel.state.confirm).request
         assertTrue(request.isMax)
-        // The captured Max is validated against the Max bound.
+        // The captured Max is validated against the same bound.
         assertEquals(request, viewModel.confirmedRequest())
-        assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), viewModel.state.limitFor(isMax = false))
     }
 
     @Test
@@ -694,13 +698,12 @@ class InternalTransferViewModelTest {
     }
 
     @Test
-    fun `only a Shielded to Core Max has the Core fee included`() {
+    fun `every pair's Max is received in full, Shielded to Core included`() {
         for (from in SendBalance.entries) {
             for (to in SendBalance.entries) {
                 if (from == to) continue
                 val confirm = InternalTransferConfirm(InternalTransferRequest(from, to, oneDash, true, WALLET_A))
-                assertEquals("$from → $to", from == SHIELDED && to == CORE, confirm.coreFeeIncluded)
-                if (!confirm.coreFeeIncluded) assertEquals(oneDash, confirm.recipientAmount)
+                assertEquals("$from → $to", oneDash, confirm.recipientAmount)
             }
         }
     }
@@ -714,12 +717,7 @@ class InternalTransferViewModelTest {
                 for (isMax in listOf(false, true)) {
                     val confirm = InternalTransferConfirm(InternalTransferRequest(from, to, oneDash, isMax, WALLET_A), fee, false)
                     val pair = "$from → $to (max=$isMax)"
-                    val expected = if (confirm.coreFeeIncluded) {
-                        oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS) + fee.fee
-                    } else {
-                        oneDash + fee.fee
-                    }
-                    assertEquals(pair, expected, confirm.total)
+                    assertEquals(pair, oneDash + fee.fee, confirm.total)
                     // No Total while the fee is loading or unknown.
                     assertNull(pair, confirm.copy(fee = null, feeLoading = false).total)
                 }
@@ -1049,10 +1047,10 @@ class InternalTransferViewModelTest {
             assertBelowMinimum(amountState(from, CORE, Dash(999)), 1_000)
             assertAllowed(amountState(from, CORE, Dash(1_000)))
         }
-        // A Shielded to Core Max withdraws the amount itself: it needs the whole minimum.
-        val minimum = 1_000 + WITHDRAWAL_CORE_FEE_DUFFS
-        assertBelowMinimum(amountState(SHIELDED, CORE, Dash(minimum - 1), isMax = true), minimum)
-        assertAllowed(amountState(SHIELDED, CORE, Dash(minimum), isMax = true))
+        // A Shielded to Core Max is what the recipient receives (the Core fee is withdrawn on
+        // top, as for a typed amount): the same 1 000-duff minimum.
+        assertBelowMinimum(amountState(SHIELDED, CORE, Dash(999), isMax = true), 1_000)
+        assertAllowed(amountState(SHIELDED, CORE, Dash(1_000), isMax = true))
     }
 
     @Test
