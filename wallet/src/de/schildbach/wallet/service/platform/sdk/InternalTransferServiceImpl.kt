@@ -268,6 +268,20 @@ class InternalTransferServiceImpl internal constructor(
     override suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash? =
         if (from != to && !isIdentitySelfShield(from, to)) externalSendService.maxSendable(from, to) else null
 
+    /**
+     * [ExternalSendService.coreTopUpRoute] for the user's own identity, the one a Core → Identity
+     * transfer tops up. No own identity, or an unreadable record, is [CoreTopUpRoute.UNKNOWN] (the
+     * transfer itself refuses both). The SDK's managed-identity check is the top-up's own: an
+     * identity it does not manage reads UNKNOWN there too.
+     */
+    override suspend fun coreTopUpRoute(): CoreTopUpRoute {
+        val own = withContext(ioDispatcher) {
+            readOrNull("own identity") { Result.success(source.ownIdentityIdOrThrow()) }
+        }
+        val identityId = own?.getOrNull() ?: return CoreTopUpRoute.UNKNOWN
+        return externalSendService.coreTopUpRoute(identityId)
+    }
+
     private fun isIdentitySelfShield(from: SendBalance, to: SendBalance): Boolean =
         from == SendBalance.IDENTITY && to == SendBalance.SHIELDED
 

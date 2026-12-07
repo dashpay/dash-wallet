@@ -26,9 +26,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 class ExternalSendModelsTest {
+    @Before
+    fun setUp() {
+        useSdkWithdrawalCoreFeeRate()
+    }
 
     private val main = AddressNetwork.DASH_MAINNET
     private val test = AddressNetwork.DASH_TESTNET
@@ -527,6 +532,22 @@ class ExternalSendModelsTest {
     }
 
     @Test
+    fun notSentReasonFor_theTopUpMinimumRefusal_isBelowTopUpMinimum_matchedExactly() {
+        assertEquals(
+            NotSentReason.BELOW_TOP_UP_MINIMUM,
+            notSentReasonFor(SdkWriteResult.NotBroadcast(BELOW_IDENTITY_TOP_UP_MINIMUM_REASON))
+        )
+        // Only the top-up's own reason: the text inside another failure is not that refusal.
+        assertEquals(
+            NotSentReason.GENERIC,
+            notSentReasonFor(
+                SdkWriteResult.NotBroadcast("wrapped", RuntimeException(BELOW_IDENTITY_TOP_UP_MINIMUM_REASON))
+            )
+        )
+        assertEquals(NotSentReason.GENERIC, notSentReasonFor(SdkWriteResult.NotBroadcast("a top-up is already in progress")))
+    }
+
+    @Test
     fun notSentReasonFor_platformShieldCapacityExceeded_isInsufficientFunds() {
         val error = DashSdkError.PlatformWallet.PlatformShieldCapacityExceeded("capacity exceeded")
         for (thrown in listOf<Throwable>(error, RuntimeException("shield failed", error))) {
@@ -536,6 +557,71 @@ class ExternalSendModelsTest {
                 NotSentReason.INSUFFICIENT_FUNDS,
                 notSentReasonFor(classified as SdkWriteResult.NotBroadcast)
             )
+        }
+    }
+
+    @Test
+    fun minimumSendAmount_isTheStaticProtocolMinimumOfEachPair() {
+        val b = SendBalance.entries
+        val expected = mapOf(
+            // → Platform: DPP min_output_amount, except the unshield.
+            (SendBalance.CORE to SendBalance.PLATFORM) to 500L,
+            (SendBalance.PLATFORM to SendBalance.PLATFORM) to 500L,
+            (SendBalance.IDENTITY to SendBalance.PLATFORM) to 500L,
+            // → Core withdrawals: 1 000 duffs to the recipient + the 27 360-duff Core fee (190
+            // bytes × the SDK's 144 duffs/byte) on top, a Shielded → Core Max included.
+            (SendBalance.SHIELDED to SendBalance.CORE) to 1_000L,
+            (SendBalance.PLATFORM to SendBalance.CORE) to 1_000L,
+            (SendBalance.IDENTITY to SendBalance.CORE) to 1_000L,
+            (SendBalance.PLATFORM to SendBalance.IDENTITY) to 200L
+        )
+        for (source in b) {
+            for (destination in b) {
+                assertEquals(
+                    "$source → $destination",
+                    expected[source to destination]?.let(::Dash),
+                    minimumSendAmount(source, destination)
+                )
+            }
+        }
+        // The withdrawal minimum is exactly what coreWithdrawalCreditsOrNull accepts: the gross
+        // minimum (28 360 duffs) less the Core fee.
+        assertEquals(28_360L, ceilCreditsToDuffs(platformMinWithdrawalCredits()))
+        for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+            val typed = requireNotNull(minimumSendAmount(source, SendBalance.CORE))
+            assertTrue(coreWithdrawalCreditsOrNull(typed.duffs * CREDITS_PER_DUFF) != null)
+            assertNull(coreWithdrawalCreditsOrNull((typed.duffs - 1) * CREDITS_PER_DUFF))
+        }
+    }
+
+    @Test
+    fun minimumSendAmount_toCore_isUnknown_whenTheSdkRateIsUnreadable() {
+        // A JVM test cannot load the native library: the SDK read fails, as on a broken install.
+        WithdrawalCoreFeeRate.clearForTests()
+        try {
+            for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+                assertNull("$source", minimumSendAmount(source, SendBalance.CORE))
+            }
+            // Pairs that do not withdraw keep their minimum.
+            assertEquals(Dash(500L), minimumSendAmount(SendBalance.PLATFORM, SendBalance.PLATFORM))
+        } finally {
+            useSdkWithdrawalCoreFeeRate()
+        }
+    }
+
+    @Test
+    fun coreTopUpMinimum_appliesOnlyToANewCoreToIdentityLock() {
+        val minimum = Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)
+        for (source in SendBalance.entries) {
+            for (destination in SendBalance.entries) {
+                for (route in CoreTopUpRoute.entries + listOf<CoreTopUpRoute?>(null)) {
+                    val expected = minimum.takeIf {
+                        source == SendBalance.CORE && destination == SendBalance.IDENTITY &&
+                            route == CoreTopUpRoute.NEW_LOCK
+                    }
+                    assertEquals("$source → $destination $route", expected, coreTopUpMinimumAmount(source, destination, route))
+                }
+            }
         }
     }
 }

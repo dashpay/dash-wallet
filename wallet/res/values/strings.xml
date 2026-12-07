@@ -583,6 +583,8 @@
     <string name="external_send_identity_not_found">No identity with this ID exists</string>
     <string name="external_send_identity_unknown">Could not check this identity. Check your connection and try again.</string>
     <string name="external_send_identity_checking">Checking the identity…</string>
+    <!-- Under the amount of the Advanced Send and Internal Transfer: %1$s is the least amount, in DASH, that this pair of balances can send -->
+    <string name="advanced_send_below_minimum">This amount is too small to send. Enter at least %1$s DASH.</string>
     <string name="external_send_confirm_title">Confirm</string>
     <string name="external_send_network_fee">Network fee</string>
     <string name="external_send_total">Total</string>
@@ -621,7 +623,6 @@
     <string name="internal_transfer_change_to">Change the balance to transfer to</string>
     <string name="internal_transfer_swap">Swap the From and To balances</string>
     <string name="internal_transfer_unavailable">Not available yet</string>
-    <string name="internal_transfer_insufficient_balance">Insufficient balance</string>
     <string name="internal_transfer_confirm_refused">Your balance changed and no longer covers this transfer. Nothing was sent. Check the amount and try again.</string>
     <string name="internal_transfer_withdrawal_not_instant">Withdrawals from your Identity balance to Core are not instant and take some time</string>
     <string name="internal_transfer_completes_automatically_title">Transfer in progress</string>

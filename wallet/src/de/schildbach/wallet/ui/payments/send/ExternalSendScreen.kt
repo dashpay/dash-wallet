@@ -284,6 +284,7 @@ private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendAction
             belowAmount = {
                 Spacer(modifier = Modifier.height(20.dp))
                 FromToCards(uiState, actions)
+                AmountProblemText(uiState.amountProblem)
                 IdentityStatus(uiState, actions.onRetryIdentity)
             },
             primaryButton = {

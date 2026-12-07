@@ -69,6 +69,14 @@ enum class NotSentReason {
      */
     EARLIER_TOP_UP_COMPLETED,
 
+    /**
+     * Core → identity: the top-up would have built a NEW asset lock below Platform's top-up
+     * minimum ([CORE_MIN_IDENTITY_TOP_UP_DUFFS]) and refused it before building anything
+     * ([BELOW_IDENTITY_TOP_UP_MINIMUM_REASON]). The amount pages show it as the amount being
+     * below that minimum, not as an outcome.
+     */
+    BELOW_TOP_UP_MINIMUM,
+
     /** Shielded → Shielded to the wallet's own Shielded address: not a payment, refused. */
     OWN_SHIELDED_ADDRESS,
 
@@ -139,6 +147,15 @@ interface ExternalSendService {
 
     /** Identity lookup for the confirm step (AC8). Never logs the id. */
     suspend fun resolveIdentity(identityIdBase58: String): IdentityResolution
+
+    /**
+     * Whether a Core → Identity send to [identityIdBase58] would now build a new top-up asset
+     * lock, and so needs at least [CORE_MIN_IDENTITY_TOP_UP_DUFFS] ([coreTopUpMinimumAmount]),
+     * or resume an earlier unresolved one (any amount). [CoreTopUpRoute.UNKNOWN] when it cannot
+     * be told; the send then decides. The amount pages' preflight, off the main thread; never
+     * throws (except cancellation). See [SdkTransparentTopUp.coreTopUpRoute].
+     */
+    suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute
 
     /**
      * Fee for a send from [source] into a [destinationKind] balance ([balanceKindOf] of the

@@ -263,6 +263,24 @@ data class TopUpOutcome(
 )
 
 /**
+ * What a Core top-up of an identity would do if it ran now ([SdkTransparentTopUp.coreTopUpRoute]):
+ * the amount pages' preflight for [CORE_MIN_IDENTITY_TOP_UP_DUFFS], which gates only a NEW lock.
+ */
+enum class CoreTopUpRoute {
+    /** No unresolved top-up lock for the identity: a new lock is built, so the minimum applies. */
+    NEW_LOCK,
+
+    /** The resume gate would complete an earlier, unresolved top-up lock: no minimum. */
+    RESUMES_LOCK,
+
+    /**
+     * Could not be told (no bound wallet, an identity the SDK does not manage, or a failed read):
+     * the amount page applies no minimum and the send decides ([SdkTransparentTopUp.topUpTransparent]).
+     */
+    UNKNOWN
+}
+
+/**
  * TRANSPARENT-funded identity TOP-UP ("Buy Credits") — the post-cutover
  * replacement for the dashj asset-lock funding path in
  * [de.schildbach.wallet.ui.send.BuyCreditsFragment] /
@@ -511,6 +529,39 @@ class SdkTransparentTopUp internal constructor(
             }
         }
         return result
+    }
+
+    /**
+     * Read-only preflight for the amount pages: whether a top-up of [identityIdBase58] would now
+     * build a NEW asset lock ([CoreTopUpRoute.NEW_LOCK], refused below
+     * [CORE_MIN_IDENTITY_TOP_UP_DUFFS]) or resume the unresolved one the resume gate finds
+     * ([CoreTopUpRoute.RESUMES_LOCK], any amount). The same lookups, in the same order, as
+     * [topUpTransparent]'s resume gate: the bound wallet, the identity's registration index from
+     * the SDK's managed list, then [TransparentTopUpSource.unresolvedTopUpAssetLock].
+     *
+     * A lookup that fails, or an identity the SDK does not manage, is [CoreTopUpRoute.UNKNOWN],
+     * never NEW_LOCK: [topUpTransparent] does not read a failed lookup as "no lock" either (it
+     * refuses the send), so the page must not tell a user who may hold a resumable lock that the
+     * amount is too small. Advisory only: takes no guard, and the send re-reads everything. A lock
+     * Platform rejects as already consumed (the send's one fresh-build retry) still reads
+     * RESUMES_LOCK here; the send then applies the minimum to that fresh build.
+     */
+    suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute = try {
+        withContext(ioDispatcher) {
+            val idBase58 = identityIdBase58.trim()
+            val walletId = if (idBase58.isEmpty()) null else source.boundWalletIdOrNull()
+            val ref = walletId?.let { source.resolveManagedIdentity(it, idBase58) }
+            when {
+                walletId == null || ref == null -> CoreTopUpRoute.UNKNOWN
+                source.unresolvedTopUpAssetLock(walletId, ref.registrationIndex) != null ->
+                    CoreTopUpRoute.RESUMES_LOCK
+                else -> CoreTopUpRoute.NEW_LOCK
+            }
+        }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        log.warn("top-up preflight: lock lookup failed; unknown ({})", safeErrorSummary(t))
+        CoreTopUpRoute.UNKNOWN
     }
 
     /**
