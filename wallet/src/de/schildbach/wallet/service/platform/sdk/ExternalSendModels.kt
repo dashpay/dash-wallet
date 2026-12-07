@@ -361,6 +361,68 @@ private fun detectCoreDashUri(input: String, network: AddressNetwork): Destinati
 fun maxBoundsAmount(source: SendBalance, destinationKind: SendBalance): Boolean =
     source == SendBalance.PLATFORM && (destinationKind == SendBalance.CORE || destinationKind == SendBalance.IDENTITY)
 
+/**
+ * Whether a send from [source] to a Core address withdraws the amount itself, with DPP taking
+ * the asset unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]) out of it: a Shielded → Core Max.
+ * Every other withdrawal to Core withdraws the fee on top of the amount
+ * (`ExternalSendServiceImpl.sendFromShielded`). Shared by the External Send and Internal
+ * Transfer confirm sheets and by [minimumSendAmount].
+ */
+internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isMax: Boolean): Boolean =
+    isMax && toCore && source == SendBalance.SHIELDED
+
+/**
+ * The least amount (as confirmed: what the recipient is sent, or for a
+ * [withdrawalCoreFeeIncluded] Max what is withdrawn) a send from [source] to [destinationKind]
+ * accepts, built only from the static protocol minimums [ExternalSendService.send] enforces.
+ * Null when the pair has no such minimum. The amount pages block Continue below it, and the
+ * send refuses it before anything is selected or signed.
+ *
+ * - Core, Platform or Identity → Platform: [PLATFORM_MIN_OUTPUT_CREDITS] (500 duffs). DPP's
+ *   `min_output_amount` bounds every explicit Platform-address output: the asset-lock funding
+ *   (Core), the address funds transfer (Platform) and the identity credit transfer to addresses
+ *   (Identity). Shielded → Platform (the unshield) has no output minimum in DPP.
+ * - Shielded, Platform or Identity → Core (a withdrawal): the gross withdrawal must reach
+ *   [PLATFORM_MIN_WITHDRAWAL_CREDITS] ([coreWithdrawalCreditsOrNull]). A typed amount has
+ *   [WITHDRAWAL_CORE_FEE_CREDITS] withdrawn on top, so it needs 1 000 duffs; a Shielded → Core
+ *   Max withdraws the amount itself, so it needs the whole 1 190 duffs.
+ * - Platform → Identity: DPP's [PLATFORM_MIN_IDENTITY_FUNDING_CREDITS] (200 duffs).
+ * - Every other pair: null. Core → Core is no withdrawal; its dust limit
+ *   ([CORE_PAYMENT_DUST_LIMIT_DUFFS]) is applied to a Max by the Max computation, and the Core
+ *   top-up minimum ([CORE_MIN_IDENTITY_TOP_UP_DUFFS]) gates only a new lock, not a resumed one,
+ *   so the amount pages add it per destination ([coreTopUpMinimumAmount]).
+ */
+internal fun minimumSendAmount(source: SendBalance, destinationKind: SendBalance, isMax: Boolean): Dash? {
+    val credits = when (destinationKind) {
+        SendBalance.PLATFORM -> PLATFORM_MIN_OUTPUT_CREDITS.takeIf { source != SendBalance.SHIELDED }
+        SendBalance.CORE -> when {
+            source == SendBalance.CORE -> null
+            withdrawalCoreFeeIncluded(source, toCore = true, isMax = isMax) -> PLATFORM_MIN_WITHDRAWAL_CREDITS
+            else -> PLATFORM_MIN_WITHDRAWAL_CREDITS - WITHDRAWAL_CORE_FEE_CREDITS
+        }
+        SendBalance.IDENTITY -> PLATFORM_MIN_IDENTITY_FUNDING_CREDITS.takeIf { source == SendBalance.PLATFORM }
+        SendBalance.SHIELDED -> null
+    }
+    return credits?.let { Dash(ceilCreditsToDuffs(it)) }
+}
+
+/**
+ * The Core identity top-up's minimum for a [source] → [destinationKind] pair, given what the
+ * top-up would do now ([route], [ExternalSendService.coreTopUpRoute]): [CORE_MIN_IDENTITY_TOP_UP_DUFFS]
+ * for a Core → Identity send that builds a new lock ([CoreTopUpRoute.NEW_LOCK]). Null for every
+ * other pair, for a resumed lock, and while the route is unknown or not yet read (null, treated as
+ * [CoreTopUpRoute.UNKNOWN]: nothing waits for it): only a confirmed new lock is held to it on the
+ * amount page; otherwise [SdkTransparentTopUp]'s send-time check decides. Not part of
+ * [minimumSendAmount] (static, and applied again by the send); the send's own check stays in
+ * [SdkTransparentTopUp].
+ */
+internal fun coreTopUpMinimumAmount(source: SendBalance, destinationKind: SendBalance, route: CoreTopUpRoute?): Dash? =
+    if (source == SendBalance.CORE && destinationKind == SendBalance.IDENTITY && route == CoreTopUpRoute.NEW_LOCK) {
+        Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)
+    } else {
+        null
+    }
+
 /** Whether a pair can be sent, and if not, why (the UI maps each to its own copy). */
 enum class SendSupport {
     SUPPORTED,
