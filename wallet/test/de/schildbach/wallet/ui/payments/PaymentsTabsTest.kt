@@ -18,6 +18,8 @@
 package de.schildbach.wallet.ui.payments
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -40,8 +42,11 @@ class PaymentsTabsTest {
     }
 
     @Test
-    fun `Basic mode shows exactly the two legacy tabs`() {
-        assertEquals(PaymentsFragment.tabIdsFor(showInternalTab = false), PaymentsFragment.BASIC_TAB_IDS)
+    fun `Basic mode shows Internal only with Platform and the shielded flag on`() {
+        assertTrue(basicShowsInternalTab(supportsPlatform = true, shieldedFlag = true))
+        assertFalse(basicShowsInternalTab(supportsPlatform = false, shieldedFlag = true))
+        assertFalse(basicShowsInternalTab(supportsPlatform = true, shieldedFlag = false))
+        assertFalse(basicShowsInternalTab(supportsPlatform = true, shieldedFlag = null))
     }
 
     @Test
