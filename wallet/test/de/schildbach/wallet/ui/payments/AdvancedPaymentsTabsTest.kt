@@ -36,17 +36,20 @@ class AdvancedPaymentsTabsTest {
     }
 
     @Test
-    fun `Basic mode never shows Internal`() {
-        // PaymentsFragment shows Receive | Send whatever the flags; Internal is Advanced only.
-        assertEquals(twoTabs, PaymentsFragment.BASIC_TAB_IDS)
-        assertEquals(threeTabs, PaymentsFragment.tabIdsFor(showInternalTab = true))
+    fun `Basic mode shows Internal only with Platform and the shielded flag on`() {
+        // Unlike Advanced, Basic also needs the shielded flag (v12.0.3 behaviour).
+        assertEquals(threeTabs, PaymentsFragment.tabIdsFor(basicShowsInternalTab(true, shieldedFlag = true)))
+        assertEquals(twoTabs, PaymentsFragment.tabIdsFor(basicShowsInternalTab(true, shieldedFlag = false)))
+        assertEquals(twoTabs, PaymentsFragment.tabIdsFor(basicShowsInternalTab(true, shieldedFlag = null)))
+        assertEquals(twoTabs, PaymentsFragment.tabIdsFor(basicShowsInternalTab(false, shieldedFlag = true)))
     }
 
     @Test
-    fun `a stored Internal tab opens Receive in Basic mode`() {
-        assertEquals(0, AdvancedPaymentsFragment.positionOf(PaymentsFragment.BASIC_TAB_IDS, ACTIVE_TAB_INTERNAL))
-        assertEquals(ACTIVE_TAB_RECEIVE, PaymentsFragment.BASIC_TAB_IDS[0])
-        assertEquals(1, AdvancedPaymentsFragment.positionOf(PaymentsFragment.BASIC_TAB_IDS, ACTIVE_TAB_PAY))
+    fun `a stored Internal tab opens Receive when Basic mode has two tabs`() {
+        val basicTwoTabs = PaymentsFragment.tabIdsFor(showInternalTab = false)
+        assertEquals(0, AdvancedPaymentsFragment.positionOf(basicTwoTabs, ACTIVE_TAB_INTERNAL))
+        assertEquals(ACTIVE_TAB_RECEIVE, basicTwoTabs[0])
+        assertEquals(1, AdvancedPaymentsFragment.positionOf(basicTwoTabs, ACTIVE_TAB_PAY))
     }
 
     @Test
