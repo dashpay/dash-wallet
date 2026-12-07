@@ -133,8 +133,6 @@ internal fun SheetOverlay(onDismiss: () -> Unit, content: @Composable ColumnScop
  * @param notes the System messages under the rows, in order.
  * @param confirmEnabled false while what Confirm would send is not known yet (a Core → Core
  *   Max's fee): Confirm is shown disabled.
- * @param amountApproximate [amount] may end up lower (a Shielded-source Max can be retried with
- *   a lower amount): shown as approximate, like an estimated fee and total.
  */
 @Composable
 internal fun SendConfirmSheet(
@@ -150,8 +148,7 @@ internal fun SendConfirmSheet(
     notes: List<ConfirmNote>,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
-    confirmEnabled: Boolean = true,
-    amountApproximate: Boolean = false
+    confirmEnabled: Boolean = true
 ) {
     val unknown = stringResource(R.string.external_send_value_unknown)
     SheetOverlay(onDismiss = onDismiss) {
@@ -168,7 +165,7 @@ internal fun SendConfirmSheet(
                 .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState())
         ) {
-            ConfirmAmount(amount, rate, fiatCode, unknown, amountApproximate)
+            ConfirmAmount(amount, rate, fiatCode, unknown)
             Spacer(modifier = Modifier.height(20.dp))
             Menu {
                 ListItem1(label = stringResource(R.string.external_send_from), value = fromValue)
@@ -247,18 +244,15 @@ private fun approximate(value: String, estimate: Boolean): String =
 
 /**
  * The confirm sheet's amount block (Figma "amount" 380x97): the same bar as the amount page,
- * read-only. A null [amount] (not known yet) shows [unknown], as the fee and total rows do; an
- * [approximate] one is marked "≈" in both currencies.
+ * read-only. A null [amount] (not known yet) shows [unknown], as the fee and total rows do.
  */
 @Composable
-private fun ConfirmAmount(amount: Dash?, rate: Fiat?, fiatCode: String?, unknown: String, approximate: Boolean) {
+private fun ConfirmAmount(amount: Dash?, rate: Fiat?, fiatCode: String?, unknown: String) {
     val separator = remember { decimalSeparatorFor(Locale.getDefault()) }
     val fiat = amount?.toFiatAt(rate)
     EnterAmount(
-        primaryAmount = amount?.let { approximate(localizeAmountForDisplay(it.toDisplayString(), separator), approximate) }
-            ?: unknown,
-        secondaryAmount = fiat?.let { approximate(localizeAmountForDisplay(it.toPlainString(), separator), approximate) }
-            ?: "0",
+        primaryAmount = amount?.let { localizeAmountForDisplay(it.toDisplayString(), separator) } ?: unknown,
+        secondaryAmount = fiat?.let { localizeAmountForDisplay(it.toPlainString(), separator) } ?: "0",
         currencyCodes = remember(fiatCode) { currencyCodesFor(fiatCode) },
         selectedCurrencyIndex = 0,
         showMaxButton = false,
@@ -487,6 +481,7 @@ internal fun notSentMessageFor(reason: NotSentReason): Int = when (reason) {
     NotSentReason.PAYMENT_STILL_CONFIRMING -> R.string.external_send_not_sent_still_confirming
     NotSentReason.IN_PROGRESS -> R.string.external_send_not_sent_in_progress
     NotSentReason.BALANCE_CHANGED -> R.string.external_send_not_sent_balance_changed
+    NotSentReason.MAX_FEE_CHANGED -> R.string.external_send_not_sent_max_fee_changed
     NotSentReason.EARLIER_TOP_UP_COMPLETED -> R.string.external_send_not_sent_earlier_top_up_completed
     NotSentReason.OWN_SHIELDED_ADDRESS -> R.string.external_send_not_sent_own_shielded_address
     NotSentReason.GENERIC -> R.string.external_send_not_sent_generic

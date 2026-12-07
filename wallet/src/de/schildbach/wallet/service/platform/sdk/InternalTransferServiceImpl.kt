@@ -177,7 +177,7 @@ internal class DashSdkInternalTransferSource(
  *   (`withdrawalCoreFeeCredits`), and one below the withdrawal minimum, or any while the
  *   protocol version is unknown, is refused there before anything is signed.
  * - Shielded → Platform: [ShieldedBalanceService.withSelfUnshieldDestination] (pinned; own Platform address),
- *   with the shielded Max fee retry.
+ *   a Max short by the fee of more notes returning the lower Max for a new confirmation.
  * - Platform → Shielded: [ShieldedBalanceService.shieldFromCredits] (pinned).
  * - Identity → Shielded: [ShieldedBalanceService.shieldFromIdentity] (pinned), the Type 21
  *   self-shield (`shieldedShieldFromIdentity`) from the user's own identity, which must be one
@@ -260,11 +260,12 @@ class InternalTransferServiceImpl internal constructor(
      * single-note pool fee, Platform → * and Identity → Core / Platform the iOS wallet's
      * approximate figures (Rust meters the real fee at execution; Platform / Identity → Core add
      * the asset unlock's Core fee of the live protocol version, withdrawn on top, and are null
-     * while it is unknown). Identity → Shielded is this class's own self route (no External Send
-     * pair), so null here.
+     * while it is unknown). Identity → Shielded is this class's own Type 21 self-shield; its
+     * figure is the External Send's Identity → Shielded estimate, the same Type 21 shield fee
+     * ([ShieldedFeeKind.SHIELD_FROM_IDENTITY]).
      */
     override suspend fun estimateFee(from: SendBalance, to: SendBalance): FeeEstimate? =
-        if (from != to && !isIdentitySelfShield(from, to)) externalSendService.estimateFee(from, to) else null
+        if (from != to) externalSendService.estimateFee(from, to) else null
 
     /** [ExternalSendService.maxSendable] for two different balances (null for metered pairs). */
     override suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash? =
@@ -507,9 +508,10 @@ class InternalTransferServiceImpl internal constructor(
     }
 
     /**
-     * Unshield to the own Platform address; a Max retries once with the reported fee deficit, to
-     * the same held destination as the first attempt
-     * ([InternalTransferSource.withSelfUnshieldDestination]).
+     * Unshield to the own Platform address ([InternalTransferSource.withSelfUnshieldDestination]).
+     * One attempt: a Max short by the pool fee of more notes is not sent with less than
+     * confirmed; it returns [NotSentReason.MAX_FEE_CHANGED] with the lower Max for a new
+     * confirmation, nothing broadcast.
      */
     private suspend fun unshieldToOwnPlatform(
         pair: String,
@@ -521,13 +523,15 @@ class InternalTransferServiceImpl internal constructor(
             mark.submitting()
             unshield(value)
         }
-        var result = attempt(amount)
-        val first = result
-        if (isMax && first is SdkWriteResult.NotBroadcast) {
-            val adjustment = shieldedMaxFeeAdjustment(amount, first)
+        val result = attempt(amount)
+        if (isMax && result is SdkWriteResult.NotBroadcast) {
+            val adjustment = shieldedMaxFeeAdjustment(amount, result)
             if (adjustment != null) {
-                log.info("internal transfer {}: max spend short by the pool fee; retrying once", pair)
-                result = attempt(adjustment.adjustedAmount)
+                log.info("internal transfer {}: max spend short by the pool fee; not sent, the lower Max needs a new confirmation", pair)
+                return@withSelfUnshieldDestination ExternalSendResult.NotSent(
+                    NotSentReason.MAX_FEE_CHANGED,
+                    adjustment.adjustedAmount
+                )
             }
         }
         mapWrite(pair, result)

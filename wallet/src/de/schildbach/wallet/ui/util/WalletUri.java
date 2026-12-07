@@ -122,9 +122,28 @@ public class WalletUri {
         return (pay != null) ? AddressUtil.fromString(null, pay, Constants.ADDRESS_NETWORK) : null;
     }
 
+    /**
+     * The {@code amount} parameter, or null when absent.
+     *
+     * @throws IllegalArgumentException when it is not a valid amount ({@link #parseAmount}).
+     */
     public Coin getAmount() {
         String amount = sourceUri.getQueryParameter(FIELD_AMOUNT);
-        return (amount != null) ? Coin.parseCoin(amount) : null;
+        return (amount != null) ? parseAmount(amount) : null;
+    }
+
+    /**
+     * Parses an untrusted {@code amount} (this URI arrives through the exported
+     * {@code dashwallet://} handler) with the bounded {@link org.dash.wallet.common.money.Coin#parseCoin}
+     * rather than dashj's, which would expand an exponent such as "1e999999999" into a
+     * billion-digit number and exhaust memory. Same result and same exception for every valid
+     * amount.
+     *
+     * @throws IllegalArgumentException when it is not a valid amount (malformed, overlong, out of
+     *     range, or finer than a duff).
+     */
+    static Coin parseAmount(final String amount) {
+        return Coin.valueOf(org.dash.wallet.common.money.Coin.parseCoin(amount).getValue());
     }
 
     public String getSender() {

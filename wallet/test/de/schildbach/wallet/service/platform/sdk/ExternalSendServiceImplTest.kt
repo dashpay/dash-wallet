@@ -1119,7 +1119,6 @@ class ExternalSendServiceImplTest {
         for ((from, to) in listOf(SendBalance.PLATFORM to shielded, SendBalance.IDENTITY to shielded)) {
             assertNull("$from → $to", service.maxSendable(from, balanceKindOf(to)))
         }
-        assertNull(service.estimateFee(SendBalance.IDENTITY, balanceKindOf(shielded)))
         assertNotNull(service.maxSendable(SendBalance.PLATFORM, balanceKindOf(core)))
     }
 
@@ -1147,9 +1146,40 @@ class ExternalSendServiceImplTest {
         assertEquals(withdrawal(400_190L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
         // Identity → Platform: credit_transfer_to_addresses 500_000 + one output 6_000_000 credits.
         assertEquals(approx(6_500L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(platform)))
-        // No iOS figure: unchanged.
-        assertNull(service.estimateFee(SendBalance.IDENTITY, balanceKindOf(shielded)))
-        assertNull(service.estimateFee(SendBalance.IDENTITY, balanceKindOf(ownIdentity)))
+        // Identity → Shielded: the SDK's Type 21 shield fee (the fake's 2_000_500 credits, rounded up).
+        assertEquals(approx(2_001L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(shielded)))
+        // Identity → Identity: DPP's credit_transfer minimum, 100_000 credits.
+        assertEquals(approx(100L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(ownIdentity)))
+    }
+
+    @Test
+    fun identityToShieldedFee_asksForTheType21ShieldFee_andIsNullWhenUnknown() = runBlocking {
+        val kinds = mutableListOf<ShieldedFeeKind>()
+        val asking = object : ExternalSendSource by source() {
+            override suspend fun shieldedFeeCredits(kind: ShieldedFeeKind): Long? {
+                kinds += kind
+                return 3_000_000L
+            }
+        }
+        val service = ExternalSendServiceImpl(
+            asking,
+            AddressNetwork.DASH_TESTNET,
+            FakeStore(),
+            ioDispatcher = Dispatchers.Unconfined,
+            fundingSelection = FundingSelectionLock()
+        )
+        assertEquals(FeeEstimate(Dash(3_000L), exact = false), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(shielded)))
+        assertEquals(listOf(ShieldedFeeKind.SHIELD_FROM_IDENTITY), kinds)
+        val unknown = ExternalSendServiceImpl(
+            object : ExternalSendSource by source() {
+                override suspend fun shieldedFeeCredits(kind: ShieldedFeeKind): Long? = null
+            },
+            AddressNetwork.DASH_TESTNET,
+            FakeStore(),
+            ioDispatcher = Dispatchers.Unconfined,
+            fundingSelection = FundingSelectionLock()
+        )
+        assertNull(unknown.estimateFee(SendBalance.IDENTITY, balanceKindOf(shielded)))
     }
 
     /** The Platform / Identity → Core figures follow the withdrawal Core fee rule of the live version. */
@@ -1582,21 +1612,36 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
-    fun shieldedMax_shortByTheFee_retriesOnceWithTheDeficit() = runBlocking {
-        val source = source().apply {
-            shieldedResult = { value ->
-                if (value == amount) {
-                    SdkWriteResult.NotBroadcast(
-                        "pre-broadcast",
-                        RuntimeException("Insufficient shielded balance: available 100000000, required 100500000")
-                    )
-                } else {
-                    SdkWriteResult.Broadcast(Unit)
+    fun shieldedMax_shortByTheFee_returnsTheLowerMax_withOneAttempt_neverSendsLess() = runBlocking {
+        for (destination in listOf(core, platform, shielded, ownIdentity)) {
+            val source = source().apply {
+                shieldedResult = { value ->
+                    if (value == amount) {
+                        SdkWriteResult.NotBroadcast(
+                            "pre-broadcast",
+                            RuntimeException("Insufficient shielded balance: available 100000000, required 100500000")
+                        )
+                    } else {
+                        SdkWriteResult.Broadcast(Unit)
+                    }
                 }
             }
+            // The lower Max (in the request's own terms) comes back for a new confirmation.
+            assertEquals(
+                "$destination",
+                ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, Dash(99_500L)),
+                service(source).send(SendBalance.SHIELDED, destination, amount, isMax = true)
+            )
+            assertEquals("$destination", listOf(amount), source.shieldedAmounts)
+            // A re-confirmed send of the lower Max goes through.
+            assertEquals(
+                ExternalSendResult.Sent(null),
+                service(source).send(SendBalance.SHIELDED, destination, Dash(99_500L), isMax = true)
+            )
+            assertEquals(listOf(amount, Dash(99_500L)), source.shieldedAmounts)
         }
-        assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.SHIELDED, core, amount, isMax = true))
-        assertEquals(listOf(amount, Dash(99_500L)), source.shieldedAmounts)
+        // The amount is redacted from the result's text.
+        assertFalse(ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, Dash(99_500L)).toString().contains("99"))
     }
 
     @Test

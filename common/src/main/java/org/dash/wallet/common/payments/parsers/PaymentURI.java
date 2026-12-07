@@ -30,6 +30,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
@@ -85,6 +86,14 @@ public class PaymentURI {
     public static final String FIELD_MESSAGE = "message";
     public static final String FIELD_LABEL = "label";
     public static final String FIELD_AMOUNT = "amount";
+
+    /**
+     * BIP21 {@code amount} syntax ({@code *digit [ "." *digit ]}), bounded: at most 8 integer digits
+     * (21 000 000 DASH has 8) and at most 8 decimals (duff precision), no sign and no exponent. It is
+     * checked before any numeric conversion; {@link Coin#parseCoin} keeps its own bounds as defence
+     * in depth.
+     */
+    private static final Pattern BIP21_AMOUNT = Pattern.compile("^(?:[0-9]{1,8}(?:\\.[0-9]{0,8})?|\\.[0-9]{1,8})$");
     public static final String FIELD_ADDRESS = "address";
     public static final String FIELD_PAYMENT_REQUEST_URL = "r";
     public static final String FIELD_USER = "user";
@@ -204,7 +213,12 @@ public class PaymentURI {
 
             // Parse the amount.
             if (FIELD_AMOUNT.equals(nameToken)) {
-                // Decode the amount (contains an optional decimal component to 8dp).
+                // Decode the amount (contains an optional decimal component to 8dp). Its syntax is
+                // validated first, so no untrusted string reaches the numeric conversion.
+                if (!BIP21_AMOUNT.matcher(valueToken).matches()) {
+                    throw new OptionalFieldValidationException(
+                            String.format(Locale.US, "'%s' is not a valid amount", valueToken));
+                }
                 try {
                     Coin amount = Coin.parseCoin(valueToken);
                     if (network != null && amount.isGreaterThan(Coin.valueOf(network.getMaxMoney())))

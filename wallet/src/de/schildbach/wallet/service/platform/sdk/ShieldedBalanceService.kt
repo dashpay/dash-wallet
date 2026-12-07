@@ -256,7 +256,10 @@ enum class ShieldedFeeKind {
     WITHDRAWAL,
 
     /** Type 22 shielded → existing identity top-up. */
-    IDENTITY_TOP_UP
+    IDENTITY_TOP_UP,
+
+    /** Type 21 identity → shielded shield (`ShieldFromIdentity`). */
+    SHIELD_FROM_IDENTITY
 }
 
 /**

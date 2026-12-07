@@ -210,6 +210,13 @@ internal const val IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS = 400_000_000L
 internal const val IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS = 500_000L + PLATFORM_ADDRESS_OUTPUT_COST_CREDITS
 
 /**
+ * The approximate fee, in credits, the confirm sheet shows for an Identity → Identity transfer:
+ * DPP's `credit_transfer` minimum fee (100 000, `STATE_TRANSITION_MIN_FEES_VERSION1`), as the iOS
+ * wallet shows it (a minimum). Display only (Rust meters the real fee at execution).
+ */
+internal const val IDENTITY_TO_IDENTITY_FEE_ESTIMATE_CREDITS = 100_000L
+
+/**
  * DPP's `min_identity_funding_amount` (dpp state-transition versions v1–v2): a top-up from
  * addresses must spend at least this many credits in total, or DPP rejects it.
  */
@@ -1415,7 +1422,9 @@ class ExternalSendServiceImpl internal constructor(
      *     the amount (as Platform → Core) and reported as [FeeEstimate.withdrawalCoreFee]; null
      *     while the version is unknown.
      *   - Identity → Platform: [IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS].
-     *   - Identity → Shielded, Identity → Identity: no figure (the iOS wallet shows none), null.
+     *   - Identity → Shielded: the SDK's Type 21 shield fee ([ShieldedFeeKind.SHIELD_FROM_IDENTITY],
+     *     the admission fee iOS shows); null while it is unknown.
+     *   - Identity → Identity: [IDENTITY_TO_IDENTITY_FEE_ESTIMATE_CREDITS].
      */
     private suspend fun estimateFeeInner(
         source: SendBalance,
@@ -1473,7 +1482,9 @@ class ExternalSendServiceImpl internal constructor(
                     withdrawalFeeEstimate(ceilCreditsToDuffs(IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS), coreFee)
                 }
                 SendBalance.PLATFORM -> approximateCreditsFee(IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS)
-                SendBalance.SHIELDED, SendBalance.IDENTITY -> null
+                SendBalance.SHIELDED ->
+                    this.source.shieldedFeeCredits(ShieldedFeeKind.SHIELD_FROM_IDENTITY)?.let(::approximateCreditsFee)
+                SendBalance.IDENTITY -> approximateCreditsFee(IDENTITY_TO_IDENTITY_FEE_ESTIMATE_CREDITS)
             }
         }
 
@@ -1521,8 +1532,9 @@ class ExternalSendServiceImpl internal constructor(
      *   less the L1 fee reserve and the shield pool fee.
      * - Core → Platform: [coreToPlatformMaxDuffsOrNull] — the same eligible balance less the
      *   L1 fee reserve and the Platform-fee margin.
-     * - Shielded → *: the READY balance minus the single-note pool fee; a Max send also
-     *   retries once with the exact deficit the note selection reports. Shielded → Core
+     * - Shielded → *: the READY balance minus the single-note pool fee; a Max send that turns
+     *   out short by the fee of more notes returns the lower Max for a new confirmation
+     *   ([NotSentReason.MAX_FEE_CHANGED]), never sends it. Shielded → Core
      *   withdraws the Max itself (the recipient receives it minus the Core fee DPP carves out
      *   under the live protocol version, [withdrawalCoreFeeCredits]), so it is null unless it
      *   reaches DPP's [platformMinWithdrawalCredits] for that version (the recipient amount is
@@ -2424,13 +2436,16 @@ class ExternalSendServiceImpl internal constructor(
         } else {
             amount
         }
-        var result = attempt(value)
-        val first = result
-        if (isMax && first is SdkWriteResult.NotBroadcast) {
-            val adjustment = shieldedMaxFeeAdjustment(value, first)
+        val result = attempt(value)
+        // A Max short by the pool fee (more notes than the single-note estimate) is never sent
+        // with less than confirmed: the lower Max goes back for a new confirmation, nothing
+        // broadcast (NotBroadcast proves it). A Max withdraws [amount] itself (value == amount,
+        // Shielded → Core included), so the adjusted value is already the request's amount.
+        if (isMax && result is SdkWriteResult.NotBroadcast) {
+            val adjustment = shieldedMaxFeeAdjustment(value, result)
             if (adjustment != null) {
-                log.info("external send {}: max spend short by the pool fee; retrying once", pair)
-                result = attempt(adjustment.adjustedAmount)
+                log.info("external send {}: max spend short by the pool fee; not sent, the lower Max needs a new confirmation", pair)
+                return ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, adjustment.adjustedAmount)
             }
         }
         return mapWrite(pair, result)

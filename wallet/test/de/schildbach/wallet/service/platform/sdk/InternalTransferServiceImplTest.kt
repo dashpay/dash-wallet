@@ -528,15 +528,17 @@ class InternalTransferServiceImplTest {
     }
 
     @Test
-    fun `a Max unshield retries once with the reported fee deficit`() {
+    fun `a Max unshield short by the fee returns the lower Max for a new confirmation, with one attempt`() {
         val credits = dashToCredits(amount)
         source.unshieldResults += SdkWriteResult.NotBroadcast(
             "Insufficient shielded balance: available $credits, required ${credits + 1000}"
         )
-        transfer(SHIELDED, PLATFORM, isMax = true)
-        assertEquals(2, source.writes.size)
-        // Both attempts in ONE held-destination scope: the retry reuses the first attempt's row.
-        assertEquals(listOf(listOf(amount.duffs, amount.duffs - 1)), source.unshieldScopes)
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, Dash(amount.duffs - 1)),
+            transfer(SHIELDED, PLATFORM, isMax = true)
+        )
+        assertEquals(1, source.writes.size)
+        assertEquals(listOf(listOf(amount.duffs)), source.unshieldScopes)
     }
 
     // ── gating ───────────────────────────────────────────────────────────────
@@ -692,11 +694,11 @@ class InternalTransferServiceImplTest {
         // Core → Platform: the External Send's lock reserve + margin fee and its Max.
         assertEquals(fee, service.estimateFee(CORE, PLATFORM))
         assertEquals(Dash(5000), service.maxSendable(CORE, PLATFORM))
-        // Identity → Shielded is the own self-shield, metered by Rust: never the External Send's
-        // figures, so null.
+        // Identity → Shielded is the own Type 21 self-shield: the External Send's Identity →
+        // Shielded estimate is the same Type 21 shield fee; there is no Max.
         external.pairFees[IDENTITY to SHIELDED] = fee
         external.pairMax[IDENTITY to SHIELDED] = Dash(5000)
-        assertNull(service.estimateFee(IDENTITY, SHIELDED))
+        assertEquals(fee, service.estimateFee(IDENTITY, SHIELDED))
         assertNull(service.maxSendable(IDENTITY, SHIELDED))
         // The same balance never asks the External Send.
         external.pairFees[CORE to CORE] = fee

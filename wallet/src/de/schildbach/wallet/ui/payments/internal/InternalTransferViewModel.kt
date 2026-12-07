@@ -27,6 +27,7 @@ import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.InternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.InternalTransferService
 import de.schildbach.wallet.service.platform.sdk.InternalTransferSupport
+import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.defaultInternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
@@ -38,10 +39,11 @@ import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountAfterWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.confirmedWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.maxAmountBound
-import de.schildbach.wallet.ui.payments.send.recipientAmountApproximate
+import de.schildbach.wallet.ui.payments.send.retriesUnknownMax
 import de.schildbach.wallet.ui.payments.send.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.payments.send.withdrawsToCore
 import de.schildbach.wallet.ui.payments.spendRequiresPin
+import de.schildbach.wallet.ui.payments.totalIsUpperBound
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -96,10 +98,6 @@ data class InternalTransferConfirm(
      */
     val recipientAmount: Dash?
         get() = if (coreFeeIncluded) amountAfterWithdrawalCoreFee(request.amount, request.withdrawalCoreFee) else request.amount
-
-    /** [recipientAmount] is shown as approximate ([recipientAmountApproximate]: a Shielded-source Max). */
-    val recipientApproximate: Boolean
-        get() = recipientAmountApproximate(request.from, request.isMax, fee)
 
     /**
      * What leaves the From balance: what the To balance receives plus the fee (for Shielded → Core
@@ -268,6 +266,12 @@ class InternalTransferViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(InternalTransferUIState())
     val uiState: StateFlow<InternalTransferUIState> = _uiState.asStateFlow()
 
+    /**
+     * A Shielded Max came back lower ([NotSentReason.MAX_FEE_CHANGED]) and was acknowledged: the
+     * confirm sheet for the lower Max opens when the executor is Idle again. Never submits.
+     */
+    private var reconfirmLoweredMax = false
+
     private var balanceJob: Job? = null
     private var balanceGeneration = 0
 
@@ -327,6 +331,13 @@ class InternalTransferViewModel @Inject constructor(
                 }
                 _uiState.update {
                     it.copy(status = status, sendingHidden = it.sendingHidden && status is ExternalSendStatus.Sending)
+                }
+                // A Max returned lower ([NotSentReason.MAX_FEE_CHANGED]) opens a NEW confirm
+                // sheet once the outcome is cleared: a fresh Confirm and authentication, never
+                // an automatic transfer.
+                if (status == ExternalSendStatus.Idle && reconfirmLoweredMax) {
+                    reconfirmLoweredMax = false
+                    onContinue()
                 }
             }
             .launchIn(viewModelScope)
@@ -498,8 +509,11 @@ class InternalTransferViewModel @Inject constructor(
                 emit(max)
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and an
                 // unchanged balance never re-reads it (as in the External Send). So a failed
-                // read is retried on the balance poll cadence until it is known.
-                while (max == null && maxBoundsAmount(from, to)) {
+                // read is retried on the balance poll cadence until it is known; so is a
+                // Shielded → Core Max unknown while the protocol version cannot be read
+                // ([retriesUnknownMax]).
+                val retry = retriesUnknownMax(from, to, balance)
+                while (max == null && retry) {
                     delay(ExternalSendServiceImpl.BALANCE_POLL_MS)
                     max = service.maxSendable(from, to)
                     if (max != null) emit(max)
@@ -650,10 +664,13 @@ class InternalTransferViewModel @Inject constructor(
      * Whether authorizing [request] needs the PIN rather than biometrics ([spendRequiresPin]
      * against [biometricLimitDash], null = unreadable): what leaves the From balance is the
      * confirm sheet's [InternalTransferConfirm.total] (what the To balance receives plus the
-     * fee). Unknown total, or a [request] no longer on the sheet, needs the PIN.
+     * fee), and only when it is an upper bound of what the transfer can spend
+     * ([totalIsUpperBound]: an exact fee or a Core-source reserve). Any other total, an unknown
+     * one, or a [request] no longer on the sheet needs the PIN.
      */
     fun pinRequiredFor(request: InternalTransferRequest, biometricLimitDash: Float?): Boolean {
-        val total = _uiState.value.confirm?.takeIf { it.request == request }?.total
+        val confirm = _uiState.value.confirm?.takeIf { it.request == request }
+        val total = confirm?.takeIf { totalIsUpperBound(request.from, request.to, request.isMax, it.fee) }?.total
         return spendRequiresPin(total, biometricLimitDash)
     }
 
@@ -703,6 +720,26 @@ class InternalTransferViewModel @Inject constructor(
      */
     fun onResultAcknowledged() {
         val status = _uiState.value.status as? ExternalSendStatus.Done ?: return
+        val loweredMax = (status.result as? ExternalSendResult.NotSent)
+            ?.takeIf { it.reason == NotSentReason.MAX_FEE_CHANGED }?.adjustedAmount
+            ?.takeIf { (executor.state.value as? InternalTransferExecution.Finished)?.request?.isMax == true }
+        if (loweredMax != null) {
+            // The lower Max becomes the amount, still a Max, and a new confirm sheet opens for it
+            // once the outcome is cleared ([reconfirmLoweredMax]). Set before the executor can
+            // reach Idle.
+            _uiState.update {
+                it.copy(
+                    maxAmount = loweredMax,
+                    pinnedAmount = null,
+                    amountText = displayTextFor(loweredMax, it.dashMode, it.rate),
+                    confirm = null
+                )
+            }
+            reconfirmLoweredMax = true
+            saveAmount()
+            executor.acknowledge()
+            return
+        }
         if (status.result is ExternalSendResult.NotSent) {
             _uiState.update { it.copy(maxAmount = null, pinnedAmount = if (it.isMax) it.amount else it.pinnedAmount) }
         } else {

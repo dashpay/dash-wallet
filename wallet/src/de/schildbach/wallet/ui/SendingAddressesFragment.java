@@ -26,8 +26,8 @@ import org.bitcoinj.core.AddressFormatException;
 import org.bitcoinj.core.Transaction;
 import org.bitcoinj.core.VerificationException;
 import org.bitcoinj.uri.BitcoinURI;
-import org.bitcoinj.uri.BitcoinURIParseException;
 import org.bitcoinj.wallet.Wallet;
+import org.dash.wallet.common.payments.parsers.PaymentURI;
 import org.dash.wallet.common.ui.BaseAlertDialogBuilder;
 import org.dash.wallet.common.ui.scan.ScanActivity;
 import org.dash.wallet.common.util.Qr;
@@ -402,9 +402,12 @@ public final class SendingAddressesFragment extends FancyListFragment
             final Uri clipUri = clip.getItemAt(0).getUri();
             if (clipUri == null)
                 return null;
+            // The bounded PaymentURI port, not dashj's BitcoinURI: clipboard text is untrusted, and
+            // dashj's parser expands an exponent amount ("1e999999999") until memory runs out.
             try {
-                return new BitcoinURI(clipUri.toString()).getAddress();
-            } catch (final BitcoinURIParseException x) {
+                final String address = new PaymentURI(null, clipUri.toString()).getAddress();
+                return address != null ? Address.fromString(Constants.NETWORK_PARAMETERS, address) : null;
+            } catch (final PaymentURI.ParseException | AddressFormatException x) {
                 return null;
             }
         } else {

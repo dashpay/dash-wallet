@@ -79,6 +79,14 @@ enum class NotSentReason {
     /** Shielded → Shielded to the wallet's own Shielded address: not a payment, refused. */
     OWN_SHIELDED_ADDRESS,
 
+    /**
+     * A Shielded-source Max: the notes it spends cost more than the single-note fee the confirm
+     * sheet showed, so the confirmed amount cannot be sent; nothing was broadcast. The lower Max
+     * that can be sent is [ExternalSendResult.NotSent.adjustedAmount]; it is never sent without
+     * a new confirmation.
+     */
+    MAX_FEE_CHANGED,
+
     /** Anything else refused before submission (including the wallet changing under the send). */
     GENERIC
 }
@@ -88,8 +96,16 @@ sealed class ExternalSendResult {
     /** Submitted. [txIdOrNull] is the Core txid when the route reports one. */
     data class Sent(val txIdOrNull: String?) : ExternalSendResult()
 
-    /** Provably nothing was spent; the user may retry. */
-    data class NotSent(val reason: NotSentReason) : ExternalSendResult()
+    /**
+     * Provably nothing was spent; the user may retry. [adjustedAmount]: for
+     * [NotSentReason.MAX_FEE_CHANGED] only, the lower Max (in the request's own terms: the
+     * amount a new request with the same source, destination and Max sends) the user must
+     * confirm again; null otherwise. [toString] is redacted.
+     */
+    data class NotSent(val reason: NotSentReason, val adjustedAmount: Dash? = null) : ExternalSendResult() {
+        override fun toString(): String =
+            "NotSent(reason=$reason${if (adjustedAmount != null) ", adjustedAmount=<redacted>" else ""})"
+    }
 
     /** The outcome is unknown: terminal "may have gone through", NEVER a retry. */
     object MayHaveGoneThrough : ExternalSendResult()
@@ -174,9 +190,10 @@ interface ExternalSendService {
      * confirmed, including [expectedWalletIdHex] ([currentWalletIdOrNull] at confirmation).
      * The implementation refuses unless that wallet is the bound one, and re-checks it
      * right before each native call (a change or null → NotSent, nothing submitted),
-     * enforces [externalSendSupport] itself, and runs one attempt (plus, for a
-     * shielded-funded or Core→Shielded [isMax] send, one fee-adjusted retry after a
-     * provably pre-broadcast shortfall). A Core → Core [isMax] send confirms the gross
+     * enforces [externalSendSupport] itself, and runs exactly one attempt. A Shielded-source
+     * [isMax] send whose notes cost more than the confirmed fee is never retried with less: the
+     * provably pre-broadcast shortfall returns [NotSentReason.MAX_FEE_CHANGED] with the lower
+     * Max as [ExternalSendResult.NotSent.adjustedAmount], for a new confirmation. A Core → Core [isMax] send confirms the gross
      * max-sendable [amount] and pays the recipient exactly `amount − coreMaxFee`, the fee the
      * confirm sheet took out of it ([estimateFee]), as an ordinary payment (never a drain, so
      * never more); it runs only while the max-sendable balance still equals [amount]

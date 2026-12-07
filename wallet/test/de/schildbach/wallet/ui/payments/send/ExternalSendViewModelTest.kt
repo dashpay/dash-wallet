@@ -36,6 +36,7 @@ import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import de.schildbach.wallet.ui.payments.biometricLimitOrNull
 import de.schildbach.wallet.ui.payments.spendRequiresPin
+import de.schildbach.wallet.ui.payments.totalIsUpperBound
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.shielded.toKeypadString
 import de.schildbach.wallet_test.R
@@ -704,6 +705,35 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun shieldedToCore_aFailedMaxRead_isRetried_whileTheBalanceIsUnchanged() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = null // the protocol version could not be read
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        assertNull(viewModel.uiState.value.maxSendable)
+
+        // The balance does not change (the feed is distinct); only the retry can recover.
+        service.max[SendBalance.SHIELDED] = oneDash
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(oneDash, viewModel.uiState.value.maxSendable)
+    }
+
+    @Test
+    fun retriesUnknownMax_coversEveryPairWhoseMaxCanBeUnknownWithAnUnchangedBalance() {
+        assertTrue(retriesUnknownMax(SendBalance.SHIELDED, SendBalance.CORE, oneDash))
+        assertTrue(retriesUnknownMax(SendBalance.PLATFORM, SendBalance.CORE, oneDash))
+        assertTrue(retriesUnknownMax(SendBalance.PLATFORM, SendBalance.IDENTITY, oneDash))
+        assertTrue(retriesUnknownMax(SendBalance.CORE, SendBalance.CORE, oneDash))
+        // Below the smallest withdrawal minimum (1000 duffs at protocol 13) no Max can exist.
+        assertFalse(retriesUnknownMax(SendBalance.SHIELDED, SendBalance.CORE, Dash(999L)))
+        assertTrue(retriesUnknownMax(SendBalance.SHIELDED, SendBalance.CORE, Dash(1_000L)))
+        // Other shielded destinations do not depend on the protocol version.
+        assertFalse(retriesUnknownMax(SendBalance.SHIELDED, SendBalance.PLATFORM, oneDash))
+    }
+
+    @Test
     fun platformToCore_aFailedMaxRead_isRetried_whileTheBalanceIsUnchanged() {
         service.balances.getValue(SendBalance.PLATFORM).value = twoDash
         service.max[SendBalance.PLATFORM] = null
@@ -991,6 +1021,43 @@ class ExternalSendViewModelTest {
         assertEquals(R.string.external_send_sent_title, resultContentFor(results[0]).title)
         assertEquals(R.string.external_send_not_sent_insufficient_funds, resultContentFor(results[1]).message)
         assertEquals(R.string.external_send_interrupted_message, resultContentFor(results[3]).message)
+    }
+
+    /**
+     * A Shielded Max short by the fee of more notes comes back lower: the lower Max is put on a
+     * NEW confirm sheet that needs a fresh Confirm (and authentication); it is never sent by itself.
+     */
+    @Test
+    fun shieldedMax_feeChanged_opensANewConfirmForTheLowerMax_neverAutoSubmitted() {
+        val lowered = oneDash - Dash(500L)
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = oneDash
+        service.fee = FeeEstimate(Dash(2_001L), exact = false)
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, lowered)
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        viewModel.onMaxClick()
+        viewModel.onAmountContinue()
+        val first = requireNotNull(viewModel.confirmedRequest())
+        assertEquals(oneDash, first.amount)
+        assertTrue(viewModel.submit(first))
+        val done = viewModel.uiState.value.status as ExternalSendStatus.Done
+        assertEquals(R.string.external_send_not_sent_max_fee_changed, resultContentFor(done.result).message)
+
+        viewModel.onResultAcknowledged()
+        val confirm = requireNotNull(viewModel.uiState.value.confirm)
+        assertEquals(lowered, confirm.request.amount)
+        assertTrue(confirm.request.isMax)
+        assertEquals(SendBalance.SHIELDED, confirm.request.source)
+        // Not submitted: only the first attempt reached the service.
+        assertEquals(1, service.sends.size)
+        assertEquals(ExternalSendStatus.Idle, viewModel.uiState.value.status)
+
+        // A fresh Confirm sends exactly the lower Max.
+        service.sendResult = ExternalSendResult.Sent(null)
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+        assertEquals(listOf(oneDash, lowered), service.sends.map { it.amount })
     }
 
     @Test
@@ -1292,7 +1359,6 @@ class ExternalSendViewModelTest {
             feeLoading = false
         )
         assertFalse(shieldedSend.coreFeeIncluded)
-        assertFalse(shieldedSend.recipientApproximate)
         assertEquals(oneDash, shieldedSend.recipientAmount)
         assertEquals(oneDash + Dash(2_191), shieldedSend.total)
 
@@ -1303,8 +1369,6 @@ class ExternalSendViewModelTest {
         assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), shieldedMax.recipientAmount)
         // What leaves the balance: the Max plus the pool fee (2 191 − 190).
         assertEquals(oneDash + Dash(2_001), shieldedMax.total)
-        // A Max may be retried lower after a pool-fee shortfall: the recipient amount is approximate.
-        assertTrue(shieldedMax.recipientApproximate)
 
         // Protocol 13: no Core fee is carved out; the recipient receives the whole Max.
         val shieldedMax13 = shieldedMax.copy(
@@ -1317,7 +1381,6 @@ class ExternalSendViewModelTest {
         val shieldedMaxUnknown = shieldedMax.copy(request = shieldedMax.request.copy(withdrawalCoreFee = null), fee = null)
         assertNull(shieldedMaxUnknown.recipientAmount)
         assertNull(shieldedMaxUnknown.total)
-        assertTrue(shieldedMaxUnknown.recipientApproximate)
         // ...and it cannot be confirmed: the send requires the confirmed Core fee rule.
         assertFalse(shieldedMaxUnknown.canConfirm)
         assertTrue(shieldedMax.canConfirm)
@@ -1459,32 +1522,6 @@ class ExternalSendViewModelTest {
     }
 
     @Test
-    fun recipientApproximate_onlyForAShieldedSourceMax_toEveryDestination() {
-        val fee = FeeEstimate(Dash(2_001), exact = false, withdrawalCoreFee = Dash(0))
-        for (destination in listOf(
-            SendDestination.Core(coreAddress),
-            SendDestination.Shielded(shieldedAddress),
-            SendDestination.Platform(platformAddress)
-        )) {
-            val max = ExternalSendConfirm(ExternalSendRequest(SendBalance.SHIELDED, destination, oneDash, true, WALLET_A), fee, false)
-            assertTrue("$destination", max.recipientApproximate)
-            assertFalse("$destination", max.copy(request = max.request.copy(isMax = false)).recipientApproximate)
-        }
-        for (source in listOf(SendBalance.CORE, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
-            val max = ExternalSendConfirm(
-                ExternalSendRequest(source, SendDestination.Core(coreAddress), oneDash, true, WALLET_A),
-                FeeEstimate(Dash(1_000), exact = false),
-                false
-            )
-            assertFalse("$source", max.recipientApproximate)
-        }
-        // An exact fee would leave no shortfall retry to account for.
-        assertFalse(recipientAmountApproximate(SendBalance.SHIELDED, true, FeeEstimate(Dash(2_001), exact = true)))
-    }
-
-    // ── biometric limit (Basic Send's rule, on the confirmed total) ─────────
-
-    @Test
     fun pinRequired_belowTheLimitAllowsBiometrics_atOrAboveOrUnknownRequiresThePin() {
         assertFalse(spendRequiresPin(Dash(49_999_999L), 0.5f))
         assertTrue(spendRequiresPin(Dash(50_000_000L), 0.5f))
@@ -1501,6 +1538,51 @@ class ExternalSendViewModelTest {
         assertTrue(spendRequiresPin(null, 0.5f))
         assertNull(biometricLimitOrNull { throw ClassCastException("not a float") })
         assertEquals(0.5f, biometricLimitOrNull { 0.5f })
+    }
+
+    @Test
+    fun totalIsUpperBound_perPair_biometricsOnlyOnAnExactFeeOrACoreReserve() {
+        val estimate = FeeEstimate(Dash(1_000), exact = false)
+        val exact = FeeEstimate(Dash(1_000), exact = true)
+        // Core source: every destination's fee is a reserve the send never exceeds.
+        for (destination in SendBalance.entries) {
+            for (isMax in listOf(false, true)) {
+                assertTrue("CORE → $destination max=$isMax", totalIsUpperBound(SendBalance.CORE, destination, isMax, estimate))
+            }
+        }
+        // Shielded, Platform and Identity sources: a minimum or an approximation.
+        for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+            for (destination in SendBalance.entries) {
+                for (isMax in listOf(false, true)) {
+                    val pair = "$source → $destination max=$isMax"
+                    assertFalse(pair, totalIsUpperBound(source, destination, isMax, estimate))
+                    // An exact fee would make the total exact.
+                    assertTrue(pair, totalIsUpperBound(source, destination, isMax, exact))
+                }
+            }
+        }
+        // An unknown fee: never, except a Core → Core Max, whose total is the amount itself.
+        assertFalse(totalIsUpperBound(SendBalance.CORE, SendBalance.SHIELDED, false, null))
+        assertFalse(totalIsUpperBound(SendBalance.CORE, SendBalance.CORE, false, null))
+        assertFalse(totalIsUpperBound(SendBalance.CORE, SendBalance.CORE, true, null))
+        assertTrue(totalIsUpperBound(SendBalance.CORE, SendBalance.CORE, true, estimate))
+    }
+
+    @Test
+    fun pinRequiredFor_aShieldedSource_oneDuffUnderTheLimit_requiresThePin() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = twoDash
+        service.fee = FeeEstimate(Dash(1_000), exact = false)
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(shieldedAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        viewModel.type("0.49998999")
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        assertEquals(Dash(49_999_999L), viewModel.uiState.value.confirm?.total)
+        // The single-note fee is a minimum: more notes cost more, so the total is no bound.
+        assertTrue(viewModel.pinRequiredFor(request, 0.5f))
+        assertTrue(viewModel.pinRequiredFor(request, 1f))
     }
 
     @Test

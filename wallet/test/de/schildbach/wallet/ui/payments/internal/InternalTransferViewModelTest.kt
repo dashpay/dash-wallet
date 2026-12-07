@@ -464,8 +464,6 @@ class InternalTransferViewModelTest {
         // Unknown while the fee is loading or unknown, as in the External Send.
         assertNull(confirm.copy(fee = null, feeLoading = true).total)
         assertNull(confirm.copy(fee = null, feeLoading = false).total)
-        // A Shielded Max may be retried lower: the recipient amount is approximate.
-        assertTrue(confirm.recipientApproximate)
         // Protocol 13: nothing carved out, the Core balance receives the whole Max.
         val v13 = confirm.copy(
             request = confirm.request.copy(withdrawalCoreFee = Dash(0)),
@@ -494,25 +492,39 @@ class InternalTransferViewModelTest {
         val confirm = requireNotNull(viewModel.state.confirm)
         assertEquals(InternalTransferRequest(SHIELDED, CORE, oneDash, false, WALLET_A, Dash(WITHDRAWAL_CORE_FEE_DUFFS)), confirm.request)
         assertFalse(confirm.coreFeeIncluded)
-        assertFalse(confirm.recipientApproximate)
         assertEquals(oneDash, confirm.recipientAmount)
         assertEquals(oneDash + fee, confirm.total)
     }
 
     @Test
-    fun `the PIN is required at or above the biometric limit, on the confirmed total`() {
+    fun `the PIN is required at or above the biometric limit, on a total that is an upper bound`() {
+        // Core → Shielded (the default pair): the fee is the Core asset-lock reserve, an upper
+        // bound, so biometrics are allowed below the limit.
+        service.balances.getValue(CORE).value = twoDash
         service.balances.getValue(SHIELDED).value = twoDash
+        service.fee = FeeEstimate(Dash(1000), exact = false)
+        val core = buildViewModel()
+        assertEquals(CORE to SHIELDED, core.state.from to core.state.to)
+        core.type("0.49999")
+        core.onContinue()
+        val coreRequest = requireNotNull(core.confirmedRequest())
+        assertEquals(Dash(50_000_000L), core.state.confirm?.total)
+        assertTrue(core.pinRequiredFor(coreRequest, 0.5f))
+        assertFalse(core.pinRequiredFor(coreRequest, 0.6f))
+        assertTrue(core.pinRequiredFor(coreRequest, null))
+
+        // Shielded → Core: the single-note fee is a minimum, so the PIN is required even one duff
+        // under the limit.
         service.max[SHIELDED to CORE] = twoDash - Dash(2000)
         service.fee = FeeEstimate(Dash(1000), exact = false, withdrawalCoreFee = Dash(0))
         val viewModel = buildViewModel()
         viewModel.onSwap() // Shielded → Core
-        viewModel.type("0.49999")
+        viewModel.type("0.49998999")
         viewModel.onContinue()
         val request = requireNotNull(viewModel.confirmedRequest())
-        assertEquals(Dash(50_000_000L), viewModel.state.confirm?.total)
+        assertEquals(Dash(49_999_999L), viewModel.state.confirm?.total)
         assertTrue(viewModel.pinRequiredFor(request, 0.5f))
-        assertFalse(viewModel.pinRequiredFor(request, 0.6f))
-        assertTrue(viewModel.pinRequiredFor(request, null))
+        assertTrue(viewModel.pinRequiredFor(request, 1f))
         // Unknown fee → unknown total → PIN.
         service.fee = null
         val unknown = buildViewModel()
@@ -522,6 +534,22 @@ class InternalTransferViewModelTest {
         // (Nor can a transfer to Core be confirmed without its Core fee rule.)
         assertNull(unknown.confirmedRequest())
         assertTrue(unknown.pinRequiredFor(requireNotNull(unknown.state.confirm).request, 1f))
+    }
+
+    @Test
+    fun `a failed Shielded to Core Max read is retried while the balance is unchanged`() {
+        service.balances.getValue(SHIELDED).value = twoDash
+        service.max[SHIELDED to CORE] = null // the protocol version could not be read
+        val viewModel = buildViewModel()
+        viewModel.onSwap() // Shielded → Core
+        assertEquals(SHIELDED to CORE, viewModel.state.from to viewModel.state.to)
+        assertNull(viewModel.state.maxSendable)
+
+        // The balance does not change; only the retry can recover.
+        service.max[SHIELDED to CORE] = oneDash
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(oneDash, viewModel.state.maxSendable)
     }
 
     @Test
@@ -917,6 +945,35 @@ class InternalTransferViewModelTest {
         assertEquals(ExternalSendStatus.Idle, viewModel.state.status)
         assertEquals(oneDash, viewModel.state.amount)
         assertTrue(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `a Shielded Max whose fee changed opens a new confirm for the lower Max, never auto-submitted`() {
+        val lowered = oneDash - Dash(500L)
+        service.balances.getValue(SHIELDED).value = twoDash
+        service.max[SHIELDED to CORE] = oneDash
+        service.fee = FeeEstimate(Dash(2_191L), exact = false, withdrawalCoreFee = Dash(WITHDRAWAL_CORE_FEE_DUFFS))
+        service.result = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, lowered)
+        val viewModel = buildViewModel()
+        viewModel.onSwap() // Shielded → Core
+        viewModel.onMaxClick()
+        viewModel.onContinue()
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+        assertEquals(
+            ExternalSendStatus.Done(ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, lowered)),
+            viewModel.state.status
+        )
+
+        viewModel.onResultAcknowledged()
+        val confirm = requireNotNull(viewModel.state.confirm)
+        assertEquals(lowered, confirm.request.amount)
+        assertTrue(confirm.request.isMax)
+        assertEquals(1, service.transfers.size)
+
+        // A fresh Confirm transfers exactly the lower Max.
+        service.result = ExternalSendResult.Sent(null)
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+        assertEquals(listOf(oneDash, lowered), service.transfers.map { it.amount })
     }
 
     @Test

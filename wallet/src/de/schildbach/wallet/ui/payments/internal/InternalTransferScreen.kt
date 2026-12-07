@@ -166,8 +166,7 @@ private fun ConfirmSheet(uiState: InternalTransferUIState, confirm: InternalTran
         notes = internalConfirmNotes(request.from, request.to),
         onDismiss = actions.onDismissConfirm,
         onConfirm = actions.onConfirm,
-        confirmEnabled = confirm.canConfirm,
-        amountApproximate = confirm.recipientApproximate
+        confirmEnabled = confirm.canConfirm
     )
 }
 
