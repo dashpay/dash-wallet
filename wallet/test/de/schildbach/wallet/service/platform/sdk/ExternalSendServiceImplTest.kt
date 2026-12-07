@@ -542,6 +542,17 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
+    fun coreToOwnIdentity_theTopUpMinimumRefusal_isNotSentBelowTopUpMinimum() = runBlocking {
+        val source = source().apply {
+            coreTopUpResult = { SdkWriteResult.NotBroadcast(BELOW_IDENTITY_TOP_UP_MINIMUM_REASON) }
+        }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.BELOW_TOP_UP_MINIMUM),
+            service(source).send(SendBalance.CORE, ownIdentity, amount, false)
+        )
+    }
+
+    @Test
     fun coreToOwnIdentity_anEarlierTopUpCompletedInstead_isNotSent_neverReportedAsThisSend() = runBlocking {
         val source = source().apply {
             coreTopUpResult = {

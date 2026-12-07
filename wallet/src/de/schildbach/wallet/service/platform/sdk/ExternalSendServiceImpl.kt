@@ -105,6 +105,8 @@ internal fun notSentReasonFor(result: SdkWriteResult.NotBroadcast): NotSentReaso
     }
     fun any(vararg needles: String) = texts.any { text -> needles.any { text.contains(it) } }
     return when {
+        // The top-up's own refusal, matched exactly (it carries no cause).
+        result.reason == BELOW_IDENTITY_TOP_UP_MINIMUM_REASON -> NotSentReason.BELOW_TOP_UP_MINIMUM
         any(L1_PENDING_PAYMENT_UNPROTECTED_REASON, REASON_SHIELDED_IDENTITY_DEBIT_PENDING) ->
             NotSentReason.PAYMENT_STILL_CONFIRMING
         any(L1_SIGNER_LOCKED_REASON, REASON_PRE_BROADCAST_ASSET_LOCK_SIGNING) -> NotSentReason.SIGNER_LOCKED

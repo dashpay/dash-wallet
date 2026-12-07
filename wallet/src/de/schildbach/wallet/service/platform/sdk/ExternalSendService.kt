@@ -69,6 +69,14 @@ enum class NotSentReason {
      */
     EARLIER_TOP_UP_COMPLETED,
 
+    /**
+     * Core → identity: the top-up would have built a NEW asset lock below Platform's top-up
+     * minimum ([CORE_MIN_IDENTITY_TOP_UP_DUFFS]) and refused it before building anything
+     * ([BELOW_IDENTITY_TOP_UP_MINIMUM_REASON]). The amount pages show it as the amount being
+     * below that minimum, not as an outcome.
+     */
+    BELOW_TOP_UP_MINIMUM,
+
     /** Anything else refused before submission (including the wallet changing under the send). */
     GENERIC
 }

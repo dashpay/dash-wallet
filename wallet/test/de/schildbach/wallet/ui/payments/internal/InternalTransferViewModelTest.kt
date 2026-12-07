@@ -18,7 +18,6 @@
 package de.schildbach.wallet.ui.payments.internal
 
 import androidx.lifecycle.SavedStateHandle
-import de.schildbach.wallet.service.platform.sdk.CONFIRM_TOP_UP_ROUTE_WAIT_MS
 import de.schildbach.wallet.service.platform.sdk.CORE_MIN_IDENTITY_TOP_UP_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
@@ -49,7 +48,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -1278,124 +1276,14 @@ class InternalTransferViewModelTest {
         assertTrue(service.transfers.isEmpty())
     }
 
-    // ── Confirm waits (bounded) for a route read still in flight ─────────────
-
-    private var auths = 0
-
-    /** The Fragment's Confirm: [InternalTransferViewModel.awaitConfirmedRequest], authenticate, submit. */
-    private fun InternalTransferViewModel.tapConfirm() {
-        CoroutineScope(mainDispatcher).launch {
-            val request = awaitConfirmedRequest() ?: return@launch
-            auths++
-            submit(request)
-        }
-    }
-
-    /** The sheet open for a sub-minimum Core top-up, with Continue's fresh route read in flight. */
-    private fun sheetWithReadInFlight(): Pair<InternalTransferViewModel, CompletableDeferred<CoreTopUpRoute>> {
+    @Test
+    fun `Confirm while the fresh read is in flight proceeds, the send-time check is the backstop`() {
         val (viewModel, _) = pendingCoreTopUp()
-        val fresh = CompletableDeferred<CoreTopUpRoute>()
-        service.topUpRouteGate = fresh
-        viewModel.onContinue()
-        assertNotNull(viewModel.state.confirm)
-        return viewModel to fresh
-    }
-
-    @Test
-    fun `Confirm with the read in flight waits, and a new lock closes the sheet before authentication`() {
-        val (viewModel, fresh) = sheetWithReadInFlight()
-        viewModel.tapConfirm()
-        assertEquals(0, auths)
-        assertNotNull(viewModel.state.confirm)
-        fresh.complete(CoreTopUpRoute.NEW_LOCK)
-        assertEquals(0, auths)
-        assertNull(viewModel.state.confirm)
-        assertFalse(viewModel.state.confirmRefused)
-        assertEquals(AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)), viewModel.state.amountProblem)
-        assertTrue(service.transfers.isEmpty())
-    }
-
-    @Test
-    fun `Confirm with the read in flight proceeds once when a resumable lock or an unknown route lands`() {
-        for (route in listOf(CoreTopUpRoute.RESUMES_LOCK, CoreTopUpRoute.UNKNOWN)) {
-            auths = 0
-            service.transfers.clear()
-            val (viewModel, fresh) = sheetWithReadInFlight()
-            viewModel.tapConfirm()
-            assertEquals(0, auths)
-            fresh.complete(route)
-            assertEquals(route.name, 1, auths)
-            assertEquals(route.name, 1, service.transfers.size)
-            executor.acknowledge()
-        }
-    }
-
-    @Test
-    fun `Confirm with a read that never returns proceeds after the timeout`() {
-        val (viewModel, _) = sheetWithReadInFlight()
-        viewModel.tapConfirm()
-        mainDispatcher.scheduler.advanceTimeBy(CONFIRM_TOP_UP_ROUTE_WAIT_MS - 1)
-        mainDispatcher.scheduler.runCurrent()
-        assertEquals(0, auths)
-        mainDispatcher.scheduler.advanceTimeBy(2)
-        mainDispatcher.scheduler.runCurrent()
-        assertEquals(1, auths)
-        assertEquals(1, service.transfers.size)
-    }
-
-    @Test
-    fun `Confirm tapped three times while waiting authenticates and transfers once`() {
-        val (viewModel, fresh) = sheetWithReadInFlight()
-        repeat(3) { viewModel.tapConfirm() }
-        fresh.complete(CoreTopUpRoute.RESUMES_LOCK)
-        assertEquals(1, auths)
-        assertEquals(1, service.transfers.size)
-    }
-
-    @Test
-    fun `dismissing the sheet while waiting proceeds with nothing, and a reopened sheet confirms`() {
-        val (viewModel, fresh) = sheetWithReadInFlight()
-        viewModel.tapConfirm()
-        viewModel.onDismissConfirm()
-        fresh.complete(CoreTopUpRoute.RESUMES_LOCK)
-        mainDispatcher.scheduler.advanceTimeBy(CONFIRM_TOP_UP_ROUTE_WAIT_MS + 1)
-        mainDispatcher.scheduler.runCurrent()
-        assertEquals(0, auths)
-        assertTrue(service.transfers.isEmpty())
-
-        service.topUpRouteGate = null
-        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
-        viewModel.onContinue()
-        viewModel.tapConfirm()
-        assertEquals(1, auths)
-        assertEquals(1, service.transfers.size)
-    }
-
-    @Test
-    fun `Confirm does not wait when the read is done, the amount is at the minimum, or the pair is not Core to Identity`() {
-        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
-        val done = coreToIdentityViewModel()
-        done.type("0.0001")
-        done.onContinue()
-        done.tapConfirm()
-        assertEquals(1, auths)
-        executor.acknowledge()
-
         service.topUpRouteGate = CompletableDeferred()
-        val atMinimum = coreToIdentityViewModel()
-        atMinimum.type("0.000505")
-        atMinimum.onContinue()
-        atMinimum.tapConfirm()
-        assertEquals(2, auths)
-        executor.acknowledge()
-
-        val toPlatform = buildViewModel()
-        toPlatform.onShowPicker(InternalTransferPicker.TO)
-        toPlatform.onBalancePicked(PLATFORM)
-        toPlatform.type("0.0001")
-        toPlatform.onContinue()
-        toPlatform.tapConfirm()
-        assertEquals(3, auths)
+        viewModel.onContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        assertTrue(viewModel.submit(request))
+        assertEquals(listOf(request), service.transfers)
     }
 
     @Test
@@ -1411,5 +1299,80 @@ class InternalTransferViewModelTest {
         viewModel.type("2")
         viewModel.onContinue()
         assertEquals(Dash(12_000), viewModel.state.confirm?.request?.amount)
+    }
+
+    // ── the send-time top-up minimum refusal: back to the amount ─────────────
+
+    @Test
+    fun `the send-time top-up minimum refusal returns to the form with BelowMinimum, not a Not sent outcome`() {
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        service.result = ExternalSendResult.NotSent(NotSentReason.BELOW_TOP_UP_MINIMUM)
+        val viewModel = coreToIdentityViewModel()
+        viewModel.type("0.0001")
+        viewModel.onContinue()
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+        assertEquals(1, service.transfers.size)
+
+        with(viewModel.state) {
+            assertEquals(ExternalSendStatus.Idle, status)
+            assertNull(confirm)
+            assertFalse(confirmRefused)
+            assertEquals(CoreTopUpRoute.NEW_LOCK, coreTopUpRoute)
+            assertEquals(AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)), amountProblem)
+            assertFalse(canContinue)
+            assertEquals(Dash(10_000), amount)
+        }
+        assertEquals(InternalTransferExecution.Idle, executor.state.value)
+        viewModel.onContinue()
+        assertNull(viewModel.state.confirm)
+        assertEquals(1, service.transfers.size)
+    }
+
+    @Test
+    fun `other Not sent reasons keep their outcome`() {
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        service.result = ExternalSendResult.NotSent(NotSentReason.GENERIC)
+        val viewModel = coreToIdentityViewModel()
+        viewModel.type("0.0001")
+        viewModel.onContinue()
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+        assertEquals(ExternalSendStatus.Done(ExternalSendResult.NotSent(NotSentReason.GENERIC)), viewModel.state.status)
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, viewModel.state.coreTopUpRoute)
+    }
+
+    @Test
+    fun `hiding the page with the sheet open keeps its route read, so Confirm still sees a new lock`() {
+        val gate = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGate = gate
+        val viewModel = coreToIdentityViewModel()
+        viewModel.type("0.0001")
+        viewModel.onContinue()
+        assertNotNull(viewModel.state.confirm)
+        // Authentication pauses the page.
+        viewModel.onPageVisible(false)
+        gate.complete(CoreTopUpRoute.NEW_LOCK)
+        assertEquals(CoreTopUpRoute.NEW_LOCK, viewModel.state.coreTopUpRoute)
+        viewModel.onPageVisible(true)
+        assertNull(viewModel.confirmedRequest())
+        assertNull(viewModel.state.confirm)
+        assertEquals(AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)), viewModel.state.amountProblem)
+        assertTrue(service.transfers.isEmpty())
+    }
+
+    @Test
+    fun `the top-up minimum refusal of another pair is an ordinary Not sent outcome, never acknowledged silently`() {
+        // The refused Core to Identity transfer finished while the form showed another pair.
+        service.result = ExternalSendResult.NotSent(NotSentReason.BELOW_TOP_UP_MINIMUM)
+        assertTrue(executor.submit(InternalTransferRequest(CORE, IDENTITY, Dash(10_000), false, WALLET_A)))
+        val viewModel = buildViewModel()
+        assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
+
+        val notSent = ExternalSendResult.NotSent(NotSentReason.BELOW_TOP_UP_MINIMUM)
+        assertEquals(ExternalSendStatus.Done(notSent), viewModel.state.status)
+        assertTrue(executor.state.value is InternalTransferExecution.Finished)
+        assertNull(viewModel.state.coreTopUpRoute)
+        viewModel.onResultAcknowledged()
+        assertEquals(InternalTransferExecution.Idle, executor.state.value)
+        assertEquals(ExternalSendStatus.Idle, viewModel.state.status)
     }
 }

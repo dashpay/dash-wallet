@@ -527,6 +527,22 @@ class ExternalSendModelsTest {
     }
 
     @Test
+    fun notSentReasonFor_theTopUpMinimumRefusal_isBelowTopUpMinimum_matchedExactly() {
+        assertEquals(
+            NotSentReason.BELOW_TOP_UP_MINIMUM,
+            notSentReasonFor(SdkWriteResult.NotBroadcast(BELOW_IDENTITY_TOP_UP_MINIMUM_REASON))
+        )
+        // Only the top-up's own reason: the text inside another failure is not that refusal.
+        assertEquals(
+            NotSentReason.GENERIC,
+            notSentReasonFor(
+                SdkWriteResult.NotBroadcast("wrapped", RuntimeException(BELOW_IDENTITY_TOP_UP_MINIMUM_REASON))
+            )
+        )
+        assertEquals(NotSentReason.GENERIC, notSentReasonFor(SdkWriteResult.NotBroadcast("a top-up is already in progress")))
+    }
+
+    @Test
     fun notSentReasonFor_platformShieldCapacityExceeded_isInsufficientFunds() {
         val error = DashSdkError.PlatformWallet.PlatformShieldCapacityExceeded("capacity exceeded")
         for (thrown in listOf<Throwable>(error, RuntimeException("shield failed", error))) {
@@ -588,19 +604,6 @@ class ExternalSendModelsTest {
                     }
                     assertEquals("$source → $destination $route", expected, coreTopUpMinimumAmount(source, destination, route))
                 }
-            }
-        }
-    }
-
-    @Test
-    fun confirmAwaitsCoreTopUpRoute_onlyForABelowMinimumCoreToIdentityAmount() {
-        val below = Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS - 1)
-        assertTrue(confirmAwaitsCoreTopUpRoute(SendBalance.CORE, SendBalance.IDENTITY, below))
-        assertFalse(confirmAwaitsCoreTopUpRoute(SendBalance.CORE, SendBalance.IDENTITY, Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)))
-        for (source in SendBalance.entries) {
-            for (destination in SendBalance.entries) {
-                if (source == SendBalance.CORE && destination == SendBalance.IDENTITY) continue
-                assertFalse("$source → $destination", confirmAwaitsCoreTopUpRoute(source, destination, below))
             }
         }
     }

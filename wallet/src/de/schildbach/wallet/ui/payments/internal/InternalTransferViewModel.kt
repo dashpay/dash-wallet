@@ -21,7 +21,6 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
-import de.schildbach.wallet.service.platform.sdk.CONFIRM_TOP_UP_ROUTE_WAIT_MS
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendServiceImpl
@@ -30,7 +29,6 @@ import de.schildbach.wallet.service.platform.sdk.InternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.InternalTransferService
 import de.schildbach.wallet.service.platform.sdk.InternalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.SendBalance
-import de.schildbach.wallet.service.platform.sdk.confirmAwaitsCoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
 import de.schildbach.wallet.service.platform.sdk.defaultInternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
@@ -44,6 +42,7 @@ import de.schildbach.wallet.ui.payments.send.ExternalSendConfirm
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountAfterWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.amountEntryProblem
+import de.schildbach.wallet.ui.payments.send.isTopUpMinimumRefusal
 import de.schildbach.wallet.ui.payments.send.maxAmountBound
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
@@ -51,7 +50,6 @@ import de.schildbach.wallet.ui.shielded.toDashAt
 import de.schildbach.wallet.ui.shielded.toFiatAt
 import de.schildbach.wallet.ui.shielded.toKeypadString
 import de.schildbach.wallet.ui.shielded.toKeypadStringTwoDecimals
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -65,7 +63,6 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
@@ -298,9 +295,6 @@ class InternalTransferViewModel @Inject constructor(
     private var maxRetained = false
     private var feeJob: Job? = null
 
-    /** A Confirm waiting for the Core top-up route ([awaitConfirmedRequest]), with its request. */
-    private var confirmWait: Pair<InternalTransferRequest, Job>? = null
-
     init {
         restore()
 
@@ -337,10 +331,17 @@ class InternalTransferViewModel @Inject constructor(
                     is InternalTransferExecution.Sending -> ExternalSendStatus.Sending(
                         hasShieldedLeg(execution.request.from, execution.request.to)
                     )
-                    is InternalTransferExecution.Finished -> ExternalSendStatus.Done(execution.result)
+                    is InternalTransferExecution.Finished -> if (returnsToAmount(execution)) {
+                        ExternalSendStatus.Idle
+                    } else {
+                        ExternalSendStatus.Done(execution.result)
+                    }
                 }
                 _uiState.update {
                     it.copy(status = status, sendingHidden = it.sendingHidden && status is ExternalSendStatus.Sending)
+                }
+                if (execution is InternalTransferExecution.Finished && returnsToAmount(execution)) {
+                    onTopUpMinimumRefused()
                 }
             }
             .launchIn(viewModelScope)
@@ -365,10 +366,14 @@ class InternalTransferViewModel @Inject constructor(
             balanceJob?.cancel()
             balanceJob = null
             ++balanceGeneration
-            topUpRouteJob?.cancel()
-            topUpRouteJob = null
-            ++topUpRouteGeneration
             val keep = _uiState.value.confirm != null
+            // An open sheet keeps its route read: Confirm re-checks the minimum with it
+            // ([stillValid]). Without a sheet the read stops and is redone when the page shows.
+            if (!keep) {
+                topUpRouteJob?.cancel()
+                topUpRouteJob = null
+                ++topUpRouteGeneration
+            }
             balanceRetained = keep
             maxRetained = keep
             _uiState.update { if (it.confirm != null) it else it.copy(balance = null, maxSendable = null) }
@@ -621,7 +626,6 @@ class InternalTransferViewModel @Inject constructor(
     }
 
     private fun openConfirm(state: InternalTransferUIState) {
-        cancelConfirmWait()
         // The SDK wallet is captured here, without suspending: the transfer is refused unless the
         // same wallet is still bound when it runs. The own destination is resolved by the service.
         val request = InternalTransferRequest(
@@ -648,7 +652,6 @@ class InternalTransferViewModel @Inject constructor(
 
     fun onDismissConfirm() {
         feeJob?.cancel()
-        cancelConfirmWait()
         _uiState.update { it.copy(confirm = null) }
         dropRetainedValues()
     }
@@ -682,42 +685,6 @@ class InternalTransferViewModel @Inject constructor(
     fun confirmedRequest(): InternalTransferRequest? {
         val request = _uiState.value.confirm?.request ?: return null
         return request.takeIf { stillValid(it) }
-    }
-
-    /**
-     * Confirm, before authentication: [confirmedRequest], except that a Core → Identity request
-     * below the top-up minimum ([confirmAwaitsCoreTopUpRoute]) first waits, at most
-     * [CONFIRM_TOP_UP_ROUTE_WAIT_MS], for a route read still in flight (the one Continue
-     * started), so a new lock closes the sheet with BelowMinimum before the user authenticates.
-     * After the wait the request is checked again ([confirmedRequest]): a new lock gives null with
-     * the sheet closed; a resumable lock, an unknown route or the timeout gives the request (the
-     * send-time check in `SdkTransparentTopUp` stays the backstop). No wait in any other case.
-     * Null while a Confirm of the same sheet is already waiting (one authentication at most), and
-     * when the sheet was dismissed or replaced during the wait, which also cancels the wait.
-     */
-    suspend fun awaitConfirmedRequest(): InternalTransferRequest? {
-        confirmWait?.let { (waiting, job) ->
-            if (job.isActive && waiting == _uiState.value.confirm?.request) return null
-        }
-        val request = confirmedRequest() ?: return null
-        val read = topUpRouteJob?.takeIf { it.isActive }
-        if (read == null || !confirmAwaitsCoreTopUpRoute(request.from, request.to, request.amount)) return request
-        val wait = viewModelScope.launch { withTimeoutOrNull(CONFIRM_TOP_UP_ROUTE_WAIT_MS) { read.join() } }
-        confirmWait = request to wait
-        try {
-            wait.join()
-        } catch (e: CancellationException) {
-            // The caller went away (the view was destroyed): no stuck guard for the next Confirm.
-            wait.cancel()
-            throw e
-        }
-        if (wait.isCancelled || _uiState.value.confirm?.request != request) return null
-        return confirmedRequest()
-    }
-
-    private fun cancelConfirmWait() {
-        confirmWait?.second?.cancel()
-        confirmWait = null
     }
 
     /** Authenticated: run [request], unless it is no longer the request on the confirm sheet. */
@@ -784,6 +751,44 @@ class InternalTransferViewModel @Inject constructor(
         executor.acknowledge()
         // The transfer may have built or completed a top-up lock: read the route again.
         if (pageVisible) checkCoreTopUpRoute()
+    }
+
+    /**
+     * A finished transfer that goes back to the form instead of an outcome: the top-up minimum
+     * refusal ([isTopUpMinimumRefusal]) of a request for the pair on show. With another pair
+     * selected it is shown as a Not sent outcome, so the user still learns it was not sent.
+     */
+    private fun returnsToAmount(execution: InternalTransferExecution.Finished): Boolean {
+        val state = _uiState.value
+        return isTopUpMinimumRefusal(execution.result) &&
+            state.from == execution.request.from && state.to == execution.request.to
+    }
+
+    /**
+     * The transfer of the pair on show was refused as a new top-up lock below the minimum
+     * ([isTopUpMinimumRefusal]): nothing was sent. Back to the form, as a Not sent outcome
+     * acknowledged (Max dropped, its amount kept), with the route a new lock for the pair on show
+     * ([returnsToAmount]), so the form shows BelowMinimum and Continue stays blocked. No outcome
+     * screen, and no route re-read now (a read in flight is dropped): the transfer just
+     * established the new lock.
+     */
+    private fun onTopUpMinimumRefused() {
+        topUpRouteJob?.cancel()
+        topUpRouteJob = null
+        ++topUpRouteGeneration
+        feeJob?.cancel()
+        _uiState.update {
+            it.copy(
+                confirm = null,
+                confirmRefused = false,
+                coreTopUpRoute = CoreTopUpRoute.NEW_LOCK,
+                maxAmount = null,
+                pinnedAmount = if (it.isMax) it.amount else it.pinnedAmount
+            )
+        }
+        saveAmount()
+        dropRetainedValues()
+        executor.acknowledge()
     }
 
     /** Close on the sending overlay: the transfer continues on the app scope. */

@@ -182,12 +182,11 @@ class ExternalSendFragment : Fragment() {
     /**
      * Capture what the confirm sheet shows BEFORE authenticating (the
      * `captureAuthenticateAndSubmit` contract of the shielded flows), then send exactly that.
-     * A failed or cancelled authentication sends nothing. A Core top-up below the minimum may
-     * first wait, briefly, for its route ([ExternalSendViewModel.awaitConfirmedRequest]).
+     * A failed or cancelled authentication sends nothing.
      */
     private fun authenticateAndSend() {
+        val request = viewModel.confirmedRequest() ?: return
         viewLifecycleOwner.lifecycleScope.launch {
-            val request = viewModel.awaitConfirmedRequest() ?: return@launch
             val activity = activity ?: return@launch
             if (authManager.authenticate(activity) == null) return@launch
             viewModel.submit(request)
