@@ -99,7 +99,6 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -3799,12 +3798,11 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
 
                     stopMonitoringOlderTransactions(wallet)
                 }
-                // A removal cancelled here stays owed, and the next start applies it.
-                txRemovalJob.children.toList().let { removals ->
-                    removals.forEach { it.cancel() }
-                    if (withTimeoutOrNull(5_000) { removals.joinAll() } == null) {
-                        log.warn("a transaction removal did not stop within 5 s; shutting the SDK down anyway")
-                    }
+                // A removal cancelled here, or one launched after this (it never runs), stays
+                // owed, and the next start applies it.
+                txRemovalJob.cancel()
+                if (withTimeoutOrNull(5_000) { txRemovalJob.join() } == null) {
+                    log.warn("a transaction removal did not stop within 5 s; shutting the SDK down anyway")
                 }
                 platformSyncService.shutdown()
                 // Snapshot peerGroup into a local. onDestroy() may proceed without the check()

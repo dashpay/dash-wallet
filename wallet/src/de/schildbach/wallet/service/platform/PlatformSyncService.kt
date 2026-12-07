@@ -606,8 +606,11 @@ class PlatformSynchronizationService @Inject constructor(
                 // lifetime under the starter's monitor, and the waiter re-checks
                 // it after the heal: a kick of an ended lifetime can neither arm a
                 // waiter that outlives its service nor replace or cancel the
-                // waiter the current lifetime armed.
-                val stillCurrent = { serviceLifetime.get() == lifetime }
+                // waiter the current lifetime armed. A kick cancelled by stopSdkEngines()
+                // counts as ended too: its arm after the stop, or its waiter after the
+                // heal, must not start L1 while a wallet-manager reload is under way.
+                val kick = coroutineContext.job
+                val stillCurrent = { serviceLifetime.get() == lifetime && !kick.isCancelled }
                 if (started) bindHealL1Starter.cancel(stillCurrent) else bindHealL1Starter.arm(stillCurrent)
             }
             // Phase 5d follow-up: the post-cutover UI data source (balance
