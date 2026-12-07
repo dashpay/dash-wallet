@@ -1430,10 +1430,11 @@ class ExternalSendServiceImpl internal constructor(
      * - Core → Platform: [coreToPlatformMaxDuffsOrNull] — the same eligible balance less the
      *   L1 fee reserve and the Platform-fee margin.
      * - Shielded → *: the READY balance minus the single-note pool fee; a Max send also
-     *   retries once with the exact deficit the note selection reports. Shielded → Core
-     *   withdraws the Max itself (the recipient receives it minus [withdrawalCoreFeeDuffs]),
-     *   so it is null unless it reaches DPP's [platformMinWithdrawalCredits] (the recipient
-     *   amount is then always positive).
+     *   retries once with the exact deficit the note selection reports. Shielded → Core is
+     *   what the RECIPIENT receives: that figure less [withdrawalCoreFeeDuffs], which the send
+     *   withdraws on top (as for a typed amount). Null unless the gross (Max + Core fee)
+     *   reaches DPP's [platformMinWithdrawalCredits], so the Max is at least
+     *   [PLATFORM_MIN_WITHDRAWAL_AMOUNT_CREDITS] (1 000 duffs).
      * - Platform → Core: [platformToCoreMaxDuffsOrNull] — what the recipient receives from the
      *   largest withdrawal the send's input selection accepts (the first-sorting input keeps
      *   the SDK preflight's fee reserve; DPP carves the Core fee out of the withdrawal). The
@@ -1460,7 +1461,11 @@ class ExternalSendServiceImpl internal constructor(
                 } else {
                     val max = balance - Dash(ceilCreditsToDuffs(feeCredits))
                     if (destinationKind == SendBalance.CORE) {
+                        // What the recipient receives: the send withdraws it plus the Core fee.
+                        // Offered only when that gross reaches DPP's minimum withdrawal, i.e. the
+                        // recipient amount reaches PLATFORM_MIN_WITHDRAWAL_AMOUNT_CREDITS.
                         max.takeIf { it.duffs >= ceilCreditsToDuffs(platformMinWithdrawalCredits()) }
+                            ?.let { it - Dash(withdrawalCoreFeeDuffs()) }
                     } else {
                         max.takeIf { it.isPositive }
                     }
@@ -2285,9 +2290,11 @@ class ExternalSendServiceImpl internal constructor(
             }
         }
         // To Core the asset unlock's Core fee comes out of the withdrawn amount: withdraw it on
-        // top so the recipient receives exactly the confirmed amount. A Max withdraws the Max
-        // itself (the confirm sheet shows the recipient receiving it minus the Core fee).
-        val value = if (destination is SendDestination.Core && !isMax) {
+        // top so the recipient receives exactly the confirmed amount, a Max included (its
+        // [maxSendable] is already what the recipient receives: the READY balance less the pool
+        // fee and the Core fee).
+        val toCore = destination is SendDestination.Core
+        val value = if (toCore) {
             try {
                 Dash(Math.addExact(amount.duffs, withdrawalCoreFeeDuffs()))
             } catch (e: ArithmeticException) {
@@ -2301,6 +2308,13 @@ class ExternalSendServiceImpl internal constructor(
         if (isMax && first is SdkWriteResult.NotBroadcast) {
             val adjustment = shieldedMaxFeeAdjustment(value, first)
             if (adjustment != null) {
+                // The retry shrinks the withdrawal by the pool-fee deficit: never below DPP's
+                // minimum withdrawal (the gross, Core fee included), which DPP would refuse only
+                // after the proof. The first attempt's NotBroadcast stands instead.
+                if (toCore && adjustment.adjustedAmount.duffs * CREDITS_PER_DUFF < platformMinWithdrawalCredits()) {
+                    log.info("external send {}: max retry would fall below the withdrawal minimum; not retried", pair)
+                    return mapWrite(pair, first)
+                }
                 log.info("external send {}: max spend short by the pool fee; retrying once", pair)
                 result = attempt(adjustment.adjustedAmount)
             }

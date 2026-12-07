@@ -32,7 +32,6 @@ import de.schildbach.wallet.service.platform.sdk.IdentityResolution
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
-import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
@@ -95,16 +94,6 @@ sealed class ExternalSendStatus {
     data class Done(val result: ExternalSendResult, val afterRestart: Boolean = false) : ExternalSendStatus()
 }
 
-/**
- * Whether a send from [source] to a Core address withdraws [amount][ExternalSendRequest.amount]
- * itself, with DPP taking the asset unlock's Core fee ([withdrawalCoreFeeDuffs]) out of it:
- * a Shielded → Core Max. Every other withdrawal to Core withdraws the fee on top of the amount
- * (`ExternalSendServiceImpl.sendFromShielded`). Shared by the External Send and Internal
- * Transfer confirm sheets.
- */
-internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isMax: Boolean): Boolean =
-    isMax && toCore && source == SendBalance.SHIELDED
-
 /** A Core → Core pair. */
 internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
     source == SendBalance.CORE && destinationKind == SendBalance.CORE
@@ -117,22 +106,6 @@ internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Bo
  */
 internal fun coreToCoreMaxCanExist(balance: Dash): Boolean =
     balance.duffs >= sendAllFeeReserveDuffs(1) + CORE_PAYMENT_DUST_LIMIT_DUFFS
-
-/** What the recipient of a [withdrawalCoreFeeIncluded] withdrawal of [amount] receives. */
-internal fun amountAfterWithdrawalCoreFee(amount: Dash): Dash = amount - Dash(withdrawalCoreFeeDuffs())
-
-/**
- * What an amount from [source] may not exceed, given [maxSendable]. A Shielded → Core
- * [maxSendable] is the GROSS withdrawal a Max makes ([withdrawalCoreFeeIncluded]); a typed amount
- * has the Core fee withdrawn on top of it, so it is bounded by that Max minus the Core fee.
- * Every other pair's bound is [maxSendable] itself. Null when [maxSendable] is.
- */
-internal fun maxAmountBound(source: SendBalance, toCore: Boolean, isMax: Boolean, maxSendable: Dash?): Dash? =
-    if (maxSendable != null && toCore && source == SendBalance.SHIELDED && !isMax) {
-        amountAfterWithdrawalCoreFee(maxSendable)
-    } else {
-        maxSendable
-    }
 
 /**
  * The confirm sheet: [request] is exactly what Confirm sends. [fee] null with [feeLoading] false
@@ -153,24 +126,14 @@ data class ExternalSendConfirm(
         get() = request.isMax && request.source == SendBalance.CORE && request.destination is SendDestination.Core
 
     /**
-     * A Shielded → Core Max withdraws [ExternalSendRequest.amount] itself, and DPP takes the asset
-     * unlock's Core fee ([withdrawalCoreFeeDuffs]) out of it: the recipient receives the amount
-     * minus that fee. Every other withdrawal to Core withdraws the fee on top of the amount.
-     */
-    val coreFeeIncluded: Boolean
-        get() = withdrawalCoreFeeIncluded(request.source, request.destination is SendDestination.Core, request.isMax)
-
-    /**
      * What the recipient receives: the amount; for a Core → Core Max the amount minus the fee
-     * (null while the fee is loading or unknown: the gross amount would overstate it); for a
-     * Shielded → Core Max the amount minus the Core fee.
+     * (null while the fee is loading or unknown: the gross amount would overstate it). Every
+     * withdrawal to Core, a Shielded → Core Max included, withdraws the asset unlock's Core fee
+     * on top of the amount (`ExternalSendServiceImpl.sendFromShielded`), so its recipient
+     * receives the amount and the fee carries the Core fee.
      */
     val recipientAmount: Dash?
-        get() = when {
-            feeIncluded -> fee?.let { request.amount - it.fee }
-            coreFeeIncluded -> amountAfterWithdrawalCoreFee(request.amount)
-            else -> request.amount
-        }
+        get() = if (feeIncluded) fee?.let { request.amount - it.fee } else request.amount
 
     /**
      * What leaves the balance: what the recipient receives plus the fee (null while the fee is
@@ -302,8 +265,7 @@ data class ExternalSendUIState(
             if (source == SendBalance.CORE && destination is SendDestination.Core && !isMax) {
                 return coreToCoreAmountCeilingDuffs(balance?.duffs)?.let(::Dash)
             }
-            val bound = maxAmountBound(source, destination is SendDestination.Core, isMax, maxSendable)
-            return if (maxIsTheBound) bound else bound ?: balance
+            return if (maxIsTheBound) maxSendable else maxSendable ?: balance
         }
 
     private val maxIsTheBound: Boolean

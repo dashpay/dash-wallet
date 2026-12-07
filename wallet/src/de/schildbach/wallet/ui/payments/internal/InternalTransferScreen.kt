@@ -153,7 +153,7 @@ fun InternalTransferScreen(uiState: InternalTransferUIState, actions: InternalTr
 private fun ConfirmSheet(uiState: InternalTransferUIState, confirm: InternalTransferConfirm, actions: InternalTransferActions) {
     val request = confirm.request
     SendConfirmSheet(
-        // What the To balance receives (a Shielded → Core Max: the amount minus the Core fee).
+        // What the To balance receives: the amount (a withdrawal to Core pays its Core fee on top).
         amount = confirm.recipientAmount,
         rate = uiState.rate,
         fiatCode = uiState.fiatCode,

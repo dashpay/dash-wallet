@@ -574,16 +574,25 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
-    fun shieldedToCoreMax_withdrawsTheMaxItself_andIsAvailableOnlyAboveTheWithdrawalMinimum() = runBlocking {
+    fun shieldedToCoreMax_isWhatTheRecipientReceives_withdrawsItPlusTheCoreFee_andNeedsTheMinimum() = runBlocking {
+        // D-60S4-01: a Max withdraws the Core fee on top, as a typed amount does.
         val source = source()
         assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.SHIELDED, core, amount, isMax = true))
-        assertEquals(listOf(amount), source.shieldedAmounts)
+        assertEquals(listOf(Dash(amount.duffs + withdrawalCoreFeeDuffs())), source.shieldedAmounts)
 
-        // Pool fee 2 001 duffs: 30 361 − 2 001 = 28 360 duffs, exactly DPP's gross minimum
-        // (1 000 duffs + the 27 360-duff Core fee at 144 duffs/byte).
+        // Pool fee 2 001 duffs: 30 361 − 2 001 = 28 360 duffs gross, exactly DPP's minimum
+        // (1 000 duffs + the 27 360-duff Core fee at 144 duffs/byte): the Max is the 1 000 the
+        // recipient receives.
         assertEquals(28_360L, platformMinWithdrawalCredits() / 1_000L)
         source.shieldedBalance = Dash(30_361L)
-        assertEquals(Dash(28_360L), service(source).maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
+        val max = requireNotNull(service(source).maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
+        assertEquals(Dash(1_000L), max)
+        // Max + the Core fee + the pool fee is the whole balance.
+        assertEquals(Dash(30_361L), max + Dash(withdrawalCoreFeeDuffs()) + Dash(2_001L))
+        val atMin = source()
+        assertEquals(ExternalSendResult.Sent(null), service(atMin).send(SendBalance.SHIELDED, core, max, isMax = true))
+        assertEquals(listOf(Dash(28_360L)), atMin.shieldedAmounts)
+        // One duff less: no Max.
         source.shieldedBalance = Dash(30_360L)
         assertNull(service(source).maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
         // Other destinations keep the plain positive bound.
@@ -1320,8 +1329,49 @@ class ExternalSendServiceImplTest {
                 }
             }
         }
-        assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.SHIELDED, core, amount, isMax = true))
+        assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.SHIELDED, shielded, amount, isMax = true))
         assertEquals(listOf(amount, Dash(99_500L)), source.shieldedAmounts)
+    }
+
+    @Test
+    fun shieldedToCoreMax_shortByTheFee_retriesWithTheWithdrawalLessTheDeficit() = runBlocking {
+        // The first attempt withdraws Max + the Core fee (127 360 duffs); the retry shrinks
+        // that withdrawal by the 500-duff deficit, the Core fee still inside it.
+        val withdrawn = amount.duffs + withdrawalCoreFeeDuffs()
+        assertEquals(127_360L, withdrawn)
+        val source = source().apply {
+            shieldedResult = { value ->
+                if (value == Dash(withdrawn)) {
+                    SdkWriteResult.NotBroadcast(
+                        "pre-broadcast",
+                        RuntimeException("Insufficient shielded balance: available 127360000, required 127860000")
+                    )
+                } else {
+                    SdkWriteResult.Broadcast(Unit)
+                }
+            }
+        }
+        assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.SHIELDED, core, amount, isMax = true))
+        assertEquals(listOf(Dash(withdrawn), Dash(126_860L)), source.shieldedAmounts)
+    }
+
+    @Test
+    fun shieldedToCoreMax_retryBelowTheWithdrawalMinimum_isRefused_notSent() = runBlocking {
+        // The Max at the threshold (1 000 duffs) withdraws exactly DPP's 28 360-duff minimum;
+        // a 500-duff deficit would take the retry below it, so it is not attempted.
+        val source = source().apply {
+            shieldedResult = {
+                SdkWriteResult.NotBroadcast(
+                    "pre-broadcast",
+                    RuntimeException("Insufficient shielded balance: available 28360000, required 28860000")
+                )
+            }
+        }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS),
+            service(source).send(SendBalance.SHIELDED, core, Dash(1_000L), isMax = true)
+        )
+        assertEquals(listOf(Dash(28_360L)), source.shieldedAmounts)
     }
 
     @Test
@@ -1503,8 +1553,10 @@ class ExternalSendServiceImplTest {
         // Credits floor to duffs.
         assertEquals(Dash(1_500L), service.observeBalance(SendBalance.PLATFORM).first())
         assertEquals(Dash(2_000_000L), service.observeBalance(SendBalance.IDENTITY).first())
-        // Shielded max: balance − ceil(2_000_500 credits) = 1_000_000 − 2_001 duffs.
-        assertEquals(Dash(997_999L), service.maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
+        // Shielded max: balance − ceil(2_000_500 credits) = 1_000_000 − 2_001 duffs; to Core
+        // what the recipient receives, also less the 27 360-duff Core fee.
+        assertEquals(Dash(997_999L), service.maxSendable(SendBalance.SHIELDED, balanceKindOf(shielded)))
+        assertEquals(Dash(970_639L), service.maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
         assertNull(service.maxSendable(SendBalance.PLATFORM, balanceKindOf(platform)))
     }
 

@@ -33,11 +33,7 @@ import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
 import de.schildbach.wallet.service.platform.sdk.internalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
-import de.schildbach.wallet.ui.payments.send.ExternalSendConfirm
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
-import de.schildbach.wallet.ui.payments.send.amountAfterWithdrawalCoreFee
-import de.schildbach.wallet.ui.payments.send.maxAmountBound
-import de.schildbach.wallet.ui.payments.send.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -78,20 +74,15 @@ data class InternalTransferConfirm(
     val feeLoading: Boolean = true
 ) {
     /**
-     * A Shielded → Core Max withdraws [InternalTransferRequest.amount] itself and DPP takes the
-     * asset unlock's Core fee out of it (as the External Send's [ExternalSendConfirm.coreFeeIncluded]):
-     * the own Core balance receives the amount minus that fee.
+     * What the To balance receives: the amount. A withdrawal to Core, a Shielded → Core Max
+     * included, withdraws the asset unlock's Core fee on top of it.
      */
-    val coreFeeIncluded: Boolean
-        get() = withdrawalCoreFeeIncluded(request.from, request.to == SendBalance.CORE, request.isMax)
-
-    /** What the To balance receives: the amount, or for [coreFeeIncluded] the amount minus the Core fee. */
     val recipientAmount: Dash
-        get() = if (coreFeeIncluded) amountAfterWithdrawalCoreFee(request.amount) else request.amount
+        get() = request.amount
 
     /**
-     * What leaves the From balance: what the To balance receives plus the fee (for Shielded → Core
-     * the estimate includes the Core fee), null while the fee is unknown.
+     * What leaves the From balance: the amount plus the fee (for a withdrawal to Core the estimate
+     * includes the Core fee), null while the fee is unknown.
      */
     val total: Dash? get() = fee?.let { recipientAmount + it.fee }
 }
@@ -190,18 +181,11 @@ data class InternalTransferUIState(
     /**
      * What the amount may not exceed: Max (balance minus fee) when known, else the balance; for a
      * pair whose Max is its bound ([maxBoundsAmount]) Max only (null blocks): the balance would
-     * overstate what the send accepts.
+     * overstate what the send accepts. The same for a Max and a typed amount: a Shielded → Core Max
+     * is what the recipient receives, the Core fee withdrawn on top as for a typed amount.
      */
-    val limit: Dash? get() = limitFor(isMax)
-
-    /**
-     * [limit] for an amount that is ([isMax]) or is not a Max: a typed Shielded → Core amount has
-     * the Core fee withdrawn on top, so its bound is Max minus that fee ([maxAmountBound]).
-     */
-    fun limitFor(isMax: Boolean): Dash? {
-        val bound = maxAmountBound(from, to == SendBalance.CORE, isMax, maxSendable)
-        return if (maxBoundsAmount(from, to)) bound else bound ?: balance
-    }
+    val limit: Dash?
+        get() = if (maxBoundsAmount(from, to)) maxSendable else maxSendable ?: balance
 
     /** AC7: the amount is above Max; shown as "Insufficient balance" and blocks Continue. */
     val insufficientBalance: Boolean get() = limit?.let { amount.isGreaterThan(it) } == true
@@ -626,8 +610,8 @@ class InternalTransferViewModel @Inject constructor(
     private fun stillValid(request: InternalTransferRequest): Boolean {
         val state = _uiState.value
         if (!state.formEditable) return false
-        // The bound of the CAPTURED request (Max or typed), not of the live form.
-        val limit = state.limitFor(request.isMax)
+        // A Max and a typed amount share one bound: every withdrawal to Core withdraws the Core fee on top.
+        val limit = state.limit
         val valid = state.from == request.from &&
             state.to == request.to &&
             state.support == InternalTransferSupport.SUPPORTED &&

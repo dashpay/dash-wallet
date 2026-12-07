@@ -152,9 +152,9 @@ interface ExternalSendService {
 
     /**
      * The Max amount, or null when unknown: for Core → Core the whole spendable balance,
-     * GROSS of the fee (the recipient receives it minus the [estimateFee] reserve); for Shielded → Core the
-     * amount withdrawn (the recipient receives it minus the asset unlock's Core fee); for every
-     * other pair the amount the recipient receives (balance minus the fee paid on top).
+     * GROSS of the fee (the recipient receives it minus the [estimateFee] reserve); for every
+     * other pair the amount the recipient receives (balance minus the fee paid on top; for
+     * Shielded → Core that fee includes the asset unlock's Core fee).
      * [destinationKind] is [balanceKindOf] of the destination. For the pairs where
      * [maxBoundsAmount] holds it is also the largest amount the send accepts.
      */
@@ -188,8 +188,8 @@ interface ExternalSendService {
      *
      * Platform / Identity / Shielded → Core: DPP takes the Core fee of the asset unlock out of
      * the withdrawn amount, so [amount] plus that fee is withdrawn and the recipient receives
-     * exactly [amount] (a Shielded → Core [isMax] send withdraws [amount] itself, and the
-     * recipient receives it minus the Core fee). Platform → Core is a partial withdrawal from
+     * exactly [amount], an [isMax] send included (a Shielded → Core Max retry may shrink the
+     * withdrawal by the pool-fee deficit, never below DPP's minimum withdrawal). Platform → Core is a partial withdrawal from
      * the wallet's Platform addresses (the inputs are selected here, never above an address's
      * balance), the Platform fee out of what the fee-paying address keeps. Outside the
      * withdrawal bounds a Platform / Identity → Core send is refused before anything is signed.

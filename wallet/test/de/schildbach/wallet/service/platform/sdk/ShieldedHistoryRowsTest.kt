@@ -1030,6 +1030,22 @@ class ShieldedHistoryRowsTest {
     }
 
     @Test
+    fun aShieldedToCoreMax_recordsMaxPlusTheCoreFee_andItsReceiptOfTheMaxMatches() {
+        // D-60S4-01: a Max withdraws Max + the Core fee, like a typed amount; the recorded gross
+        // is that sum and the recipient's receipt is the Max itself.
+        val max = 970_639L
+        val grossCredits = (max + withdrawalCoreFeeDuffs()) * 1_000L
+        assertTrue(max in expectedWithdrawalPayoutsDuffs(grossCredits))
+        assertEquals(
+            setOf("max"),
+            withdrawalsPaidOnCore(
+                listOf(AwaitingCoreReceipt("max", activityMs, expectedWithdrawalPayoutsDuffs(grossCredits))),
+                listOf(CoreReceiptCandidate(max, activityMs + 60_000L))
+            )
+        )
+    }
+
+    @Test
     fun onePayout_settlesAtMostOneWithdrawal_theOneItsAmountNames() {
         val first = AwaitingCoreReceipt("a", activityMs, setOf(50_000L))
         val second = AwaitingCoreReceipt("b", activityMs + 60_000L, setOf(70_000L))

@@ -73,9 +73,8 @@ internal object WithdrawalCoreFeeRate {
  * duffs/byte). From protocol version 14 DPP carves it OUT of the withdrawn amount (rs-dpp
  * `core_fee_in_credits`) for Platform-address, identity and shielded withdrawals alike, so
  * [ExternalSendService.send] withdraws the confirmed amount PLUS this fee and the recipient
- * receives exactly the confirmed amount (a Shielded → Core Max withdraws the amount itself, and
- * the recipient receives it minus this fee). Throws [IllegalStateException] when the rate is
- * unreadable.
+ * receives exactly the confirmed amount, a Max included (a Shielded → Core Max is already net of
+ * this fee). Throws [IllegalStateException] when the rate is unreadable.
  */
 internal fun withdrawalCoreFeeDuffs(): Long = ASSET_UNLOCK_TX_SIZE_BYTES * WithdrawalCoreFeeRate.duffsPerByte()
 
