@@ -803,17 +803,28 @@ class ExternalSendViewModelTest {
 
     @Test
     fun anUnknownFee_hasNoTotal() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
         service.balances.getValue(SendBalance.PLATFORM).value = twoDash
         service.fee = null
         val viewModel = buildViewModel()
-        viewModel.goToAmount(platformAddress)
-        viewModel.onSourceSelected(SendBalance.PLATFORM)
+        viewModel.goToAmount(coreAddress)
         viewModel.type("1")
         viewModel.onAmountContinue()
         val confirm = requireNotNull(viewModel.uiState.value.confirm)
         assertNull(confirm.fee)
         assertFalse(confirm.feeLoading)
         assertNull(confirm.total)
+
+        // Platform → Platform too: its fee is paid on top, so no Total without it.
+        val platform = buildViewModel()
+        platform.goToAmount(platformAddress)
+        platform.onSourceSelected(SendBalance.PLATFORM)
+        platform.type("1")
+        platform.onAmountContinue()
+        val platformConfirm = requireNotNull(platform.uiState.value.confirm)
+        assertNull(platformConfirm.fee)
+        assertFalse(platformConfirm.feeLoading)
+        assertNull(platformConfirm.total)
     }
 
     @Test
@@ -1243,7 +1254,7 @@ class ExternalSendViewModelTest {
         // What leaves the balance: the Max plus the pool fee (2 191 − 190).
         assertEquals(oneDash + Dash(2_001), shieldedMax.total)
 
-        // Platform / Identity → Core: the recipient gets the confirmed amount; the fee is unknown.
+        // Platform / Identity → Core: the recipient gets the confirmed amount.
         for (source in listOf(SendBalance.PLATFORM, SendBalance.IDENTITY)) {
             val confirm = ExternalSendConfirm(
                 ExternalSendRequest(source, toCore, oneDash, false, WALLET_A),
@@ -1252,8 +1263,57 @@ class ExternalSendViewModelTest {
             )
             assertFalse(confirm.coreFeeIncluded)
             assertEquals(oneDash, confirm.recipientAmount)
-            assertNull(confirm.total)
         }
+        // Platform / Identity → Core add the fee (unknown → no total).
+        assertNull(ExternalSendConfirm(ExternalSendRequest(SendBalance.PLATFORM, toCore, oneDash, false, WALLET_A), null, false).total)
+        assertNull(ExternalSendConfirm(ExternalSendRequest(SendBalance.IDENTITY, toCore, oneDash, false, WALLET_A), null, false).total)
+    }
+
+    @Test
+    fun confirm_platformAndIdentitySources_totalIsAmountPlusFee_approximate() {
+        val fee = FeeEstimate(Dash(100_000), exact = false)
+        fun confirm(source: SendBalance, destination: SendDestination, isMax: Boolean = false) =
+            ExternalSendConfirm(ExternalSendRequest(source, destination, oneDash, isMax, WALLET_A), fee, feeLoading = false)
+        val core = SendDestination.Core(coreAddress)
+        val platform = SendDestination.Platform(platformAddress)
+        val shielded = SendDestination.Shielded(shieldedAddress)
+        val identity = SendDestination.Identity(identityId)
+
+        // Every Platform / Identity pair's fee is paid by the source on top of the amount: the
+        // Total is amount + fee, and (fee not included, fee inexact) the sheet shows it with "~".
+        for ((source, destination) in listOf(
+            SendBalance.PLATFORM to core,
+            SendBalance.PLATFORM to platform,
+            SendBalance.PLATFORM to shielded,
+            SendBalance.PLATFORM to identity,
+            SendBalance.IDENTITY to core,
+            SendBalance.IDENTITY to platform,
+            SendBalance.IDENTITY to shielded,
+            SendBalance.IDENTITY to identity
+        )) {
+            for (isMax in listOf(false, true)) {
+                val pair = "$source → $destination (max=$isMax)"
+                val c = confirm(source, destination, isMax)
+                assertFalse(pair, c.feeIncluded)
+                assertFalse(pair, c.coreFeeIncluded)
+                assertFalse(pair, requireNotNull(c.fee).exact)
+                assertEquals(pair, oneDash, c.recipientAmount)
+                assertEquals(pair, oneDash + Dash(100_000), c.total)
+                assertTrue(pair, c.canConfirm)
+                // No Total while the fee is unknown.
+                assertNull(pair, c.copy(fee = null).total)
+            }
+        }
+        // Core and Shielded sources: unchanged, amount + fee.
+        for (source in listOf(SendBalance.CORE, SendBalance.SHIELDED)) {
+            for (destination in listOf(core, platform, shielded, identity)) {
+                assertEquals("$source → $destination", oneDash + Dash(100_000), confirm(source, destination).total)
+            }
+        }
+        // A Core → Core Max still takes the fee out of the amount.
+        val coreMax = confirm(SendBalance.CORE, core, isMax = true)
+        assertTrue(coreMax.feeIncluded)
+        assertEquals(oneDash, coreMax.total)
     }
 
     @Test

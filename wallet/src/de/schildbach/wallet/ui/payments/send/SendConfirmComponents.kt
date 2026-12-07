@@ -509,5 +509,6 @@ internal fun notSentMessageFor(reason: NotSentReason): Int = when (reason) {
     // The screen of that destination / pair turns it into BelowMinimum ([isTopUpMinimumRefusal]);
     // any other screen that collects it shows it as an ordinary Not sent.
     NotSentReason.BELOW_TOP_UP_MINIMUM -> R.string.external_send_not_sent_generic
+    NotSentReason.OWN_SHIELDED_ADDRESS -> R.string.external_send_not_sent_own_shielded_address
     NotSentReason.GENERIC -> R.string.external_send_not_sent_generic
 }

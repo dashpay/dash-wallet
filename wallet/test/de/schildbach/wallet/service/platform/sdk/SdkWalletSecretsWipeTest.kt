@@ -304,6 +304,43 @@ class SdkWalletSecretsWipeTest {
         }
     }
 
+    /**
+     * thepastaclaw on #1690: a display-cache clear that throws must keep the wipe marker,
+     * or the next wallet shows the previous wallet's (shielded) history rows.
+     */
+    @Test
+    fun `a throwing history display cache clear keeps the wipe marker`() {
+        var markedComplete = false
+        var walletSourcesChecked = false
+        try {
+            runBlocking {
+                WalletWipeSequence.finish(
+                    pending = { de.schildbach.wallet.util.WalletWipeState.Pending.PENDING },
+                    fundingBarrier = de.schildbach.wallet.payments.FundingSelectionLock(),
+                    detachWallet = { },
+                    destroy = {
+                        val displayCacheCleared = WalletApplicationExt.clearDisplayCache {
+                            throw IllegalStateException("clearAllWithMemberships failed")
+                        }
+                        assertFalse(displayCacheCleared)
+                        WalletApplicationExt.confirmWipeDestroyed(
+                            SdkSecretsWipeOutcome.DELETED_ALL,
+                            sdkWalletCleared = true,
+                            displayCacheCleared = displayCacheCleared
+                        ) { walletSourcesChecked = true }
+                    },
+                    markComplete = { markedComplete = true }
+                )
+            }
+            fail("an uncleared display cache must fail the wipe")
+        } catch (expected: IOException) {
+            assertTrue(expected.message!!.contains("display cache"))
+        }
+        assertFalse("the wipe marker must be retained", markedComplete)
+        assertTrue("the dashj sources are still checked first", walletSourcesChecked)
+        runBlocking { assertTrue(WalletApplicationExt.clearDisplayCache { }) }
+    }
+
     @Test
     fun `a surviving dashj source still fails the wipe when the SDK secrets were erased`() {
         try {
