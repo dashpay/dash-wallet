@@ -99,6 +99,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -571,6 +572,14 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     }
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
+
+    /**
+     * The removal sequences of unconfirmed transactions this service runs (the start's owed
+     * removals, the Remove button's ACTION_APPLY_TX_REMOVALS). Teardown cancels and waits for them
+     * before it shuts the SDK down, so none starts the engines after it.
+     */
+    private val txRemovalJob = SupervisorJob(serviceJob)
+    private val txRemovalScope = CoroutineScope(Dispatchers.IO + txRemovalJob)
     private val onCreateCompleted = CompletableDeferred<Unit>()
 
     internal fun refuseWalletInitialization() {
@@ -2888,7 +2897,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                 // service restarted, not the process) is applied as the Remove button does it.
                 // Under the removal lock, as is every engine start of this service
                 // (resumeSdkEngines): no start is issued while a removal reloads the manager.
-                serviceScope.launch {
+                txRemovalScope.launch {
                     applyTxRemovalsMutex.withLock {
                         if (unconfirmedTxRemovalService.hasUnapplied()) {
                             applyOwedTxRemovalsLocked()
@@ -3557,7 +3566,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                     }
                 } else if (BlockchainService.ACTION_APPLY_TX_REMOVALS == action) {
                     log.info("applying the recorded removals of unconfirmed transactions")
-                    applyUnconfirmedTxRemovals()
+                    txRemovalScope.launch { applyUnconfirmedTxRemovals() }
                 } else if (BlockchainService.ACTION_RESET_BLOCKCHAIN == action) {
                     log.info("will reset blockchain state on service shutdown")
                     resetBlockchainOnShutdown = true
@@ -3789,6 +3798,13 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                     wallet.removeCoinsReceivedEventListener(walletEventListener)
 
                     stopMonitoringOlderTransactions(wallet)
+                }
+                // A removal cancelled here stays owed, and the next start applies it.
+                txRemovalJob.children.toList().let { removals ->
+                    removals.forEach { it.cancel() }
+                    if (withTimeoutOrNull(5_000) { removals.joinAll() } == null) {
+                        log.warn("a transaction removal did not stop within 5 s; shutting the SDK down anyway")
+                    }
                 }
                 platformSyncService.shutdown()
                 // Snapshot peerGroup into a local. onDestroy() may proceed without the check()

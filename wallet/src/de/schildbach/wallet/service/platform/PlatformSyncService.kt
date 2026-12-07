@@ -895,7 +895,15 @@ class PlatformSynchronizationService @Inject constructor(
     }
 
     override suspend fun stopSdkEngines() {
-        startupKickJob?.cancel()
+        // Cancelled and waited for (bounded): a kick past its last suspension still arms the
+        // bind-heal waiter after its start declined, and that waiter, armed after the cancel
+        // below, would start L1 later (in the middle of a wallet-manager reload, say).
+        startupKickJob?.let { kick ->
+            kick.cancel()
+            if (withTimeoutOrNull(STOP_SYNC_JOIN_TIMEOUT) { kick.join() } == null) {
+                log.warn("the SDK engine start kick did not finish within {}", STOP_SYNC_JOIN_TIMEOUT)
+            }
+        }
         bindHealL1Starter.cancel()
         runCatching { l1ShadowSyncService.stop() }
             .onFailure { log.warn("failed to stop the L1 shadow sync on shutdown", it) }
