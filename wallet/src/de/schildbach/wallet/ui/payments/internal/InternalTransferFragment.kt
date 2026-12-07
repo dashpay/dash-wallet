@@ -40,11 +40,10 @@ import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.ui.LockScreenActivity
-import de.schildbach.wallet.ui.payments.biometricLimitOrNull
+import de.schildbach.wallet.ui.payments.ADVANCED_PAYMENT_PIN_ONLY
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.launch
-import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.services.AuthenticationManager
 import org.dash.wallet.common.ui.LockScreenAware
 import org.dash.wallet.common.ui.components.DashWalletTheme
@@ -77,9 +76,6 @@ class InternalTransferFragment : Fragment(), LockScreenAware {
 
     @Inject
     lateinit var authManager: AuthenticationManager
-
-    @Inject
-    lateinit var configuration: Configuration
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View =
         ComposeView(requireContext()).apply {
@@ -180,15 +176,15 @@ class InternalTransferFragment : Fragment(), LockScreenAware {
 
     /**
      * Capture what the confirm sheet shows BEFORE authenticating, then transfer exactly that.
-     * A failed or cancelled authentication transfers nothing. Biometrics are accepted only below
-     * the biometric limit, as in Basic Send ([InternalTransferViewModel.pinRequiredFor]).
+     * A failed or cancelled authentication transfers nothing.
+     * Always the PIN ([ADVANCED_PAYMENT_PIN_ONLY]): an Advanced payment has no enforceable upper
+     * bound on the debit, so unlike Basic Send it never accepts biometrics below the limit.
      */
     private fun authenticateAndTransfer() {
         val request = viewModel.confirmedRequest() ?: return
-        val pinOnly = viewModel.pinRequiredFor(request, biometricLimitOrNull { configuration.biometricLimit })
         viewLifecycleOwner.lifecycleScope.launch {
             val activity = activity ?: return@launch
-            if (authManager.authenticate(activity, pinOnly) == null) return@launch
+            if (authManager.authenticate(activity, pinOnly = ADVANCED_PAYMENT_PIN_ONLY) == null) return@launch
             viewModel.submit(request)
         }
     }

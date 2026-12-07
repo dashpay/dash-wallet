@@ -34,9 +34,7 @@ import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
-import de.schildbach.wallet.ui.payments.biometricLimitOrNull
-import de.schildbach.wallet.ui.payments.spendRequiresPin
-import de.schildbach.wallet.ui.payments.totalIsUpperBound
+import de.schildbach.wallet.ui.payments.ADVANCED_PAYMENT_PIN_ONLY
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.shielded.toKeypadString
 import de.schildbach.wallet_test.R
@@ -613,6 +611,12 @@ class ExternalSendViewModelTest {
 
     // ── confirm and send ─────────────────────────────────────────────────────
 
+    /** Advanced payments have no enforceable upper bound on the debit: always the PIN. */
+    @Test
+    fun advancedPayments_alwaysRequireThePin() {
+        assertTrue(ADVANCED_PAYMENT_PIN_ONLY)
+    }
+
     @Test
     fun confirm_carriesTheExactRequest_andTheFee() {
         service.balances.getValue(SendBalance.CORE).value = twoDash
@@ -1060,6 +1064,73 @@ class ExternalSendViewModelTest {
         assertEquals(listOf(oneDash, lowered), service.sends.map { it.amount })
     }
 
+    /** Sends a Shielded → Platform Max that comes back lowered; returns the lowered amount. */
+    private fun sendShieldedMaxThatComesBackLowered(viewModel: ExternalSendViewModel): Dash {
+        val lowered = oneDash - Dash(500L)
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = oneDash
+        service.fee = FeeEstimate(Dash(2_001L), exact = false)
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, lowered)
+        viewModel.goToAmount(platformAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        viewModel.onMaxClick()
+        viewModel.onAmountContinue()
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+        return lowered
+    }
+
+    @Test
+    fun shieldedMax_feeChanged_onAFreshFormForAnotherDestination_isAnOrdinaryNotSent() {
+        sendShieldedMaxThatComesBackLowered(buildViewModel())
+        // The screen is reopened (a fresh ViewModel, same app-scoped executor) on another pair.
+        val other = buildViewModel()
+        other.goToAmount(shieldedAddress)
+        other.onSourceSelected(SendBalance.SHIELDED)
+        assertTrue(other.uiState.value.status is ExternalSendStatus.Done)
+        other.onResultAcknowledged()
+        assertEquals(ExternalSendStatus.Idle, other.uiState.value.status)
+        assertNull(other.uiState.value.confirm)
+        assertNull(other.uiState.value.maxAmount)
+        // No lowered amount is installed on this form.
+        assertEquals(Dash.ZERO, other.uiState.value.amount)
+        assertEquals(1, service.sends.size)
+    }
+
+    @Test
+    fun shieldedMax_feeChanged_afterTheWalletChanged_isAnOrdinaryNotSent() {
+        val viewModel = buildViewModel()
+        sendShieldedMaxThatComesBackLowered(viewModel)
+        service.walletId = "wallet-b"
+        viewModel.onResultAcknowledged()
+        assertEquals(ExternalSendStatus.Idle, viewModel.uiState.value.status)
+        assertNull(viewModel.uiState.value.confirm)
+        assertNull(viewModel.uiState.value.maxAmount)
+        // The form keeps its own (confirmed) amount, never the lowered one.
+        assertEquals(oneDash, viewModel.uiState.value.amount)
+        assertEquals(1, service.sends.size)
+    }
+
+    @Test
+    fun typedShieldedToCore_isBoundedByTheLiveCoreFeeRule() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = oneDash
+        fun limitAt(fee: Dash?): Dash? {
+            service.withdrawalFee = fee
+            val viewModel = buildViewModel()
+            viewModel.goToAmount(coreAddress)
+            viewModel.onSourceSelected(SendBalance.SHIELDED)
+            viewModel.type("0.5")
+            assertEquals(fee, viewModel.uiState.value.withdrawalCoreFee)
+            return viewModel.uiState.value.limit
+        }
+        // Protocol 13: nothing withdrawn on top, a typed amount equal to the Max fits.
+        assertEquals(oneDash, limitAt(Dash(0L)))
+        // Protocol 14: Max − 190 fits, Max − 189 does not.
+        assertEquals(oneDash - Dash(190L), limitAt(Dash(190L)))
+        // Unknown: the conservative v14 figure.
+        assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), limitAt(null))
+    }
+
     @Test
     fun mayHaveGoneThrough_isTerminal_withNoRetry() {
         service.sendResult = ExternalSendResult.MayHaveGoneThrough
@@ -1328,8 +1399,15 @@ class ExternalSendViewModelTest {
             balance = Dash.COIN * 2L,
             maxSendable = oneDash
         )
-        // The Core fee is withdrawn on top of a typed amount: the Max figure itself does not fit.
+        // The Core fee is withdrawn on top of a typed amount: the Max figure itself does not fit
+        // (the rule unknown here: the conservative v14 fee).
         assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), typed.limit)
+        // The live rule: 0 at protocol 13 (Max itself fits), 190 at 14 (Max − 189 does not).
+        assertEquals(oneDash, typed.copy(withdrawalCoreFee = Dash(0L)).limit)
+        assertFalse(typed.copy(withdrawalCoreFee = Dash(0L)).exceedsBalance)
+        assertEquals(oneDash - Dash(190L), typed.copy(withdrawalCoreFee = Dash(190L)).limit)
+        assertTrue(typed.copy(withdrawalCoreFee = Dash(190L), amountText = "0.99999811").exceedsBalance)
+        assertFalse(typed.copy(withdrawalCoreFee = Dash(190L), amountText = "0.9999981").exceedsBalance)
         assertTrue(typed.exceedsBalance)
         assertFalse(typed.canContinueAmount)
         // A Max withdraws it itself.
@@ -1519,88 +1597,6 @@ class ExternalSendViewModelTest {
         viewModel.onAmountContinue()
         assertNull(viewModel.confirmedRequest())
         assertTrue(service.sends.isEmpty())
-    }
-
-    @Test
-    fun pinRequired_belowTheLimitAllowsBiometrics_atOrAboveOrUnknownRequiresThePin() {
-        assertFalse(spendRequiresPin(Dash(49_999_999L), 0.5f))
-        assertTrue(spendRequiresPin(Dash(50_000_000L), 0.5f))
-        assertTrue(spendRequiresPin(Dash(50_000_001L), 0.5f))
-        // A zero limit always requires the PIN.
-        assertTrue(spendRequiresPin(Dash(1L), 0f))
-        // An unreadable or unparseable limit requires the PIN.
-        assertTrue(spendRequiresPin(Dash(1L), null))
-        assertTrue(spendRequiresPin(Dash(1L), Float.NaN))
-        assertTrue(spendRequiresPin(Dash(1L), Float.POSITIVE_INFINITY))
-        assertTrue(spendRequiresPin(Dash(1L), -1f))
-        assertTrue(spendRequiresPin(Dash(1L), Float.MAX_VALUE))
-        // An unknown total requires the PIN.
-        assertTrue(spendRequiresPin(null, 0.5f))
-        assertNull(biometricLimitOrNull { throw ClassCastException("not a float") })
-        assertEquals(0.5f, biometricLimitOrNull { 0.5f })
-    }
-
-    @Test
-    fun totalIsUpperBound_perPair_biometricsOnlyOnAnExactFeeOrACoreReserve() {
-        val estimate = FeeEstimate(Dash(1_000), exact = false)
-        val exact = FeeEstimate(Dash(1_000), exact = true)
-        // Core source: every destination's fee is a reserve the send never exceeds.
-        for (destination in SendBalance.entries) {
-            for (isMax in listOf(false, true)) {
-                assertTrue("CORE → $destination max=$isMax", totalIsUpperBound(SendBalance.CORE, destination, isMax, estimate))
-            }
-        }
-        // Shielded, Platform and Identity sources: a minimum or an approximation.
-        for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
-            for (destination in SendBalance.entries) {
-                for (isMax in listOf(false, true)) {
-                    val pair = "$source → $destination max=$isMax"
-                    assertFalse(pair, totalIsUpperBound(source, destination, isMax, estimate))
-                    // An exact fee would make the total exact.
-                    assertTrue(pair, totalIsUpperBound(source, destination, isMax, exact))
-                }
-            }
-        }
-        // An unknown fee: never, except a Core → Core Max, whose total is the amount itself.
-        assertFalse(totalIsUpperBound(SendBalance.CORE, SendBalance.SHIELDED, false, null))
-        assertFalse(totalIsUpperBound(SendBalance.CORE, SendBalance.CORE, false, null))
-        assertFalse(totalIsUpperBound(SendBalance.CORE, SendBalance.CORE, true, null))
-        assertTrue(totalIsUpperBound(SendBalance.CORE, SendBalance.CORE, true, estimate))
-    }
-
-    @Test
-    fun pinRequiredFor_aShieldedSource_oneDuffUnderTheLimit_requiresThePin() {
-        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
-        service.max[SendBalance.SHIELDED] = twoDash
-        service.fee = FeeEstimate(Dash(1_000), exact = false)
-        val viewModel = buildViewModel()
-        viewModel.goToAmount(shieldedAddress)
-        viewModel.onSourceSelected(SendBalance.SHIELDED)
-        viewModel.type("0.49998999")
-        viewModel.onAmountContinue()
-        val request = requireNotNull(viewModel.confirmedRequest())
-        assertEquals(Dash(49_999_999L), viewModel.uiState.value.confirm?.total)
-        // The single-note fee is a minimum: more notes cost more, so the total is no bound.
-        assertTrue(viewModel.pinRequiredFor(request, 0.5f))
-        assertTrue(viewModel.pinRequiredFor(request, 1f))
-    }
-
-    @Test
-    fun pinRequiredFor_usesTheConfirmedTotal_amountPlusFee() {
-        service.balances.getValue(SendBalance.CORE).value = twoDash
-        service.fee = FeeEstimate(Dash(1_000), exact = false)
-        val viewModel = buildViewModel()
-        viewModel.goToAmount(coreAddress)
-        viewModel.type("0.49999")
-        viewModel.onAmountContinue()
-        val request = requireNotNull(viewModel.confirmedRequest())
-        // 0.49999 + 0.00001 fee = 0.5 → at the limit: PIN.
-        assertEquals(Dash(50_000_000L), viewModel.uiState.value.confirm?.total)
-        assertTrue(viewModel.pinRequiredFor(request, 0.5f))
-        assertFalse(viewModel.pinRequiredFor(request, 0.6f))
-        assertTrue(viewModel.pinRequiredFor(request, null))
-        // A request no longer on the sheet: PIN.
-        assertTrue(viewModel.pinRequiredFor(request.copy(amount = oneDash), 1f))
     }
 
     @Test

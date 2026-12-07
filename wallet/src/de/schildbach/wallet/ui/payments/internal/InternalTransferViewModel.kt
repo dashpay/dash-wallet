@@ -37,13 +37,12 @@ import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.ui.payments.send.ExternalSendConfirm
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountAfterWithdrawalCoreFee
+import de.schildbach.wallet.ui.payments.send.boundUsesWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.confirmedWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.maxAmountBound
 import de.schildbach.wallet.ui.payments.send.retriesUnknownMax
 import de.schildbach.wallet.ui.payments.send.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.payments.send.withdrawsToCore
-import de.schildbach.wallet.ui.payments.spendRequiresPin
-import de.schildbach.wallet.ui.payments.totalIsUpperBound
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -127,6 +126,9 @@ data class InternalTransferConfirm(
  * @property maxSendable null = unknown: Max is unavailable and [balance] bounds the amount, except
  *   for a pair whose Max is its bound ([maxBoundsAmount]: Platform → Core / Identity), where
  *   unknown blocks Continue.
+ * @property withdrawalCoreFee for Shielded → Core, the live protocol version's Core fee
+ *   ([InternalTransferService.withdrawalCoreFee]), read with [maxSendable]; it bounds a typed
+ *   amount ([maxAmountBound]). Null = unknown or another pair.
  * @property sendingHidden the user closed the sending overlay of a shielded leg; the transfer
  *   continues and the form stays disabled until its outcome. Reset when the status changes.
  * @property pinnedAmount the exact amount while [amountText] is only its rendering (see the
@@ -152,6 +154,7 @@ data class InternalTransferUIState(
     val rate: Fiat? = null,
     val balance: Dash? = null,
     val maxSendable: Dash? = null,
+    val withdrawalCoreFee: Dash? = null,
     val picker: InternalTransferPicker? = null,
     val confirm: InternalTransferConfirm? = null,
     val status: ExternalSendStatus = ExternalSendStatus.Idle,
@@ -215,10 +218,11 @@ data class InternalTransferUIState(
 
     /**
      * [limit] for an amount that is ([isMax]) or is not a Max: a typed Shielded → Core amount has
-     * the Core fee withdrawn on top, so its bound is Max minus that fee ([maxAmountBound]).
+     * the Core fee withdrawn on top, so its bound is Max minus that fee ([maxAmountBound], the live
+     * rule [withdrawalCoreFee]; conservative while unknown).
      */
     fun limitFor(isMax: Boolean): Dash? {
-        val bound = maxAmountBound(from, to == SendBalance.CORE, isMax, maxSendable)
+        val bound = maxAmountBound(from, to == SendBalance.CORE, isMax, maxSendable, withdrawalCoreFee)
         return if (maxBoundsAmount(from, to)) bound else bound ?: balance
     }
 
@@ -493,6 +497,8 @@ class InternalTransferViewModel @Inject constructor(
         val from = _uiState.value.from
         val to = _uiState.value.to
         val generation = ++balanceGeneration
+        // The previous pair's Core fee rule never bounds this one: unknown (conservative) until read.
+        _uiState.update { it.copy(withdrawalCoreFee = null) }
         balanceJob = service.observeBalance(from)
             .onEach { balance ->
                 if (generation == balanceGeneration) {
@@ -506,6 +512,7 @@ class InternalTransferViewModel @Inject constructor(
                     return@transformLatest
                 }
                 var max = service.maxSendable(from, to)
+                readWithdrawalCoreFee(from, to, generation)
                 emit(max)
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and an
                 // unchanged balance never re-reads it (as in the External Send). So a failed
@@ -516,7 +523,10 @@ class InternalTransferViewModel @Inject constructor(
                 while (max == null && retry) {
                     delay(ExternalSendServiceImpl.BALANCE_POLL_MS)
                     max = service.maxSendable(from, to)
-                    if (max != null) emit(max)
+                    if (max != null) {
+                        readWithdrawalCoreFee(from, to, generation)
+                        emit(max)
+                    }
                 }
             }
             .onEach { max: Dash? ->
@@ -660,20 +670,6 @@ class InternalTransferViewModel @Inject constructor(
         return confirm.request.takeIf { stillValid(it) }
     }
 
-    /**
-     * Whether authorizing [request] needs the PIN rather than biometrics ([spendRequiresPin]
-     * against [biometricLimitDash], null = unreadable): what leaves the From balance is the
-     * confirm sheet's [InternalTransferConfirm.total] (what the To balance receives plus the
-     * fee), and only when it is an upper bound of what the transfer can spend
-     * ([totalIsUpperBound]: an exact fee or a Core-source reserve). Any other total, an unknown
-     * one, or a [request] no longer on the sheet needs the PIN.
-     */
-    fun pinRequiredFor(request: InternalTransferRequest, biometricLimitDash: Float?): Boolean {
-        val confirm = _uiState.value.confirm?.takeIf { it.request == request }
-        val total = confirm?.takeIf { totalIsUpperBound(request.from, request.to, request.isMax, it.fee) }?.total
-        return spendRequiresPin(total, biometricLimitDash)
-    }
-
     /** Authenticated: run [request], unless it is no longer the request on the confirm sheet. */
     fun submit(request: InternalTransferRequest): Boolean {
         val confirm = _uiState.value.confirm
@@ -720,9 +716,11 @@ class InternalTransferViewModel @Inject constructor(
      */
     fun onResultAcknowledged() {
         val status = _uiState.value.status as? ExternalSendStatus.Done ?: return
+        // Only for the transfer this form made: the executor is app-scoped, so a reopened page can
+        // be on another pair or wallet; then this is an ordinary Not sent.
         val loweredMax = (status.result as? ExternalSendResult.NotSent)
             ?.takeIf { it.reason == NotSentReason.MAX_FEE_CHANGED }?.adjustedAmount
-            ?.takeIf { (executor.state.value as? InternalTransferExecution.Finished)?.request?.isMax == true }
+            ?.takeIf { (executor.state.value as? InternalTransferExecution.Finished)?.request?.let(::isThisFormsMax) == true }
         if (loweredMax != null) {
             // The lower Max becomes the amount, still a Max, and a new confirm sheet opens for it
             // once the outcome is cleared ([reconfirmLoweredMax]). Set before the executor can
@@ -747,6 +745,29 @@ class InternalTransferViewModel @Inject constructor(
         }
         saveAmount()
         executor.acknowledge()
+    }
+
+    /**
+     * Whether the finished [request] is a Max this form made: the same From and To as the form
+     * now, the SDK wallet bound now, and a Max. Only then may its lowered Max
+     * ([NotSentReason.MAX_FEE_CHANGED]) be put back on this form.
+     */
+    private fun isThisFormsMax(request: InternalTransferRequest): Boolean {
+        val state = _uiState.value
+        return request.isMax &&
+            request.from == state.from &&
+            request.to == state.to &&
+            request.expectedWalletIdHex != null &&
+            request.expectedWalletIdHex == service.currentWalletIdOrNull()
+    }
+
+    /**
+     * For a pair whose typed bound uses it ([boundUsesWithdrawalCoreFee]), the live Core fee rule,
+     * read where the Max is read and published while [generation] is current; null otherwise.
+     */
+    private suspend fun readWithdrawalCoreFee(from: SendBalance, to: SendBalance, generation: Int) {
+        val fee = if (boundUsesWithdrawalCoreFee(from, to)) service.withdrawalCoreFee() else null
+        if (generation == balanceGeneration) _uiState.update { it.copy(withdrawalCoreFee = fee) }
     }
 
     /** Close on the sending overlay: the transfer continues on the app scope. */

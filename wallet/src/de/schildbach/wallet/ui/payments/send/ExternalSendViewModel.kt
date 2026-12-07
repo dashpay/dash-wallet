@@ -44,8 +44,6 @@ import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
-import de.schildbach.wallet.ui.payments.spendRequiresPin
-import de.schildbach.wallet.ui.payments.totalIsUpperBound
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -184,18 +182,28 @@ internal fun amountAfterWithdrawalCoreFee(amount: Dash, withdrawalCoreFee: Dash?
 /**
  * What an amount from [source] may not exceed, given [maxSendable]. A Shielded → Core
  * [maxSendable] is the GROSS withdrawal a Max makes ([withdrawalCoreFeeIncluded]); a typed amount
- * has the Core fee withdrawn on top of it, so it is bounded by that Max minus the Core fee. The
- * amount page has no protocol version, so this subtracts the LARGEST fee any version carves out
- * ([WITHDRAWAL_CORE_FEE_DUFFS], protocol 14): conservative by that fee at protocol 13, never more
- * than the send can withdraw. Every other pair's bound is [maxSendable] itself. Null when
- * [maxSendable] is.
+ * has the Core fee withdrawn on top of it, so it is bounded by that Max minus [withdrawalCoreFee],
+ * the live protocol version's Core fee ([ExternalSendService.withdrawalCoreFee]: 0 at 13, 190
+ * duffs at 14), read with the Max. While it is unknown the LARGEST fee any version carves out
+ * ([WITHDRAWAL_CORE_FEE_DUFFS]) is subtracted: conservative, and the send refuses an unknown
+ * version anyway. Every other pair's bound is [maxSendable] itself. Null when [maxSendable] is.
  */
-internal fun maxAmountBound(source: SendBalance, toCore: Boolean, isMax: Boolean, maxSendable: Dash?): Dash? =
+internal fun maxAmountBound(
+    source: SendBalance,
+    toCore: Boolean,
+    isMax: Boolean,
+    maxSendable: Dash?,
+    withdrawalCoreFee: Dash?
+): Dash? =
     if (maxSendable != null && toCore && source == SendBalance.SHIELDED && !isMax) {
-        maxSendable - Dash(WITHDRAWAL_CORE_FEE_DUFFS)
+        maxSendable - (withdrawalCoreFee ?: Dash(WITHDRAWAL_CORE_FEE_DUFFS))
     } else {
         maxSendable
     }
+
+/** Whether the typed bound of a [source] → [destinationKind] pair depends on the live Core fee rule ([maxAmountBound]). */
+internal fun boundUsesWithdrawalCoreFee(source: SendBalance, destinationKind: SendBalance): Boolean =
+    source == SendBalance.SHIELDED && destinationKind == SendBalance.CORE
 
 /**
  * The confirm sheet: [request] is exactly what Confirm sends. [fee] null with [feeLoading] false
@@ -275,6 +283,9 @@ data class ExternalSendConfirm(
  * @property identityResolution for an identity destination: null while checking.
  * @property sourceChosenByUser the user picked [source] in the sheet; until then the first
  *   supported source is chosen automatically as the inputs arrive.
+ * @property withdrawalCoreFee for Shielded → Core, the live protocol version's Core fee
+ *   ([ExternalSendService.withdrawalCoreFee]), read with [maxSendable]; it bounds a typed amount
+ *   ([maxAmountBound]). Null = unknown or another pair.
  * @property finished the user acknowledged a terminal outcome other than not-sent: the flow is
  *   over and the form, which still holds the sent amount, stays inert while the screen leaves
  *   (the executor returning to Idle must not re-enable it).
@@ -300,6 +311,7 @@ data class ExternalSendUIState(
     val identityResolution: IdentityResolution? = null,
     val balance: Dash? = null,
     val maxSendable: Dash? = null,
+    val withdrawalCoreFee: Dash? = null,
     val showSourceSheet: Boolean = false,
     val confirm: ExternalSendConfirm? = null,
     val status: ExternalSendStatus = ExternalSendStatus.Idle,
@@ -372,7 +384,7 @@ data class ExternalSendUIState(
             if (source == SendBalance.CORE && destination is SendDestination.Core && !isMax) {
                 return coreToCoreAmountCeilingDuffs(balance?.duffs)?.let(::Dash)
             }
-            val bound = maxAmountBound(source, destination is SendDestination.Core, isMax, maxSendable)
+            val bound = maxAmountBound(source, destination is SendDestination.Core, isMax, maxSendable, withdrawalCoreFee)
             return if (maxIsTheBound) bound else bound ?: balance
         }
 
@@ -804,6 +816,8 @@ class ExternalSendViewModel internal constructor(
         val destinationKind = balanceKindOf(state.destination ?: return)
         val source = state.source
         val generation = ++balanceGeneration
+        // The previous pair's Core fee rule never bounds this one: unknown (conservative) until read.
+        _uiState.update { it.copy(withdrawalCoreFee = null) }
         balanceJob = service.observeBalance(source)
             .onEach { balance ->
                 if (generation == balanceGeneration) _uiState.update { it.copy(balance = balance) }
@@ -814,6 +828,7 @@ class ExternalSendViewModel internal constructor(
                     return@transformLatest
                 }
                 var max = service.maxSendable(source, destinationKind)
+                readWithdrawalCoreFee(source, destinationKind, generation)
                 emit(balance to max)
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and the
                 // balance feed is distinct: an unchanged balance never re-reads it. So a failed
@@ -827,13 +842,26 @@ class ExternalSendViewModel internal constructor(
                 while (max == null && retry) {
                     delay(maxRetryDelayMs)
                     max = service.maxSendable(source, destinationKind)
-                    if (max != null) emit(balance to max)
+                    if (max != null) {
+                        readWithdrawalCoreFee(source, destinationKind, generation)
+                        emit(balance to max)
+                    }
                 }
             }
             .onEach { (balance, max) ->
                 if (generation == balanceGeneration) onMaxSendable(balance, max)
             }
             .launchIn(viewModelScope)
+    }
+
+    /**
+     * For a pair whose typed bound uses it ([boundUsesWithdrawalCoreFee]), the live Core fee rule,
+     * read where the Max is read and published while [generation] is current; null for every
+     * other pair (and while unknown).
+     */
+    private suspend fun readWithdrawalCoreFee(source: SendBalance, destinationKind: SendBalance, generation: Int) {
+        val fee = if (boundUsesWithdrawalCoreFee(source, destinationKind)) service.withdrawalCoreFee() else null
+        if (generation == balanceGeneration) _uiState.update { it.copy(withdrawalCoreFee = fee) }
     }
 
     /**
@@ -962,23 +990,6 @@ class ExternalSendViewModel internal constructor(
     }
 
     /**
-     * Whether authorizing [request] needs the PIN rather than biometrics ([spendRequiresPin]
-     * against [biometricLimitDash], null = unreadable): what leaves the wallet is the confirm
-     * sheet's [ExternalSendConfirm.total] (recipient amount plus fee; for a Core → Core Max the
-     * amount, which includes the fee), and only when it is an upper bound of what the send can
-     * spend ([totalIsUpperBound]: an exact fee or a Core-source reserve). Any other total (a
-     * Shielded, Platform or Identity source's minimum or approximate fee), an unknown one, or a
-     * [request] no longer on the sheet needs the PIN.
-     */
-    fun pinRequiredFor(request: ExternalSendRequest, biometricLimitDash: Float?): Boolean {
-        val confirm = _uiState.value.confirm?.takeIf { it.request == request }
-        val total = confirm?.takeIf {
-            totalIsUpperBound(request.source, balanceKindOf(request.destination), request.isMax, it.fee)
-        }?.total
-        return spendRequiresPin(total, biometricLimitDash)
-    }
-
-    /**
      * Authenticated: send [request]. Refused unless it is still the request on the confirm
      * sheet (the sheet was dismissed or replaced while authenticating), and while the source
      * balance is unknown — e.g. a shielded spend began reconciling during authentication
@@ -1013,9 +1024,11 @@ class ExternalSendViewModel internal constructor(
     fun onResultAcknowledged() {
         val status = _uiState.value.status as? ExternalSendStatus.Done ?: return
         val result = status.result
+        // Only for the send this form made: the executor is app-scoped, so a reopened screen can
+        // be on another source, destination or wallet; then this is an ordinary Not sent.
         val loweredMax = (result as? ExternalSendResult.NotSent)
             ?.takeIf { it.reason == NotSentReason.MAX_FEE_CHANGED }?.adjustedAmount
-            ?.takeIf { (executor.state.value as? ExternalSendExecution.Finished)?.request?.isMax == true }
+            ?.takeIf { (executor.state.value as? ExternalSendExecution.Finished)?.request?.let(::isThisFormsMax) == true }
         if (loweredMax != null) {
             // The lower Max becomes the amount, still a Max, and a new confirm sheet opens for it
             // once the outcome is cleared ([reconfirmLoweredMax]); the user confirms and
@@ -1049,6 +1062,20 @@ class ExternalSendViewModel internal constructor(
             _uiState.update { it.copy(finished = true, showSourceSheet = false, confirm = null) }
             executor.acknowledge()
         }
+    }
+
+    /**
+     * Whether the finished [request] is a Max this form made: the same source and destination as
+     * the form now, the SDK wallet bound now, and a Max. Only then may its lowered Max
+     * ([NotSentReason.MAX_FEE_CHANGED]) be put back on this form.
+     */
+    private fun isThisFormsMax(request: ExternalSendRequest): Boolean {
+        val state = _uiState.value
+        return request.isMax &&
+            request.source == state.source &&
+            request.destination == state.destination &&
+            request.expectedWalletIdHex != null &&
+            request.expectedWalletIdHex == service.currentWalletIdOrNull()
     }
 
     /**
