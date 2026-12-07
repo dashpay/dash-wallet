@@ -36,8 +36,12 @@ import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.ui.payments.send.ExternalSendConfirm
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountAfterWithdrawalCoreFee
+import de.schildbach.wallet.ui.payments.send.confirmedWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.maxAmountBound
+import de.schildbach.wallet.ui.payments.send.recipientAmountApproximate
 import de.schildbach.wallet.ui.payments.send.withdrawalCoreFeeIncluded
+import de.schildbach.wallet.ui.payments.send.withdrawsToCore
+import de.schildbach.wallet.ui.payments.spendRequiresPin
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -85,15 +89,32 @@ data class InternalTransferConfirm(
     val coreFeeIncluded: Boolean
         get() = withdrawalCoreFeeIncluded(request.from, request.to == SendBalance.CORE, request.isMax)
 
-    /** What the To balance receives: the amount, or for [coreFeeIncluded] the amount minus the Core fee. */
-    val recipientAmount: Dash
-        get() = if (coreFeeIncluded) amountAfterWithdrawalCoreFee(request.amount) else request.amount
+    /**
+     * What the To balance receives: the amount, or for [coreFeeIncluded] the amount minus the Core
+     * fee it was confirmed under ([InternalTransferRequest.withdrawalCoreFee], the estimate's; null
+     * while unknown).
+     */
+    val recipientAmount: Dash?
+        get() = if (coreFeeIncluded) amountAfterWithdrawalCoreFee(request.amount, request.withdrawalCoreFee) else request.amount
+
+    /** [recipientAmount] is shown as approximate ([recipientAmountApproximate]: a Shielded-source Max). */
+    val recipientApproximate: Boolean
+        get() = recipientAmountApproximate(request.from, request.isMax, fee)
 
     /**
      * What leaves the From balance: what the To balance receives plus the fee (for Shielded → Core
      * the estimate includes the Core fee), null while the fee is unknown.
      */
-    val total: Dash? get() = fee?.let { recipientAmount + it.fee }
+    val total: Dash? get() = recipientAmount?.let { amount -> fee?.let { amount + it.fee } }
+
+    /**
+     * Whether Confirm may capture [request]: a transfer to Core from Platform, Identity or
+     * Shielded ([withdrawsToCore]) needs the Core fee rule it was confirmed under
+     * ([InternalTransferRequest.withdrawalCoreFee]), which the transfer requires; anything else
+     * can be confirmed while its fee is unknown.
+     */
+    val canConfirm: Boolean
+        get() = !withdrawsToCore(request.from, request.to == SendBalance.CORE) || request.withdrawalCoreFee != null
 }
 
 /**
@@ -557,14 +578,32 @@ class InternalTransferViewModel @Inject constructor(
         _uiState.update { it.copy(confirm = InternalTransferConfirm(request), picker = null, confirmRefused = false) }
         feeJob?.cancel()
         feeJob = viewModelScope.launch {
-            val fee = service.estimateFee(request.from, request.to)
-            _uiState.update { current ->
-                val confirm = current.confirm
-                if (confirm?.request == request) {
-                    current.copy(confirm = confirm.copy(fee = fee, feeLoading = false))
-                } else {
-                    current
+            while (true) {
+                val fee = service.estimateFee(request.from, request.to)
+                val withdrawalCoreFee = confirmedWithdrawalCoreFee(request.from, request.to == SendBalance.CORE, fee) {
+                    service.withdrawalCoreFee()
                 }
+                var shown: InternalTransferConfirm? = null
+                _uiState.update { current ->
+                    val confirm = current.confirm
+                    // Matched without the Core fee it carries; a Confirm captured before it
+                    // arrived no longer matches the sheet and is refused ([submit]).
+                    if (confirm?.request?.copy(withdrawalCoreFee = null) == request) {
+                        val updated = confirm.copy(
+                            request = request.copy(withdrawalCoreFee = withdrawalCoreFee),
+                            fee = fee,
+                            feeLoading = false
+                        )
+                        shown = updated
+                        current.copy(confirm = updated)
+                    } else {
+                        current
+                    }
+                }
+                // A transfer to Core waits for its Core fee rule (an unknown protocol version)
+                // while the same sheet stays open.
+                if (shown?.canConfirm != false) break
+                delay(ExternalSendServiceImpl.BALANCE_POLL_MS)
             }
         }
     }
@@ -602,13 +641,26 @@ class InternalTransferViewModel @Inject constructor(
      * says why, so Confirm never does nothing silently.
      */
     fun confirmedRequest(): InternalTransferRequest? {
-        val request = _uiState.value.confirm?.request ?: return null
-        return request.takeIf { stillValid(it) }
+        val confirm = _uiState.value.confirm ?: return null
+        if (!confirm.canConfirm) return null
+        return confirm.request.takeIf { stillValid(it) }
+    }
+
+    /**
+     * Whether authorizing [request] needs the PIN rather than biometrics ([spendRequiresPin]
+     * against [biometricLimitDash], null = unreadable): what leaves the From balance is the
+     * confirm sheet's [InternalTransferConfirm.total] (what the To balance receives plus the
+     * fee). Unknown total, or a [request] no longer on the sheet, needs the PIN.
+     */
+    fun pinRequiredFor(request: InternalTransferRequest, biometricLimitDash: Float?): Boolean {
+        val total = _uiState.value.confirm?.takeIf { it.request == request }?.total
+        return spendRequiresPin(total, biometricLimitDash)
     }
 
     /** Authenticated: run [request], unless it is no longer the request on the confirm sheet. */
     fun submit(request: InternalTransferRequest): Boolean {
-        if (_uiState.value.confirm?.request != request) return false
+        val confirm = _uiState.value.confirm
+        if (confirm?.request != request || !confirm.canConfirm) return false
         // The balance may have moved during authentication.
         if (!stillValid(request)) return false
         if (!executor.submit(request)) return false

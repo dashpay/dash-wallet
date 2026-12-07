@@ -556,7 +556,8 @@ private fun ConfirmSheet(uiState: ExternalSendUIState, confirm: ExternalSendConf
         notes = externalConfirmNotes(request.source, destination),
         onDismiss = actions.onDismissConfirm,
         onConfirm = actions.onConfirm,
-        confirmEnabled = confirm.canConfirm
+        confirmEnabled = confirm.canConfirm,
+        amountApproximate = confirm.recipientApproximate
     )
 }
 

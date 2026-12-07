@@ -133,6 +133,8 @@ internal fun SheetOverlay(onDismiss: () -> Unit, content: @Composable ColumnScop
  * @param notes the System messages under the rows, in order.
  * @param confirmEnabled false while what Confirm would send is not known yet (a Core → Core
  *   Max's fee): Confirm is shown disabled.
+ * @param amountApproximate [amount] may end up lower (a Shielded-source Max can be retried with
+ *   a lower amount): shown as approximate, like an estimated fee and total.
  */
 @Composable
 internal fun SendConfirmSheet(
@@ -148,7 +150,8 @@ internal fun SendConfirmSheet(
     notes: List<ConfirmNote>,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
-    confirmEnabled: Boolean = true
+    confirmEnabled: Boolean = true,
+    amountApproximate: Boolean = false
 ) {
     val unknown = stringResource(R.string.external_send_value_unknown)
     SheetOverlay(onDismiss = onDismiss) {
@@ -165,7 +168,7 @@ internal fun SendConfirmSheet(
                 .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState())
         ) {
-            ConfirmAmount(amount, rate, fiatCode, unknown)
+            ConfirmAmount(amount, rate, fiatCode, unknown, amountApproximate)
             Spacer(modifier = Modifier.height(20.dp))
             Menu {
                 ListItem1(label = stringResource(R.string.external_send_from), value = fromValue)
@@ -244,15 +247,18 @@ private fun approximate(value: String, estimate: Boolean): String =
 
 /**
  * The confirm sheet's amount block (Figma "amount" 380x97): the same bar as the amount page,
- * read-only. A null [amount] (not known yet) shows [unknown], as the fee and total rows do.
+ * read-only. A null [amount] (not known yet) shows [unknown], as the fee and total rows do; an
+ * [approximate] one is marked "≈" in both currencies.
  */
 @Composable
-private fun ConfirmAmount(amount: Dash?, rate: Fiat?, fiatCode: String?, unknown: String) {
+private fun ConfirmAmount(amount: Dash?, rate: Fiat?, fiatCode: String?, unknown: String, approximate: Boolean) {
     val separator = remember { decimalSeparatorFor(Locale.getDefault()) }
     val fiat = amount?.toFiatAt(rate)
     EnterAmount(
-        primaryAmount = amount?.let { localizeAmountForDisplay(it.toDisplayString(), separator) } ?: unknown,
-        secondaryAmount = fiat?.let { localizeAmountForDisplay(it.toPlainString(), separator) } ?: "0",
+        primaryAmount = amount?.let { approximate(localizeAmountForDisplay(it.toDisplayString(), separator), approximate) }
+            ?: unknown,
+        secondaryAmount = fiat?.let { approximate(localizeAmountForDisplay(it.toPlainString(), separator), approximate) }
+            ?: "0",
         currencyCodes = remember(fiatCode) { currencyCodesFor(fiatCode) },
         selectedCurrencyIndex = 0,
         showMaxButton = false,

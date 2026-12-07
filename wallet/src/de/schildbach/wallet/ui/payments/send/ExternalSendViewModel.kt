@@ -41,6 +41,7 @@ import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
+import de.schildbach.wallet.ui.payments.spendRequiresPin
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -97,13 +98,37 @@ sealed class ExternalSendStatus {
 
 /**
  * Whether a send from [source] to a Core address withdraws [amount][ExternalSendRequest.amount]
- * itself, with DPP taking the asset unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]) out of it:
- * a Shielded → Core Max. Every other withdrawal to Core withdraws the fee on top of the amount
+ * itself, with DPP taking the asset unlock's Core fee ([FeeEstimate.withdrawalCoreFee], zero
+ * before protocol 14) out of it: a Shielded → Core Max. Every other withdrawal to Core withdraws the fee on top of the amount
  * (`ExternalSendServiceImpl.sendFromShielded`). Shared by the External Send and Internal
  * Transfer confirm sheets.
  */
 internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isMax: Boolean): Boolean =
     isMax && toCore && source == SendBalance.SHIELDED
+
+/**
+ * Whether a send from [source] to a Core address is a withdrawal (Platform, Identity or Shielded
+ * → Core): its confirm step must record the Core fee rule it was computed under
+ * ([ExternalSendRequest.withdrawalCoreFee]), and the send refuses unless that is the live one.
+ */
+internal fun withdrawsToCore(source: SendBalance, toCore: Boolean): Boolean = toCore && source != SendBalance.CORE
+
+/**
+ * The Core fee a withdrawal to Core is confirmed under: a Shielded → Core sheet's own figure
+ * ([FeeEstimate.withdrawalCoreFee] of [fee], part of the fee and recipient it shows); for Platform
+ * / Identity → Core, whose fee is metered and not shown, [readLive] (the live version's rule,
+ * [ExternalSendService.withdrawalCoreFee]). Null for every other pair, or while unknown.
+ */
+internal suspend fun confirmedWithdrawalCoreFee(
+    source: SendBalance,
+    toCore: Boolean,
+    fee: FeeEstimate?,
+    readLive: suspend () -> Dash?
+): Dash? = when {
+    !withdrawsToCore(source, toCore) -> null
+    source == SendBalance.SHIELDED -> fee?.withdrawalCoreFee
+    else -> readLive()
+}
 
 /** A Core → Core pair. */
 internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
@@ -118,18 +143,37 @@ internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Bo
 internal fun coreToCoreMaxCanExist(balance: Dash): Boolean =
     balance.duffs >= sendAllFeeReserveDuffs(1) + CORE_PAYMENT_DUST_LIMIT_DUFFS
 
-/** What the recipient of a [withdrawalCoreFeeIncluded] withdrawal of [amount] receives. */
-internal fun amountAfterWithdrawalCoreFee(amount: Dash): Dash = amount - Dash(WITHDRAWAL_CORE_FEE_DUFFS)
+/**
+ * What the recipient of a [withdrawalCoreFeeIncluded] withdrawal of [amount] receives, given the
+ * Core fee DPP carves out of it under the protocol version the fee estimate read
+ * ([FeeEstimate.withdrawalCoreFee]); null while that fee is unknown (never assumed).
+ */
+internal fun amountAfterWithdrawalCoreFee(amount: Dash, withdrawalCoreFee: Dash?): Dash? =
+    withdrawalCoreFee?.let { amount - it }
+
+/**
+ * Whether the recipient amount of a send from [source] is approximate: a Shielded-source Max
+ * may be retried once with a lower amount after a pool-fee shortfall
+ * (`ExternalSendServiceImpl.sendFromShielded`, `shieldedMaxFeeAdjustment`), so what is
+ * delivered can be less than shown. [fee] is the same estimate that drives the fee/total "≈"
+ * ([FeeEstimate.exact]); an exact fee would leave no retry to account for. Shared by the External
+ * Send and Internal Transfer confirm sheets.
+ */
+internal fun recipientAmountApproximate(source: SendBalance, isMax: Boolean, fee: FeeEstimate?): Boolean =
+    isMax && source == SendBalance.SHIELDED && fee?.exact != true
 
 /**
  * What an amount from [source] may not exceed, given [maxSendable]. A Shielded → Core
  * [maxSendable] is the GROSS withdrawal a Max makes ([withdrawalCoreFeeIncluded]); a typed amount
- * has the Core fee withdrawn on top of it, so it is bounded by that Max minus the Core fee.
- * Every other pair's bound is [maxSendable] itself. Null when [maxSendable] is.
+ * has the Core fee withdrawn on top of it, so it is bounded by that Max minus the Core fee. The
+ * amount page has no protocol version, so this subtracts the LARGEST fee any version carves out
+ * ([WITHDRAWAL_CORE_FEE_DUFFS], protocol 14): conservative by that fee at protocol 13, never more
+ * than the send can withdraw. Every other pair's bound is [maxSendable] itself. Null when
+ * [maxSendable] is.
  */
 internal fun maxAmountBound(source: SendBalance, toCore: Boolean, isMax: Boolean, maxSendable: Dash?): Dash? =
     if (maxSendable != null && toCore && source == SendBalance.SHIELDED && !isMax) {
-        amountAfterWithdrawalCoreFee(maxSendable)
+        maxSendable - Dash(WITHDRAWAL_CORE_FEE_DUFFS)
     } else {
         maxSendable
     }
@@ -154,8 +198,9 @@ data class ExternalSendConfirm(
 
     /**
      * A Shielded → Core Max withdraws [ExternalSendRequest.amount] itself, and DPP takes the asset
-     * unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]) out of it: the recipient receives the amount
-     * minus that fee. Every other withdrawal to Core withdraws the fee on top of the amount.
+     * unlock's Core fee ([FeeEstimate.withdrawalCoreFee], zero before protocol 14) out of it: the
+     * recipient receives the amount minus that fee. Every other withdrawal to Core withdraws the
+     * fee on top of the amount.
      */
     val coreFeeIncluded: Boolean
         get() = withdrawalCoreFeeIncluded(request.source, request.destination is SendDestination.Core, request.isMax)
@@ -163,14 +208,19 @@ data class ExternalSendConfirm(
     /**
      * What the recipient receives: the amount; for a Core → Core Max the amount minus the fee
      * (null while the fee is loading or unknown: the gross amount would overstate it); for a
-     * Shielded → Core Max the amount minus the Core fee.
+     * Shielded → Core Max the amount minus the confirmed Core fee
+     * ([ExternalSendRequest.withdrawalCoreFee], the estimate's; null while that is unknown).
      */
     val recipientAmount: Dash?
         get() = when {
             feeIncluded -> fee?.let { request.amount - it.fee }
-            coreFeeIncluded -> amountAfterWithdrawalCoreFee(request.amount)
+            coreFeeIncluded -> amountAfterWithdrawalCoreFee(request.amount, request.withdrawalCoreFee)
             else -> request.amount
         }
+
+    /** [recipientAmount] is shown as approximate ([recipientAmountApproximate]: a Shielded-source Max). */
+    val recipientApproximate: Boolean
+        get() = recipientAmountApproximate(request.source, request.isMax, fee)
 
     /**
      * What leaves the balance: what the recipient receives plus the fee (null while the fee is
@@ -183,11 +233,16 @@ data class ExternalSendConfirm(
      * Whether Confirm may capture [request]. A Core → Core Max pays exactly the recipient figure,
      * so it needs its fee ([ExternalSendRequest.coreMaxFee]) and a recipient amount of at least
      * [CORE_PAYMENT_DUST_LIMIT_DUFFS]: without them the send refuses it, and the user would have
-     * authenticated for nothing. Every other request can be confirmed while its fee is unknown.
+     * authenticated for nothing. A withdrawal to Core ([withdrawsToCore]) needs the Core fee rule
+     * it was confirmed under ([ExternalSendRequest.withdrawalCoreFee]), which the send requires.
+     * Every other request can be confirmed while its fee is unknown.
      */
     val canConfirm: Boolean
-        get() = !feeIncluded ||
-            (request.coreMaxFee != null && (recipientAmount?.duffs ?: 0L) >= CORE_PAYMENT_DUST_LIMIT_DUFFS)
+        get() = (
+            !feeIncluded ||
+                (request.coreMaxFee != null && (recipientAmount?.duffs ?: 0L) >= CORE_PAYMENT_DUST_LIMIT_DUFFS)
+            ) &&
+            (!withdrawsToCore(request.source, request.destination is SendDestination.Core) || request.withdrawalCoreFee != null)
 }
 
 /**
@@ -391,6 +446,20 @@ class ExternalSendViewModel internal constructor(
 
         private val WHITESPACE = Regex("\\s+")
 
+        /**
+         * [text] cut to at most [MAX_CLIPBOARD_CHARS], never through a token: when the cut lands
+         * inside a token (the character just past it is not whitespace), that partial last token
+         * is dropped. A prefix of a token is never validated: a `dash:` URI cut before its `r=`
+         * would read as a plain payment instead of an invoice.
+         */
+        internal fun boundedClipboardText(text: String): String {
+            if (text.length <= MAX_CLIPBOARD_CHARS) return text
+            val cut = text.substring(0, MAX_CLIPBOARD_CHARS)
+            if (WHITESPACE.matches(text.substring(MAX_CLIPBOARD_CHARS, MAX_CLIPBOARD_CHARS + 1))) return cut
+            val lastSeparator = WHITESPACE.findAll(cut).lastOrNull() ?: return ""
+            return cut.substring(0, lastSeparator.range.first)
+        }
+
         /** "tdash1z...lrs27eg4" — the first 7 and last 8 characters of a long address or id. */
         fun shorten(value: String, head: Int = 7, tail: Int = 8): String =
             if (value.length <= head + tail + 3) value else "${value.take(head)}...${value.takeLast(tail)}"
@@ -523,12 +592,12 @@ class ExternalSendViewModel internal constructor(
      * The user tapped "Show clipboard": [text] is the clipboard's text, read only on that tap.
      * Only tokens that are destinations of this network are offered. This runs on the main
      * thread, so the text and the number of tokens validated are bounded first
-     * ([MAX_CLIPBOARD_CHARS], [MAX_CLIPBOARD_TOKENS]), and validation stops at the
+     * ([boundedClipboardText], which drops a token the cut would split, and
+     * [MAX_CLIPBOARD_TOKENS]), and validation stops at the
      * [MAX_CLIPBOARD_ENTRIES]th entry.
      */
     fun onClipboardRead(text: String?) {
-        val entries = text.orEmpty()
-            .take(MAX_CLIPBOARD_CHARS)
+        val entries = boundedClipboardText(text.orEmpty())
             .splitToSequence(WHITESPACE)
             .filter { it.isNotEmpty() }
             .take(MAX_CLIPBOARD_TOKENS)
@@ -801,16 +870,25 @@ class ExternalSendViewModel internal constructor(
             val feeIncluded = ExternalSendConfirm(request).feeIncluded
             while (true) {
                 val fee = service.estimateFee(request.source, balanceKindOf(request.destination), request.isMax)
+                val withdrawalCoreFee = confirmedWithdrawalCoreFee(
+                    request.source,
+                    request.destination is SendDestination.Core,
+                    fee
+                ) { service.withdrawalCoreFee() }
                 var shown: ExternalSendConfirm? = null
                 _uiState.update { state ->
                     val confirm = state.confirm
                     // Matched against the sheet's request with the fee it carries removed: an
                     // unusable Max fee is re-read below while the same sheet is open.
-                    if (confirm != null && confirm.request.copy(coreMaxFee = null) == request) {
+                    if (confirm != null && confirm.request.copy(coreMaxFee = null, withdrawalCoreFee = null) == request) {
                         // A Core → Core Max pays the recipient the amount minus exactly this fee,
-                        // so the request carries it; a Confirm captured before it arrived no
-                        // longer matches the sheet and is refused ([submit]).
-                        val confirmed = if (feeIncluded) request.copy(coreMaxFee = fee?.fee) else request
+                        // so the request carries it; a withdrawal to Core carries the Core fee
+                        // rule its figures use. A Confirm captured before they arrived no longer
+                        // matches the sheet and is refused ([submit]).
+                        val confirmed = request.copy(
+                            coreMaxFee = if (feeIncluded) fee?.fee else null,
+                            withdrawalCoreFee = withdrawalCoreFee
+                        )
                         val updated = confirm.copy(request = confirmed, fee = fee, feeLoading = false)
                         shown = updated
                         state.copy(confirm = updated)
@@ -822,8 +900,9 @@ class ExternalSendViewModel internal constructor(
                 // recipient at least the dust limit ([ExternalSendConfirm.canConfirm]). The fee
                 // can be unknown, or briefly too high while the payable-coin count still counts
                 // outputs not yet attributed to an account, and nothing else re-reads it while
-                // the sheet stays open: retry it on the balance poll cadence. Every other fee is
-                // informational.
+                // the sheet stays open: retry it on the balance poll cadence. A withdrawal to Core
+                // likewise waits for its Core fee rule (an unknown protocol version). Every other
+                // fee is informational.
                 if (shown?.canConfirm != false) break
                 delay(maxRetryDelayMs)
             }
@@ -850,6 +929,18 @@ class ExternalSendViewModel internal constructor(
             return null
         }
         return confirm.request.takeIf { state.canContinueAmount && confirm.canConfirm }
+    }
+
+    /**
+     * Whether authorizing [request] needs the PIN rather than biometrics ([spendRequiresPin]
+     * against [biometricLimitDash], null = unreadable): what leaves the wallet is the confirm
+     * sheet's [ExternalSendConfirm.total] (recipient amount plus fee; for a Core → Core Max the
+     * amount, which includes the fee). Unknown total, or a [request] no longer on the sheet, needs
+     * the PIN.
+     */
+    fun pinRequiredFor(request: ExternalSendRequest, biometricLimitDash: Float?): Boolean {
+        val total = _uiState.value.confirm?.takeIf { it.request == request }?.total
+        return spendRequiresPin(total, biometricLimitDash)
     }
 
     /**

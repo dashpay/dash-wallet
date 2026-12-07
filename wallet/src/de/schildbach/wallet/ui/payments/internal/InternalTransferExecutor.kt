@@ -44,14 +44,19 @@ import javax.inject.Singleton
 /**
  * Exactly what the user confirmed: captured BEFORE authentication and passed to
  * [InternalTransferService.transfer] unchanged. There is no destination: the service resolves
- * the wallet's own address for [to] at send time. [toString] is redacted.
+ * the wallet's own address for [to] at send time. [withdrawalCoreFee]: for a transfer to Core
+ * from Platform, Identity or Shielded, the asset unlock's Core fee the confirm sheet was
+ * computed under (zero before protocol 14), which the send requires to equal the live one;
+ * null = not applicable or unknown, which such a transfer refuses. Never persisted. [toString]
+ * is redacted.
  */
 data class InternalTransferRequest(
     val from: SendBalance,
     val to: SendBalance,
     val amount: Dash,
     val isMax: Boolean,
-    val expectedWalletIdHex: String?
+    val expectedWalletIdHex: String?,
+    val withdrawalCoreFee: Dash? = null
 ) {
     override fun toString(): String = "InternalTransferRequest($from → $to, <redacted>, isMax=$isMax)"
 }
@@ -206,7 +211,8 @@ class InternalTransferExecutor internal constructor(
                         request.to,
                         request.amount,
                         request.isMax,
-                        request.expectedWalletIdHex
+                        request.expectedWalletIdHex,
+                        request.withdrawalCoreFee
                     )
                 }
             } catch (e: CancellationException) {

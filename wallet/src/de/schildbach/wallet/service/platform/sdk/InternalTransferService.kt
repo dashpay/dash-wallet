@@ -52,6 +52,9 @@ interface InternalTransferService {
     /** The Max of a [from] → [to] transfer (the balance minus the fee paid on top), null when unknown. */
     suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash?
 
+    /** [ExternalSendService.withdrawalCoreFee]: the live Core fee rule of a withdrawal to Core; null = unknown. */
+    suspend fun withdrawalCoreFee(): Dash?
+
     /**
      * Move [amount] from [from] to the wallet's own [to] balance. The caller has ALREADY
      * authenticated and passes exactly what the user confirmed, including
@@ -59,7 +62,9 @@ interface InternalTransferService {
      * enforces [internalTransferSupport] itself, refuses unless that wallet is the bound one
      * (re-checked right before the write), and resolves the own destination after that check;
      * an unavailable destination is [NotSentReason.GENERIC] with nothing submitted. A Core
-     * destination is NEVER the advertised receive address.
+     * destination is NEVER the advertised receive address. [confirmedWithdrawalCoreFee] is
+     * passed to [ExternalSendService.send] for a transfer to Core (refused there when it is null
+     * or differs from the live protocol version's fee).
      *
      * Shielded legs block for a ~30s proof: run this on an application-scoped owner.
      */
@@ -68,6 +73,7 @@ interface InternalTransferService {
         to: SendBalance,
         amount: Dash,
         isMax: Boolean,
-        expectedWalletIdHex: String?
+        expectedWalletIdHex: String?,
+        confirmedWithdrawalCoreFee: Dash? = null
     ): ExternalSendResult
 }

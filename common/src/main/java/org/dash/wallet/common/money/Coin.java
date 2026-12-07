@@ -120,21 +120,70 @@ public final class Coin implements Monetary, Comparable<Coin>, Serializable {
     }
 
     /**
+     * The longest string {@link #parseCoin} and {@link #parseCoinInexact} accept. The longest legitimate input is a
+     * {@link BigDecimal#toString()} rendering, which callers in the integrations pass (it switches to exponent
+     * notation below 1E-6): a sign, up to 34 significant digits (DECIMAL128), a point and an exponent stay under 48
+     * characters. A Dash amount written out in full needs at most 21 ("-92233720368.54775807").
+     */
+    static final int MAX_PARSE_CHARS = 64;
+
+    /**
+     * The most integer digits, in DASH, a parsed amount may have: {@link Long#MAX_VALUE} duffs is 92233720368.5 DASH
+     * (11 digits). Anything longer cannot fit in a {@code long} of duffs.
+     */
+    private static final int MAX_INTEGER_DIGITS = 11;
+
+    /**
+     * The largest scale (digits after the point) a parsed amount may have. Duff precision is 8; inputs a little finer
+     * are rounded by {@link #parseCoinInexact} or by the retry in {@link #parseCoin}, and no legitimate caller passes
+     * more than {@link #MAX_PARSE_CHARS} digits.
+     */
+    private static final int MAX_SCALE = MAX_PARSE_CHARS;
+
+    /**
+     * {@code new BigDecimal(str)}, refused BEFORE any arithmetic when the input is overlong or its magnitude could
+     * not be a Dash amount. {@link BigDecimal#movePointRight} rescales a negative scale to zero, so an exponent such
+     * as "1e999999999" would otherwise build a billion-digit {@code BigInteger} and exhaust memory; a huge negative
+     * exponent is bounded by {@link #MAX_SCALE} for the same reason. Exponent notation itself is kept: callers pass
+     * {@link BigDecimal#toString()}, which uses it for small values.
+     *
+     * @throws IllegalArgumentException (a {@link NumberFormatException} for malformed input) when refused.
+     */
+    private static BigDecimal parseBounded(final String str) {
+        if (str == null) {
+            throw new IllegalArgumentException("amount is null");
+        }
+        if (str.length() > MAX_PARSE_CHARS) {
+            throw new IllegalArgumentException("amount is too long");
+        }
+        final BigDecimal value = new BigDecimal(str);
+        // precision - scale = the number of integer digits; both are read without expanding the value.
+        if ((long) value.precision() - value.scale() > MAX_INTEGER_DIGITS || value.scale() > MAX_SCALE) {
+            throw new IllegalArgumentException("amount is out of range");
+        }
+        return value;
+    }
+
+    /**
      * Parses an amount expressed in the way humans are used to.
      *
-     * <p>This takes string in a format understood by {@link BigDecimal#BigDecimal(String)}, for example "0", "1", "0.10",
-     * "1.23E3", "1234.5E-5".</p>
+     * <p>This takes string in a format understood by {@link BigDecimal#BigDecimal(String)}, for example "0", "1",
+     * "0.10" or "1.5E-7", of at most {@link #MAX_PARSE_CHARS} characters. Values with more than 11 integer digits or
+     * a scale above {@link #MAX_SCALE} (for example "1e999999999" or "1e-999999999") are refused before any
+     * arithmetic.</p>
      *
-     * @throws IllegalArgumentException if you try to specify fractional duffs, or a value out of range.
+     * @throws IllegalArgumentException if you try to specify fractional duffs, a value out of range, or an overlong
+     *     or malformed string.
      */
     public static Coin parseCoin(final String str) {
+        final BigDecimal parsed = parseBounded(str);
         try {
-            long duffs = new BigDecimal(str).movePointRight(SMALLEST_UNIT_EXPONENT).longValueExact();
+            long duffs = parsed.movePointRight(SMALLEST_UNIT_EXPONENT).longValueExact();
             return Coin.valueOf(duffs);
         } catch (ArithmeticException e) {
             // dashj retries with a value rounded down to 8 significant digits before giving up
             try {
-                long duffs = new BigDecimal(str)
+                long duffs = parsed
                         .round(new MathContext(SMALLEST_UNIT_EXPONENT, RoundingMode.DOWN))
                         .movePointRight(SMALLEST_UNIT_EXPONENT)
                         .longValueExact();
@@ -148,14 +197,15 @@ public final class Coin implements Monetary, Comparable<Coin>, Serializable {
     /**
      * Parses an amount expressed in the way humans are used to. The amount is cut to duff precision.
      *
-     * <p>This takes string in a format understood by {@link BigDecimal#BigDecimal(String)}, for example "0", "1", "0.10",
-     * "1.23E3", "1234.5E-5".</p>
+     * <p>This takes string in a format understood by {@link BigDecimal#BigDecimal(String)}, for example "0", "1",
+     * "0.10" or "1.5E-7", bounded as {@link #parseCoin} is.</p>
      *
-     * @throws IllegalArgumentException if you try to specify a value out of range.
+     * @throws IllegalArgumentException if you try to specify a value out of range, or an overlong or malformed string.
      */
     public static Coin parseCoinInexact(final String str) {
+        final BigDecimal parsed = parseBounded(str);
         try {
-            long duffs = new BigDecimal(str).movePointRight(SMALLEST_UNIT_EXPONENT).longValue();
+            long duffs = parsed.movePointRight(SMALLEST_UNIT_EXPONENT).longValue();
             return Coin.valueOf(duffs);
         } catch (ArithmeticException e) {
             throw new IllegalArgumentException(e); // Repackage exception to honor method contract

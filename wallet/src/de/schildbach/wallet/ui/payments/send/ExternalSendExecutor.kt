@@ -50,7 +50,11 @@ import javax.inject.Singleton
  * when the confirm sheet opened ([ExternalSendService.currentWalletIdOrNull]); the send is
  * refused unless it is still the bound one. [coreMaxFee]: for a Core → Core Max only, the fee
  * the confirm sheet took out of [amount] (set when that fee arrives), so the recipient is paid
- * exactly the `amount − fee` it showed; null otherwise. [toString] is redacted.
+ * exactly the `amount − fee` it showed; null otherwise. [withdrawalCoreFee]: for a withdrawal
+ * to Core (from Platform, Identity or Shielded), the asset unlock's Core fee the confirm sheet
+ * was computed under (set when it arrives; zero before protocol 14), which the send requires to
+ * equal the live one; null = not applicable or unknown, which such a send refuses. Never
+ * persisted: the request lives only in memory. [toString] is redacted.
  */
 data class ExternalSendRequest(
     val source: SendBalance,
@@ -58,7 +62,8 @@ data class ExternalSendRequest(
     val amount: Dash,
     val isMax: Boolean,
     val expectedWalletIdHex: String?,
-    val coreMaxFee: Dash? = null
+    val coreMaxFee: Dash? = null,
+    val withdrawalCoreFee: Dash? = null
 ) {
     override fun toString(): String = "ExternalSendRequest($source → $destination, <redacted>, isMax=$isMax)"
 }
@@ -277,7 +282,8 @@ class ExternalSendExecutor internal constructor(
                         request.amount,
                         request.isMax,
                         request.expectedWalletIdHex,
-                        request.coreMaxFee
+                        request.coreMaxFee,
+                        request.withdrawalCoreFee
                     )
                 }
             } catch (e: CancellationException) {

@@ -37,10 +37,12 @@ import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
+import de.schildbach.wallet.ui.payments.biometricLimitOrNull
 import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.Sha256Hash
+import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.services.AuthenticationManager
 import org.dash.wallet.common.services.LockScreenBroadcaster
 import org.dash.wallet.common.ui.LockScreenHost
@@ -67,6 +69,9 @@ class ExternalSendFragment : Fragment() {
 
     @Inject
     lateinit var lockScreenBroadcaster: LockScreenBroadcaster
+
+    @Inject
+    lateinit var configuration: Configuration
 
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -182,13 +187,15 @@ class ExternalSendFragment : Fragment() {
     /**
      * Capture what the confirm sheet shows BEFORE authenticating (the
      * `captureAuthenticateAndSubmit` contract of the shielded flows), then send exactly that.
-     * A failed or cancelled authentication sends nothing.
+     * A failed or cancelled authentication sends nothing. Biometrics are accepted only below the
+     * biometric limit, as in Basic Send ([ExternalSendViewModel.pinRequiredFor]).
      */
     private fun authenticateAndSend() {
         val request = viewModel.confirmedRequest() ?: return
+        val pinOnly = viewModel.pinRequiredFor(request, biometricLimitOrNull { configuration.biometricLimit })
         viewLifecycleOwner.lifecycleScope.launch {
             val activity = activity ?: return@launch
-            if (authManager.authenticate(activity) == null) return@launch
+            if (authManager.authenticate(activity, pinOnly) == null) return@launch
             viewModel.submit(request)
         }
     }

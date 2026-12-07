@@ -88,12 +88,19 @@ class InternalTransferServiceImplTest {
             amount: Dash,
             isMax: Boolean,
             expectedWalletIdHex: String?,
-            coreMaxFee: Dash?
+            coreMaxFee: Dash?,
+            confirmedWithdrawalCoreFee: Dash?
         ): ExternalSendResult {
             sends += Send(source, destination, amount, isMax, expectedWalletIdHex)
+            confirmedFees += confirmedWithdrawalCoreFee
             duringSend()
             return result
         }
+
+        /** The confirmed withdrawal Core fee each send carried, in order. */
+        val confirmedFees = mutableListOf<Dash?>()
+        var withdrawalFee: Dash? = Dash(WITHDRAWAL_CORE_FEE_DUFFS)
+        override suspend fun withdrawalCoreFee(): Dash? = withdrawalFee
 
         /** Runs inside every send, after it is recorded. */
         var duringSend: suspend () -> Unit = {}
@@ -211,7 +218,7 @@ class InternalTransferServiceImplTest {
     )
 
     private fun transfer(from: SendBalance, to: SendBalance, isMax: Boolean = false, wallet: String? = WALLET_A) =
-        runBlocking { service.transfer(from, to, amount, isMax, wallet) }
+        runBlocking { service.transfer(from, to, amount, isMax, wallet, Dash(WITHDRAWAL_CORE_FEE_DUFFS)) }
 
     private fun assertNothingSubmitted() {
         assertEquals(emptyList<Send>(), external.sends)
@@ -219,6 +226,16 @@ class InternalTransferServiceImplTest {
     }
 
     // ── own destinations ─────────────────────────────────────────────────────
+
+    @Test
+    fun `a transfer to Core passes the confirmed Core fee rule to the send, which checks it`() {
+        val confirmed = Dash(WITHDRAWAL_CORE_FEE_DUFFS)
+        for (from in listOf(SHIELDED, IDENTITY, PLATFORM)) {
+            runBlocking { service.transfer(from, CORE, amount, false, WALLET_A, confirmed) }
+        }
+        runBlocking { service.transfer(PLATFORM, CORE, amount, false, WALLET_A, null) }
+        assertEquals(listOf<Dash?>(confirmed, confirmed, confirmed, null), external.confirmedFees)
+    }
 
     @Test
     fun `Core destinations are the unadvertised address`() {

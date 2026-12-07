@@ -196,6 +196,17 @@ class ExternalSendModelsTest {
         assertEquals(DestinationParse.Valid(SendDestination.Core(coreTestP2pkh), Dash(25_000_000L)), parsed)
     }
 
+    /** `Coin.parseCoin` refuses the magnitude before `movePointRight` could expand it (out of memory). */
+    @Test(timeout = 5_000)
+    fun dashUri_withHugeExponentAmount_isInvalid_notACrash() {
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreTestP2pkh?amount=1e999999999", test))
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreTestP2pkh?amount=1e-999999999", test))
+        assertEquals(
+            DestinationParse.Invalid,
+            detectSendDestination("dash:$coreTestP2pkh?amount=1${"0".repeat(200)}", test)
+        )
+    }
+
     @Test
     fun dashUri_withoutAmount_isCore() {
         assertEquals(

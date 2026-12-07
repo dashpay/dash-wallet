@@ -172,9 +172,10 @@ internal class DashSdkInternalTransferSource(
  *   otherwise Not sent, never the External Send's top-up of someone else's identity.
  * - Shielded → Core, Platform → Core, Identity → Core: [ExternalSendService.send] to the
  *   UNADVERTISED Core address ([InternalTransferSource.unadvertisedCoreAddress]); unavailable =
- *   Not sent. Platform → Core is the External Send's partial withdrawal: [amount] is the gross
- *   withdrawal (the asset unlock's Core fee comes out of it) and one below the withdrawal
- *   minimum is refused there before anything is signed.
+ *   Not sent. Platform → Core is the External Send's partial withdrawal: the own Core balance
+ *   receives [amount], the asset unlock's Core fee withdrawn on top from protocol 14
+ *   (`withdrawalCoreFeeCredits`), and one below the withdrawal minimum, or any while the
+ *   protocol version is unknown, is refused there before anything is signed.
  * - Shielded → Platform: [ShieldedBalanceService.withSelfUnshieldDestination] (pinned; own Platform address),
  *   with the shielded Max fee retry.
  * - Platform → Shielded: [ShieldedBalanceService.shieldFromCredits] (pinned).
@@ -253,8 +254,8 @@ class InternalTransferServiceImpl internal constructor(
 
     /**
      * Every supported pair's figure depends only on the pair, so the External Send's per-pair
-     * estimate applies ([ExternalSendService.estimateFee]): Core → Shielded the shield
-     * pool fee (on top), Core → Platform the L1 lock reserve plus the Platform-fee margin (on
+     * estimate applies ([ExternalSendService.estimateFee]): Core → Shielded the L1 lock reserve
+     * plus the shield pool fee (on top), Core → Platform the L1 lock reserve plus the Platform-fee margin (on
      * top), Shielded → * the flat single-note pool fee; Core → Identity, Platform → * and
      * Identity → * are metered by Rust at execution, so null. Identity → Shielded is this
      * class's own self route (no External Send pair), so null here, like every identity source.
@@ -266,6 +267,8 @@ class InternalTransferServiceImpl internal constructor(
     override suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash? =
         if (from != to && !isIdentitySelfShield(from, to)) externalSendService.maxSendable(from, to) else null
 
+    override suspend fun withdrawalCoreFee(): Dash? = externalSendService.withdrawalCoreFee()
+
     private fun isIdentitySelfShield(from: SendBalance, to: SendBalance): Boolean =
         from == SendBalance.IDENTITY && to == SendBalance.SHIELDED
 
@@ -276,14 +279,17 @@ class InternalTransferServiceImpl internal constructor(
         to: SendBalance,
         amount: Dash,
         isMax: Boolean,
-        expectedWalletIdHex: String?
+        expectedWalletIdHex: String?,
+        confirmedWithdrawalCoreFee: Dash?
     ): ExternalSendResult {
         if (!inFlight.compareAndSet(false, true)) {
             log.warn("internal transfer refused: another internal transfer is in progress")
             return ExternalSendResult.NotSent(NotSentReason.IN_PROGRESS)
         }
         return try {
-            withContext(ioDispatcher) { transferInner(from, to, amount, isMax, expectedWalletIdHex) }
+            withContext(ioDispatcher) {
+                transferInner(from, to, amount, isMax, expectedWalletIdHex, confirmedWithdrawalCoreFee)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -301,7 +307,8 @@ class InternalTransferServiceImpl internal constructor(
         to: SendBalance,
         amount: Dash,
         isMax: Boolean,
-        expectedWalletIdHex: String?
+        expectedWalletIdHex: String?,
+        confirmedWithdrawalCoreFee: Dash?
     ): ExternalSendResult {
         val pair = "$from → $to"
         if (!amount.isPositive) return notSent(pair, NotSentReason.GENERIC, "non-positive amount")
@@ -345,7 +352,7 @@ class InternalTransferServiceImpl internal constructor(
                     log.warn("internal transfer {}: no unadvertised Core address; not sent ({})", pair, safeErrorSummary(e))
                     return ExternalSendResult.NotSent(NotSentReason.GENERIC)
                 }
-                delegate(pair, walletIdHex, from, SendDestination.Core(address), amount, isMax)
+                delegate(pair, walletIdHex, from, SendDestination.Core(address), amount, isMax, confirmedWithdrawalCoreFee)
             }
             SendBalance.IDENTITY -> {
                 // The stored id alone is not enough: the pinned wallet must manage it, or a
@@ -387,10 +394,18 @@ class InternalTransferServiceImpl internal constructor(
         from: SendBalance,
         destination: SendDestination,
         amount: Dash,
-        isMax: Boolean
+        isMax: Boolean,
+        confirmedWithdrawalCoreFee: Dash? = null
     ): ExternalSendResult {
         if (!stillBound(pair, walletIdHex)) return ExternalSendResult.NotSent(NotSentReason.GENERIC)
-        return externalSendService.send(from, destination, amount, isMax, walletIdHex)
+        return externalSendService.send(
+            from,
+            destination,
+            amount,
+            isMax,
+            walletIdHex,
+            confirmedWithdrawalCoreFee = confirmedWithdrawalCoreFee
+        )
     }
 
     /**

@@ -55,14 +55,17 @@ class InternalTransferExecutorTest {
         override fun currentWalletIdOrNull(): String? = null
         override suspend fun estimateFee(from: SendBalance, to: SendBalance): FeeEstimate? = null
         override suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash? = null
+        var withdrawalFee: Dash? = Dash(190)
+        override suspend fun withdrawalCoreFee(): Dash? = withdrawalFee
         override suspend fun transfer(
             from: SendBalance,
             to: SendBalance,
             amount: Dash,
             isMax: Boolean,
-            expectedWalletIdHex: String?
+            expectedWalletIdHex: String?,
+            confirmedWithdrawalCoreFee: Dash?
         ): ExternalSendResult {
-            transfers += InternalTransferRequest(from, to, amount, isMax, expectedWalletIdHex)
+            transfers += InternalTransferRequest(from, to, amount, isMax, expectedWalletIdHex, confirmedWithdrawalCoreFee)
             return gate?.await() ?: result
         }
     }
