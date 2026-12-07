@@ -1279,6 +1279,15 @@ internal class DashSdkL1SendSource(
 // ── The send service ──────────────────────────────────────────────────
 
 /**
+ * Whether the cutover is committed, failing closed: an unreadable state THROWS instead of
+ * reading as "not committed" (read with its errors kept,
+ * [DashPayConfig.observePreservingErrors]); an absent state is a real answer, not
+ * committed. Top-level so services that cannot depend on [SdkL1SendService] (DI) share it.
+ */
+internal suspend fun DashPayConfig.cutoverCommittedOrThrow(): Boolean =
+    !dashjEngineMayStart(CutoverState.fromStored(observePreservingErrors(DashPayConfig.CUTOVER_STATE).first()))
+
+/**
  * Phase 5b of the dashj → Kotlin SDK migration
  * (`docs/kotlin-sdk-migration-plan.md`): route the app's NORMAL L1 SEND —
  * a plain Dash payment to a base58 address — through the Kotlin SDK,
@@ -1629,6 +1638,20 @@ class SdkL1SendService internal constructor(
      */
     suspend fun sendFeeReserveDuffs(): Long =
         minOf(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(pooledUtxoCountOrNull()))
+
+    /**
+     * The fee reserve for a payment of (nearly) the whole pooled balance, which must spend every
+     * coin a payment can spend: [sendAllFeeReserveDuffs] over
+     * [SdkL1SendSource.pooledSpendableUtxoCount], NOT capped (the capped [sendFeeReserveDuffs]
+     * would leave such a payment short of its fee in a wallet of many small coins). CoinJoin
+     * coins are not counted. Null when the wallet is not bound or the count cannot be read: no
+     * figure is a safe bound then. Null too when the count is zero: a Max is only asked for with
+     * a positive pooled balance, so a zero count is the Room output mirror lagging the native
+     * balance (a first coin received before its row), not a wallet with no coins, and a reserve
+     * for no inputs could not fund the payment. Reads only; throws nothing but a cancellation.
+     */
+    suspend fun maxPaymentFeeReserveDuffs(): Long? =
+        pooledUtxoCountOrNull()?.takeIf { it > 0 }?.let { sendAllFeeReserveDuffs(it) }
 
     /**
      * The fee a Max preview shows for a send-all of [spendableDuffs], or null when no send-all
@@ -2261,6 +2284,15 @@ class SdkL1SendService internal constructor(
         seamOutputLockRegistry.outputsAppLocked("SDK $operation", hasAppLockedSpendableOutputs)
 
     /**
+     * [hasProtectedOutputs] for a caller that pays (nearly) the whole pooled balance as an
+     * ORDINARY fixed-amount send rather than through [sendToAddress]'s drain, which checks it
+     * itself: External Send's Core → Core Max. Like the Maya max deposit, such a payment all but
+     * sweeps the wallet, so it would spend the same protected outputs. Fail closed; blocking
+     * (reads the held dashj wallet), so call it off the main thread.
+     */
+    fun maxPaymentWouldSpendProtectedOutputs(): Boolean = hasProtectedOutputs("l1MaxPayment")
+
+    /**
      * The largest amount a MAYACHAIN deposit can pay a vault right now:
      * spendable balance MINUS a fee reserve ([mayaMaxFeeReserveDuffs]).
      *
@@ -2625,10 +2657,7 @@ class SdkL1SendService internal constructor(
      * with its errors kept, [DashPayConfig.observePreservingErrors]). An absent
      * state is still a real answer: not committed.
      */
-    suspend fun cutoverCommittedOrThrow(): Boolean =
-        !dashjEngineMayStart(
-            CutoverState.fromStored(dashPayConfig.observePreservingErrors(DashPayConfig.CUTOVER_STATE).first())
-        )
+    suspend fun cutoverCommittedOrThrow(): Boolean = dashPayConfig.cutoverCommittedOrThrow()
 
     /**
      * [cutoverCommittedOrThrow] as a tri-state: null when the state cannot be read. For a decision

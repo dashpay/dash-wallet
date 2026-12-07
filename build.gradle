@@ -12,6 +12,9 @@ buildscript {
         // platform#6499: every Core transaction pays 100 duffs/byte) plus platform#6534:
         // ManagedCoreWallet.pooledSpendableBalance / pooledMaxSendable, the engine's own
         // Max figure net of the fee. Its dash-sdk.db is Room schema 21, as int02's is.
+        // v5.2-dev includes the bindings External Send uses (platform#5860
+        // topUpIdentityFromAddresses, #5873 shieldedShieldToRecipient, #5896
+        // shieldedShieldFromIdentityToRecipient).
         // Recipe: HashEngineering/dash-wallet-qa
         // recipes/platform/5.2.0-int03.yaml.
         dashSdkVersion = '5.2.0-int03-20261205.162948-1'
