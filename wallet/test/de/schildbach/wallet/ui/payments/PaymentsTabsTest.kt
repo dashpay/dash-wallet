@@ -50,6 +50,50 @@ class PaymentsTabsTest {
     }
 
     @Test
+    fun `the kept tab wins over the launch argument and the recent tab`() {
+        assertEquals(
+            PaymentsFragment.ACTIVE_TAB_PAY,
+            initialBasicTabId(
+                savedTabId = PaymentsFragment.ACTIVE_TAB_PAY,
+                argTabId = PaymentsFragment.ACTIVE_TAB_RECEIVE,
+                recentTabId = PaymentsFragment.ACTIVE_TAB_INTERNAL
+            )
+        )
+    }
+
+    @Test
+    fun `without a kept tab the launch argument wins over the recent tab`() {
+        assertEquals(
+            PaymentsFragment.ACTIVE_TAB_RECEIVE,
+            initialBasicTabId(
+                savedTabId = null,
+                argTabId = PaymentsFragment.ACTIVE_TAB_RECEIVE,
+                recentTabId = PaymentsFragment.ACTIVE_TAB_PAY
+            )
+        )
+    }
+
+    @Test
+    fun `without a kept tab or an argument the recent tab opens`() {
+        assertEquals(
+            PaymentsFragment.ACTIVE_TAB_PAY,
+            initialBasicTabId(savedTabId = null, argTabId = null, recentTabId = PaymentsFragment.ACTIVE_TAB_PAY)
+        )
+    }
+
+    @Test
+    fun `a kept Internal tab opens Receive when the Basic screen has two tabs`() {
+        val tabId = initialBasicTabId(
+            savedTabId = PaymentsFragment.ACTIVE_TAB_INTERNAL,
+            argTabId = PaymentsFragment.ACTIVE_TAB_PAY,
+            recentTabId = PaymentsFragment.ACTIVE_TAB_PAY
+        )
+        val twoTabs = PaymentsFragment.tabIdsFor(showInternalTab = false)
+        assertEquals(0, AdvancedPaymentsFragment.positionOf(twoTabs, tabId))
+        assertEquals(PaymentsFragment.ACTIVE_TAB_RECEIVE, twoTabs[0])
+    }
+
+    @Test
     fun `flags on - Internal tab sits between Receive and Send`() {
         assertEquals(
             listOf(
