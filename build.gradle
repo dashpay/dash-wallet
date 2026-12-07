@@ -9,7 +9,8 @@ buildscript {
         // DASH_SDK_VERSION BuildConfig field shown on the About screen once the
         // cutover hands L1 ownership to the SDK.
         // 5.2.0-int04 = v5.2-dev at 075a0647cd plus the int42/int43 carry, platform#6534
-        // (pooledSpendableBalance / pooledMaxSendable) and platform#6571: credit
+        // (ManagedCoreWallet.pooledSpendableBalance / pooledMaxSendable, the engine's own
+        // Max figure net of the fee, as in int03) and platform#6571: credit
         // withdrawals (Platform address, Shielded and Identity -> Core) pay 144
         // duffs/byte by default, readable as WithdrawalFees.defaultCoreFeePerByte,
         // and preflightWithdrawal(Reason) now require the rate. It keeps int02's
