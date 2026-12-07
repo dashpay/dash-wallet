@@ -397,7 +397,7 @@ enum class SendSupport {
  *    risk). [destinationIsOwnIdentity] null (could not tell) fails closed.
  * 3. The partial-amount `ManagedPlatformWallet.withdrawCredits(coreAddress, inputs, …)`
  *    with inputs the wallet selects ([selectPlatformWithdrawalInputs]); amounts below the
- *    withdrawal minimum ([PLATFORM_MIN_WITHDRAWAL_CREDITS], over the amount plus the Core
+ *    withdrawal minimum ([platformMinWithdrawalCredits], over the amount plus the Core
  *    fee withdrawn on top, [coreWithdrawalCreditsOrNull]) are refused before signing.
  * 4. `shieldedShieldToRecipient` (Type 15 to a third party's Orchard address; the SDK
  *    selects the Platform-address inputs).

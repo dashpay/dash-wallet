@@ -32,7 +32,8 @@ import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
-import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.useSdkWithdrawalCoreFeeRate
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.shielded.toKeypadString
 import de.schildbach.wallet_test.R
@@ -187,6 +188,7 @@ class ExternalSendViewModelTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(mainDispatcher)
+        useSdkWithdrawalCoreFeeRate()
         executor = newExecutor()
     }
 
@@ -455,8 +457,8 @@ class ExternalSendViewModelTest {
 
     @Test
     fun platformToCore_isBoundedByItsMaxOnly_neverByTheBalance() {
-        // MO-1121 QA: 0.02039398 on Platform; the withdrawal fee reserve leaves 0.01638708.
-        val cap = Dash(1_638_708L)
+        // MO-1121 QA: 0.02039398 on Platform; the fee reserve and the 27 360-duff Core fee leave 0.01611538.
+        val cap = Dash(1_611_538L)
         service.balances.getValue(SendBalance.PLATFORM).value = Dash(2_039_398L)
         val viewModel = buildViewModel()
         viewModel.goToAmount(coreAddress)
@@ -490,8 +492,8 @@ class ExternalSendViewModelTest {
         )
         assertTrue(over.exceedsBalance)
         assertFalse(over.canContinueAmount)
-        assertTrue(over.copy(amountText = "0.01638708").canContinueAmount)
-        assertFalse(over.copy(amountText = "0.01638709").canContinueAmount)
+        assertTrue(over.copy(amountText = "0.01611538").canContinueAmount)
+        assertFalse(over.copy(amountText = "0.01611539").canContinueAmount)
         // Other pairs keep the balance as the bound while their Max is unknown.
         assertTrue(over.copy(source = SendBalance.SHIELDED, maxSendable = null).canContinueAmount)
     }
@@ -1205,7 +1207,7 @@ class ExternalSendViewModelTest {
             maxSendable = oneDash
         )
         // The Core fee is withdrawn on top of a typed amount: the Max figure itself does not fit.
-        assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), typed.limit)
+        assertEquals(oneDash - Dash(withdrawalCoreFeeDuffs()), typed.limit)
         assertTrue(typed.exceedsBalance)
         assertFalse(typed.canContinueAmount)
         // A Max withdraws it itself.
@@ -1224,19 +1226,20 @@ class ExternalSendViewModelTest {
         // Shielded → Core, not Max: the Core fee is withdrawn on top (and is part of the fee).
         val shieldedSend = ExternalSendConfirm(
             ExternalSendRequest(SendBalance.SHIELDED, toCore, oneDash, false, WALLET_A),
-            FeeEstimate(Dash(2_191), exact = false),
+            // The 2 001-duff pool fee plus the Core fee (27 360 duffs at 144 duffs/byte).
+            FeeEstimate(Dash(2_001 + withdrawalCoreFeeDuffs()), exact = false),
             feeLoading = false
         )
         assertFalse(shieldedSend.coreFeeIncluded)
         assertEquals(oneDash, shieldedSend.recipientAmount)
-        assertEquals(oneDash + Dash(2_191), shieldedSend.total)
+        assertEquals(oneDash + Dash(2_001 + withdrawalCoreFeeDuffs()), shieldedSend.total)
 
         // Shielded → Core Max: the Max itself is withdrawn, the recipient gets it minus the Core fee.
         val shieldedMax = shieldedSend.copy(request = shieldedSend.request.copy(isMax = true))
         assertTrue(shieldedMax.coreFeeIncluded)
         assertFalse(shieldedMax.feeIncluded)
-        assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), shieldedMax.recipientAmount)
-        // What leaves the balance: the Max plus the pool fee (2 191 − 190).
+        assertEquals(oneDash - Dash(withdrawalCoreFeeDuffs()), shieldedMax.recipientAmount)
+        // What leaves the balance: the Max plus the pool fee (the fee less the Core fee).
         assertEquals(oneDash + Dash(2_001), shieldedMax.total)
 
         // Platform / Identity → Core: the recipient gets the confirmed amount.

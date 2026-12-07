@@ -32,7 +32,7 @@ import de.schildbach.wallet.service.platform.sdk.IdentityResolution
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
-import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
@@ -97,7 +97,7 @@ sealed class ExternalSendStatus {
 
 /**
  * Whether a send from [source] to a Core address withdraws [amount][ExternalSendRequest.amount]
- * itself, with DPP taking the asset unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]) out of it:
+ * itself, with DPP taking the asset unlock's Core fee ([withdrawalCoreFeeDuffs]) out of it:
  * a Shielded → Core Max. Every other withdrawal to Core withdraws the fee on top of the amount
  * (`ExternalSendServiceImpl.sendFromShielded`). Shared by the External Send and Internal
  * Transfer confirm sheets.
@@ -119,7 +119,7 @@ internal fun coreToCoreMaxCanExist(balance: Dash): Boolean =
     balance.duffs >= sendAllFeeReserveDuffs(1) + CORE_PAYMENT_DUST_LIMIT_DUFFS
 
 /** What the recipient of a [withdrawalCoreFeeIncluded] withdrawal of [amount] receives. */
-internal fun amountAfterWithdrawalCoreFee(amount: Dash): Dash = amount - Dash(WITHDRAWAL_CORE_FEE_DUFFS)
+internal fun amountAfterWithdrawalCoreFee(amount: Dash): Dash = amount - Dash(withdrawalCoreFeeDuffs())
 
 /**
  * What an amount from [source] may not exceed, given [maxSendable]. A Shielded → Core
@@ -154,7 +154,7 @@ data class ExternalSendConfirm(
 
     /**
      * A Shielded → Core Max withdraws [ExternalSendRequest.amount] itself, and DPP takes the asset
-     * unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]) out of it: the recipient receives the amount
+     * unlock's Core fee ([withdrawalCoreFeeDuffs]) out of it: the recipient receives the amount
      * minus that fee. Every other withdrawal to Core withdraws the fee on top of the amount.
      */
     val coreFeeIncluded: Boolean

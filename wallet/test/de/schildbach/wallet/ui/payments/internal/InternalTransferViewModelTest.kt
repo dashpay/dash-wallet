@@ -29,7 +29,8 @@ import de.schildbach.wallet.service.platform.sdk.SendBalance.CORE
 import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY
 import de.schildbach.wallet.service.platform.sdk.SendBalance.PLATFORM
 import de.schildbach.wallet.service.platform.sdk.SendBalance.SHIELDED
-import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.useSdkWithdrawalCoreFeeRate
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.ui.payments.send.ConfirmNote
 import de.schildbach.wallet.ui.payments.send.ExternalSendInFlightMarker
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
@@ -123,6 +124,7 @@ class InternalTransferViewModelTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(mainDispatcher)
+        useSdkWithdrawalCoreFeeRate()
         executor = InternalTransferExecutor(service, marker, CoroutineScope(UnconfinedTestDispatcher()))
     }
 
@@ -443,7 +445,7 @@ class InternalTransferViewModelTest {
     fun `a Shielded to Core Max confirms the amount minus the Core fee, and sends the Max itself`() {
         service.balances.getValue(SHIELDED).value = twoDash
         service.max[SHIELDED to CORE] = oneDash
-        val fee = Dash(1000 + WITHDRAWAL_CORE_FEE_DUFFS)
+        val fee = Dash(1000 + withdrawalCoreFeeDuffs())
         service.fee = FeeEstimate(fee, exact = false)
         service.gate = CompletableDeferred()
         val viewModel = buildViewModel()
@@ -453,7 +455,7 @@ class InternalTransferViewModelTest {
         val confirm = requireNotNull(viewModel.state.confirm)
         assertEquals(InternalTransferRequest(SHIELDED, CORE, oneDash, true, WALLET_A), confirm.request)
         assertTrue(confirm.coreFeeIncluded)
-        val recipient = oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS)
+        val recipient = oneDash - Dash(withdrawalCoreFeeDuffs())
         assertEquals(recipient, confirm.recipientAmount)
         assertEquals(recipient + fee, confirm.total)
         // Unknown while the fee is loading or unknown, as in the External Send.
@@ -468,7 +470,7 @@ class InternalTransferViewModelTest {
     fun `a typed Shielded to Core amount is received in full, with the fee on top`() {
         service.balances.getValue(SHIELDED).value = twoDash
         service.max[SHIELDED to CORE] = twoDash - Dash(2000)
-        val fee = Dash(1000 + WITHDRAWAL_CORE_FEE_DUFFS)
+        val fee = Dash(1000 + withdrawalCoreFeeDuffs())
         service.fee = FeeEstimate(fee, exact = false)
         val viewModel = buildViewModel()
         viewModel.onSwap() // Shielded → Core
@@ -489,7 +491,7 @@ class InternalTransferViewModelTest {
         viewModel.onSwap() // Shielded → Core
         // Typed: the Core fee is withdrawn on top, so the Max figure itself does not fit.
         viewModel.type("1")
-        assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), viewModel.state.limit)
+        assertEquals(oneDash - Dash(withdrawalCoreFeeDuffs()), viewModel.state.limit)
         assertTrue(viewModel.state.insufficientBalance)
         assertFalse(viewModel.state.canContinue)
         // The Max withdraws that figure itself (the fee comes out of it).
@@ -501,7 +503,7 @@ class InternalTransferViewModelTest {
         assertTrue(request.isMax)
         // The captured Max is validated against the Max bound.
         assertEquals(request, viewModel.confirmedRequest())
-        assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), viewModel.state.limitFor(isMax = false))
+        assertEquals(oneDash - Dash(withdrawalCoreFeeDuffs()), viewModel.state.limitFor(isMax = false))
     }
 
     @Test
@@ -697,7 +699,7 @@ class InternalTransferViewModelTest {
                     val confirm = InternalTransferConfirm(InternalTransferRequest(from, to, oneDash, isMax, WALLET_A), fee, false)
                     val pair = "$from → $to (max=$isMax)"
                     val expected = if (confirm.coreFeeIncluded) {
-                        oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS) + fee.fee
+                        oneDash - Dash(withdrawalCoreFeeDuffs()) + fee.fee
                     } else {
                         oneDash + fee.fee
                     }
