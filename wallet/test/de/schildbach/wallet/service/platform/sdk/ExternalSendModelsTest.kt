@@ -591,4 +591,17 @@ class ExternalSendModelsTest {
             }
         }
     }
+
+    @Test
+    fun confirmAwaitsCoreTopUpRoute_onlyForABelowMinimumCoreToIdentityAmount() {
+        val below = Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS - 1)
+        assertTrue(confirmAwaitsCoreTopUpRoute(SendBalance.CORE, SendBalance.IDENTITY, below))
+        assertFalse(confirmAwaitsCoreTopUpRoute(SendBalance.CORE, SendBalance.IDENTITY, Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)))
+        for (source in SendBalance.entries) {
+            for (destination in SendBalance.entries) {
+                if (source == SendBalance.CORE && destination == SendBalance.IDENTITY) continue
+                assertFalse("$source → $destination", confirmAwaitsCoreTopUpRoute(source, destination, below))
+            }
+        }
+    }
 }

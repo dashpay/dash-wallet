@@ -175,11 +175,12 @@ class InternalTransferFragment : Fragment(), LockScreenAware {
 
     /**
      * Capture what the confirm sheet shows BEFORE authenticating, then transfer exactly that.
-     * A failed or cancelled authentication transfers nothing.
+     * A failed or cancelled authentication transfers nothing. A Core top-up below the minimum may
+     * first wait, briefly, for its route ([InternalTransferViewModel.awaitConfirmedRequest]).
      */
     private fun authenticateAndTransfer() {
-        val request = viewModel.confirmedRequest() ?: return
         viewLifecycleOwner.lifecycleScope.launch {
+            val request = viewModel.awaitConfirmedRequest() ?: return@launch
             val activity = activity ?: return@launch
             if (authManager.authenticate(activity) == null) return@launch
             viewModel.submit(request)

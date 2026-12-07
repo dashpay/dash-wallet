@@ -19,6 +19,7 @@ package de.schildbach.wallet.ui.payments.send
 
 import androidx.lifecycle.SavedStateHandle
 import de.schildbach.wallet.service.platform.sdk.Bech32m
+import de.schildbach.wallet.service.platform.sdk.CONFIRM_TOP_UP_ROUTE_WAIT_MS
 import de.schildbach.wallet.service.platform.sdk.CORE_MIN_IDENTITY_TOP_UP_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
@@ -47,6 +48,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -2205,14 +2207,131 @@ class ExternalSendViewModelTest {
         assertTrue(service.sends.isEmpty())
     }
 
-    @Test
-    fun confirmWhileTheFreshReadIsInFlight_proceeds_theSendTimeCheckIsTheBackstop() {
+    // ── Confirm waits (bounded) for a route read still in flight ─────────────
+
+    private var auths = 0
+
+    /** The Fragment's Confirm: [ExternalSendViewModel.awaitConfirmedRequest], authenticate, submit. */
+    private fun ExternalSendViewModel.tapConfirm() {
+        CoroutineScope(mainDispatcher).launch {
+            val request = awaitConfirmedRequest() ?: return@launch
+            auths++
+            submit(request)
+        }
+    }
+
+    /** The sheet open for a sub-minimum Core top-up, with Continue's fresh route read in flight. */
+    private fun sheetWithReadInFlight(): Pair<ExternalSendViewModel, CompletableDeferred<CoreTopUpRoute>> {
         val (viewModel, _) = pendingCoreTopUp()
-        service.topUpRouteGates[identityId] = CompletableDeferred()
+        val fresh = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGates[identityId] = fresh
         viewModel.onAmountContinue()
-        val request = requireNotNull(viewModel.confirmedRequest())
-        assertTrue(viewModel.submit(request))
-        assertEquals(listOf(request), service.sends.map { it.copy(coreMaxFee = null) })
+        assertNotNull(viewModel.uiState.value.confirm)
+        return viewModel to fresh
+    }
+
+    @Test
+    fun confirm_withTheReadInFlight_waits_andANewLockClosesTheSheetBeforeAuthentication() {
+        val (viewModel, fresh) = sheetWithReadInFlight()
+        viewModel.tapConfirm()
+        assertEquals(0, auths)
+        assertNotNull(viewModel.uiState.value.confirm)
+        fresh.complete(CoreTopUpRoute.NEW_LOCK)
+        assertEquals(0, auths)
+        assertNull(viewModel.uiState.value.confirm)
+        assertEquals(
+            AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)),
+            viewModel.uiState.value.amountProblem
+        )
+        assertTrue(service.sends.isEmpty())
+    }
+
+    @Test
+    fun confirm_withTheReadInFlight_proceedsOnce_whenAResumableLockOrAnUnknownRouteLands() {
+        for (route in listOf(CoreTopUpRoute.RESUMES_LOCK, CoreTopUpRoute.UNKNOWN)) {
+            auths = 0
+            service.sends.clear()
+            val (viewModel, fresh) = sheetWithReadInFlight()
+            viewModel.tapConfirm()
+            assertEquals(0, auths)
+            fresh.complete(route)
+            assertEquals(route.name, 1, auths)
+            assertEquals(route.name, 1, service.sends.size)
+            executor.acknowledge()
+        }
+    }
+
+    @Test
+    fun confirm_withAReadThatNeverReturns_proceedsAfterTheTimeout() {
+        val (viewModel, _) = sheetWithReadInFlight()
+        viewModel.tapConfirm()
+        mainDispatcher.scheduler.advanceTimeBy(CONFIRM_TOP_UP_ROUTE_WAIT_MS - 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(0, auths)
+        mainDispatcher.scheduler.advanceTimeBy(2)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(1, auths)
+        // The send-time check in SdkTransparentTopUp is the backstop from here.
+        assertEquals(1, service.sends.size)
+    }
+
+    @Test
+    fun confirm_tappedThreeTimesWhileWaiting_authenticatesAndSendsOnce() {
+        val (viewModel, fresh) = sheetWithReadInFlight()
+        repeat(3) { viewModel.tapConfirm() }
+        fresh.complete(CoreTopUpRoute.RESUMES_LOCK)
+        assertEquals(1, auths)
+        assertEquals(1, service.sends.size)
+    }
+
+    @Test
+    fun dismissingTheSheetWhileWaiting_proceedsWithNothing_andAReopenedSheetConfirms() {
+        val (viewModel, fresh) = sheetWithReadInFlight()
+        viewModel.tapConfirm()
+        viewModel.onDismissConfirm()
+        fresh.complete(CoreTopUpRoute.RESUMES_LOCK)
+        mainDispatcher.scheduler.advanceTimeBy(CONFIRM_TOP_UP_ROUTE_WAIT_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(0, auths)
+        assertTrue(service.sends.isEmpty())
+
+        // Reopened: Continue's fresh read lands at once (resumable), Confirm goes straight through.
+        service.topUpRouteGates.clear()
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        viewModel.onAmountContinue()
+        viewModel.tapConfirm()
+        assertEquals(1, auths)
+        assertEquals(1, service.sends.size)
+    }
+
+    @Test
+    fun confirm_doesNotWait_whenTheReadIsDone_theAmountIsAtTheMinimum_orThePairIsNotCoreToIdentity() {
+        // The read already landed.
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        val done = coreTopUpViewModel()
+        done.type("0.0001")
+        done.onAmountContinue()
+        done.tapConfirm()
+        assertEquals(1, auths)
+        executor.acknowledge()
+
+        // At the minimum, with a read in flight.
+        service.topUpRouteGates[identityId] = CompletableDeferred()
+        val atMinimum = coreTopUpViewModel()
+        atMinimum.type("0.000505")
+        atMinimum.onAmountContinue()
+        atMinimum.tapConfirm()
+        assertEquals(2, auths)
+        executor.acknowledge()
+
+        // Not Core → Identity.
+        service.balances.getValue(SendBalance.CORE).value = oneDash
+        val toPlatform = buildViewModel()
+        toPlatform.goToAmount(platformAddress)
+        toPlatform.type("0.0001")
+        toPlatform.onAmountContinue()
+        toPlatform.tapConfirm()
+        assertEquals(3, auths)
     }
 
     @Test

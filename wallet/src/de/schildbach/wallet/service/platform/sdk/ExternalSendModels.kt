@@ -423,6 +423,22 @@ internal fun coreTopUpMinimumAmount(source: SendBalance, destinationKind: SendBa
         null
     }
 
+/**
+ * How long Confirm waits, before authentication, for a Core top-up route read still in flight
+ * ([confirmAwaitsCoreTopUpRoute]). Bounded: past it Confirm proceeds and the send-time check in
+ * [SdkTransparentTopUp] is the backstop.
+ */
+internal const val CONFIRM_TOP_UP_ROUTE_WAIT_MS = 3_000L
+
+/**
+ * Whether Confirm of a [source] → [destinationKind] request of [amount] waits for a Core top-up
+ * route read still in flight: a Core → Identity amount below [CORE_MIN_IDENTITY_TOP_UP_DUFFS],
+ * which a new lock would refuse only after authentication. The caller adds the "read in flight"
+ * part; every other request confirms at once.
+ */
+internal fun confirmAwaitsCoreTopUpRoute(source: SendBalance, destinationKind: SendBalance, amount: Dash): Boolean =
+    source == SendBalance.CORE && destinationKind == SendBalance.IDENTITY && amount.duffs < CORE_MIN_IDENTITY_TOP_UP_DUFFS
+
 /** Whether a pair can be sent, and if not, why (the UI maps each to its own copy). */
 enum class SendSupport {
     SUPPORTED,
