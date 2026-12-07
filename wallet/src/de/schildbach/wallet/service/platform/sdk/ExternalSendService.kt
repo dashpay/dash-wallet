@@ -151,7 +151,9 @@ interface ExternalSendService {
      * Fee for a send from [source] into a [destinationKind] balance ([balanceKindOf] of the
      * destination), or null when it cannot be known before the send (never fabricated). [isMax]:
      * the send is the pair's Max, which for Core → Core spends every coin a payment can spend
-     * and so reserves their whole fee.
+     * and so reserves their whole fee. Platform and Identity sources get the iOS wallet's
+     * approximate figures (never exact: Rust meters the real fee at execution), except Identity →
+     * Shielded / Identity, which have none (null).
      */
     suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance, isMax: Boolean = false): FeeEstimate?
 

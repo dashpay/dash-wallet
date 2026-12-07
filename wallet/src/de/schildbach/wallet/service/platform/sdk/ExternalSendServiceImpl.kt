@@ -176,6 +176,40 @@ internal fun classifyCoreSendThrowable(e: Exception): ExternalSendResult = when 
 internal const val PLATFORM_TOP_UP_FEE_RESERVE_CREDITS = 400_000_000L + 500_000L * 16
 
 /**
+ * The approximate fee, in credits, the confirm sheet shows for a Platform → Platform transfer
+ * (0.001 DASH): the iOS wallet's figure, which its executor states as the conservative maximum
+ * of an address-to-address transfer. Display only (Rust meters the real fee at execution); the
+ * send never reads it.
+ */
+internal const val PLATFORM_TO_PLATFORM_FEE_ESTIMATE_CREDITS = 100_000_000L
+
+/**
+ * The approximate fee, in credits, the confirm sheet shows for a Platform → Identity top-up:
+ * the iOS wallet's `observedTopUpTransitionFeeCredits`, the fee observed for an
+ * `IdentityTopUpFromAddressesTransition`. Display only (Rust meters the real fee at execution;
+ * the Max keeps the larger [PLATFORM_TOP_UP_FEE_RESERVE_CREDITS]); the send never reads it.
+ */
+internal const val PLATFORM_TO_IDENTITY_FEE_ESTIMATE_CREDITS = 41_500_000L
+
+/**
+ * The approximate Platform fee, in credits, of an Identity → Core withdrawal: DPP's
+ * `credit_withdrawal` minimum fee (`STATE_TRANSITION_MIN_FEES_VERSION1`), the iOS wallet's
+ * figure, which it calls a lower bound. The confirm sheet shows it plus
+ * [withdrawalCoreFeeCredits] of the live protocol version, the asset unlock's Core fee the send
+ * withdraws on top of the amount (zero before v14). Display only (Rust meters the real fee at
+ * execution).
+ */
+internal const val IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS = 400_000_000L
+
+/**
+ * The approximate fee, in credits, the confirm sheet shows for an Identity → Platform-address
+ * transfer: DPP's `credit_transfer_to_addresses` minimum fee (500 000,
+ * `STATE_TRANSITION_MIN_FEES_VERSION1`) plus one [PLATFORM_ADDRESS_OUTPUT_COST_CREDITS], as the
+ * iOS wallet shows it (a minimum). Display only (Rust meters the real fee at execution).
+ */
+internal const val IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS = 500_000L + PLATFORM_ADDRESS_OUTPUT_COST_CREDITS
+
+/**
  * DPP's `min_identity_funding_amount` (dpp state-transition versions v1–v2): a top-up from
  * addresses must spend at least this many credits in total, or DPP rejects it.
  */
@@ -1363,12 +1397,25 @@ class ExternalSendServiceImpl internal constructor(
      *   the live protocol version ([withdrawalCoreFeeDuffs]: zero before v14), withdrawn on top
      *   of the amount, and reports it as [FeeEstimate.withdrawalCoreFee]; null while the
      *   version is unknown (the send refuses then).
-     * - Platform → *, Identity → *: Rust meters these at execution; no
-     *   pre-send figure exists, so null. (Platform → Core's withdrawal preflight estimate is
-     *   only the fee payer's reserve, not the fee of this exact set of inputs; the Core fee of
-     *   the asset unlock ([withdrawalCoreFeeCredits], from v14) is withdrawn on top of the
-     *   amount, so the recipient still receives the confirmed amount exactly. Platform/Identity →
-     *   Shielded add the shielded compute fee to the metered one.)
+     * - Platform → *, Identity → *: Rust meters the real fee at execution, so each figure is an
+     *   approximation (the iOS wallet's figures; never exact, never read by the send). The source
+     *   pays it on top of the amount, so the confirm sheet's Total is amount + fee, with "~":
+     *   - Platform → Core: the SDK withdrawal preflight's fee
+     *     ([ExternalSendSource.platformWithdrawalPreflight], the fee payer's reserve for every
+     *     withdrawable address, so an upper bound for the inputs the send picks), rounded up to
+     *     duffs, plus the asset unlock's Core fee under the live protocol version
+     *     ([withdrawalCoreFeeCredits]: zero before v14), withdrawn on top of the amount and
+     *     reported as [FeeEstimate.withdrawalCoreFee]. Null when no wallet is bound, the account
+     *     cannot withdraw, the preflight reports no fee, or the version is unknown.
+     *   - Platform → Platform: [PLATFORM_TO_PLATFORM_FEE_ESTIMATE_CREDITS].
+     *   - Platform → Shielded: the SDK's 2-action shielded fee ([ShieldedFeeKind.TRANSFER]).
+     *   - Platform → Identity: [PLATFORM_TO_IDENTITY_FEE_ESTIMATE_CREDITS].
+     *   - Identity → Core: [IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS], plus the asset unlock's Core
+     *     fee under the live protocol version ([withdrawalCoreFeeCredits]), withdrawn on top of
+     *     the amount (as Platform → Core) and reported as [FeeEstimate.withdrawalCoreFee]; null
+     *     while the version is unknown.
+     *   - Identity → Platform: [IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS].
+     *   - Identity → Shielded, Identity → Identity: no figure (the iOS wallet shows none), null.
      */
     private suspend fun estimateFeeInner(
         source: SendBalance,
@@ -1411,8 +1458,59 @@ class ExternalSendServiceImpl internal constructor(
                     FeeEstimate(Dash(poolFee), exact = false)
                 }
             }
-            SendBalance.PLATFORM, SendBalance.IDENTITY -> null
+            SendBalance.PLATFORM -> when (destinationKind) {
+                SendBalance.CORE -> platformToCoreFeeEstimateOrNull()
+                SendBalance.PLATFORM -> approximateCreditsFee(PLATFORM_TO_PLATFORM_FEE_ESTIMATE_CREDITS)
+                SendBalance.SHIELDED ->
+                    this.source.shieldedFeeCredits(ShieldedFeeKind.TRANSFER)?.let(::approximateCreditsFee)
+                SendBalance.IDENTITY -> approximateCreditsFee(PLATFORM_TO_IDENTITY_FEE_ESTIMATE_CREDITS)
+            }
+            SendBalance.IDENTITY -> when (destinationKind) {
+                // From v14 DPP carves the asset unlock's Core fee out of the withdrawn amount, so
+                // the send withdraws it on top of the amount ([sendFromIdentity]): count it in the
+                // fee, as Platform → Core does. Unknown version: no figure.
+                SendBalance.CORE -> withdrawalCoreFeeCreditsOrNull()?.let { coreFee ->
+                    withdrawalFeeEstimate(ceilCreditsToDuffs(IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS), coreFee)
+                }
+                SendBalance.PLATFORM -> approximateCreditsFee(IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS)
+                SendBalance.SHIELDED, SendBalance.IDENTITY -> null
+            }
         }
+
+    /** An approximate (never exact) [FeeEstimate] of [credits], rounded up to whole duffs. */
+    private fun approximateCreditsFee(credits: Long): FeeEstimate =
+        FeeEstimate(Dash(ceilCreditsToDuffs(credits)), exact = false)
+
+    /**
+     * An approximate withdrawal-to-Core [FeeEstimate]: [platformFeeDuffs] plus [coreFeeCredits],
+     * the asset unlock's Core fee of the live protocol version ([withdrawalCoreFeeCredits]),
+     * which the send withdraws on top of the amount; it is also reported as
+     * [FeeEstimate.withdrawalCoreFee], the value the confirm step records and the send checks.
+     */
+    private fun withdrawalFeeEstimate(platformFeeDuffs: Long, coreFeeCredits: Long): FeeEstimate {
+        val coreFeeDuffs = coreFeeCredits / CREDITS_PER_DUFF
+        return FeeEstimate(
+            Dash(Math.addExact(platformFeeDuffs, coreFeeDuffs)),
+            exact = false,
+            withdrawalCoreFee = Dash(coreFeeDuffs)
+        )
+    }
+
+    /**
+     * The Platform → Core fee [estimateFee] shows: the SDK withdrawal preflight's fee (the reads
+     * [platformToCoreMaxDuffsOrNull] makes) rounded up to duffs, plus the Core fee of the live
+     * protocol version ([withdrawalFeeEstimate]). Null when no wallet is bound, the account
+     * cannot withdraw, the preflight reports no fee, or the version is unknown; throws when the
+     * read fails.
+     */
+    private suspend fun platformToCoreFeeEstimateOrNull(): FeeEstimate? {
+        val coreFee = withdrawalCoreFeeCreditsOrNull() ?: return null
+        val walletIdHex = source.boundWalletIdOrNull() ?: return null
+        val preflight = source.platformWithdrawalPreflight(walletIdHex)
+        if (!preflight.canWithdraw) return null
+        val feeCredits = preflight.estimatedFeeCredits.takeIf { it > 0 } ?: return null
+        return withdrawalFeeEstimate(ceilCreditsToDuffs(feeCredits), coreFee)
+    }
 
     /**
      * - Core → Core: the SDK's max-sendable L1 figure, GROSS of the fee: the send pays the

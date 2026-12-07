@@ -1114,14 +1114,104 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
-    fun int37Pairs_haveNoPreSendFee_andNoMax_butPlatformToCore() = runBlocking {
+    fun int37Pairs_haveNoMax_butPlatformToCore() = runBlocking {
         val service = service(source().apply { platformBalances = { listOf(address(1, 900_000_000L)) } })
         for ((from, to) in listOf(SendBalance.PLATFORM to shielded, SendBalance.IDENTITY to shielded)) {
-            assertNull("$from → $to", service.estimateFee(from, balanceKindOf(to)))
             assertNull("$from → $to", service.maxSendable(from, balanceKindOf(to)))
         }
-        assertNull(service.estimateFee(SendBalance.PLATFORM, balanceKindOf(core)))
+        assertNull(service.estimateFee(SendBalance.IDENTITY, balanceKindOf(shielded)))
         assertNotNull(service.maxSendable(SendBalance.PLATFORM, balanceKindOf(core)))
+    }
+
+    // ── Platform / Identity fee estimates (the iOS wallet's figures) ──
+
+    @Test
+    fun platformAndIdentityFees_areTheIosApproximations() = runBlocking {
+        val service = service(source())
+        fun approx(duffs: Long) = FeeEstimate(Dash(duffs), exact = false)
+        val coreFee = Dash(WITHDRAWAL_CORE_FEE_DUFFS)
+        fun withdrawal(duffs: Long) = FeeEstimate(Dash(duffs), exact = false, withdrawalCoreFee = coreFee)
+        // Platform → Core: the preflight's 400_500_000 credits (400_500 duffs) + the 190-duff Core
+        // fee (protocol 14, the fake's default).
+        assertEquals(withdrawal(400_500L + WITHDRAWAL_CORE_FEE_DUFFS), service.estimateFee(SendBalance.PLATFORM, balanceKindOf(core)))
+        // Platform → Platform: 0.001 DASH.
+        assertEquals(approx(100_000L), service.estimateFee(SendBalance.PLATFORM, balanceKindOf(platform)))
+        // Platform → Shielded: the 2-action shielded fee, 2_000_500 credits rounded up.
+        assertEquals(approx(2_001L), service.estimateFee(SendBalance.PLATFORM, balanceKindOf(shielded)))
+        // Platform → Identity: the observed top-up fee, 41_500_000 credits.
+        assertEquals(approx(41_500L), service.estimateFee(SendBalance.PLATFORM, balanceKindOf(ownIdentity)))
+        // Identity → Core: DPP's credit_withdrawal minimum, 400_000_000 credits, + the 190-duff
+        // Core fee withdrawn on top of the amount (as Platform → Core): 400_190_000 credits.
+        assertEquals(400_190_000L, IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS + WITHDRAWAL_CORE_FEE_CREDITS)
+        assertEquals(withdrawal(400_000L + WITHDRAWAL_CORE_FEE_DUFFS), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
+        assertEquals(withdrawal(400_190L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
+        // Identity → Platform: credit_transfer_to_addresses 500_000 + one output 6_000_000 credits.
+        assertEquals(approx(6_500L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(platform)))
+        // No iOS figure: unchanged.
+        assertNull(service.estimateFee(SendBalance.IDENTITY, balanceKindOf(shielded)))
+        assertNull(service.estimateFee(SendBalance.IDENTITY, balanceKindOf(ownIdentity)))
+    }
+
+    /** The Platform / Identity → Core figures follow the withdrawal Core fee rule of the live version. */
+    @Test
+    fun platformAndIdentityToCoreFees_followTheProtocolVersion() = runBlocking {
+        // 13: no Core fee is withdrawn on top; the figure is the Platform fee alone.
+        val v13 = service(source().apply { protocolVersion = { 13 } })
+        assertEquals(
+            FeeEstimate(Dash(400_500L), exact = false, withdrawalCoreFee = Dash(0L)),
+            v13.estimateFee(SendBalance.PLATFORM, balanceKindOf(core))
+        )
+        assertEquals(
+            FeeEstimate(Dash(400_000L), exact = false, withdrawalCoreFee = Dash(0L)),
+            v13.estimateFee(SendBalance.IDENTITY, balanceKindOf(core))
+        )
+        // 14: plus the 190-duff Core fee.
+        val v14 = service(source())
+        assertEquals(
+            FeeEstimate(Dash(400_690L), exact = false, withdrawalCoreFee = Dash(190L)),
+            v14.estimateFee(SendBalance.PLATFORM, balanceKindOf(core))
+        )
+        assertEquals(
+            FeeEstimate(Dash(400_190L), exact = false, withdrawalCoreFee = Dash(190L)),
+            v14.estimateFee(SendBalance.IDENTITY, balanceKindOf(core))
+        )
+        // Unknown (null or a failing read): no figure for either; the other pairs are unaffected.
+        for (unknown in listOf<() -> Int?>({ null }, { throw IllegalStateException("probe failed") })) {
+            val service = service(source().apply { protocolVersion = unknown })
+            assertNull(service.estimateFee(SendBalance.PLATFORM, balanceKindOf(core)))
+            assertNull(service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
+            assertEquals(FeeEstimate(Dash(6_500L), exact = false), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(platform)))
+        }
+    }
+
+    @Test
+    fun platformToCoreFee_roundsThePreflightUp_andIsNullWhenTheAccountCannotWithdraw() = runBlocking {
+        val rounded = source().apply { withdrawalPreflight = { PlatformWithdrawalPreflight(true, 1_000_001L) } }
+        assertEquals(
+            FeeEstimate(Dash(1_001L + WITHDRAWAL_CORE_FEE_DUFFS), exact = false, withdrawalCoreFee = Dash(WITHDRAWAL_CORE_FEE_DUFFS)),
+            service(rounded).estimateFee(SendBalance.PLATFORM, balanceKindOf(core))
+        )
+        val cannot = source().apply { withdrawalPreflight = { PlatformWithdrawalPreflight(false, 0L) } }
+        assertNull(service(cannot).estimateFee(SendBalance.PLATFORM, balanceKindOf(core)))
+        val noFee = source().apply { withdrawalPreflight = { PlatformWithdrawalPreflight(true, 0L) } }
+        assertNull(service(noFee).estimateFee(SendBalance.PLATFORM, balanceKindOf(core)))
+        val unreadable = source().apply { withdrawalPreflight = { error("preflight unreadable") } }
+        assertNull(service(unreadable).estimateFee(SendBalance.PLATFORM, balanceKindOf(core)))
+        val unbound = source(bound = listOf(null))
+        assertNull(service(unbound).estimateFee(SendBalance.PLATFORM, balanceKindOf(core)))
+        // Platform → Shielded: unknown shielded fee stays unknown.
+        val noShieldedFee = object : ExternalSendSource by source() {
+            override suspend fun shieldedFeeCredits(kind: ShieldedFeeKind): Long? = null
+        }
+        assertNull(
+            ExternalSendServiceImpl(
+                noShieldedFee,
+                AddressNetwork.DASH_TESTNET,
+                FakeStore(),
+                ioDispatcher = Dispatchers.Unconfined,
+                fundingSelection = FundingSelectionLock()
+            ).estimateFee(SendBalance.PLATFORM, balanceKindOf(shielded))
+        )
     }
 
     // ── Platform → Core Max ───────────────────────────────────────────
@@ -1694,7 +1784,7 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
-    fun fees_areNullWhereNoPreSendFigureExists() = runBlocking {
+    fun coreAndShieldedFees_areTheirReserves() = runBlocking {
         val service = service(source())
         // The size-based reserve over the pooled UTXO count (2).
         assertEquals(FeeEstimate(Dash(sendAllFeeReserveDuffs(2)), exact = false), service.estimateFee(SendBalance.CORE, balanceKindOf(core)))
@@ -1704,8 +1794,6 @@ class ExternalSendServiceImplTest {
             service.estimateFee(SendBalance.SHIELDED, balanceKindOf(core))
         )
         assertEquals(FeeEstimate(Dash(2_001L), exact = false), service.estimateFee(SendBalance.SHIELDED, balanceKindOf(platform)))
-        assertNull(service.estimateFee(SendBalance.PLATFORM, balanceKindOf(platform)))
-        assertNull(service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
     }
 
     @Test

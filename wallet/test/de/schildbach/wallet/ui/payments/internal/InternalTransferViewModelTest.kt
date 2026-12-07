@@ -732,6 +732,43 @@ class InternalTransferViewModelTest {
     }
 
     @Test
+    fun `every pair's Total is amount plus fee, once the fee is known`() {
+        val fee = FeeEstimate(Dash(100_000), exact = false)
+        for (from in SendBalance.entries) {
+            for (to in SendBalance.entries) {
+                if (from == to) continue
+                for (isMax in listOf(false, true)) {
+                    // The confirmed Core fee rule (protocol 14) a withdrawal to Core records.
+                    val request = InternalTransferRequest(from, to, oneDash, isMax, WALLET_A, Dash(WITHDRAWAL_CORE_FEE_DUFFS))
+                    val confirm = InternalTransferConfirm(request, fee, false)
+                    val pair = "$from → $to (max=$isMax)"
+                    val expected = if (confirm.coreFeeIncluded) {
+                        oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS) + fee.fee
+                    } else {
+                        oneDash + fee.fee
+                    }
+                    assertEquals(pair, expected, confirm.total)
+                    // No Total while the fee is loading or unknown.
+                    assertNull(pair, confirm.copy(fee = null, feeLoading = false).total)
+                }
+            }
+        }
+        // Platform → Platform / Shielded / Identity and Identity → Platform / Core: the fee is
+        // paid on top of the amount (the sheet passes feeIncluded = false, so with an inexact fee
+        // the Total shows "~").
+        val req = { from: SendBalance, to: SendBalance -> InternalTransferRequest(from, to, oneDash, false, WALLET_A) }
+        for ((from, to) in listOf(
+            PLATFORM to CORE,
+            PLATFORM to SHIELDED,
+            PLATFORM to IDENTITY,
+            IDENTITY to CORE,
+            IDENTITY to PLATFORM
+        )) {
+            assertEquals("$from → $to", oneDash + fee.fee, InternalTransferConfirm(req(from, to), fee, false).total)
+        }
+    }
+
+    @Test
     fun `submit runs exactly the confirmed request and mirrors the executor`() {
         service.balances.getValue(CORE).value = twoDash
         service.gate = CompletableDeferred()

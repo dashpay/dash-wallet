@@ -114,10 +114,14 @@ internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isM
 internal fun withdrawsToCore(source: SendBalance, toCore: Boolean): Boolean = toCore && source != SendBalance.CORE
 
 /**
- * The Core fee a withdrawal to Core is confirmed under: a Shielded → Core sheet's own figure
- * ([FeeEstimate.withdrawalCoreFee] of [fee], part of the fee and recipient it shows); for Platform
- * / Identity → Core, whose fee is metered and not shown, [readLive] (the live version's rule,
- * [ExternalSendService.withdrawalCoreFee]). Null for every other pair, or while unknown.
+ * The Core fee a withdrawal to Core is confirmed under. Whenever the sheet's estimate carries one
+ * ([FeeEstimate.withdrawalCoreFee] of [fee]: Shielded, Platform and Identity → Core estimates
+ * include it in the fee they show), that value, so the figure shown and the fee the send checks
+ * are one value. Without it, a Platform / Identity → Core sheet (whose estimate can be missing,
+ * e.g. the withdrawal preflight is unreadable, while the send can still go through) falls back to
+ * [readLive], the live version's rule ([ExternalSendService.withdrawalCoreFee]); a Shielded →
+ * Core sheet does not, because its recipient and fee figures come from that estimate. Null for
+ * every other pair, or while unknown.
  */
 internal suspend fun confirmedWithdrawalCoreFee(
     source: SendBalance,
@@ -126,7 +130,8 @@ internal suspend fun confirmedWithdrawalCoreFee(
     readLive: suspend () -> Dash?
 ): Dash? = when {
     !withdrawsToCore(source, toCore) -> null
-    source == SendBalance.SHIELDED -> fee?.withdrawalCoreFee
+    fee?.withdrawalCoreFee != null -> fee.withdrawalCoreFee
+    source == SendBalance.SHIELDED -> null
     else -> readLive()
 }
 
