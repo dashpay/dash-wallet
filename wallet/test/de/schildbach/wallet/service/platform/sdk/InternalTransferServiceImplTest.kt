@@ -676,7 +676,7 @@ class InternalTransferServiceImplTest {
         assertEquals(fee, service.estimateFee(CORE, PLATFORM))
         assertEquals(Dash(5000), service.maxSendable(CORE, PLATFORM))
         // Identity → Shielded is the own self-shield, metered by Rust: never the External Send's
-        // figures, so null like every identity source.
+        // figures, so null.
         external.pairFees[IDENTITY to SHIELDED] = fee
         external.pairMax[IDENTITY to SHIELDED] = Dash(5000)
         assertNull(service.estimateFee(IDENTITY, SHIELDED))
@@ -687,13 +687,18 @@ class InternalTransferServiceImplTest {
         assertNull(service.estimateFee(CORE, CORE))
         assertNull(service.maxSendable(CORE, CORE))
         assertNull(service.estimateFee(PLATFORM, SHIELDED))
-        // Platform → Core asks the External Send's own figures (null today: metered by Rust).
+        // Platform → Core asks the External Send's own figures (here unset, so null).
         assertNull(service.estimateFee(PLATFORM, CORE))
         assertNull(service.maxSendable(PLATFORM, CORE))
         external.pairFees[PLATFORM to CORE] = fee
         external.pairMax[PLATFORM to CORE] = Dash(5000)
         assertEquals(fee, service.estimateFee(PLATFORM, CORE))
         assertEquals(Dash(5000), service.maxSendable(PLATFORM, CORE))
+        // Identity → Core / Platform: the External Send's (iOS) figures.
+        external.pairFees[IDENTITY to CORE] = fee
+        external.pairFees[IDENTITY to PLATFORM] = fee
+        assertEquals(fee, service.estimateFee(IDENTITY, CORE))
+        assertEquals(fee, service.estimateFee(IDENTITY, PLATFORM))
     }
 
     @Test
