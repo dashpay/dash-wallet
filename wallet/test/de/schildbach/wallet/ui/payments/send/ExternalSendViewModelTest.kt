@@ -22,7 +22,6 @@ import de.schildbach.wallet.service.platform.sdk.Bech32m
 import de.schildbach.wallet.service.platform.sdk.CORE_MIN_IDENTITY_TOP_UP_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
-import de.schildbach.wallet.service.platform.sdk.CORE_TOP_UP_ROUTE_WAIT_MS
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
@@ -2116,10 +2115,10 @@ class ExternalSendViewModelTest {
         assertTrue(toPlatform.canContinueAmount)
     }
 
-    // ── Continue with the Core top-up route unread: a bounded wait ───────────
+    // ── Continue never waits; it re-reads the Core top-up route ──────────────
 
-    /** Core → own identity with the route read held open and a sub-minimum amount typed. */
-    private fun waitingCoreTopUp(): Pair<ExternalSendViewModel, CompletableDeferred<CoreTopUpRoute>> {
+    /** Core → own identity with a sub-minimum amount typed, the first route read held open. */
+    private fun pendingCoreTopUp(): Pair<ExternalSendViewModel, CompletableDeferred<CoreTopUpRoute>> {
         val gate = CompletableDeferred<CoreTopUpRoute>()
         service.topUpRouteGates[identityId] = gate
         val viewModel = coreTopUpViewModel()
@@ -2130,72 +2129,60 @@ class ExternalSendViewModelTest {
     }
 
     @Test
-    fun continue_withTheRouteUnread_waits_andANewLockKeepsThePageWithBelowMinimum() {
-        val (viewModel, gate) = waitingCoreTopUp()
+    fun continue_opensTheSheetAtOnce_withTheRouteUnreadOrUnknown() {
+        val (unread, _) = pendingCoreTopUp()
+        unread.onAmountContinue()
+        assertEquals(Dash(10_000), unread.uiState.value.confirm?.request?.amount)
+
+        service.topUpRouteGates.clear()
+        service.topUpRoute = CoreTopUpRoute.UNKNOWN
+        val unknown = coreTopUpViewModel()
+        unknown.type("0.0001")
+        unknown.onAmountContinue()
+        assertEquals(Dash(10_000), unknown.uiState.value.confirm?.request?.amount)
+    }
+
+    @Test
+    fun continue_readsTheRouteAgain_soACachedUnknownIsRefreshed() {
+        service.topUpRoute = CoreTopUpRoute.UNKNOWN
+        val viewModel = coreTopUpViewModel()
+        assertEquals(CoreTopUpRoute.UNKNOWN, viewModel.uiState.value.coreTopUpRoute)
+        val reads = service.topUpRouteReads.size
+        viewModel.type("0.0001")
+        // An identity attached since: the next top-up builds a new lock.
+        service.topUpRoute = CoreTopUpRoute.NEW_LOCK
         viewModel.onAmountContinue()
-        assertNull(viewModel.uiState.value.confirm)
-        gate.complete(CoreTopUpRoute.NEW_LOCK)
+        assertEquals(reads + 1, service.topUpRouteReads.size)
+        assertEquals(CoreTopUpRoute.NEW_LOCK, viewModel.uiState.value.coreTopUpRoute)
+        // The sheet opened at once; Confirm now takes the user back to the page, which says why.
+        assertNull(viewModel.confirmedRequest())
         assertNull(viewModel.uiState.value.confirm)
         assertEquals(
             AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)),
             viewModel.uiState.value.amountProblem
         )
-        assertEquals(0, service.feeReads)
+        assertTrue(service.sends.isEmpty())
     }
 
     @Test
-    fun continue_withTheRouteUnread_opensTheSheetOnceAResumableLockOrAnUnknownRouteLands() {
-        for (route in listOf(CoreTopUpRoute.RESUMES_LOCK, CoreTopUpRoute.UNKNOWN)) {
-            val (viewModel, gate) = waitingCoreTopUp()
-            viewModel.onAmountContinue()
-            assertNull(viewModel.uiState.value.confirm)
-            gate.complete(route)
-            assertEquals(route.name, Dash(10_000), viewModel.uiState.value.confirm?.request?.amount)
-        }
-    }
-
-    @Test
-    fun continue_withARouteReadThatNeverReturns_opensTheSheetAfterTheTimeout() {
-        val (viewModel, _) = waitingCoreTopUp()
+    fun continue_onlyReadsTheRouteForCoreToIdentity() {
+        service.balances.getValue(SendBalance.CORE).value = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        viewModel.type("0.001")
         viewModel.onAmountContinue()
-        mainDispatcher.scheduler.advanceTimeBy(CORE_TOP_UP_ROUTE_WAIT_MS - 1)
-        mainDispatcher.scheduler.runCurrent()
-        assertNull(viewModel.uiState.value.confirm)
-        mainDispatcher.scheduler.advanceTimeBy(2)
-        mainDispatcher.scheduler.runCurrent()
-        assertEquals(Dash(10_000), viewModel.uiState.value.confirm?.request?.amount)
-    }
-
-    @Test
-    fun continue_tappedAgainWhileWaiting_opensOneSheet() {
-        val (viewModel, gate) = waitingCoreTopUp()
-        repeat(3) { viewModel.onAmountContinue() }
-        assertEquals(1, service.topUpRouteReads.size)
-        gate.complete(CoreTopUpRoute.RESUMES_LOCK)
         assertNotNull(viewModel.uiState.value.confirm)
-        assertEquals(1, service.feeReads)
-    }
-
-    @Test
-    fun continue_isDroppedWhenTheAmountChangesWhileWaiting() {
-        val (viewModel, gate) = waitingCoreTopUp()
-        viewModel.onAmountContinue()
-        viewModel.type("1")
-        gate.complete(CoreTopUpRoute.RESUMES_LOCK)
-        assertNull(viewModel.uiState.value.confirm)
-        // A new Continue works for the new amount.
-        viewModel.onAmountContinue()
-        assertEquals(Dash(11_000), viewModel.uiState.value.confirm?.request?.amount)
+        assertTrue(service.topUpRouteReads.isEmpty())
     }
 
     @Test
     fun aNewLockLandingWhileTheSheetIsOpen_closesItOnConfirm_neverADeadConfirm() {
-        val (viewModel, gate) = waitingCoreTopUp()
+        val (viewModel, _) = pendingCoreTopUp()
+        val fresh = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGates[identityId] = fresh
         viewModel.onAmountContinue()
-        mainDispatcher.scheduler.advanceTimeBy(CORE_TOP_UP_ROUTE_WAIT_MS + 1)
-        mainDispatcher.scheduler.runCurrent()
         assertNotNull(viewModel.uiState.value.confirm)
-        gate.complete(CoreTopUpRoute.NEW_LOCK)
+        fresh.complete(CoreTopUpRoute.NEW_LOCK)
         assertNull(viewModel.confirmedRequest())
         assertNull(viewModel.uiState.value.confirm)
         assertEquals(
@@ -2207,14 +2194,41 @@ class ExternalSendViewModelTest {
 
     @Test
     fun aNewLockLandingDuringAuthentication_refusesTheSubmit_andClosesTheSheet() {
-        val (viewModel, gate) = waitingCoreTopUp()
+        val (viewModel, _) = pendingCoreTopUp()
+        val fresh = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGates[identityId] = fresh
         viewModel.onAmountContinue()
-        mainDispatcher.scheduler.advanceTimeBy(CORE_TOP_UP_ROUTE_WAIT_MS + 1)
-        mainDispatcher.scheduler.runCurrent()
         val request = requireNotNull(viewModel.confirmedRequest())
-        gate.complete(CoreTopUpRoute.NEW_LOCK)
+        fresh.complete(CoreTopUpRoute.NEW_LOCK)
         assertFalse(viewModel.submit(request))
         assertNull(viewModel.uiState.value.confirm)
         assertTrue(service.sends.isEmpty())
+    }
+
+    @Test
+    fun confirmWhileTheFreshReadIsInFlight_proceeds_theSendTimeCheckIsTheBackstop() {
+        val (viewModel, _) = pendingCoreTopUp()
+        service.topUpRouteGates[identityId] = CompletableDeferred()
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        assertTrue(viewModel.submit(request))
+        assertEquals(listOf(request), service.sends.map { it.copy(coreMaxFee = null) })
+    }
+
+    @Test
+    fun editingTheAmountThenContinue_alwaysOpensTheSheet_andNothingOpensWithoutATap() {
+        val (viewModel, gate) = pendingCoreTopUp()
+        viewModel.onAmountContinue()
+        viewModel.onDismissConfirm()
+        viewModel.type("1")
+        gate.complete(CoreTopUpRoute.RESUMES_LOCK)
+        // A route landing never opens a sheet by itself.
+        assertNull(viewModel.uiState.value.confirm)
+        viewModel.onKeyInput("back")
+        assertNull(viewModel.uiState.value.confirm)
+        // Every tap opens the sheet for the amount on show.
+        viewModel.type("2")
+        viewModel.onAmountContinue()
+        assertEquals(Dash(12_000), viewModel.uiState.value.confirm?.request?.amount)
     }
 }

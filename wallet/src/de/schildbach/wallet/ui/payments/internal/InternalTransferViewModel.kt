@@ -21,7 +21,6 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
-import de.schildbach.wallet.service.platform.sdk.CORE_TOP_UP_ROUTE_WAIT_MS
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendServiceImpl
@@ -30,7 +29,6 @@ import de.schildbach.wallet.service.platform.sdk.InternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.InternalTransferService
 import de.schildbach.wallet.service.platform.sdk.InternalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.SendBalance
-import de.schildbach.wallet.service.platform.sdk.awaitsCoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
 import de.schildbach.wallet.service.platform.sdk.defaultInternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
@@ -64,7 +62,6 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
@@ -280,9 +277,6 @@ class InternalTransferViewModel @Inject constructor(
     private var balanceGeneration = 0
     private var topUpRouteJob: Job? = null
     private var topUpRouteGeneration = 0
-
-    /** A Continue waiting for the Core top-up route ([onContinue]); further taps are ignored. */
-    private var continueJob: Job? = null
 
     /**
      * The page is on show ([onPageVisible]): the From balance and Max are read (Platform and
@@ -539,20 +533,20 @@ class InternalTransferViewModel @Inject constructor(
      * lands. The route on show is kept until the new one lands: it was read for this same pair
      * (a pair change clears it, [setPair]).
      */
-    private fun checkCoreTopUpRoute(): Job? {
+    private fun checkCoreTopUpRoute() {
         topUpRouteJob?.cancel()
         topUpRouteJob = null
         val generation = ++topUpRouteGeneration
         val state = _uiState.value
-        if (state.from != SendBalance.CORE || state.to != SendBalance.IDENTITY) return null
-        return viewModelScope.launch {
+        if (state.from != SendBalance.CORE || state.to != SendBalance.IDENTITY) return
+        topUpRouteJob = viewModelScope.launch {
             val route = service.coreTopUpRoute()
             if (generation == topUpRouteGeneration) {
                 _uiState.update {
                     if (it.from == SendBalance.CORE && it.to == SendBalance.IDENTITY) it.copy(coreTopUpRoute = route) else it
                 }
             }
-        }.also { topUpRouteJob = it }
+        }
     }
 
     // ── Amount ───────────────────────────────────────────────────────────────
@@ -605,30 +599,18 @@ class InternalTransferViewModel @Inject constructor(
     // ── Confirm and transfer ─────────────────────────────────────────────────
 
     /**
-     * Continue: opens the confirm sheet. A Core → Identity amount below the top-up minimum whose
-     * route is not read yet ([awaitsCoreTopUpRoute]) first waits for that read (started if none is
-     * running), at most [CORE_TOP_UP_ROUTE_WAIT_MS]: a new lock then leaves the page showing
-     * [AmountEntryProblem.BelowMinimum] and no sheet; a resumable lock, an unknown route or the
-     * timeout opens the sheet. Taps while waiting are ignored, and the wait is dropped if the
-     * pair or amount changed meanwhile.
+     * Continue: opens the confirm sheet at once, never waiting. For Core → Identity it also starts
+     * a fresh top-up route read ([checkCoreTopUpRoute], not awaited) whose result replaces the
+     * cached route when it lands, so a stale UNKNOWN or RESUMES_LOCK is always re-checked. A new
+     * lock that lands while the sheet is open makes Confirm ([confirmedRequest], [submit], through
+     * [stillValid]) close it back to the form with BelowMinimum. A Confirm before the read lands
+     * proceeds; the send-time check in `SdkTransparentTopUp` refuses a sub-minimum new lock.
      */
     fun onContinue() {
-        if (continueJob?.isActive == true) return
         val state = _uiState.value
         if (!state.canContinue) return
-        if (!awaitsCoreTopUpRoute(state.from, state.to, state.coreTopUpRoute, state.amount)) {
-            openConfirm(state)
-            return
-        }
-        val read = topUpRouteJob?.takeIf { it.isActive } ?: checkCoreTopUpRoute()
-        continueJob = viewModelScope.launch {
-            withTimeoutOrNull(CORE_TOP_UP_ROUTE_WAIT_MS) { read?.join() }
-            val now = _uiState.value
-            val unchanged = now.from == state.from && now.to == state.to &&
-                now.amount == state.amount && now.isMax == state.isMax && now.confirm == null
-            // A new lock makes canContinue false and the page says why.
-            if (unchanged && now.canContinue) openConfirm(now)
-        }
+        openConfirm(state)
+        if (state.from == SendBalance.CORE && state.to == SendBalance.IDENTITY) checkCoreTopUpRoute()
     }
 
     private fun openConfirm(state: InternalTransferUIState) {

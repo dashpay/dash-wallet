@@ -423,29 +423,6 @@ internal fun coreTopUpMinimumAmount(source: SendBalance, destinationKind: SendBa
         null
     }
 
-/**
- * How long Continue waits for an unread Core top-up route ([awaitsCoreTopUpRoute]) before it opens
- * the confirm sheet anyway (the route then counts as unknown and the send decides). Bounded, so a
- * read that never returns (the SDK not started) delays Continue by at most this, never blocks it.
- */
-internal const val CORE_TOP_UP_ROUTE_WAIT_MS = 3_000L
-
-/**
- * Whether Continue must first wait (at most [CORE_TOP_UP_ROUTE_WAIT_MS]) for the Core top-up route:
- * a Core → Identity [amount] below [CORE_MIN_IDENTITY_TOP_UP_DUFFS] while the [route] is not read
- * yet (null). A new lock would refuse it, so the sheet opens only once a new lock is ruled out or
- * the wait times out. At or above the minimum, and for every other pair, nothing waits.
- */
-internal fun awaitsCoreTopUpRoute(
-    source: SendBalance,
-    destinationKind: SendBalance,
-    route: CoreTopUpRoute?,
-    amount: Dash
-): Boolean = source == SendBalance.CORE &&
-    destinationKind == SendBalance.IDENTITY &&
-    route == null &&
-    amount.duffs < CORE_MIN_IDENTITY_TOP_UP_DUFFS
-
 /** Whether a pair can be sent, and if not, why (the UI maps each to its own copy). */
 enum class SendSupport {
     SUPPORTED,

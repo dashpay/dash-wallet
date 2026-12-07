@@ -23,7 +23,6 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
-import de.schildbach.wallet.service.platform.sdk.CORE_TOP_UP_ROUTE_WAIT_MS
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
@@ -35,7 +34,6 @@ import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
-import de.schildbach.wallet.service.platform.sdk.awaitsCoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
 import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
@@ -70,7 +68,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
@@ -460,9 +457,6 @@ class ExternalSendViewModel internal constructor(
     private var identityJob: Job? = null
     private var ownIdentityJob: Job? = null
     private var topUpRouteJob: Job? = null
-
-    /** A Continue waiting for the Core top-up route ([onAmountContinue]); further taps are ignored. */
-    private var continueJob: Job? = null
     private var feeJob: Job? = null
 
     init {
@@ -626,7 +620,6 @@ class ExternalSendViewModel internal constructor(
         }
         savedState[KEY_STEP] = ExternalSendStep.AMOUNT.name
         saveAmount()
-        continueJob?.cancel()
         if (!sameDestination || _uiState.value.identityResolution == null) {
             checkIdentity(destination)
         }
@@ -840,15 +833,15 @@ class ExternalSendViewModel internal constructor(
      * [destination] is still the one shown, so a stale route never applies to another identity.
      * The route on show is kept until the new one lands: it was read for this same identity.
      */
-    private fun checkCoreTopUpRoute(destination: SendDestination): Job? {
+    private fun checkCoreTopUpRoute(destination: SendDestination) {
         topUpRouteJob?.cancel()
         topUpRouteJob = null
-        if (destination !is SendDestination.Identity) return null
+        if (destination !is SendDestination.Identity) return
         val id = destination.identityIdBase58
-        return viewModelScope.launch {
+        topUpRouteJob = viewModelScope.launch {
             val route = service.coreTopUpRoute(id)
             _uiState.update { if (it.destination == destination) it.copy(coreTopUpRoute = route) else it }
-        }.also { topUpRouteJob = it }
+        }
     }
 
     /**
@@ -869,30 +862,20 @@ class ExternalSendViewModel internal constructor(
     // ── Confirm and send ─────────────────────────────────────────────────────
 
     /**
-     * Continue: opens the confirm sheet. A Core → Identity amount below the top-up minimum whose
-     * route is not read yet ([awaitsCoreTopUpRoute]) first waits for that read (started if none is
-     * running), at most [CORE_TOP_UP_ROUTE_WAIT_MS]: a new lock then leaves the page showing
-     * [AmountEntryProblem.BelowMinimum] and no sheet; a resumable lock, an unknown route or the
-     * timeout opens the sheet. Taps while waiting are ignored, and the wait is dropped if the
-     * destination, source or amount changed meanwhile.
+     * Continue: opens the confirm sheet at once, never waiting. For a Core → Identity send it also
+     * starts a fresh top-up route read ([checkCoreTopUpRoute], not awaited) whose result replaces
+     * the cached route when it lands, so a stale UNKNOWN or RESUMES_LOCK is always re-checked. A
+     * new lock that lands while the sheet is open makes Confirm ([confirmedRequest], [submit])
+     * close it back to the amount page with BelowMinimum. A Confirm before the read lands
+     * proceeds; [SdkTransparentTopUp]'s send-time check refuses a sub-minimum new lock.
      */
     fun onAmountContinue() {
-        if (continueJob?.isActive == true) return
         val state = _uiState.value
         if (!state.canContinueAmount) return
         val destination = state.destination ?: return
-        if (!awaitsCoreTopUpRoute(state.source, balanceKindOf(destination), state.coreTopUpRoute, state.amount)) {
-            openConfirm(state, destination)
-            return
-        }
-        val read = topUpRouteJob?.takeIf { it.isActive } ?: checkCoreTopUpRoute(destination)
-        continueJob = viewModelScope.launch {
-            withTimeoutOrNull(CORE_TOP_UP_ROUTE_WAIT_MS) { read?.join() }
-            val now = _uiState.value
-            val unchanged = now.destination == destination && now.source == state.source &&
-                now.amount == state.amount && now.isMax == state.isMax && now.confirm == null
-            // A new lock makes canContinueAmount false and the page says why.
-            if (unchanged && now.canContinueAmount) openConfirm(now, destination)
+        openConfirm(state, destination)
+        if (state.source == SendBalance.CORE && destination is SendDestination.Identity) {
+            checkCoreTopUpRoute(destination)
         }
     }
 
@@ -1047,7 +1030,6 @@ class ExternalSendViewModel internal constructor(
                 true
             }
             state.step == ExternalSendStep.AMOUNT -> {
-                continueJob?.cancel()
                 _uiState.update { it.copy(step = ExternalSendStep.ADDRESS) }
                 savedState[KEY_STEP] = ExternalSendStep.ADDRESS.name
                 true

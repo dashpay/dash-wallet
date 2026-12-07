@@ -19,7 +19,6 @@ package de.schildbach.wallet.ui.payments.internal
 
 import androidx.lifecycle.SavedStateHandle
 import de.schildbach.wallet.service.platform.sdk.CORE_MIN_IDENTITY_TOP_UP_DUFFS
-import de.schildbach.wallet.service.platform.sdk.CORE_TOP_UP_ROUTE_WAIT_MS
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendServiceImpl
@@ -1189,10 +1188,10 @@ class InternalTransferViewModelTest {
         assertTrue(state.canContinue)
     }
 
-    // ── Continue with the Core top-up route unread: a bounded wait ───────────
+    // ── Continue never waits; it re-reads the Core top-up route ──────────────
 
-    /** Core → Identity with the route read held open and a sub-minimum amount typed. */
-    private fun waitingCoreTopUp(): Pair<InternalTransferViewModel, CompletableDeferred<CoreTopUpRoute>> {
+    /** Core → Identity with a sub-minimum amount typed, the route reads held open. */
+    private fun pendingCoreTopUp(): Pair<InternalTransferViewModel, CompletableDeferred<CoreTopUpRoute>> {
         val gate = CompletableDeferred<CoreTopUpRoute>()
         service.topUpRouteGate = gate
         val viewModel = coreToIdentityViewModel()
@@ -1203,69 +1202,58 @@ class InternalTransferViewModelTest {
     }
 
     @Test
-    fun `Continue with the route unread waits, and a new lock keeps the page with BelowMinimum`() {
-        val (viewModel, gate) = waitingCoreTopUp()
-        viewModel.onContinue()
-        assertNull(viewModel.state.confirm)
-        gate.complete(CoreTopUpRoute.NEW_LOCK)
-        assertNull(viewModel.state.confirm)
-        assertEquals(AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)), viewModel.state.amountProblem)
-        assertEquals(0, service.feeReads)
+    fun `Continue opens the sheet at once with the route unread or unknown`() {
+        val (unread, _) = pendingCoreTopUp()
+        unread.onContinue()
+        assertEquals(Dash(10_000), unread.state.confirm?.request?.amount)
+
+        service.topUpRouteGate = null
+        service.topUpRoute = CoreTopUpRoute.UNKNOWN
+        val unknown = coreToIdentityViewModel()
+        unknown.type("0.0001")
+        unknown.onContinue()
+        assertEquals(Dash(10_000), unknown.state.confirm?.request?.amount)
     }
 
     @Test
-    fun `Continue with the route unread opens the sheet once a resumable lock or an unknown route lands`() {
-        for (route in listOf(CoreTopUpRoute.RESUMES_LOCK, CoreTopUpRoute.UNKNOWN)) {
-            val (viewModel, gate) = waitingCoreTopUp()
-            viewModel.onContinue()
-            assertNull(viewModel.state.confirm)
-            gate.complete(route)
-            assertEquals(route.name, Dash(10_000), viewModel.state.confirm?.request?.amount)
-        }
-    }
-
-    @Test
-    fun `Continue with a route read that never returns opens the sheet after the timeout`() {
-        val (viewModel, _) = waitingCoreTopUp()
-        viewModel.onContinue()
-        mainDispatcher.scheduler.advanceTimeBy(CORE_TOP_UP_ROUTE_WAIT_MS - 1)
-        mainDispatcher.scheduler.runCurrent()
-        assertNull(viewModel.state.confirm)
-        mainDispatcher.scheduler.advanceTimeBy(2)
-        mainDispatcher.scheduler.runCurrent()
-        assertEquals(Dash(10_000), viewModel.state.confirm?.request?.amount)
-    }
-
-    @Test
-    fun `Continue tapped again while waiting opens one sheet`() {
-        val (viewModel, gate) = waitingCoreTopUp()
+    fun `Continue reads the route again, so a cached UNKNOWN is refreshed`() {
+        service.topUpRoute = CoreTopUpRoute.UNKNOWN
+        val viewModel = coreToIdentityViewModel()
+        assertEquals(CoreTopUpRoute.UNKNOWN, viewModel.state.coreTopUpRoute)
         val reads = service.topUpRouteReads
-        repeat(3) { viewModel.onContinue() }
-        assertEquals(reads, service.topUpRouteReads)
-        gate.complete(CoreTopUpRoute.RESUMES_LOCK)
-        assertNotNull(viewModel.state.confirm)
-        assertEquals(1, service.feeReads)
+        viewModel.type("0.0001")
+        service.topUpRoute = CoreTopUpRoute.NEW_LOCK
+        viewModel.onContinue()
+        assertEquals(reads + 1, service.topUpRouteReads)
+        assertEquals(CoreTopUpRoute.NEW_LOCK, viewModel.state.coreTopUpRoute)
+        assertNull(viewModel.confirmedRequest())
+        assertNull(viewModel.state.confirm)
+        assertFalse(viewModel.state.confirmRefused)
+        assertEquals(AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)), viewModel.state.amountProblem)
+        assertTrue(service.transfers.isEmpty())
     }
 
     @Test
-    fun `Continue is dropped when the amount changes while waiting`() {
-        val (viewModel, gate) = waitingCoreTopUp()
+    fun `Continue only reads the route for Core to Identity`() {
+        service.balances.getValue(CORE).value = oneDash
+        val viewModel = buildViewModel()
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(PLATFORM)
+        val reads = service.topUpRouteReads
+        viewModel.type("0.001")
         viewModel.onContinue()
-        viewModel.type("1")
-        gate.complete(CoreTopUpRoute.RESUMES_LOCK)
-        assertNull(viewModel.state.confirm)
-        viewModel.onContinue()
-        assertEquals(Dash(11_000), viewModel.state.confirm?.request?.amount)
+        assertNotNull(viewModel.state.confirm)
+        assertEquals(reads, service.topUpRouteReads)
     }
 
     @Test
     fun `a new lock landing while the sheet is open closes it on Confirm, never a dead Confirm`() {
-        val (viewModel, gate) = waitingCoreTopUp()
+        val (viewModel, _) = pendingCoreTopUp()
+        val fresh = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGate = fresh
         viewModel.onContinue()
-        mainDispatcher.scheduler.advanceTimeBy(CORE_TOP_UP_ROUTE_WAIT_MS + 1)
-        mainDispatcher.scheduler.runCurrent()
         assertNotNull(viewModel.state.confirm)
-        gate.complete(CoreTopUpRoute.NEW_LOCK)
+        fresh.complete(CoreTopUpRoute.NEW_LOCK)
         assertNull(viewModel.confirmedRequest())
         assertNull(viewModel.state.confirm)
         // Not "confirm refused": the page says why.
@@ -1276,15 +1264,40 @@ class InternalTransferViewModelTest {
 
     @Test
     fun `a new lock landing during authentication refuses the submit and closes the sheet`() {
-        val (viewModel, gate) = waitingCoreTopUp()
+        val (viewModel, _) = pendingCoreTopUp()
+        val fresh = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGate = fresh
         viewModel.onContinue()
-        mainDispatcher.scheduler.advanceTimeBy(CORE_TOP_UP_ROUTE_WAIT_MS + 1)
-        mainDispatcher.scheduler.runCurrent()
         val request = requireNotNull(viewModel.confirmedRequest())
-        gate.complete(CoreTopUpRoute.NEW_LOCK)
+        fresh.complete(CoreTopUpRoute.NEW_LOCK)
         assertFalse(viewModel.submit(request))
         assertNull(viewModel.state.confirm)
         assertFalse(viewModel.state.confirmRefused)
         assertTrue(service.transfers.isEmpty())
+    }
+
+    @Test
+    fun `Confirm while the fresh read is in flight proceeds, the send-time check is the backstop`() {
+        val (viewModel, _) = pendingCoreTopUp()
+        service.topUpRouteGate = CompletableDeferred()
+        viewModel.onContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        assertTrue(viewModel.submit(request))
+        assertEquals(listOf(request), service.transfers)
+    }
+
+    @Test
+    fun `editing the amount then Continue always opens the sheet, and nothing opens without a tap`() {
+        val (viewModel, gate) = pendingCoreTopUp()
+        viewModel.onContinue()
+        viewModel.onDismissConfirm()
+        viewModel.type("1")
+        gate.complete(CoreTopUpRoute.RESUMES_LOCK)
+        assertNull(viewModel.state.confirm)
+        viewModel.onKeyInput("back")
+        assertNull(viewModel.state.confirm)
+        viewModel.type("2")
+        viewModel.onContinue()
+        assertEquals(Dash(12_000), viewModel.state.confirm?.request?.amount)
     }
 }
