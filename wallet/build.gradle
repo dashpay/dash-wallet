@@ -314,7 +314,7 @@ android {
         minSdkVersion 29
         targetSdkVersion 36
         // version code: MMmmppbb; MM = Major Version, mm = minor version, pp == patch version, bb = build
-        versionCode project.hasProperty('versionCode') ? project.property('versionCode') as int : 12010002
+        versionCode project.hasProperty('versionCode') ? project.property('versionCode') as int : 12010003
         versionName project.hasProperty('versionName') ? project.property('versionName') : "12.1.0"
         multiDexEnabled true
         generatedDensities = ['hdpi', 'xhdpi']
