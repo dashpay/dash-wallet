@@ -244,6 +244,22 @@
     <string name="view_seed_done">Done</string>
     <string name="view_seed_title">Recovery Phrase</string>
     <string name="transaction_result_view_on_explorer">View in Block Explorer</string>
+    <string name="transaction_remove_not_on_network">Remove if Not on Network</string>
+    <string name="transaction_remove_confirm_title">Remove this transaction?</string>
+    <string name="transaction_remove_confirm_message">Dash Wallet first asks a block explorer about this transaction. If the network does not have it, it is removed from this device together with any unconfirmed transaction it depends on that the network does not have either, and any unconfirmed transaction that spends one of those. Coins it tried to spend become available again. Nothing is sent to the network. If the transaction reaches the network later, it will appear again.</string>
+    <string name="transaction_remove_confirm_button">Remove</string>
+    <string name="transaction_remove_checking">Checking the network…</string>
+    <string name="transaction_remove_removing">Removing…</string>
+    <string name="transaction_remove_done_title">Transaction removed</string>
+    <string name="transaction_remove_done_message">The network did not have this transaction, so it was removed. The coins it tried to spend are available again.</string>
+    <string name="transaction_remove_finishing">The network does not have this transaction. Dash Wallet is removing it, which is taking longer than usual. It finishes shortly, or the next time Dash Wallet starts.</string>
+    <string name="transaction_remove_kept">Dash Wallet kept this transaction: it was confirmed while it was being removed, or another transaction now depends on it.</string>
+    <string name="transaction_remove_finishing_title">Removing transaction</string>
+    <string name="transaction_remove_failed_title">Transaction not removed</string>
+    <string name="transaction_remove_on_network">The network knows this transaction, so it cannot be removed. It will be confirmed once the network has processed it.</string>
+    <string name="transaction_remove_explorer_unavailable">Dash Wallet could not reach a block explorer to check this transaction. Check your connection and try again.</string>
+    <string name="transaction_remove_not_eligible">This transaction can no longer be removed.</string>
+    <string name="transaction_remove_failed">The transaction could not be removed. Please try again.</string>
     <string name="transaction_result_tax_category">Tax Category</string>
     <string name="transaction_result_tax_category_loading">Loading…</string>
     <string name="tax_category_income">Income</string>
@@ -256,6 +272,7 @@
     <string name="transaction_close">Close</string>
     <string name="transaction_details_amount_received">Amount Received</string>
     <string name="transaction_details_amount_sent">Amount Sent</string>
+    <string name="transaction_details_amount_withdrawn">Amount Withdrawn</string>
     <string name="transaction_details_amount_sent_successfully">Sent Successfully</string>
     <string name="transaction_details_sent_from">Sent from</string>
     <string name="transaction_details_sent_to">Sent to</string>
@@ -429,6 +446,17 @@
     <string name="sent_transactions">Sent</string>
     <!-- History screen's Filter button label while a non-"All" direction is active, e.g. "Filter: Sent". -->
     <string name="filter_button_label">Filter: %1$s</string>
+    <!-- History screen's Filter button label while several (not all) filter categories are checked, e.g. "Filter (3)". -->
+    <string name="filter_button_label_count">Filter (%1$d)</string>
+    <!-- Home transaction filter categories (multi-select sheet). -->
+    <string name="transaction_filter_rewards">Rewards</string>
+    <string name="transaction_filter_masternode">Masternode</string>
+    <string name="transaction_filter_shielded_sent">Shielded sent</string>
+    <string name="transaction_filter_shielded_received">Shielded received</string>
+    <!-- Button on a filter row that checks only that category. -->
+    <string name="transaction_filter_only">Only</string>
+    <!-- Accessibility label of a filter row's "Only" button, e.g. "Show only Sent". -->
+    <string name="transaction_filter_only_description">Show only %1$s</string>
     <string name="services_portal_subtitle_error" translatable="false">Keys are missing for these services. See CONFIGURATION FOR UPHOLD AND COINBASE in README.md for more information.</string>
     <string name="serious_error_title">Serious Error</string>
     <string name="serious_error_unknown">Please contact support.</string>

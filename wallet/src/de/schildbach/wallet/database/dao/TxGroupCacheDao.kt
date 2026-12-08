@@ -99,6 +99,10 @@ interface TxGroupCacheDao {
     @Query("SELECT COUNT(*) FROM tx_group_cache WHERE groupId = :groupId")
     suspend fun countGroupMembers(groupId: String): Int
 
+    /** The first member (sort order 0) of every multi-transaction group: the one whose memo its row shows. */
+    @Query("SELECT * FROM tx_group_cache WHERE wrapperType != 'single' AND sortOrder = 0")
+    suspend fun getFirstGroupMembers(): List<TxGroupCacheEntry>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(entries: List<TxGroupCacheEntry>)
 

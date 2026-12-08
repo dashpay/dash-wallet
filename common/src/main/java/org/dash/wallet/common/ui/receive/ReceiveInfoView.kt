@@ -37,6 +37,13 @@ import org.dash.wallet.common.util.Qr
 import org.dash.wallet.common.util.shareText
 import org.slf4j.LoggerFactory
 
+/**
+ * What Copy and Share hand out: the payment request when one was asked for ([hasRequest]: an
+ * amount via [ReceiveInfoView.setInfo], or a [ReceiveInfoView.setPaymentRequest] request) and it
+ * is non-empty, otherwise the bare [address]. One decision for both, so they cannot drift apart.
+ */
+internal fun shareableReceiveText(address: String, paymentRequestUri: String, hasRequest: Boolean): String =
+    if (hasRequest && paymentRequestUri.isNotEmpty()) paymentRequestUri else address
 
 class ReceiveInfoView(context: Context, attrs: AttributeSet?) : ConstraintLayout(context, attrs) {
     private val log = LoggerFactory.getLogger(ReceiveInfoView::class.java)
@@ -49,6 +56,9 @@ class ReceiveInfoView(context: Context, attrs: AttributeSet?) : ConstraintLayout
     private var amount: Dash? = null
     private var paymentRequestUri: String = ""
     private var username: String? = null
+
+    /** Set by [setPaymentRequest]: the QR content as given, never built by [PaymentURI]. */
+    private var presetPaymentRequest: String? = null
 
     init {
         binding = ReceiveInfoViewBinding.inflate(LayoutInflater.from(context), this)
@@ -80,7 +90,7 @@ class ReceiveInfoView(context: Context, attrs: AttributeSet?) : ConstraintLayout
             }
             binding.shareButton.setOnClickListener {
                 onShareClicked?.invoke()
-                address?.let { handleShare(it) }
+                address?.let { handleShare(shareableText(it)) }
             }
 
             refresh()
@@ -92,6 +102,9 @@ class ReceiveInfoView(context: Context, attrs: AttributeSet?) : ConstraintLayout
     }
 
     fun setInfo(address: String, amount: Dash?) {
+        if (presetPaymentRequest != null) {
+            leavePresetPaymentRequest()
+        }
         if (this.address != address) {
             this.address = address
             this.amount = amount
@@ -109,11 +122,43 @@ class ReceiveInfoView(context: Context, attrs: AttributeSet?) : ConstraintLayout
      * already have been paid on it.
      */
     fun clearInfo() {
+        if (presetPaymentRequest != null) {
+            leavePresetPaymentRequest()
+            refresh()
+            return
+        }
         if (address != null || amount != null) {
             address = null
             amount = null
             refresh()
         }
+    }
+
+    /**
+     * Show [address] under [addressLabel] with a QR of [paymentRequest] exactly as given. For
+     * addresses [PaymentURI] cannot carry (bech32 shielded or Platform addresses, identity IDs):
+     * the caller builds the request. Copy and Share both hand out [paymentRequest] (see
+     * [shareableReceiveText]). [setInfo] or [clearInfo] go back to the [PaymentURI] request.
+     */
+    fun setPaymentRequest(addressLabel: String, address: String, paymentRequest: String) {
+        presetPaymentRequest = paymentRequest
+        this.address = address
+        this.amount = null
+        binding.addressLabel.text = addressLabel
+        refresh()
+    }
+
+    /** The [setPaymentRequest] QR: shown as given, kept out of [refreshQr]'s [PaymentURI]. */
+    private fun showPresetQr(paymentRequest: String) {
+        paymentRequestUri = paymentRequest
+        binding.qrPreview.setImageDrawable(Qr.themeAwareDrawable(paymentRequest, resources))
+    }
+
+    private fun leavePresetPaymentRequest() {
+        presetPaymentRequest = null
+        address = null
+        amount = null
+        binding.addressLabel.setText(R.string.dash_address)
     }
 
     fun setProfile(username: String?, displayName: String?, avatar: String?, avatarHash: ByteArray?) {
@@ -160,7 +205,12 @@ class ReceiveInfoView(context: Context, attrs: AttributeSet?) : ConstraintLayout
             binding.addressPreviewPane.isVisible = false
         }
 
-        refreshQr()
+        val presetPaymentRequest = this.presetPaymentRequest
+        if (presetPaymentRequest != null) {
+            showPresetQr(presetPaymentRequest)
+        } else {
+            refreshQr()
+        }
     }
 
     private fun refreshQr() {
@@ -186,26 +236,28 @@ class ReceiveInfoView(context: Context, attrs: AttributeSet?) : ConstraintLayout
     private fun handleCopyAddress(address: String) {
         val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
-        if (amount != null && paymentRequestUri.isNotEmpty()) {
-            clipboardManager.setPrimaryClip(ClipData.newPlainText("Dash payment request", paymentRequestUri))
-        } else {
-            clipboardManager.setPrimaryClip(ClipData.newPlainText("Dash address", address))
-        }
+        val text = shareableText(address)
+        val label = if (text == address) "Dash address" else "Dash payment request"
+        clipboardManager.setPrimaryClip(ClipData.newPlainText(label, text))
 
         Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
-        log.info("address copied to clipboard: {}", address)
+        log.info("address copied to clipboard")
     }
+
+    /** [shareableReceiveText] for this view's current state: what Copy and Share hand out. */
+    private fun shareableText(address: String): String =
+        shareableReceiveText(address, paymentRequestUri, amount != null || presetPaymentRequest != null)
 
     private fun handleCopyUsername(username: String) {
         val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager.setPrimaryClip(ClipData.newPlainText("Dash Username", username))
         Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
-        log.info("username copied to clipboard: {}", username)
+        log.info("username copied to clipboard")
     }
 
-    private fun handleShare(paymentRequestUri: String) {
+    private fun handleShare(text: String) {
         val title = resources.getString(R.string.request_coins_share_dialog_title)
-        context.shareText(paymentRequestUri, title)
-        log.info("payment request shared via intent: {}", paymentRequestUri)
+        context.shareText(text, title)
+        log.info("payment request shared via intent")
     }
 }

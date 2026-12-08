@@ -26,6 +26,7 @@ import de.schildbach.wallet.service.platform.sdk.WalletSecretWriteFence
 import de.schildbach.wallet.service.platform.sdk.fencedSdkSecretsWipe
 import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.TransactionMetadataSaveQueue
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.util.WalletWipeSequence
 import de.schildbach.wallet.util.WalletWipeState
 import kotlinx.coroutines.CancellationException
@@ -185,10 +186,12 @@ object WalletApplicationExt {
         // erase below — the SDK's removal cascade cannot be relied on to have
         // tombstoned the wallet. If the fence cannot be established within its
         // budget the erase outcome counts as FAILED and the marker stays.
+        // Fails closed: only a teardown that ran and reported it counts.
+        var teardown = DatabasesCleared.NOT_REACHED
         val sdkSecrets = fencedSdkSecretsWipe(
             fence = walletSecretWriteFence,
             quiesceTimeoutMs = WalletSecretWriteFence.WIPE_QUIESCE_TIMEOUT_MS,
-            teardown = { tearDownWalletData() },
+            teardown = { teardown = tearDownWalletData() },
             // AFTER the cascade, BEFORE the erase: the SDK's own persistence
             // deriver (a wallet the cascade failed to remove, loaded or not)
             // writes keys outside the fence's permits. Tombstones the wallet
@@ -203,13 +206,29 @@ object WalletApplicationExt {
             // kept only if that cascade verifiably left no wallet secret in it.
             erase = { eraseSdkWalletSecrets() }
         )
+        // After the SDK is quiesced above, so the scanner cannot write the record again.
+        val firstSyncRecordGone = confirmFirstSyncRecordGone(
+            read = { dashPayConfig.getPreservingErrors(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET) },
+            remove = { dashPayConfig.remove(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET) }
+        )
         // Last, so every other step still runs: a surviving primary or key
-        // backup, or SDK wallet secrets that could not be erased, throw here,
-        // keeping the wipe marker for the next launch.
-        confirmWipeDestroyed(sdkSecrets) { confirmWalletSourcesDestroyed() }
+        // backup, SDK wallet secrets that could not be erased, an SDK wallet
+        // left in place under an unconfirmed SPV stop, a first-sync record
+        // that is still there, or display-cache rows that could not be
+        // cleared, throw here, keeping the wipe marker for the next launch.
+        confirmWipeDestroyed(
+            sdkSecrets,
+            teardown.sdkWalletCleared,
+            firstSyncRecordGone,
+            displayCacheCleared = teardown.displayCacheCleared
+        ) { confirmWalletSourcesDestroyed() }
     }
 
-    private suspend fun WalletApplication.tearDownWalletData() {
+    /**
+     * @return the wipe's [DatabasesCleared], or [DatabasesCleared.NOT_REACHED] when the
+     *   database clear did not run.
+     */
+    private suspend fun WalletApplication.tearDownWalletData(): DatabasesCleared {
         // A queued transaction-metadata save holds this wallet's consent and
         // field choices. Left to run after the clears below it would write
         // them into the next wallet and enqueue a publish, so stop it and wait.
@@ -223,19 +242,60 @@ object WalletApplicationExt {
             { coinJoinFundsMigrationService.get().stopForWalletWipe() },
             { shieldedBalanceService.get().resetForWalletWipe() }
         )
-        destroyWalletFiles()
-        // Live DataStore-backed configs must be cleared through their API (one
-        // atomic memory+disk edit) before the leftover files are deleted:
-        // deleting a LIVE DataStore's file out-of-band leaves its in-memory
-        // cache populated while disk is empty. Files with no live instance
-        // this process have no cache, so raw deletion is safe for them.
-        val apiCleared = runCatching { BaseConfig.clearAllLiveInstances() }
-            .onFailure { rethrowCancellation(it); log.warn("live-config clear failed during wipe", it) }
-            .getOrDefault(emptySet())
-        clearDatastorePrefFiles(apiCleared)
-        notifyWalletWipeListeners()
-        destroyWalletSecrets()
-        clearDatabasesInner(isWalletWipe = true)
+        // Fails closed: stays NOT_REACHED unless the database clear ran and reported it.
+        var databasesCleared = DatabasesCleared.NOT_REACHED
+        clearWithBalanceSavesStopped(
+            stopBalanceSaves = { cutoverUiDataService.stopBalanceSavesForWalletWipe() },
+            clearBeforeDatabases = {
+                destroyWalletFiles()
+                // Live DataStore-backed configs must be cleared through their API (one
+                // atomic memory+disk edit) before the leftover files are deleted:
+                // deleting a LIVE DataStore's file out-of-band leaves its in-memory
+                // cache populated while disk is empty. Files with no live instance
+                // this process have no cache, so raw deletion is safe for them.
+                val apiCleared = runCatching { BaseConfig.clearAllLiveInstances() }
+                    .onFailure { rethrowCancellation(it); log.warn("live-config clear failed during wipe", it) }
+                    .getOrDefault(emptySet())
+                clearDatastorePrefFiles(apiCleared)
+                notifyWalletWipeListeners()
+                destroyWalletSecrets()
+            },
+            clearDatabases = { databasesCleared = clearDatabasesInner(isWalletWipe = true) },
+            resumeSdkUiPipeline = { cutoverUiDataService.resumeAfterWalletWipe() }
+        )
+        return databasesCleared
+    }
+
+    /**
+     * Stop the SDK UI pipeline's balance saves, and wait for them, BEFORE
+     * anything is cleared. The pipeline saves this wallet's balance to
+     * wallet_ui, and a balance waiting behind a slow save would otherwise be
+     * written after the clear and shown by the next wallet. Only the saves are
+     * stopped here: the rest of the pipeline can sit in a blocking engine
+     * read, and the wallet files must not wait for that. A failed stop does
+     * not skip the clears.
+     *
+     * [clearDatabases] ([clearDatabasesInner]) stops and joins the whole
+     * pipeline and re-arms it when the caches are clear. A wipe that fails
+     * before reaching it re-arms the pipeline here instead, so it is never
+     * left without its balance saves.
+     */
+    internal suspend fun clearWithBalanceSavesStopped(
+        stopBalanceSaves: suspend () -> Unit,
+        clearBeforeDatabases: suspend () -> Unit,
+        clearDatabases: suspend () -> Unit,
+        resumeSdkUiPipeline: () -> Unit
+    ) {
+        runCatching { stopBalanceSaves() }
+            .onFailure { rethrowCancellation(it); log.warn("SDK balance-save stop failed before the config clear", it) }
+        var databaseClearReached = false
+        try {
+            clearBeforeDatabases()
+            databaseClearReached = true
+            clearDatabases()
+        } finally {
+            if (!databaseClearReached) resumeSdkUiPipeline()
+        }
     }
 
     /**
@@ -269,16 +329,64 @@ object WalletApplicationExt {
 
     /**
      * The wipe's completion gate: both persistent dashj wallet sources gone
-     * ([confirmWalletSources] throws otherwise) AND the SDK's wallet secrets
-     * erased. Either failure throws, so [WalletWipeSequence.finish] keeps the
-     * marker and the next launch re-runs the wipe. [confirmWalletSources]
-     * always runs first, so its own deletes are attempted regardless.
+     * ([confirmWalletSources] throws otherwise), the SDK's wallet secrets
+     * erased, the SDK wallet cleanup not held back by an SPV stop it could
+     * not confirm ([sdkWalletCleared], see
+     * [de.schildbach.wallet.service.platform.sdk.L1ShadowSyncService.clearForWalletWipe])
+     * AND the first-sync record gone ([confirmFirstSyncRecordGone]) AND the
+     * Home history display cache cleared ([displayCacheCleared]: its rows,
+     * the shielded-activity ones included, are the previous wallet's history).
+     * Any failure throws, so [WalletWipeSequence.finish] keeps the marker and
+     * the next launch re-runs the wipe — in a process whose SPV client never
+     * started. [confirmWalletSources] always runs first, so its own deletes
+     * are attempted regardless.
      */
-    internal fun confirmWipeDestroyed(sdkSecrets: SdkSecretsWipeOutcome, confirmWalletSources: () -> Unit) {
+    internal fun confirmWipeDestroyed(
+        sdkSecrets: SdkSecretsWipeOutcome,
+        sdkWalletCleared: Boolean,
+        firstSyncRecordGone: Boolean = true,
+        displayCacheCleared: Boolean = true,
+        confirmWalletSources: () -> Unit
+    ) {
         confirmWalletSources()
+        if (!sdkWalletCleared) {
+            throw IOException("wipe left the SDK wallet in place: the SPV client's stop was not confirmed")
+        }
         if (!sdkSecrets.erased) {
             throw IOException("wipe could not confirm the SDK wallet secrets are erased ($sdkSecrets)")
         }
+        if (!firstSyncRecordGone) {
+            throw IOException("wipe could not confirm the first-sync record is removed")
+        }
+        if (!displayCacheCleared) {
+            throw IOException("wipe could not clear the history display cache")
+        }
+    }
+
+    /**
+     * Whether the first-sync record ([DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET]) is gone,
+     * removing it if it is still there. The config clear earlier in the wipe only logs a
+     * failed clear, and a file deleted under a live store leaves its cached values; the same
+     * seed restored later gets the same SDK wallet id, and a surviving record would let it
+     * skip the strict send gate during its first scan (thepastaclaw on #1721). False when
+     * the record cannot be read or removed. Never throws, except for cancellation.
+     */
+    internal suspend fun confirmFirstSyncRecordGone(
+        read: suspend () -> String?,
+        remove: suspend () -> Unit
+    ): Boolean = try {
+        if (read() == null) {
+            true
+        } else {
+            log.warn("the first-sync record survived the config clear; removing it")
+            remove()
+            read() == null
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("wipe could not confirm the first-sync record is removed", e)
+        false
     }
 
     /**
@@ -314,7 +422,24 @@ object WalletApplicationExt {
      * the next launch resets again.
      */
     suspend fun WalletApplication.clearDatabasesForRecoveryReset(): Boolean =
-        clearDatabasesInner(isWalletWipe = false)
+        clearDatabasesInner(isWalletWipe = false).allSteps
+
+    /**
+     * @property allSteps every clear ran without a failure.
+     * @property sdkWalletCleared a wipe's SDK wallet cleanup was not refused
+     *   over an unconfirmed SPV stop; always false outside a wipe.
+     * @property displayCacheCleared the history display cache clear ran without a failure.
+     */
+    private class DatabasesCleared(
+        val allSteps: Boolean,
+        val sdkWalletCleared: Boolean,
+        val displayCacheCleared: Boolean
+    ) {
+        companion object {
+            /** The database clear never ran: nothing is confirmed. */
+            val NOT_REACHED = DatabasesCleared(allSteps = false, sdkWalletCleared = false, displayCacheCleared = false)
+        }
+    }
 
     /**
      * Every step is failure-contained: one failing store (most notably
@@ -322,8 +447,10 @@ object WalletApplicationExt {
      * must never abort the remaining clears — that partial-clear mode is
      * exactly the resurrected-DashPay-UI bug.
      */
-    private suspend fun WalletApplication.clearDatabasesInner(isWalletWipe: Boolean): Boolean {
+    private suspend fun WalletApplication.clearDatabasesInner(isWalletWipe: Boolean): DatabasesCleared {
         var cleared = true
+        var sdkWalletCleared = false
+        var displayCacheCleared = false
         // Stop the platform sync machinery BEFORE any clear: "Reset Wallet"
         // does not restart the process, and shutdown() gates its cancel on an
         // identity still being present — so an in-flight sync iteration
@@ -342,8 +469,10 @@ object WalletApplicationExt {
             // discovered identity — observed as the DashPay "Join" entry points
             // staying hidden after a "Reset this wallet". Wipe only: the restore
             // path re-binds to the restored seed instead of destroying it.
-            runCatching { l1ShadowSyncService.clearForWalletWipe() }
-                .onFailure { rethrowCancellation(it); cleared = false; log.warn("SDK wallet clear failed during wipe", it) }
+            sdkWalletCleared = runCatching { l1ShadowSyncService.clearForWalletWipe() }
+                .onFailure { rethrowCancellation(it); log.warn("SDK wallet clear failed during wipe", it) }
+                .getOrDefault(false)
+            if (!sdkWalletCleared) cleared = false
             runCatching { transactionMetadataProvider.clear() }
                 .onFailure { rethrowCancellation(it); cleared = false; log.warn("tx-metadata clear failed during wipe", it) }
             // Phase 5d PER-WALLET cutover reset: the cutover state is
@@ -363,6 +492,11 @@ object WalletApplicationExt {
             // tx_group_cache. It stays fenced until resumeAfterWalletWipe.
             runCatching { cutoverUiDataService.stopForWalletWipe() }
                 .onFailure { rethrowCancellation(it); cleared = false; log.warn("SDK UI pipeline stop failed during wipe", it) }
+            // Same for the Home history's shielded-activity rows: cancel AND join their
+            // writer before the display cache is cleared below, so a snapshot of the
+            // wiped wallet cannot be re-inserted after the clear.
+            runCatching { shieldedHistoryRowSync.get().stopForWalletWipe() }
+                .onFailure { rethrowCancellation(it); cleared = false; log.warn("shielded history sync stop failed during wipe", it) }
         }
         try {
             runCatching { identityRepository.clearDatabase(isWalletWipe) }
@@ -370,14 +504,14 @@ object WalletApplicationExt {
             // A wipe starts a new wallet, so its history must go. A rescan keeps
             // the rows post-cutover — the SDK still holds every transaction
             // (MO-1054); see clearDatabaseForRescan.
-            runCatching {
+            displayCacheCleared = clearDisplayCache {
                 if (isWalletWipe) {
                     txDisplayCacheService.clearDatabase()
                 } else {
                     txDisplayCacheService.clearDatabaseForRescan()
                 }
             }
-                .onFailure { rethrowCancellation(it); cleared = false; log.warn("tx-display-cache clear failed during reset", it) }
+            if (!displayCacheCleared) cleared = false
         } finally {
             // Caches are clear: re-arm the SDK pipeline for the next wallet
             // explicitly — a failed cutover reset leaves CUT_OVER unchanged,
@@ -385,7 +519,12 @@ object WalletApplicationExt {
             // SDK wallet clear failed too, the pipeline keeps holding until a
             // bind is confirmed against the next app wallet (see
             // CutoverUiDataService.staleWipedWalletHold).
-            if (isWalletWipe) cutoverUiDataService.resumeAfterWalletWipe()
+            if (isWalletWipe) {
+                cutoverUiDataService.resumeAfterWalletWipe()
+                // Restarts on "not ready" until the next wallet's shielded bring-up.
+                runCatching { shieldedHistoryRowSync.get().resumeAfterWalletWipe() }
+                    .onFailure { rethrowCancellation(it); log.warn("shielded history sync resume failed after wipe", it) }
+            }
         }
         WorkManager.getInstance(this).cancelAllWork()
         // The wipe just emptied the DashPay DataStore mid-process, and the
@@ -396,8 +535,23 @@ object WalletApplicationExt {
         runCatching { dashPayConfig.seedDebugDefaultsIfUnset() }
             .onFailure { rethrowCancellation(it); log.warn("debug-flag re-seed failed after reset", it) }
         log.info("databases cleared (isWalletWipe = {}, all steps succeeded = {})", isWalletWipe, cleared)
-        return cleared
+        return DatabasesCleared(
+            allSteps = cleared,
+            sdkWalletCleared = sdkWalletCleared,
+            displayCacheCleared = displayCacheCleared
+        )
     }
+
+    /**
+     * Run the history display cache [clear]; true when it did not fail. A failure is
+     * logged and reported, never thrown, so the remaining clears still run; a wipe
+     * then keeps its marker
+     * ([confirmWipeDestroyed]'s `displayCacheCleared`).
+     */
+    internal suspend fun clearDisplayCache(clear: suspend () -> Unit): Boolean =
+        runCatching { clear() }
+            .onFailure { rethrowCancellation(it); log.warn("tx-display-cache clear failed during reset", it) }
+            .isSuccess
 
     /**
      * The queue was paused by beginWalletWipe() / destroyWalletData(). Only a

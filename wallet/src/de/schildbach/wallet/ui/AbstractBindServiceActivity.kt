@@ -49,7 +49,7 @@ abstract class AbstractBindServiceActivity : LockScreenActivity() {
         super.onResume()
         // Never bind (BIND_AUTO_CREATE starts the blockchain service) for an
         // activity LockScreenActivity finished for want of a wallet.
-        if (finishedForNoWallet) return
+        if (skippedWalletSetup) return
 
         doBindService()
     }

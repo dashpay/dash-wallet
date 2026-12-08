@@ -310,7 +310,7 @@ open class BlockchainIdentityConfig @Inject constructor(
     }
 
     /** Unlike ordinary preference reads, absence here must never be inferred from an I/O fallback. */
-    fun observeIdentityPresence(): Flow<Boolean> = context.dataStore.data.map { prefs ->
+    fun observeIdentityPresence(): Flow<Boolean> = dataPreservingErrors.map { prefs ->
         IdentityCreationState.valueOf(prefs[CREATION_STATE] ?: "NONE") != IdentityCreationState.NONE ||
             prefs.asMap().keys.any { it != CREATION_STATE }
     }
@@ -372,6 +372,14 @@ open class BlockchainIdentityConfig @Inject constructor(
     fun observe() : Flow<BlockchainIdentityData> {
         return identityData
     }
+
+    /**
+     * [observe] WITHOUT [data]'s IOException rescue (see [BaseConfig.observePreservingErrors]):
+     * an unreadable store THROWS instead of reading as "no identity". [observe] completes
+     * after such a read; collect this with a retry (`retryReadErrors`) for a subscription
+     * that must survive a transient failure and fail closed while it lasts.
+     */
+    fun observePreservingErrors(): Flow<BlockchainIdentityData> = dataPreservingErrors.map(::identityDataFrom)
 
     suspend fun loadBase() : BlockchainIdentityBaseData {
         return identityBaseData.first()
@@ -664,5 +672,28 @@ open class BlockchainIdentityConfig @Inject constructor(
     suspend fun clear() {
         log.info("clearing data")
         clearAll()
+    }
+
+    /**
+     * Clears the store only while the stored record still has the [expected] identity, name,
+     * creation state and error, checked inside the same edit as the clear (as [insertIfUnchanged]
+     * does for writes). A retry that reset the error first makes this a no-op. Returns true when
+     * it cleared.
+     */
+    suspend fun clearIfUnchanged(expected: IdentityRecordKey): Boolean {
+        var cleared = false
+        context.dataStore.edit { prefs ->
+            val stored = IdentityRecordKey(
+                prefs[IDENTITY_ID],
+                prefs[USERNAME],
+                IdentityCreationState.valueOf(prefs[CREATION_STATE] ?: IdentityCreationState.NONE.name),
+                prefs[CREATION_STATE_ERROR_MESSAGE]
+            )
+            if (stored.creationState != IdentityCreationState.NONE && stored == expected) {
+                prefs.clear()
+                cleared = true
+            }
+        }
+        return cleared
     }
 }

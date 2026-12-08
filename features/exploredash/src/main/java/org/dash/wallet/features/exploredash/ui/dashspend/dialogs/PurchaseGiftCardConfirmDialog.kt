@@ -69,6 +69,7 @@ import org.dash.wallet.common.services.DirectPayException
 import org.dash.wallet.common.services.InsufficientFundsException
 import org.dash.wallet.common.services.PaymentStillConfirmingException
 import org.dash.wallet.common.services.PaymentSubmissionPendingException
+import org.dash.wallet.common.services.SendEngineNotSyncedException
 import org.dash.wallet.common.ui.components.DashButton
 import org.dash.wallet.common.ui.components.EnterAmount
 import org.dash.wallet.common.ui.components.LocalDashColors
@@ -91,7 +92,6 @@ import org.dash.wallet.features.exploredash.ui.explore.MerchantLogo
 import org.dash.wallet.features.exploredash.utils.SavingsFormatting
 import org.dash.wallet.features.exploredash.utils.exploreViewModels
 import org.slf4j.LoggerFactory
-import java.math.RoundingMode
 import java.text.NumberFormat
 import java.util.Currency
 import javax.inject.Inject
@@ -212,12 +212,8 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
             }
         }
 
-        val discountedValue = orderTotalAmount - savingsFraction * orderTotalAmount
-        val youPayText = currencyFormat.format(
-            discountedValue.toBigDecimal()
-                .setScale(USD_CURRENCY.defaultFractionDigits, RoundingMode.UP)
-                .toDouble()
-        )
+        // The price checkout checks against the ceiling, so the two never differ by a cent.
+        val youPayText = currencyFormat.format(viewModel.cartPrice())
 
         val breakdownLines = breakdown?.lineSequence()?.count() ?: 0
         // Expand when there are multiple breakdown lines, or when the available height is too
@@ -308,6 +304,23 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                 if (!isAdded || authManager.authenticate(requireActivity()) == null) {
                     hideLoading()
                     return@launch
+                }
+                // The ceiling the amount screen used was read before the confirmation; read it
+                // again before the provider creates an order the payment could not fund.
+                when (viewModel.checkCartAgainstCeiling()) {
+                    DashSpendViewModel.CartCheck.FITS -> {}
+                    DashSpendViewModel.CartCheck.TOO_BIG -> {
+                        log.warn("gift card cart no longer fits the purchase ceiling; no order placed")
+                        hideLoading()
+                        showInsufficientFunds()
+                        return@launch
+                    }
+                    DashSpendViewModel.CartCheck.UNKNOWN -> {
+                        log.warn("gift card purchase ceiling cannot be read now; no order placed")
+                        hideLoading()
+                        showNotSynced()
+                        return@launch
+                    }
                 }
 
                 val data = try {
@@ -504,6 +517,28 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
         }
     }
 
+    private fun showInsufficientFunds() {
+        if (isAdded) {
+            AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.insufficient_money_title),
+                getString(R.string.insufficient_money_msg),
+                getString(R.string.button_close)
+            ).show(requireActivity())
+        }
+    }
+
+    private fun showNotSynced() {
+        if (isAdded) {
+            AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.gift_card_purchase_failed),
+                getString(R.string.send_coins_fragment_hint_replaying),
+                getString(R.string.button_close)
+            ).show(requireActivity())
+        }
+    }
+
     private suspend fun createSendingRequestFromDashUri(
         url: String,
         giftCards: List<GiftCardInfo>
@@ -514,14 +549,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
         } catch (x: InsufficientFundsException) {
             hideLoading()
             log.error("purchaseGiftCard InsufficientMoneyException", x)
-            if (isAdded) {
-                AdaptiveDialog.create(
-                    R.drawable.ic_error,
-                    getString(R.string.insufficient_money_title),
-                    getString(R.string.insufficient_money_msg),
-                    getString(R.string.button_close)
-                ).show(requireActivity())
-            }
+            showInsufficientFunds()
             null
         } catch (ex: PaymentSubmissionPendingException) {
             // The payment left the device but the merchant's answer was lost. The wallet keeps
@@ -543,6 +571,21 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                     R.drawable.ic_warning,
                     getString(R.string.payment_submission_pending_title),
                     getString(R.string.payment_still_confirming),
+                    getString(R.string.button_close)
+                ).show(requireActivity())
+            }
+            null
+        } catch (ex: SendEngineNotSyncedException) {
+            // The wallet has not caught up with the chain. Nothing was sent, payAndRecordOrder
+            // discards the order rows, and the same purchase works once the sync finishes: say
+            // that, not "contact support".
+            log.warn("purchaseGiftCard refused, the wallet is not synced yet", ex)
+            hideLoading()
+            if (isAdded) {
+                AdaptiveDialog.create(
+                    R.drawable.ic_error,
+                    getString(R.string.send_coins_error_msg),
+                    getString(R.string.send_coins_fragment_hint_replaying),
                     getString(R.string.button_close)
                 ).show(requireActivity())
             }

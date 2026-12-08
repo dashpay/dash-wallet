@@ -85,6 +85,7 @@ class DashSpendSubmissionStateTest {
     @Before
     fun setUp() {
         sendPaymentService = mockk(relaxed = true)
+        every { sendPaymentService.observeMaxSendableReadable() } returns emptyFlow()
         unresolvedPayments = mockk(relaxed = true)
         every { unresolvedPayments.observeUnresolvedGiftCardPurchase() } returns unresolvedOnDisk
         coEvery { unresolvedPayments.hasUnresolvedGiftCardPurchase() } answers { unresolvedOnDisk.value }
@@ -102,6 +103,7 @@ class DashSpendSubmissionStateTest {
 
         val blockchainStateProvider = mockk<BlockchainStateProvider>(relaxed = true)
         every { blockchainStateProvider.observeState() } returns emptyFlow()
+        every { blockchainStateProvider.observeFirstSyncDone() } returns emptyFlow()
 
         return DashSpendViewModel(
             walletDataProvider,

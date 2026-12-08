@@ -55,6 +55,8 @@ import com.google.android.material.bottomnavigation.BottomNavigationView
 import de.schildbach.wallet.WalletBalanceWidgetProvider
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.more.MoreFragment
+import de.schildbach.wallet.ui.payments.isPaymentsDestination
+import de.schildbach.wallet.ui.payments.paymentsRoute
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -80,6 +82,15 @@ object MainActivityExt {
     private const val CONTACTS_BUTTON_INDEX = 1
     private const val EXPLORE_BUTTON_INDEX = 3
 
+
+    /**
+     * Shows or hides the bottom navigation. The destination listener in [setupBottomNavigation]
+     * sets it from `ShowNavBar` on every destination change; a destination that varies it while
+     * current (the Advanced payments tabs) calls this after that listener has run.
+     */
+    fun MainActivity.setBottomNavigationVisible(visible: Boolean) {
+        findViewById<BottomNavigationView>(R.id.bottom_navigation)?.isVisible = visible
+    }
 
     fun MainActivity.setupBottomNavigation(viewModel: MainViewModel) {
         val navHostFragment = supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as NavHostFragment
@@ -114,10 +125,13 @@ object MainActivityExt {
                 }
                 R.id.paymentsFragment -> {
                     viewModel.logEvent(AnalyticsConstants.Home.SEND_RECEIVE_BUTTON)
+                    // The menu item id stays paymentsFragment; Advanced mode opens
+                    // advancedPaymentsFragment instead (see paymentsRoute).
+                    val route = paymentsRoute(viewModel.advancedMode.value)
                     navController.navigate(
-                        R.id.paymentsFragment,
+                        route.destinationId,
                         null,
-                        NavOptions.Builder()
+                        route.applyAnimations(NavOptions.Builder())
                             .setLaunchSingleTop(true)
                             .setPopUpTo(navController.graph.startDestinationId, false, true)
                             .setRestoreState(true)
@@ -194,8 +208,14 @@ object MainActivityExt {
                 }
             }
         }
-        navController.addOnDestinationChangedListener { _, _, arguments ->
+        navController.addOnDestinationChangedListener { _, destination, arguments ->
             navView.isVisible = arguments?.getBoolean("ShowNavBar", false) == true
+            // NavigationUI only highlights an item whose id matches the destination;
+            // the Advanced payments screen belongs to the payments item too, so
+            // reselect then behaves as it does on paymentsFragment.
+            if (isPaymentsDestination(destination.id)) {
+                navView.menu.findItem(R.id.paymentsFragment)?.isChecked = true
+            }
         }
     }
 

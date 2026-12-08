@@ -76,7 +76,11 @@ class SdkL1SendServiceTest {
         var externalAddress: String? = null,
         // Interface default: enumeration unavailable → the service uses the
         // flat SEND_ALL_FEE_RESERVE_DUFFS fallback reserve.
-        var onPooledUtxoCount: () -> Int? = { null }
+        var onPooledUtxoCount: () -> Int? = { null },
+        // Interface default: the engine cannot give its Max → the drain stays the send-all.
+        var onPooledMax: () -> Long? = { null },
+        // Interface default: the strict pooled balance is unavailable.
+        var onPooledBalance: () -> Long? = { null }
     ) : SdkL1SendSource {
         var boundCalls = 0
         var sendCalls = 0
@@ -181,6 +185,19 @@ class SdkL1SendServiceTest {
             return onPooledUtxoCount()
         }
 
+        var pooledMaxCalls = 0
+        var pooledBalanceCalls = 0
+
+        override suspend fun pooledSpendableBalanceDuffs(walletIdHex: String): Long? {
+            pooledBalanceCalls++
+            return onPooledBalance()
+        }
+
+        override suspend fun pooledMaxSendableDuffs(walletIdHex: String): Long? {
+            pooledMaxCalls++
+            return onPooledMax()
+        }
+
         override suspend fun sendAllToAddress(
             walletIdHex: String,
             addressBase58: String,
@@ -240,6 +257,9 @@ class SdkL1SendServiceTest {
         // ── BIP70 deferred build / broadcast ──────────────────────────────
         val releasedOnWallets = mutableListOf<String>()
         var deferredBuildCalls = 0
+
+        /** Runs inside the faked native build; a blocking one stands in for a native call. */
+        var onDeferredBuild: () -> Unit = {}
         val broadcastOnWallets = mutableListOf<String>()
 
         override suspend fun buildDeferredPayment(
@@ -247,6 +267,7 @@ class SdkL1SendServiceTest {
             recipients: List<Pair<String, Long>>
         ): SdkDeferredPayment {
             deferredBuildCalls++
+            onDeferredBuild()
             return SdkDeferredPayment(txidHex = "dd".repeat(32), rawTxBytes = ByteArray(0), feeDuffs = 226L, native = null)
         }
 
@@ -423,21 +444,55 @@ class SdkL1SendServiceTest {
     }
 
     @Test
+    fun classify_staleReservationToken_isNotBroadcast_onTheAtomicSendPath() {
+        // dashpay/platform#4309 age-guards the ATOMIC finalize → broadcast
+        // path (plain send and drain) against the same reservation bound as
+        // the deferred surface, reusing native code 34. The guard refuses
+        // BEFORE touching the broadcaster and releases the reservation
+        // owner-guarded, so this is definitively pre-network — Ambiguous here
+        // would show a payment that never left the device as "may be on the
+        // network" and block the dashj fallback.
+        val stale = DashSdkError.PlatformWallet.StaleReservationToken(
+            "finalized transaction reservation has outlived its lifetime; rebuild the payment"
+        )
+        val result = classifyCoreSendFailure(stale)
+        assertTrue(result is SdkWriteResult.NotBroadcast)
+        assertSame(stale, (result as SdkWriteResult.NotBroadcast).cause)
+        // The ambiguous broadcast sibling must not be dragged along: only the
+        // pre-network refusal downgrades.
+        assertTrue(
+            classifyCoreSendFailure(
+                DashSdkError.PlatformWallet.TransactionBroadcastUnconfirmed("timeout after send")
+            ) is SdkWriteResult.Ambiguous
+        )
+    }
+
+    @Test
     fun classify_typedArms_reachTheDeferredTableToo() {
         // classifyDeferredBroadcastFailure defers to classifyCoreSendFailure,
-        // so the typed trio must classify identically on the BIP70 deferred
+        // so the typed arms must classify identically on the BIP70 deferred
         // broadcast path.
         for (
             error in listOf<Throwable>(
                 DashSdkError.PlatformWallet.WalletOperation("transaction build failed: bad recipients blob"),
                 DashSdkError.PlatformWallet.SigningKeyUnavailable("keystore locked"),
-                DashSdkError.PlatformWallet.TransactionBroadcastRejected("rejected by core")
+                DashSdkError.PlatformWallet.TransactionBroadcastRejected("rejected by core"),
+                DashSdkError.PlatformWallet.StaleReservationToken("reservation aged out")
             )
         ) {
+            val result = classifyDeferredBroadcastFailure(error)
             assertTrue(
                 "${error.javaClass.simpleName} must be NotBroadcast on the deferred path",
-                classifyDeferredBroadcastFailure(error) is SdkWriteResult.NotBroadcast
+                result is SdkWriteResult.NotBroadcast
             )
+            // The deferred table keeps its own stale-token arm only to name the
+            // deferred surface; pin that so removing it can't pass silently.
+            if (error is DashSdkError.PlatformWallet.StaleReservationToken) {
+                assertTrue(
+                    (result as SdkWriteResult.NotBroadcast).reason
+                        .startsWith("deferred broadcast refused pre-network")
+                )
+            }
         }
     }
 
@@ -1321,7 +1376,8 @@ class SdkL1SendServiceTest {
 
     @Test
     fun sendAllFloor_isSpendableMinusReserve_clampedToOne() {
-        assertEquals(4_990_000L, sendAllFloorDuffs(5_000_000L))
+        assertEquals(5_000_000L - SEND_ALL_FEE_RESERVE_DUFFS, sendAllFloorDuffs(5_000_000L))
+        assertEquals(4_000_000L, sendAllFloorDuffs(5_000_000L))
         assertEquals(1L, sendAllFloorDuffs(SEND_ALL_FEE_RESERVE_DUFFS))
         assertEquals(1L, sendAllFloorDuffs(SEND_ALL_FEE_RESERVE_DUFFS - 1))
         assertEquals(1L, sendAllFloorDuffs(0L))
@@ -1396,17 +1452,39 @@ class SdkL1SendServiceTest {
 
     @Test
     fun sendAllFeeReserve_isSizeBased_withTheFlatFallback() {
-        // Model: (10 + n·148 + 68) bytes at 1 duff/byte, +50%.
-        assertEquals((10L + 0L * 148L + 68L) * 3L / 2L, sendAllFeeReserveDuffs(0))
-        assertEquals((10L + 1L * 148L + 68L) * 3L / 2L, sendAllFeeReserveDuffs(1))
-        assertEquals((10L + 10L * 148L + 68L) * 3L / 2L, sendAllFeeReserveDuffs(10))
+        // Model: the fee of (10 + n·148 + 68) bytes at the send fee rate.
+        assertEquals(100_000L, L1_FEE_RATE_DUFFS_PER_KB)
+        assertEquals((10L + 0L * 148L + 68L) * 100L, sendAllFeeReserveDuffs(0))
+        assertEquals((10L + 1L * 148L + 68L) * 100L, sendAllFeeReserveDuffs(1))
+        assertEquals((10L + 10L * 148L + 68L) * 100L, sendAllFeeReserveDuffs(10))
         // A 200-input wallet needs far more than the old flat reserve —
         // the exact case dashwallet-ios#928 fixed.
-        assertEquals((10L + 200L * 148L + 68L) * 3L / 2L, sendAllFeeReserveDuffs(200))
+        assertEquals((10L + 200L * 148L + 68L) * 100L, sendAllFeeReserveDuffs(200))
         assertTrue(sendAllFeeReserveDuffs(200) > SEND_ALL_FEE_RESERVE_DUFFS)
         // Enumeration unavailable → the flat fallback, never a failure.
         assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(null))
         assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(-1))
+    }
+
+    @Test
+    fun l1Fee_isTheEnginesRoundedUpFeeAtTheSendRate() {
+        // key-wallet FeeRate::calculate_fee: rate × size / 1000, rounded up.
+        assertEquals(0L, l1FeeDuffs(0))
+        assertEquals(100L, l1FeeDuffs(1))
+        // One input, two outputs: 10 + 148 + 68 bytes.
+        assertEquals(22_600L, l1FeeDuffs(226))
+        assertEquals(0L, l1FeeDuffs(-5))
+        // The reserve bounds the fee of a payment that spends every pooled coin and
+        // leaves change (n inputs, 2 outputs), and so any payment spending fewer.
+        for (inputs in listOf(1, 2, 7, 64, 300)) {
+            val allInputsWithChange = l1FeeDuffs(10L + inputs * 148L + 2L * 34L)
+            assertTrue(sendAllFeeReserveDuffs(inputs) >= allInputsWithChange)
+            assertTrue(sendAllFeeReserveDuffs(inputs) >= l1FeeDuffs(10L + 148L + 68L))
+        }
+        // The flat fallback is the fee of a 10 000-byte transaction.
+        assertEquals(l1FeeDuffs(10_000L), SEND_ALL_FEE_RESERVE_DUFFS)
+        // The neutral copy other modules quote a maximum with (DashSpend).
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, org.dash.wallet.common.util.Constants.SEND_FEE_RESERVE.duffs)
     }
 
     // ── Step B: send-all (drain) — post-cutover orchestration ────────────
@@ -1470,6 +1548,106 @@ class SdkL1SendServiceTest {
             .sendToAddress(validAddress, amount, emptyWallet = true)
         assertEquals(SdkWriteResult.Broadcast(txid), result)
         assertEquals(listOf(5_000_000L - SEND_ALL_FEE_RESERVE_DUFFS), source.sendAllFloors)
+    }
+
+    @Test
+    fun sendFeeReserve_isTheCostOfSpendingEveryCoin_cappedAtTheFlatReserve() = runBlocking {
+        val source = drainReadySource(spendable = 5_000_000L)
+        val service = service(source, enabled = false, cutoverState = "CUT_OVER")
+        // One coin: the fee of one input and two outputs, not the flat reserve.
+        source.onPooledUtxoCount = { 1 }
+        assertEquals(22_600L, service.sendFeeReserveDuffs())
+        // Many small coins: no more than the flat reserve.
+        source.onPooledUtxoCount = { 500 }
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendFeeReserveDuffs())
+        // Count unavailable, or its read throws: the flat reserve, never a failure.
+        source.onPooledUtxoCount = { null }
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendFeeReserveDuffs())
+        source.onPooledUtxoCount = { throw IllegalStateException("room unavailable") }
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendFeeReserveDuffs())
+    }
+
+    @Test
+    fun maxPaymentFeeReserve_isTheCostOfSpendingEveryCoin_uncapped_nullWhenUnknown() = runBlocking {
+        val source = drainReadySource(spendable = 5_000_000L)
+        val service = service(source, enabled = false, cutoverState = "CUT_OVER")
+        source.onPooledUtxoCount = { 1 }
+        assertEquals(22_600L, service.maxPaymentFeeReserveDuffs())
+        // Many small coins: the whole fee, above the flat reserve a fixed payment is capped at.
+        source.onPooledUtxoCount = { 500 }
+        assertEquals((10L + 500L * 148L + 68L) * 100L, service.maxPaymentFeeReserveDuffs())
+        // Count unavailable, zero (the output mirror lagging a positive balance), or its read
+        // throws: no figure (no safe bound), never a failure.
+        source.onPooledUtxoCount = { null }
+        assertEquals(null, service.maxPaymentFeeReserveDuffs())
+        source.onPooledUtxoCount = { 0 }
+        assertEquals(null, service.maxPaymentFeeReserveDuffs())
+        source.onPooledUtxoCount = { throw IllegalStateException("room unavailable") }
+        assertEquals(null, service.maxPaymentFeeReserveDuffs())
+    }
+
+    @Test
+    fun sendAllFeePreview_estimatesTheDrainsFee_andRefusesOnlyWhatNoCoinCanDeliver() = runBlocking {
+        val source = drainReadySource(spendable = 5_000_000L)
+        val service = service(source, enabled = false, cutoverState = "CUT_OVER")
+        // One coin, one output: 10 + 148 + 34 bytes. Below the two-output reserve of a payment,
+        // so a coin worth a little more than this can still be sent in full.
+        source.onPooledUtxoCount = { 1 }
+        assertEquals(19_200L, service.sendAllFeePreviewDuffs(22_000L))
+        assertTrue(19_200L < service.sendFeeReserveDuffs())
+        // 200 coins: far above the flat reserve, which would understate what the drain pays.
+        source.onPooledUtxoCount = { 200 }
+        assertEquals((10L + 200L * 148L + 34L) * 100L, service.sendAllFeePreviewDuffs(100_000_000L))
+        // The count includes coins the send-all cannot spend: an estimate at or above the
+        // balance is not believed, and the one-coin fee is shown instead of a refusal.
+        source.onPooledUtxoCount = { 101 }
+        assertEquals(19_200L, service.sendAllFeePreviewDuffs(500_000L))
+        // Count unavailable: the flat reserve when it fits, else the one-coin fee.
+        source.onPooledUtxoCount = { null }
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendAllFeePreviewDuffs(5_000_000L))
+        assertEquals(19_200L, service.sendAllFeePreviewDuffs(500_000L))
+        // Not even one coin's fee: nothing can arrive.
+        assertEquals(null, service.sendAllFeePreviewDuffs(19_200L))
+        assertEquals(null, service.sendAllFeePreviewDuffs(0L))
+    }
+
+    @Test
+    fun sendAll_staysOnTheDrain_evenWhenTheEngineGivesItsMax() = runBlocking {
+        // The engine's Max is the amount of a fixed payment, not what a drain delivers; Send
+        // Max keeps the drain and its preview keeps the coin-count estimate.
+        val source = drainReadySource(spendable = 5_000_000L).apply { onPooledMax = { 4_980_000L } }
+        val service = service(source, enabled = false, cutoverState = "CUT_OVER")
+        val result = service.sendToAddress(validAddress, Dash(5_000_000L), emptyWallet = true)
+        assertEquals(SdkWriteResult.Broadcast(txid), result)
+        assertEquals(1, source.sendAllCalls)
+        assertEquals(0, source.sendCalls)
+        source.onPooledUtxoCount = { 1 }
+        assertEquals(19_200L, service.sendAllFeePreviewDuffs(5_000_000L))
+    }
+
+    @Test
+    fun theEngineMax_isUnknown_whileTheScanIsBehindTheTip() = runBlocking {
+        // Mid-replay the engine's ledger is being rebuilt behind a held balance: its Max can be
+        // partial or inflated, so it is not given until the scan is at the tip again.
+        val source = drainReadySource().apply { onPooledMax = { 4_980_000L } }
+        assertEquals(4_980_000L, service(source).pooledMaxSendableDuffsOrNull())
+        val behind = service(
+            source,
+            progress = { caughtUpProgress().copy(filterHeight = 1_400_000, overallPercent = 0.978) }
+        )
+        assertEquals(null, behind.pooledMaxSendableDuffsOrNull())
+    }
+
+    @Test
+    fun theEngineMax_isUnknown_whenARewindBeginsWhileItIsRead() = runBlocking {
+        var progress = caughtUpProgress()
+        val source = drainReadySource().apply {
+            onPooledMax = {
+                progress = caughtUpProgress().copy(filterHeight = 1_400_000, overallPercent = 0.978)
+                4_980_000L
+            }
+        }
+        assertEquals(null, service(source, progress = { progress }).pooledMaxSendableDuffsOrNull())
     }
 
     // ── Step B fix round: the app-locked-output drain guard ──────────────
@@ -1788,6 +1966,7 @@ class SdkL1SendServiceTest {
     private fun mayaSource(spendable: Long, feeDuffs: Long, deliverable: Long = 0L) = FakeSource(
         boundWalletId = { walletId },
         onSpendable = { spendable },
+        onPooledBalance = { spendable },
         onMayaDepositFee = { _, _ -> feeDuffs },
         externalAddress = validAddress
     ).apply { drainDeliverable = deliverable }
@@ -1815,10 +1994,44 @@ class SdkL1SendServiceTest {
     }
 
     @Test
+    fun maxMayaDepositSizesItsReserveByThePooledCoins_notTheWalletWideCount() = runBlocking {
+        // A wallet of 2 ordinary coins and 400 CoinJoin coins. The deposit can spend only the
+        // two, and the wallet-wide count once made the reserve exceed the balance and the
+        // maximum read zero.
+        val source = mayaSource(spendable = 1_000_000L, feeDuffs = 500L)
+        source.onPooledUtxoCount = { 2 }
+        val expected = 1_000_000L - mayaMaxFeeReserveDuffs(2, SdkL1SendService.MAX_MAYA_MEMO_BYTES)
+        assertEquals(expected, service(source, utxoCount = { 402 }).maxMayaDepositDuffs())
+        assertTrue(expected > 0L)
+    }
+
+    @Test
+    fun maxMayaDepositIsRefused_whenThePooledBalanceIsUnreadable() = runBlocking {
+        // The wallet-wide balance includes CoinJoin; a maximum taken from it, less a reserve
+        // sized for the pooled coins, names a deposit the build cannot fund.
+        val source = mayaSource(spendable = 5_000_000L, feeDuffs = 500L).apply { onPooledBalance = { null } }
+        try {
+            service(source).maxMayaDepositDuffs()
+            fail("expected no Max quote without the pooled balance")
+        } catch (e: IllegalStateException) {
+            assertTrue(e.message!!.contains("pooled spendable balance is unavailable"))
+        }
+        assertEquals("never the wallet-wide fallback", 0, source.spendableCalls)
+    }
+
+    @Test
+    fun maxMayaDepositFallsBackToTheWalletWideCount_whenThePooledCountIsUnreadable() = runBlocking {
+        val source = mayaSource(spendable = 10_000_000L, feeDuffs = 500L)
+        source.onPooledUtxoCount = { throw IllegalStateException("room unavailable") }
+        val expected = 10_000_000L - mayaMaxFeeReserveDuffs(40, SdkL1SendService.MAX_MAYA_MEMO_BYTES)
+        assertEquals(expected, service(source, utxoCount = { 40 }).maxMayaDepositDuffs())
+    }
+
+    @Test
     fun maxMayaDepositReservesForTheWorstCaseMemoByDefault() = runBlocking {
         // The default sizes the data carrier at the 80-byte ceiling, so a
         // shorter real memo only over-reserves -- the safe direction. Needs a
-        // wallet big enough that the 1000-duff floor is not what decides the
+        // wallet big enough that the reserve's floor is not what decides the
         // reserve; see the floor test below.
         val source = mayaSource(spendable = 10_000_000L, feeDuffs = 500L)
         val worstCase = service(source, utxoCount = { 40 }).maxMayaDepositDuffs()
@@ -1828,14 +2041,20 @@ class SdkL1SendServiceTest {
 
     @Test
     fun theReserveFloorDominatesASmallWallet() = runBlocking {
-        // Sized purely by bytes, a one-input deposit would reserve only a few
-        // hundred duffs, so the 1000-duff floor is what actually applies -- and
-        // it makes the memo size irrelevant at that scale. Pinned so the floor
-        // is not mistaken for a bug when a small wallet quotes identically for
-        // any memo length.
-        assertEquals(1000L, mayaMaxFeeReserveDuffs(1, SdkL1SendService.MAX_MAYA_MEMO_BYTES))
-        assertEquals(1000L, mayaMaxFeeReserveDuffs(1, 10))
-        assertTrue(mayaMaxFeeReserveDuffs(40, SdkL1SendService.MAX_MAYA_MEMO_BYTES) > 1000L)
+        // Sized purely by bytes, a one-input deposit would reserve less than the
+        // fee of 1000 bytes, so that floor is what actually applies -- and it
+        // makes the memo size irrelevant at that scale. Pinned so the floor is
+        // not mistaken for a bug when a small wallet quotes identically for any
+        // memo length.
+        val floor = l1FeeDuffs(1000L)
+        assertEquals(floor, mayaMaxFeeReserveDuffs(1, SdkL1SendService.MAX_MAYA_MEMO_BYTES))
+        assertEquals(floor, mayaMaxFeeReserveDuffs(1, 10))
+        assertTrue(mayaMaxFeeReserveDuffs(40, SdkL1SendService.MAX_MAYA_MEMO_BYTES) > floor)
+        // Above the floor it is the fee of twice the estimated size.
+        assertEquals(
+            l1FeeDuffs((40L * 148L + 34L + 80L + 11L + 34L + 10L) * 2L),
+            mayaMaxFeeReserveDuffs(40, SdkL1SendService.MAX_MAYA_MEMO_BYTES)
+        )
     }
 
     @Test
@@ -2160,6 +2379,98 @@ class SdkL1SendServiceTest {
         }
     }
 
+    // --- a closed funding gate is refused at once, with the reason the screens type on
+
+    /** The scan [blocksShort] of the tip with the aggregate at 100%: the label reads synced, the gate does not. */
+    private fun scanShortOfTip(blocksShort: Long) = caughtUpProgress().let {
+        it.copy(filterHeight = it.filterHeight - blocksShort, walletSyncedHeight = it.walletSyncedHeight - blocksShort)
+    }
+
+    @Test
+    fun buildDeferredMayaDeposit_refusesAtOnceWithTheGateReason() = runBlocking {
+        var probes = 0
+        val source = FakeSource(boundWalletId = { walletId })
+        val svc = service(source, progress = { probes++; scanShortOfTip(208) })
+
+        val failure = runCatching {
+            svc.buildDeferredMayaDeposit(validAddress, 50_000L, ByteArray(40), stillOwned = { true })
+        }.exceptionOrNull()
+
+        assertTrue("an IllegalStateException, got $failure", failure is IllegalStateException)
+        assertTrue(failure?.message.orEmpty().contains(L1_FUNDING_GATE_CLOSED_REASON))
+        assertEquals("asked once, no wait", 1, probes)
+    }
+
+    @Test
+    fun sendToAddress_refusesAtOnceWithTheGateReason() = runBlocking {
+        var probes = 0
+        val source = readySource()
+        val svc = service(source, progress = { probes++; scanShortOfTip(208) })
+
+        val result = svc.sendToAddress(validAddress, amount, emptyWallet = false)
+
+        assertTrue("refused: $result", result is SdkWriteResult.NotBroadcast)
+        assertTrue((result as SdkWriteResult.NotBroadcast).reason.contains(L1_FUNDING_GATE_CLOSED_REASON))
+        assertEquals("asked once, no wait", 1, probes)
+    }
+
+    @Test
+    fun buildDeferredPayment_refusesWithTheGateReason_whenTheScanStaysShort() = runBlocking {
+        var probes = 0
+        val source = FakeSource(boundWalletId = { walletId })
+        val svc = service(source, progress = { probes++; scanShortOfTip(208) })
+
+        val failure = runCatching {
+            svc.buildDeferredPayment(listOf(validAddress to 10_000L), stillOwned = { true })
+        }.exceptionOrNull()
+
+        assertTrue("an IllegalStateException, got $failure", failure is IllegalStateException)
+        val reason = failure?.message.orEmpty()
+        assertTrue(reason, reason.contains(L1_FUNDING_GATE_CLOSED_REASON))
+        assertTrue(reason, reason.contains("short of the chain tip"))
+        assertEquals("asked once, no wait", 1, probes)
+    }
+
+    /**
+     * Pre-review, 2026-11-19. After the wallet's first scan a catch-up lets a payment of a
+     * fixed amount through, but not a send-all: it would take coins the catch-up finds after
+     * the user confirmed the amount.
+     */
+    @Test
+    fun afterTheFirstScan_aCatchUp_allowsAFixedAmount_butNotASendAll() = runBlocking {
+        val catchingUp = { scanShortOfTip(208).copy(firstSyncDone = true) }
+
+        val plain = service(readySource(), progress = catchingUp)
+            .sendToAddress(validAddress, amount, emptyWallet = false)
+        assertTrue("a fixed amount is sent: $plain", plain is SdkWriteResult.Broadcast)
+
+        val source = drainReadySource()
+        val all = service(source, enabled = false, cutoverState = "CUT_OVER", progress = catchingUp)
+            .sendToAddress(validAddress, amount, emptyWallet = true)
+        assertTrue("a send-all is refused: $all", all is SdkWriteResult.NotBroadcast)
+        assertTrue((all as SdkWriteResult.NotBroadcast).reason.contains(L1_FUNDING_GATE_CLOSED_REASON))
+        assertEquals(0, source.sendAllCalls)
+    }
+
+    /**
+     * thepastaclaw on #1714. An unbound wallet is not reported as "syncing": the bind can be
+     * waiting for the user (keystore, setup), which no retry of the build fixes.
+     */
+    @Test
+    fun buildDeferredPayment_refusesPlainly_whenTheWalletIsUnbound() = runBlocking {
+        val source = FakeSource(boundWalletId = { null })
+        val svc = service(source)
+
+        val failure = runCatching {
+            svc.buildDeferredPayment(listOf(validAddress to 10_000L), stillOwned = { true })
+        }.exceptionOrNull()
+
+        assertTrue("an IllegalStateException, got $failure", failure is IllegalStateException)
+        val reason = failure?.message.orEmpty()
+        assertFalse("not typed as a sync refusal: $reason", reason.contains(L1_FUNDING_GATE_CLOSED_REASON))
+        assertTrue(reason, reason.contains("not bound"))
+    }
+
     @Test
     fun deferredBroadcast_refusesWhenTheBoundWalletIsNotTheOneItWasBuiltOn() = runBlocking {
         var bound = walletId
@@ -2345,6 +2656,45 @@ class SdkL1SendServiceTest {
         svc.releaseDeferredPayment(payment)
 
         assertTrue("released on another wallet: ${source.releasedOnWallets}", source.releasedOnWallets.isEmpty())
+    }
+
+    /**
+     * thepastaclaw on #1714. The caller is cancelled while the native build runs (the screen
+     * closed). The build finishes and reserves its inputs, but the real funding hold exits
+     * cancelled, so the caller never gets the payment: the service releases it.
+     */
+    @Test
+    fun buildDeferredPayment_cancelledDuringTheNativeBuild_releasesTheReservation() = runBlocking {
+        val source = readySource()
+        val building = java.util.concurrent.CountDownLatch(1)
+        val finish = java.util.concurrent.CountDownLatch(1)
+        source.onDeferredBuild = {
+            building.countDown()
+            finish.await()
+        }
+        val svc = service(source)
+
+        val build = async(Dispatchers.IO) {
+            svc.buildDeferredPayment(listOf(validAddress to 10_000L), stillOwned = { true })
+        }
+        try {
+            // Bounded: a build refused before it reaches the SDK fails here instead of hanging.
+            assertTrue(
+                "the build never reached the SDK",
+                building.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            )
+            build.cancel()
+        } finally {
+            // Always: a failed assertion must not leave the fake build parked, which this
+            // runBlocking would then wait for.
+            finish.countDown()
+            build.cancel()
+        }
+        build.join()
+
+        assertTrue("the caller sees the cancellation", build.isCancelled)
+        assertEquals(1, source.deferredBuildCalls)
+        assertEquals("the finished reservation is released", listOf(walletId), source.releasedOnWallets)
     }
 
     // ── unprotected pending payment (review 4245734665) ────────────────────

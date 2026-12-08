@@ -3,21 +3,29 @@ buildscript {
         kotlin_version = '2.1.0'
         coroutinesVersion = '1.6.4'
         ok_http_version = '4.12.0'
-        dashjVersion = '24.0.0' // Dash Core v24 support; required by dppVersion 5.0.1
+        dashjVersion = '24.0.0' // Dash Core v24 support; required by dppVersion 5.1.0
         // Dash Platform Kotlin SDK (org.dashj:dash-sdk-android). Single source of
         // truth for both the dependency coordinate (wallet/build.gradle) and the
         // DASH_SDK_VERSION BuildConfig field shown on the About screen once the
         // cutover hands L1 ownership to the SDK.
+        // 5.2.0-int04 = v5.2-dev at 075a0647cd plus the int42/int43 carry, platform#6534
+        // (ManagedCoreWallet.pooledSpendableBalance / pooledMaxSendable, the engine's own
+        // Max figure net of the fee, as in int03) and platform#6571: credit
+        // withdrawals (Platform address, Shielded and Identity -> Core) pay 144
+        // duffs/byte by default, readable as WithdrawalFees.defaultCoreFeePerByte,
+        // and preflightWithdrawal(Reason) now require the rate. It keeps int02's
+        // platform#6499 (every Core transaction pays 100 duffs/byte) and the v5.2-dev
+        // bindings External Send uses (platform#5860 topUpIdentityFromAddresses,
+        // #5873 shieldedShieldToRecipient, #5896 shieldedShieldFromIdentityToRecipient).
+        // Its dash-sdk.db is Room schema 21, as int02's and int03's are.
         // Recipe: HashEngineering/dash-wallet-qa
-        // recipes/platform/5.1.0-int36.yaml.
-        dashSdkVersion = '5.1.0-int36-20261106.165805-1'
-        // Legacy dashj-platform SDK (org.dashj.platform), master's pin. It replaces the
-        // 5.0.0-20261016.200955-3 snapshot this branch pinned for document serialization
-        // format 3 (Platform protocol 14) and the IdentityPublicKey.toObject() CBOR fix;
-        // DashConnect needs 5.0.1's client calls (getProtocolVersion, getPlatformTime,
-        // contract groups), and 5.0.1 requires dashj 24.0.0. The Kotlin SDK
-        // (dashSdkVersion) is unaffected.
-        dppVersion = "5.0.1"
+        // recipes/platform/5.2.0-int04.yaml.
+        dashSdkVersion = '5.2.0-int04-20261207.013613-1'
+        // Legacy dashj-platform SDK (org.dashj.platform). The 5.1.0 release on
+        // Maven Central, for Platform 5.1; it replaces the 5.1.0-dev.3 snapshot.
+        // It keeps the 5.0.1 client calls DashConnect needs (getProtocolVersion,
+        // getPlatformTime, contract groups), and still requires dashj 24.0.0.
+        dppVersion = "5.1.0"
         hiltVersion = '2.53'
         hiltCompilerVersion = '1.2.0'
         hiltWorkVersion = '1.2.0'
@@ -91,9 +99,21 @@ plugins {
 def githubPackagesUser = System.getenv('GITHUB_ACTOR') ?: findProperty('gpr.user')
 def githubPackagesToken = System.getenv('GITHUB_TOKEN') ?: findProperty('gpr.token')
 
+// org.dashj.platform (dashj-platform, dppVersion above): only a -SNAPSHOT
+// version may come from ~/.m2. A release version always resolves from Maven
+// Central, so a copy published locally under the same version cannot replace
+// the release in a build made on that machine, a Play bundle included. To
+// build against a local dashj-platform, publish it as a -SNAPSHOT and pin
+// that version in dppVersion.
+ext.dashjPlatformReleaseVersions = '^(?!.*-SNAPSHOT$).*$'
+
 allprojects {
     repositories {
-        mavenLocal()
+        mavenLocal {
+            content {
+                excludeVersionByRegex('org\\.dashj\\.platform', '.*', rootProject.ext.dashjPlatformReleaseVersions)
+            }
+        }
         // org.dashj:dash-sdk-android pre-release snapshots are published to GitHub
         // Packages on dashpay/platform; they are deliberately not on Maven Central
         // until the SDK cutover ships. mavenLocal() above is declared first, so a

@@ -599,10 +599,17 @@ Rounding / conversion rules seen in code:
   `SendCoinsTaskRunner.kt:1167`, `:1187`); `MaxOutputAmountCoinSelector` estimates `DEFAULT_TX_FEE * size / 1000`
   (`payments/MaxOutputAmountCoinSelector.kt:41`); BIP70 preview hard-codes a 261-byte estimate
   (`ui/send/PaymentProtocolViewModel.kt:60`); static fee file loader `data/StaticFeeLoader.java`.
-- SDK path: fee chosen by Rust; send-all drain forces 2,000 duffs/kB (`CoreSendAllNative.java:120`, `:235`);
-  fee reserves for send-all and Maya max (`SEND_ALL_FEE_RESERVE_DUFFS = 10_000L`, `sendAllFeeReserveDuffs`,
-  `mayaMaxFeeReserveDuffs`, `SdkL1SendService.kt:223-349`). The two engines' fee policies differ — the probe
-  `L1SendProbeService` exists to measure that (`:159-187`).
+- SDK path: the SDK charges every Core transaction 100 duffs/byte since dashpay/platform#6499 (SDK
+  5.2.0-int02): payments, send-all, deferred BIP70 / Maya builds and asset locks. The app sets no rate on them.
+  Only transactions out of the CoinJoin account set one, 2,000 duffs/kB (`COINJOIN_FEE_RATE_DUFFS_PER_KB` in
+  `CoreSendAllNative`, which `CoinJoinConsolidationSnapshot.batchAmount` budgets). The app's copy of the rate,
+  `L1_FEE_RATE_DUFFS_PER_KB` (`SdkL1SendService.kt`), sizes the reserves and fee previews and is compared with
+  the SDK's `CoreTransactionBuilder.defaultFeeRateSatPerKb` at engine start: **when the SDK pin moves, check
+  it**. Sized from it: `SEND_ALL_FEE_RESERVE_DUFFS` (flat; mirrored as `Constants.SEND_FEE_RESERVE`),
+  `sendFeeReserveDuffs` (a fixed payment's gate and fee preview; also `SendPaymentService.sendFeeReserve` for
+  DashSpend), `sendAllFeeDuffs` (a Max preview), `sendAllFeeReserveDuffs`, `mayaMaxFeeReserveDuffs`,
+  `assetLockMaxFeeReserve`, `ASSET_LOCK_PREFLIGHT_FEE_HEADROOM_DUFFS`. The probe `L1SendProbeService` measures
+  the dashj-vs-SDK fee difference.
 - Send-all semantics (SDK): one output whose value the engine overwrites to `total − fee`; the passed amount is a
   **deliver-at-least floor**; shortfall triggers an adjust-down retry under the same lock (`CoreSendAllNative.java`
   KDoc). The drain cannot see dashj output locks, so the Kotlin caller must refuse it while any exist.
@@ -634,9 +641,12 @@ Rounding / conversion rules seen in code:
 
 ### 4.4 Where the wallet object is touched and how threads are guarded
 
-- `WalletApplication.getWallet()` **may block**: it waits on `DeferredWalletLoad` (a background-start wallet parse
-  moved off the main thread to avoid bind-application ANRs; `util/DeferredWalletLoad.kt`). Readers on the main
+- `WalletApplication.getWallet()` **may block**: it waits on `DeferredWalletLoad` (every launch's wallet parse runs
+  off the main thread to avoid bind-application ANRs; `util/DeferredWalletLoad.kt`). Readers on the main
   thread run the completion inline; off-main readers wait unbounded for the parse, bounded for the completion.
+  `WalletLoadAware` screens (every app activity) never wait on the main thread: they check
+  `isLaunchWalletLoadInProgress()` first and wait in place without blocking
+  (`common/src/main/java/org/dash/wallet/common/LaunchWalletLoad.kt`).
   Writers (`setWallet`, `saveWallet`, wipe, `resetBlockchain`) use `awaitDeferredWalletLoadForMutation()`
   (`WalletApplication.java:740-768`, `1609-1612`).
 - `WalletApplication.observeWallet()` is a `MutableStateFlow<Wallet>` (`:1614-1620`).

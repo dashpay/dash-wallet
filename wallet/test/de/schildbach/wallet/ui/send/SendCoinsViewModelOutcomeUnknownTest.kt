@@ -79,6 +79,10 @@ class SendCoinsViewModelOutcomeUnknownTest {
     /** What each send attempt reaching the runner does: return a tx or throw. */
     private fun runner(sends: AtomicInteger, onSend: suspend () -> Transaction): SendCoinsTaskRunner {
         val runner = mockk<SendCoinsTaskRunner>(relaxed = true)
+        // One input and two outputs at the send fee rate.
+        coEvery { runner.sdkSendFeeReserve() } returns Coin.valueOf(22_600)
+        coEvery { runner.sdkMaxSendable() } returns null
+        coEvery { runner.sdkSendAllFee(any()) } returns Coin.valueOf(19_200)
         coEvery { runner.isCutoverCommitted() } returns true
         every { runner.observeCutoverCommitted() } returns flowOf(true)
         every {
@@ -128,6 +132,9 @@ class SendCoinsViewModelOutcomeUnknownTest {
             walletData,
             mockk<WalletApplication>(relaxed = true),
             blockchainStateDao,
+            mockk<org.dash.wallet.common.services.BlockchainStateProvider> {
+                every { observeFirstSyncDone() } returns kotlinx.coroutines.flow.flowOf(false)
+            },
             mockk(relaxed = true),
             mockk(relaxed = true),
             mockk(relaxed = true),

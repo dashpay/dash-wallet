@@ -69,6 +69,55 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
 
     private static final Logger log = LoggerFactory.getLogger(WalletBalanceWidgetProvider.class);
 
+    private static final class WidgetData {
+        private final ExchangeRate exchangeRate;
+        private final boolean hideBalance;
+
+        private WidgetData(final ExchangeRate exchangeRate, final boolean hideBalance) {
+            this.exchangeRate = exchangeRate;
+            this.hideBalance = hideBalance;
+        }
+    }
+
+    /** Values and visibility used to render the two widget balance rows. */
+    static final class BalanceDisplay {
+        private final CharSequence dashBalance;
+        private final CharSequence localBalance;
+        private final boolean localBalanceVisible;
+
+        private BalanceDisplay(final CharSequence dashBalance, final CharSequence localBalance,
+                               final boolean localBalanceVisible) {
+            this.dashBalance = dashBalance;
+            this.localBalance = localBalance;
+            this.localBalanceVisible = localBalanceVisible;
+        }
+
+        /** Returns the value rendered in the Dash balance row. */
+        CharSequence getDashBalance() {
+            return dashBalance;
+        }
+
+        /** Returns the value rendered in the local-currency row. */
+        CharSequence getLocalBalance() {
+            return localBalance;
+        }
+
+        /** Returns whether the local-currency row should be visible. */
+        boolean isLocalBalanceVisible() {
+            return localBalanceVisible;
+        }
+    }
+
+    /** Selects masked or formatted values and local-row visibility for the widget. */
+    static BalanceDisplay createBalanceDisplay(final CharSequence balance, final CharSequence localBalance,
+                                               final boolean hideBalance, final CharSequence hiddenBalance) {
+        if (hideBalance) {
+            return new BalanceDisplay(hiddenBalance, hiddenBalance, true);
+        }
+
+        return new BalanceDisplay(balance, localBalance, localBalance != null);
+    }
+
     private Coin getBalance(Context context) {
         final WalletApplication application = (WalletApplication) context.getApplicationContext();
         // Through the seam (not wallet.getBalance directly): cutover-aware.
@@ -79,6 +128,13 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
     public void onUpdate(final Context context, final AppWidgetManager appWidgetManager, final int[] appWidgetIds) {
         if (!walletNotReady(context)) {
             updateWidgets(context, appWidgetManager, appWidgetIds, getBalance(context));
+        } else {
+            afterLaunchWalletLoad(context, () -> {
+                // Asked again: widgets added or removed while the wallet loaded.
+                final int[] ids = appWidgetManager.getAppWidgetIds(
+                        new ComponentName(context, WalletBalanceWidgetProvider.class));
+                updateWidgets(context, appWidgetManager, ids, getBalance(context));
+            });
         }
     }
 
@@ -87,6 +143,42 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
                                           final int appWidgetId, final Bundle newOptions) {
         if (!walletNotReady(context)) {
             updateWidget(context, appWidgetManager, appWidgetId, newOptions, getBalance(context));
+        } else {
+            afterLaunchWalletLoad(context, () -> updateWidget(context, appWidgetManager, appWidgetId,
+                    getAppWidgetOptions(appWidgetManager, appWidgetId), getBalance(context)));
+        }
+    }
+
+    /**
+     * An update that arrived while the launch's wallet load runs: the widget's
+     * own update can be what started the process, and nothing else may
+     * refresh the widget then (the blockchain service is not started for a
+     * widget). Keeps the broadcast open (goAsync, which also keeps the
+     * process from being reclaimed) until the load has finished, then renders
+     * through the normal path, reading the balance at that moment, so no older
+     * snapshot can land after a newer update. A load that fails leaves the
+     * widget as it is. When no launch load is running (a safe-mode retry),
+     * the widget is left as it is; the retry refreshes it.
+     */
+    private void afterLaunchWalletLoad(final Context context, final Runnable render) {
+        final WalletApplication application = (WalletApplication) context.getApplicationContext();
+        if (!application.isLaunchWalletLoadInProgress()) {
+            return;
+        }
+        final PendingResult pending = goAsync();
+        final boolean waiting = application.whenLaunchWalletLoadFinishes(loaded -> {
+            try {
+                if (loaded && !walletNotReady(context)) {
+                    render.run();
+                }
+            } catch (final RuntimeException x) { // system server dead?
+                log.warn("cannot update app widgets after the wallet load", x);
+            } finally {
+                pending.finish();
+            }
+        });
+        if (!waiting) {
+            pending.finish();
         }
     }
 
@@ -135,7 +227,7 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
                 org.dash.wallet.common.money.Coin.valueOf(balance.getValue())
         ).applyMarkup(null, MonetarySpannable.STANDARD_INSIGNIFICANT_SPANS);
 
-        new AsyncTask<Context, Void, ExchangeRate>() {
+        new AsyncTask<Context, Void, WidgetData>() {
             private final ExchangeRatesDao exchangeRatesDao =
                 EntryPointAccessors.fromApplication(context, BalanceWidgetEntryPoint.class).provideExchangeRatesDao();
             private final WalletUIConfig walletUIConfig =
@@ -143,14 +235,16 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
 
 
             @Override
-            protected ExchangeRate doInBackground(Context... contexts) {
-                return exchangeRatesDao.getRateSync(walletUIConfig.getExchangeCurrencyCodeBlocking());
+            protected WidgetData doInBackground(Context... contexts) {
+                final ExchangeRate exchangeRate = exchangeRatesDao.getRateSync(walletUIConfig.getExchangeCurrencyCodeBlocking());
+                return new WidgetData(exchangeRate, walletUIConfig.getAutoHideBalanceBlocking());
             }
 
             @Override
-            protected void onPostExecute(ExchangeRate exchangeRate) {
-                super.onPostExecute(exchangeRate);
+            protected void onPostExecute(WidgetData widgetData) {
+                super.onPostExecute(widgetData);
 
+                final ExchangeRate exchangeRate = widgetData.exchangeRate;
                 final Spannable localBalanceStr;
                 if (exchangeRate != null) {
                     org.dash.wallet.common.money.ExchangeRate rate = new org.dash.wallet.common.money.ExchangeRate(
@@ -167,9 +261,15 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
                     localBalanceStr = null;
                 }
 
-                views.setTextViewText(R.id.widget_wallet_balance_btc, balanceStr);
-                views.setViewVisibility(R.id.widget_wallet_balance_local, localBalanceStr != null ? View.VISIBLE : View.GONE);
-                views.setTextViewText(R.id.widget_wallet_balance_local, localBalanceStr);
+                final BalanceDisplay display = createBalanceDisplay(
+                        balanceStr,
+                        localBalanceStr,
+                        widgetData.hideBalance,
+                        context.getString(R.string.appwidget_balance_hidden));
+                views.setTextViewText(R.id.widget_wallet_balance_btc, display.getDashBalance());
+                views.setViewVisibility(R.id.widget_wallet_balance_local,
+                        display.isLocalBalanceVisible() ? View.VISIBLE : View.GONE);
+                views.setTextViewText(R.id.widget_wallet_balance_local, display.getLocalBalance());
 
                 if (appWidgetOptions != null) {
                     final int minWidth = appWidgetOptions.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH);
@@ -201,14 +301,17 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
 
     /**
      * No wallet to show. Every widget callback runs on the main thread, and
-     * during a safe-mode retry getWallet() would wait there for the retry's
-     * parse (minutes on a large wallet: a broadcast or input-dispatch ANR on
-     * the recovery screen). So a retry in progress counts as not ready, and
-     * the widget is left as it is; the retry refreshes it when it succeeds
+     * while a wallet load runs getWallet() would wait there for its parse
+     * (seconds on a large wallet at every launch, minutes for a safe-mode
+     * retry): a broadcast ANR, or an input-dispatch ANR on the screen waiting
+     * for the load. So a load in progress counts as not ready, and the widget
+     * is left as it is, then rendered once the launch's load has finished
+     * (afterLaunchWalletLoad), or by a successful safe-mode retry
      * (WalletApplication.completeSafeModeRetry).
      */
     private static boolean walletNotReady(Context context) {
         final WalletApplication application = (WalletApplication) context.getApplicationContext();
-        return application.isSafeModeRetryInProgress() || application.getWallet() == null;
+        return application.isSafeModeRetryInProgress() || application.isLaunchWalletLoadInProgress()
+                || application.getWallet() == null;
     }
 }

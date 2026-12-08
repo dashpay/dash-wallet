@@ -60,7 +60,9 @@ public class SendCoinsQrActivity extends ShortcutComponentActivity {
             return;
         }
         getIntent().putExtra(LockScreenActivity.INTENT_EXTRA_KEEP_UNLOCKED, true);
-        if (savedInstanceState == null && isQuickScan()) {
+        // Not savedInstanceState: a screen first created fresh, then created
+        // again after waiting for the wallet load, still starts its scan.
+        if (getRestoredState() == null && isQuickScan()) {
             performScanning(null);
         }
     }
@@ -76,6 +78,10 @@ public class SendCoinsQrActivity extends ShortcutComponentActivity {
     @Override
     public void onActivityResult(final int requestCode, final int resultCode, final Intent intent) {
         super.onActivityResult(requestCode, resultCode, intent);
+        // Waiting for the wallet load: the base kept it for the screen created again.
+        if (getWaitingForWalletLoad()) {
+            return;
+        }
 
         if (requestCode == REQUEST_CODE_SCAN && resultCode == Activity.RESULT_OK) {
             final String input = intent.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT);

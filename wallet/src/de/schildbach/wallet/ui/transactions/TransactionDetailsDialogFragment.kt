@@ -17,6 +17,7 @@ package de.schildbach.wallet.ui.transactions
 
 import android.content.DialogInterface
 import android.os.Bundle
+import android.widget.Toast
 import android.view.View
 import androidx.core.content.ContextCompat
 import de.schildbach.wallet.database.entity.DashPayProfile
@@ -27,6 +28,7 @@ import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.dao.DashPayProfileDao
 import de.schildbach.wallet.service.PackageInfoProvider
 import de.schildbach.wallet.ui.TransactionResultViewModel
+import de.schildbach.wallet.ui.TransactionResultViewModel.RemovalOutcome
 import de.schildbach.wallet.ui.compose_views.ComposeBottomSheet
 import de.schildbach.wallet.ui.dashpay.transactions.PrivateMemoDialog
 import de.schildbach.wallet.ui.dashpay.user.DashPayUserBottomSheet
@@ -88,11 +90,17 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
 
         const val TX_ID = "tx_id"
 
+        /** A shielded-activity history row id (`shielded:…`); never a txid. */
+        const val ACTIVITY_ROW_ID = "activity_row_id"
+
         @JvmStatic
-        fun newInstance(txId: Sha256Hash? = null): TransactionDetailsDialogFragment {
+        @JvmOverloads
+        fun newInstance(txId: Sha256Hash? = null, activityRowId: String? = null): TransactionDetailsDialogFragment {
             val fragment = TransactionDetailsDialogFragment()
 
-            if (txId != null) {
+            if (activityRowId != null) {
+                fragment.arguments = bundleOf(ACTIVITY_ROW_ID to activityRowId)
+            } else if (txId != null) {
                 fragment.arguments = bundleOf(TX_ID to txId)
             }
             return fragment
@@ -112,7 +120,31 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
             dismissAllowingStateLoss()
         }
 
+        // A shielded-pool activity row has no transaction: bind the Platform
+        // activity detail and skip every txid-keyed path below.
+        val activityRowId = arguments?.getString(ACTIVITY_ROW_ID)
+        if (activityRowId != null) {
+            bindPlatformActivity(activityRowId)
+            return
+        }
+
         viewModel.init(txId)
+        contentBinding.removeTransactionCard.setOnClickListener { confirmRemoval() }
+        viewModel.removalState.observe(viewLifecycleOwner) { state ->
+            contentBinding.removeTransactionCard.isVisible = state.offered || state.inProgress
+            contentBinding.removeTransactionCard.isEnabled = !state.inProgress
+            contentBinding.removeTransaction.setText(
+                when {
+                    state.checking -> R.string.transaction_remove_checking
+                    state.removing -> R.string.transaction_remove_removing
+                    else -> R.string.transaction_remove_not_on_network
+                }
+            )
+            state.result?.let { result ->
+                viewModel.removalResultShown()
+                showRemovalResult(result)
+            }
+        }
         viewModel.transaction.filterNotNull().observe(viewLifecycleOwner) { tx ->
             // the transactionResultViewBinder.bind is called later
 
@@ -210,6 +242,26 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
         }
     }
 
+    private fun bindPlatformActivity(activityRowId: String) {
+        viewModel.loadPlatformActivity(activityRowId)
+        viewModel.platformActivityDetail.filterNotNull().observe(viewLifecycleOwner) { detail ->
+            transactionResultViewBinder.bindPlatformActivityDetail(detail)
+        }
+        viewModel.platformActivityRate.observe(viewLifecycleOwner) { rate ->
+            transactionResultViewBinder.setPlatformActivityRate(rate)
+        }
+        viewModel.platformActivityLoadFailed.observe(viewLifecycleOwner) { failed ->
+            if (failed) {
+                Toast.makeText(requireContext(), R.string.transaction_details_activity_unavailable, Toast.LENGTH_SHORT)
+                    .show()
+                dismissAllowingStateLoss()
+            }
+        }
+        dialog?.window?.let { window ->
+            window.callback = UserInteractionAwareCallback(window.callback, requireActivity())
+        }
+    }
+
     private fun finishInitialization(tx: Transaction, dashPayProfile: DashPayProfile?) {
         initiateTransactionBinder(tx, dashPayProfile)
         val mainThreadExecutor = ContextCompat.getMainExecutor(walletApplication)
@@ -293,6 +345,40 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
 
     private fun imitateUserInteraction() {
         requireActivity().onUserInteraction()
+    }
+
+    private fun confirmRemoval() {
+        AdaptiveDialog.create(
+            null,
+            getString(R.string.transaction_remove_confirm_title),
+            getString(R.string.transaction_remove_confirm_message),
+            getString(R.string.button_cancel),
+            getString(R.string.transaction_remove_confirm_button)
+        ).show(requireActivity()) { confirmed ->
+            if (confirmed == true) {
+                viewModel.requestRemoval()
+            }
+        }
+    }
+
+    private fun showRemovalResult(result: TransactionResultViewModel.RemovalOutcome) {
+        val activity = requireActivity()
+        val (title, message) = when (result) {
+            RemovalOutcome.REMOVED -> R.string.transaction_remove_done_title to R.string.transaction_remove_done_message
+            RemovalOutcome.FINISHING -> R.string.transaction_remove_finishing_title to R.string.transaction_remove_finishing
+            RemovalOutcome.KEPT -> R.string.transaction_remove_failed_title to R.string.transaction_remove_kept
+            RemovalOutcome.ON_NETWORK -> R.string.transaction_remove_failed_title to R.string.transaction_remove_on_network
+            RemovalOutcome.EXPLORER_UNAVAILABLE ->
+                R.string.transaction_remove_failed_title to R.string.transaction_remove_explorer_unavailable
+            RemovalOutcome.NOT_ELIGIBLE -> R.string.transaction_remove_failed_title to R.string.transaction_remove_not_eligible
+            RemovalOutcome.FAILED -> R.string.transaction_remove_failed_title to R.string.transaction_remove_failed
+        }
+        AdaptiveDialog.create(null, getString(title), getString(message), getString(R.string.button_close)).show(activity) {
+            // The transaction is gone (or going): this sheet shows nothing that is still true.
+            if (result == RemovalOutcome.REMOVED || result == RemovalOutcome.FINISHING) {
+                dismissAllowingStateLoss()
+            }
+        }
     }
 
     private fun rescanBlockchain() {

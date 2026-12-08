@@ -55,6 +55,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -202,44 +203,54 @@ class CutoverUiDataServiceTest {
 
     @Test
     fun rowPlan_shieldAndUnshieldCarryTransferIcon() {
-        // Shield: an INTERNAL asset lock classified SHIELD — "Shielded" title,
-        // the double-arrows transfer icon, still in the Sent filter bucket.
+        // Shield: an INTERNAL asset lock classified SHIELD — "Internal Transfer"
+        // routed "Transparent → Shielded", signless, the double-arrows transfer
+        // icon, in the Shielded sent filter bucket only (an own pool move is no
+        // Sent, as on iOS; its value keeps its sign).
         val shield = planL1TxRow(
             record(net = -300_000, context = 1, direction = 2),
             AssetLockKind.SHIELD
         )
-        assertEquals(R.string.transaction_row_shielded, shield.titleRes)
+        assertEquals(R.string.transaction_row_internal_transfer, shield.titleRes)
+        assertEquals(R.string.transaction_route_transparent_to_shielded, shield.routeLabelRes)
+        assertTrue(shield.signless)
+        assertTrue(shield.valueDuffs < 0)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, shield.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, shield.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_SENT, shield.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_SENT, shield.filterFlags)
         assertFalse(shield.isIncoming)
 
-        // Unshield: the INCOMING AssetUnlock — "Unshielded" title, the same
-        // transfer treatment, positive value in the Received filter bucket,
-        // and NON-incoming so it can never fire a coins-received notification.
+        // Unshield: the INCOMING AssetUnlock — "Internal Transfer" routed
+        // "Shielded → Transparent", signless, the same transfer treatment,
+        // positive value in the Shielded received filter bucket (not Received), and NON-incoming so it
+        // can never fire a coins-received notification.
         val unshield = planL1TxRow(
             record(net = 300_000, context = 1, direction = 0),
             AssetLockKind.UNSHIELD
         )
-        assertEquals(R.string.transaction_row_unshielded, unshield.titleRes)
+        assertEquals(R.string.transaction_row_internal_transfer, unshield.titleRes)
+        assertEquals(R.string.transaction_route_shielded_to_transparent, unshield.routeLabelRes)
+        assertTrue(unshield.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, unshield.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, unshield.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, unshield.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED, unshield.filterFlags)
         assertEquals(300_000L, unshield.valueDuffs)
         assertFalse(unshield.isIncoming)
     }
 
     @Test
     fun rowPlan_externalUnshieldKeepsReceiveSemantics() {
-        // An AssetUnlock this wallet's pool did not author (a foreign pool's
-        // unshield, or a Platform identity credit withdrawal) is a genuine
-        // receive: "Unshielded Withdrawal", the green inbound arrow, Received
+        // An AssetUnlock this wallet's pool did not author (a Platform address
+        // or identity credit withdrawal, or a foreign pool's unshield) is a
+        // genuine receive: "Withdrawal", the green inbound arrow, Received
         // treatment and the coins-received notification.
         val plan = planL1TxRow(
             record(net = 300_000, context = 1, direction = 0),
             AssetLockKind.UNSHIELD_EXTERNAL
         )
-        assertEquals(R.string.transaction_row_unshielded_withdrawal, plan.titleRes)
+        assertEquals(R.string.transaction_row_withdrawal, plan.titleRes)
+        assertNull(plan.routeLabelRes)
+        assertFalse(plan.signless)
         assertEquals(TxDisplayCacheEntry.ICON_RECEIVED, plan.iconType)
         assertEquals(TxDisplayCacheEntry.BG_RECEIVED, plan.iconBgType)
         assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, plan.filterFlags)
@@ -270,7 +281,10 @@ class CutoverUiDataServiceTest {
         val expected = mapOf(
             AssetLockKind.UPGRADE to R.string.dashpay_upgrade_fee,
             AssetLockKind.TOPUP to R.string.dashpay_topup_fee,
-            AssetLockKind.INVITE to R.string.transaction_row_invitation
+            AssetLockKind.INVITE to R.string.transaction_row_invitation,
+            AssetLockKind.PLATFORM to R.string.transaction_row_platform,
+            AssetLockKind.SHIELD_EXTERNAL to R.string.transaction_row_status_sending,
+            AssetLockKind.SHIELD_UNDECIDED to R.string.transaction_row_shielded_transfer
         )
         for ((kind, title) in expected) {
             val plan = planL1TxRow(outgoingAssetLock(), kind)
@@ -278,7 +292,13 @@ class CutoverUiDataServiceTest {
             assertEquals(-1, plan.statusRes)
             assertEquals(TxDisplayCacheEntry.ICON_SENT, plan.iconType)
             assertEquals(TxDisplayCacheEntry.BG_SENT, plan.iconBgType)
-            assertEquals(TxDisplayCacheEntry.FLAG_SENT, plan.filterFlags)
+            // A Core → Shielded payment is Shielded sent AND Sent (iOS), the Platform kinds Sent.
+            val expectedFlags = if (kind.isShieldSend) {
+                TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_SHIELDED_SENT
+            } else {
+                TxDisplayCacheEntry.FLAG_SENT
+            }
+            assertEquals(expectedFlags, plan.filterFlags)
             assertEquals("the burn, fee excluded", -3_000_000L, plan.valueDuffs)
             assertFalse(plan.isIncoming)
         }
@@ -289,9 +309,10 @@ class CutoverUiDataServiceTest {
         )
         // A shield keeps its pool-transfer treatment.
         val shield = planL1TxRow(outgoingAssetLock(), AssetLockKind.SHIELD)
-        assertEquals(R.string.transaction_row_shielded, shield.titleRes)
+        assertEquals(R.string.transaction_row_internal_transfer, shield.titleRes)
+        assertTrue(shield.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, shield.iconType)
-        assertEquals(TxDisplayCacheEntry.FLAG_SENT, shield.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_SENT, shield.filterFlags)
     }
 
     @Test
@@ -323,6 +344,169 @@ class CutoverUiDataServiceTest {
         )
         val row = plan.inserts.single()
         assertEquals(resolve(R.string.dashpay_upgrade_fee), row.title)
+        assertEquals(-3_000_000L, row.valueSatoshis)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
+        assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
+        assertTrue(plan.notifyIncoming.isEmpty())
+    }
+
+    @Test
+    fun platformAddressSend_isASendNotAPoolTransfer() {
+        // A Core → Platform-address External Send (funding type 4): a payment to a
+        // third party, so it applies to the OUTGOING row and keeps the sent arrow.
+        assertTrue(AssetLockKind.PLATFORM.appliesToOutgoing)
+        assertFalse(AssetLockKind.PLATFORM.isPoolTransfer)
+        assertEquals(R.string.transaction_row_platform, assetLockTitleRes(AssetLockKind.PLATFORM))
+    }
+
+    @Test
+    fun externalShieldSend_isASendNotAPoolTransfer() {
+        // A Core → third-party Shielded External Send: a payment, so the sent arrow; the
+        // own shield keeps the transfer look. So does an undecided owner.
+        assertTrue(AssetLockKind.SHIELD_UNDECIDED.appliesToOutgoing)
+        assertFalse(AssetLockKind.SHIELD_UNDECIDED.isPoolTransfer)
+        assertTrue(AssetLockKind.SHIELD_EXTERNAL.appliesToOutgoing)
+        assertFalse(AssetLockKind.SHIELD_EXTERNAL.isPoolTransfer)
+        assertTrue(AssetLockKind.SHIELD.isPoolTransfer)
+        assertEquals(R.string.transaction_row_shielded, assetLockTitleRes(AssetLockKind.SHIELD_EXTERNAL))
+    }
+
+    /**
+     * Field case: an External Send Core → someone else's Shielded address showed
+     * "Internal Transfer · Transparent → Shielded" (signless). dashwallet-ios: "Sending"
+     * until Platform consumed the lock, "Sent" after, the shortened recipient as the pill,
+     * signed, the sent arrow.
+     */
+    @Test
+    fun rowPlan_internalExternalShieldLock_isASendingThenSentPayment() {
+        val r = record(net = -300_000, context = 1, direction = 2)
+        val address = "tdash1" + "q".repeat(70) + "xyz123"
+        val pending = planL1TxRow(
+            r, AssetLockKind.SHIELD_EXTERNAL, lockPending = true, lockStatusRaw = 2, shieldRecipientAddress = address
+        )
+        assertEquals(R.string.transaction_row_status_sending, pending.titleRes)
+        assertEquals("the title says it: no extra Pending", -1, pending.statusRes)
+        assertEquals("tdash1…xyz123", pending.routeLabelText)
+        assertFalse(pending.signless)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, pending.iconType)
+        assertEquals(TxDisplayCacheEntry.BG_SENT, pending.iconBgType)
+        assertEquals(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_SHIELDED_SENT, pending.filterFlags)
+        assertFalse(pending.isIncoming)
+
+        val sent = planL1TxRow(r, AssetLockKind.SHIELD_EXTERNAL, lockStatusRaw = 4, shieldRecipientAddress = address)
+        assertEquals(R.string.transaction_row_status_sent, sent.titleRes)
+        assertEquals("tdash1…xyz123", sent.routeLabelText)
+        assertFalse(sent.signless)
+
+        // The own-pool shield in the same shape keeps the transfer look and its route.
+        val own = planL1TxRow(r, AssetLockKind.SHIELD, lockStatusRaw = 4, shieldRecipientAddress = address)
+        assertEquals(R.string.transaction_row_internal_transfer, own.titleRes)
+        assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, own.iconType)
+        assertTrue(own.signless)
+        assertNull("the own shield never shows a recipient", own.routeLabelText)
+        assertEquals(R.string.transaction_route_transparent_to_shielded, own.routeLabelRes)
+    }
+
+    @Test
+    fun rowPlan_undecidedShieldLock_isShieldedTransfer_signed() {
+        val r = record(net = -300_000, context = 1, direction = 2)
+        val plan = planL1TxRow(
+            r, AssetLockKind.SHIELD_UNDECIDED, lockStatusRaw = 4, shieldRecipientAddress = "tdash1abcdefghijklmnop"
+        )
+        assertEquals(R.string.transaction_row_shielded_transfer, plan.titleRes)
+        assertEquals("tdash1…klmnop", plan.routeLabelText)
+        assertFalse(plan.signless)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, plan.iconType)
+        // No recorded recipient: the "Shielded" pill.
+        val bare = planL1TxRow(r, AssetLockKind.SHIELD_UNDECIDED)
+        assertNull(bare.routeLabelText)
+        assertEquals(R.string.transaction_route_shielded, bare.routeLabelRes)
+    }
+
+    @Test
+    fun syncPlan_externalShieldCachedAsInternal_isRelabelledAsAShieldedSend() {
+        val r = outgoingAssetLock(firstByte = 0x54)
+        val existing = cacheEntry(
+            rowId = r.txidHex,
+            title = resolve(R.string.transaction_row_internal_transfer)
+        ).copy(routeLabel = resolve(R.string.transaction_route_transparent_to_shielded), signless = true)
+        val address = "tdash1" + "q".repeat(70) + "xyz123"
+        val plan = planL1DisplaySync(
+            listOf(r), mapOf(existing.rowId to existing), emptySet(), resolve, now,
+            kindByTxid = mapOf(r.txidHex to AssetLockKind.SHIELD_EXTERNAL),
+            lockStatusByTxid = mapOf(r.txidHex to 4),
+            shieldRecipientByTxid = mapOf(r.txidHex to address)
+        )
+        val row = plan.updates.single()
+        assertEquals(resolve(R.string.transaction_row_status_sent), row.title)
+        assertEquals("tdash1…xyz123", row.routeLabel)
+        assertFalse(row.signless)
+        assertEquals(-3_000_000L, row.valueSatoshis)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
+        assertEquals(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_SHIELDED_SENT, row.filterFlags)
+        assertTrue(plan.notifyIncoming.isEmpty())
+    }
+
+    @Test
+    fun syncPlan_externalShieldInsert_isBornSending_withTheRecipientPill() {
+        val r = record(firstByte = 0x55, net = -300_000, context = 1, direction = 2)
+        val address = "tdash1" + "q".repeat(70) + "xyz123"
+        val plan = planL1DisplaySync(
+            listOf(r), emptyMap(), emptySet(), resolve, now,
+            kindByTxid = mapOf(r.txidHex to AssetLockKind.SHIELD_EXTERNAL),
+            lockStatusByTxid = mapOf(r.txidHex to 1),
+            shieldRecipientByTxid = mapOf(r.txidHex to address)
+        )
+        val row = plan.inserts.single()
+        assertEquals(resolve(R.string.transaction_row_status_sending), row.title)
+        assertEquals("tdash1…xyz123", row.routeLabel)
+        assertFalse(row.signless)
+        assertEquals("", row.statusText)
+    }
+
+    @Test
+    fun syncPlan_externalShield_unreadStatusAndRecipient_keepTheRowsTitleAndPill() {
+        // A pass whose lock-status and recipient reads failed must not demote "Sent" to
+        // "Sending" or drop the recipient pill.
+        val r = outgoingAssetLock(firstByte = 0x56)
+        val existing = cacheEntry(
+            rowId = r.txidHex,
+            title = resolve(R.string.transaction_row_status_sent)
+        ).copy(routeLabel = "tdash1…xyz123", iconType = TxDisplayCacheEntry.ICON_SENT, filterFlags = TxDisplayCacheEntry.FLAG_SENT)
+        val plan = planL1DisplaySync(
+            listOf(r), mapOf(existing.rowId to existing), emptySet(), resolve, now,
+            kindByTxid = mapOf(r.txidHex to AssetLockKind.SHIELD_EXTERNAL)
+        )
+        val row = plan.updates.singleOrNull() ?: existing
+        assertEquals(resolve(R.string.transaction_row_status_sent), row.title)
+        assertEquals("tdash1…xyz123", row.routeLabel)
+    }
+
+    @Test
+    fun rowPlan_internalPlatformAddressLock_isASendTitledPlatform() {
+        // Before the store walker corrects it to OUTGOING, the lock can be recorded INTERNAL:
+        // it must not keep the "Internal" double-arrows treatment either.
+        val plan = planL1TxRow(record(net = -300_000, context = 1, direction = 2), AssetLockKind.PLATFORM)
+        assertEquals(R.string.transaction_row_platform, plan.titleRes)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, plan.iconType)
+        assertEquals(TxDisplayCacheEntry.BG_SENT, plan.iconBgType)
+        assertEquals(TxDisplayCacheEntry.FLAG_SENT, plan.filterFlags)
+        assertFalse(plan.isIncoming)
+    }
+
+    @Test
+    fun syncPlan_platformAddressSendCachedAsInternal_isRelabelledAsPlatformSend() {
+        val r = outgoingAssetLock(firstByte = 0x53)
+        val existing = cacheEntry(
+            rowId = r.txidHex,
+            title = resolve(R.string.transaction_row_status_sent_internally)
+        )
+        val plan = planL1DisplaySync(
+            listOf(r), mapOf(existing.rowId to existing), emptySet(), resolve, now,
+            kindByTxid = mapOf(r.txidHex to AssetLockKind.PLATFORM)
+        )
+        val row = plan.updates.single()
+        assertEquals(resolve(R.string.transaction_row_platform), row.title)
         assertEquals(-3_000_000L, row.valueSatoshis)
         assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
@@ -396,7 +580,6 @@ class CutoverUiDataServiceTest {
         assertTrue(plan.inserts.isEmpty())
         assertTrue(plan.updates.isEmpty())
         assertTrue(plan.notifyIncoming.isEmpty())
-        assertTrue(plan.sdkAuthoritative.isEmpty())
     }
 
     @Test
@@ -465,7 +648,8 @@ class CutoverUiDataServiceTest {
         val row = plan.inserts.single()
         assertEquals(resolve(R.string.transaction_row_status_mining_reward), row.title)
         assertEquals(TxDisplayCacheEntry.ICON_RECEIVED, row.iconType)
-        assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, row.filterFlags)
+        // Rewards only, never Received (dashwallet-ios `categories(of:)`).
+        assertEquals(TxDisplayCacheEntry.FLAG_REWARDS, row.filterFlags)
         assertEquals(450_000_000L, row.valueSatoshis)
         // Any other kind, or an unpopulated one, stays a plain receive.
         for (kind in listOf(TX_TYPE_KIND_STANDARD, TX_TYPE_KIND_UNKNOWN)) {
@@ -485,7 +669,10 @@ class CutoverUiDataServiceTest {
         )
         val plan = planL1DisplaySync(listOf(coinbaseRecord(7)), mapOf(cached.rowId to cached), emptySet(), resolve, now)
         assertEquals(
-            cached.copy(title = resolve(R.string.transaction_row_status_mining_reward)),
+            cached.copy(
+                title = resolve(R.string.transaction_row_status_mining_reward),
+                filterFlags = TxDisplayCacheEntry.FLAG_REWARDS
+            ),
             plan.updates.single()
         )
         // Idempotent: the relabelled row produces no further update.
@@ -509,7 +696,7 @@ class CutoverUiDataServiceTest {
             mapOf(cached.rowId to cached), emptySet(), resolve, now,
             kindByTxid = mapOf(displayHex(7) to AssetLockKind.UNSHIELD_EXTERNAL)
         )
-        assertEquals(resolve(R.string.transaction_row_unshielded_withdrawal), plan.updates.single().title)
+        assertEquals(resolve(R.string.transaction_row_withdrawal), plan.updates.single().title)
     }
 
     @Test
@@ -683,6 +870,396 @@ class CutoverUiDataServiceTest {
         }
     }
 
+    // ── A gift card cached as a receipt (dashpay/dash-wallet#1745) ──────
+
+    /** The row the dashj-side writer authors for an SDK-built purchase: the change, received. */
+    private fun giftCardCachedAsReceipt(firstByte: Int) = cacheEntry(
+        rowId = displayHex(firstByte),
+        title = "Gift card · CVS",
+        statusText = resolve(R.string.transaction_row_status_processing),
+        service = "ctxspend",
+        filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT or
+            TxDisplayCacheEntry.FLAG_RECEIVED
+    ).copy(
+        valueSatoshis = 3_398_163_022L,
+        iconType = TxDisplayCacheEntry.ICON_GIFT_CARD,
+        iconBgType = TxDisplayCacheEntry.BG_ORANGE
+    )
+
+    @Test
+    fun syncPlan_giftCardCachedAsReceiptBecomesTheSendTheStoreRecords() {
+        val existing = giftCardCachedAsReceipt(9)
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+
+        val plan = planL1DisplaySync(listOf(sent), mapOf(existing.rowId to existing), emptySet(), resolve, now)
+
+        val expected = existing.copy(
+            valueSatoshis = -35_459_707L,
+            statusText = "",
+            filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+        )
+        assertEquals(expected, plan.updates.single())
+        // Idempotent: the corrected row is left alone.
+        val again = planL1DisplaySync(listOf(sent), mapOf(expected.rowId to expected), emptySet(), resolve, now)
+        assertTrue(again.updates.isEmpty())
+    }
+
+    @Test
+    fun syncPlan_giftCardCachedAtZeroIsAReceiptToo() {
+        // No input and no change recognised: dashj values it 0, which it renders
+        // as received and "Processing".
+        val existing = giftCardCachedAsReceipt(9).copy(valueSatoshis = 0L)
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+
+        val plan = planL1DisplaySync(listOf(sent), mapOf(existing.rowId to existing), emptySet(), resolve, now)
+
+        val updated = plan.updates.single()
+        assertEquals(-35_459_707L, updated.valueSatoshis)
+        assertEquals("", updated.statusText)
+        assertEquals(TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT, updated.filterFlags)
+    }
+
+    @Test
+    fun syncPlan_giftCardCachedAsReceiptIsLeftWithoutADefinitiveSend() {
+        val existing = giftCardCachedAsReceipt(9)
+        val byRowId = mapOf(existing.rowId to existing)
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+        // The event feed's records are per account, never definitive.
+        // The amount, direction and flags stay; only "Processing" clears, since the
+        // transaction is in a block.
+        val settledOnly = existing.copy(statusText = "")
+        val fromEvent = planL1DisplaySync(
+            listOf(sent), byRowId, emptySet(), resolve, now, restampFromDefinitiveRecord = false
+        )
+        assertEquals(settledOnly, fromEvent.updates.single())
+        // A store row that itself reads incoming or internal proves nothing.
+        for (direction in listOf(0, 2)) {
+            val other = record(firstByte = 9, net = 3_398_163_022, context = 2, direction = direction)
+            val plan = planL1DisplaySync(listOf(other), byRowId, emptySet(), resolve, now)
+            assertEquals(settledOnly, plan.updates.single())
+        }
+    }
+
+    // ── The stored historical exchange rate ─────────────────────────────
+
+    @Test
+    fun syncPlan_insertTakesTheStoredRateOverTheCurrentOne() {
+        val received = record(firstByte = 7, net = 50_000_000, context = 2, direction = 0)
+        val stored = TxStoredRate("USD", 281_500L)
+
+        val withStored = planL1DisplaySync(
+            listOf(received), emptyMap(), emptySet(), resolve, now,
+            incomingFiatCode = "USD", incomingFiatValue = 359_900L,
+            storedRateByTxid = mapOf(received.txidHex to stored)
+        ).inserts.single()
+        assertEquals("USD", withStored.exchangeRateFiatCode)
+        assertEquals(281_500L, withStored.exchangeRateFiatValue)
+
+        // No stored rate: the current rate, as before.
+        val withoutStored = planL1DisplaySync(
+            listOf(received), emptyMap(), emptySet(), resolve, now,
+            incomingFiatCode = "USD", incomingFiatValue = 359_900L
+        ).inserts.single()
+        assertEquals(359_900L, withoutStored.exchangeRateFiatValue)
+    }
+
+    @Test
+    fun syncPlan_storedRateArrivingLaterReplacesTheRateOnEveryKindOfRow() {
+        val stored = TxStoredRate("USD", 281_500L)
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+        // A plain row stamped with the rate of the day it was first seen, a gift-card
+        // row (never-touch for its shape) and a service-tagged row.
+        val plain = cacheEntry(rowId = displayHex(9), title = "Sent").copy(
+            valueSatoshis = -35_459_707L, exchangeRateFiatCode = "USD", exchangeRateFiatValue = 359_900L
+        )
+        val giftCard = plain.copy(
+            title = "Gift card · CVS",
+            filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+        )
+        val serviced = plain.copy(service = "CrowdNode")
+        for (existing in listOf(plain, giftCard, serviced)) {
+            val plan = planL1DisplaySync(
+                listOf(sent), mapOf(existing.rowId to existing), emptySet(), resolve, now,
+                incomingFiatCode = "USD", incomingFiatValue = 400_000L,
+                storedRateByTxid = mapOf(sent.txidHex to stored)
+            )
+            assertEquals(existing.copy(exchangeRateFiatValue = 281_500L), plan.updates.single())
+            // Settled: the next pass writes nothing.
+            val settled = plan.updates.single()
+            assertTrue(
+                planL1DisplaySync(
+                    listOf(sent), mapOf(settled.rowId to settled), emptySet(), resolve, now,
+                    storedRateByTxid = mapOf(sent.txidHex to stored)
+                ).updates.isEmpty()
+            )
+        }
+    }
+
+    @Test
+    fun storedRateParsesOrIsSkipped() {
+        // Fiat keeps eight decimals, like the rate a history row stores.
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15", 2_815_000_000L))
+        assertEquals(null, storedRateOrNull("USD", "not a number", 2_815_000_000L))
+        // The smallest-unit form one metadata writer stores: the same rate, not
+        // 2.8 billion per DASH.
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2815000000", 2_815_000_000L))
+        assertEquals(storedRateOrNull("USD", "28.15", 2_815_000_000L), storedRateOrNull("USD", "2815000000", 2_815_000_000L))
+        // A whole-number rate from a decimal writer still carries its decimal point.
+        assertEquals(TxStoredRate("USD", 2_800_000_000L), storedRateOrNull("USD", "28.0", 2_815_000_000L))
+        // No rate at all.
+        assertEquals(null, storedRateOrNull("USD", "0", 2_815_000_000L))
+        assertEquals(null, storedRateOrNull("USD", "0.00", 2_815_000_000L))
+        assertEquals(null, storedRateOrNull("USD", "", 2_815_000_000L))
+        val row = cacheEntry(rowId = displayHex(9), title = "Sent")
+        assertSame(row, withStoredRate(row, null))
+    }
+
+    @Test
+    fun storedRateIsWrittenAsADecimalAndReadsBackAsTheSameRate() {
+        // Eight decimals survive: the display format would round them to four.
+        assertEquals("0.00031245", de.schildbach.wallet.service.storedRateString(org.bitcoinj.utils.Fiat.parseFiat("USD", "0.00031245")))
+        assertEquals("28.00", de.schildbach.wallet.service.storedRateString(org.bitcoinj.utils.Fiat.parseFiat("USD", "28")))
+        for (text in listOf("28.15", "28.00", "0.0731", "35.4866", "0.00031245", "1500.12345678")) {
+            val fiat = org.bitcoinj.utils.Fiat.parseFiat("USD", text)
+            val stored = de.schildbach.wallet.service.storedRateString(fiat)
+            // Never the smallest-unit integer the transaction sync used to write.
+            assertTrue("$stored has a decimal point", stored.contains('.'))
+            assertEquals(TxStoredRate("USD", fiat.value), storedRateOrNull("USD", stored, 2_815_000_000L))
+        }
+    }
+
+    @Test
+    fun aNewRowTakesTheMetadataAsItIsAtTheWrite() {
+        val edited = cacheEntry(rowId = "aa", title = "Sent").copy(comment = "old memo")
+        val cleared = cacheEntry(rowId = "bb", title = "Sent").copy(comment = "cleared since the plan")
+        val bare = cacheEntry(rowId = "cc", title = "Sent").copy(comment = "")
+        // The read returns only transactions that have metadata: "bb" has none now.
+        val now = mapOf(
+            "aa" to org.dash.wallet.common.data.PresentableTxMetadata(
+                org.dash.wallet.common.data.TxId.wrap("aa".repeat(32)),
+                memo = "edited while the pass ran",
+                service = "ctx"
+            )
+        )
+
+        val result = insertsWithCurrentMetadata(listOf(edited, cleared, bare), now)
+
+        assertEquals("edited while the pass ran", result[0].comment)
+        assertEquals("ctx", result[0].service)
+        // A memo cleared after the plan was made does not come back with the insert.
+        assertEquals("", result[1].comment)
+        assertSame(bare, result[2])
+    }
+
+    @Test
+    fun aRateRestoredFromPlatformInTheSmallestUnitIsRecovered() {
+        val current = 2_815_000_000L // 28.15 per DASH now
+        // 28.15 published as 2815000000 and restored as "2.815E9".
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2.815E9", current))
+        // The same for a rate above 922, whose restored form does not fit a fiat amount.
+        assertEquals(TxStoredRate("USD", 150_000_000_000L), storedRateOrNull("USD", "1.5E11", current))
+        // ...and for the lowest rate DASH has traded at.
+        assertEquals(TxStoredRate("USD", 25_000_000L), storedRateOrNull("USD", "2.5E7", current))
+        // Real historical rates, low to high, are used as they are.
+        assertEquals(TxStoredRate("USD", 25_000_000L), storedRateOrNull("USD", "0.25", current))
+        assertEquals(TxStoredRate("USD", 150_000_000_000L), storedRateOrNull("USD", "1500.0", current))
+        // No current rate for the currency: a whole-number decimal cannot be judged,
+        // so it is not used; the row keeps its rate until a pass that has the quote.
+        assertNull(storedRateOrNull("USD", "2.815E9", null))
+        assertNull(storedRateOrNull("USD", "28.0", null))
+        assertNull(storedRateOrNull("USD", "50000.0", null))
+        // A decimal with a fraction was never the smallest-unit form: no quote needed.
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15", null))
+        assertEquals(TxStoredRate("USD", 7_310_000L), storedRateOrNull("USD", "0.0731", null))
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "28.15", 1L))
+        // A whole rate as the local writers store it: Double.toString never writes
+        // two decimals, so this was never the smallest-unit form either.
+        assertEquals(TxStoredRate("USD", 2_800_000_000L), storedRateOrNull("USD", "28.00", null))
+        assertEquals(TxStoredRate("USD", 2_800_000_000L), storedRateOrNull("USD", "28.00", 1L))
+        // The local smallest-unit form is recognised by its digits and needs no quote.
+        assertEquals(TxStoredRate("USD", 2_815_000_000L), storedRateOrNull("USD", "2815000000", null))
+    }
+
+    @Test
+    fun aRateStoredInTheSmallestUnitIsPublishedAsItsDecimal() {
+        assertEquals("28.15", de.schildbach.wallet.service.decimalRateString("2815000000"))
+        assertEquals("28.0", de.schildbach.wallet.service.decimalRateString("2800000000"))
+        assertEquals("0.5", de.schildbach.wallet.service.decimalRateString("50000000"))
+        // Already a decimal, or what Platform hands back: unchanged.
+        assertEquals("28.15", de.schildbach.wallet.service.decimalRateString("28.15"))
+        assertEquals("2.815E9", de.schildbach.wallet.service.decimalRateString("2.815E9"))
+        assertEquals(28.15, de.schildbach.wallet.service.decimalRateString("2815000000").toDouble(), 0.0)
+    }
+
+    @Test
+    fun mixingGroupRowTakesTheRateOfItsLatestRatedTransaction() {
+        fun member(groupId: String, txId: String, order: Int) =
+            TxGroupCacheEntry(groupId, txId, TxGroupCacheEntry.TYPE_COINJOIN, "2026-03-01", order)
+        fun groupRow(id: String, code: String?, value: Long?) =
+            cacheEntry(rowId = id, title = "Mixing Transactions").copy(
+                exchangeRateFiatCode = code, exchangeRateFiatValue = value
+            )
+        val early = TxStoredRate("USD", 3_100_000_000L, timestampMs = 1_000)
+        val latest = TxStoredRate("USD", 2_815_000_000L, timestampMs = 9_000)
+        val members = listOf(
+            member("coinjoin_2026-03-01", "first", 0),
+            member("coinjoin_2026-03-01", "newest", 1),
+            // Found in a later pass and appended: the highest sort order, but older.
+            member("coinjoin_2026-03-01", "foundLate", 2),
+            member("coinjoin_2026-03-02", "norate", 0),
+            member("coinjoin_2026-03-03", "settled", 0),
+            member("coinjoin_2026-03-04", "nogrouprow", 0)
+        )
+        val rates = mapOf(
+            "newest" to latest,
+            "foundLate" to early,
+            "settled" to latest,
+            "nogrouprow" to latest
+        )
+        val rows = listOf(
+            // No rate yet (a group the SDK created), or the rate of another day.
+            groupRow("coinjoin_2026-03-01", null, null),
+            // No member has a stored rate: it keeps what it has.
+            groupRow("coinjoin_2026-03-02", "USD", 3_599_000_000L),
+            // Already holds its latest transaction's rate.
+            groupRow("coinjoin_2026-03-03", "USD", 2_815_000_000L)
+        ).associateBy { it.rowId }
+
+        // By transaction time, not by sort order: "newest", not "foundLate".
+        assertEquals(mapOf("coinjoin_2026-03-01" to latest), planGroupRateUpdates(members, rates, rows))
+        // A different rate on the row is replaced.
+        val stale = rows + ("coinjoin_2026-03-01" to groupRow("coinjoin_2026-03-01", "USD", 3_599_000_000L))
+        assertEquals(mapOf("coinjoin_2026-03-01" to latest), planGroupRateUpdates(members, rates, stale))
+        // Equal times: the higher sort order decides.
+        val tied = mapOf("first" to early.copy(timestampMs = 5), "newest" to latest.copy(timestampMs = 5))
+        assertEquals(
+            mapOf("coinjoin_2026-03-01" to latest.copy(timestampMs = 5)),
+            planGroupRateUpdates(members.take(2), tied, rows)
+        )
+    }
+
+    @Test
+    fun giftCardSendKeepsItsAmountWhileTheFeeIsUnknown() {
+        // Without the fee the record's sent value is the net with the fee still in it.
+        val flags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+        val settled = giftCardCachedAsReceipt(9).copy(
+            valueSatoshis = -35_459_707L, statusText = "", filterFlags = flags
+        )
+        val feeUnknown = record(firstByte = 9, net = -35_459_933, fee = null, context = 2, direction = 1)
+        assertSame(settled, giftCardRowFromRecord(settled, feeUnknown, definitiveRecord = true))
+        // A row cached as a receipt is still corrected, to the net for now...
+        val receipt = giftCardCachedAsReceipt(9)
+        assertEquals(
+            -35_459_933L,
+            giftCardRowFromRecord(receipt, feeUnknown, definitiveRecord = true).valueSatoshis
+        )
+        // ...and the pass that knows the fee settles the fee-free amount.
+        val feeKnown = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+        val corrected = giftCardRowFromRecord(receipt, feeUnknown, definitiveRecord = true)
+        assertEquals(-35_459_707L, giftCardRowFromRecord(corrected, feeKnown, definitiveRecord = true).valueSatoshis)
+    }
+
+    @Test
+    fun plannedUpdateIsDroppedWhenItsRowChangedSinceThePassReadIt() {
+        val read = giftCardCachedAsReceipt(9)
+        val planned = read.copy(valueSatoshis = -35_459_707L, statusText = "")
+        val untouched = cacheEntry(rowId = displayHex(8), title = "Sent")
+        val plannedUntouched = untouched.copy(statusText = "")
+        val readByRowId = mapOf(read.rowId to read, untouched.rowId to untouched)
+
+        // A memo saved between the read and the write: that row waits for the next pass.
+        val withMemo = read.copy(comment = "birthday")
+        assertEquals(
+            listOf(plannedUntouched),
+            updatesOfUnchangedRows(
+                listOf(planned, plannedUntouched),
+                readByRowId,
+                mapOf(read.rowId to withMemo, untouched.rowId to untouched)
+            )
+        )
+        // A row deleted in between (wallet wipe) is not written back.
+        assertEquals(
+            listOf(plannedUntouched),
+            updatesOfUnchangedRows(listOf(planned, plannedUntouched), readByRowId, mapOf(untouched.rowId to untouched))
+        )
+        // Nothing changed: every update is written.
+        assertEquals(
+            listOf(planned, plannedUntouched),
+            updatesOfUnchangedRows(listOf(planned, plannedUntouched), readByRowId, readByRowId)
+        )
+    }
+
+    @Test
+    fun syncPlan_giftCardRowLosesProcessingOnceTheTxIsLockedOrInABlock() {
+        // The store recorded the purchase as incoming, so the amount is not corrected,
+        // but the status still settles like a plain row's.
+        val existing = giftCardCachedAsReceipt(9)
+        val byRowId = mapOf(existing.rowId to existing)
+        for (context in listOf(1, 2, 3)) {
+            val incoming = record(firstByte = 9, net = 3_398_163_022, context = context, direction = 0)
+            val plan = planL1DisplaySync(listOf(incoming), byRowId, emptySet(), resolve, now)
+            assertEquals(existing.copy(statusText = ""), plan.updates.single())
+        }
+        // Still in the mempool: it stays.
+        val pending = record(firstByte = 9, net = 3_398_163_022, context = 0, direction = 0)
+        assertTrue(planL1DisplaySync(listOf(pending), byRowId, emptySet(), resolve, now).updates.isEmpty())
+    }
+
+    @Test
+    fun syncPlan_giftCardRowLosesConfirmingOnALockOnly() {
+        // "Confirming" is what dashj shows for a mined transaction with few
+        // confirmations and no lock. With the dashj writers off, only this clears it.
+        val existing = giftCardCachedAsReceipt(9).copy(
+            statusText = resolve(R.string.transaction_row_status_confirming)
+        )
+        val byRowId = mapOf(existing.rowId to existing)
+        for (context in listOf(1, 3)) {
+            val locked = record(firstByte = 9, net = 3_398_163_022, context = context, direction = 0)
+            val plan = planL1DisplaySync(listOf(locked), byRowId, emptySet(), resolve, now)
+            assertEquals(existing.copy(statusText = ""), plan.updates.single())
+        }
+        // In a block but not locked: it stays, as on a plain row.
+        val inBlock = record(firstByte = 9, net = 3_398_163_022, context = 2, direction = 0)
+        assertTrue(planL1DisplaySync(listOf(inBlock), byRowId, emptySet(), resolve, now).updates.isEmpty())
+    }
+
+    @Test
+    fun instantLock_giftCardRowLosesProcessingAndKeepsItsTitle() {
+        val existing = giftCardCachedAsReceipt(9)
+        assertEquals(existing.copy(statusText = ""), planL1InstantLockRowUpdate(existing, resolve))
+        // Settled already: nothing to write. Its title is never re-labelled "Sent".
+        assertEquals(null, planL1InstantLockRowUpdate(existing.copy(statusText = ""), resolve))
+        val sendingTitled = existing.copy(
+            title = resolve(R.string.transaction_row_status_sending), statusText = ""
+        )
+        assertEquals(null, planL1InstantLockRowUpdate(sendingTitled, resolve))
+    }
+
+    @Test
+    fun syncPlan_giftCardSendFollowsALaterCorrectedNet() {
+        // The store walker re-nets an OUTGOING record as its inputs' spent marks land,
+        // and a row written before the cutover can hold a debit that is too small: the
+        // row follows.
+        val flags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+        val existing = giftCardCachedAsReceipt(9).copy(
+            valueSatoshis = -5_000_000L, statusText = "", filterFlags = flags
+        )
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+
+        val plan = planL1DisplaySync(listOf(sent), mapOf(existing.rowId to existing), emptySet(), resolve, now)
+
+        assertEquals(existing.copy(valueSatoshis = -35_459_707L), plan.updates.single())
+    }
+
+    @Test
+    fun giftCardRowFromRecord_isIdempotentAndIgnoresTheEventFeed() {
+        val settled = giftCardCachedAsReceipt(9).copy(valueSatoshis = -35_459_707L, statusText = "")
+        val sent = record(firstByte = 9, net = -35_459_933, fee = 226, context = 2, direction = 1)
+        assertSame(settled, giftCardRowFromRecord(settled, sent, definitiveRecord = true))
+        val stale = settled.copy(valueSatoshis = -5_000_000L)
+        assertSame(stale, giftCardRowFromRecord(stale, sent, definitiveRecord = false))
+    }
+
     @Test
     fun syncPlan_metadataServicedPendingRowStillSettlesOnLock() {
         // CodeRabbit #1545 regression: a row inserted (or late-decorated) while
@@ -755,10 +1332,12 @@ class CutoverUiDataServiceTest {
         )
         assertEquals(1, plan.updates.size)
         val row = plan.updates.first()
-        assertEquals(resolve(R.string.transaction_row_shielded), row.title)
+        assertEquals(resolve(R.string.transaction_row_internal_transfer), row.title)
+        assertEquals(resolve(R.string.transaction_route_transparent_to_shielded), row.routeLabel)
+        assertTrue(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, row.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_SENT, row.filterFlags)
         assertEquals(existing.valueSatoshis, row.valueSatoshis)
         assertEquals(existing.time, row.time)
         assertEquals(existing.comment, row.comment)
@@ -771,7 +1350,7 @@ class CutoverUiDataServiceTest {
         // An unshield row cached "Received" + green arrow before its UNSHIELD
         // classification resolved (the verified on-device S22 state) — the
         // kind re-stamp rewrites title/icon/background while keeping the
-        // positive value and the Received filter bucket, and never notifies.
+        // positive value and moves it to the Shielded received filter bucket, and never notifies.
         val r = record(firstByte = 6, net = 300_000, context = 3, direction = 0)
         val existing = cacheEntry(
             rowId = displayHex(6),
@@ -788,10 +1367,12 @@ class CutoverUiDataServiceTest {
         )
         assertEquals(1, plan.updates.size)
         val row = plan.updates.first()
-        assertEquals(resolve(R.string.transaction_row_unshielded), row.title)
+        assertEquals(resolve(R.string.transaction_row_internal_transfer), row.title)
+        assertEquals(resolve(R.string.transaction_route_shielded_to_transparent), row.routeLabel)
+        assertTrue(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, row.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, row.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED, row.filterFlags)
         assertEquals(300_000L, row.valueSatoshis)
         assertTrue(plan.notifyIncoming.isEmpty())
 
@@ -837,12 +1418,206 @@ class CutoverUiDataServiceTest {
         )
         assertEquals(1, plan.inserts.size)
         val row = plan.inserts.first()
-        assertEquals(resolve(R.string.transaction_row_unshielded), row.title)
+        assertEquals(resolve(R.string.transaction_row_internal_transfer), row.title)
+        assertEquals(resolve(R.string.transaction_route_shielded_to_transparent), row.routeLabel)
+        assertTrue(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
         assertEquals(TxDisplayCacheEntry.BG_SENT, row.iconBgType)
-        assertEquals(TxDisplayCacheEntry.FLAG_RECEIVED, row.filterFlags)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED, row.filterFlags)
         assertEquals(250_000L, row.valueSatoshis)
         assertTrue(plan.notifyIncoming.isEmpty())
+    }
+
+    // ── Asset-lock funding rows: "Pending" while the lock is in flight ──
+
+    @Test
+    fun lockInFlight_isStatusOneToThreeOnly() {
+        assertFalse(isAssetLockInFlight(null))
+        for (status in listOf(0, 4, 5, 6, -1, 7)) assertFalse("status $status", isAssetLockInFlight(status))
+        for (status in 1..3) assertTrue("status $status", isAssetLockInFlight(status))
+    }
+
+    @Test
+    fun rowPlan_pendingLock_marksEveryFundingKindButNotTheUnlocks() {
+        for (kind in listOf(
+            AssetLockKind.UPGRADE, AssetLockKind.TOPUP, AssetLockKind.INVITE,
+            AssetLockKind.PLATFORM, AssetLockKind.SHIELD, AssetLockKind.SHIELD_UNDECIDED
+        )) {
+            assertEquals(
+                "$kind internal",
+                R.string.transaction_row_status_pending,
+                planL1TxRow(record(net = -300_000, context = 1, direction = 2), kind, lockPending = true).statusRes
+            )
+            assertEquals(
+                "$kind outgoing",
+                R.string.transaction_row_status_pending,
+                planL1TxRow(outgoingAssetLock(), kind, lockPending = true).statusRes
+            )
+            assertEquals("$kind settled", -1, planL1TxRow(outgoingAssetLock(), kind, lockPending = false).statusRes)
+        }
+        // An AssetUnlock has no lock: its status is the transaction's own.
+        assertEquals(
+            -1,
+            planL1TxRow(record(net = 300_000, context = 3, direction = 0), AssetLockKind.UNSHIELD, lockPending = true).statusRes
+        )
+        // A Core → Shielded payment to someone else says it in its "Sending" title instead.
+        assertEquals(
+            -1,
+            planL1TxRow(outgoingAssetLock(), AssetLockKind.SHIELD_EXTERNAL, lockPending = true, lockStatusRaw = 2).statusRes
+        )
+    }
+
+    @Test
+    fun syncPlan_lockStatusDrivesPending_andAnUnreadStatusKeepsTheRow() {
+        val r = record(firstByte = 9, net = -500_000, context = 3, direction = 2)
+        val kinds = mapOf(displayHex(9) to AssetLockKind.UPGRADE)
+        // Insert while the lock is in flight: "Pending".
+        val inserted = planL1DisplaySync(
+            listOf(r), emptyMap(), emptySet(), resolve, now,
+            kindByTxid = kinds, lockStatusByTxid = mapOf(displayHex(9) to 2)
+        ).inserts.single()
+        assertEquals(resolve(R.string.transaction_row_status_pending), inserted.statusText)
+        assertEquals(resolve(R.string.dashpay_upgrade_fee), inserted.title)
+        // The status read failed this pass (absent): the row keeps "Pending".
+        assertTrue(
+            planL1DisplaySync(
+                listOf(r), mapOf(inserted.rowId to inserted), emptySet(), resolve, now, kindByTxid = kinds
+            ).updates.isEmpty()
+        )
+        // The lock was consumed (4): "Pending" clears, nothing else changes.
+        val cleared = planL1DisplaySync(
+            listOf(r), mapOf(inserted.rowId to inserted), emptySet(), resolve, now,
+            kindByTxid = kinds, lockStatusByTxid = mapOf(displayHex(9) to 4)
+        ).updates.single()
+        assertEquals("", cleared.statusText)
+        assertEquals(inserted.copy(statusText = ""), cleared)
+        // No lock row at all is not pending either.
+        assertEquals(
+            "",
+            planL1DisplaySync(
+                listOf(r), mapOf(inserted.rowId to inserted), emptySet(), resolve, now,
+                kindByTxid = kinds, lockStatusByTxid = mapOf(displayHex(9) to null)
+            ).updates.single().statusText
+        )
+        // Idempotent once settled.
+        assertTrue(
+            planL1DisplaySync(
+                listOf(r), mapOf(cleared.rowId to cleared), emptySet(), resolve, now,
+                kindByTxid = kinds, lockStatusByTxid = mapOf(displayHex(9) to 4)
+            ).updates.isEmpty()
+        )
+    }
+
+    @Test
+    fun postCutover_aLockStatusChangeReplansItsRowLive() = runTest {
+        val lockTx = record(firstByte = 9, net = -500_000, context = 3, direction = 2)
+        val source = FakeSource(records = MutableStateFlow(listOf(lockTx)))
+        val stored = HashMap<String, TxDisplayCacheEntry>()
+        val displayDao = mockk<TxDisplayCacheDao>(relaxed = true)
+        coEvery { displayDao.getEntriesByIds(any()) } coAnswers {
+            firstArg<List<String>>().mapNotNull { stored[it] }
+        }
+        coEvery { displayDao.insertAll(any()) } coAnswers {
+            firstArg<List<TxDisplayCacheEntry>>().forEach { stored[it.rowId] = it }
+        }
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        var lockStatus: Int? = 2
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao,
+            assetLockKind = { AssetLockKind.UPGRADE },
+            assetLockStatus = { lockStatus }
+        )
+        service.start()
+        runCurrent()
+        assertEquals(resolve(R.string.transaction_row_status_pending), stored[displayHex(9)]?.statusText)
+
+        // The lock is consumed: no transaction table changes, only the lock row.
+        lockStatus = 4
+        source.lockStatusChanges.emit(setOf(displayHex(9)))
+        runCurrent()
+        assertEquals("", stored[displayHex(9)]?.statusText)
+    }
+
+    /** A store-backed display DAO and an empty group DAO for the service-level shield tests. */
+    private fun storedDaos(stored: HashMap<String, TxDisplayCacheEntry>): Pair<TxDisplayCacheDao, TxGroupCacheDao> {
+        val displayDao = mockk<TxDisplayCacheDao>(relaxed = true)
+        coEvery { displayDao.getEntriesByIds(any()) } coAnswers {
+            firstArg<List<String>>().mapNotNull { stored[it] }
+        }
+        coEvery { displayDao.insertAll(any()) } coAnswers {
+            firstArg<List<TxDisplayCacheEntry>>().forEach { stored[it.rowId] = it }
+        }
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        return displayDao to groupDao
+    }
+
+    @Test
+    fun postCutover_externalShieldSend_isBornSendingWithItsRecipient_thenSent() = runTest {
+        val lockTx = record(firstByte = 0x61, net = -500_000, context = 3, direction = 2)
+        val source = FakeSource(records = MutableStateFlow(listOf(lockTx)))
+        val stored = HashMap<String, TxDisplayCacheEntry>()
+        val (displayDao, groupDao) = storedDaos(stored)
+        var lockStatus: Int? = 2
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao,
+            assetLockKind = { AssetLockKind.SHIELD_EXTERNAL },
+            assetLockStatus = { lockStatus },
+            shieldRecipient = { "tdash1" + "q".repeat(70) + "xyz123" }
+        )
+        service.start()
+        runCurrent()
+        val row = stored.getValue(displayHex(0x61))
+        assertEquals(resolve(R.string.transaction_row_status_sending), row.title)
+        assertEquals("tdash1…xyz123", row.routeLabel)
+        assertFalse(row.signless)
+
+        lockStatus = 4
+        source.lockStatusChanges.emit(setOf(displayHex(0x61)))
+        runCurrent()
+        assertEquals(resolve(R.string.transaction_row_status_sent), stored.getValue(displayHex(0x61)).title)
+    }
+
+    @Test
+    fun postCutover_undecidedKind_keepsTheExistingRow_neverInternalTransfer() = runTest {
+        // A failed record/lock read on a later pass: the "Sent" shield-send row keeps its
+        // title, pill and sign — the INTERNAL record must not reshape it to "Internal".
+        val lockTx = record(firstByte = 0x62, net = -500_000, context = 3, direction = 2)
+        val source = FakeSource(records = MutableStateFlow(listOf(lockTx)))
+        val existing = cacheEntry(displayHex(0x62), resolve(R.string.transaction_row_status_sent))
+            .copy(routeLabel = "tdash1…xyz123")
+        val stored = hashMapOf(existing.rowId to existing)
+        val (displayDao, groupDao) = storedDaos(stored)
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao,
+            assetLockKind = { throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED) }
+        )
+        service.start()
+        runCurrent()
+        assertEquals(existing, stored.getValue(displayHex(0x62)))
+    }
+
+    @Test
+    fun postCutover_undecidedKind_ofANewRow_isBornShieldedTransfer() = runTest {
+        val lockTx = record(firstByte = 0x63, net = -500_000, context = 3, direction = 2)
+        val source = FakeSource(records = MutableStateFlow(listOf(lockTx)))
+        val stored = HashMap<String, TxDisplayCacheEntry>()
+        val (displayDao, groupDao) = storedDaos(stored)
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao,
+            assetLockKind = { throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED) }
+        )
+        service.start()
+        runCurrent()
+        val row = stored.getValue(displayHex(0x63))
+        assertEquals(resolve(R.string.transaction_row_shielded_transfer), row.title)
+        assertFalse(row.signless)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
     }
 
     // ── The SDK-definitive re-stamp of PLAIN (non-contact) rows ───────
@@ -883,8 +1658,6 @@ class CutoverUiDataServiceTest {
         assertEquals(existing.time, row.time)
         assertEquals(existing.exchangeRateFiatCode, row.exchangeRateFiatCode)
         assertNull(row.contactUserId)
-        // The row is claimed for the dashj-writer preserve-guard.
-        assertTrue(displayHex(9) in plan.sdkAuthoritative)
 
         // Idempotent: replanning the corrected row writes nothing.
         val second = planL1DisplaySync(
@@ -892,7 +1665,6 @@ class CutoverUiDataServiceTest {
         )
         assertTrue(second.inserts.isEmpty())
         assertTrue(second.updates.isEmpty())
-        assertTrue(displayHex(9) in second.sdkAuthoritative)
     }
 
     @Test
@@ -920,7 +1692,7 @@ class CutoverUiDataServiceTest {
         val richTitles = listOf(
             R.string.transaction_row_shielded,
             R.string.transaction_row_unshielded,
-            R.string.transaction_row_unshielded_withdrawal,
+            R.string.transaction_row_withdrawal,
             R.string.transaction_row_invitation,
             R.string.dashpay_upgrade_fee,
             R.string.dashpay_topup_fee,
@@ -937,14 +1709,25 @@ class CutoverUiDataServiceTest {
             )
             assertTrue("re-stamped ${resolve(titleRes)}", plan.updates.isEmpty())
         }
-        // The gift-card / error / CoinJoin-flag carve-outs stay untouchable
-        // AND are never claimed as SDK-authoritative.
+        // The error / CoinJoin-flag carve-outs stay untouchable.
         val sendingTitle = resolve(R.string.transaction_row_status_sending)
+        // A gift-card row takes the record's amount and nothing else: its title,
+        // icon and flags are not the plain path's. The amount is the fee-free one,
+        // so the record must carry its fee (without it the row keeps its amount).
+        val giftCard = cacheEntry(
+            rowId = displayHex(9), title = sendingTitle,
+            filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
+        )
+        val withFee = record(firstByte = 9, net = -40_000_226, fee = 226, context = 3, direction = 1)
+        val giftCardPlan = planL1DisplaySync(
+            listOf(withFee), mapOf(giftCard.rowId to giftCard), emptySet(), resolve, now
+        )
+        assertEquals(giftCard.copy(valueSatoshis = -40_000_000L), giftCardPlan.updates.single())
+        assertTrue(
+            planL1DisplaySync(listOf(r), mapOf(giftCard.rowId to giftCard), emptySet(), resolve, now)
+                .updates.isEmpty()
+        )
         val carved = listOf(
-            cacheEntry(
-                rowId = displayHex(9), title = sendingTitle,
-                filterFlags = TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
-            ),
             cacheEntry(rowId = displayHex(9), title = sendingTitle, hasErrors = true),
             cacheEntry(
                 rowId = displayHex(9), title = sendingTitle,
@@ -956,11 +1739,9 @@ class CutoverUiDataServiceTest {
                 listOf(r), mapOf(entry.rowId to entry), emptySet(), resolve, now
             )
             assertTrue(plan.updates.isEmpty())
-            assertTrue(plan.sdkAuthoritative.isEmpty())
         }
         // A service-classified row takes ONLY the status edges: the title settles,
-        // but the definitive value re-stamp stays off it and it is never claimed
-        // as SDK-authoritative.
+        // but the definitive value re-stamp stays off it.
         val serviced = cacheEntry(rowId = displayHex(9), title = sendingTitle, service = "CrowdNode")
         val servicedPlan = planL1DisplaySync(
             listOf(r), mapOf(serviced.rowId to serviced), emptySet(), resolve, now
@@ -969,7 +1750,6 @@ class CutoverUiDataServiceTest {
         assertEquals(resolve(R.string.transaction_row_status_sent), servicedRow.title)
         assertEquals(serviced.valueSatoshis, servicedRow.valueSatoshis)
         assertEquals(serviced.iconType, servicedRow.iconType)
-        assertTrue(servicedPlan.sdkAuthoritative.isEmpty())
     }
 
     @Test
@@ -1096,10 +1876,19 @@ class CutoverUiDataServiceTest {
             return boundWalletId
         }
 
-        override fun observeTotalDuffs(walletIdHex: String): Flow<Long> {
+        override fun observeBalanceChanges(walletIdHex: String): Flow<Unit> {
             balanceSubscriptions++
-            return balanceDuffs
+            return roomChanges ?: balanceDuffs.map { }
         }
+
+        /**
+         * The Room-change feed when a test needs a change WITHOUT a new total
+         * (a StateFlow cannot repeat one); null = every [balanceDuffs] change.
+         */
+        var roomChanges: Flow<Unit>? = null
+
+        /** How many of the next native balance reads throw. */
+        var failingBalanceReads = 0
 
         var currentBalanceReads = 0
 
@@ -1107,6 +1896,26 @@ class CutoverUiDataServiceTest {
         var utxoCount: Int? = 0
 
         override suspend fun currentSpendableUtxoCount(walletIdHex: String): Int? = utxoCount
+
+        /** The SDK's max-sendable figure (null = read unavailable). */
+        var maxSendableDuffs: Long? = null
+
+        /** When set, the max-sendable read waits on it, modelling a read held on the engine's wallet lock. */
+        var maxSendableGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+        var maxSendableReadsParked = 0
+        var maxSendableReads = 0
+
+        override suspend fun currentMaxSendableDuffs(walletIdHex: String): Long? {
+            maxSendableReads++
+            // Captured BEFORE parking, so a parked read returns what it read
+            // and not whatever the test set meanwhile.
+            val answer = maxSendableDuffs
+            maxSendableGate?.let { gate ->
+                maxSendableReadsParked++
+                gate.await()
+            }
+            return answer
+        }
 
         /**
          * The ENGINE's next unused receive address (null = read unavailable),
@@ -1188,6 +1997,10 @@ class CutoverUiDataServiceTest {
 
         override suspend fun currentBalanceSplitDuffs(walletIdHex: String): SdkBalanceSplitDuffs {
             currentBalanceReads++
+            if (failingBalanceReads > 0) {
+                failingBalanceReads--
+                error("native balance read failed")
+            }
             return SdkBalanceSplitDuffs(confirmed = balanceDuffs.value, unconfirmed = 0L)
         }
 
@@ -1272,6 +2085,14 @@ class CutoverUiDataServiceTest {
         val corrected = kotlinx.coroutines.flow.MutableSharedFlow<Set<String>>(extraBufferCapacity = 8)
 
         override fun observeCorrectedRecordTxids(): Flow<Set<String>> = corrected
+
+        /** Asset-lock status changes the store reports (the funding rows' "Pending" trigger). */
+        val lockStatusChanges = kotlinx.coroutines.flow.MutableSharedFlow<Set<String>>(extraBufferCapacity = 8)
+
+        override fun observeAssetLockStatusChanges(walletIdHex: String): Flow<Set<String>> = lockStatusChanges
+
+        override suspend fun recordsFor(walletIdHex: String, txidHexes: Collection<String>): List<L1TxUiRecord> =
+            records.value.filter { it.txidHex in txidHexes }
     }
 
     private fun configWithState(state: String?): DashPayConfig = mockk {
@@ -1362,7 +2183,12 @@ class CutoverUiDataServiceTest {
          */
         receiveRefreshDispatcher: kotlinx.coroutines.CoroutineDispatcher =
             scope.coroutineContext[kotlin.coroutines.ContinuationInterceptor] as? kotlinx.coroutines.test.TestDispatcher
-                ?: Dispatchers.IO
+                ?: Dispatchers.IO,
+        /** Whether the app is on screen; the reconcile ticker walks only while true. */
+        appInForeground: kotlinx.coroutines.flow.StateFlow<Boolean> = MutableStateFlow(true),
+        assetLockKind: suspend (String) -> AssetLockKind? = { null },
+        assetLockStatus: (suspend (String) -> Int?)? = null,
+        shieldRecipient: (suspend (String) -> String?)? = null
     ) = CutoverUiDataService(
         source = source,
         dashPayConfig = dashPayConfig,
@@ -1392,7 +2218,11 @@ class CutoverUiDataServiceTest {
         retryBind = retryBind,
         walletBindConfirmations = walletBindConfirmations,
         nowMs = { now },
-        receiveRefreshDispatcher = receiveRefreshDispatcher
+        appInForeground = appInForeground,
+        receiveRefreshDispatcher = receiveRefreshDispatcher,
+        resolveAssetLockKind = assetLockKind,
+        resolveAssetLockStatus = assetLockStatus,
+        resolveShieldRecipient = shieldRecipient
     )
 
     @Test
@@ -1508,6 +2338,419 @@ class CutoverUiDataServiceTest {
         // And the partial is NEVER written back over the seed (the
         // compounding bug: it would poison the next launch's last-known).
         coVerify(exactly = 0) { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, any<Long>()) }
+    }
+
+    @Test
+    fun postCutover_engineStopAfterASpend_holdsThePersistedFigureNotTheLaunchOne() = runTest {
+        // 12.0.1-beta field report: the wallet opened on 11.03225474 DASH, was
+        // shielded down to 781 duffs (saved as the last-known balance), and at
+        // the next engine stop the header went back to the launch figure.
+        val source = FakeSource(balanceDuffs = MutableStateFlow(1_103_225_474L))
+        val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
+        coEvery { walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) } returns 1_103_225_474L
+        val synced = MutableStateFlow(true)
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            walletUIConfig = walletUIConfig, l1Synced = synced
+        )
+        service.start()
+        runCurrent()
+
+        // The spend settles while synced and is saved as the last-known balance.
+        source.balanceDuffs.value = 781L
+        runCurrent()
+        coVerify { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 781L) }
+
+        // The engine stops: the header must fall back to the figure just
+        // persisted, not the one read at process start.
+        synced.value = false
+        runCurrent()
+        assertEquals(Coin.valueOf(781), service.overlayTotalBalance(flowOf(Coin.valueOf(999))).first())
+
+        // The hold itself is intact: a mid-scan partial neither reaches the
+        // header nor replaces the held figure.
+        source.balanceDuffs.value = 500L
+        runCurrent()
+        assertEquals(Coin.valueOf(500), service.sdkBalanceOrNull())
+        assertEquals(Coin.valueOf(781), service.overlayTotalBalance(flowOf(Coin.valueOf(999))).first())
+        coVerify(exactly = 0) { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 500L) }
+    }
+
+    @Test
+    fun postCutover_engineStopAfterSpendingEverything_showsZeroNotTheLaunchFigure() = runTest {
+        // A wallet emptied in this process has nothing to hold: the overlay
+        // ignores a non-positive last-known value and shows the live figure.
+        val source = FakeSource(balanceDuffs = MutableStateFlow(1_103_225_474L))
+        val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
+        coEvery { walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) } returns 1_103_225_474L
+        val synced = MutableStateFlow(true)
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            walletUIConfig = walletUIConfig, l1Synced = synced
+        )
+        service.start()
+        runCurrent()
+
+        source.balanceDuffs.value = 0L
+        runCurrent()
+        coVerify { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 0L) }
+
+        synced.value = false
+        runCurrent()
+        assertEquals(Coin.ZERO, service.overlayTotalBalance(flowOf(Coin.valueOf(999))).first())
+    }
+
+    @Test
+    fun postCutover_failedBalanceSave_leavesTheHeldFigureAlone() = runTest {
+        // The in-memory figure follows the PERSISTED one, so a write that
+        // failed must not move it: memory and disk never disagree.
+        val source = FakeSource(balanceDuffs = MutableStateFlow(900_000L))
+        val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
+        coEvery { walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) } returns 900_000L
+        coEvery { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 781L) } throws
+            java.io.IOException("disk full")
+        val synced = MutableStateFlow(true)
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            walletUIConfig = walletUIConfig, l1Synced = synced
+        )
+        service.start()
+        runCurrent()
+
+        source.balanceDuffs.value = 781L
+        runCurrent()
+        synced.value = false
+        runCurrent()
+        assertEquals(Coin.valueOf(900_000), service.overlayTotalBalance(flowOf(Coin.valueOf(999))).first())
+    }
+
+    @Test
+    fun postCutover_balanceSavesLandInOrder_withoutHoldingUpTheNextReading() = runTest {
+        // Every balance trigger (Room change, tx event, ticker) goes through
+        // ONE collector, and every save through ONE writer. With two writers
+        // an older save could land after a newer one, as the last-known balance and
+        // as the header's fallback. And a slow save must not keep the next
+        // reading from being taken: it is judged fit to save when it is read,
+        // so an engine stop during the slow save cannot lose it.
+        val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 4)
+        val source = FakeSource(balanceDuffs = MutableStateFlow(1_103_225_474L))
+        val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
+        coEvery { walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) } returns 1_103_225_474L
+        val olderWriteParked = CompletableDeferred<Unit>()
+        val releaseOlderWrite = CompletableDeferred<Unit>()
+        coEvery { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 900_000L) } coAnswers {
+            olderWriteParked.complete(Unit)
+            releaseOlderWrite.await()
+        }
+        val synced = MutableStateFlow(true)
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            walletUIConfig = walletUIConfig, txEvents = events, l1Synced = synced
+        )
+        try {
+            service.start()
+            runCurrent()
+
+            // A reading of 900,000 is published and parks mid-save.
+            source.balanceDuffs.value = 900_000L
+            assertTrue("the older write must be parked", pumpUntil { olderWriteParked.isCompleted })
+
+            // The spend lands while that save is still in flight. Its reading
+            // is published at once; its save must wait its turn, not overtake.
+            source.balanceDuffs.value = 781L
+            events.emit(L1TxEvent.Detected(displayHex(3), -899_219L, null, contextCode = 0, directionCode = 0))
+            runCurrent()
+            assertEquals(Coin.valueOf(781), service.sdkBalanceOrNull())
+            coVerify(exactly = 0) { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 781L) }
+
+            // The engine stops BEFORE the older save is released. The 781
+            // reading was taken while synced, so it is still saved.
+            synced.value = false
+            runCurrent()
+            coVerify(exactly = 0) { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 781L) }
+        } finally {
+            releaseOlderWrite.complete(Unit)
+        }
+
+        // Once the older save finishes, the newer one follows it, in order.
+        runCurrent()
+        io.mockk.coVerifyOrder {
+            walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 900_000L)
+            walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 781L)
+        }
+        assertEquals(Coin.valueOf(781), service.overlayTotalBalance(flowOf(Coin.valueOf(999))).first())
+    }
+
+    @Test
+    fun stopBalanceSavesForWalletWipe_dropsAWaitingBalance_withoutWaitingForTheAddressRead() = runTest {
+        // Reset Wallet stops the balance saves before it clears wallet_ui. A
+        // balance still waiting behind a slow save must be dropped by that
+        // stop, or it would be written after the clear and shown by the next
+        // wallet. The stop must not wait for a receive-address read parked in
+        // the engine: the wallet files are deleted right after it.
+        val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 4)
+        val source = FakeSource(balanceDuffs = MutableStateFlow(1_103_225_474L))
+        val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
+        coEvery { walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) } returns 1_103_225_474L
+        val olderWriteParked = CompletableDeferred<Unit>()
+        val releaseOlderWrite = CompletableDeferred<Unit>()
+        coEvery { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 900_000L) } coAnswers {
+            olderWriteParked.complete(Unit)
+            releaseOlderWrite.await()
+        }
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            walletUIConfig = walletUIConfig, txEvents = events, l1Synced = flowOf(true),
+            receiveRefreshDispatcher = Dispatchers.IO
+        )
+        try {
+            service.start()
+            assertTrue(pumpUntil { service.sdkReceiveAddressOrNull() == "yENGINEnextUnusedAddress" })
+
+            source.balanceDuffs.value = 900_000L
+            assertTrue("the older write must be parked", pumpUntil { olderWriteParked.isCompleted })
+
+            // A second balance is read and judged fit to save while the first
+            // save is still in flight, so it waits for the writer. The same tx
+            // event parks the address read in the engine.
+            source.gatedReadThreadName = "DefaultDispatcher"
+            source.gateByThreadNamePrefix = true
+            source.receiveAddressReadParked = false
+            source.balanceDuffs.value = 781L
+            events.emit(L1TxEvent.Detected(displayHex(3), -899_219L, null, contextCode = 0, directionCode = 0))
+            assertTrue("the address read must be parked", pumpUntil { source.receiveAddressReadParked })
+            assertTrue(pumpUntil { service.sdkBalanceOrNull() == Coin.valueOf(781) })
+
+            // The stop must complete while the address read is still parked.
+            val stop = launch { service.stopBalanceSavesForWalletWipe() }
+            runCurrent()
+            assertTrue("the stop must finish before the address read is released", stop.isCompleted)
+            assertEquals(1L, source.receiveAddressGate.count)
+
+            releaseOlderWrite.complete(Unit)
+            runCurrent()
+            coVerify(exactly = 0) { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 781L) }
+        } finally {
+            releaseOlderWrite.complete(Unit)
+            source.receiveAddressGate.countDown()
+        }
+    }
+
+    @Test
+    fun resumeAfterWalletWipe_restoresBalanceSavesAfterAnEarlyStop() = runTest {
+        // A wipe that fails after the early stop re-arms the pipeline. It must
+        // come back with a working balance writer.
+        val source = FakeSource(balanceDuffs = MutableStateFlow(900_000L))
+        val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
+        coEvery { walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) } returns 900_000L
+        val bindPasses = MutableStateFlow(0L)
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            walletUIConfig = walletUIConfig, l1Synced = flowOf(true),
+            walletBindConfirmations = bindPasses
+        )
+        service.start()
+        runCurrent()
+
+        service.stopBalanceSavesForWalletWipe()
+        source.balanceDuffs.value = 781L
+        runCurrent()
+        coVerify(exactly = 0) { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 781L) }
+
+        // The wallet was not wiped, so the pipeline waits for the next
+        // confirmed bind before it restarts.
+        service.resumeAfterWalletWipe()
+        runCurrent()
+        bindPasses.value = 1L
+        testScheduler.advanceTimeBy(CutoverUiDataService.WALLET_BIND_RETRY_MS + 1)
+        runCurrent()
+        coVerify(atLeast = 1) { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 781L) }
+    }
+
+    @Test
+    fun postCutover_roomChangeRetriesAfterAFailedReRead_evenWithAnUnchangedTotal() = runTest {
+        // The Room feed is a trigger only. If the read it triggers fails, the
+        // next Room change must still trigger one, even though the total has
+        // not changed since. No tx event and no ticker tick help here.
+        val room = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+        val source = FakeSource(balanceDuffs = MutableStateFlow(900_000L)).apply { roomChanges = room }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, l1Synced = flowOf(true))
+        service.start()
+        runCurrent()
+        assertEquals(Coin.valueOf(900_000), service.sdkBalanceOrNull())
+
+        source.balanceDuffs.value = 781L
+        source.failingBalanceReads = 1
+        room.emit(Unit)
+        runCurrent()
+        assertEquals("a failed re-read keeps the prior figure", Coin.valueOf(900_000), service.sdkBalanceOrNull())
+
+        room.emit(Unit)
+        runCurrent()
+        assertEquals(Coin.valueOf(781), service.sdkBalanceOrNull())
+    }
+
+    @Test
+    fun postCutover_parkedBalanceSave_doesNotDropTxEvents() = runTest {
+        // The balance lane subscribes to the same tx events as the history
+        // feed. While a Room-triggered reading is stuck mid-save it must keep
+        // taking them, or the engine drops a later event for every subscriber
+        // (an InstantSend lock the history feed cannot get back from Room).
+        val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 64)
+        val source = FakeSource(balanceDuffs = MutableStateFlow(1_103_225_474L))
+        val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
+        val writeParked = CompletableDeferred<Unit>()
+        val releaseWrite = CompletableDeferred<Unit>()
+        coEvery { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 900_000L) } coAnswers {
+            writeParked.complete(Unit)
+            releaseWrite.await()
+        }
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            walletUIConfig = walletUIConfig, txEvents = events, l1Synced = flowOf(true)
+        )
+        try {
+            service.start()
+            runCurrent()
+
+            // A Room-triggered reading parks mid-save.
+            source.balanceDuffs.value = 900_000L
+            assertTrue("the save must be parked", pumpUntil { writeParked.isCompleted })
+
+            // A burst far larger than the buffers, while the save stays parked.
+            val event = L1TxEvent.Detected(displayHex(7), 1_000L, null, contextCode = 0, directionCode = 0)
+            repeat(300) { i ->
+                assertTrue("tx event $i was dropped", pumpUntil(2_000) { events.tryEmit(event) })
+            }
+        } finally {
+            releaseWrite.complete(Unit)
+        }
+        // Released: the readings that were due are served.
+        source.balanceDuffs.value = 781L
+        assertTrue(pumpUntil { service.sdkBalanceOrNull() == Coin.valueOf(781) })
+    }
+
+    @Test
+    fun postCutover_parkedReceiveAddressRead_doesNotHoldUpTheBalance() = runTest {
+        // The receive-address read blocks in the FFI. While it is parked, a
+        // later balance reading must still be published and saved: otherwise
+        // an engine stop during the park leaves the pre-spend figure as the
+        // header's fallback.
+        val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 4)
+        val source = FakeSource(balanceDuffs = MutableStateFlow(900_000L))
+        val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
+        coEvery { walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) } returns 900_000L
+        // The parked read below is gated on the IO worker thread it runs on.
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            walletUIConfig = walletUIConfig, txEvents = events, l1Synced = flowOf(true),
+            receiveRefreshDispatcher = Dispatchers.IO
+        )
+        try {
+            service.start()
+            assertTrue(pumpUntil { service.sdkReceiveAddressOrNull() == "yENGINEnextUnusedAddress" })
+
+            source.gatedReadThreadName = "DefaultDispatcher"
+            source.gateByThreadNamePrefix = true
+            source.receiveAddressReadParked = false
+            events.emit(L1TxEvent.Detected(displayHex(5), 1_000L, null, contextCode = 0, directionCode = 0))
+            assertTrue("the address read must be parked", pumpUntil { source.receiveAddressReadParked })
+
+            // The spend lands while the address read is still parked.
+            source.balanceDuffs.value = 781L
+            assertTrue(
+                "the balance must not wait for the parked address read",
+                pumpUntil(5_000) { service.sdkBalanceOrNull() == Coin.valueOf(781) }
+            )
+            runCurrent()
+            coVerify { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 781L) }
+        } finally {
+            source.receiveAddressGate.countDown()
+        }
+    }
+
+    @Test
+    fun postCutover_parkedReceiveAddressRead_doesNotDropTxEvents() = runTest {
+        // The engine publishes tx events with tryEmit into ONE shared buffer:
+        // a subscriber that stops draining makes a later event be dropped for
+        // every subscriber. The address lane must keep draining while its
+        // read is parked, or an event-only spend loses its balance re-read.
+        val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 64)
+        val source = FakeSource(balanceDuffs = MutableStateFlow(900_000L))
+        // Room stays silent: only a tx event can trigger the balance re-read.
+        source.roomChanges = kotlinx.coroutines.flow.emptyFlow()
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            txEvents = events, l1Synced = flowOf(true),
+            receiveRefreshDispatcher = Dispatchers.IO
+        )
+        try {
+            service.start()
+            assertTrue(pumpUntil { service.sdkReceiveAddressOrNull() == "yENGINEnextUnusedAddress" })
+            assertEquals(Coin.valueOf(900_000), service.sdkBalanceOrNull())
+
+            source.gatedReadThreadName = "DefaultDispatcher"
+            source.gateByThreadNamePrefix = true
+            source.receiveAddressReadParked = false
+            val event = L1TxEvent.Detected(displayHex(5), 1_000L, null, contextCode = 0, directionCode = 0)
+            events.emit(event)
+            assertTrue("the address read must be parked", pumpUntil { source.receiveAddressReadParked })
+
+            // A burst far larger than the buffers, while the read stays parked.
+            // Each emit may wait for the lanes that are merely busy; a lane
+            // that has stopped draining never frees the buffer.
+            repeat(300) { i ->
+                assertTrue("tx event $i was dropped", pumpUntil(2_000) { events.tryEmit(event) })
+            }
+
+            // The spend arrives as an event only.
+            source.balanceDuffs.value = 781L
+            assertTrue("the spend's tx event was dropped", events.tryEmit(event))
+            assertTrue(
+                "the event-only spend must refresh the balance",
+                pumpUntil(5_000) { service.sdkBalanceOrNull() == Coin.valueOf(781) }
+            )
+        } finally {
+            source.receiveAddressGate.countDown()
+        }
+    }
+
+    @Test
+    fun postCutover_slowMaxSendableRead_doesNotHoldUpTheBalance() = runTest {
+        // The per-account snapshot behind the max-sendable figure can wait on
+        // the engine's wallet lock. A balance reading that arrives meanwhile
+        // must still be published and saved.
+        val source = FakeSource(balanceDuffs = MutableStateFlow(900_000L))
+        source.maxSendableDuffs = 850_000L
+        val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            walletUIConfig = walletUIConfig, l1Synced = flowOf(true)
+        )
+        service.start()
+        runCurrent()
+        assertEquals(Coin.valueOf(850_000), service.sdkMaxSendable.value)
+
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        source.maxSendableGate = gate
+        source.balanceDuffs.value = 800_000L
+        runCurrent()
+        assertEquals("the max-sendable read must be waiting", 1, source.maxSendableReadsParked)
+
+        // The spend lands while that read is still waiting.
+        source.balanceDuffs.value = 781L
+        runCurrent()
+        assertEquals(Coin.valueOf(781), service.sdkBalanceOrNull())
+        coVerify { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 781L) }
+
+        // Released: one more read serves the reading that arrived meanwhile.
+        source.maxSendableGate = null
+        source.maxSendableDuffs = 700L
+        val readsBeforeRelease = source.maxSendableReads
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals("exactly one re-read after the release", readsBeforeRelease + 1, source.maxSendableReads)
+        assertEquals(Coin.valueOf(700), service.sdkMaxSendable.value)
     }
 
     @Test
@@ -3496,6 +4739,117 @@ class CutoverUiDataServiceTest {
         assertEquals("each request is one walk, never replayed", 2, source.reconcileWalks)
     }
 
+    // The reconcile ticker on a large wallet (12.0.2 report: 38,440 records,
+    // 35-292 s per walk): it walks only while the app is on screen, and a tick
+    // landing mid-walk does not queue a walk right behind it.
+
+    @Test
+    fun reconcile_tickerWalksOnlyWhileTheAppIsInTheForeground() = runTest {
+        val foreground = MutableStateFlow(false)
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, appInForeground = foreground)
+        service.start()
+        testScheduler.advanceTimeBy(
+            CutoverUiDataService.RECONCILE_INITIAL_DELAY_MS + 5 * CutoverUiDataService.REFRESH_INTERVAL_MS
+        )
+        runCurrent()
+        assertEquals("no ticker walk while the app is in the background", 0, source.reconcileWalks)
+
+        foreground.value = true
+        runCurrent()
+        assertEquals("the app returns: the waiting tick walks at once", 1, source.reconcileWalks)
+        testScheduler.advanceTimeBy(CutoverUiDataService.REFRESH_INTERVAL_MS + 1)
+        runCurrent()
+        assertEquals("then once per interval", 2, source.reconcileWalks)
+
+        foreground.value = false
+        testScheduler.advanceTimeBy(5 * CutoverUiDataService.REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals("paused again in the background", 2, source.reconcileWalks)
+    }
+
+    @Test
+    fun reconcile_aRequestedWalkRunsInTheBackground() = runTest {
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope, appInForeground = MutableStateFlow(false)
+        )
+        service.start()
+        runCurrent()
+
+        service.requestFullReconcile()
+        runCurrent()
+        assertEquals(1, source.reconcileWalks)
+    }
+
+    @Test
+    fun reconcile_aTickQueuedBehindBusyFeedIsDroppedOnceTheAppIsBackgrounded() = runTest {
+        // The tick is produced while the app is visible, but the feed is busy
+        // (a snapshot write is held), so it waits in the merged stream. The app
+        // goes to the background before the tick is handled: no walk.
+        val foreground = MutableStateFlow(true)
+        val writeGate = CompletableDeferred<Unit>()
+        val displayDao = mockk<TxDisplayCacheDao>(relaxed = true)
+        coEvery { displayDao.getEntriesByIds(any()) } coAnswers {
+            writeGate.await()
+            emptyList()
+        }
+        val source = FakeSource(
+            records = MutableStateFlow(listOf(record(firstByte = 1, net = 100, context = 3, direction = 0)))
+        )
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, appInForeground = foreground
+        )
+        service.start()
+        runCurrent()
+        assertFalse("the snapshot write holds the feed", writeGate.isCompleted)
+
+        testScheduler.advanceTimeBy(CutoverUiDataService.RECONCILE_INITIAL_DELAY_MS + 1)
+        runCurrent()
+        foreground.value = false
+        writeGate.complete(Unit)
+        runCurrent()
+        assertEquals("the queued tick does not walk in the background", 0, source.reconcileWalks)
+
+        // A request still walks in the background.
+        service.requestFullReconcile()
+        runCurrent()
+        assertEquals(1, source.reconcileWalks)
+    }
+
+    @Test
+    fun reconcile_aTickerTickMidWalkDoesNotQueueAnotherWalk_aRequestStillDoes() = runTest {
+        val page = listOf(record(firstByte = 1, net = 100, context = 3, direction = 0))
+        val releaseWalk = MutableStateFlow(0) // the walk number allowed past its first page
+        val source = FakeSource(records = MutableStateFlow(emptyList())).apply {
+            reconcilePagesOverride = listOf(page)
+            beforePage = { walk, _ -> releaseWalk.first { it >= walk } }
+        }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        testScheduler.advanceTimeBy(CutoverUiDataService.RECONCILE_INITIAL_DELAY_MS + 1)
+        runCurrent()
+        assertEquals("the first ticker walk is running (held)", 1, source.reconcileWalks)
+
+        // Three ticks land while it runs: none of them queues a walk.
+        testScheduler.advanceTimeBy(3 * CutoverUiDataService.REFRESH_INTERVAL_MS)
+        runCurrent()
+        releaseWalk.value = 1
+        runCurrent()
+        assertEquals("no walk queued behind it by the ticks", 1, source.reconcileWalks)
+
+        // The next tick walks again (held), and a request mid-walk queues one more.
+        testScheduler.advanceTimeBy(CutoverUiDataService.REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(2, source.reconcileWalks)
+        service.requestFullReconcile()
+        runCurrent()
+        releaseWalk.value = 3
+        runCurrent()
+        assertEquals("the request still gets its own full walk", 3, source.reconcileWalks)
+    }
+
     @Test
     fun reconcile_pendingRequestDoesNotSurviveADeactivation() = runTest {
         // The wipe path resets the cutover state, which stops the pipelines;
@@ -4071,12 +5425,9 @@ class CutoverUiDataServiceTest {
             )
         }
         assertNull(planL1InstantLockRowUpdate(pendingLook(TxDisplayCacheEntry.FLAG_SENT, null, true), resolve))
-        assertNull(
-            planL1InstantLockRowUpdate(
-                pendingLook(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_GIFT_CARD, null, false),
-                resolve
-            )
-        )
+        // A gift-card row takes the status edge only: its title is never re-labelled.
+        val giftCard = pendingLook(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_GIFT_CARD, null, false)
+        assertEquals(giftCard.copy(statusText = ""), planL1InstantLockRowUpdate(giftCard, resolve))
         assertNull(
             planL1InstantLockRowUpdate(
                 pendingLook(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_COINJOIN, null, false),
@@ -4804,7 +6155,11 @@ class CutoverUiDataServiceTest {
         // The three mixing txs collapsed into ONE per-day "Mixing" group row…
         val groupRows = slot<List<TxDisplayCacheEntry>>()
         val removedIds = slot<List<String>>()
-        coVerify { displayDao.upsertGroupRows(capture(groupRows), capture(removedIds)) }
+        // Memberships, group row and removed member rows in ONE transaction.
+        val members = slot<List<TxGroupCacheEntry>>()
+        coVerify {
+            displayDao.upsertGroupRowsWithMemberships(capture(members), capture(groupRows), capture(removedIds))
+        }
         val row = groupRows.captured.single()
         assertTrue(row.rowId.startsWith(MIXING_GROUP_ROWID_PREFIX))
         assertEquals(resolve(R.string.coinjoin_mixing_transactions), row.title)
@@ -4816,8 +6171,6 @@ class CutoverUiDataServiceTest {
         assertEquals(setOf(displayHex(1), displayHex(2), displayHex(3)), removedIds.captured.toSet())
         // …their membership is persisted for the group-cache readers
         // (detail-on-tap, later-pass exclusion, dashj-side writers)…
-        val members = slot<List<TxGroupCacheEntry>>()
-        coVerify { groupDao.insertAll(capture(members)) }
         assertEquals(3, members.captured.size)
         assertTrue(
             members.captured.all {
@@ -4856,7 +6209,7 @@ class CutoverUiDataServiceTest {
         service.start()
         runCurrent()
 
-        coVerify(exactly = 0) { displayDao.upsertGroupRows(any(), any()) }
+        coVerify(exactly = 0) { displayDao.upsertGroupRowsWithMemberships(any(), any(), any()) }
         coVerify(exactly = 0) { displayDao.insertAll(any()) }
         coVerify(exactly = 0) { groupDao.insertAll(any()) }
     }

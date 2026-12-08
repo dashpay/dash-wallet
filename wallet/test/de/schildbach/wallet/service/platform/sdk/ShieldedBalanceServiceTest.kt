@@ -42,7 +42,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.take
@@ -60,6 +62,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Before
 import org.junit.Test
 
 /**
@@ -71,6 +74,11 @@ import org.junit.Test
  * faked via [ShieldedSource].
  */
 class ShieldedBalanceServiceTest {
+    @Before
+    fun installSdkWithdrawalCoreFeeRate() {
+        useSdkWithdrawalCoreFeeRate()
+    }
+
 
     private val walletIdHex = "ab".repeat(32)
     private val walletIdBytes = ByteArray(32) { 0xab.toByte() }
@@ -81,12 +89,13 @@ class ShieldedBalanceServiceTest {
     private val recipientRaw43 = ByteArray(43) { (it + 1).toByte() }
     private val recipientAddress: String = encodeOrchardAddress(recipientRaw43, hrp)!!
 
-    private class FakeSource(
+    private open class FakeSource(
         var hasSupport: Boolean = true,
         var boundWalletId: () -> String? = { null },
         var syncRunning: Boolean = false
     ) : ShieldedSource {
-        val events = mutableListOf<String>()
+        /** Recorded from the service's Dispatchers.Default jobs as well as the test thread. */
+        val events: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
         var supportCalls = 0
         var configureCalls = 0
         var bindCalls = 0
@@ -99,6 +108,7 @@ class ShieldedBalanceServiceTest {
         var lastBoundAccounts: List<Int>? = null
         var lastAmountCredits: Long? = null
         var lastRecipientRaw43: ByteArray? = null
+        var lastWalletId: ByteArray? = null
         var lastMemo: String? = null
         var lastPlatformTarget: String? = null
         var lastCoreAddress: String? = null
@@ -118,6 +128,25 @@ class ShieldedBalanceServiceTest {
 
         var defaultAddress: ByteArray? = ByteArray(43) { 7 }
         var platformAddress: () -> String? = { "tdash1ownplatformaddress" }
+        /** The reservation hash the fake's [platformAddress] row carries (not P2PKH when null). */
+        var platformAddressHashHex: () -> String? = { "11".repeat(20) }
+
+        /** One own Platform address row; [used] flips when a sync marks it used. */
+        class Row(val address: String, val index: Int, val hashHex: String, @Volatile var used: Boolean = false)
+
+        /**
+         * When set, both Platform address lookups pick from these rows with the production rules
+         * ([unadvertisedOwnRowOrNull] / [advertisedRowOrNull]) instead of [platformAddress] /
+         * [unusedPlatformAddress].
+         */
+        @Volatile
+        var platformRows: List<Row>? = null
+
+        /** Suspending hook inside [unshield] — the ~30-second proof and broadcast. */
+        var onUnshieldSuspend: suspend () -> Unit = {}
+        var unusedPlatformAddress: () -> String? = { "tdash1unusedplatformaddress" }
+        /** The reserved hashes the last Platform address lookup was given. */
+        var lastReservedHashes: Set<String>? = null
 
         val notesFlow = MutableStateFlow<List<ShieldedNoteEntity>>(emptyList())
         val activityFlow = MutableStateFlow<List<ShieldedActivityEntity>>(emptyList())
@@ -163,8 +192,17 @@ class ShieldedBalanceServiceTest {
         }
 
         /** Pass-in-flight signal for the sync-status poller (loop-independent). */
+        @Volatile
         var syncing = false
-        override suspend fun isShieldedSyncing(): Boolean = syncing
+
+        /** When set, reading the pass-in-flight signal throws it. */
+        @Volatile
+        var syncingFailure: Throwable? = null
+
+        override suspend fun isShieldedSyncing(): Boolean {
+            syncingFailure?.let { throw it }
+            return syncing
+        }
 
         /** Suspending hook inside the native sync-loop start (review 2026-09-23). */
         var onStartSuspend: suspend () -> Unit = {}
@@ -212,15 +250,17 @@ class ShieldedBalanceServiceTest {
             }
             quiesceLatched = false
             nativeLoopRunning = false
+            syncRunning = false
         }
 
-        var syncNowCalls = 0
+        /** Incremented from the service's Dispatchers.Default jobs: atomic, not a volatile `++`. */
+        val syncNowCalls = java.util.concurrent.atomic.AtomicInteger()
 
         /** Suspending hook inside syncShieldedNow — the real one blocks for a whole network pass. */
         var onSyncNowSuspend: suspend () -> Unit = {}
 
         override suspend fun syncShieldedNow() {
-            syncNowCalls++
+            syncNowCalls.incrementAndGet()
             events += "syncNow"
             onSyncNowSuspend()
         }
@@ -269,12 +309,108 @@ class ShieldedBalanceServiceTest {
         override fun observeActivity(walletId: ByteArray): Flow<List<ShieldedActivityEntity>> =
             activityFlow.onStart { activityFailure?.let { throw it } }
 
-        override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? = defaultAddress
+        /** Own Core addresses / Platform address hashes (hex) / identity ids (hex), per wallet id hex. */
+        val ownCoreAddresses = mutableSetOf<Pair<String, String>>()
+        val ownPlatformHashes = mutableSetOf<Pair<String, String>>()
+        val ownIdentities = mutableSetOf<Pair<String, String>>()
 
-        override suspend fun ownPlatformAddressOrNull(walletId: ByteArray): String? = platformAddress()
+        @Volatile
+        var ownershipFailure: Throwable? = null
+
+        private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
+
+        override suspend fun isOwnCoreAddress(walletId: ByteArray, address: String): Boolean {
+            ownershipFailure?.let { throw it }
+            return (walletId.hex() to address) in ownCoreAddresses
+        }
+
+        /** The wallet's receipts on a Core address, per (wallet id hex, address). */
+        val coreReceipts = mutableMapOf<Pair<String, String>, List<CoreReceiptCandidate>>()
+
+        /** Every [coreReceiptsTo] call's address, in order. */
+        val coreReceiptReads = mutableListOf<String>()
+
+        override suspend fun coreReceiptsTo(walletId: ByteArray, address: String): List<CoreReceiptCandidate> {
+            ownershipFailure?.let { throw it }
+            coreReceiptReads += address
+            return coreReceipts[walletId.hex() to address].orEmpty()
+        }
+
+        override suspend fun isOwnPlatformAddress(walletId: ByteArray, addressHash: ByteArray): Boolean {
+            ownershipFailure?.let { throw it }
+            return (walletId.hex() to addressHash.hex()) in ownPlatformHashes
+        }
+
+        override suspend fun isOwnIdentity(walletId: ByteArray, identityId: ByteArray): Boolean {
+            ownershipFailure?.let { throw it }
+            return (walletId.hex() to identityId.hex()) in ownIdentities
+        }
+
+        /** When set, reading the default Orchard address throws it. */
+        @Volatile
+        var defaultAddressFailure: Throwable? = null
+
+        override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? {
+            defaultAddressFailure?.let { throw it }
+            return defaultAddress
+        }
+
+        override suspend fun ownPlatformAddressOrNull(
+            walletId: ByteArray,
+            reservedHashes: Set<String>
+        ): OwnPlatformAddress? {
+            lastReservedHashes = reservedHashes
+            platformRows?.let { rows ->
+                return unadvertisedOwnRowOrNull(rows, { it.used }, { it.hashHex in reservedHashes }, { it.index })
+                    ?.let { OwnPlatformAddress(it.address, it.hashHex) }
+            }
+            return platformAddress()?.let { OwnPlatformAddress(it, platformAddressHashHex()) }
+        }
+
+        override suspend fun unusedPlatformAddressOrNull(walletId: ByteArray, reservedHashes: Set<String>): String? {
+            lastReservedHashes = reservedHashes
+            platformRows?.let { rows ->
+                return advertisedRowOrNull(rows, { it.used }, { it.hashHex in reservedHashes }, { it.index })?.address
+            }
+            return unusedPlatformAddress()
+        }
 
         override suspend fun shield(walletId: ByteArray, amountCredits: Long) {
             broadcastCalls++
+            lastAmountCredits = amountCredits
+            onShield()
+        }
+
+        var lastIdentityId: ByteArray? = null
+        val shieldToCalls = mutableListOf<String>()
+
+        override suspend fun shieldToRecipient(walletId: ByteArray, recipientRaw43: ByteArray, amountCredits: Long) {
+            broadcastCalls++
+            shieldToCalls += "platform"
+            lastRecipientRaw43 = recipientRaw43
+            lastAmountCredits = amountCredits
+            onShield()
+        }
+
+        override suspend fun shieldFromIdentityToRecipient(
+            walletId: ByteArray,
+            identityId: ByteArray,
+            recipientRaw43: ByteArray,
+            amountCredits: Long
+        ) {
+            broadcastCalls++
+            shieldToCalls += "identity"
+            lastIdentityId = identityId
+            lastRecipientRaw43 = recipientRaw43
+            lastAmountCredits = amountCredits
+            onShield()
+        }
+
+        override suspend fun shieldFromIdentity(walletId: ByteArray, identityId: ByteArray, amountCredits: Long) {
+            broadcastCalls++
+            shieldToCalls += "identity-self"
+            lastWalletId = walletId
+            lastIdentityId = identityId
             lastAmountCredits = amountCredits
             onShield()
         }
@@ -297,6 +433,7 @@ class ShieldedBalanceServiceTest {
             lastPlatformTarget = toPlatformAddress
             lastAmountCredits = amountCredits
             onUnshield()
+            onUnshieldSuspend()
         }
 
         override suspend fun withdraw(
@@ -455,7 +592,11 @@ class ShieldedBalanceServiceTest {
         stopLockTimeoutMs: Long = ShieldedBalanceServiceImpl.STOP_LOCK_TIMEOUT_MS,
         afterReadyCommitted: suspend () -> Unit = {},
         afterStopFallbackBump: suspend () -> Unit = {},
-        freshFundingBlocked: suspend () -> Boolean = { false }
+        freshFundingBlocked: suspend () -> Boolean = { false },
+        fundingStore: PlatformFundingStore = FundingStore(),
+        coreScriptToAddress: (ByteArray) -> String? = {
+            decodeCoreScriptAddress(it, org.bitcoinj.params.TestNet3Params.get())
+        }
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = config(enabled, l1ShadowEnabled, lastBalanceDuffs, consumed),
@@ -471,8 +612,43 @@ class ShieldedBalanceServiceTest {
         afterReadyCommitted = afterReadyCommitted,
         afterStopFallbackBump = afterStopFallbackBump,
         freshFundingBlocked = freshFundingBlocked,
-        fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
+        fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock(),
+        platformFundingStore = fundingStore,
+        coreScriptToAddress = coreScriptToAddress
     )
+
+    /** In-memory [PlatformFundingStore]: a pending record, a completion-unconfirmed set, or a read failure. */
+    private class FundingStore(
+        var record: PendingPlatformFunding? = null,
+        var unconfirmed: List<PendingPlatformFunding> = emptyList(),
+        var readFailure: Throwable? = null,
+        var unconfirmedFailure: Throwable? = null
+    ) : PlatformFundingStore {
+        override suspend fun read(): PendingPlatformFunding? {
+            readFailure?.let { throw it }
+            return record
+        }
+        override suspend fun write(record: PendingPlatformFunding) = error("not used")
+        override fun writeBlocking(record: PendingPlatformFunding) = error("not used")
+        override suspend fun clear(id: String) = error("not used")
+        override suspend fun markCompletionUnconfirmed(id: String) = error("not used")
+        override suspend fun readCompletionUnconfirmed(): List<PendingPlatformFunding> {
+            unconfirmedFailure?.let { throw it }
+            return unconfirmed
+        }
+    }
+
+    private fun fundingRecord(destination: Byte, remainder: Byte, outPointHex: String? = null) = PendingPlatformFunding(
+        id = "f$destination",
+        walletIdHex = walletIdHex,
+        lockDuffs = 162_000L,
+        destination = PlatformAddressBytes(0, ByteArray(20) { destination }),
+        explicitCredits = 100_000_000L,
+        remainder = PlatformAddressBytes(0, ByteArray(20) { remainder }),
+        outPointHex = outPointHex
+    )
+
+    private fun hex20(b: Byte) = org.bitcoinj.core.Utils.HEX.encode(ByteArray(20) { b })
 
     // ── Plan §37: stop() must not wait forever on a bring-up parked in the native bind ──
 
@@ -1164,6 +1340,132 @@ class ShieldedBalanceServiceTest {
         assertEquals(0, source.stopCalls)
     }
 
+    /**
+     * MO-975 (Andrei, 12.0.1-qa03): a wallet created from a stale onboarding
+     * screen replaced the previous one without a reset. SdkWalletBinder
+     * removed the old SDK wallet and bound the new one, but nothing stopped
+     * the shielded runtime, which stayed latched on the removed wallet: the
+     * invite claim's ensureShieldedReady() said ready, and the claim then
+     * found "no bound shielded sub-wallet for the claimer". Ready must mean
+     * ready on the wallet bound now.
+     */
+    @Test
+    fun bringUp_afterTheBoundWalletChanged_restartsOnTheNewWallet() = runBlocking {
+        val newWalletIdHex = "cd".repeat(32)
+        var bound = walletIdHex
+        val source = FakeSource(hasSupport = true, boundWalletId = { bound })
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+        assertEquals(1, source.bindCalls)
+
+        bound = newWalletIdHex // the replacement wallet is bound; nobody called stop()
+        source.syncRunning = true // the old wallet's loop is still running
+
+        // One call does the whole switch: a screen that asks once (the
+        // shielded transfer/send view models) must get the new runtime.
+        assertTrue(service.ensureShieldedReady())
+        assertEquals("the old loop was stopped", 1, source.stopCalls)
+        assertEquals("re-bound on the new wallet", 2, source.bindCalls)
+        assertArrayEquals(ByteArray(32) { 0xcd.toByte() }, source.lastBoundWallet)
+        assertEquals("a replacement loop was started, not the stopped one adopted", 2, source.startCalls)
+
+        assertTrue("now ready on the new wallet: no further rebind", service.ensureShieldedReady())
+        assertEquals(2, source.bindCalls)
+        assertEquals(1, source.stopCalls)
+    }
+
+    /**
+     * Pre-review: the old wallet's stop times out during the wallet change.
+     * The ownership it kept was at the CURRENT generation, so the failed-stop
+     * retry skipped it and the next bring-up started a loop over the SDK's
+     * latched quiescing gate — "ready" but never syncing. The failed stop must
+     * be retried, and no loop started while the gate is latched.
+     */
+    @Test
+    fun bringUp_afterTheBoundWalletChanged_retriesAFailedStopBeforeStarting() = runBlocking {
+        var bound = walletIdHex
+        val source = FakeSource(hasSupport = true, boundWalletId = { bound })
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+
+        bound = "cd".repeat(32)
+        source.syncRunning = true
+        source.stopTimeoutsRemaining = 1
+
+        // The same pass retries the failed stop before it starts a loop.
+        assertTrue(service.ensureShieldedReady())
+        assertEquals("the failed stop was retried", 2, source.stopCalls)
+        assertEquals("no loop started over the latched gate", 0, source.startsWhileLatched)
+        assertArrayEquals(ByteArray(32) { 0xcd.toByte() }, source.lastBoundWallet)
+    }
+
+    /** The old wallet's loop cannot be stopped at all: no loop starts over the latched gate, and nothing reports ready. */
+    @Test
+    fun bringUp_afterTheBoundWalletChanged_whileTheStopKeepsFailing_startsNothing() = runBlocking {
+        var bound = walletIdHex
+        val source = FakeSource(hasSupport = true, boundWalletId = { bound })
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+
+        bound = "cd".repeat(32)
+        source.syncRunning = true
+        source.stopTimeoutsRemaining = 2
+
+        assertFalse(service.ensureShieldedReady())
+        assertEquals("the switch's stop and the in-pass retry", 2, source.stopCalls)
+        assertEquals(0, source.startsWhileLatched)
+        assertEquals(ShieldedSyncStatus.NOT_READY, service.shieldedSyncStatus.value)
+    }
+
+    /**
+     * Pre-review: mid-replacement both SDK wallets exist, so the bound wallet
+     * reads as unknown (and stays so if pruning the orphan fails). The old
+     * wallet's runtime must not stay published to existing subscribers — its
+     * READY status and balance would be shown for the replacement wallet — so
+     * it ends like a stop(), and comes back up once a wallet is bound.
+     */
+    @Test
+    fun ensureReady_whileTheBoundWalletIsUnknown_withdrawsTheOldRuntime() = runBlocking {
+        var bound: String? = walletIdHex
+        val source = FakeSource(hasSupport = true, boundWalletId = { bound })
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+
+        bound = null
+        assertFalse(service.ensureShieldedReady())
+        assertEquals(1, source.stopCalls)
+        assertEquals(ShieldedSyncStatus.NOT_READY, service.shieldedSyncStatus.value)
+
+        bound = walletIdHex
+        assertTrue(service.ensureShieldedReady())
+        assertEquals("brought up afresh", 2, source.bindCalls)
+    }
+
+    /**
+     * PR #1700 review: when reading the binding throws (SDK startup or the
+     * wallet-manager lookup failing), the old runtime is withdrawn as for an
+     * unknown binding, not left publishing READY.
+     */
+    @Test
+    fun ensureReady_whenTheBindingReadThrows_withdrawsTheOldRuntime() = runBlocking {
+        var failRead = false
+        val source = FakeSource(
+            hasSupport = true,
+            boundWalletId = { if (failRead) throw IllegalStateException("wallet manager unavailable") else walletIdHex }
+        )
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+
+        failRead = true
+        assertFalse(service.ensureShieldedReady())
+        assertEquals(1, source.stopCalls)
+        assertEquals(ShieldedSyncStatus.NOT_READY, service.shieldedSyncStatus.value)
+
+        failRead = false
+        assertTrue(service.ensureShieldedReady())
+        assertEquals("brought up afresh", 2, source.bindCalls)
+    }
+
     /** Regression: after a stop that succeeded, the next bring-up issues no extra native stop. */
     @Test
     fun bringUp_afterASuccessfulStop_issuesNoExtraNativeStop() = runBlocking {
@@ -1398,6 +1700,294 @@ class ShieldedBalanceServiceTest {
         assertEquals(Dash(150_000_001L), service.observeShieldedBalance().first())
     }
 
+    private fun ownershipEntry(kindTag: Int, counterparty: ByteArray = ByteArray(0), identityId: ByteArray = ByteArray(0)) =
+        toShieldedActivityEntry(
+            activity(entryId = 1, direction = 1, status = 1, kindTag = kindTag, fee = 1L, hasFee = true)
+        )!!.copy(counterparty = counterparty, identityId = identityId)
+
+    @Test
+    fun counterpartyOwnership_resolvesEachKindAgainstTheGivenWallet() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        val hash = ByteArray(20) { 0x11 }
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        val address = org.bitcoinj.core.Base58.encodeChecked(140, hash)
+        val identity = ByteArray(32) { 0x22 }
+        val hashHex = "11".repeat(20)
+        val withdrawal = ownershipEntry(ShieldedActivityKindTag.WITHDRAWAL, counterparty = p2pkh)
+        val unshield = ownershipEntry(ShieldedActivityKindTag.UNSHIELD, counterparty = byteArrayOf(0) + hash)
+        val topUp = ownershipEntry(ShieldedActivityKindTag.IDENTITY_TOP_UP, identityId = identity)
+
+        // Nothing stored for this wallet: external.
+        assertEquals(CounterpartyOwnership.EXTERNAL, service.counterpartyOwnership(walletIdHex, withdrawal))
+        assertEquals(CounterpartyOwnership.EXTERNAL, service.counterpartyOwnership(walletIdHex, unshield))
+        assertEquals(CounterpartyOwnership.EXTERNAL, service.counterpartyOwnership(walletIdHex, topUp))
+
+        source.ownCoreAddresses += walletIdHex to address
+        source.ownPlatformHashes += walletIdHex to hashHex
+        source.ownIdentities += walletIdHex to "22".repeat(32)
+        // Own address, payout not yet on Core (withdrawal queue): an own move.
+        assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, withdrawal))
+        source.coreReceipts[walletIdHex to address] = listOf(CoreReceiptCandidate(1L, 1_000L))
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, withdrawal))
+        assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, unshield))
+        assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, topUp))
+        // Scoped to the wallet asked about: another wallet's rows do not count.
+        val other = "cd".repeat(32)
+        assertEquals(CounterpartyOwnership.EXTERNAL, service.counterpartyOwnership(other, withdrawal))
+
+        // Undecodable counterparty or a malformed wallet id: unknown.
+        assertEquals(
+            CounterpartyOwnership.UNKNOWN,
+            service.counterpartyOwnership(walletIdHex, ownershipEntry(ShieldedActivityKindTag.WITHDRAWAL, ByteArray(5)))
+        )
+        assertEquals(CounterpartyOwnership.UNKNOWN, service.counterpartyOwnership("zz", withdrawal))
+        // A failed READ is not an answer: it throws, for the caller to retry.
+        source.ownershipFailure = IllegalStateException("db closed")
+        for (e in listOf(withdrawal, unshield, topUp)) {
+            try {
+                service.counterpartyOwnership(walletIdHex, e)
+                fail("expected ShieldedStoreReadException")
+            } catch (expected: ShieldedStoreReadException) {
+            }
+        }
+    }
+
+    @Test
+    fun counterpartyOwnership_onePayoutSettlesOneOfTwoWithdrawalsToTheSameAddress() = runBlocking {
+        // Field case (pre-review finding 2): two withdrawals queued to the same unreserved
+        // change address; the first payout hid BOTH rows, the still-queued one included.
+        val source = readySource()
+        val service = service(source)
+        val hash = ByteArray(20) { 0x11 }
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        val address = org.bitcoinj.core.Base58.encodeChecked(140, hash)
+        source.ownCoreAddresses += walletIdHex to address
+        val t0 = 1_700_000_000_000L
+        fun withdrawalRow(id: Int, credits: Long, atMs: Long, status: Int = 0) = activity(
+            entryId = id, direction = 1, status = status, amount = credits, createdAtMs = atMs,
+            kindTag = ShieldedActivityKindTag.WITHDRAWAL
+        ).copy(counterparty = p2pkh)
+        val first = withdrawalRow(1, 50_000_000L, t0)
+        val second = withdrawalRow(2, 70_000_000L, t0 + 60_000L)
+        source.activityFlow.value = listOf(first, second)
+        val firstEntry = toShieldedActivityEntry(first)!!
+        val secondEntry = toShieldedActivityEntry(second)!!
+
+        // Only the SECOND withdrawal's payout (its principal less the Core fee) has landed.
+        source.coreReceipts[walletIdHex to address] =
+            listOf(CoreReceiptCandidate(70_000L - withdrawalCoreFeeDuffs(), t0 + 120_000L))
+        assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, firstEntry))
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, secondEntry))
+
+        // A receipt of neither amount still settles exactly one of them (the earlier).
+        source.coreReceipts[walletIdHex to address] = listOf(CoreReceiptCandidate(1L, t0 + 120_000L))
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, firstEntry))
+        assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, secondEntry))
+
+        // Both payouts landed: both settled.
+        source.coreReceipts[walletIdHex to address] = listOf(
+            CoreReceiptCandidate(50_000L - withdrawalCoreFeeDuffs(), t0 + 90_000L),
+            CoreReceiptCandidate(70_000L - withdrawalCoreFeeDuffs(), t0 + 120_000L)
+        )
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, firstEntry))
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, secondEntry))
+
+        // A failed withdrawal is never paid and consumes no receipt.
+        val failed = withdrawalRow(1, 50_000_000L, t0, status = 2)
+        source.activityFlow.value = listOf(failed, second)
+        source.coreReceipts[walletIdHex to address] = listOf(CoreReceiptCandidate(1L, t0 + 120_000L))
+        assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, toShieldedActivityEntry(failed)!!))
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, secondEntry))
+    }
+
+    @Test
+    fun counterpartyOwnerships_resolveOneSnapshot_readingEachAddressOnce_andNeverTheActivityTable() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        val hash = ByteArray(20) { 0x11 }
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        val address = org.bitcoinj.core.Base58.encodeChecked(140, hash)
+        val foreignHash = ByteArray(20) { 0x33 }
+        val foreign = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + foreignHash + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        source.ownCoreAddresses += walletIdHex to address
+        source.ownIdentities += walletIdHex to "22".repeat(32)
+        val t0 = 1_700_000_000_000L
+        fun withdrawal(id: Int, credits: Long, atMs: Long, to: ByteArray = p2pkh, status: Int = 0) = toShieldedActivityEntry(
+            activity(
+                entryId = id, direction = 1, status = status, amount = credits, createdAtMs = atMs,
+                kindTag = ShieldedActivityKindTag.WITHDRAWAL
+            ).copy(counterparty = to)
+        )!!
+        val first = withdrawal(1, 50_000_000L, t0)
+        val second = withdrawal(2, 70_000_000L, t0 + 60_000L)
+        val failed = withdrawal(3, 70_000_000L, t0 + 30_000L, status = 2)
+        val external = withdrawal(4, 10_000_000L, t0, to = foreign)
+        val topUp = ownershipEntry(ShieldedActivityKindTag.IDENTITY_TOP_UP, identityId = ByteArray(32) { 0x22 })
+            .copy(id = "aa".repeat(32))
+        val sent = ownershipEntry(ShieldedActivityKindTag.SENT).copy(id = "bb".repeat(32))
+        val snapshot = listOf(first, second, failed, external, topUp, sent)
+        // The store's table must not be re-read: a failing read proves it.
+        source.activityFailure = IllegalStateException("must not be read")
+        source.coreReceipts[walletIdHex to address] =
+            listOf(CoreReceiptCandidate(70_000L - withdrawalCoreFeeDuffs(), t0 + 120_000L))
+
+        val result = service.counterpartyOwnerships(walletIdHex, snapshot)
+
+        fun key(e: ShieldedActivityEntry) = shieldedHistoryRowId(e.accountIndex, e.id)
+        assertEquals(CounterpartyOwnership.OWN, result[key(first)])
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, result[key(second)])
+        assertEquals(CounterpartyOwnership.OWN, result[key(failed)])
+        assertEquals(CounterpartyOwnership.EXTERNAL, result[key(external)])
+        assertEquals(CounterpartyOwnership.OWN, result[key(topUp)])
+        assertEquals(CounterpartyOwnership.UNKNOWN, result[key(sent)])
+        assertEquals(listOf(address), source.coreReceiptReads)
+
+        // The single-entry path agrees (it reads the table).
+        source.activityFailure = null
+        source.activityFlow.value = emptyList()
+        assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, second))
+
+        // A failed read is not an answer.
+        source.ownershipFailure = IllegalStateException("db closed")
+        try {
+            service.counterpartyOwnerships(walletIdHex, snapshot)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+    }
+
+    @Test
+    fun counterpartyOwnership_withoutNetworkVersions_isUnknownForWithdrawals() = runBlocking {
+        val source = readySource()
+        val service = service(source, coreScriptToAddress = { null })
+        val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + ByteArray(20) + byteArrayOf(0x88.toByte(), 0xac.toByte())
+        assertEquals(
+            CounterpartyOwnership.UNKNOWN,
+            service.counterpartyOwnership(walletIdHex, ownershipEntry(ShieldedActivityKindTag.WITHDRAWAL, p2pkh))
+        )
+    }
+
+    @Test
+    fun ownShieldLockNoteCredits_lockValueMinusTheCurrentPoolFee_failedReadThrows() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        // No lock: empty, and the fee is not even read.
+        source.feeCredits = { throw IllegalStateException("must not be read") }
+        assertEquals(emptyList<Long>(), service.ownShieldLockNoteCredits(walletIdHex))
+
+        source.feeCredits = { 20_000L }
+        source.shieldLocks = {
+            listOf(
+                PendingWalletShieldLock("aa:0", 5, 100_000L),
+                // At or below the pool fee: it can have credited no note.
+                PendingWalletShieldLock("bb:0", 4, 50_000L)
+            )
+        }
+        // 100_000 duffs = 100_000_000 credits − (20_000 + 50_000 duffs × 1000).
+        assertEquals(listOf(49_980_000L), service.ownShieldLockNoteCredits(walletIdHex))
+        assertEquals(emptyList<Long>(), service.ownShieldLockNoteCredits("zz"))
+
+        // Unreadable is not "no locks".
+        source.shieldLocks = { throw IllegalStateException("db closed") }
+        try {
+            service.ownShieldLockNoteCredits(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+        source.shieldLocks = { listOf(PendingWalletShieldLock("aa:0", 5, 100_000L)) }
+        source.feeCredits = { throw IllegalStateException("manager gone") }
+        try {
+            service.ownShieldLockNoteCredits(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+    }
+
+    @Test
+    fun notePositionsByCmx_keysEveryNoteByCmxHex_failedReadThrows() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        source.notesFlow.value = listOf(note(value = 1L, nullifierSeed = 1).copy(position = 7L))
+        source.spentNotesFlow.value = listOf(note(value = 2L, isSpent = true, nullifierSeed = 2).copy(position = 3L))
+        assertEquals(
+            mapOf("65".repeat(32) to 7L, "66".repeat(32) to 3L),
+            service.notePositionsByCmx(walletIdHex)
+        )
+        assertEquals(emptyMap<String, Long>(), service.notePositionsByCmx("zz"))
+    }
+
+    @Test
+    fun noteValuesByCmx_ownAndOutgoingNotes_failedReadThrows() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        source.notesFlow.value = listOf(note(value = 11L, nullifierSeed = 1))
+        source.spentNotesFlow.value = listOf(note(value = 22L, isSpent = true, nullifierSeed = 2))
+        source.outgoingFlow.value = listOf(
+            ShieldedOutgoingNoteEntity(
+                walletId = walletIdBytes,
+                accountIndex = 0,
+                cmx = ByteArray(32) { 9 },
+                recipient = ByteArray(43),
+                value = 33L,
+                memo = ByteArray(0),
+                blockHeight = 1L,
+                createdAt = java.util.Date(0),
+                lastUpdated = java.util.Date(0)
+            )
+        )
+        val values = service.noteValuesByCmx(walletIdHex)
+        assertEquals(mapOf("65".repeat(32) to 11L, "66".repeat(32) to 22L), values.own)
+        assertEquals(mapOf("09".repeat(32) to 33L), values.outgoing)
+        // Value-free toString.
+        assertFalse(values.toString().contains("33"))
+        // A malformed wallet id reads nothing; a failed read is never "no notes".
+        assertTrue(service.noteValuesByCmx("zz").own.isEmpty())
+        source.outgoingFailure = IllegalStateException("db closed")
+        try {
+            service.noteValuesByCmx(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+    }
+
+    @Test
+    fun activityEntity_carriesNoteCmxs() {
+        val cmxs = ByteArray(64) { it.toByte() }
+        val entry = toShieldedActivityEntry(
+            activity(entryId = 1, direction = 0, status = 1, kindTag = 2).copy(noteCmxs = cmxs)
+        )!!
+        assertArrayEquals(cmxs, entry.noteCmxs)
+    }
+
+    @Test
+    fun activityEntity_carriesCounterpartyAndIdentity_toStringRedacts() {
+        val entity = activity(entryId = 1, direction = 1, status = 1, kindTag = 5, amount = 123_456_000L)
+            .copy(counterparty = byteArrayOf(9, 8, 7), identityId = ByteArray(32) { 3 })
+        val entry = toShieldedActivityEntry(entity)!!
+        assertArrayEquals(byteArrayOf(9, 8, 7), entry.counterparty)
+        assertArrayEquals(ByteArray(32) { 3 }, entry.identityId)
+        assertFalse(entry.toString().contains("123456"))
+        assertFalse(entry.toString().contains(entry.id))
+    }
+
+    @Test
+    fun activityOrNotReady_nullBeforeReady_thenTheReadyWalletsRealList() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+
+        // Unknown is not empty: not-ready is null, not an empty list.
+        assertNull(service.observeShieldedActivityOrNotReady().first())
+        assertTrue(service.ensureShieldedReady())
+
+        val empty = service.observeShieldedActivityOrNotReady().first()
+        assertNotNull(empty)
+        assertTrue(empty!!.entries.isEmpty())
+
+        source.activityFlow.value = listOf(activity(entryId = 1, direction = 1, status = 1))
+        assertEquals(1, service.observeShieldedActivityOrNotReady().first()!!.entries.size)
+    }
+
     @Test
     fun activityFlow_emptyBeforeReady_thenMapsSortsAndFilters() = runBlocking {
         val source = readySource()
@@ -1412,17 +2002,19 @@ class ShieldedBalanceServiceTest {
                 memo = textMemo("thanks!")
             ),
             activity(entryId = 3, direction = 2, status = 1, amount = 1_000L, createdAtMs = 200L),
-            // Filtered: failed status.
+            // Kept, as failed.
             activity(entryId = 4, direction = 0, status = 2, amount = 9_000L, createdAtMs = 400L),
             // Filtered: unknown direction tag.
             activity(entryId = 5, direction = 9, status = 1, amount = 9_000L, createdAtMs = 500L)
         )
         assertTrue(service.ensureShieldedReady())
 
-        val entries = service.observeShieldedActivity().first()
-        assertEquals(3, entries.size)
+        val all = service.observeShieldedActivity().first()
+        assertEquals(4, all.size)
         // Newest first.
-        assertEquals(listOf(300L, 200L, 100L), entries.map { it.timestampMs })
+        assertEquals(listOf(400L, 300L, 200L, 100L), all.map { it.timestampMs })
+        assertEquals(ShieldedActivityStatus.FAILED, all[0].status)
+        val entries = all.drop(1)
 
         val received = entries[0]
         assertEquals(ShieldedActivityDirection.IN, received.direction)
@@ -1461,6 +2053,188 @@ class ShieldedBalanceServiceTest {
     fun receiveAddress_nullWhenNotReady() = runBlocking {
         val source = FakeSource(hasSupport = true, boundWalletId = { null })
         assertNull(service(source).shieldedReceiveAddress())
+    }
+
+    @Test
+    fun platformReceiveAddress_isTheSourcesUnusedPlatformAddress() = runBlocking {
+        val source = readySource().apply {
+            platformAddress = { "tdash1qownused" }
+            unusedPlatformAddress = { "tdash1qunused" }
+        }
+        assertEquals("tdash1qunused", service(source).platformReceiveAddress())
+    }
+
+    @Test
+    fun platformReceiveAddress_nullWhenNoUnusedAddress_neverTheUsedFallback() = runBlocking {
+        // The self-payment lookup still has an address; Receive must not show it.
+        val source = readySource().apply {
+            platformAddress = { "tdash1qownused" }
+            unusedPlatformAddress = { null }
+        }
+        assertNull(service(source).platformReceiveAddress())
+    }
+
+    @Test
+    fun lowestUnusedOrNull_allUsed_isNull_oneUnused_isThatRow() {
+        data class Row(val index: Int, val used: Boolean)
+        fun pick(rows: List<Row>) = lowestUnusedOrNull(rows, isUsed = { it.used }, index = { it.index })
+
+        assertNull(pick(emptyList()))
+        assertNull(pick(listOf(Row(0, true), Row(1, true), Row(2, true))))
+        assertEquals(Row(1, false), pick(listOf(Row(0, true), Row(1, false), Row(2, true))))
+        assertEquals(Row(2, false), pick(listOf(Row(5, false), Row(0, true), Row(2, false))))
+    }
+
+    @Test
+    fun unadvertisedOwnRowOrNull_neverPicksTheRowReceiveAdvertises() {
+        data class Row(val index: Int, val used: Boolean, val account: Int = 0)
+        fun advertised(rows: List<Row>) = lowestUnusedOrNull(rows, isUsed = { it.used }, index = { it.index })
+        fun pick(rows: List<Row>, eligible: (Row) -> Boolean = { true }) =
+            unadvertisedOwnRowOrNull(rows, isUsed = { it.used }, isReserved = { false }, index = { it.index }, eligible = eligible)
+
+        // The next unused row above the advertised one.
+        val rows = listOf(Row(0, true), Row(1, false), Row(2, false), Row(3, false))
+        assertEquals(Row(1, false), advertised(rows))
+        assertEquals(Row(2, false), pick(rows))
+        // Nothing but the advertised row: none.
+        assertNull(pick(listOf(Row(4, false))))
+        assertNull(pick(emptyList()))
+        // The advertised row is computed over ALL rows, before the caller's filter: a filter
+        // that drops a lower unused row must not promote the advertised one.
+        val filtered = pick(rows) { it.index != 2 }
+        assertEquals(Row(3, false), filtered)
+        // The filter drops every other unused row: none, never the advertised or a used row.
+        assertNull(pick(rows) { it.index != 2 && it.index != 3 })
+        assertTrue(pick(rows) !== advertised(rows))
+    }
+
+    @Test
+    fun unadvertisedOwnRowOrNull_neverFallsBackToAUsedRow() {
+        // A used row was advertised and paid before: a payer who had it could link the
+        // self-payment to the wallet, so with no other unused row there is no address at all.
+        data class Row(val index: Int, val used: Boolean)
+        fun pick(rows: List<Row>) =
+            unadvertisedOwnRowOrNull(rows, isUsed = { it.used }, isReserved = { false }, index = { it.index })
+
+        // Only the advertised row is unused, the rest are used.
+        assertNull(pick(listOf(Row(0, true), Row(1, false), Row(2, true))))
+        assertNull(pick(listOf(Row(3, true), Row(1, true), Row(0, false))))
+        // Every row used (nothing advertised).
+        assertNull(pick(listOf(Row(2, true), Row(0, true))))
+    }
+
+    @Test
+    fun advertisedRowOrNull_skipsReservedRows_noReservation_isLowestUnused() {
+        data class Row(val index: Int, val used: Boolean)
+        fun shown(rows: List<Row>, reserved: Set<Int>) =
+            advertisedRowOrNull(rows, isUsed = { it.used }, isReserved = { it.index in reserved }, index = { it.index })
+
+        val rows = listOf(Row(0, true), Row(1, false), Row(2, false), Row(3, false), Row(4, false))
+        // No pending funding: unchanged, the lowest unused row.
+        assertEquals(Row(1, false), shown(rows, emptySet()))
+        assertEquals(lowestUnusedOrNull(rows, isUsed = { it.used }, index = { it.index }), shown(rows, emptySet()))
+        // The advertised row was paid while a Core -> Platform funding holds the next two (its
+        // destination and remainder): Receive moves past both, never onto either.
+        val paid = listOf(Row(0, true), Row(1, true), Row(2, false), Row(3, false), Row(4, false))
+        assertEquals(Row(4, false), shown(paid, setOf(2, 3)))
+        // Every unused row reserved: nothing shown, never a used or reserved row.
+        assertNull(shown(paid.take(4), setOf(2, 3)))
+    }
+
+    @Test
+    fun unadvertisedOwnRowOrNull_neverPicksAReservedRow_norTheRowReceiveNowShows() {
+        data class Row(val index: Int, val used: Boolean)
+        val rows = listOf(Row(0, true), Row(1, false), Row(2, false), Row(3, false), Row(4, false))
+        for (reserved in listOf(emptySet(), setOf(1), setOf(2), setOf(1, 2), setOf(2, 3), setOf(1, 2, 3))) {
+            val isReserved = { r: Row -> r.index in reserved }
+            val shown = advertisedRowOrNull(rows, isUsed = { it.used }, isReserved = isReserved, index = { it.index })
+            val picked = unadvertisedOwnRowOrNull(rows, isUsed = { it.used }, isReserved = isReserved, index = { it.index })
+            assertTrue("reserved $reserved: picked $picked", picked == null || (picked.index !in reserved && picked != shown))
+            assertTrue(picked == null || !picked.used)
+        }
+        // Receive skips reserved row 1 and shows 2, so the self-payment takes 3, not 2.
+        assertEquals(
+            Row(3, false),
+            unadvertisedOwnRowOrNull(rows, isUsed = { it.used }, isReserved = { it.index == 1 }, index = { it.index })
+        )
+        // Only reserved rows and the shown one left: none.
+        assertNull(
+            unadvertisedOwnRowOrNull(rows.take(4), isUsed = { it.used }, isReserved = { it.index in setOf(1, 2) }, index = { it.index })
+        )
+    }
+
+    @Test
+    fun reservedPlatformAddressHashes_areThePendingAndUnconfirmedDestinationsAndRemainders() {
+        assertEquals(emptySet<String>(), reservedPlatformAddressHashes(null, emptyList()))
+        assertEquals(
+            setOf(hex20(1), hex20(2), hex20(3), hex20(4)),
+            reservedPlatformAddressHashes(
+                fundingRecord(1, 2),
+                listOf(fundingRecord(3, 4, outPointHex = "${"cd".repeat(32)}:0").asCompletionUnconfirmed())
+            )
+        )
+        val reserved = setOf(hex20(1))
+        assertTrue(isReservedPlatformRow(reserved, 0, ByteArray(20) { 1 }))
+        assertFalse(isReservedPlatformRow(reserved, 0, ByteArray(20) { 2 }))
+        assertFalse(isReservedPlatformRow(reserved, 1, ByteArray(20) { 1 }))
+    }
+
+    @Test
+    fun platformReceiveAddress_skipsThePendingFundingsAddresses() = runBlocking {
+        val source = readySource()
+        val store = FundingStore(
+            record = fundingRecord(1, 2),
+            unconfirmed = listOf(fundingRecord(3, 4, outPointHex = "${"cd".repeat(32)}:0").asCompletionUnconfirmed())
+        )
+        assertEquals("tdash1unusedplatformaddress", service(source, fundingStore = store).platformReceiveAddress())
+        assertEquals(setOf(hex20(1), hex20(2), hex20(3), hex20(4)), source.lastReservedHashes)
+
+        // No pending funding: nothing reserved, unchanged.
+        val plain = readySource()
+        assertEquals("tdash1unusedplatformaddress", service(plain).platformReceiveAddress())
+        assertEquals(emptySet<String>(), plain.lastReservedHashes)
+    }
+
+    @Test
+    fun platformReceiveAddress_fundingStoreUnreadable_isNull_withoutALookup() = runBlocking {
+        for (store in listOf(
+            FundingStore(readFailure = java.io.IOException("datastore")),
+            FundingStore(unconfirmedFailure = IllegalStateException("malformed pending platform funding"))
+        )) {
+            val source = readySource()
+            assertNull(service(source, fundingStore = store).platformReceiveAddress())
+            assertNull(source.lastReservedHashes)
+        }
+    }
+
+    @Test
+    fun selfPaymentAddress_skipsThePendingFundingsAddresses_unreadable_refuses() = runBlocking {
+        val source = readySource()
+        val store = FundingStore(record = fundingRecord(1, 2))
+        assertEquals("tdash1ownplatformaddress", service(source, fundingStore = store).pick())
+        assertEquals(setOf(hex20(1), hex20(2)), source.lastReservedHashes)
+
+        val failing = FundingStore(readFailure = java.io.IOException("datastore"))
+        val refused = readySource()
+        assertNull(service(refused, fundingStore = failing).pick())
+        assertTrue(service(refused, fundingStore = failing).unshieldToCredits(Dash.COIN) is SdkWriteResult.NotBroadcast)
+        assertNull(refused.lastReservedHashes)
+        assertEquals(0, refused.broadcastCalls)
+    }
+
+    @Test
+    fun platformReceiveAddress_nullWhenFlagOffOrNotReady() = runBlocking {
+        assertNull(service(readySource(), enabled = false).platformReceiveAddress())
+        val notBound = FakeSource(hasSupport = true, boundWalletId = { null })
+        assertNull(service(notBound).platformReceiveAddress())
+    }
+
+    @Test
+    fun platformReceiveAddress_lookupFailure_isNullNotThrown() = runBlocking {
+        val source = readySource().apply {
+            unusedPlatformAddress = { throw DashSdkError.InternalError("room read failed") }
+        }
+        assertNull(service(source).platformReceiveAddress())
     }
 
     // ── Writes: preflights are NotBroadcast without a broadcast attempt ───
@@ -1541,6 +2315,35 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
+    fun transfer_toTheWalletsOwnShieldedAddress_isRefused_anUnreadableOwnAddressRefusesToo() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+        source.defaultAddress = recipientRaw43.copyOf()
+        val own = service.transferShieldedExternal(recipientAddress, Dash.COIN, walletIdHex)
+        assertTrue(own is SdkWriteResult.NotBroadcast)
+        own as SdkWriteResult.NotBroadcast
+        assertEquals(REASON_OWN_SHIELDED_RECIPIENT, own.reason)
+        assertEquals(NotSentReason.OWN_SHIELDED_ADDRESS, notSentReasonFor(own))
+        assertEquals(0, source.broadcastCalls)
+
+        // Fails closed: an unbound or unreadable own address never lets the transfer through.
+        source.defaultAddress = null
+        assertTrue(service.transferShieldedExternal(recipientAddress, Dash.COIN, walletIdHex) is SdkWriteResult.NotBroadcast)
+        source.defaultAddress = ByteArray(43) { 7 }
+        source.defaultAddressFailure = IllegalStateException("store closed")
+        val unreadable = service.transferShieldedExternal(recipientAddress, Dash.COIN, walletIdHex)
+        assertTrue(unreadable is SdkWriteResult.NotBroadcast)
+        assertEquals(NotSentReason.GENERIC, notSentReasonFor(unreadable as SdkWriteResult.NotBroadcast))
+        assertEquals(0, source.broadcastCalls)
+
+        // Someone else's address still goes out.
+        source.defaultAddressFailure = null
+        assertTrue(service.transferShieldedExternal(recipientAddress, Dash.COIN, walletIdHex) is SdkWriteResult.Broadcast)
+        assertEquals(1, source.broadcastCalls)
+    }
+
+    @Test
     fun transfer_blankMemo_isSentAsNull() = runBlocking {
         val source = readySource()
         assertTrue(
@@ -1580,6 +2383,524 @@ class ShieldedBalanceServiceTest {
         assertEquals(0, source.broadcastCalls)
     }
 
+    // ── Self-unshield destination reservation (PR #1683 review) ──────────
+
+    /** Rows A (index 0, advertised), B (1) and C (2), all unused. */
+    private fun threeRows() = listOf(
+        FakeSource.Row("tdash1rowa", 0, hex20(0xA)),
+        FakeSource.Row("tdash1rowb", 1, hex20(0xB)),
+        FakeSource.Row("tdash1rowc", 2, hex20(0xC))
+    )
+
+    /** Starts an unshield parked inside the proof; returns it with its gates. */
+    private fun CoroutineScope.parkedUnshield(
+        service: ShieldedBalanceServiceImpl,
+        source: FakeSource,
+        outcome: suspend () -> Unit = {}
+    ): Triple<kotlinx.coroutines.Deferred<SdkWriteResult<Unit>>, CompletableDeferred<Unit>, CompletableDeferred<Unit>> {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        source.onUnshieldSuspend = {
+            entered.complete(Unit)
+            release.await()
+            outcome()
+        }
+        val write = async(Dispatchers.Default) { service.unshieldToCredits(Dash.COIN) }
+        return Triple(write, entered, release)
+    }
+
+    @Test
+    fun unshieldInFlight_advertisedRowMarkedUsed_receiveSkipsTheUnshieldDestination() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        assertEquals("tdash1rowa", service.platformReceiveAddress())
+
+        val (write, entered, release) = parkedUnshield(service, source)
+        withTimeout(5_000) { entered.await() }
+        assertEquals("tdash1rowb", source.lastPlatformTarget)
+        // An incoming payment to A lands during the proof: sync marks A used.
+        rows[0].used = true
+        assertEquals("tdash1rowc", service.platformReceiveAddress())
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+
+        release.complete(Unit)
+        assertTrue(withTimeout(5_000) { write.await() } is SdkWriteResult.Broadcast)
+        // Broadcast: held for the process until the sync marks B used.
+        assertEquals("tdash1rowc", service.platformReceiveAddress())
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+    }
+
+    @Test
+    fun unshieldInFlight_concurrentSelfPaymentPick_neverReturnsTheHeldRow() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+
+        val (write, entered, release) = parkedUnshield(service, source)
+        withTimeout(5_000) { entered.await() }
+        assertEquals("tdash1rowb", source.lastPlatformTarget)
+        // Another self-payment (internal transfer) while the proof runs: not B, not advertised A.
+        assertEquals("tdash1rowc", service.pick())
+        rows[0].used = true
+        // A used: Receive shows C, so a self-payment has no row left either.
+        assertNull(service.pick())
+        assertTrue(hex20(0xB) in (source.lastReservedHashes ?: emptySet()))
+
+        release.complete(Unit)
+        assertTrue(withTimeout(5_000) { write.await() } is SdkWriteResult.Broadcast)
+    }
+
+    @Test
+    fun twoConcurrentUnshields_pickDifferentRows() = runBlocking {
+        val rows = threeRows() + FakeSource.Row("tdash1rowd", 3, hex20(0xD))
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        val targets = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val bothIn = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        source.onUnshieldSuspend = {
+            synchronized(targets) {
+                targets += source.lastPlatformTarget.orEmpty()
+                if (targets.size == 2) bothIn.complete(Unit)
+            }
+            release.await()
+        }
+        val first = async(Dispatchers.Default) { service.unshieldToCredits(Dash.COIN) }
+        val second = async(Dispatchers.Default) { service.unshieldToCredits(Dash.COIN) }
+        withTimeout(5_000) { bothIn.await() }
+        release.complete(Unit)
+        withTimeout(5_000) { first.await() }
+        withTimeout(5_000) { second.await() }
+        assertEquals(2, service.heldSelfPaymentAddressHashes().size)
+        assertFalse("tdash1rowa" in service.heldSelfPaymentAddressHashes())
+        assertEquals(setOf(hex20(0xB), hex20(0xC)), service.heldSelfPaymentAddressHashes())
+        Unit
+    }
+
+    @Test
+    fun unshieldRefusedBeforeBroadcast_keepsTheReservation() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply {
+            platformRows = rows
+            onUnshieldSuspend = { throw DashSdkError.PlatformWallet.ShieldedBroadcastFailed("rejected") }
+        }
+        val service = service(source)
+        assertTrue(service.unshieldToCredits(Dash.COIN) is SdkWriteResult.NotBroadcast)
+        // Still held after the refusal, so Receive and the next pick skip it.
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+        rows[0].used = true
+        assertEquals("tdash1rowc", service.platformReceiveAddress())
+    }
+
+    /**
+     * The PR #1683 review scenario: a self-unshield holds B; during its proof the advertised A is
+     * paid, so Receive advances to C and shows it to a payer; the unshield is then refused with
+     * nothing submitted. Receive must not go back to B, and the next self-payment pick must not
+     * take C, the row a payer has seen.
+     */
+    @Test
+    fun unshieldRefusedAfterReceiveAdvanced_nextPickNeverTakesTheRowReceiveShowed() = runBlocking {
+        val rows = threeRows() + FakeSource.Row("tdash1rowd", 3, hex20(0xD))
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        assertEquals("tdash1rowa", service.platformReceiveAddress())
+
+        val (write, entered, release) = parkedUnshield(service, source) {
+            throw DashSdkError.PlatformWallet.ShieldedBroadcastFailed("rejected")
+        }
+        withTimeout(5_000) { entered.await() }
+        assertEquals("tdash1rowb", source.lastPlatformTarget)
+        rows[0].used = true
+        val shownToPayer = service.platformReceiveAddress()
+        assertEquals("tdash1rowc", shownToPayer)
+
+        release.complete(Unit)
+        assertTrue(withTimeout(5_000) { write.await() } is SdkWriteResult.NotBroadcast)
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+        assertEquals(shownToPayer, service.platformReceiveAddress())
+
+        // A retry of the unshield picks neither B nor the row Receive showed.
+        source.onUnshieldSuspend = {}
+        assertTrue(service.unshieldToCredits(Dash.COIN) is SdkWriteResult.Broadcast)
+        assertEquals("tdash1rowd", source.lastPlatformTarget)
+        assertEquals(shownToPayer, service.platformReceiveAddress())
+    }
+
+    @Test
+    fun unshieldAmbiguous_keepsTheReservation() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply {
+            platformRows = rows
+            onUnshieldSuspend = { throw DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("timeout") }
+        }
+        val service = service(source)
+        assertTrue(service.unshieldToCredits(Dash.COIN) is SdkWriteResult.Ambiguous)
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+        rows[0].used = true
+        assertEquals("tdash1rowc", service.platformReceiveAddress())
+    }
+
+    @Test
+    fun unshieldCancelledDuringTheProof_keepsTheReservation() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        val (write, entered, _) = parkedUnshield(service, source)
+        withTimeout(5_000) { entered.await() }
+        write.cancel()
+        try {
+            write.await()
+            fail("expected cancellation")
+        } catch (e: CancellationException) {
+            // expected
+        }
+        // The SDK call had started: it may have broadcast, so B stays held.
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+        rows[0].used = true
+        assertEquals("tdash1rowc", service.platformReceiveAddress())
+    }
+
+    @Test
+    fun unshieldNoDestination_orNotP2pkh_holdsNothing_andSubmitsNothing() = runBlocking {
+        val none = readySource().apply { platformRows = listOf(FakeSource.Row("tdash1rowa", 0, hex20(0xA))) }
+        val noneService = service(none)
+        assertTrue(noneService.unshieldToCredits(Dash.COIN) is SdkWriteResult.NotBroadcast)
+        assertTrue(noneService.heldSelfPaymentAddressHashes().isEmpty())
+
+        val p2sh = readySource().apply { platformAddressHashHex = { null } }
+        val p2shService = service(p2sh)
+        assertTrue(p2shService.unshieldToCredits(Dash.COIN) is SdkWriteResult.NotBroadcast)
+        assertEquals(0, p2sh.broadcastCalls)
+        assertTrue(p2shService.heldSelfPaymentAddressHashes().isEmpty())
+    }
+
+    @Test
+    fun noUnshieldInFlight_receiveAndSelfPaymentUnchanged() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        assertEquals("tdash1rowa", service.platformReceiveAddress())
+        assertEquals(emptySet<String>(), source.lastReservedHashes)
+        assertTrue(service.heldSelfPaymentAddressHashes().isEmpty())
+        assertEquals("tdash1rowb", service.pick())
+        assertEquals(emptySet<String>(), source.lastReservedHashes)
+    }
+
+    /** A self-payment pick that submits nothing: the address picked, and held for the process. */
+    private suspend fun ShieldedBalanceServiceImpl.pick(): String? =
+        withHeldOwnPlatformAddress<String?>(walletIdHex) { it }
+
+    // ── Internal transfer's own Platform destination hold ────────────────
+
+    /** Starts a self-payment parked inside [ShieldedBalanceServiceImpl.withHeldOwnPlatformAddress]. */
+    private fun CoroutineScope.parkedSelfPayment(
+        service: ShieldedBalanceServiceImpl,
+        outcome: suspend () -> Unit = {}
+    ): Triple<kotlinx.coroutines.Deferred<String?>, CompletableDeferred<String?>, CompletableDeferred<Unit>> {
+        val entered = CompletableDeferred<String?>()
+        val release = CompletableDeferred<Unit>()
+        val write = async(Dispatchers.Default) {
+            service.withHeldOwnPlatformAddress<String?>(walletIdHex) {
+                entered.complete(it)
+                release.await()
+                outcome()
+                it
+            }
+        }
+        return Triple(write, entered, release)
+    }
+
+    @Test
+    fun selfPaymentInFlight_advertisedRowMarkedUsed_receiveSkipsItsDestination_keptAfterSubmission() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        assertEquals("tdash1rowa", service.platformReceiveAddress())
+
+        val (write, entered, release) = parkedSelfPayment(service)
+        assertEquals("tdash1rowb", withTimeout(5_000) { entered.await() })
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+        // A payment to A lands while the transfer runs: Receive moves to C, never B.
+        rows[0].used = true
+        assertEquals("tdash1rowc", service.platformReceiveAddress())
+
+        release.complete(Unit)
+        assertEquals("tdash1rowb", withTimeout(5_000) { write.await() })
+        // Submitted (or ambiguous): held for the process.
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+        assertEquals("tdash1rowc", service.platformReceiveAddress())
+    }
+
+    @Test
+    fun selfPaymentRefusedAfterReceiveAdvanced_keepsItsDestination_nextPickSkipsTheShownRow() = runBlocking {
+        val rows = threeRows() + FakeSource.Row("tdash1rowd", 3, hex20(0xD))
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        val (write, entered, release) = parkedSelfPayment(service)
+        assertEquals("tdash1rowb", withTimeout(5_000) { entered.await() })
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+        rows[0].used = true
+        val shownToPayer = service.platformReceiveAddress()
+        assertEquals("tdash1rowc", shownToPayer)
+        // The transfer is refused with nothing submitted (Not sent).
+        release.complete(Unit)
+        withTimeout(5_000) { write.await() }
+        // Still held, so Receive and the next pick skip it.
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+        assertEquals(shownToPayer, service.platformReceiveAddress())
+        assertEquals("tdash1rowd", service.pick())
+    }
+
+    @Test
+    fun selfPaymentThrowing_orCancelled_keepsItsDestination() = runBlocking {
+        val rows = threeRows() + FakeSource.Row("tdash1rowd", 3, hex20(0xD))
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+
+        // A supervisor scope: the block's exception must not cancel the test's own scope.
+        kotlinx.coroutines.supervisorScope {
+            val (failing, enteredFailing, releaseFailing) =
+                parkedSelfPayment(service) { throw IllegalStateException("unclassified") }
+            assertEquals("tdash1rowb", withTimeout(5_000) { enteredFailing.await() })
+            releaseFailing.complete(Unit)
+            try {
+                withTimeout(5_000) { failing.await() }
+                fail("expected the block's exception")
+            } catch (e: IllegalStateException) {
+                // expected: propagated, and the predicate never consulted
+            }
+        }
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+
+        val (cancelled, enteredCancelled, _) = parkedSelfPayment(service)
+        assertEquals("tdash1rowc", withTimeout(5_000) { enteredCancelled.await() })
+        cancelled.cancel()
+        try {
+            cancelled.await()
+            fail("expected cancellation")
+        } catch (e: CancellationException) {
+            // expected
+        }
+        assertEquals(setOf(hex20(0xB), hex20(0xC)), service.heldSelfPaymentAddressHashes())
+    }
+
+    @Test
+    fun selfPaymentNoRow_notP2pkh_orLookupFailure_getsNull_andHoldsNothing() = runBlocking {
+        val none = readySource().apply { platformRows = listOf(FakeSource.Row("tdash1rowa", 0, hex20(0xA))) }
+        val noneService = service(none)
+        assertNull(noneService.withHeldOwnPlatformAddress<String?>(walletIdHex) { it })
+        assertTrue(noneService.heldSelfPaymentAddressHashes().isEmpty())
+
+        val p2sh = readySource().apply { platformAddressHashHex = { null } }
+        val p2shService = service(p2sh)
+        assertNull(p2shService.withHeldOwnPlatformAddress<String?>(walletIdHex) { it })
+        assertTrue(p2shService.heldSelfPaymentAddressHashes().isEmpty())
+
+        val failing = readySource().apply { platformAddress = { throw DashSdkError.InternalError("room read failed") } }
+        val failingService = service(failing)
+        assertNull(failingService.withHeldOwnPlatformAddress<String?>(walletIdHex) { it })
+        assertTrue(failingService.heldSelfPaymentAddressHashes().isEmpty())
+
+        assertNull(failingService.withHeldOwnPlatformAddress<String?>("not-hex") { it })
+    }
+
+    @Test
+    fun selfPaymentHeld_unshieldPicksAnotherRow_andViceVersa() = runBlocking {
+        val rows = threeRows() + FakeSource.Row("tdash1rowd", 3, hex20(0xD))
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        val (write, entered, release) = parkedSelfPayment(service)
+        assertEquals("tdash1rowb", withTimeout(5_000) { entered.await() })
+        assertTrue(service.unshieldToCredits(Dash.COIN) is SdkWriteResult.Broadcast)
+        assertEquals("tdash1rowc", source.lastPlatformTarget)
+        release.complete(Unit)
+        withTimeout(5_000) { write.await() }
+        assertEquals(setOf(hex20(0xB), hex20(0xC)), service.heldSelfPaymentAddressHashes())
+    }
+
+    @Test
+    fun selfPaymentHeld_andInTheDurableFundingRecord_bothSkipped() = runBlocking {
+        val rows = threeRows() + FakeSource.Row("tdash1rowd", 3, hex20(0xD))
+        val store = FundingStore()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source, fundingStore = store)
+        val (write, entered, release) = parkedSelfPayment(service)
+        assertEquals("tdash1rowb", withTimeout(5_000) { entered.await() })
+        // The Core → Platform route writes its durable record for the same destination.
+        store.record = fundingRecord(0xB, 0xD)
+        release.complete(Unit)
+        withTimeout(5_000) { write.await() }
+        rows[0].used = true
+        assertEquals("tdash1rowc", service.platformReceiveAddress())
+        assertEquals(setOf(hex20(0xB), hex20(0xD)), source.lastReservedHashes)
+    }
+
+    // ── Core → Platform remainder hold (PR #1683 review) ─────────────────
+
+    /**
+     * The External Send source's remainder pick ([DashSdkExternalSendSource.ownPlatformRemainderAddress]'s
+     * selection over the fake's rows): picked and held through [ShieldedBalanceServiceImpl.pickAndHoldOwnPlatformRow].
+     * [beforeReturn] runs inside the selection lock, after the row is chosen.
+     */
+    private suspend fun ShieldedBalanceServiceImpl.remainderPick(
+        rows: List<FakeSource.Row>,
+        excludeHashHex: String,
+        reservedHashes: Set<String> = emptySet(),
+        beforeReturn: suspend () -> Unit = {}
+    ): String? = pickAndHoldOwnPlatformRow(reservedHashes, holdHashHex = { it.hashHex }) { held ->
+        unadvertisedOwnRowOrNull(rows, { it.used }, { it.hashHex in held }, { it.index }) {
+            it.hashHex != excludeHashHex
+        }.also { beforeReturn() }
+    }?.address
+
+    /**
+     * The PR #1683 review scenario: A is advertised; an Internal Core → Platform transfer holds B
+     * and records C as the remainder; the funding fails ambiguously before an outpoint exists,
+     * so the record stays; A is paid and Receive shows D. Once a sweep clears the record, Receive
+     * must not go back to C, and the next Internal pick must not take D, the row a payer has seen.
+     */
+    @Test
+    fun remainderHeld_afterTheFundingRecordClears_receiveNeverReturnsToIt_nextPickSkipsTheShownRow() = runBlocking {
+        val rows = threeRows() + listOf(
+            FakeSource.Row("tdash1rowd", 3, hex20(0xD)),
+            FakeSource.Row("tdash1rowe", 4, hex20(0xE))
+        )
+        val store = FundingStore()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source, fundingStore = store)
+        assertEquals("tdash1rowa", service.platformReceiveAddress())
+
+        assertEquals("tdash1rowb", service.pick())
+        assertEquals("tdash1rowc", service.remainderPick(rows, excludeHashHex = hex20(0xB)))
+        store.record = fundingRecord(0xB, 0xC)
+        rows[0].used = true
+        val shownToPayer = service.platformReceiveAddress()
+        assertEquals("tdash1rowd", shownToPayer)
+
+        // A sweep clears the record: C stays held for the process, so nothing moves.
+        store.record = null
+        assertEquals(setOf(hex20(0xB), hex20(0xC)), service.heldSelfPaymentAddressHashes())
+        assertEquals(shownToPayer, service.platformReceiveAddress())
+        assertEquals("tdash1rowe", service.pick())
+    }
+
+    @Test
+    fun remainderPick_skipsHeldAndDurablyReservedRows_andFailsClosedOnAnUnreadableStore() = runBlocking {
+        val rows = threeRows() + FakeSource.Row("tdash1rowd", 3, hex20(0xD))
+        val store = FundingStore(unconfirmed = listOf(fundingRecord(0xC, 0x9)))
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source, fundingStore = store)
+        assertEquals("tdash1rowb", service.pick())
+        // B held, C durably reserved: the remainder takes D (the destination is excluded anyway).
+        assertEquals("tdash1rowd", service.remainderPick(rows, excludeHashHex = hex20(0xE)))
+        assertNull(service.remainderPick(rows, excludeHashHex = hex20(0xE)))
+
+        val failing = service(
+            readySource().apply { platformRows = threeRows() },
+            fundingStore = FundingStore(readFailure = java.io.IOException("unreadable"))
+        )
+        try {
+            failing.remainderPick(threeRows(), excludeHashHex = hex20(0xE))
+            fail("expected the unreadable store to propagate")
+        } catch (e: java.io.IOException) {
+            // expected: the caller fails closed
+        }
+        assertTrue(failing.heldSelfPaymentAddressHashes().isEmpty())
+    }
+
+    @Test
+    fun remainderPickInFlight_concurrentPrimaryPick_neverReturnsTheSameRow() = runBlocking {
+        val rows = threeRows() + FakeSource.Row("tdash1rowd", 3, hex20(0xD))
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val remainder = async(Dispatchers.Default) {
+            service.remainderPick(rows, excludeHashHex = hex20(0xE)) {
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+        withTimeout(5_000) { entered.await() }
+        // Undispatched: the primary pick runs up to the selection lock before the release, then
+        // waits for the remainder's pick-and-hold and takes another row.
+        val primary = async(Dispatchers.Default, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            service.pick()
+        }
+        try {
+            release.complete(Unit)
+            assertEquals("tdash1rowb", withTimeout(5_000) { remainder.await() })
+            assertEquals("tdash1rowc", withTimeout(5_000) { primary.await() })
+        } finally {
+            release.complete(Unit)
+        }
+        assertEquals(setOf(hex20(0xB), hex20(0xC)), service.heldSelfPaymentAddressHashes())
+    }
+
+    // ── Shielded → Platform Max fee retry reuses the held destination (PR #1683 review) ──
+
+    @Test
+    fun selfUnshieldScope_feeRetryWithOneEligibleRow_reusesTheHeldDestination_andReachesTheSdk() = runBlocking {
+        // A is advertised; B is the only row a self-payment may take.
+        val rows = listOf(FakeSource.Row("tdash1rowa", 0, hex20(0xA)), FakeSource.Row("tdash1rowb", 1, hex20(0xB)))
+        val source = readySource().apply { platformRows = rows }
+        val targets = mutableListOf<String?>()
+        source.onUnshieldSuspend = {
+            targets += source.lastPlatformTarget
+            if (targets.size == 1) throw DashSdkError.PlatformWallet.ShieldedBroadcastFailed("pool fee short")
+        }
+        val service = service(source)
+        val (first, retry) = service.withSelfUnshieldDestination(walletIdHex) { unshield ->
+            unshield(Dash.COIN) to unshield(Dash(Dash.COIN.duffs - 1))
+        }
+        assertTrue(first is SdkWriteResult.NotBroadcast)
+        assertTrue(retry is SdkWriteResult.Broadcast)
+        assertEquals(listOf<String?>("tdash1rowb", "tdash1rowb"), targets)
+        assertEquals(2, source.broadcastCalls)
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+        assertEquals("tdash1rowa", service.platformReceiveAddress())
+    }
+
+    @Test
+    fun selfUnshieldScope_unpinned_feeRetryReusesTheHeldDestination() = runBlocking {
+        // The invite overage's unpinned scope (null: whichever wallet is bound).
+        val rows = listOf(FakeSource.Row("tdash1rowa", 0, hex20(0xA)), FakeSource.Row("tdash1rowb", 1, hex20(0xB)))
+        val source = readySource().apply { platformRows = rows }
+        val targets = mutableListOf<String?>()
+        source.onUnshieldSuspend = {
+            targets += source.lastPlatformTarget
+            if (targets.size == 1) throw DashSdkError.PlatformWallet.ShieldedBroadcastFailed("pool fee short")
+        }
+        val service = service(source)
+        val retry = service.withSelfUnshieldDestination(null) { unshield ->
+            assertTrue(unshield(Dash.COIN) is SdkWriteResult.NotBroadcast)
+            unshield(Dash(Dash.COIN.duffs - 1))
+        }
+        assertTrue(retry is SdkWriteResult.Broadcast)
+        assertEquals(listOf<String?>("tdash1rowb", "tdash1rowb"), targets)
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+    }
+
+    @Test
+    fun selfUnshieldScope_afterABroadcast_refusesAnotherCall_andItsPinnedWalletIsEnforced() = runBlocking {
+        val rows = threeRows()
+        val source = readySource().apply { platformRows = rows }
+        val service = service(source)
+        val (first, second) = service.withSelfUnshieldDestination(walletIdHex) { unshield ->
+            unshield(Dash.COIN) to unshield(Dash.COIN)
+        }
+        assertTrue(first is SdkWriteResult.Broadcast)
+        assertTrue(second is SdkWriteResult.NotBroadcast)
+        assertEquals(1, source.broadcastCalls)
+
+        // Another wallet bound: refused before anything is picked or submitted.
+        val other = service.withSelfUnshieldDestination("cd".repeat(32)) { unshield -> unshield(Dash.COIN) }
+        assertTrue(other is SdkWriteResult.NotBroadcast)
+        assertEquals(1, source.broadcastCalls)
+        assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+    }
+
     @Test
     fun withdraw_emptyAddress_isNotBroadcast_withoutSourceCalls() = runBlocking {
         val source = readySource()
@@ -1590,14 +2911,32 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
-    fun withdraw_success_pinsFibonacciCoreFee() = runBlocking {
+    fun withdraw_success_paysTheSdkDefaultCoreFeeRate() = runBlocking {
         val source = readySource()
         val result = service(source).withdrawToCore(" yWithdrawTarget ", Dash(3))
 
         assertTrue(result is SdkWriteResult.Broadcast)
         assertEquals("yWithdrawTarget", source.lastCoreAddress)
         assertEquals(3_000L, source.lastAmountCredits)
-        assertEquals(1, source.lastCoreFeePerByte)
+        // WithdrawalFees.defaultCoreFeePerByte (platform#6571), the rate the Core-fee figures use.
+        assertEquals(SDK_WITHDRAWAL_CORE_FEE_PER_BYTE, source.lastCoreFeePerByte)
+        assertEquals(WithdrawalCoreFeeRate.duffsPerByte(), source.lastCoreFeePerByte)
+    }
+
+    @Test
+    fun withdraw_whenTheSdkRateIsUnreadable_isNotBroadcast_withoutSourceCalls() = runBlocking {
+        val source = readySource()
+        // A JVM test cannot load the native library: the SDK read fails, as on a broken install.
+        WithdrawalCoreFeeRate.clearForTests()
+        val result = try {
+            service(source).withdrawToCore("yWithdrawTarget", Dash(3))
+        } finally {
+            useSdkWithdrawalCoreFeeRate()
+        }
+
+        assertTrue(result is SdkWriteResult.NotBroadcast)
+        assertNull(source.lastCoreFeePerByte)
+        assertEquals(0, source.interactions())
     }
 
     // ── Writes: broadcast-failure classification ──────────────────────────
@@ -1621,7 +2960,7 @@ class ShieldedBalanceServiceTest {
         assertEquals(1, source.broadcastCalls)
         // The spend MAY have landed while its reserved notes still count as
         // unspent: reconcile like a broadcast spend, durably.
-        assertTrue(service.shieldedBalanceMaybeStale.value)
+        assertTrue(service.shieldedSpendReconciling.value)
         coVerify(exactly = 1) { cfg.markShieldedSpendReconcilePending(any()) }
     }
 
@@ -1650,7 +2989,7 @@ class ShieldedBalanceServiceTest {
             // propagated
         }
 
-        assertTrue(service.shieldedBalanceMaybeStale.value)
+        assertTrue(service.shieldedSpendReconciling.value)
         coVerify(exactly = 1) { cfg.markShieldedSpendReconcilePending(any()) }
     }
 
@@ -1670,7 +3009,7 @@ class ShieldedBalanceServiceTest {
         assertTrue(service.shieldFromCredits(Dash.COIN) is SdkWriteResult.NotBroadcast)
         // The reconciliation was recorded before the call (thepastaclaw,
         // 7ae06b9e7); a rejected spend just settles on the next stable passes.
-        assertTrue(service.shieldedBalanceMaybeStale.value)
+        assertTrue(service.shieldedSpendReconciling.value)
         coVerify(exactly = 1) { cfg.markShieldedSpendReconcilePending(any()) }
     }
 
@@ -1717,6 +3056,148 @@ class ShieldedBalanceServiceTest {
             service(source).shieldFromCredits(Dash.COIN)
             assertEquals(1, source.broadcastCalls)
         }
+    }
+
+    // ── Third-party shields: Platform (Type 15) / identity (Type 21) → recipient ──
+
+    private val identity32 = ByteArray(32) { 4 }
+
+    private suspend fun ShieldedBalanceServiceImpl.shieldTo(
+        fromIdentity: Boolean,
+        address: String = recipientAddress,
+        amount: Dash = Dash(250),
+        expectedWallet: String = walletIdHex,
+        identityId: ByteArray = identity32
+    ): SdkWriteResult<Unit> = if (fromIdentity) {
+        shieldFromIdentityToAddress(identityId, address, amount, expectedWallet)
+    } else {
+        shieldFromCreditsToAddress(address, amount, expectedWallet)
+    }
+
+    @Test
+    fun shieldToRecipient_mapsRecipientAmountAndIdentity() = runBlocking {
+        for (fromIdentity in listOf(false, true)) {
+            val source = readySource()
+            val result = service(source).shieldTo(fromIdentity)
+
+            assertTrue(result is SdkWriteResult.Broadcast)
+            assertEquals(listOf(if (fromIdentity) "identity" else "platform"), source.shieldToCalls)
+            assertArrayEquals(recipientRaw43, source.lastRecipientRaw43)
+            assertEquals(250_000L, source.lastAmountCredits)
+            if (fromIdentity) assertArrayEquals(identity32, source.lastIdentityId)
+        }
+    }
+
+    @Test
+    fun shieldToRecipient_preflightRefusals_areNotBroadcast_withNoBroadcastAttempt() = runBlocking {
+        val mainnetAddress = encodeOrchardAddress(recipientRaw43, "dash")!!
+        for (fromIdentity in listOf(false, true)) {
+            val source = readySource()
+            val service = service(source)
+            for (bad in listOf("not-an-address", mainnetAddress)) {
+                assertTrue(service.shieldTo(fromIdentity, address = bad) is SdkWriteResult.NotBroadcast)
+            }
+            assertTrue(service.shieldTo(fromIdentity, amount = Dash.ZERO) is SdkWriteResult.NotBroadcast)
+            // The runtime is bound to another wallet than the one the user confirmed with.
+            assertTrue(service.shieldTo(fromIdentity, expectedWallet = "cd".repeat(32)) is SdkWriteResult.NotBroadcast)
+            assertEquals(0, source.broadcastCalls)
+        }
+        val source = readySource()
+        assertTrue(service(source).shieldTo(true, identityId = ByteArray(31)) is SdkWriteResult.NotBroadcast)
+        assertEquals(0, source.broadcastCalls)
+    }
+
+    @Test
+    fun shieldToRecipient_sdkOutcomes_ownRecipientAndDebitPendingAreNotBroadcast_unconfirmedIsAmbiguous() = runBlocking {
+        val cases = listOf<Pair<() -> Unit, Boolean>>(
+            // rs-platform-wallet resolve_shield_recipient, before anything is built.
+            {
+                throw DashSdkError.PlatformWallet.WalletOperation(
+                    "shielded shield failed: Shielded build error: recipient belongs to this shielded " +
+                        "account; use the self-shield entry point (no recipient) instead"
+                )
+            } to true,
+            { throw DashSdkError.PlatformWallet.ShieldedIdentityDebitPending("earlier debit unresolved") } to true,
+            { throw DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("broadcast accepted") } to false,
+            { throw DashSdkError.NetworkError("conn dropped mid-submit") } to false
+        )
+        for (fromIdentity in listOf(false, true)) {
+            for ((outcome, notBroadcast) in cases) {
+                val source = readySource().apply { onShield = outcome }
+                val result = service(source).shieldTo(fromIdentity)
+                if (notBroadcast) {
+                    assertTrue(result is SdkWriteResult.NotBroadcast)
+                } else {
+                    assertTrue(result is SdkWriteResult.Ambiguous)
+                }
+                // One attempt, never retried.
+                assertEquals(1, source.broadcastCalls)
+            }
+        }
+    }
+
+    // ── Identity (Type 21) self-shield: no recipient ──
+
+    @Test
+    fun shieldFromIdentity_selfShieldsFromTheIdentity_pinned_noRecipient() = runBlocking {
+        val source = readySource()
+        val result = service(source).shieldFromIdentity(identity32, Dash(250), walletIdHex.uppercase())
+
+        assertTrue(result is SdkWriteResult.Broadcast)
+        assertEquals(listOf("identity-self"), source.shieldToCalls)
+        assertArrayEquals(identity32, source.lastIdentityId)
+        assertArrayEquals(walletIdFromHex(walletIdHex), source.lastWalletId)
+        assertEquals(250_000L, source.lastAmountCredits)
+        // Never the to-recipient entry point: no recipient was passed anywhere.
+        assertNull(source.lastRecipientRaw43)
+    }
+
+    @Test
+    fun shieldFromIdentity_preflightRefusals_areNotBroadcast_withNoBroadcastAttempt() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        assertTrue(service.shieldFromIdentity(identity32, Dash.ZERO, walletIdHex) is SdkWriteResult.NotBroadcast)
+        assertTrue(service.shieldFromIdentity(ByteArray(31), Dash(250), walletIdHex) is SdkWriteResult.NotBroadcast)
+        // The runtime is bound to another wallet than the one the user confirmed with.
+        assertTrue(service.shieldFromIdentity(identity32, Dash(250), "cd".repeat(32)) is SdkWriteResult.NotBroadcast)
+        assertTrue(
+            service(FakeSource(hasSupport = true, boundWalletId = { null }))
+                .shieldFromIdentity(identity32, Dash(250), walletIdHex) is SdkWriteResult.NotBroadcast
+        )
+        assertTrue(
+            service(source, enabled = false).shieldFromIdentity(identity32, Dash(250), walletIdHex)
+                is SdkWriteResult.NotBroadcast
+        )
+        assertEquals(0, source.broadcastCalls)
+    }
+
+    @Test
+    fun shieldFromIdentity_sdkOutcomes_debitPendingIsNotBroadcast_unconfirmedIsAmbiguous() = runBlocking {
+        val cases = listOf<Pair<() -> Unit, Boolean>>(
+            { throw DashSdkError.PlatformWallet.ShieldedIdentityDebitPending("earlier debit unresolved") } to true,
+            { throw DashSdkError.PlatformWallet.ShieldedBroadcastFailed("relay rejected") } to true,
+            { throw DashSdkError.InvalidParameter("bad amount") } to true,
+            { throw DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("broadcast accepted") } to false,
+            { throw DashSdkError.NetworkError("conn dropped mid-submit") } to false,
+            { throw RuntimeException("JNI blew up") } to false
+        )
+        for ((outcome, notBroadcast) in cases) {
+            val source = readySource().apply { onShield = outcome }
+            val result = service(source).shieldFromIdentity(identity32, Dash(250), walletIdHex)
+            if (notBroadcast) {
+                assertTrue(result is SdkWriteResult.NotBroadcast)
+            } else {
+                assertTrue(result is SdkWriteResult.Ambiguous)
+            }
+            // One attempt, never retried.
+            assertEquals(1, source.broadcastCalls)
+        }
+        // The debit-pending refusal keeps the reason the send screens map to "still confirming".
+        val pending = readySource().apply {
+            onShield = { throw DashSdkError.PlatformWallet.ShieldedIdentityDebitPending("earlier debit unresolved") }
+        }
+        val result = service(pending).shieldFromIdentity(identity32, Dash(250), walletIdHex)
+        assertEquals(REASON_SHIELDED_IDENTITY_DEBIT_PENDING, (result as SdkWriteResult.NotBroadcast).reason)
     }
 
     // ── Pure mapping: sync status ─────────────────────────────────────────
@@ -1784,16 +3265,16 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
-    fun shieldedBalanceMaybeStale_startsFalse_andIsSetByASuccessfulSpend() = runBlocking {
+    fun spendReconciling_startsFalse_andIsSetByASuccessfulSpend() = runBlocking {
         val source = readySource()
         val service = service(source)
 
-        assertFalse(service.shieldedBalanceMaybeStale.value)
+        assertFalse(service.shieldedSpendReconciling.value)
         assertTrue(service.transferShielded(recipientAddress, Dash.COIN, null) is SdkWriteResult.Broadcast)
         // A successful local spend marks the last-known balance stale so the
         // card shows "Syncing…" rather than the now-stale amount until the
         // next completed pass (the poller, which runs only with a sweep scope).
-        assertTrue(service.shieldedBalanceMaybeStale.value)
+        assertTrue(service.shieldedSpendReconciling.value)
     }
 
     @Test
@@ -1843,7 +3324,7 @@ class ShieldedBalanceServiceTest {
                 sweepScope = sweepScope,
                 fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
             )
-            assertFalse(service.shieldedBalanceMaybeStale.value)
+            assertFalse(service.shieldedSpendReconciling.value)
             assertTrue(service.ensureShieldedReady())
             // READY needs a successful pass after bring-up
             withTimeout(5_000) { while (source.passResults.subscriptionCount.value == 0) delay(10) }
@@ -1852,7 +3333,7 @@ class ShieldedBalanceServiceTest {
             withTimeout(10_000) {
                 while (service.shieldedSyncStatus.value != ShieldedSyncStatus.READY) delay(50)
             }
-            assertTrue("first READY after restart is still reconciling", service.shieldedBalanceMaybeStale.value)
+            assertTrue("first READY after restart is still reconciling", service.shieldedSpendReconciling.value)
             coVerify(exactly = 0) { cfg.setLastShieldedBalanceDuffsUnlessReconciling(any()) }
             coVerify(exactly = 0) { cfg.clearShieldedSpendReconcilePending() }
         } finally {
@@ -2007,7 +3488,7 @@ class ShieldedBalanceServiceTest {
                 fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
             )
             assertTrue(service.ensureShieldedReady())
-            withTimeout(5_000) { while (!service.shieldedBalanceMaybeStale.value) delay(20) }
+            withTimeout(5_000) { while (!service.shieldedSpendReconciling.value) delay(20) }
 
             // Two successful completed passes with an unchanged balance: the
             // older settlement reaches its marker clear and pauses there.
@@ -2027,7 +3508,7 @@ class ShieldedBalanceServiceTest {
             clearGate.complete(Unit)
             assertTrue(withTimeout(5_000) { spend.await() } is SdkWriteResult.Broadcast)
 
-            assertTrue("the newer spend is still reconciling", service.shieldedBalanceMaybeStale.value)
+            assertTrue("the newer spend is still reconciling", service.shieldedSpendReconciling.value)
             coVerifyOrder {
                 cfg.clearShieldedSpendReconcilePending()
                 cfg.markShieldedSpendReconcilePending(any())
@@ -2040,14 +3521,48 @@ class ShieldedBalanceServiceTest {
 
     private fun boundWalletId(): ByteArray = checkNotNull(walletIdFromHex(walletIdHex))
 
-    private fun passOk(credits: Long = 0L, walletId: ByteArray = boundWalletId()) =
-        ShieldedPassResult(walletId, ShieldedPassResult.Outcome.SUCCEEDED, credits)
+    /**
+     * Pre-review round 4: an internal readiness caller (here the pending-shield
+     * resume) that detects the wallet switch first brings up the new runtime;
+     * it must get the status poller too, or the status stays NOT_READY after
+     * successful passes until a screen asks for readiness.
+     */
+    @Test
+    fun internalReadiness_afterAWalletSwitch_startsTheStatusPoller() = runBlocking {
+        var bound = walletIdHex
+        val source = FakeSource(hasSupport = true, boundWalletId = { bound })
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = scopedService(source, config(true), sweepScope)
+            assertTrue(service.ensureShieldedReady())
+
+            bound = "cd".repeat(32)
+            service.resumePendingWalletShields()
+            assertEquals("re-bound on the new wallet", 2, source.bindCalls)
+
+            // passResults does not replay, and subscriptionCount may still
+            // count the old session's cancelled collector: re-emit the pass
+            // until the replacement collector has seen it.
+            val pass = passOk(walletId = ByteArray(32) { 0xcd.toByte() })
+            withTimeout(10_000) {
+                while (service.shieldedSyncStatus.value != ShieldedSyncStatus.READY) {
+                    source.passResults.emit(pass)
+                    delay(20)
+                }
+            }
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    private fun passOk(credits: Long = 0L, walletId: ByteArray = boundWalletId(), newlySpent: Int = 0) =
+        ShieldedPassResult(walletId, ShieldedPassResult.Outcome.SUCCEEDED, credits, newlySpent)
 
     private fun passFailed() =
-        ShieldedPassResult(boundWalletId(), ShieldedPassResult.Outcome.FAILED, 0L)
+        ShieldedPassResult(boundWalletId(), ShieldedPassResult.Outcome.FAILED, 0L, 0)
 
     private fun passSkipped(credits: Long = 0L) =
-        ShieldedPassResult(boundWalletId(), ShieldedPassResult.Outcome.SKIPPED, credits)
+        ShieldedPassResult(boundWalletId(), ShieldedPassResult.Outcome.SKIPPED, credits, 0)
 
     /**
      * A scoped service with a restored pending reconciliation (stale = true),
@@ -2065,7 +3580,7 @@ class ShieldedBalanceServiceTest {
         val service = scopedService(source, cfg, sweepScope, clock)
         assertTrue(service.ensureShieldedReady())
         withTimeout(5_000) {
-            while (!service.shieldedBalanceMaybeStale.value || source.passResults.subscriptionCount.value == 0) {
+            while (!service.shieldedSpendReconciling.value || source.passResults.subscriptionCount.value == 0) {
                 delay(10)
             }
         }
@@ -2096,7 +3611,7 @@ class ShieldedBalanceServiceTest {
         val service = scopedService(source, cfg, sweepScope)
         assertTrue(service.ensureShieldedReady())
         withTimeout(5_000) { while (source.passResults.subscriptionCount.value == 0) delay(10) }
-        assertFalse(service.shieldedBalanceMaybeStale.value)
+        assertFalse(service.shieldedSpendReconciling.value)
         return service
     }
 
@@ -2120,7 +3635,7 @@ class ShieldedBalanceServiceTest {
         source.passResults.emit(passOk(credits))
         delay(30)
         source.passResults.emit(passOk(credits))
-        withTimeout(5_000) { while (service.shieldedBalanceMaybeStale.value) delay(10) }
+        withTimeout(5_000) { while (service.shieldedSpendReconciling.value) delay(10) }
     }
 
     // Pool fixture: two notes before the spend; the spend consumes [inputNote]
@@ -2172,17 +3687,17 @@ class ShieldedBalanceServiceTest {
         try {
             val service = subscribedService(source, cfg, sweepScope)
             assertTrue(service.transferShielded(recipientAddress, Dash.COIN, null) is SdkWriteResult.Broadcast)
-            assertTrue(service.shieldedBalanceMaybeStale.value)
+            assertTrue(service.shieldedSpendReconciling.value)
 
             // Two identical pre-spend results, equal to the store, consumed only now.
             emitPasses(source, passOk(preSpendCredits), passOk(preSpendCredits))
-            assertTrue("pre-spend results must not settle", service.shieldedBalanceMaybeStale.value)
+            assertTrue("pre-spend results must not settle", service.shieldedSpendReconciling.value)
 
             // The input is spent in the store: the same stale results still
             // count it, so they can never equal the store again.
             source.markInputSpent()
             emitPasses(source, passOk(preSpendCredits), passOk(preSpendCredits))
-            assertTrue("stale results must not match the post-spend store", service.shieldedBalanceMaybeStale.value)
+            assertTrue("stale results must not match the post-spend store", service.shieldedSpendReconciling.value)
             coVerify(exactly = 0) { cfg.clearShieldedSpendReconcilePending() }
 
             // A scan stores the outputs; post-spend passes match the store.
@@ -2230,13 +3745,13 @@ class ShieldedBalanceServiceTest {
             val reservationExcluded = preSpendCredits - inputNote.value
             assertEquals("the fixture's store reads B0 − inputs", reservationExcluded, keptNote.value)
             emitPasses(source, passOk(reservationExcluded), passOk(reservationExcluded), passOk(reservationExcluded))
-            assertTrue("must not settle without the change note", service.shieldedBalanceMaybeStale.value)
+            assertTrue("must not settle without the change note", service.shieldedSpendReconciling.value)
             coVerify(exactly = 0) { cfg.clearShieldedSpendReconcilePending() }
 
             source.scanTheSpendsOutputs()
             // The same buffered value no longer equals the store.
             emitPasses(source, passOk(reservationExcluded), passOk(reservationExcluded))
-            assertTrue(service.shieldedBalanceMaybeStale.value)
+            assertTrue(service.shieldedSpendReconciling.value)
             settleWith(service, source, keptNote.value + changeNote.value)
         } finally {
             sweepScope.cancel()
@@ -2263,7 +3778,7 @@ class ShieldedBalanceServiceTest {
             val service = subscribedService(source, cfg, sweepScope)
             assertTrue(service.transferShielded(recipientAddress, Dash.COIN, null) is SdkWriteResult.Broadcast)
             emitPasses(source, passOk(keptNote.value), passOk(keptNote.value))
-            assertTrue("the send is not scanned yet", service.shieldedBalanceMaybeStale.value)
+            assertTrue("the send is not scanned yet", service.shieldedSpendReconciling.value)
 
             source.scanTheSpendsOutputs(withChange = false)
             settleWith(service, source, keptNote.value)
@@ -2297,7 +3812,7 @@ class ShieldedBalanceServiceTest {
             val service = subscribedService(source, cfg, sweepScope)
             assertTrue(service.shieldFromCredits(Dash.COIN) is SdkWriteResult.Broadcast)
             emitPasses(source, passOk(keptNote.value), passOk(keptNote.value), passOk(keptNote.value))
-            assertTrue("the new note is not stored yet", service.shieldedBalanceMaybeStale.value)
+            assertTrue("the new note is not stored yet", service.shieldedSpendReconciling.value)
 
             source.notesFlow.value = listOf(keptNote, newNote)
             settleWith(service, source, keptNote.value + newNote.value)
@@ -2325,15 +3840,15 @@ class ShieldedBalanceServiceTest {
         try {
             val service = subscribedService(source, cfg, sweepScope)
             assertTrue(service.transferShielded(recipientAddress, Dash.COIN, null) is SdkWriteResult.Ambiguous)
-            assertTrue(service.shieldedBalanceMaybeStale.value)
+            assertTrue(service.shieldedSpendReconciling.value)
 
             emitPasses(source, *Array(6) { passOk(preSpendCredits) })
-            assertTrue("an unresolved spend must keep the balance stale", service.shieldedBalanceMaybeStale.value)
+            assertTrue("an unresolved spend must keep the balance stale", service.shieldedSpendReconciling.value)
             coVerify(exactly = 0) { cfg.clearShieldedSpendReconcilePending() }
 
             source.activityFlow.value = listOf(row.copy(status = 2))
             source.passResults.emit(passOk(preSpendCredits))
-            withTimeout(5_000) { while (service.shieldedBalanceMaybeStale.value) delay(10) }
+            withTimeout(5_000) { while (service.shieldedSpendReconciling.value) delay(10) }
         } finally {
             sweepScope.cancel()
         }
@@ -2358,16 +3873,16 @@ class ShieldedBalanceServiceTest {
             val service = reconcilingService(source, cfg, sweepScope, sinceMs = start - 1_000L, clock = { now.get() })
             now.set(start + 365L * 24 * 60 * 60 * 1000)
             emitPasses(source, passOk(preSpendCredits), passOk(preSpendCredits), passOk(preSpendCredits))
-            assertTrue("an unresolved row blocks at any age", service.shieldedBalanceMaybeStale.value)
+            assertTrue("an unresolved row blocks at any age", service.shieldedSpendReconciling.value)
 
             // Unknown (an abandoned identity debit that may still execute) blocks too
             source.activityFlow.value = listOf(spendRow(status = 3, createdAtMs = start))
             emitPasses(source, passOk(preSpendCredits), passOk(preSpendCredits))
-            assertTrue("an Unknown row blocks", service.shieldedBalanceMaybeStale.value)
+            assertTrue("an Unknown row blocks", service.shieldedSpendReconciling.value)
 
             source.activityFlow.value = listOf(spendRow(status = 2, createdAtMs = start))
             source.passResults.emit(passOk(preSpendCredits))
-            withTimeout(5_000) { while (service.shieldedBalanceMaybeStale.value) delay(10) }
+            withTimeout(5_000) { while (service.shieldedSpendReconciling.value) delay(10) }
         } finally {
             sweepScope.cancel()
         }
@@ -2424,11 +3939,11 @@ class ShieldedBalanceServiceTest {
         try {
             val service = reconcilingService(source, cfg, sweepScope, sinceMs = now - 600_000L)
             emitPasses(source, passOk(preSpendCredits), passOk(preSpendCredits), passOk(preSpendCredits))
-            assertTrue("the restored spend is unresolved", service.shieldedBalanceMaybeStale.value)
+            assertTrue("the restored spend is unresolved", service.shieldedSpendReconciling.value)
 
             source.activityFlow.value = listOf(olderStuck, pendingSpend.copy(status = 2))
             source.passResults.emit(passOk(preSpendCredits))
-            withTimeout(5_000) { while (service.shieldedBalanceMaybeStale.value) delay(10) }
+            withTimeout(5_000) { while (service.shieldedSpendReconciling.value) delay(10) }
         } finally {
             sweepScope.cancel()
         }
@@ -2444,17 +3959,17 @@ class ShieldedBalanceServiceTest {
             source.activityFailure = IllegalStateException("room closed")
             val service = reconcilingService(source, cfg, sweepScope)
             emitPasses(source, passOk(), passOk(), passOk())
-            assertTrue(service.shieldedBalanceMaybeStale.value)
+            assertTrue(service.shieldedSpendReconciling.value)
 
             source.activityFailure = null
             source.outgoingFailure = IllegalStateException("room closed")
             emitPasses(source, passOk(), passOk(), passOk())
-            assertTrue(service.shieldedBalanceMaybeStale.value)
+            assertTrue(service.shieldedSpendReconciling.value)
             coVerify(exactly = 0) { cfg.clearShieldedSpendReconcilePending() }
 
             source.outgoingFailure = null
             source.passResults.emit(passOk())
-            withTimeout(5_000) { while (service.shieldedBalanceMaybeStale.value) delay(10) }
+            withTimeout(5_000) { while (service.shieldedSpendReconciling.value) delay(10) }
         } finally {
             sweepScope.cancel()
         }
@@ -2491,11 +4006,11 @@ class ShieldedBalanceServiceTest {
                 }
             }
             delay(100)
-            assertTrue("marker still set: must stay stale", service.shieldedBalanceMaybeStale.value)
+            assertTrue("marker still set: must stay stale", service.shieldedSpendReconciling.value)
 
             clearFails = false
             source.passResults.emit(passOk())
-            withTimeout(5_000) { while (service.shieldedBalanceMaybeStale.value) delay(10) }
+            withTimeout(5_000) { while (service.shieldedSpendReconciling.value) delay(10) }
         } finally {
             sweepScope.cancel()
         }
@@ -2526,12 +4041,12 @@ class ShieldedBalanceServiceTest {
             // Every forced pass fails, so the driver would retry indefinitely.
             source.onSyncNowSuspend = { throw IllegalStateException("not ready") }
             withTimeout(2_000) { service.externalSpend() }
-            withTimeout(5_000) { while (source.syncNowCalls == 0) delay(10) }
+            withTimeout(5_000) { while (source.syncNowCalls.get() == 0) delay(10) }
 
             withTimeout(5_000) { service.stop() }
-            val callsAtStop = source.syncNowCalls
+            val callsAtStop = source.syncNowCalls.get()
             delay(ShieldedBalanceServiceImpl.SETTLEMENT_RETRY_BASE_MS * 4 + 200)
-            assertEquals("no forced pass after stop", callsAtStop, source.syncNowCalls)
+            assertEquals("no forced pass after stop", callsAtStop, source.syncNowCalls.get())
         } finally {
             sweepScope.cancel()
         }
@@ -2571,10 +4086,10 @@ class ShieldedBalanceServiceTest {
             withTimeout(10_000) {
                 while (service.shieldedSyncStatus.value != ShieldedSyncStatus.READY) delay(50)
             }
-            assertTrue("an unknown marker must keep the balance stale", service.shieldedBalanceMaybeStale.value)
+            assertTrue("an unknown marker must keep the balance stale", service.shieldedSpendReconciling.value)
             withTimeout(5_000) { while (source.passResults.subscriptionCount.value == 0) delay(10) }
             emitPasses(source, passOk(inputNote.value), passOk(inputNote.value))
-            assertTrue("since = 0: every unresolved row gates", service.shieldedBalanceMaybeStale.value)
+            assertTrue("since = 0: every unresolved row gates", service.shieldedSpendReconciling.value)
         } finally {
             sweepScope.cancel()
         }
@@ -2636,11 +4151,11 @@ class ShieldedBalanceServiceTest {
 
             // The second spend's since alone would ignore the first spend's row.
             emitPasses(source, passOk(), passOk(), passOk())
-            assertTrue("the first spend's row is still gated", service.shieldedBalanceMaybeStale.value)
+            assertTrue("the first spend's row is still gated", service.shieldedSpendReconciling.value)
 
             source.activityFlow.value = listOf(firstSpendRow.copy(status = 2))
             withTimeout(5_000) {
-                while (service.shieldedBalanceMaybeStale.value) {
+                while (service.shieldedSpendReconciling.value) {
                     source.passResults.emit(passOk())
                     delay(30)
                 }
@@ -2666,7 +4181,7 @@ class ShieldedBalanceServiceTest {
                 delay(30)
             }
             delay(200)
-            assertTrue(service.shieldedBalanceMaybeStale.value)
+            assertTrue(service.shieldedSpendReconciling.value)
             coVerify(exactly = 0) { cfg.clearShieldedSpendReconcilePending() }
         } finally {
             sweepScope.cancel()
@@ -2690,11 +4205,11 @@ class ShieldedBalanceServiceTest {
             source.passResults.emit(passOk(credits = 1_000_000_000_000L)) // pass A
             source.passResults.emit(passOk(credits = 600_000_000_000L)) // pass B, queued right behind
             delay(300)
-            assertTrue("A != B: not two stable passes", service.shieldedBalanceMaybeStale.value)
+            assertTrue("A != B: not two stable passes", service.shieldedSpendReconciling.value)
             coVerify(exactly = 0) { cfg.clearShieldedSpendReconcilePending() }
 
             source.passResults.emit(passOk(credits = 600_000_000_000L)) // B again: now stable
-            withTimeout(5_000) { while (service.shieldedBalanceMaybeStale.value) delay(10) }
+            withTimeout(5_000) { while (service.shieldedSpendReconciling.value) delay(10) }
         } finally {
             sweepScope.cancel()
         }
@@ -2713,7 +4228,7 @@ class ShieldedBalanceServiceTest {
             source.passResults.emit(passSkipped())
             delay(30)
             source.passResults.emit(passOk())
-            withTimeout(5_000) { while (service.shieldedBalanceMaybeStale.value) delay(10) }
+            withTimeout(5_000) { while (service.shieldedSpendReconciling.value) delay(10) }
         } finally {
             sweepScope.cancel()
         }
@@ -2736,11 +4251,11 @@ class ShieldedBalanceServiceTest {
             delay(30)
             source.passResults.emit(passOk(credits = 500_000_000_003L))
             delay(300)
-            assertTrue("store not caught up", service.shieldedBalanceMaybeStale.value)
+            assertTrue("store not caught up", service.shieldedSpendReconciling.value)
 
             source.notesFlow.value = listOf(note(value = 500_000_000_003L))
             source.passResults.emit(passOk(credits = 500_000_000_003L))
-            withTimeout(5_000) { while (service.shieldedBalanceMaybeStale.value) delay(10) }
+            withTimeout(5_000) { while (service.shieldedSpendReconciling.value) delay(10) }
         } finally {
             sweepScope.cancel()
         }
@@ -2762,7 +4277,7 @@ class ShieldedBalanceServiceTest {
             source.passResults.emit(passOk())
             delay(30)
             source.passResults.emit(passOk())
-            withTimeout(5_000) { while (service.shieldedBalanceMaybeStale.value) delay(10) }
+            withTimeout(5_000) { while (service.shieldedSpendReconciling.value) delay(10) }
             coVerify(exactly = 1) { cfg.clearShieldedSpendReconcilePending() }
         } finally {
             sweepScope.cancel()
@@ -2783,10 +4298,10 @@ class ShieldedBalanceServiceTest {
             delay(30)
             source.passResults.emit(passOk())
             delay(200)
-            assertTrue(service.shieldedBalanceMaybeStale.value)
+            assertTrue(service.shieldedSpendReconciling.value)
 
             source.passResults.emit(passOk())
-            withTimeout(5_000) { while (service.shieldedBalanceMaybeStale.value) delay(10) }
+            withTimeout(5_000) { while (service.shieldedSpendReconciling.value) delay(10) }
         } finally {
             sweepScope.cancel()
         }
@@ -2806,7 +4321,7 @@ class ShieldedBalanceServiceTest {
                 delay(30)
             }
             delay(200)
-            assertTrue(service.shieldedBalanceMaybeStale.value)
+            assertTrue(service.shieldedSpendReconciling.value)
             coVerify(exactly = 0) { cfg.clearShieldedSpendReconcilePending() }
         } finally {
             sweepScope.cancel()
@@ -2837,7 +4352,7 @@ class ShieldedBalanceServiceTest {
             assertTrue(service.ensureShieldedReady())
             // returns although syncShieldedNow is blocked
             withTimeout(2_000) { service.externalSpend() }
-            assertTrue(service.shieldedBalanceMaybeStale.value)
+            assertTrue(service.shieldedSpendReconciling.value)
             // the since is the caller's start time less the skew allowance
             coVerify(exactly = 1) {
                 cfg.markShieldedSpendReconcilePending(
@@ -2869,7 +4384,7 @@ class ShieldedBalanceServiceTest {
         )
         assertTrue(service.transferShielded(recipientAddress, Dash.COIN, null) is SdkWriteResult.NotBroadcast)
         assertEquals(0, source.broadcastCalls)
-        assertFalse(service.shieldedBalanceMaybeStale.value)
+        assertFalse(service.shieldedSpendReconciling.value)
         assertNull(service.beginExternalShieldedSpend())
     }
 
@@ -2888,25 +4403,25 @@ class ShieldedBalanceServiceTest {
             val service = subscribedService(source, cfg, sweepScope)
             val start = service.beginExternalShieldedSpend()!!
             emitPasses(source, *Array(4) { passOk(preSpendCredits) })
-            assertTrue("in flight: no row yet, still stale", service.shieldedBalanceMaybeStale.value)
+            assertTrue("in flight: no row yet, still stale", service.shieldedSpendReconciling.value)
             coVerify(exactly = 0) { cfg.clearShieldedSpendReconcilePending() }
 
             service.endExternalShieldedSpend(start)
             emitPasses(source, passOk(preSpendCredits), passOk(preSpendCredits))
-            withTimeout(5_000) { while (service.shieldedBalanceMaybeStale.value) delay(10) }
+            withTimeout(5_000) { while (service.shieldedSpendReconciling.value) delay(10) }
         } finally {
             sweepScope.cancel()
         }
     }
 
     @Test
-    fun shieldedBalanceMaybeStale_notSetByAPreflightRejectedSpend() = runBlocking {
+    fun spendReconciling_notSetByAPreflightRejectedSpend() = runBlocking {
         val source = readySource()
         val service = service(source)
         // Non-positive amount is rejected before any broadcast — nothing was
         // spent, so the cache is not stale.
         assertTrue(service.shieldFromCredits(Dash.ZERO) is SdkWriteResult.NotBroadcast)
-        assertFalse(service.shieldedBalanceMaybeStale.value)
+        assertFalse(service.shieldedSpendReconciling.value)
     }
 
     @Test
@@ -2974,10 +4489,26 @@ class ShieldedBalanceServiceTest {
     // ── Pure mapping: activity entity ─────────────────────────────────────
 
     @Test
-    fun activityEntity_failedOrUnknownDirection_isNotSurfaced() {
-        assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 2)))
+    fun activityEntity_unknownStatusOrDirection_isNotSurfaced_failedIs() {
+        // A failed entry is surfaced as such: the history shows it "Failed".
+        assertEquals(
+            ShieldedActivityStatus.FAILED,
+            toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 2))!!.status
+        )
+        assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 4)))
         assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 3, status = 1)))
         assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = -1, status = 1)))
+    }
+
+    @Test
+    fun activityEntity_carriesTheBlockHeightOnlyWhenRecorded() {
+        val base = activity(entryId = 1, direction = 1, status = 1)
+        assertNull(toShieldedActivityEntry(base)!!.blockHeight)
+        assertEquals(
+            77L,
+            toShieldedActivityEntry(base.copy(blockHeight = 77L, hasBlockHeight = true))!!.blockHeight
+        )
+        assertNull(toShieldedActivityEntry(base.copy(blockHeight = 77L, hasBlockHeight = false))!!.blockHeight)
     }
 
     @Test
@@ -2995,6 +4526,46 @@ class ShieldedBalanceServiceTest {
         assertEquals(1_234L, entry.timestampMs)
         assertEquals("note", entry.memo)
         assertFalse(entry.pending)
+    }
+
+    @Test
+    fun activityEntity_carriesKindAccountCreditsFeeAndStatus() {
+        val entry = toShieldedActivityEntry(
+            activity(
+                entryId = 2, direction = 1, status = 3, amount = 2_796_148_800L,
+                kindTag = 6, fee = 203_851_200L, hasFee = true, accountIndex = 4
+            )
+        )!!
+        assertEquals(6, entry.kindTag)
+        assertEquals(4, entry.accountIndex)
+        assertEquals(2_796_148_800L, entry.amountCredits)
+        assertEquals(203_851_200L, entry.feeCredits)
+        assertEquals(ShieldedActivityStatus.UNKNOWN, entry.status)
+        assertFalse(entry.pending)
+        assertEquals(
+            ShieldedActivityStatus.PENDING,
+            toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 0))!!.status
+        )
+        assertEquals(
+            ShieldedActivityStatus.CONFIRMED,
+            toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 1))!!.status
+        )
+        // An unknown future status tag is not surfaced (it might be a failure).
+        assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 0, status = 4)))
+    }
+
+    @Test
+    fun activityEntity_feeIsNullWhenNotRecordedOrInvalid_neverZero() {
+        assertNull(toShieldedActivityEntry(activity(entryId = 1, direction = 1, status = 1, fee = 5L))!!.feeCredits)
+        assertNull(
+            toShieldedActivityEntry(activity(entryId = 1, direction = 1, status = 1, fee = -1L, hasFee = true))!!
+                .feeCredits
+        )
+        assertEquals(
+            0L,
+            toShieldedActivityEntry(activity(entryId = 1, direction = 1, status = 1, fee = 0L, hasFee = true))!!
+                .feeCredits
+        )
     }
 
     // ── Pure mapping: Orchard address codec ───────────────────────────────
@@ -3020,6 +4591,26 @@ class ShieldedBalanceServiceTest {
     }
 
     // ── shieldFromWallet: the L1 funding gate ─────────────────────────────
+
+    /**
+     * Once the wallet's first scan is over ([ShadowSyncProgress.firstSyncDone]) an ordinary
+     * catch-up does not close the gate; an engine that is not running, has no peers or reports
+     * an error still does.
+     */
+    @Test
+    fun fundingGate_afterTheFirstScan_aCatchUpDoesNotClose() {
+        val behind = caughtUpProgress().let {
+            it.copy(filterHeight = it.filterHeight - 208, walletSyncedHeight = it.walletSyncedHeight - 208)
+        }
+        assertFalse("strict during the first scan", evaluateWalletFundingGate(behind).allowed)
+
+        val later = behind.copy(firstSyncDone = true)
+        assertTrue("open during a catch-up after it", evaluateWalletFundingGate(later).allowed)
+
+        assertFalse(evaluateWalletFundingGate(later.copy(phase = ShadowSyncPhase.IDLE)).allowed)
+        assertFalse(evaluateWalletFundingGate(later.copy(phase = ShadowSyncPhase.CONNECTING)).allowed)
+        assertFalse(evaluateWalletFundingGate(later.copy(phase = ShadowSyncPhase.ERROR)).allowed)
+    }
 
     @Test
     fun fundingGate_pure_decisionTable() {
@@ -3150,6 +4741,30 @@ class ShieldedBalanceServiceTest {
         assertTrue(result is SdkWriteResult.NotBroadcast)
         assertEquals(0, source.fundCalls)
         assertFalse(service.isWalletShieldingAvailable())
+    }
+
+    /**
+     * Pre-review, 2026-11-19. After the wallet's first scan a catch-up lets a shield of a fixed
+     * amount through, but not the mixed-funds shield: it drains its whole account, and would
+     * take coins the catch-up finds after the user confirmed.
+     */
+    @Test
+    fun afterTheFirstScan_aCatchUp_opensTheWalletShield_butNotTheMixedFundsDrain() = runBlocking {
+        val source = readySource()
+        val catchingUp = caughtUpProgress().let {
+            it.copy(
+                filterHeight = it.filterHeight - 208,
+                walletSyncedHeight = it.walletSyncedHeight - 208,
+                firstSyncDone = true
+            )
+        }
+        val service = service(source, progress = { catchingUp })
+
+        assertTrue(service.isWalletShieldingAvailable())
+        assertFalse(service.isMixedFundsShieldingAvailable())
+        val mixed = service.shieldMixedFundsFromWallet(Dash.COIN, "m/9'/1'/4'/0'", "ab".repeat(32))
+        assertTrue("the drain is refused: $mixed", mixed is SdkWriteResult.NotBroadcast)
+        assertEquals(0, source.fundCalls)
     }
 
     @Test
@@ -3533,6 +5148,101 @@ class ShieldedBalanceServiceTest {
         )
     }
 
+    // ── shieldFromWalletToAddress (External Send, Core → Shielded) ─────────
+
+    @Test
+    fun shieldFromWalletToAddress_paysTheExternalRecipient_notTheOwnAddress() = runBlocking {
+        val source = readySource()
+        val service = service(source, progress = { caughtUpProgress() })
+
+        val result = service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, walletIdHex)
+
+        // No tracked lock to identify: still COMPLETED, without a txid.
+        assertEquals(SdkWriteResult.Broadcast(ShieldToAddressOutcome(ShieldFromWalletOutcome.COMPLETED, null)), result)
+        assertArrayEquals(recipientRaw43, source.lastFundRecipient)
+        assertEquals(Dash.COIN.duffs, source.lastFundAmountDuffs)
+    }
+
+    @Test
+    fun shieldFromWalletToAddress_completed_reportsTheNewLocksDisplayTxId_notAnEarlierLock() = runBlocking {
+        val source = readySource()
+        val service = service(source, progress = { caughtUpProgress() })
+        val earlier = PendingWalletShieldLock("aa".repeat(32) + ":0", 1, 100_000)
+        val built = PendingWalletShieldLock("bb".repeat(32) + ":1", 1, 100_000)
+        var funded = false
+        source.shieldLocks = { if (funded) listOf(earlier, built) else listOf(earlier) }
+        source.onFund = { funded = true }
+
+        val result = service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, walletIdHex)
+
+        assertEquals(
+            SdkWriteResult.Broadcast(ShieldToAddressOutcome(ShieldFromWalletOutcome.COMPLETED, "bb".repeat(32))),
+            result
+        )
+    }
+
+    @Test
+    fun shieldFromWalletToAddress_otherWallet_isNotBroadcast_beforeFunding() = runBlocking {
+        val source = readySource()
+        val service = service(source, progress = { caughtUpProgress() })
+
+        val result = service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, "cd".repeat(32))
+
+        assertTrue(result is SdkWriteResult.NotBroadcast)
+        assertEquals(0, source.fundCalls)
+    }
+
+    @Test
+    fun shieldFromWalletToAddress_lockOut_stageBMayHaveSubmitted_isAmbiguous() = runBlocking {
+        val source = readySource()
+        val service = service(source, progress = { caughtUpProgress() })
+        var funded = false
+        source.shieldLocks = {
+            if (funded) listOf(PendingWalletShieldLock("aa".repeat(32) + ":0", 1, 100_000)) else emptyList()
+        }
+        source.onFund = { funded = true; throw RuntimeException("transition timed out") }
+
+        // The self-shield calls this SHIELD_PENDING_RETRY; to an external recipient the
+        // timed-out Type 18 may have paid them, so "it comes back to you" is not known.
+        val result = service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, walletIdHex)
+
+        assertTrue(result is SdkWriteResult.Ambiguous)
+    }
+
+    @Test
+    fun shieldFromWalletToAddress_lockOut_stageBDefinitivelyRejected_isPendingRetry_resumedToOwnAddress() =
+        runBlocking {
+            val source = readySource()
+            val service = service(source, progress = { caughtUpProgress() })
+            var funded = false
+            source.shieldLocks = {
+                if (funded) listOf(PendingWalletShieldLock("aa".repeat(32) + ":0", 1, 100_000)) else emptyList()
+            }
+            source.onFund = { funded = true; throw DashSdkError.InvalidParameter("shield transition rejected") }
+
+            val result = service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, walletIdHex)
+            // A lock that did not pay the recipient carries no txid.
+            assertEquals(
+                SdkWriteResult.Broadcast(ShieldToAddressOutcome(ShieldFromWalletOutcome.SHIELD_PENDING_RETRY, null)),
+                result
+            )
+
+            // The sweep finishes the externally-addressed lock to the SENDER's own address.
+            assertEquals(1, service.resumePendingWalletShields())
+            assertArrayEquals(source.defaultAddress, source.lastResumeRecipient)
+            assertFalse(recipientRaw43.contentEquals(source.lastResumeRecipient))
+        }
+
+    @Test
+    fun shieldFromWalletToAddress_malformedAddress_isNotBroadcast() = runBlocking {
+        val source = readySource()
+        val service = service(source, progress = { caughtUpProgress() })
+
+        val result = service.shieldFromWalletToAddress("tdash1notanaddress", Dash.COIN, walletIdHex)
+        assertTrue(result is SdkWriteResult.NotBroadcast)
+        assertEquals(0, source.fundCalls)
+    }
+
     @Test
     fun shieldFromWallet_definitiveRejection_noNewLock_isNotBroadcast() = runBlocking {
         val source = readySource()
@@ -3599,6 +5309,73 @@ class ShieldedBalanceServiceTest {
         // Display hex is byte-reversed from the raw wire-order txid.
         assertArrayEquals(ByteArray(32) { (32 - it).toByte() }, txid)
         assertArrayEquals(source.defaultAddress, source.lastResumeRecipient)
+    }
+
+    /**
+     * An interrupted External Send to someone else's Shielded address: the SDK recorded that
+     * payee on the lock and refuses any other recipient on resume, so both the automatic
+     * sweep and the user retry resume to the recorded payee — never the sender's default
+     * address, which is not needed (here it cannot even be read). Nothing is announced as a
+     * completed transfer into the user's own shielded balance.
+     */
+    @Test
+    fun resumeSweep_resumesToTheRecordedThirdPartyRecipient() = runBlocking {
+        val payee = ByteArray(43) { 0x55 }
+        val source = readySource()
+        val service = service(source, progress = { caughtUpProgress() })
+        source.shieldLocks = {
+            listOf(PendingWalletShieldLock("aa".repeat(32) + ":0", 1, 100_000, shieldedRecipientRaw43 = payee))
+        }
+        val default = requireNotNull(source.defaultAddress)
+        source.defaultAddress = null // a lookup would now fail the old sweep outright
+        val announced = mutableListOf<Int>()
+        val collector = launch(Dispatchers.Unconfined) { service.walletShieldResumed.collect { announced += it } }
+
+        assertEquals(1, service.resumePendingWalletShields())
+        assertArrayEquals(payee, source.lastResumeRecipient)
+
+        source.onResume = { _, _ -> }
+        assertEquals(1, service.resumePendingWalletShieldsOnUserRequest())
+        assertEquals(2, source.resumeCalls)
+        assertArrayEquals(payee, source.lastResumeRecipient)
+        assertFalse(payee.contentEquals(default))
+        assertTrue("a payment to a payee is not an own-pool completion", announced.isEmpty())
+        collector.cancel()
+    }
+
+    /** A lock tracked before the SDK recorded recipients carries none: it resumes to the default address. */
+    @Test
+    fun resumeSweep_legacyLockWithoutRecordedRecipient_resumesToTheDefaultAddress() = runBlocking {
+        val source = readySource()
+        val service = service(source, progress = { caughtUpProgress() })
+        source.shieldLocks = {
+            listOf(PendingWalletShieldLock("aa".repeat(32) + ":0", 1, 100_000, shieldedRecipientRaw43 = null))
+        }
+        val announced = mutableListOf<Int>()
+        val collector = launch(Dispatchers.Unconfined) { service.walletShieldResumed.collect { announced += it } }
+
+        assertEquals(1, service.resumePendingWalletShields())
+        assertArrayEquals(source.defaultAddress, source.lastResumeRecipient)
+        assertEquals(listOf(1), announced)
+        collector.cancel()
+    }
+
+    /** A recorded recipient equal to the wallet's own default address is an own-pool completion. */
+    @Test
+    fun resumeSweep_recordedOwnRecipient_isAnnounced() = runBlocking {
+        val source = readySource()
+        val service = service(source, progress = { caughtUpProgress() })
+        val own = requireNotNull(source.defaultAddress).copyOf()
+        source.shieldLocks = {
+            listOf(PendingWalletShieldLock("aa".repeat(32) + ":0", 1, 100_000, shieldedRecipientRaw43 = own))
+        }
+        val announced = mutableListOf<Int>()
+        val collector = launch(Dispatchers.Unconfined) { service.walletShieldResumed.collect { announced += it } }
+
+        assertEquals(1, service.resumePendingWalletShields())
+        assertArrayEquals(own, source.lastResumeRecipient)
+        assertEquals(listOf(1), announced)
+        collector.cancel()
     }
 
     @Test
@@ -4148,17 +5925,21 @@ class ShieldedBalanceServiceTest {
         createdAtMs: Long = 0L,
         memo: ByteArray = ByteArray(0),
         spentNullifiers: ByteArray = ByteArray(0),
-        noteCmxs: ByteArray = ByteArray(0)
+        noteCmxs: ByteArray = ByteArray(0),
+        kindTag: Int = 3,
+        fee: Long = 0L,
+        hasFee: Boolean = false,
+        accountIndex: Int = 0
     ) = ShieldedActivityEntity(
         walletId = walletIdBytes,
-        accountIndex = 0,
+        accountIndex = accountIndex,
         entryId = ByteArray(32).also { it[0] = entryId.toByte() },
-        kindTag = 3,
+        kindTag = kindTag,
         direction = direction,
         status = status,
         amount = amount,
-        fee = 0L,
-        hasFee = false,
+        fee = fee,
+        hasFee = hasFee,
         blockHeight = 0L,
         hasBlockHeight = false,
         createdAtMs = createdAtMs,
@@ -4219,5 +6000,1071 @@ class ShieldedBalanceServiceTest {
         assertTrue(isPaymentStillConfirmingReason((result as SdkWriteResult.NotBroadcast).reason))
         assertFalse(checkpointed)
         assertEquals(0, source.accountFundCalls)
+    }
+
+    // ── Display hold (iOS hold rule) and freshness watchdog ─────────────
+
+    /** A scoped service with the display-hold window and the watchdog wired for tests. */
+    private fun holdingService(
+        source: FakeSource,
+        cfg: DashPayConfig,
+        sweepScope: CoroutineScope,
+        windowMs: Long = 60_000L,
+        passResultGraceMs: Long = 200L,
+        foreground: MutableStateFlow<Boolean> = MutableStateFlow(false),
+        elapsedRealtime: () -> Long = { 0L },
+        watchdogIntervalMs: Long = 60_000L,
+        stopLockTimeoutMs: Long = ShieldedBalanceServiceImpl.STOP_LOCK_TIMEOUT_MS,
+        forcedSyncDrainSliceMs: Long = ShieldedBalanceServiceImpl.FORCED_SYNC_DRAIN_SLICE_MS
+    ) = ShieldedBalanceServiceImpl(
+        source = source,
+        dashPayConfig = cfg,
+        shieldedDbPath = { dbPath },
+        displayHrp = { hrp },
+        sweepScope = sweepScope,
+        fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock(),
+        elapsedRealtime = elapsedRealtime,
+        foreground = { foreground },
+        watchdogIntervalMs = watchdogIntervalMs,
+        displayHoldWindowMs = windowMs,
+        passResultGraceMs = passResultGraceMs,
+        displayReadRetryDelayMs = { 10L },
+        stopLockTimeoutMs = stopLockTimeoutMs,
+        forcedSyncDrainSliceMs = forcedSyncDrainSliceMs
+    )
+
+    private suspend fun ShieldedBalanceServiceImpl.awaitDisplayed(expected: Dash) {
+        withTimeout(5_000) { observeDisplayedShieldedBalance().first { it == expected } }
+    }
+
+    private suspend fun ShieldedBalanceServiceImpl.readyAndShowing(source: FakeSource, credits: Long) {
+        assertTrue(ensureShieldedReady())
+        withTimeout(5_000) { while (source.passResults.subscriptionCount.value == 0) delay(10) }
+        awaitDisplayed(creditsToDash(credits))
+    }
+
+    /**
+     * The old contract blanked every display surface ("---"/"Syncing…") for the
+     * whole reconciliation. Now the store's transient post-spend zero is held:
+     * the display keeps the last balance (held = true) while the money path's
+     * raw store reads zero, and the change note releases it at once.
+     */
+    @Test
+    fun displayHold_keepsTheLastBalanceThroughATransientZero_andReleasesWhenTheStoreReadsAboveZero() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope)
+            service.readyAndShowing(source, inputNote.value)
+
+            val start = checkNotNull(service.beginExternalShieldedSpend())
+            source.notesFlow.value = emptyList() // the input is spent, the change not scanned yet
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            service.endExternalShieldedSpend(start)
+            assertEquals(creditsToDash(inputNote.value), service.observeDisplayedShieldedBalance().first())
+            assertEquals("the raw store is never held", Dash.ZERO, service.observeShieldedBalance().first())
+            assertTrue(service.shieldedSpendReconciling.value)
+
+            source.notesFlow.value = listOf(changeNote)
+            service.awaitDisplayed(creditsToDash(changeNote.value))
+            assertFalse(service.shieldedBalanceHeld.value)
+            assertTrue("still reconciling: release did not wait for settlement", service.shieldedSpendReconciling.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** Nonzero intermediate readings are published at once, as on iOS: no hold. */
+    @Test
+    fun displayHold_aNonzeroIntermediateReading_publishesImmediately() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote, keptNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope)
+            service.readyAndShowing(source, preSpendCredits)
+
+            val start = checkNotNull(service.beginExternalShieldedSpend())
+            source.notesFlow.value = listOf(keptNote)
+            service.awaitDisplayed(creditsToDash(keptNote.value))
+            assertFalse(service.shieldedBalanceHeld.value)
+            service.endExternalShieldedSpend(start)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** A zero with no local reconciliation (another device spent, or an empty pool) shows at once. */
+    @Test
+    fun displayHold_aZeroWithoutALocalSpend_isNotHeld() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope)
+            service.readyAndShowing(source, inputNote.value)
+
+            source.notesFlow.value = emptyList()
+            service.awaitDisplayed(Dash.ZERO)
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** No published balance yet (a fresh runtime that only ever read zero): nothing to hold. */
+    @Test
+    fun displayHold_withNoPreviousBalance_isNotHeld() = runBlocking {
+        val source = readySource()
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope)
+            service.readyAndShowing(source, 0L)
+
+            val start = checkNotNull(service.beginExternalShieldedSpend())
+            source.notesFlow.value = emptyList()
+            delay(200)
+            assertFalse(service.shieldedBalanceHeld.value)
+            assertEquals(Dash.ZERO, service.observeDisplayedShieldedBalance().first())
+            service.endExternalShieldedSpend(start)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** A spend of everything settles at zero: settlement releases the hold to the zero. */
+    @Test
+    fun displayHold_releasesWhenTheReconciliationSettles() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope)
+            service.readyAndShowing(source, inputNote.value)
+
+            val start = checkNotNull(service.beginExternalShieldedSpend())
+            source.notesFlow.value = emptyList()
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            service.endExternalShieldedSpend(start)
+
+            settleWith(service, source, 0L)
+            service.awaitDisplayed(Dash.ZERO)
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * The bounded window: a fixed deadline (not started before the spend call
+     * returned), then whatever the store reads is published, zero included,
+     * even though the reconciliation has not settled.
+     *
+     * thepastaclaw (B4): the hold forces NO passes. Before, a zero reading (and
+     * only a zero reading) added forced passes at +4/+16/+40 s, so the wallet's
+     * network traffic depended on its balance. Every pass here is the
+     * balance-independent post-spend driver's: two settlement kicks plus the
+     * immediate sync, exactly as for a spend that never reads zero.
+     */
+    @Test
+    fun displayHold_windowEnd_publishesTheStoreReading_andForcesNoPassOfItsOwn() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope, windowMs = 300L)
+            service.readyAndShowing(source, inputNote.value)
+
+            val start = checkNotNull(service.beginExternalShieldedSpend())
+            source.notesFlow.value = emptyList()
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            // The window waits for the spend call to return.
+            delay(500)
+            assertEquals("no forced pass while the spend is in flight", 0, source.syncNowCalls.get())
+            assertTrue(service.shieldedBalanceHeld.value)
+
+            service.endExternalShieldedSpend(start)
+            service.awaitDisplayed(Dash.ZERO)
+            assertFalse(service.shieldedBalanceHeld.value)
+            assertTrue("the reconciliation itself is still pending", service.shieldedSpendReconciling.value)
+            delay(300)
+            assertEquals(
+                "only the balance-independent passes: 2 settlement kicks + the immediate sync",
+                ShieldedBalanceServiceImpl.SETTLEMENT_EVIDENCE_PASSES + 1,
+                source.syncNowCalls.get()
+            )
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** stop() (and a wipe through it) ends the hold: nothing held survives the runtime, no window kick follows. */
+    @Test
+    fun displayHold_stop_clearsTheHold_andCancelsTheWindow() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope, windowMs = 300L)
+            service.readyAndShowing(source, inputNote.value)
+            source.onSyncNowSuspend = { throw IllegalStateException("not now") }
+
+            val start = checkNotNull(service.beginExternalShieldedSpend())
+            source.notesFlow.value = emptyList()
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            service.endExternalShieldedSpend(start)
+
+            withTimeout(5_000) { service.stop() }
+            assertFalse(service.shieldedBalanceHeld.value)
+            val callsAtStop = source.syncNowCalls.get()
+            delay(600)
+            assertEquals("no window kick after stop", callsAtStop, source.syncNowCalls.get())
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    // ── Display hold on pass-result evidence (no local spend) ───────────
+
+    /**
+     * thepastaclaw: a same-seed spend from elsewhere, scanned in parts (its nullifier
+     * before its change note), read zero with no local reconciliation and the zero was
+     * published. A successful pass reporting newly spent notes now holds the last
+     * balance — Room first, then the result (the usual arrival order) — until the
+     * change note arrives. Display only: the raw store and the reconciliation flag
+     * (the send / Max paths and the Home header) are untouched.
+     */
+    @Test
+    fun displayHold_aRemoteSpend_zeroBeforeItsPassResult_holdsUntilTheChangeNote() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope)
+            service.readyAndShowing(source, inputNote.value)
+
+            source.notesFlow.value = emptyList() // the nullifier landed, the change note did not
+            source.passResults.emit(passOk(0L, newlySpent = 1))
+            delay(600) // well past the pass-result grace
+            assertEquals(creditsToDash(inputNote.value), service.observeDisplayedShieldedBalance().first())
+            assertTrue(service.shieldedBalanceHeld.value)
+            assertEquals("the raw store is never held", Dash.ZERO, service.observeShieldedBalance().first())
+            assertFalse("no reconciliation is started", service.shieldedSpendReconciling.value)
+
+            source.notesFlow.value = listOf(changeNote)
+            service.awaitDisplayed(creditsToDash(changeNote.value))
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** The other arrival order: the result first, then Room's zero; never a published zero. */
+    @Test
+    fun displayHold_aRemoteSpend_passResultBeforeTheZero_holdsWithoutPublishingTheZero() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope, passResultGraceMs = 1_000L)
+            service.readyAndShowing(source, inputNote.value)
+            val shown = java.util.Collections.synchronizedList(mutableListOf<Dash?>())
+            val recorder = sweepScope.launch { service.observeDisplayedShieldedBalance().collect { shown += it } }
+
+            source.passResults.emit(passOk(0L, newlySpent = 1))
+            delay(100) // offered, judged with the still-funded reading
+            source.notesFlow.value = emptyList()
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            delay(1_500) // past the grace: the hold is the window's, not the grace's
+            assertEquals(creditsToDash(inputNote.value), service.observeDisplayedShieldedBalance().first())
+            assertTrue(service.shieldedBalanceHeld.value)
+            recorder.cancel()
+            assertFalse("the zero was never published", shown.contains(Dash.ZERO))
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * Pre-review: an earlier pass's result (it read a balance above zero) is still offered
+     * when the next pass's zero lands before that pass's own result. It must not judge the
+     * zero: the zero waits (nothing published) and the matching result decides — a spend
+     * holds; a pass that spent nothing publishes the zero.
+     */
+    @Test
+    fun displayHold_aPrecedingFundedPassResult_doesNotDecideTheNextPassesZero() = runBlocking {
+        for (spent in listOf(true, false)) {
+            val source = readySource()
+            source.notesFlow.value = listOf(inputNote)
+            val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+            try {
+                val service = holdingService(source, config(true), sweepScope, passResultGraceMs = 1_500L)
+                service.readyAndShowing(source, inputNote.value)
+                val shown = java.util.Collections.synchronizedList(mutableListOf<Dash?>())
+                val recorder = sweepScope.launch { service.observeDisplayedShieldedBalance().collect { shown += it } }
+
+                source.passResults.emit(passOk(inputNote.value)) // pass A, funded, stays offered
+                delay(100)
+                source.notesFlow.value = emptyList() // pass B's zero, before B's result
+                withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+                delay(200)
+                assertFalse("A's result did not publish B's zero", shown.contains(Dash.ZERO))
+
+                if (spent) {
+                    source.passResults.emit(passOk(0L, newlySpent = 1))
+                    delay(2_000) // past the grace: the window's hold
+                    assertTrue(service.shieldedBalanceHeld.value)
+                    assertEquals(creditsToDash(inputNote.value), service.observeDisplayedShieldedBalance().first())
+                    assertFalse(shown.contains(Dash.ZERO))
+                } else {
+                    source.passResults.emit(passOk(0L, newlySpent = 0))
+                    // Decided by B's result, well before the grace would have ended.
+                    withTimeout(800) { service.awaitDisplayed(Dash.ZERO) }
+                    assertFalse(service.shieldedBalanceHeld.value)
+                }
+                recorder.cancel()
+            } finally {
+                sweepScope.cancel()
+            }
+        }
+    }
+
+    /**
+     * Pre-review: two results queued back to back (the pass that spent, then one that spent
+     * nothing more, both reading zero) conflate in the display's StateFlow. The spend
+     * evidence is carried forward, so the zero is still held rather than published.
+     */
+    @Test
+    fun displayHold_aSpendResultConflatedWithALaterZeroResult_stillHolds() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope)
+            service.readyAndShowing(source, inputNote.value)
+            val shown = java.util.Collections.synchronizedList(mutableListOf<Dash?>())
+            val recorder = sweepScope.launch { service.observeDisplayedShieldedBalance().collect { shown += it } }
+
+            source.passResults.emit(passOk(0L, newlySpent = 1))
+            source.passResults.emit(passOk(0L, newlySpent = 0))
+            delay(100) // both results reach the display before Room's zero: only the later is kept
+            source.notesFlow.value = emptyList()
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            delay(600) // past the grace: the window's hold
+            assertTrue(service.shieldedBalanceHeld.value)
+            assertEquals(creditsToDash(inputNote.value), service.observeDisplayedShieldedBalance().first())
+            recorder.cancel()
+            assertFalse("the zero was never published", shown.contains(Dash.ZERO))
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** A genuine spend of everything from elsewhere still ends at zero when the window ends. */
+    @Test
+    fun displayHold_aRemoteSpendOfEverything_endsAtZeroWhenTheWindowEnds() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope, windowMs = 400L)
+            service.readyAndShowing(source, inputNote.value)
+
+            source.notesFlow.value = emptyList()
+            source.passResults.emit(passOk(0L, newlySpent = 1))
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            delay(250) // past the grace, inside the window
+            assertTrue(service.shieldedBalanceHeld.value)
+            service.awaitDisplayed(Dash.ZERO)
+            assertFalse(service.shieldedBalanceHeld.value)
+            assertEquals("the hold forces no pass", 0, source.syncNowCalls.get())
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * Evidence is offered only for the grace and explains one zero: an expired result,
+     * or one already matched to an earlier zero, can't hold a later genuine zero (the
+     * 60 s window would otherwise keep the old balance on screen).
+     */
+    @Test
+    fun displayHold_staleOrMatchedEvidence_doesNotHoldALaterZero() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope, passResultGraceMs = 1_500L)
+            service.readyAndShowing(source, inputNote.value)
+
+            // Expired: judged only with a funded reading, then the grace ran out.
+            source.passResults.emit(passOk(0L, newlySpent = 1))
+            delay(1_800)
+            source.notesFlow.value = emptyList()
+            withTimeout(3_000) { service.awaitDisplayed(Dash.ZERO) }
+            assertFalse(service.shieldedBalanceHeld.value)
+
+            // Matched (well inside its 1.5 s grace): one zero consumes it; the next zero within its grace is not held.
+            source.notesFlow.value = listOf(inputNote)
+            service.awaitDisplayed(creditsToDash(inputNote.value))
+            source.notesFlow.value = emptyList()
+            source.passResults.emit(passOk(0L, newlySpent = 1))
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            source.notesFlow.value = listOf(changeNote)
+            service.awaitDisplayed(creditsToDash(changeNote.value))
+            source.notesFlow.value = emptyList()
+            withTimeout(3_000) { service.awaitDisplayed(Dash.ZERO) }
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** A pass that spent nothing explains the zero as real: it is published at once. */
+    @Test
+    fun displayHold_aZeroWithAPassThatSpentNothing_publishesAtOnce() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope, passResultGraceMs = 10_000L)
+            service.readyAndShowing(source, inputNote.value)
+
+            source.notesFlow.value = emptyList()
+            source.passResults.emit(passOk(0L, newlySpent = 0))
+            withTimeout(3_000) { service.awaitDisplayed(Dash.ZERO) }
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** Another wallet's result is not evidence (nor a skipped pass): the zero shows after the grace. */
+    @Test
+    fun displayHold_anotherWalletsOrASkippedResult_isNotEvidence() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope)
+            service.readyAndShowing(source, inputNote.value)
+
+            source.notesFlow.value = emptyList()
+            source.passResults.emit(passOk(0L, walletId = ByteArray(32) { 7 }, newlySpent = 1))
+            source.passResults.emit(passSkipped(0L))
+            withTimeout(3_000) { service.awaitDisplayed(Dash.ZERO) }
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** An unreadable store fails the display flow (consumers then fail closed), never a held value. */
+    @Test
+    fun display_anUnreadableStore_failsTheFlow() = runBlocking {
+        val source = object : FakeSource(hasSupport = true, boundWalletId = { walletIdHex }) {
+            @Volatile
+            var failNotes = false
+            override fun observeUnspentNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>> =
+                notesFlow.onStart { if (failNotes) throw java.io.IOException("room closed") }
+        }
+        source.notesFlow.value = listOf(inputNote)
+        // The last-known-balance persister has no retry of its own: its failure must not
+        // leak into later tests as an uncaught exception.
+        val sweepScope = CoroutineScope(
+            Dispatchers.Default + SupervisorJob() + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+        )
+        try {
+            val service = holdingService(source, config(true), sweepScope)
+            // fails from the first subscription of the display collector
+            source.failNotes = true
+            assertTrue(service.ensureShieldedReady())
+            val failure = withTimeout(5_000) {
+                var caught: Throwable? = null
+                while (caught == null) {
+                    caught = try {
+                        service.observeDisplayedShieldedBalance().first()
+                        null
+                    } catch (e: java.io.IOException) {
+                        e
+                    }
+                    if (caught == null) delay(10)
+                }
+                caught
+            }
+            assertNotNull(failure)
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * The watchdog: in the foreground it forces a pass only once the last full
+     * scan (or, before one, the monitoring start) is 90 s old — at exactly the
+     * threshold, not before — and a SUCCEEDED pass moves the baseline.
+     */
+    @Test
+    fun watchdog_forcesAPass_onlyOnceTheLastFullScanIsNinetySecondsOld() = runBlocking {
+        val source = readySource()
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(
+                source, config(true), sweepScope,
+                foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L
+            )
+            assertTrue(service.ensureShieldedReady())
+            withTimeout(5_000) { while (source.passResults.subscriptionCount.value == 0) delay(10) }
+            delay(100)
+            assertEquals("fresh: monitoring just started", 0, source.syncNowCalls.get())
+
+            now.addAndGet(ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS - 1)
+            delay(100)
+            assertEquals("one millisecond short of the threshold", 0, source.syncNowCalls.get())
+
+            now.addAndGet(1)
+            withTimeout(5_000) { while (source.syncNowCalls.get() == 0) delay(5) }
+
+            // A successful pass of the bound wallet is the new baseline.
+            source.passResults.emit(passOk())
+            delay(100)
+            val afterScan = source.syncNowCalls.get()
+            delay(100)
+            assertEquals("a fresh scan stops the forcing", afterScan, source.syncNowCalls.get())
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /** A running pass, or an unreadable pass-in-flight flag, forces nothing. */
+    @Test
+    fun watchdog_isSuppressedWhileSyncing_andWhenTheSyncingFlagIsUnreadable() = runBlocking {
+        val source = readySource()
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(
+                source, config(true), sweepScope,
+                foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L
+            )
+            assertTrue(service.ensureShieldedReady())
+            // Mark the pass in flight before ageing the scan, for the same reason as below.
+            source.syncing = true
+            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
+            delay(150)
+            assertEquals(0, source.syncNowCalls.get())
+
+            // Make the flag unreadable before clearing it: the watchdog ticks every
+            // 10 ms on another thread, so the reverse order can expose a "readable,
+            // not syncing" window that forces a pass.
+            source.syncingFailure = IllegalStateException("manager closed")
+            source.syncing = false
+            delay(150)
+            assertEquals(0, source.syncNowCalls.get())
+
+            source.syncingFailure = null
+            withTimeout(5_000) { while (source.syncNowCalls.get() == 0) delay(5) }
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * Background: nothing runs. Back to the foreground with a scan over 30 s
+     * old: one immediate forced pass. stop(): the watchdog is gone.
+     */
+    @Test
+    fun watchdog_runsOnlyInTheForeground_forcesOnReturn_andStopsWithTheRuntime() = runBlocking {
+        val source = readySource()
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val foreground = MutableStateFlow(false)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(
+                source, config(true), sweepScope,
+                foreground = foreground, elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L
+            )
+            assertTrue(service.ensureShieldedReady())
+            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
+            delay(150)
+            assertEquals("background: no forced pass, however old the scan", 0, source.syncNowCalls.get())
+
+            // Foreground at exactly the 30 s grace (below the 90 s watchdog age): the entry check forces.
+            now.set(1_000_000L + ShieldedSyncFreshnessPolicy.FOREGROUND_FRESHNESS_GRACE_MS)
+            foreground.value = true
+            withTimeout(5_000) { while (source.syncNowCalls.get() == 0) delay(5) }
+            delay(100)
+            assertEquals("only the entry check fires below 90 s", 1, source.syncNowCalls.get())
+
+            withTimeout(5_000) { service.stop() }
+            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
+            foreground.value = false
+            foreground.value = true
+            delay(150)
+            assertEquals("no forced pass after stop", 1, source.syncNowCalls.get())
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    // ── Platform-address resync after a shielded write with a Platform side ──
+
+    private fun resyncCountingService(source: FakeSource, onResync: () -> Unit) = ShieldedBalanceServiceImpl(
+        source = source,
+        dashPayConfig = config(true),
+        shieldedDbPath = { dbPath },
+        displayHrp = { hrp },
+        fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock(),
+        platformFundingStore = FundingStore(),
+        onPlatformBalanceChanged = onResync
+    )
+
+    /**
+     * Shield from / unshield to the OWN Platform address (the invite overage top-up's writes,
+     * which bypass External Send) schedules the Platform-address resync on Broadcast and
+     * Ambiguous, never on NotBroadcast. The address-taking writes do not: they are reached only
+     * through External Send, whose `send` schedules it, so a route schedules exactly once. A
+     * shielded-only write never does.
+     */
+    @Test
+    fun platformLegWrites_scheduleThePlatformResync_unlessNotBroadcast() = runBlocking {
+        var resyncs = 0
+        val source = readySource()
+        val service = resyncCountingService(source) { resyncs++ }
+
+        assertTrue(service.shieldFromCredits(Dash.COIN) is SdkWriteResult.Broadcast)
+        assertEquals("Platform → Shielded (own)", 1, resyncs)
+        assertTrue(service.unshieldToCredits(Dash.COIN) is SdkWriteResult.Broadcast)
+        assertEquals("Shielded → Platform (own)", 2, resyncs)
+        assertTrue(service.shieldFromCreditsToAddress(recipientAddress, Dash(250), walletIdHex) is SdkWriteResult.Broadcast)
+        assertTrue(service.unshieldToPlatformAddress("tdash1someplatformaddress", Dash.COIN, walletIdHex) is SdkWriteResult.Broadcast)
+        assertEquals("address-taking writes: External Send schedules, not this service", 2, resyncs)
+
+        source.onUnshield = { throw DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("unconfirmed") }
+        assertTrue(service.unshieldToCredits(Dash.COIN) is SdkWriteResult.Ambiguous)
+        assertEquals("ambiguous may have moved credits", 3, resyncs)
+
+        assertTrue(service.shieldFromCredits(Dash.ZERO) is SdkWriteResult.NotBroadcast)
+        assertEquals("not broadcast: no resync", 3, resyncs)
+
+        assertTrue(service.transferShielded(recipientAddress, Dash.COIN, null) is SdkWriteResult.Broadcast)
+        assertEquals("shielded → shielded has no Platform side", 3, resyncs)
+    }
+
+    @Test
+    fun platformLegWrites_aFailingResyncScheduler_neverChangesTheResult() = runBlocking {
+        val service = resyncCountingService(readySource()) { throw IllegalStateException("scope gone") }
+        assertTrue(service.unshieldToCredits(Dash.COIN) is SdkWriteResult.Broadcast)
+    }
+
+    /**
+     * pre-review (10e5841de): the window awaited each blocking forced pass, so a stalled
+     * `syncShieldedNow()` never ended the hold. The end is a fixed deadline and the hold
+     * forces nothing: with every forced pass stalled, the window still ends on time and
+     * publishes the store reading.
+     */
+    @Test
+    fun displayHold_aStalledForcedPass_doesNotStretchTheWindow() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, config(true), sweepScope, windowMs = 80L)
+            service.readyAndShowing(source, inputNote.value)
+            source.onSyncNowSuspend = { kotlinx.coroutines.awaitCancellation() }
+
+            val start = checkNotNull(service.beginExternalShieldedSpend())
+            source.notesFlow.value = emptyList()
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            service.endExternalShieldedSpend(start)
+
+            withTimeout(2_000) { service.observeDisplayedShieldedBalance().first { it == Dash.ZERO } }
+            assertFalse(service.shieldedBalanceHeld.value)
+            delay(100)
+            // Every forced pass parks: the settlement driver's first and the post-spend sync.
+            // The hold adds none.
+            assertEquals(2, source.syncNowCalls.get())
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    // ── thepastaclaw round: restored reconciliation, read-error recovery, stop fence ──
+
+    /**
+     * B2: after a restart mid-reconcile there is no in-process baseline. Whatever the store
+     * reads while the restored reconciliation runs — the reserved input still counted, a
+     * zero, the change — is not shown: the display is pending (null, the card's
+     * "Syncing…"). Once the reconciliation settles the reading is published. Every emission
+     * from the restore until the settlement is recorded: none may be a raw reading.
+     */
+    @Test
+    fun display_aRestoredReconciliation_isPendingUntilItSettles_thenShowsTheBalance() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(inputNote) // the store still counts the spend's input
+        val cfg = config(true)
+        coEvery { cfg.shieldedSpendReconcilePendingSinceMs() } returns 0L
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, cfg, sweepScope)
+            assertTrue(service.ensureShieldedReady())
+            withTimeout(5_000) {
+                while (!service.shieldedSpendReconciling.value || source.passResults.subscriptionCount.value == 0) {
+                    delay(10)
+                }
+            }
+            val emissions = java.util.Collections.synchronizedList(mutableListOf<Dash?>())
+            val recorder = sweepScope.launch {
+                service.observeDisplayedShieldedBalance().collect { emissions += it }
+            }
+            withTimeout(5_000) { while (emissions.isEmpty()) delay(10) }
+
+            source.notesFlow.value = emptyList()
+            delay(150)
+            source.notesFlow.value = listOf(changeNote)
+            delay(150)
+            assertFalse(service.shieldedBalanceHeld.value)
+            assertTrue("still reconciling", service.shieldedSpendReconciling.value)
+            val unsettled = synchronized(emissions) { emissions.toList() }
+            assertTrue("no raw pre-spend, zero or unsettled reading: $unsettled", unsettled.all { it == null })
+
+            settleWith(service, source, changeNote.value)
+            service.awaitDisplayed(creditsToDash(changeNote.value))
+            recorder.cancel()
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * thepastaclaw: the display collector is launched separately from the settlement
+     * collector and the status poller, so its first reading can lag a successful pass that
+     * makes the status READY while the restored reconciliation is still pending. With
+     * nothing published yet the displayed flow must stay pending — never pass the raw
+     * pre-spend reading through, which the More card would show because READY outranks
+     * the reconciling flag.
+     */
+    @Test
+    fun display_aRestoredReconciliation_readyBeforeTheHoldsFirstReading_neverShowsTheRawBalance() = runBlocking {
+        // The service's own note-store subscriptions (the display hold, the persister) park
+        // until released; the test's subscription below does not.
+        val gateServiceReads = java.util.concurrent.atomic.AtomicBoolean(true)
+        val release = CompletableDeferred<Unit>()
+        val source = object : FakeSource(hasSupport = true, boundWalletId = { walletIdHex }) {
+            override fun observeUnspentNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>> =
+                if (gateServiceReads.get()) {
+                    flow {
+                        release.await()
+                        emitAll(notesFlow)
+                    }
+                } else {
+                    notesFlow
+                }
+        }
+        source.notesFlow.value = listOf(inputNote) // the store still counts the spend's input
+        val cfg = config(true)
+        coEvery { cfg.shieldedSpendReconcilePendingSinceMs() } returns 0L
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(source, cfg, sweepScope)
+            assertTrue(service.ensureShieldedReady())
+            withTimeout(5_000) {
+                while (!service.shieldedSpendReconciling.value || source.passResults.subscriptionCount.value == 0) {
+                    delay(10)
+                }
+            }
+            // One covering pass: READY, but the reconciliation needs two stable passes.
+            source.passResults.emit(passOk(inputNote.value))
+            withTimeout(5_000) {
+                while (service.shieldedSyncStatus.value != ShieldedSyncStatus.READY) delay(10)
+            }
+            assertTrue("still reconciling", service.shieldedSpendReconciling.value)
+
+            gateServiceReads.set(false)
+            val emissions = java.util.Collections.synchronizedList(mutableListOf<Dash?>())
+            val recorder = sweepScope.launch {
+                service.observeDisplayedShieldedBalance().collect { emissions += it }
+            }
+            withTimeout(5_000) { while (emissions.isEmpty()) delay(10) }
+            delay(100)
+            release.complete(Unit) // the hold's first reading arrives: Pending
+            delay(150)
+            assertTrue("still reconciling", service.shieldedSpendReconciling.value)
+            val unsettled = synchronized(emissions) { emissions.toList() }
+            assertTrue("the raw reading never passes through: $unsettled", unsettled.all { it == null })
+
+            settleWith(service, source, inputNote.value)
+            service.awaitDisplayed(creditsToDash(inputNote.value))
+            recorder.cancel()
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * B3: a read error during a hold shows nothing (fail closed) but no longer ends the
+     * hold: on recovery before the ORIGINAL deadline a zero shows the held value again;
+     * the deadline still ends the hold at the store reading.
+     */
+    @Test
+    fun displayHold_aReadErrorDuringTheHold_recoversToTheHeldValue_andKeepsTheDeadline() = runBlocking {
+        val failing = MutableStateFlow(false)
+        val source = object : FakeSource(hasSupport = true, boundWalletId = { walletIdHex }) {
+            override fun observeUnspentNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>> =
+                combine(notesFlow, failing) { notes, fail ->
+                    if (fail) throw java.io.IOException("room closed")
+                    notes
+                }
+        }
+        source.notesFlow.value = listOf(inputNote)
+        // The last-known-balance persister has no retry of its own.
+        val sweepScope = CoroutineScope(
+            Dispatchers.Default + SupervisorJob() + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+        )
+        try {
+            val windowMs = 1_500L
+            val service = holdingService(source, config(true), sweepScope, windowMs = windowMs)
+            service.readyAndShowing(source, inputNote.value)
+            val held = creditsToDash(inputNote.value)
+
+            val start = checkNotNull(service.beginExternalShieldedSpend())
+            source.notesFlow.value = emptyList()
+            withTimeout(5_000) { while (!service.shieldedBalanceHeld.value) delay(10) }
+            service.endExternalShieldedSpend(start)
+            val windowStartedAt = System.currentTimeMillis()
+
+            failing.value = true
+            withTimeout(5_000) {
+                while (true) {
+                    val unreadable = try {
+                        service.observeDisplayedShieldedBalance().first()
+                        false
+                    } catch (e: java.io.IOException) {
+                        true
+                    }
+                    if (unreadable) break
+                    delay(10)
+                }
+            }
+            assertFalse("nothing is held while unreadable", service.shieldedBalanceHeld.value)
+
+            failing.value = false // recovers, still reading zero
+            withTimeout(5_000) {
+                while (true) {
+                    val shown = try {
+                        service.observeDisplayedShieldedBalance().first()
+                    } catch (e: java.io.IOException) {
+                        null // still unreadable: the retry has not run yet
+                    }
+                    if (shown == held) break
+                    delay(10)
+                }
+            }
+            assertTrue(service.shieldedBalanceHeld.value)
+            assertTrue(
+                "recovered before the original deadline",
+                System.currentTimeMillis() - windowStartedAt < windowMs
+            )
+
+            // The original deadline (not one restarted by the error) ends the hold.
+            withTimeout(windowMs + 2_000) { service.observeDisplayedShieldedBalance().first { it == Dash.ZERO } }
+            assertFalse(service.shieldedBalanceHeld.value)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * A model of the SDK's shielded pass slot, as `ShieldedSyncManager::sync_now` and
+     * `quiesce` behave in 5.2.0-int01: a forced call enters JNI ("dispatched"), is admitted
+     * only when the test opens [admit] (the worker picking it up), and then runs a pass under
+     * a token that only a LATER native stop cancels. A stop cancels the running pass and
+     * returns with admission open again, so a request admitted after it runs a fresh pass.
+     * JNI ignores coroutine cancellation, hence NonCancellable.
+     */
+    private class SdkPassModel(source: FakeSource, private val admitFirstAtOnce: Boolean = false) {
+        val dispatched = CompletableDeferred<Unit>()
+        val admit = CompletableDeferred<Unit>()
+        val returned = CompletableDeferred<Unit>()
+
+        @Volatile
+        private var running: CompletableDeferred<Unit>? = null
+        private val calls = java.util.concurrent.atomic.AtomicInteger()
+
+        init {
+            source.onSyncNowSuspend = {
+                if (calls.incrementAndGet() == 1) {
+                    withContext(NonCancellable) {
+                        dispatched.complete(Unit)
+                        if (!admitFirstAtOnce) admit.await()
+                        val cancel = CompletableDeferred<Unit>()
+                        running = cancel
+                        source.events += "scanStart"
+                        cancel.await()
+                        source.events += "scanEnd"
+                        running = null
+                    }
+                    returned.complete(Unit)
+                }
+            }
+            source.onStopSuspend = { running?.complete(Unit) }
+        }
+
+        val scanning: Boolean get() = running != null
+    }
+
+    /**
+     * thepastaclaw (#1724, blocking): the SDK's quiesce fences only a pass that holds its slot.
+     * A forced `syncShieldedNow()` dispatched to a runtime worker but not yet admitted when the
+     * stop runs finds admission reopened afterwards and scans the still-open manager after the
+     * stop. The stop must not return while that request is in flight, and must cancel the pass
+     * it starts: after stop() returns no forced pass is left to be admitted.
+     */
+    @Test
+    fun stop_aForcedPassDispatchedButNotAdmitted_cannotScanAfterTheStopReturns() = runBlocking {
+        val source = readySource()
+        val sdk = SdkPassModel(source)
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(
+                source, config(true), sweepScope,
+                foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L,
+                forcedSyncDrainSliceMs = 300L
+            )
+            assertTrue(service.ensureShieldedReady())
+            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
+            withTimeout(5_000) { sdk.dispatched.await() }
+
+            val stopping = async(Dispatchers.Default) { service.stop() }
+            // The first native stop runs with the request still unadmitted: it sees no pass.
+            withTimeout(5_000) { while (!source.events.contains("stop")) delay(5) }
+            assertFalse(source.events.contains("scanStart"))
+
+            // The worker admits it after that stop: a fresh pass starts on the open manager.
+            sdk.admit.complete(Unit)
+            withTimeout(5_000) { while (!source.events.contains("scanStart")) delay(5) }
+            assertFalse("the stop does not report completion with the pass running", stopping.isCompleted)
+
+            withTimeout(5_000) { stopping.await() }
+            assertTrue("the request returned before stop() did", sdk.returned.isCompleted)
+            assertFalse(sdk.scanning)
+            val events = source.events.toList()
+            val stops = events.withIndex().filter { it.value == "stop" }.map { it.index }
+            assertTrue("a second native stop cancelled the late pass", stops.size >= 2)
+            assertTrue("the late pass started after the first stop", events.indexOf("scanStart") > stops[0])
+            assertTrue("and ended only after the second", events.indexOf("scanEnd") > stops[1])
+            assertEquals("no forced pass is admitted after the teardown", 1, source.syncNowCalls.get())
+            delay(100)
+            assertEquals(1, source.syncNowCalls.get())
+        } finally {
+            sdk.admit.complete(Unit)
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * Stop first, then wait: a forced pass that already holds the slot is cancelled by the
+     * first native stop and returns at once — the stop does not wait out a whole pass first.
+     */
+    @Test
+    fun stop_aForcedPassHoldingTheSlot_isCancelledByTheFirstNativeStop() = runBlocking {
+        val source = readySource()
+        val sdk = SdkPassModel(source, admitFirstAtOnce = true)
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(
+                source, config(true), sweepScope,
+                foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L,
+                forcedSyncDrainSliceMs = 10_000L
+            )
+            assertTrue(service.ensureShieldedReady())
+            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
+            withTimeout(5_000) { while (!sdk.scanning) delay(5) }
+
+            val started = System.currentTimeMillis()
+            withTimeout(5_000) { service.stop() }
+            assertTrue("no slice was waited out", System.currentTimeMillis() - started < 5_000)
+            assertTrue(sdk.returned.isCompleted)
+            assertEquals("one native stop", 1, source.stopCalls)
+        } finally {
+            sweepScope.cancel()
+        }
+    }
+
+    /**
+     * Bounded: a forced call that never returns (parked before the SDK) cannot hold the teardown
+     * forever. The stop re-stops [ShieldedBalanceServiceImpl.FORCED_SYNC_DRAIN_ROUNDS] times,
+     * one slice apart, then returns with the loop stopped.
+     */
+    @Test
+    fun stop_aForcedCallThatNeverReturns_isBoundedByTheDrainRounds() = runBlocking {
+        val source = readySource()
+        val gate = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
+        source.onSyncNowSuspend = {
+            entered.complete(Unit)
+            withContext(NonCancellable) { gate.await() }
+        }
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(
+                source, config(true), sweepScope,
+                foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L,
+                forcedSyncDrainSliceMs = 100L
+            )
+            assertTrue(service.ensureShieldedReady())
+            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
+            withTimeout(5_000) { entered.await() }
+
+            withTimeout(5_000) { service.stop() }
+            assertEquals(1 + ShieldedBalanceServiceImpl.FORCED_SYNC_DRAIN_ROUNDS, source.stopCalls)
+            assertFalse(source.nativeLoopRunning)
+            // The loop counts as stopped: a later stop() has nothing left to stop.
+            service.stop()
+            assertEquals(1 + ShieldedBalanceServiceImpl.FORCED_SYNC_DRAIN_ROUNDS, source.stopCalls)
+        } finally {
+            gate.complete(Unit)
+            sweepScope.cancel()
+        }
+    }
+
+    /** A native stop that fails ends the rounds at once and keeps the ownership for a retry. */
+    @Test
+    fun stop_aFailedNativeStopWithAForcedCallInFlight_doesNotWaitAndIsRetried() = runBlocking {
+        val source = readySource()
+        val gate = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
+        source.onSyncNowSuspend = {
+            entered.complete(Unit)
+            withContext(NonCancellable) { gate.await() }
+        }
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = holdingService(
+                source, config(true), sweepScope,
+                foreground = MutableStateFlow(true), elapsedRealtime = { now.get() }, watchdogIntervalMs = 10L,
+                forcedSyncDrainSliceMs = 10_000L
+            )
+            assertTrue(service.ensureShieldedReady())
+            now.addAndGet(10 * ShieldedSyncFreshnessPolicy.MAXIMUM_FULL_SCAN_AGE_MS)
+            withTimeout(5_000) { entered.await() }
+
+            source.stopTimeoutsRemaining = 1
+            withTimeout(5_000) { service.stop() }
+            assertEquals(1, source.stopCalls)
+            gate.complete(Unit)
+            withTimeout(5_000) { service.stop() }
+            assertEquals("the failed stop is retried", 2, source.stopCalls)
+        } finally {
+            gate.complete(Unit)
+            sweepScope.cancel()
+        }
     }
 }

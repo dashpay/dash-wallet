@@ -39,22 +39,153 @@ enum class ShieldedActivityDirection { IN, OUT, INTERNAL }
  * @param id stable row id — the SDK's `entryId` (sha256 of the entry's
  *   visible output commitments) as lowercase hex; usable as a list key.
  * @param direction see [ShieldedActivityDirection].
- * @param amount principal amount (fees excluded), converted from Platform
- *   credits to [Dash] (floor at 1e11 credits / DASH → 1e8 duffs / DASH).
- * @param timestampMs record time, Unix milliseconds.
+ * @param timestampMs record time, Unix milliseconds; `0` = UNKNOWN. The SDK
+ *   stamps live-recorded entries with the wall clock, but every scan-derived
+ *   entry (a restore, and every third-party receive) carries `created_at_ms: 0`
+ *   — chain data has no per-note time (rs-platform-wallet `activity.rs`,
+ *   `derive_activity_from_scan_data`). Never render it as the epoch.
  * @param memo decoded UTF-8 text memo, or null when the entry carries no
  *   (readable) memo. Never logged by the service.
- * @param pending true while the entry's state transition has not been
- *   confirmed by a shielded sync pass. Failed entries are not surfaced.
  */
 data class ShieldedActivityEntry(
     val id: String,
     val direction: ShieldedActivityDirection,
-    val amount: Dash,
     val timestampMs: Long,
     val memo: String?,
+    /**
+     * The SDK's `ShieldedActivityKind::tag` (see [ShieldedActivityKindTag]).
+     * Passed through unchanged: an unknown future tag is kept so a consumer
+     * can decide to skip it rather than render it as a known kind.
+     */
+    val kindTag: Int,
+    /** ZIP-32 account index of the sub-wallet the entry belongs to (part of the row key). */
+    val accountIndex: Int,
+    /** Principal amount in Platform credits (never negative), exact (the unfloored source of [amount]). */
+    val amountCredits: Long,
+    /**
+     * The state-transition fee in Platform credits, or null when the SDK did
+     * not record one (`hasFee == false`) or recorded an invalid (negative)
+     * value. Null means UNKNOWN, never zero.
+     */
+    val feeCredits: Long?,
+    /** Settlement state, as the SDK recorded it. */
+    val status: ShieldedActivityStatus,
+    /**
+     * The SDK's raw counterparty bytes (43-byte Orchard address, 21-byte
+     * serialized Platform address, or a Core output script), empty when none.
+     * Address data: never logged (see [toString]).
+     */
+    val counterparty: ByteArray = ByteArray(0),
+    /**
+     * The identity the kind carries (created / funding / topped-up identity
+     * for kinds 6 / 8 / 9), empty otherwise. Never logged.
+     */
+    val identityId: ByteArray = ByteArray(0),
+    /**
+     * The SDK's `noteCmxs`: the concatenated 32-byte commitments of the
+     * entry's wallet-visible outputs (own notes and OVK-recovered sends).
+     * Links an entry to its `shielded_notes` rows (see [minNotePositionOf]).
+     */
+    val noteCmxs: ByteArray = ByteArray(0),
+    /** The Platform block height the SDK recorded the entry at, or null when it has none. */
+    val blockHeight: Long? = null
+) {
+    /**
+     * Principal amount (fees excluded), [amountCredits] converted from Platform
+     * credits to [Dash] (floor at 1e11 credits / DASH → 1e8 duffs / DASH).
+     */
+    val amount: Dash
+        get() = creditsToDash(amountCredits)
+
+    /**
+     * True while the entry's state transition has not been confirmed by a
+     * shielded sync pass ([ShieldedActivityStatus.PENDING]).
+     */
     val pending: Boolean
-)
+        get() = status == ShieldedActivityStatus.PENDING
+
+    /** Value-free: amounts, memo, ids and counterparties never reach a log. */
+    override fun toString(): String =
+        "ShieldedActivityEntry(kindTag=$kindTag, direction=$direction, status=$status)"
+}
+
+/**
+ * One [ShieldedBalanceService.observeShieldedActivityOrNotReady] emission: the
+ * ready wallet's mapped activity, newest first. [walletIdHex] identifies the
+ * wallet the rows belong to — never log it.
+ */
+class ShieldedActivitySnapshot(
+    val walletIdHex: String,
+    val entries: List<ShieldedActivityEntry>
+) {
+    override fun toString(): String = "ShieldedActivitySnapshot(entries=${entries.size})"
+}
+
+/**
+ * Settlement state of a surfaced [ShieldedActivityEntry]: the SDK's own status
+ * tag. [UNKNOWN] is its "cannot tell yet" state; [FAILED] a definitively failed
+ * operation (its notes were never spent — it moved nothing), shown in the
+ * history as such.
+ */
+enum class ShieldedActivityStatus { PENDING, CONFIRMED, UNKNOWN, FAILED }
+
+/**
+ * The value, in credits, of every note commitment the wallet's store knows, keyed
+ * by cmx as lowercase hex: [own] = the wallet's own notes (`shielded_notes`, spent
+ * or not), [outgoing] = the OVK-recovered notes it sent to others
+ * (`shielded_outgoing_notes`). The evidence [reconstructedPrincipalCredits]
+ * rebuilds an entry's principal from when the SDK recorded none.
+ */
+class ShieldedNoteValues(val own: Map<String, Long>, val outgoing: Map<String, Long>) {
+    /** Value-free: note values never reach a log. */
+    override fun toString(): String = "ShieldedNoteValues(own=${own.size}, outgoing=${outgoing.size})"
+
+    companion object {
+        val EMPTY = ShieldedNoteValues(emptyMap(), emptyMap())
+    }
+}
+
+/**
+ * The SDK's `ShieldedActivityKind::tag` values (`ShieldedActivityEntity.kindTag`
+ * at the pinned SDK). Kept as plain ints because the column is an int and a
+ * future SDK may add tags this app does not know.
+ */
+object ShieldedActivityKindTag {
+    /** Type 15: the wallet's Platform addresses → its own pool. */
+    const val SHIELD = 0
+
+    /** Type 18: a Core asset lock → the pool (the Core tx renders as an L1 row). */
+    const val SHIELD_FROM_ASSET_LOCK = 1
+
+    /** A note received from another wallet. */
+    const val RECEIVED = 2
+
+    /** Type 16: pool → another Orchard address. */
+    const val SENT = 3
+
+    /** Type 17: pool → a transparent Platform address. */
+    const val UNSHIELD = 4
+
+    /** Type 19: pool → Core (the Core tx renders as an L1 row). */
+    const val WITHDRAWAL = 5
+
+    /** Type 20: pool → a new identity (username registration). */
+    const val IDENTITY_CREATE = 6
+
+    /**
+     * An own spend the SDK could not classify further: live, an own-change-only
+     * spend (amount 0, fee recorded); restored, the scan deriver's residual (no
+     * fee — rs-platform-wallet `activity.rs`). At the pinned SDK it never
+     * carries a counterparty.
+     */
+    const val SHIELDED_SPEND = 7
+
+    /** Type 21: an identity → the pool. */
+    const val SHIELD_FROM_IDENTITY = 8
+
+    /** Type 22: pool → an existing identity (top-up). */
+    const val IDENTITY_TOP_UP = 9
+}
 
 /**
  * Outcome payload of [ShieldedBalanceService.shieldFromWallet] on the
@@ -81,6 +212,18 @@ enum class ShieldFromWalletOutcome {
 }
 
 /**
+ * Outcome payload of [ShieldedBalanceService.shieldFromWalletToAddress] on the
+ * [SdkWriteResult.Broadcast] arm: the staged [outcome] plus, best-effort, the txid of the L1
+ * asset lock the call built ([lockTxIdOrNull], DISPLAY-order hex, the `AssetLockEntity` key).
+ * It is only reported with [ShieldFromWalletOutcome.COMPLETED]; null when the lock could not be
+ * identified, which never changes [outcome].
+ */
+data class ShieldToAddressOutcome(
+    val outcome: ShieldFromWalletOutcome,
+    val lockTxIdOrNull: String? = null
+)
+
+/**
  * Readiness/sync state of the shielded runtime, for UI that must not show a
  * bare "0" while the pool is still catching up:
  *
@@ -96,6 +239,25 @@ enum class ShieldFromWalletOutcome {
  *   legitimately be zero for an empty pool).
  */
 enum class ShieldedSyncStatus { NOT_READY, SYNCING, READY }
+
+/**
+ * Which pool-paid shielded transition a fee estimate is for
+ * ([ShieldedBalanceService.estimateShieldedFeeCredits]); each maps to the SDK's
+ * `ShieldedProver.FeeKind` of the same name.
+ */
+enum class ShieldedFeeKind {
+    /** Type 16 shielded → shielded transfer (and Type 15/18 shield bundles). */
+    TRANSFER,
+
+    /** Type 17 shielded → Platform address. */
+    UNSHIELD,
+
+    /** Type 19 shielded → Core L1 withdrawal. */
+    WITHDRAWAL,
+
+    /** Type 22 shielded → existing identity top-up. */
+    IDENTITY_TOP_UP
+}
 
 /**
  * Phase 4 service layer (`docs/kotlin-sdk-migration-plan.md`): the wallet's
@@ -243,10 +405,103 @@ interface ShieldedBalanceService {
 
     /**
      * Live shielded activity timeline, newest first. Emits an empty list
-     * until [ensureShieldedReady] succeeds. Failed entries and entries
-     * with unrecognized directions are not surfaced.
+     * until [ensureShieldedReady] succeeds. Entries with an unrecognized
+     * status or direction are not surfaced; failed ones are, as
+     * [ShieldedActivityStatus.FAILED].
      */
     fun observeShieldedActivity(): Flow<List<ShieldedActivityEntry>>
+
+    /**
+     * Same timeline as [observeShieldedActivity], scoped to the ACTIVE (ready)
+     * wallet, but with "not ready" kept distinct from "no activity": emits
+     * `null` while no wallet is ready (flag off, before [ensureShieldedReady],
+     * after a wipe reset) and the mapped list — possibly empty, which then
+     * really means empty — once one is. Consumers that DELETE derived state on
+     * an empty list (the Home history rows) must use this, never
+     * [observeShieldedActivity]: unknown is not empty. Each snapshot names the
+     * wallet it was read from, so a consumer can tell a wallet switch apart.
+     */
+    fun observeShieldedActivityOrNotReady(): Flow<ShieldedActivitySnapshot?>
+
+
+    /**
+     * Whose [entry]'s counterparty is, checked against the SDK store of the
+     * wallet [walletIdHex] (the snapshot's wallet — never another): a Core
+     * withdrawal address in that wallet's `core_addresses` accounts, an
+     * unshield's Platform address in its `platform_addresses`, a topped-up
+     * identity in its `identities`; an own withdrawal a wallet receipt on its
+     * address pays (amount and time, one receipt per withdrawal:
+     * [withdrawalsPaidOnCore]) is [CounterpartyOwnership.OWN_PAID_ON_CORE].
+     * [CounterpartyOwnership.UNKNOWN] when the counterparty cannot be decoded
+     * or the network is unknown. Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when a store read fails — transient,
+     *   never an answer: callers keep what they show and retry.
+     */
+    suspend fun counterpartyOwnership(walletIdHex: String, entry: ShieldedActivityEntry): CounterpartyOwnership
+
+    /**
+     * [counterpartyOwnership] of every entry of one snapshot of [walletIdHex], keyed by
+     * [shieldedHistoryRowId]. The own withdrawals' Core payouts are matched once per
+     * destination address against [entries] themselves (no re-read of the activity
+     * table), so [entries] must be the whole snapshot. Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when a store read fails.
+     */
+    suspend fun counterpartyOwnerships(
+        walletIdHex: String,
+        entries: List<ShieldedActivityEntry>
+    ): Map<String, CounterpartyOwnership> {
+        val result = HashMap<String, CounterpartyOwnership>()
+        for (entry in entries) {
+            result[shieldedHistoryRowId(entry.accountIndex, entry.id)] = counterpartyOwnership(walletIdHex, entry)
+        }
+        return result
+    }
+
+    /**
+     * The note value, in credits, each of [walletIdHex]'s own Core → Shielded
+     * asset locks (`fundingTypeRaw` 5, any status) put into the pool: the lock's
+     * duffs × 1000 minus the Type 18 pool fee at the network's CURRENT protocol
+     * version (`compute_minimum_shielded_fee(2) + asset_lock_base_cost`,
+     * rs-platform-wallet `fund_from_asset_lock.rs` — the recipient receives
+     * exactly `lock_value − pool_fee`). Evidence for
+     * [ownShieldReceivedDuplicates]; a lock whose value is not above the fee is
+     * left out. Empty when the wallet has no such lock. Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when the lock read or the fee estimate
+     *   fails — transient, never "no locks".
+     */
+    suspend fun ownShieldLockNoteCredits(walletIdHex: String): List<Long> = emptyList()
+
+    /**
+     * The commitment-tree position of every note (spent or not) of
+     * [walletIdHex], keyed by its cmx as lowercase hex — the chain-order
+     * evidence for entries whose date is unknown ([minNotePositionOf]). Reads
+     * off the main thread.
+     *
+     * @throws ShieldedStoreReadException when the note read fails.
+     */
+    suspend fun notePositionsByCmx(walletIdHex: String): Map<String, Long> = emptyMap()
+
+    /**
+     * The value of every own and OVK-recovered outgoing note of [walletIdHex]
+     * ([ShieldedNoteValues]). Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when a note read fails — transient,
+     *   never "no notes".
+     */
+    suspend fun noteValuesByCmx(walletIdHex: String): ShieldedNoteValues = ShieldedNoteValues.EMPTY
+
+    /**
+     * The raw 43-byte default Orchard address (account 0) of [walletIdHex]: the evidence
+     * that a stored Sent (3) went to the wallet itself ([isOwnShieldedAddressSpend]).
+     * Address data: never log it. Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when the read fails or the address is unbound —
+     *   transient, never "not own".
+     */
+    suspend fun ownShieldedDefaultAddress(walletIdHex: String): ByteArray? = null
 
     /**
      * Live [ShieldedSyncStatus] for the shielded runtime. Starts at
@@ -272,22 +527,62 @@ interface ShieldedBalanceService {
     suspend fun lastKnownShieldedBalance(): Dash?
 
     /**
-     * True after a successful shielded spend FROM THIS APP (shield /
-     * transfer / unshield / withdraw / wallet-shield) until the runtime next
-     * reaches [ShieldedSyncStatus.READY] with the post-spend balance — the
-     * window in which the last-known/cached balance is known-STALE and a
-     * balance surface must show a "Syncing…" placeholder instead of that
-     * stale amount. Starts false; inert (stays false) while the flag is off.
+     * The shielded balance as the More card shows it: [observeShieldedBalance],
+     * except that a transient post-spend zero is held — the iOS hold rule.
+     * While a spend from this app (or an external executor's, see
+     * [beginExternalShieldedSpend]) is reconciling, a store reading of zero
+     * after a published balance above zero keeps showing that balance until
+     * the store reads above zero, the reconciliation settles, or a fixed
+     * window (about 40 s after the spend call returns; the hold forces no
+     * passes) ends — then the reading is shown, zero included. With no local
+     * spend, a zero after a balance above zero is held the same way (store
+     * reads above zero, or the window ends) when the successful pass that
+     * produced it reported newly spent notes of this wallet (a same-seed spend
+     * from elsewhere, or one scanned in parts), and shows the last balance for
+     * at most a couple of seconds while that pass's result is still on its
+     * way. Nonzero intermediate readings show at once. Emits null (PENDING: show
+     * "Syncing…") while a reconciliation runs with no in-process baseline — a
+     * reconciliation restored after a restart — until it settles. Gate it on
+     * [ShieldedSyncStatus.READY] exactly like [observeShieldedBalance]; it
+     * fails (throws) while the store is unreadable, so a consumer's retry
+     * path shows its placeholder. Never use it on a send / Max path or in a
+     * total that adds another balance (the Home header): those read
+     * [observeShieldedBalance] and treat the balance as unknown while
+     * [shieldedSpendReconciling] is set.
      */
-    val shieldedBalanceMaybeStale: StateFlow<Boolean>
+    fun observeDisplayedShieldedBalance(): Flow<Dash?>
+
+    /**
+     * True while [observeDisplayedShieldedBalance] is holding a pre-spend
+     * figure over a transient post-spend zero (see there), including a zero
+     * held on a pass result's evidence. Display state only; money paths read
+     * the raw store and gate on [shieldedSpendReconciling], never on this. In-memory and per runtime: false in a new process, after a stop,
+     * and while the flag is off.
+     */
+    val shieldedBalanceHeld: StateFlow<Boolean>
+
+    /**
+     * True from the start of a shielded spend from this app (or an external
+     * executor's, see [beginExternalShieldedSpend]) until its reconciliation
+     * settles (two stable passes with the spend reflected), and after a
+     * restart while the durable reconcile marker is pending. While set the
+     * note store can still count an ambiguous spend's reserved inputs as
+     * unspent or read an intermediate balance, so a send / Max path must
+     * treat the shielded balance as UNKNOWN (null), and so does the Home
+     * header's total (a Shielded → own-Core withdrawal can reach Core before
+     * the store reflects the debit). The More card reads
+     * [observeDisplayedShieldedBalance] instead.
+     */
+    val shieldedSpendReconciling: StateFlow<Boolean>
 
     /**
      * An EXTERNAL executor (username creation, invite creation — the
      * Type-20 family) is about to spend shielded pool notes outside this
      * service's own write paths: call BEFORE its SDK spend. Durably records
-     * the pending reconciliation (the cached balance is dropped) and marks
-     * the balance stale, so every surface shows "Syncing…" instead of the
-     * pre-spend amount — also after a process death mid-spend.
+     * the pending reconciliation (the cached balance is dropped, so nothing
+     * trusts the pre-spend amount after a process death mid-spend) and
+     * starts it in memory, which arms the display hold of
+     * [observeDisplayedShieldedBalance].
      *
      * Returns the spend's start time, to pass to [endExternalShieldedSpend];
      * or null when the record could not be written — the caller must then
@@ -333,12 +628,86 @@ interface ShieldedBalanceService {
     suspend fun shieldedReceiveAddress(): String?
 
     /**
+     * The wallet's Platform (DIP-17) receive address to show to payers: the
+     * lowest-index UNUSED address the SDK has stored — or null when the flag
+     * is off, the runtime is not ready, or the store has no unused row for the
+     * wallet (every row used, or none yet). Never a used address, so payments
+     * cannot be linked through it. Never an address a pending Core → Platform
+     * funding holds (its destination or remainder, [reservedPlatformAddressHashes]):
+     * the sweep is about to credit it; null when that record is unreadable.
+     * Self-payments never land on it ([withHeldOwnPlatformAddress]). Null is retryable:
+     * Receive shows "unavailable" and reads again on its next resume. Never throws (except cancellation).
+     */
+    suspend fun platformReceiveAddress(): String?
+
+    /**
+     * Runs the self-payment [block] with an own Platform (DIP-17) address of the SDK wallet
+     * [walletIdHex] as its destination, HELD for it ([heldSelfPaymentAddressHashes]) — the
+     * internal transfer's Identity → Platform and Core → Platform. The address is never the row
+     * [platformReceiveAddress] advertises, never a used one, never one a pending Core → Platform
+     * funding or another self-payment holds ([unadvertisedOwnRowOrNull]: another unused row),
+     * read straight from the SDK's address store. Unlike [platformReceiveAddress] it needs only
+     * the SDK started, NOT the shielded flag or runtime, and it is pinned to the given wallet.
+     *
+     * Picking and holding are one step against [platformReceiveAddress] and every other own-row
+     * pick, so while [block] runs, a sync marking the advertised row used cannot move Receive
+     * onto this destination. [block] gets null — nothing held — when [walletIdHex] is malformed,
+     * the store has no such row, the row is not P2PKH (no reservation can hold it), or the read
+     * fails (fail closed): the caller refuses, nothing submitted.
+     *
+     * The hold is never released (as the self-unshield's): the row stays held for the life of
+     * the process whatever [block] returns or throws, a refusal that submitted nothing included.
+     * While it was held, Receive may have advanced past it and shown the next row to a payer;
+     * releasing it would put it back in front of Receive, and a retry's pick would then take
+     * that next row, which a payer has seen. The cost is one skipped row per refused attempt,
+     * until restart. Only for a path that submits: a preview must not call this. Never throws
+     * itself (except cancellation); exceptions from [block] propagate. The address is never logged.
+     */
+    suspend fun <T> withHeldOwnPlatformAddress(
+        walletIdHex: String,
+        block: suspend (address: String?) -> T
+    ): T
+
+    /**
+     * Hex P2PKH hashes of own Platform addresses a self-payment of this process (a self-unshield,
+     * an internal transfer via [withHeldOwnPlatformAddress], or a Core → Platform funding's
+     * remainder via [pickAndHoldOwnPlatformRow]) picked as its destination — held
+     * for the process lifetime, whatever its outcome — in the [reservedPlatformAddressHashes]
+     * format: in memory, for this process.
+     * [platformReceiveAddress], [withHeldOwnPlatformAddress] and [pickAndHoldOwnPlatformRow]
+     * already skip them. A snapshot; never throws. Default empty for fakes.
+     */
+    fun heldSelfPaymentAddressHashes(): Set<String> = emptySet()
+
+    /**
+     * Picks an own Platform row for a self-payment whose rows are read outside this service (the
+     * Core → Platform funding's remainder) and HOLDS it ([heldSelfPaymentAddressHashes]) for the
+     * life of the process, whatever the payment's outcome — in one step under the selection lock
+     * [platformReceiveAddress] and [withHeldOwnPlatformAddress] use, so no other pick can return
+     * the same row and Receive never shows it, even after a durable funding record that also
+     * names it is cleared. [pick] reads the rows itself and gets every hash it must skip:
+     * [reservedHashes], the pending Core → Platform fundings' ([reservedPlatformAddressHashes])
+     * and the held ones; it returns the row and its hex P2PKH hash ([holdHashHex], in the
+     * [reservedPlatformAddressHashes] format), or null for none (nothing held). Throws when the
+     * funding store or [pick] throws (callers fail closed). The default (for fakes) runs [pick]
+     * over [reservedHashes] and [heldSelfPaymentAddressHashes] and holds nothing.
+     */
+    suspend fun <T : Any> pickAndHoldOwnPlatformRow(
+        reservedHashes: Set<String>,
+        holdHashHex: (T) -> String,
+        pick: suspend (reservedHashes: Set<String>) -> T?
+    ): T? = pick(reservedHashes + heldSelfPaymentAddressHashes())
+
+    /**
      * Shield [amount] from the wallet's own Platform credit balance into
      * its own shielded pool (Type 15). Self-shield only — Rust always
      * targets this wallet's default Orchard address. Blocks for the ~30s
-     * proof; the note arrives on the next shielded sync pass.
+     * proof; the note arrives on the next shielded sync pass. With [expectedWalletIdHex] (the SDK wallet the
+     * caller captured before its first suspension) the write is pinned to it: a runtime
+     * bound to another wallet is a [SdkWriteResult.NotBroadcast] before anything is
+     * submitted. Null (the default) uses whichever wallet is bound.
      */
-    suspend fun shieldFromCredits(amount: Dash): SdkWriteResult<Unit>
+    suspend fun shieldFromCredits(amount: Dash, expectedWalletIdHex: String? = null): SdkWriteResult<Unit>
 
     /**
      * Shield [amount] of the wallet's L1 (Core) balance into its own
@@ -378,9 +747,15 @@ interface ShieldedBalanceService {
      *
      * The recipient receives `amount − pool fee` (the flat shielded fee
      * plus the protocol's asset-lock base cost come out of the locked
-     * amount). Blocks for the ~30s Halo 2 proof.
+     * amount). Blocks for the ~30s Halo 2 proof. With [expectedWalletIdHex] (the SDK wallet the
+     * caller captured before its first suspension) the write is pinned to it: a runtime
+     * bound to another wallet is a [SdkWriteResult.NotBroadcast] before anything is
+     * submitted. Null (the default) uses whichever wallet is bound.
      */
-    suspend fun shieldFromWallet(amount: Dash): SdkWriteResult<ShieldFromWalletOutcome>
+    suspend fun shieldFromWallet(
+        amount: Dash,
+        expectedWalletIdHex: String? = null
+    ): SdkWriteResult<ShieldFromWalletOutcome>
 
     /**
      * [shieldFromWallet], but funded STRICTLY from the single funds account
@@ -428,6 +803,13 @@ interface ShieldedBalanceService {
     suspend fun isWalletShieldingAvailable(): Boolean
 
     /**
+     * [isWalletShieldingAvailable] for [shieldMixedFundsFromWallet]. That shield drains the
+     * whole CoinJoin account, so it needs the scan at the chain tip now, also after the
+     * wallet's first scan; see [SdkL1SendService.probeFullScanGate].
+     */
+    suspend fun isMixedFundsShieldingAvailable(): Boolean = isWalletShieldingAvailable()
+
+    /**
      * Live version of [isWalletShieldingAvailable] for open screens: emits
      * whether the L1 funding gate is currently open, re-deriving it from
      * the same [evaluateWalletFundingGate] logic on every
@@ -469,7 +851,8 @@ interface ShieldedBalanceService {
      * Emits the number of locks completed each time a
      * [resumePendingWalletShields] sweep finishes stage (b) of at least one
      * interrupted [shieldFromWallet] — the transfer the user was told would
-     * "finish automatically".
+     * "finish automatically". Counts only locks that paid this wallet's own pool:
+     * a resumed [shieldFromWalletToAddress] lock pays its recorded payee instead.
      *
      * The sweep runs in the BACKGROUND with no UI (it is kicked from
      * [ensureShieldedReady]), so without this event nothing ever tells the
@@ -492,25 +875,162 @@ interface ShieldedBalanceService {
      * (Type 17) — the target is the wallet's lowest-index unused DIP-17
      * Platform receive address from the SDK's address store; no address
      * available yet is a [SdkWriteResult.NotBroadcast]. Blocks for the
-     * ~30s proof.
+     * ~30s proof. With [expectedWalletIdHex] (the SDK wallet the
+     * caller captured before its first suspension) the write is pinned to it: a runtime
+     * bound to another wallet is a [SdkWriteResult.NotBroadcast] before anything is
+     * submitted. Null (the default) uses whichever wallet is bound.
      */
-    suspend fun unshieldToCredits(amount: Dash): SdkWriteResult<Unit>
+    suspend fun unshieldToCredits(amount: Dash, expectedWalletIdHex: String? = null): SdkWriteResult<Unit>
+
+    /**
+     * Runs [block] with an `unshield` that is [unshieldToCredits] pinned to [expectedWalletIdHex]
+     * (null: whichever wallet is bound, as [unshieldToCredits]), except that every call in the
+     * scope credits ONE own Platform destination: the first call that reaches the pick picks and
+     * holds it (never released, as [unshieldToCredits]'s), and a
+     * later call — a Max's single fee-adjusted retry of the same confirmed transfer after a
+     * [SdkWriteResult.NotBroadcast] — reuses it instead of holding another row, so a wallet with
+     * one eligible row left can still retry. A call after one that was not NotBroadcast, or once
+     * the runtime is bound to another wallet (than [expectedWalletIdHex], or than the wallet the
+     * destination was picked for), is NotBroadcast with nothing submitted. Calls are
+     * serialized. The default (for fakes) calls [unshieldToCredits] each time.
+     */
+    suspend fun <T> withSelfUnshieldDestination(
+        expectedWalletIdHex: String?,
+        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
+    ): T = block { amount -> unshieldToCredits(amount, expectedWalletIdHex) }
 
     /**
      * Withdraw [amount] from the shielded pool to the Core L1 address
      * [addressBase58] (Type 19). The network converts credits → duffs at
-     * the fixed 1000:1 rate; the L1 fee rate is pinned to 1 duff/byte
-     * (the only DPP-accepted Fibonacci rate the example app uses). Rust
+     * the fixed 1000:1 rate; the L1 fee rate is the SDK's default withdrawal
+     * rate ([WithdrawalCoreFeeRate], 144 duffs/byte on 5.2.0-int04), and
+     * DPP takes the asset unlock's Core fee out of [amount]. Rust
      * re-validates the address against the wallet's network. Blocks for
      * the ~30s proof.
      */
     suspend fun withdrawToCore(addressBase58: String, amount: Dash): SdkWriteResult<Unit>
-}
 
-/**
- * Back-off before a balance surface re-subscribes after a shielded read
- * failure ([attempt] counts from 0): 5 s, growing by 5 s per retry, capped at
- * 60 s. The surface shows "Syncing…" meanwhile (fail closed) and recovers on
- * its own once the read does.
- */
-fun shieldedReadRetryDelayMs(attempt: Long): Long = (attempt.coerceIn(0L, 11L) + 1) * 5_000L
+    // ── External sends (Advanced mode "External Send") ────────────────
+    //
+    // The same writes as above, to a destination the user typed, pinned to the
+    // SDK wallet [expectedWalletIdHex] the caller captured before its first
+    // suspension: a runtime bound to another wallet is a
+    // [SdkWriteResult.NotBroadcast] before anything is submitted.
+
+    /** [transferShielded] to an external Orchard address, no memo, pinned to [expectedWalletIdHex]. */
+    suspend fun transferShieldedExternal(
+        toAddress: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit>
+
+    /** [withdrawToCore] to an external Core address, pinned to [expectedWalletIdHex]. */
+    suspend fun withdrawToCoreExternal(
+        addressBase58: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit>
+
+    /**
+     * Unshield [amount] (Type 17) to the bech32m Platform address [toPlatformAddress]
+     * (`dash1k…`/`dash1s…`, `tdash1…` off mainnet). Rust re-validates the address and
+     * its network. Blocks for the ~30s proof.
+     */
+    suspend fun unshieldToPlatformAddress(
+        toPlatformAddress: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit>
+
+    /**
+     * Top up the existing identity [identityId] (32 bytes) with [amount] credits from
+     * the shielded pool (Type 22). The identity does not have to be one this wallet
+     * manages; the flat pool fee ([ShieldedFeeKind.IDENTITY_TOP_UP]) is spent on top of
+     * [amount]. Blocks for the ~30s proof.
+     */
+    suspend fun topUpIdentityFromShielded(
+        identityId: ByteArray,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit>
+
+    /**
+     * [shieldFromCredits] to an EXTERNAL Orchard recipient [toShieldedAddress] (Type 15,
+     * `shieldedShieldToRecipient`): [amount] credits from the wallet's own Platform payment
+     * addresses (account 0; the SDK selects the inputs, in ascending derivation order, and
+     * reserves the flat shield fee on top) become a note of the recipient. An address this
+     * wallet's own shielded account recognizes is refused by the SDK before anything is
+     * built ([SdkWriteResult.NotBroadcast]); malformed / wrong-network input is refused
+     * here. A spend that may have been submitted is [SdkWriteResult.Ambiguous] (never
+     * retried). Blocks for the ~30s proof.
+     */
+    suspend fun shieldFromCreditsToAddress(
+        toShieldedAddress: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit>
+
+    /**
+     * Shield [amount] credits from the wallet's managed identity [identityId] (32 bytes) to
+     * the EXTERNAL Orchard recipient [toShieldedAddress] (Type 21,
+     * `shieldedShieldFromIdentityToRecipient`). The identity pays [amount] plus the metered
+     * transition fee and the shielded compute fee. Same refusals as
+     * [shieldFromCreditsToAddress]; an earlier identity shield that is still unresolved is a
+     * [SdkWriteResult.NotBroadcast] (the SDK built nothing). Blocks for the ~30s proof.
+     */
+    suspend fun shieldFromIdentityToAddress(
+        identityId: ByteArray,
+        toShieldedAddress: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit>
+
+    /**
+     * Shield [amount] credits from the wallet's managed identity [identityId] (32 bytes) into
+     * the wallet's OWN shielded pool (Type 21 self-shield, `shieldedShieldFromIdentity`: Rust
+     * always targets the default Orchard address of account 0, so there is no recipient — the
+     * SDK refuses this wallet's own address on [shieldFromIdentityToAddress]). Otherwise as
+     * [shieldFromIdentityToAddress]: the identity pays [amount] plus the metered transition fee
+     * and the shielded compute fee, signed with the identity's transfer key by the SDK's
+     * Keystore signer; the ready runtime must be bound to [expectedWalletIdHex]; an earlier
+     * identity shield that is still unresolved is a [SdkWriteResult.NotBroadcast] (the SDK built
+     * nothing); a spend that may have been submitted is [SdkWriteResult.Ambiguous] (never
+     * retried). Blocks for the ~30s proof; the note arrives on the next shielded sync pass.
+     */
+    suspend fun shieldFromIdentity(
+        identityId: ByteArray,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit>
+
+    /**
+     * [shieldFromWallet] to an EXTERNAL Orchard recipient [toShieldedAddress]: one fresh
+     * L1 asset lock + Type 18 paying that address.
+     *
+     * The staged contract differs from the self-shield in one place.
+     * [ShieldFromWalletOutcome.SHIELD_PENDING_RETRY] here means the lock is out and
+     * stage (b) PROVABLY did not submit (its failure is a definitive pre-broadcast one):
+     * the resume sweep ([resumePendingWalletShields]) re-derives the shield from the
+     * tracked lock and pays the recipient the SDK recorded for it when it was built — this
+     * external recipient (a lock tracked before the SDK recorded recipients pays the
+     * sender's own default address instead). A stage (b) failure that may have submitted
+     * is [SdkWriteResult.Ambiguous]: the recipient may have been paid, and if not the same
+     * sweep completes it (the lock is single-use, so it is never paid twice).
+     *
+     * A [ShieldFromWalletOutcome.COMPLETED] result carries the new lock's display txid
+     * ([ShieldToAddressOutcome.lockTxIdOrNull]) when it could be identified.
+     */
+    suspend fun shieldFromWalletToAddress(
+        toShieldedAddress: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<ShieldToAddressOutcome>
+
+    /**
+     * The consensus-pinned flat pool fee, in credits, of a single-note (2-action)
+     * transition of [kind]; a spend selecting more notes pays more, so this is an
+     * estimate, not the exact fee. Null when the flag is off or the SDK cannot tell.
+     * Never throws (except cancellation).
+     */
+    suspend fun estimateShieldedFeeCredits(kind: ShieldedFeeKind): Long?
+}

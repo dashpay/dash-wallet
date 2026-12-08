@@ -20,12 +20,13 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
+import android.os.Looper
 import android.os.Parcel
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.view.View
 import android.view.animation.AnimationUtils
 import android.view.inputmethod.InputMethodManager
-import androidx.activity.addCallback
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.viewModels
 import androidx.appcompat.app.AlertDialog
 import androidx.core.view.isVisible
@@ -71,9 +72,11 @@ import org.dash.wallet.common.util.observe
 import org.slf4j.LoggerFactory
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
+import org.dash.wallet.common.WalletLoadAware
+import org.dash.wallet.common.LaunchWalletLoadWait
 
 @AndroidEntryPoint
-open class LockScreenActivity : SecureActivity(), LockScreenHost {
+open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAware {
 
     companion object {
         const val INTENT_EXTRA_KEEP_UNLOCKED = "LockScreenActivity.keep_unlocked"
@@ -113,22 +116,28 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost {
         get() = ::binding.isInitialized
 
     /**
-     * onCreate took its early finish: no wallet, or a degraded launch (which
-     * includes a safe-mode retry still loading). Set before that branch calls
-     * startActivity/finish, so subclass overrides of those see it too.
+     * onCreate skipped the wallet screen's setup: it took its early finish
+     * (no wallet, or a degraded launch, which includes a safe-mode retry still
+     * loading), or it is waiting in place for the launch's wallet load and
+     * will be created again ([LaunchWalletLoadWait]). Set before the early
+     * finish calls startActivity/finish, so subclass overrides of those see
+     * it too.
      *
      * THE SUBCLASS CONTRACT. Such an activity can be opened during a retry
      * (a notification, a widget or shortcut, a link) or restored into a
      * safe-mode process, and the system still calls into it after the early
-     * finish (pause, stop, destroy, user-leaving). Subclasses put their
+     * finish (pause, stop, destroy, user-leaving); a waiting screen is
+     * started, resumed, paused and stopped like any other. Subclasses put their
      * creation in [onCreateWithWallet], which is not called then, and every
      * other callback they override checks this flag before touching their own
      * UI or view models. A `by viewModels()` access creates the view model,
      * and wallet-backed view models read the wallet on creation, which during
      * a retry waits on the main thread for the whole parse.
      */
-    protected var finishedForNoWallet: Boolean = false
+    protected var skippedWalletSetup: Boolean = false
         private set
+
+    private val launchWalletLoadWait = LaunchWalletLoadWait()
 
     /**
      * Without the lock-screen UI (see [lockScreenUiReady]) nothing is
@@ -146,6 +155,36 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost {
     private fun markWalletLocked() {
         lockGeneration.incrementAndGet()
         _walletLocked.value = true
+    }
+
+    /**
+     * Back for the activity itself, at the LOWEST priority for its whole life: added once in
+     * [onCreate] without a LifecycleOwner, so every fragment, NavController and Compose
+     * `BackHandler` callback is above it, and removed in [onDestroy].
+     *
+     * It used to be added with the activity as LifecycleOwner. Such a callback is removed at
+     * ON_STOP and re-added at ON_START, and the activity's ON_START comes after its fragments
+     * have started, so after any screen-off it was re-added above every fragment's callback and
+     * took Back from them (a Compose sheet or outcome on Advanced Payments: Back left the screen
+     * instead of closing it).
+     */
+    private val backNavigationCallback = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() = handleBackNavigation()
+    }
+
+    /**
+     * Swallows Back while the lock screen covers the content, which the fragments under it must
+     * not get. Enabled only then ([syncLockScreenBackCallback]), and kept at the TOP: it has the
+     * activity as LifecycleOwner, so each ON_START (after the fragments') re-adds it above them,
+     * and [setLockState] re-adds it when the lock screen comes up over callbacks added since.
+     * It calls [handleBackNavigation], which ignores Back while [lockScreenDisplayed].
+     */
+    private val lockScreenBackCallback = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() = handleBackNavigation()
+    }
+
+    private fun syncLockScreenBackCallback() {
+        lockScreenBackCallback.isEnabled = lockScreenDisplayed
     }
 
     private val temporaryLockCheckHandler = Handler()
@@ -187,7 +226,27 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost {
      * whose wallet is missing or unusable.
      */
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+        // The launch's wallet load is still running (a large wallet, a screen
+        // the system restored, a link or another app that started this one):
+        // this screen skipped the main-thread wait for it (WalletLoadAware)
+        // and waits in place instead, behind the splash, then is created
+        // again once the wallet has loaded (LaunchWalletLoadWait). Decided
+        // BEFORE super.onCreate, which restores saved fragments that read the
+        // wallet as they attach (AddressBookActivity's lists,
+        // NetworkMonitorActivity's block list): the waiting screen restores
+        // none, and keeps that state for the screen created again. The
+        // injected fields are not set yet here.
+        val waiting = launchWalletLoadWait.begin(walletApplicationBeforeInjection(), savedInstanceState)
+        // Null for a screen first created fresh, even when it is created again
+        // after its wait: a payment link is then still parsed from the intent.
+        val state = if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState)
+        super.onCreate(state)
+        if (waiting) {
+            skippedWalletSetup = true
+            launchWalletLoadWait.hold(this, R.drawable.splash_background)
+            return
+        }
+        launchWalletLoadWait.restoreDeliveredIntent(this)
 
         // Degraded FIRST, and the wallet only after it: during a safe-mode
         // retry isWalletLoadDegraded answers at once, while reading the wallet
@@ -214,7 +273,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost {
             // Degraded also covers a recovered wallet that is in memory but
             // not yet persisted: walletData.wallet is non-null, yet the
             // wallet must not be used.
-            finishedForNoWallet = true
+            skippedWalletSetup = true
             if (degraded) {
                 log.warn(
                     "degraded launch: {} was restored without a usable wallet — routing to onboarding",
@@ -231,17 +290,32 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost {
         binding = ActivityLockScreenRootBinding.inflate(layoutInflater)
         super.setContentView(binding.root)
         isLocked = autoLogout.shouldLogout()
-        onBackPressedDispatcher.addCallback(this) {
-            handleBackNavigation()
-        }
+        onBackPressedDispatcher.addCallback(backNavigationCallback)
+        syncLockScreenBackCallback()
+        onBackPressedDispatcher.addCallback(this, lockScreenBackCallback)
 
         initView()
         initViewModel()
 
         setupBackupSeedReminder()
 
-        onCreateWithWallet(savedInstanceState)
+        onCreateWithWallet(state)
+        // Results that came back while this screen waited (a picker after a
+        // process death), once the screen is up: the next main-thread
+        // message, after onStart has created restored fragments' views (a
+        // dialog fragment reads its views in onActivityResult).
+        Handler(Looper.getMainLooper()).post {
+            if (isFinishing || isDestroyed) return@post
+            @Suppress("DEPRECATION")
+            launchWalletLoadWait.redeliverResults { requestCode, resultCode, data ->
+                onActivityResult(requestCode, resultCode, data)
+            }
+        }
     }
+
+    /** The application before super.onCreate injects [walletApplication] (set by hand in tests). */
+    private fun walletApplicationBeforeInjection(): WalletApplication? =
+        if (::walletApplication.isInitialized) walletApplication else application as? WalletApplication
 
     /**
      * Subclasses override this instead of [onCreate]. It runs where onCreate
@@ -249,7 +323,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost {
      * up, and only with a usable wallet: when the launch is degraded (see
      * [WalletApplication.isWalletLoadDegraded]) or there is no wallet,
      * onCreate redirects or finishes and never calls it, and
-     * [finishedForNoWallet] is set for the remaining callbacks.
+     * [skippedWalletSetup] is set for the remaining callbacks.
      */
     protected open fun onCreateWithWallet(savedInstanceState: Bundle?) = Unit
 
@@ -369,6 +443,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost {
             handleLockScreenActivated()
         } else {
             binding.rootViewSwitcher.displayedChild = 1
+            syncLockScreenBackCallback()
             _walletLocked.value = false
             if (!keepUnlocked) {
                 autoLogout.maybeStartAutoLogoutTimer()
@@ -558,6 +633,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost {
             overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
         } else {
             binding.rootViewSwitcher.displayedChild = 1
+            syncLockScreenBackCallback()
             _walletLocked.value = false
             // After the content is shown again: a listener may now re-show what the lock dismissed.
             lockScreenBroadcaster.notifyUnlocked()
@@ -662,6 +738,12 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost {
 
         if (!lockScreenDisplayed) {
             binding.rootViewSwitcher.displayedChild = 0
+            syncLockScreenBackCallback()
+            // Back to the top, above any callback a screen added while the content showed. A
+            // callback with a LifecycleOwner is added at once while STARTED, at the next
+            // ON_START while stopped, and not at all once destroyed.
+            lockScreenBackCallback.remove()
+            onBackPressedDispatcher.addCallback(this, lockScreenBackCallback)
         }
     }
 
@@ -691,6 +773,9 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost {
 
     override fun onDestroy() {
         super.onDestroy()
+        // Never added after an early-finished onCreate; remove() is a no-op then. The lock
+        // screen's callback goes with the lifecycle (ON_DESTROY).
+        backNavigationCallback.remove()
         temporaryLockCheckHandler.removeCallbacks(temporaryLockCheckRunnable)
         lockScreenDeactivatedListeners.clear()
     }
@@ -742,8 +827,37 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost {
         }
     }
 
+    /**
+     * This screen handles intents delivered to it (onNewIntent), so one that
+     * arrives while it waits for the wallet load is kept for the screen
+     * created again. False for every screen that never handled them: a
+     * checkout must keep the payment that opened it, never adopt a later one.
+     */
+    protected open val handlesNewIntents: Boolean = false
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        // While waiting for the wallet load: the screen created again handles it.
+        if (handlesNewIntents) launchWalletLoadWait.onNewIntent(this, intent)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        // While waiting for the wallet load: kept for the screen created again.
+        if (launchWalletLoadWait.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        // While waiting for the wallet load: kept for the screen created again.
+        if (launchWalletLoadWait.onActivityResult(requestCode, resultCode, data)) return
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        launchWalletLoadWait.onSaveInstanceState(outState)
 
         // TransactionTooLargeException is thrown when ActivityThread sends the saved state
         // over binder after onStop(), not here — so it cannot be caught. Instead, measure

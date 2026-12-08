@@ -148,12 +148,15 @@ class PlatformSyncIntegrityPassTest {
         nonInteractiveWalletUnlock = mockk(relaxed = true),
         l1ShadowSyncService = mockk(relaxed = true),
         shieldedBalanceService = mockk(relaxed = true),
+        platformAddressSyncService = mockk(relaxed = true),
         cutoverUiDataService = mockk(relaxed = true),
         sdkBlockchainStateService = mockk(relaxed = true),
         cutoverTxSeamService = mockk(relaxed = true),
         shieldedTransferExecutor = mockk(relaxed = true),
+        externalSendExecutor = { mockk(relaxed = true) },
         contactRequestNotificationService = mockk(relaxed = true),
         dashPaySyncStatus = de.schildbach.wallet.service.DashPaySyncStatus(),
+        shieldedHistoryRowSync = dagger.Lazy { mockk<de.schildbach.wallet.service.platform.sdk.ShieldedHistoryRowSync>(relaxed = true) },
         transparentUsernameCreation = javax.inject.Provider { mockk(relaxed = true) }
     )
 
@@ -190,6 +193,20 @@ class PlatformSyncIntegrityPassTest {
         verify(exactly = 0) { platform.getContactIdentity(any<Identifier>()) }
         // Profile repair does not need the contract.
         coVerify(atLeast = 1) { sdkProfileQueries.getProfileDocumentsOrNull(listOf(Identifier.from(contactId))) }
+    }
+
+    @Test
+    fun aPass_derivesTheWalletEncryptionKeyOnce_andUpgradeIdentityReusesIt() = runBlocking {
+        // Each derivation is a full scrypt (N=65536): ~0.9 s of CPU on a phone.
+        // A 12.0.2 field log showed two per pass, the second from upgradeIdentity.
+        every { wallet.hasReceivingKeyChain(any()) } returns true
+        val key = org.bouncycastle.crypto.params.KeyParameter(ByteArray(32) { 7 })
+        every { platformRepo.getWalletEncryptionKey() } returns key
+
+        withTimeout(30_000) { service().updateContactRequests(initialSync = false) }
+
+        verify(exactly = 1) { platformRepo.getWalletEncryptionKey() }
+        coVerify(exactly = 1) { identityRepository.upgradeIdentity(refEq(key)) }
     }
 
     @Test

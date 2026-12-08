@@ -76,6 +76,14 @@ class FakeDashSpendService @Inject constructor(
         return realService.sendCoins(address, amount, emptyWallet, session)
     }
 
+    override suspend fun sendFeeReserve() = realService.sendFeeReserve()
+
+    override suspend fun maxSendable() = realService.maxSendable()
+
+    override suspend fun paysWithinMaxSendable() = realService.paysWithinMaxSendable()
+
+    override fun observeMaxSendableReadable() = realService.observeMaxSendableReadable()
+
     override suspend fun estimateNetworkFee(
         address: Address,
         amount: Coin,

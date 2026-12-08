@@ -109,6 +109,19 @@ class TransactionResultActivity : LockScreenActivity() {
             }
         }
 
+        /**
+         * For a send that reports only its txid (no dashj [Transaction] in hand), e.g. an SDK-built
+         * asset lock. [txId] is the transaction hash as [Transaction.getTxId] returns it
+         * (`Sha256Hash.wrap` of the display-order hex).
+         */
+        @JvmStatic
+        fun createIntent(context: Context, txId: Sha256Hash, userAuthorized: Boolean): Intent {
+            return Intent(context, TransactionResultActivity::class.java).apply {
+                putExtra(EXTRA_TX_ID, txId)
+                putExtra(EXTRA_USER_AUTHORIZED, userAuthorized)
+            }
+        }
+
         @JvmStatic
         fun createIntent(context: Context, action: String?, transaction: Transaction, userAuthorized: Boolean,
                          userData: UsernameSearchResult?): Intent {
@@ -363,12 +376,14 @@ class TransactionResultActivity : LockScreenActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        // Waiting for the wallet load: super saved the state this screen was created with.
+        if (skippedWalletSetup) return
         outState.putBoolean(STATE_PENDING_FINISH, pendingFinishOnSheetDismiss)
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        if (finishedForNoWallet) return // never created the view model or the binder
+        if (skippedWalletSetup) return // never created the view model or the binder
 
         // onCreateWithWallet() also returns before creating the binder when the intent has no tx id
         if (::transactionResultViewBinder.isInitialized) {

@@ -27,6 +27,7 @@ import de.schildbach.wallet.service.platform.sdk.L1VerificationStatus
 import de.schildbach.wallet.service.platform.sdk.ShadowSyncPhase
 import de.schildbach.wallet.service.platform.sdk.ShadowSyncProgress
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
+import de.schildbach.wallet.service.platform.sdk.sendableShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
@@ -132,8 +133,11 @@ internal fun mapVerificationStatus(
  * [ShieldedTransferUIState.blockedReason]; the composable only picks the
  * string. Ordered by which problem the user must wait out first:
  *
- * 1. [CHAIN_SYNCING] — the runtime is not up or the dashj L1 chain is
- *    still syncing; both directions are blocked.
+ * 1. [CHAIN_SYNCING] — the runtime is not up or the L1 chain is still
+ *    syncing. Shielded → Dash Wallet is blocked until the chain is synced;
+ *    Dash Wallet → Shielded only while its funding gate is closed too (the
+ *    wallet's first scan, or no engine), not during an ordinary catch-up
+ *    ([ShieldedTransferUIState.chainBlocksDirection]).
  * 2. [POOL_SYNCING] — the shielded pool is still catching up
  *    ([ShieldedSyncStatus] != READY); both directions are blocked (see
  *    [ShieldedTransferUIState.shieldedPoolReady]).
@@ -236,16 +240,26 @@ data class ShieldedTransferUIState(
      * gates BOTH directions via [shieldedPoolReady].
      */
     val shieldedSyncStatus: ShieldedSyncStatus = ShieldedSyncStatus.NOT_READY,
+    /**
+     * [ShieldedBalanceService.shieldedSpendReconciling], mirrored. While set the
+     * note store can still count a spend's reserved inputs, so Max FROM the shielded
+     * pool is unavailable and no amount from it can continue ([sourceBalanceSendable],
+     * the External Send rule).
+     */
+    val shieldedSpendReconciling: Boolean = false,
     val readyCheckDone: Boolean = false,
     /**
      * True while the dashj L1 chain is synced ([isChainSyncedForTransfer]:
      * the canonical [org.dash.wallet.common.data.entity.BlockchainState
      * .isSynced], OR an idle-synced wallet whose chain tip is current but
      * whose persisted sync percentage was reset by the app restart).
-     * Both transfer directions are blocked until then — conservative
-     * `false` default until the first state emission.
+     * Blocks Shielded → Dash Wallet until then; Dash Wallet → Shielded
+     * follows its funding gate instead ([chainBlocksDirection]).
+     * Conservative `false` default until the first state emission.
      */
     val chainSynced: Boolean = false,
+    /** The chain reports a sync failure (no network, engine error). See [chainBlocksDirection]. */
+    val chainSyncFailed: Boolean = false,
     /**
      * True while the "Transfers take different times" sheet is open. Auto
      * set once on the user's first visit ([DashPayConfig
@@ -369,6 +383,26 @@ data class ShieldedTransferUIState(
         get() = direction == ShieldedTransferDirection.FromShielded || walletShieldingAvailable
 
     /**
+     * Whether an unsynced chain blocks the selected direction.
+     *
+     * Dash Wallet → Shielded spends L1 funds, and whether those may be spent is the funding
+     * gate's answer ([walletShieldingAvailable], the rule every payment uses): closed during the
+     * wallet's first scan, open during an ordinary catch-up after it. Asking [chainSynced] on top
+     * refused the transfer for all of a catch-up while the service would have made it. So the
+     * chain blocks this direction only when the funding gate is closed as well, which keeps the
+     * "syncing" message for a first scan. Shielded → Dash Wallet keeps the chain requirement:
+     * `replaying` and `isSynced` are unchanged, so it still waits out a catch-up.
+     *
+     * A reported sync failure ([chainSyncFailed]) blocks both directions whatever the funding
+     * gate says: a stalled catch-up leaves the gate open (thepastaclaw on #1721).
+     */
+    val chainBlocksDirection: Boolean
+        get() = chainSyncFailed || (
+            !chainSynced &&
+                (direction == ShieldedTransferDirection.FromShielded || !walletShieldingAvailable)
+            )
+
+    /**
      * True once the shielded pool has caught up ([ShieldedSyncStatus.READY]).
      * Gates BOTH directions:
      *
@@ -395,7 +429,7 @@ data class ShieldedTransferUIState(
     val blockedReason: ShieldedBlockedReason?
         get() = when {
             !readyCheckDone -> null
-            !ready || !chainSynced -> ShieldedBlockedReason.CHAIN_SYNCING
+            !ready || chainBlocksDirection -> ShieldedBlockedReason.CHAIN_SYNCING
             !shieldedPoolReady -> ShieldedBlockedReason.POOL_SYNCING
             !directionAvailable -> ShieldedBlockedReason.FUNDING_PENDING
             else -> null
@@ -424,20 +458,37 @@ data class ShieldedTransferUIState(
 
     /**
      * The readiness half of [canContinue] — everything EXCEPT the live amount/rate
-     * validation ([insufficientFunds], [amount].isPositive, the fiat-rate gate). [onConfirm]
-     * guards with this, not [canContinue]: the amount it submits was captured BEFORE the
+     * validation ([insufficientFunds], [amount].isPositive, the fiat-rate gate) and
+     * [sourceBalanceSendable]. [onConfirm] guards with this plus [sourceBalanceSendable], not
+     * [canContinue]: the amount it submits was captured BEFORE the
      * PIN/biometric wait (see [ShieldedTransferViewModel.onConfirm]'s KDoc), so re-validating
      * it against the LIVE [amount]/[insufficientFunds] here would compare the authorized
      * amount against a balance/rate that already moved on, rejecting a still-fundable submit
      * (or, mirror case, waving through one the live numbers would have blocked).
      */
     val canSubmit: Boolean
-        get() = ready && chainSynced && shieldedPoolReady && directionAvailable &&
+        get() = ready && !chainBlocksDirection && shieldedPoolReady && directionAvailable &&
             // NotSent is provably pre-broadcast, so retrying is safe
             (submitState == ShieldedSubmitState.Idle || submitState is ShieldedSubmitState.NotSent)
 
+    /**
+     * Whether the source balance may be spent from now: always for Dash Wallet → Shielded; for
+     * Shielded → Dash Wallet only while [sendableShieldedBalance] knows it (READY and no spend
+     * reconciling) — the External Send rule, where an unknown shielded balance blocks Continue
+     * for any amount. Checked live, so a Max selected while READY stops being continuable the
+     * moment a reconciliation starts (its [amount] still resolves to the raw [availableBalance],
+     * which then can count a spend's reserved inputs) and becomes continuable again once it
+     * settles. Gates both [canContinue] and [ShieldedTransferViewModel.onConfirm]: a confirm
+     * sheet opened while sendable keeps its captured amount (no live amount re-validation), but
+     * it is not submitted while this is false — Confirm closes the sheet instead.
+     */
+    val sourceBalanceSendable: Boolean
+        get() = direction != ShieldedTransferDirection.FromShielded ||
+            sendableShieldedBalance(shieldedBalance, shieldedSyncStatus, shieldedSpendReconciling) != null
+
     val canContinue: Boolean
-        get() = canSubmit && amount.isPositive && !insufficientFunds && (dashMode || rate != null)
+        get() = canSubmit && sourceBalanceSendable && amount.isPositive && !insufficientFunds &&
+            (dashMode || rate != null)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -530,7 +581,8 @@ class ShieldedTransferViewModel @Inject constructor(
         blockchainStateProvider.observeState()
             .onEach { state ->
                 _uiState.value = _uiState.value.copy(
-                    chainSynced = state.isChainSyncedForTransfer()
+                    chainSynced = state.isChainSyncedForTransfer(),
+                    chainSyncFailed = state?.syncFailed() == true
                 )
             }
             .launchIn(viewModelScope)
@@ -547,6 +599,9 @@ class ShieldedTransferViewModel @Inject constructor(
         // gate opens by itself once the pass lands, no screen re-entry.
         shieldedBalanceService.shieldedSyncStatus
             .onEach { _uiState.value = _uiState.value.copy(shieldedSyncStatus = it) }
+            .launchIn(viewModelScope)
+        shieldedBalanceService.shieldedSpendReconciling
+            .onEach { _uiState.value = _uiState.value.copy(shieldedSpendReconciling = it) }
             .launchIn(viewModelScope)
 
         // ChainLocked-only wallet balance: re-select whenever the
@@ -687,6 +742,8 @@ class ShieldedTransferViewModel @Inject constructor(
 
     fun onMaxClick() {
         val state = _uiState.value
+        // From the pool, Max is unknown while not READY or while a spend reconciles.
+        if (!state.sourceBalanceSendable) return
         val text = maxAmountText(state) ?: return
         _uiState.value = state.copy(amountText = text, maxSelected = true, pinnedAmount = null)
         transferExecutor.clearRetryableResult()
@@ -849,10 +906,28 @@ class ShieldedTransferViewModel @Inject constructor(
      * still fundable. A [confirmedAmount] that the live balance can no longer cover is instead
      * rejected pre-broadcast by the executor/service and surfaces as [ShieldedSubmitState.NotSent] —
      * it must not be re-checked here.
+     *
+     * The readiness rule IS enforced here, though: [ShieldedTransferUIState.sourceBalanceSendable]
+     * (Shielded → Dash Wallet only while the shielded balance is READY and no spend reconciles).
+     * It says nothing about the amount, only whether the shielded inputs are known at all, so a
+     * sheet opened before a reconciliation started cannot submit against inputs it treats as unknown.
+     *
+     * Refusals: with no sheet up, a non-positive amount, or a submit already in flight
+     * ([ShieldedSubmitState] other than Idle/NotSent — the double-submit half of `canSubmit`)
+     * nothing changes. Any other readiness failure (`canSubmit` — e.g. the pool left READY while
+     * the sheet was open — or [ShieldedTransferUIState.sourceBalanceSendable]) closes the sheet,
+     * so the user lands back on the editor (Continue disabled, the blocked reason shown) instead
+     * of re-authenticating against a Confirm that does nothing.
      */
     fun onConfirm(confirmedAmount: Dash) {
         val state = _uiState.value
-        if (!state.canSubmit || !state.showConfirm || !confirmedAmount.isPositive) return
+        val submitInFlight = state.submitState != ShieldedSubmitState.Idle &&
+            state.submitState !is ShieldedSubmitState.NotSent
+        if (!state.showConfirm || !confirmedAmount.isPositive || submitInFlight) return
+        if (!state.canSubmit || !state.sourceBalanceSendable) {
+            _uiState.value = state.copy(showConfirm = false)
+            return
+        }
         _uiState.value = state.copy(showConfirm = false)
         // Confirming the full available balance means "spend everything":
         // the exact fee is unknowable here in either direction (the
