@@ -40,6 +40,7 @@ import de.schildbach.wallet.ui.payments.send.amountAfterWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.boundUsesWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.confirmedWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.maxAmountBound
+import de.schildbach.wallet.ui.payments.send.payoutMayDropAtUpgrade
 import de.schildbach.wallet.ui.payments.send.retriesUnknownMax
 import de.schildbach.wallet.ui.payments.send.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.payments.send.withdrawsToCore
@@ -89,6 +90,10 @@ data class InternalTransferConfirm(
      */
     val coreFeeIncluded: Boolean
         get() = withdrawalCoreFeeIncluded(request.from, request.to == SendBalance.CORE, request.isMax)
+
+    /** Confirmed under protocol 13: the recipient amount is approximate ([payoutMayDropAtUpgrade]). */
+    val payoutMayDropAtUpgrade: Boolean
+        get() = payoutMayDropAtUpgrade(request.from, request.to == SendBalance.CORE, request.withdrawalCoreFee)
 
     /**
      * What the To balance receives: the amount, or for [coreFeeIncluded] the amount minus the Core
@@ -503,8 +508,7 @@ class InternalTransferViewModel @Inject constructor(
                 emit(max)
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and an
                 // unchanged balance never re-reads it (as in the External Send). So a failed
-                // read is retried on the balance poll cadence until it is known; so is a
-                // Shielded → Core Max unknown while the protocol version cannot be read
+                // read is retried on the balance poll cadence until it is known
                 // ([retriesUnknownMax]). A pair whose typed bound uses the live Core fee rule
                 // ([boundUsesWithdrawalCoreFee]) also re-reads that rule while it is unknown and a
                 // Max is (or can still be) known; each is published as it arrives.
@@ -706,23 +710,12 @@ class InternalTransferViewModel @Inject constructor(
      */
     fun onResultAcknowledged() {
         val status = _uiState.value.status as? ExternalSendStatus.Done ?: return
-        // Only for the transfer this form made: the executor is app-scoped, so a reopened page can
-        // be on another pair or wallet; then this is an ordinary Not sent.
-        val loweredMax = (status.result as? ExternalSendResult.NotSent)
-            ?.takeIf { it.reason == NotSentReason.MAX_FEE_CHANGED }?.adjustedAmount
-            ?.takeIf { (executor.state.value as? InternalTransferExecution.Finished)?.request?.let(::isThisFormsMax) == true }
-        if (loweredMax != null) {
-            // The lower Max becomes the amount, still a Max, and nothing more: the user taps
-            // Continue for a fresh confirm sheet and authenticates again. Set before the executor
-            // can reach Idle.
-            _uiState.update {
-                it.copy(
-                    maxAmount = loweredMax,
-                    pinnedAmount = null,
-                    amountText = displayTextFor(loweredMax, it.dashMode, it.rate),
-                    confirm = null
-                )
-            }
+        val result = status.result
+        if (result is ExternalSendResult.NotSent && result.reason == NotSentReason.MAX_FEE_CHANGED) {
+            // The Max could not be sent at the estimated fee and no lower amount can be priced:
+            // a Max on this page is cleared so the user enters a smaller amount (nothing is put in
+            // its place). A page that is not a Max (reopened on another pair) keeps its amount.
+            _uiState.update { if (it.isMax) it.copy(maxAmount = null, pinnedAmount = null, amountText = "0") else it }
             saveAmount()
             executor.acknowledge()
             return
@@ -734,20 +727,6 @@ class InternalTransferViewModel @Inject constructor(
         }
         saveAmount()
         executor.acknowledge()
-    }
-
-    /**
-     * Whether the finished [request] is a Max this form made: the same From and To as the form
-     * now, the SDK wallet bound now, and a Max. Only then may its lowered Max
-     * ([NotSentReason.MAX_FEE_CHANGED]) be put back on this form.
-     */
-    private fun isThisFormsMax(request: InternalTransferRequest): Boolean {
-        val state = _uiState.value
-        return request.isMax &&
-            request.from == state.from &&
-            request.to == state.to &&
-            request.expectedWalletIdHex != null &&
-            request.expectedWalletIdHex == service.currentWalletIdOrNull()
     }
 
     /**

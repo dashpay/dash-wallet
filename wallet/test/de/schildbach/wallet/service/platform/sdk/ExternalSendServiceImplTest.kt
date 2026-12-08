@@ -918,7 +918,9 @@ class ExternalSendServiceImplTest {
         val unknown = source().apply { protocolVersion = { null } }
         val sUnknown = service(unknown)
         assertNull(sUnknown.estimateFee(SendBalance.SHIELDED, balanceKindOf(core)))
-        assertNull(sUnknown.maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
+        // An unknown version does not make the Max unknown: it is priced with the larger,
+        // protocol-14 minimum (the send itself still refuses an unknown version).
+        assertEquals(Dash(1_000_000L - 2_001L), sUnknown.maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
         // A typed send and a Max are both refused before anything is submitted.
         assertEquals(
             ExternalSendResult.NotSent(NotSentReason.GENERIC),
@@ -1612,7 +1614,7 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
-    fun shieldedMax_shortByTheFee_returnsTheLowerMax_withOneAttempt_neverSendsLess() = runBlocking {
+    fun shieldedMax_shortByTheFee_isNotSent_withOneAttempt_andNoLowerAmountOffered() = runBlocking {
         for (destination in listOf(core, platform, shielded, ownIdentity)) {
             val source = source().apply {
                 shieldedResult = { value ->
@@ -1626,22 +1628,45 @@ class ExternalSendServiceImplTest {
                     }
                 }
             }
-            // The lower Max (in the request's own terms) comes back for a new confirmation.
+            // Not sent, nothing lower offered or attempted (the notes a smaller send selects
+            // cannot be priced).
             assertEquals(
                 "$destination",
-                ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, Dash(99_500L)),
+                ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED),
                 service(source).send(SendBalance.SHIELDED, destination, amount, isMax = true)
             )
             assertEquals("$destination", listOf(amount), source.shieldedAmounts)
-            // A re-confirmed send of the lower Max goes through.
-            assertEquals(
-                ExternalSendResult.Sent(null),
-                service(source).send(SendBalance.SHIELDED, destination, Dash(99_500L), isMax = true)
-            )
-            assertEquals(listOf(amount, Dash(99_500L)), source.shieldedAmounts)
         }
-        // The amount is redacted from the result's text.
-        assertFalse(ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, Dash(99_500L)).toString().contains("99"))
+    }
+
+    @Test
+    fun shieldedToCoreMax_isCappedAtThe500DashWithdrawalMaximum_andATypedAmountAboveIsRefused() = runBlocking {
+        val capDuffs = PLATFORM_MAX_WITHDRAWAL_CREDITS / 1_000L
+        // A shielded balance well above 500 DASH: the Max is the gross cap.
+        val rich = source().apply { shieldedBalance = Dash(capDuffs + 100_000_000L) }
+        assertEquals(Dash(capDuffs), service(rich).maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
+        // The Max at the cap sends; the recipient receives the cap less the Core fee.
+        assertEquals(ExternalSendResult.Sent(null), service(rich).send(SendBalance.SHIELDED, core, Dash(capDuffs), true))
+        assertEquals(listOf(Dash(capDuffs)), rich.shieldedAmounts)
+        // A typed amount whose gross (amount + Core fee) exceeds the cap is refused before signing.
+        val typed = source().apply { shieldedBalance = Dash(capDuffs + 100_000_000L) }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.GENERIC),
+            service(typed).send(SendBalance.SHIELDED, core, Dash(capDuffs - WITHDRAWAL_CORE_FEE_DUFFS + 1), false)
+        )
+        assertTrue(typed.shieldedAmounts.isEmpty())
+        assertEquals(
+            ExternalSendResult.Sent(null),
+            service(typed).send(SendBalance.SHIELDED, core, Dash(capDuffs - WITHDRAWAL_CORE_FEE_DUFFS), false)
+        )
+        assertEquals(listOf(Dash(capDuffs)), typed.shieldedAmounts)
+        // The pure helper: capped, and null below the minimum.
+        assertEquals(capDuffs, shieldedToCoreMaxDuffs(capDuffs * 2, withdrawalCoreFeeCredits(14)))
+        assertNull(shieldedToCoreMaxDuffs(1_189L, withdrawalCoreFeeCredits(14)))
+        assertEquals(1_000L, shieldedToCoreMaxDuffs(1_000L, withdrawalCoreFeeCredits(13)))
+        // Unknown version: the larger (protocol-14) minimum, not "unknown".
+        assertNull(shieldedToCoreMaxDuffs(1_000L, null))
+        assertEquals(1_190L, shieldedToCoreMaxDuffs(1_190L, null))
     }
 
     @Test

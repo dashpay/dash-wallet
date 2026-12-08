@@ -306,6 +306,21 @@ internal fun coreWithdrawalCreditsOrNull(recipientCredits: Long, coreFeeCredits:
     return gross.takeIf { it in platformMinWithdrawalCredits(coreFeeCredits)..PLATFORM_MAX_WITHDRAWAL_CREDITS }
 }
 
+/**
+ * The Shielded → Core Max, in duffs withdrawn (the recipient receives it less the Core fee DPP
+ * carves out), from [availableDuffs] (the shielded balance less the pool fee): capped at DPP's
+ * [PLATFORM_MAX_WITHDRAWAL_CREDITS] (500 DASH), the gross `preflight_shielded_withdrawal`
+ * enforces, and null below the minimum withdrawal for [coreFeeCredits]
+ * ([platformMinWithdrawalCredits]). While the protocol version is unknown ([coreFeeCredits] null)
+ * the larger, protocol-14 minimum is used: a borderline Max is hidden, never offered when it could
+ * be refused, and an unknown version does not by itself make the Max unknown.
+ */
+internal fun shieldedToCoreMaxDuffs(availableDuffs: Long, coreFeeCredits: Long?): Long? {
+    val max = availableDuffs.coerceAtMost(PLATFORM_MAX_WITHDRAWAL_CREDITS / CREDITS_PER_DUFF)
+    val min = ceilCreditsToDuffs(platformMinWithdrawalCredits(coreFeeCredits ?: WITHDRAWAL_CORE_FEE_CREDITS))
+    return max.takeIf { it >= min }
+}
+
 /** DPP's `max_address_inputs` (dpp state-transition versions v2–v4): at most this many inputs per transition. */
 internal const val PLATFORM_MAX_ADDRESS_INPUTS = 16
 
@@ -1533,8 +1548,9 @@ class ExternalSendServiceImpl internal constructor(
      * - Core → Platform: [coreToPlatformMaxDuffsOrNull] — the same eligible balance less the
      *   L1 fee reserve and the Platform-fee margin.
      * - Shielded → *: the READY balance minus the single-note pool fee; a Max send that turns
-     *   out short by the fee of more notes returns the lower Max for a new confirmation
-     *   ([NotSentReason.MAX_FEE_CHANGED]), never sends it. Shielded → Core
+     *   out short by the fee of more notes is not sent ([NotSentReason.MAX_FEE_CHANGED]); no
+     *   lower amount is offered. Shielded → Core ([shieldedToCoreMaxDuffs], capped at the 500 DASH
+     *   withdrawal maximum)
      *   withdraws the Max itself (the recipient receives it minus the Core fee DPP carves out
      *   under the live protocol version, [withdrawalCoreFeeCredits]), so it is null unless it
      *   reaches DPP's [platformMinWithdrawalCredits] for that version (the recipient amount is
@@ -1567,9 +1583,7 @@ class ExternalSendServiceImpl internal constructor(
                     val max = balance - Dash(ceilCreditsToDuffs(feeCredits))
                     if (destinationKind == SendBalance.CORE) {
                         val coreFee = withContext(ioDispatcher) { withdrawalCoreFeeCreditsOrNull() }
-                        coreFee?.let { fee ->
-                            max.takeIf { it.duffs >= ceilCreditsToDuffs(platformMinWithdrawalCredits(fee)) }
-                        }
+                        shieldedToCoreMaxDuffs(max.duffs, coreFee)?.let(::Dash)
                     } else {
                         max.takeIf { it.isPositive }
                     }
@@ -2436,17 +2450,19 @@ class ExternalSendServiceImpl internal constructor(
         } else {
             amount
         }
+        // DPP's 500 DASH gross withdrawal maximum ([PLATFORM_MAX_WITHDRAWAL_CREDITS],
+        // `preflight_shielded_withdrawal`): refused here, before anything is signed.
+        if (destination is SendDestination.Core && value.duffs > PLATFORM_MAX_WITHDRAWAL_CREDITS / CREDITS_PER_DUFF) {
+            return notSent(pair, NotSentReason.GENERIC, "above the withdrawal maximum")
+        }
         val result = attempt(value)
-        // A Max short by the pool fee (more notes than the single-note estimate) is never sent
-        // with less than confirmed: the lower Max goes back for a new confirmation, nothing
-        // broadcast (NotBroadcast proves it). A Max withdraws [amount] itself (value == amount,
-        // Shielded → Core included), so the adjusted value is already the request's amount.
-        if (isMax && result is SdkWriteResult.NotBroadcast) {
-            val adjustment = shieldedMaxFeeAdjustment(value, result)
-            if (adjustment != null) {
-                log.info("external send {}: max spend short by the pool fee; not sent, the lower Max needs a new confirmation", pair)
-                return ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, adjustment.adjustedAmount)
-            }
+        // A Max short by the pool fee (more notes than the single-note estimate), not by missing
+        // principal ([shieldedMaxFeeAdjustment] non-null), is never sent with less than confirmed
+        // and no lower amount is offered: the wallet cannot price the notes a smaller send would
+        // select. Nothing was broadcast (NotBroadcast proves it).
+        if (isMax && result is SdkWriteResult.NotBroadcast && shieldedMaxFeeAdjustment(value, result) != null) {
+            log.info("external send {}: max spend short by the pool fee; not sent", pair)
+            return ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED)
         }
         return mapWrite(pair, result)
     }

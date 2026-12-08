@@ -30,13 +30,11 @@ import de.schildbach.wallet.service.platform.sdk.ExternalSendServiceImpl
 import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.IdentityResolution
 import de.schildbach.wallet.service.platform.sdk.NotSentReason
-import de.schildbach.wallet.service.platform.sdk.PLATFORM_MIN_WITHDRAWAL_AMOUNT_CREDITS
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
-import de.schildbach.wallet.service.platform.sdk.ceilCreditsToDuffs
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import de.schildbach.wallet.service.platform.sdk.externalSendSupport
@@ -138,25 +136,27 @@ internal suspend fun confirmedWithdrawalCoreFee(
 }
 
 /**
- * Whether a Shielded → Core Max could exist for the shielded [balance]: it must reach DPP's
- * smallest minimum withdrawal at any protocol version ([PLATFORM_MIN_WITHDRAWAL_AMOUNT_CREDITS],
- * protocol 13). Below that an unknown Max is not re-read: a new balance re-reads it anyway.
- */
-internal fun shieldedToCoreMaxCanExist(balance: Dash): Boolean =
-    balance.duffs >= ceilCreditsToDuffs(PLATFORM_MIN_WITHDRAWAL_AMOUNT_CREDITS)
-
-/**
  * Whether an unknown Max of a [source] → [destinationKind] pair is re-read on the balance poll
  * cadence while the [balance] stays unchanged (the balance feed is distinct, so nothing else
- * re-reads it): a pair whose Max is its bound ([maxBoundsAmount]); Core → Core, whose fee reserve
- * can be briefly unreadable ([coreToCoreMaxCanExist]); and Shielded → Core, whose Max is unknown
- * while the protocol version cannot be read ([shieldedToCoreMaxCanExist]). Shared by the External
- * Send and Internal Transfer amount pages.
+ * re-reads it): a pair whose Max is its bound ([maxBoundsAmount]), and Core → Core, whose fee
+ * reserve can be briefly unreadable ([coreToCoreMaxCanExist]). A Shielded → Core Max does not
+ * depend on the protocol version being readable (`shieldedToCoreMaxDuffs` uses the larger
+ * minimum then), so its null is a real "no Max" and is not polled. Shared by the External Send
+ * and Internal Transfer amount pages.
  */
 internal fun retriesUnknownMax(source: SendBalance, destinationKind: SendBalance, balance: Dash): Boolean =
     maxBoundsAmount(source, destinationKind) ||
-        (isCoreToCore(source, destinationKind) && coreToCoreMaxCanExist(balance)) ||
-        (source == SendBalance.SHIELDED && destinationKind == SendBalance.CORE && shieldedToCoreMaxCanExist(balance))
+        (isCoreToCore(source, destinationKind) && coreToCoreMaxCanExist(balance))
+
+/**
+ * Whether a withdrawal to Core ([withdrawsToCore]) was confirmed under protocol 13, i.e. with a
+ * Core fee of zero ([confirmedCoreFee]): Drive converts a queued withdrawal (for example one held
+ * by the daily withdrawal limit) under the protocol in force at conversion time, so if 14
+ * activates first, DPP carves the asset unlock's Core fee out and the recipient receives up to
+ * that fee less. The confirm sheets then mark the recipient amount approximate and say why.
+ */
+internal fun payoutMayDropAtUpgrade(source: SendBalance, toCore: Boolean, confirmedCoreFee: Dash?): Boolean =
+    withdrawsToCore(source, toCore) && confirmedCoreFee?.duffs == 0L
 
 /** A Core → Core pair. */
 internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
@@ -231,6 +231,10 @@ data class ExternalSendConfirm(
      */
     val coreFeeIncluded: Boolean
         get() = withdrawalCoreFeeIncluded(request.source, request.destination is SendDestination.Core, request.isMax)
+
+    /** Confirmed under protocol 13: the recipient amount is approximate ([payoutMayDropAtUpgrade]). */
+    val payoutMayDropAtUpgrade: Boolean
+        get() = payoutMayDropAtUpgrade(request.source, request.destination is SendDestination.Core, request.withdrawalCoreFee)
 
     /**
      * What the recipient receives: the amount; for a Core → Core Max the amount minus the fee
@@ -822,8 +826,7 @@ class ExternalSendViewModel internal constructor(
                 // read is retried on the balance poll cadence until it is known. Core → Core too:
                 // its Max is unknown while the payable-coin count behind its fee reserve cannot
                 // be read, which an unchanged balance would never re-read either; only for a
-                // balance a Max could exist for, so an empty or CoinJoin-only wallet is not polled.
-                // Shielded → Core likewise, while the protocol version cannot be read
+                // balance a Max could exist for, so an empty or CoinJoin-only wallet is not polled
                 // ([retriesUnknownMax]). A pair whose typed bound uses the live Core fee rule
                 // ([boundUsesWithdrawalCoreFee]) also re-reads that rule while it is unknown and a
                 // Max is (or can still be) known, so the bound is not left conservative after one
@@ -1016,26 +1019,16 @@ class ExternalSendViewModel internal constructor(
     fun onResultAcknowledged() {
         val status = _uiState.value.status as? ExternalSendStatus.Done ?: return
         val result = status.result
-        // Only for the send this form made: the executor is app-scoped, so a reopened screen can
-        // be on another source, destination or wallet; then this is an ordinary Not sent.
-        val loweredMax = (result as? ExternalSendResult.NotSent)
-            ?.takeIf { it.reason == NotSentReason.MAX_FEE_CHANGED }?.adjustedAmount
-            ?.takeIf { (executor.state.value as? ExternalSendExecution.Finished)?.request?.let(::isThisFormsMax) == true }
-        if (loweredMax != null) {
-            // The lower Max becomes the amount, still a Max, and nothing more: the user taps
-            // Continue for a fresh confirm sheet and authenticates again. Set before the executor
-            // can reach Idle.
+        if (result is ExternalSendResult.NotSent && result.reason == NotSentReason.MAX_FEE_CHANGED) {
+            // The Max could not be sent at the estimated fee and no lower amount can be priced:
+            // a Max on this form is cleared so the user enters a smaller amount (nothing is put
+            // in its place). A form that is not a Max (a reopened screen on another pair) keeps
+            // its own amount.
+            executor.acknowledge()
             _uiState.update {
-                it.copy(
-                    maxAmount = loweredMax,
-                    maxPending = false,
-                    pinnedAmount = null,
-                    amountText = displayTextFor(loweredMax, it.dashMode, it.rate),
-                    confirm = null
-                )
+                if (it.isMax) it.copy(maxAmount = null, maxPending = false, pinnedAmount = null, amountText = "0") else it
             }
             saveAmount()
-            executor.acknowledge()
         } else if (result is ExternalSendResult.NotSent) {
             executor.acknowledge()
             // Max is chosen again deliberately; the amount it was stays exact.
@@ -1053,20 +1046,6 @@ class ExternalSendViewModel internal constructor(
             _uiState.update { it.copy(finished = true, showSourceSheet = false, confirm = null) }
             executor.acknowledge()
         }
-    }
-
-    /**
-     * Whether the finished [request] is a Max this form made: the same source and destination as
-     * the form now, the SDK wallet bound now, and a Max. Only then may its lowered Max
-     * ([NotSentReason.MAX_FEE_CHANGED]) be put back on this form.
-     */
-    private fun isThisFormsMax(request: ExternalSendRequest): Boolean {
-        val state = _uiState.value
-        return request.isMax &&
-            request.source == state.source &&
-            request.destination == state.destination &&
-            request.expectedWalletIdHex != null &&
-            request.expectedWalletIdHex == service.currentWalletIdOrNull()
     }
 
     /**

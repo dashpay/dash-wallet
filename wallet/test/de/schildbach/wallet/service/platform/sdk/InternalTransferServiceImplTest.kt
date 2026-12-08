@@ -528,13 +528,13 @@ class InternalTransferServiceImplTest {
     }
 
     @Test
-    fun `a Max unshield short by the fee returns the lower Max for a new confirmation, with one attempt`() {
+    fun `a Max unshield short by the fee is not sent, with one attempt and no lower amount offered`() {
         val credits = dashToCredits(amount)
         source.unshieldResults += SdkWriteResult.NotBroadcast(
             "Insufficient shielded balance: available $credits, required ${credits + 1000}"
         )
         assertEquals(
-            ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, Dash(amount.duffs - 1)),
+            ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED),
             transfer(SHIELDED, PLATFORM, isMax = true)
         )
         assertEquals(1, source.writes.size)

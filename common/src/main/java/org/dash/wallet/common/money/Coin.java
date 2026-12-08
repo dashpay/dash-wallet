@@ -205,7 +205,9 @@ public final class Coin implements Monetary, Comparable<Coin>, Serializable {
     public static Coin parseCoinInexact(final String str) {
         final BigDecimal parsed = parseBounded(str);
         try {
-            long duffs = parsed.movePointRight(SMALLEST_UNIT_EXPONENT).longValue();
+            // Truncated toward zero, then exact: longValue() would wrap a value just past
+            // Long.MAX_VALUE duffs (for example "92233720368.54775808") to a negative amount.
+            long duffs = parsed.movePointRight(SMALLEST_UNIT_EXPONENT).setScale(0, RoundingMode.DOWN).longValueExact();
             return Coin.valueOf(duffs);
         } catch (ArithmeticException e) {
             throw new IllegalArgumentException(e); // Repackage exception to honor method contract

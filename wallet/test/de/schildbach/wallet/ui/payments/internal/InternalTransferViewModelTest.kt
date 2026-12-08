@@ -497,19 +497,18 @@ class InternalTransferViewModelTest {
     }
 
     @Test
-    fun `a failed Shielded to Core Max read is retried while the balance is unchanged`() {
-        service.balances.getValue(SHIELDED).value = twoDash
-        service.max[SHIELDED to CORE] = null // the protocol version could not be read
+    fun `a Shielded to Core balance too small to withdraw is not polled`() {
+        service.balances.getValue(SHIELDED).value = Dash(1_000L)
+        service.max[SHIELDED to CORE] = null
+        service.withdrawalFee = null
         val viewModel = buildViewModel()
         viewModel.onSwap() // Shielded → Core
-        assertEquals(SHIELDED to CORE, viewModel.state.from to viewModel.state.to)
         assertNull(viewModel.state.maxSendable)
-
-        // The balance does not change; only the retry can recover.
+        // Any further read would be a poll: make it visible.
         service.max[SHIELDED to CORE] = oneDash
-        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.advanceTimeBy(3 * ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
         mainDispatcher.scheduler.runCurrent()
-        assertEquals(oneDash, viewModel.state.maxSendable)
+        assertNull(viewModel.state.maxSendable)
     }
 
     @Test
@@ -908,51 +907,47 @@ class InternalTransferViewModelTest {
     }
 
     @Test
-    fun `a Shielded Max whose fee changed puts the lower Max in the field, and Continue opens a fresh confirm`() {
-        val lowered = oneDash - Dash(500L)
+    fun `a Shielded Max whose fee changed is cleared, opens no sheet and submits nothing`() {
         service.balances.getValue(SHIELDED).value = twoDash
         service.max[SHIELDED to CORE] = oneDash
         service.fee = FeeEstimate(Dash(2_191L), exact = false, withdrawalCoreFee = Dash(WITHDRAWAL_CORE_FEE_DUFFS))
-        service.result = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, lowered)
+        service.result = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED)
         val viewModel = buildViewModel()
         viewModel.onSwap() // Shielded → Core
         viewModel.onMaxClick()
         viewModel.onContinue()
         assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
-        assertEquals(
-            ExternalSendStatus.Done(ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, lowered)),
-            viewModel.state.status
-        )
+        assertEquals(ExternalSendStatus.Done(ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED)), viewModel.state.status)
 
         viewModel.onResultAcknowledged()
-        // The field holds the lowered Max, still a Max; no sheet opens and nothing is submitted.
         assertEquals(ExternalSendStatus.Idle, viewModel.state.status)
         assertNull(viewModel.state.confirm)
-        assertEquals(lowered, viewModel.state.amount)
-        assertTrue(viewModel.state.isMax)
+        assertFalse(viewModel.state.isMax)
+        assertEquals(Dash.ZERO, viewModel.state.amount)
+        assertFalse(viewModel.state.canContinue)
         assertEquals(1, service.transfers.size)
-
-        // Continue opens a fresh confirm sheet for the lowered Max.
-        viewModel.onContinue()
-        val confirm = requireNotNull(viewModel.state.confirm)
-        assertEquals(lowered, confirm.request.amount)
-        assertTrue(confirm.request.isMax)
-        assertEquals(1, service.transfers.size)
-
-        // A fresh Confirm transfers exactly the lower Max.
-        service.result = ExternalSendResult.Sent(null)
-        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
-        assertEquals(listOf(oneDash, lowered), service.transfers.map { it.amount })
     }
 
     @Test
-    fun `a lowered Max on a fresh page for another pair, or another wallet, is an ordinary Not sent`() {
-        val lowered = oneDash - Dash(500L)
+    fun `a transfer to Core confirmed at protocol 13 marks the payout approximate, with the upgrade note`() {
+        for (from in listOf(SHIELDED, PLATFORM, IDENTITY)) {
+            val at13 = InternalTransferConfirm(InternalTransferRequest(from, CORE, oneDash, false, WALLET_A, Dash(0L)), null, false)
+            assertTrue("$from", at13.payoutMayDropAtUpgrade)
+            assertTrue(internalConfirmNotes(from, CORE, at13.payoutMayDropAtUpgrade).contains(ConfirmNote.payoutMayDropAtUpgrade()))
+            val at14 = at13.copy(request = at13.request.copy(withdrawalCoreFee = Dash(WITHDRAWAL_CORE_FEE_DUFFS)))
+            assertFalse("$from", at14.payoutMayDropAtUpgrade)
+            assertFalse(internalConfirmNotes(from, CORE, at14.payoutMayDropAtUpgrade).contains(ConfirmNote.payoutMayDropAtUpgrade()))
+        }
+        assertFalse(InternalTransferConfirm(InternalTransferRequest(CORE, SHIELDED, oneDash, false, WALLET_A, Dash(0L)), null, false).payoutMayDropAtUpgrade)
+    }
+
+    @Test
+    fun `a fee-changed Max acknowledged on a fresh page that is not a Max keeps its amount`() {
         service.balances.getValue(SHIELDED).value = twoDash
         service.balances.getValue(CORE).value = twoDash
         service.max[SHIELDED to CORE] = oneDash
         service.fee = FeeEstimate(Dash(2_191L), exact = false, withdrawalCoreFee = Dash(WITHDRAWAL_CORE_FEE_DUFFS))
-        service.result = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, lowered)
+        service.result = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED)
         val first = buildViewModel()
         first.onSwap() // Shielded → Core
         first.onMaxClick()
@@ -962,24 +957,13 @@ class InternalTransferViewModelTest {
         // A fresh page on the default Core → Shielded pair.
         val other = buildViewModel()
         assertEquals(CORE to SHIELDED, other.state.from to other.state.to)
+        val before = other.state.amount
         other.onResultAcknowledged()
         assertEquals(ExternalSendStatus.Idle, other.state.status)
         assertNull(other.state.confirm)
-        assertNull(other.state.maxAmount)
+        assertFalse(other.state.isMax)
+        assertEquals(before, other.state.amount)
         assertEquals(1, service.transfers.size)
-
-        // The same pair, but another wallet bound now.
-        service.result = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, lowered)
-        val again = buildViewModel()
-        again.onSwap()
-        again.onMaxClick()
-        again.onContinue()
-        assertTrue(again.submit(requireNotNull(again.confirmedRequest())))
-        service.walletId = "wallet-b"
-        again.onResultAcknowledged()
-        assertNull(again.state.confirm)
-        assertNull(again.state.maxAmount)
-        assertEquals(2, service.transfers.size)
     }
 
     @Test

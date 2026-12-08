@@ -177,7 +177,7 @@ internal class DashSdkInternalTransferSource(
  *   (`withdrawalCoreFeeCredits`), and one below the withdrawal minimum, or any while the
  *   protocol version is unknown, is refused there before anything is signed.
  * - Shielded → Platform: [ShieldedBalanceService.withSelfUnshieldDestination] (pinned; own Platform address),
- *   a Max short by the fee of more notes returning the lower Max for a new confirmation.
+ *   a Max short by the fee of more notes not sent ([NotSentReason.MAX_FEE_CHANGED]).
  * - Platform → Shielded: [ShieldedBalanceService.shieldFromCredits] (pinned).
  * - Identity → Shielded: [ShieldedBalanceService.shieldFromIdentity] (pinned), the Type 21
  *   self-shield (`shieldedShieldFromIdentity`) from the user's own identity, which must be one
@@ -510,8 +510,8 @@ class InternalTransferServiceImpl internal constructor(
     /**
      * Unshield to the own Platform address ([InternalTransferSource.withSelfUnshieldDestination]).
      * One attempt: a Max short by the pool fee of more notes is not sent with less than
-     * confirmed; it returns [NotSentReason.MAX_FEE_CHANGED] with the lower Max for a new
-     * confirmation, nothing broadcast.
+     * confirmed; it returns [NotSentReason.MAX_FEE_CHANGED], nothing broadcast and no lower
+     * amount offered.
      */
     private suspend fun unshieldToOwnPlatform(
         pair: String,
@@ -524,15 +524,9 @@ class InternalTransferServiceImpl internal constructor(
             unshield(value)
         }
         val result = attempt(amount)
-        if (isMax && result is SdkWriteResult.NotBroadcast) {
-            val adjustment = shieldedMaxFeeAdjustment(amount, result)
-            if (adjustment != null) {
-                log.info("internal transfer {}: max spend short by the pool fee; not sent, the lower Max needs a new confirmation", pair)
-                return@withSelfUnshieldDestination ExternalSendResult.NotSent(
-                    NotSentReason.MAX_FEE_CHANGED,
-                    adjustment.adjustedAmount
-                )
-            }
+        if (isMax && result is SdkWriteResult.NotBroadcast && shieldedMaxFeeAdjustment(amount, result) != null) {
+            log.info("internal transfer {}: max spend short by the pool fee; not sent", pair)
+            return@withSelfUnshieldDestination ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED)
         }
         mapWrite(pair, result)
     }

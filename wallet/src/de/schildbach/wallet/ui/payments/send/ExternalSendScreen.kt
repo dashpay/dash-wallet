@@ -553,10 +553,11 @@ private fun ConfirmSheet(uiState: ExternalSendUIState, confirm: ExternalSendConf
         feeLoading = confirm.feeLoading,
         total = confirm.total,
         feeIncluded = confirm.feeIncluded,
-        notes = externalConfirmNotes(request.source, destination),
+        notes = externalConfirmNotes(request.source, destination, confirm.payoutMayDropAtUpgrade),
         onDismiss = actions.onDismissConfirm,
         onConfirm = actions.onConfirm,
-        confirmEnabled = confirm.canConfirm
+        confirmEnabled = confirm.canConfirm,
+        amountApproximate = confirm.payoutMayDropAtUpgrade
     )
 }
 
@@ -565,17 +566,22 @@ private fun ConfirmSheet(uiState: ExternalSendUIState, confirm: ExternalSendConf
  * System messages: the send is not instant (icon `info-rect-small`), and the amount and
  * destination become public (icon `system_message-public`). No other route shows a note.
  */
-internal fun externalConfirmNotes(source: SendBalance, destination: SendDestination): List<ConfirmNote> {
-    if (source != SendBalance.SHIELDED || destination is SendDestination.Shielded) return emptyList()
-    val publicNote = when (destination) {
-        is SendDestination.Core -> R.string.external_send_shielded_public_to_core
-        is SendDestination.Platform -> R.string.external_send_shielded_public_to_platform
-        else -> R.string.external_send_shielded_public_to_identity
+internal fun externalConfirmNotes(
+    source: SendBalance,
+    destination: SendDestination,
+    payoutMayDropAtUpgrade: Boolean = false
+): List<ConfirmNote> = buildList {
+    if (source == SendBalance.SHIELDED && destination !is SendDestination.Shielded) {
+        val publicNote = when (destination) {
+            is SendDestination.Core -> R.string.external_send_shielded_public_to_core
+            is SendDestination.Platform -> R.string.external_send_shielded_public_to_platform
+            else -> R.string.external_send_shielded_public_to_identity
+        }
+        add(ConfirmNote.notInstant(R.string.external_send_shielded_not_instant))
+        add(ConfirmNote.becomesPublic(publicNote))
     }
-    return listOf(
-        ConfirmNote.notInstant(R.string.external_send_shielded_not_instant),
-        ConfirmNote.becomesPublic(publicNote)
-    )
+    // A withdrawal to Core confirmed before protocol 14 ([ExternalSendConfirm.payoutMayDropAtUpgrade]).
+    if (payoutMayDropAtUpgrade) add(ConfirmNote.payoutMayDropAtUpgrade())
 }
 
 // ── Icons and names ─────────────────────────────────────────────────────────

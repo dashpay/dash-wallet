@@ -65,6 +65,14 @@ public class WalletUri {
             if (input.getQueryParameter(FIELD_AMOUNT) == null) {
                 throw new PaymentURI.ParseException(String.format(missingParameterFormat, FIELD_AMOUNT));
             }
+            // The link is untrusted (exported handler): a bad amount is an invalid link, reported
+            // by the caller's ParseException path, never an exception on the activity thread. Once
+            // this passes, getAmount() cannot throw for this URI.
+            try {
+                parseAmount(input.getQueryParameter(FIELD_AMOUNT));
+            } catch (IllegalArgumentException e) {
+                throw new PaymentURI.ParseException("Invalid amount");
+            }
             String rawAddress = input.getQueryParameter(FIELD_PAY);
             String address;
             try {
@@ -123,7 +131,8 @@ public class WalletUri {
     }
 
     /**
-     * The {@code amount} parameter, or null when absent.
+     * The {@code amount} parameter, or null when absent. {@link #parse} has already refused a
+     * payment URI whose amount is invalid, so for a parsed URI this does not throw.
      *
      * @throws IllegalArgumentException when it is not a valid amount ({@link #parseAmount}).
      */

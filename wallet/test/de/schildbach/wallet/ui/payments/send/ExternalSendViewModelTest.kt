@@ -702,31 +702,29 @@ class ExternalSendViewModelTest {
     }
 
     @Test
-    fun shieldedToCore_aFailedMaxRead_isRetried_whileTheBalanceIsUnchanged() {
-        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
-        service.max[SendBalance.SHIELDED] = null // the protocol version could not be read
+    fun shieldedToCore_noMax_isNotPolled_forABalanceTooSmallToWithdraw() {
+        // A shielded balance whose Max is a real "none" (too small after the pool fee): the
+        // version no longer makes the Max unknown, so nothing re-reads it on an unchanged balance.
+        service.balances.getValue(SendBalance.SHIELDED).value = Dash(1_000L)
+        service.max[SendBalance.SHIELDED] = null
+        service.withdrawalFee = null
         val viewModel = buildViewModel()
         viewModel.goToAmount(coreAddress)
         viewModel.onSourceSelected(SendBalance.SHIELDED)
-        assertNull(viewModel.uiState.value.maxSendable)
-
-        // The balance does not change (the feed is distinct); only the retry can recover.
-        service.max[SendBalance.SHIELDED] = oneDash
-        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        val reads = service.maxReads
+        mainDispatcher.scheduler.advanceTimeBy(3 * ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
         mainDispatcher.scheduler.runCurrent()
-        assertEquals(oneDash, viewModel.uiState.value.maxSendable)
+        assertEquals(reads, service.maxReads)
+        assertNull(viewModel.uiState.value.maxSendable)
     }
 
     @Test
     fun retriesUnknownMax_coversEveryPairWhoseMaxCanBeUnknownWithAnUnchangedBalance() {
-        assertTrue(retriesUnknownMax(SendBalance.SHIELDED, SendBalance.CORE, oneDash))
         assertTrue(retriesUnknownMax(SendBalance.PLATFORM, SendBalance.CORE, oneDash))
         assertTrue(retriesUnknownMax(SendBalance.PLATFORM, SendBalance.IDENTITY, oneDash))
         assertTrue(retriesUnknownMax(SendBalance.CORE, SendBalance.CORE, oneDash))
-        // Below the smallest withdrawal minimum (1000 duffs at protocol 13) no Max can exist.
-        assertFalse(retriesUnknownMax(SendBalance.SHIELDED, SendBalance.CORE, Dash(999L)))
-        assertTrue(retriesUnknownMax(SendBalance.SHIELDED, SendBalance.CORE, Dash(1_000L)))
-        // Other shielded destinations do not depend on the protocol version.
+        // A Shielded Max never depends on the protocol version being readable: its null is real.
+        assertFalse(retriesUnknownMax(SendBalance.SHIELDED, SendBalance.CORE, oneDash))
         assertFalse(retriesUnknownMax(SendBalance.SHIELDED, SendBalance.PLATFORM, oneDash))
     }
 
@@ -1021,92 +1019,56 @@ class ExternalSendViewModelTest {
     }
 
     /**
-     * A Shielded Max short by the fee of more notes comes back lower: the lower Max is put on a
-     * NEW confirm sheet that needs a fresh Confirm (and authentication); it is never sent by itself.
+     * A Shielded Max short by the fee of more notes is not sent and no lower amount is offered
+     * (the notes a smaller send selects cannot be priced): the Max is cleared, no sheet opens and
+     * nothing is submitted; the user enters a smaller amount.
      */
     @Test
-    fun shieldedMax_feeChanged_putsTheLowerMaxInTheField_andContinueOpensAFreshConfirm() {
-        val lowered = oneDash - Dash(500L)
+    fun shieldedMax_feeChanged_clearsTheMax_opensNoSheet_andSubmitsNothing() {
         service.balances.getValue(SendBalance.SHIELDED).value = twoDash
         service.max[SendBalance.SHIELDED] = oneDash
         service.fee = FeeEstimate(Dash(2_001L), exact = false)
-        service.sendResult = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, lowered)
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED)
         val viewModel = buildViewModel()
         viewModel.goToAmount(platformAddress)
         viewModel.onSourceSelected(SendBalance.SHIELDED)
         viewModel.onMaxClick()
         viewModel.onAmountContinue()
-        val first = requireNotNull(viewModel.confirmedRequest())
-        assertEquals(oneDash, first.amount)
-        assertTrue(viewModel.submit(first))
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
         val done = viewModel.uiState.value.status as ExternalSendStatus.Done
         assertEquals(R.string.external_send_not_sent_max_fee_changed, resultContentFor(done.result).message)
 
         viewModel.onResultAcknowledged()
-        // The field holds the lowered Max, still a Max; no sheet opens and nothing is submitted.
         assertEquals(ExternalSendStatus.Idle, viewModel.uiState.value.status)
         assertNull(viewModel.uiState.value.confirm)
-        assertEquals(lowered, viewModel.uiState.value.amount)
-        assertTrue(viewModel.uiState.value.isMax)
+        assertFalse(viewModel.uiState.value.isMax)
+        assertEquals(Dash.ZERO, viewModel.uiState.value.amount)
+        assertFalse(viewModel.uiState.value.canContinueAmount)
         assertEquals(1, service.sends.size)
-
-        // Continue opens a fresh confirm sheet for the lowered Max.
-        viewModel.onAmountContinue()
-        val confirm = requireNotNull(viewModel.uiState.value.confirm)
-        assertEquals(lowered, confirm.request.amount)
-        assertTrue(confirm.request.isMax)
-        assertEquals(SendBalance.SHIELDED, confirm.request.source)
-        assertEquals(1, service.sends.size)
-
-        // A fresh Confirm sends exactly the lower Max.
-        service.sendResult = ExternalSendResult.Sent(null)
-        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
-        assertEquals(listOf(oneDash, lowered), service.sends.map { it.amount })
-    }
-
-    /** Sends a Shielded → Platform Max that comes back lowered; returns the lowered amount. */
-    private fun sendShieldedMaxThatComesBackLowered(viewModel: ExternalSendViewModel): Dash {
-        val lowered = oneDash - Dash(500L)
-        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
-        service.max[SendBalance.SHIELDED] = oneDash
-        service.fee = FeeEstimate(Dash(2_001L), exact = false)
-        service.sendResult = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED, lowered)
-        viewModel.goToAmount(platformAddress)
-        viewModel.onSourceSelected(SendBalance.SHIELDED)
-        viewModel.onMaxClick()
-        viewModel.onAmountContinue()
-        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
-        return lowered
     }
 
     @Test
-    fun shieldedMax_feeChanged_onAFreshFormForAnotherDestination_isAnOrdinaryNotSent() {
-        sendShieldedMaxThatComesBackLowered(buildViewModel())
+    fun shieldedMax_feeChanged_onAFreshFormThatIsNotAMax_keepsItsAmount() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = oneDash
+        service.fee = FeeEstimate(Dash(2_001L), exact = false)
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED)
+        val first = buildViewModel()
+        first.goToAmount(platformAddress)
+        first.onSourceSelected(SendBalance.SHIELDED)
+        first.onMaxClick()
+        first.onAmountContinue()
+        assertTrue(first.submit(requireNotNull(first.confirmedRequest())))
         // The screen is reopened (a fresh ViewModel, same app-scoped executor) on another pair.
         val other = buildViewModel()
         other.goToAmount(shieldedAddress)
         other.onSourceSelected(SendBalance.SHIELDED)
         assertTrue(other.uiState.value.status is ExternalSendStatus.Done)
+        val before = other.uiState.value.amount
         other.onResultAcknowledged()
-        assertEquals(ExternalSendStatus.Idle, other.uiState.value.status)
         assertNull(other.uiState.value.confirm)
-        assertNull(other.uiState.value.maxAmount)
-        // No lowered amount is installed on this form.
-        assertEquals(Dash.ZERO, other.uiState.value.amount)
-        assertEquals(1, service.sends.size)
-    }
-
-    @Test
-    fun shieldedMax_feeChanged_afterTheWalletChanged_isAnOrdinaryNotSent() {
-        val viewModel = buildViewModel()
-        sendShieldedMaxThatComesBackLowered(viewModel)
-        service.walletId = "wallet-b"
-        viewModel.onResultAcknowledged()
-        assertEquals(ExternalSendStatus.Idle, viewModel.uiState.value.status)
-        assertNull(viewModel.uiState.value.confirm)
-        assertNull(viewModel.uiState.value.maxAmount)
-        // The form keeps its own (confirmed) amount, never the lowered one.
-        assertEquals(oneDash, viewModel.uiState.value.amount)
+        assertFalse(other.uiState.value.isMax)
+        assertEquals(before, other.uiState.value.amount)
         assertEquals(1, service.sends.size)
     }
 
@@ -1556,6 +1518,40 @@ class ExternalSendViewModelTest {
         val coreMax = confirm(SendBalance.CORE, core, isMax = true)
         assertTrue(coreMax.feeIncluded)
         assertEquals(oneDash, coreMax.total)
+    }
+
+    /**
+     * A withdrawal to Core confirmed under protocol 13 (Core fee 0) can pay up to the asset unlock's
+     * Core fee less if 14 activates before Drive processes it: the recipient amount is approximate
+     * and the sheet says why. At 14 nothing changes.
+     */
+    @Test
+    fun confirm_withdrawalToCoreAtProtocol13_marksThePayoutApproximate_withTheUpgradeNote() {
+        val toCore = SendDestination.Core(coreAddress)
+        for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+            val at13 = ExternalSendConfirm(
+                ExternalSendRequest(source, toCore, oneDash, false, WALLET_A, withdrawalCoreFee = Dash(0L)),
+                FeeEstimate(Dash(1_000L), exact = false),
+                feeLoading = false
+            )
+            assertTrue("$source", at13.payoutMayDropAtUpgrade)
+            assertEquals(
+                "$source",
+                ConfirmNote.payoutMayDropAtUpgrade(),
+                externalConfirmNotes(source, toCore, at13.payoutMayDropAtUpgrade).last()
+            )
+            val at14 = at13.copy(request = at13.request.copy(withdrawalCoreFee = Dash(WITHDRAWAL_CORE_FEE_DUFFS)))
+            assertFalse("$source", at14.payoutMayDropAtUpgrade)
+            assertFalse(externalConfirmNotes(source, toCore, at14.payoutMayDropAtUpgrade).contains(ConfirmNote.payoutMayDropAtUpgrade()))
+        }
+        // Not a withdrawal: never.
+        assertFalse(payoutMayDropAtUpgrade(SendBalance.CORE, true, Dash(0L)))
+        assertFalse(payoutMayDropAtUpgrade(SendBalance.SHIELDED, false, Dash(0L)))
+        // Unknown rule: no claim either way (the request cannot be confirmed then).
+        assertFalse(payoutMayDropAtUpgrade(SendBalance.SHIELDED, true, null))
+        // The note's figure is the asset unlock's Core fee, from the constant.
+        assertEquals(R.string.external_send_upgrade_may_lower_payout, ConfirmNote.payoutMayDropAtUpgrade().text)
+        assertEquals("0.0000019", ConfirmNote.payoutMayDropAtUpgrade().formatArg)
     }
 
     @Test

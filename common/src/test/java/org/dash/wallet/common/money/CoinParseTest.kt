@@ -61,6 +61,15 @@ class CoinParseTest {
     }
 
     @Test
+    fun `parseCoinInexact refuses a value just past a long of duffs instead of wrapping`() {
+        assertThrows(IllegalArgumentException::class.java) { Coin.parseCoinInexact("92233720368.54775808") }
+        assertEquals(Long.MAX_VALUE, Coin.parseCoinInexact("92233720368.54775807").value)
+        // Truncated toward zero, both signs.
+        assertEquals(1L, Coin.parseCoinInexact("0.000000019").value)
+        assertEquals(-1L, Coin.parseCoinInexact("-0.000000019").value)
+    }
+
+    @Test
     fun `ordinary amounts still parse`() {
         assertEquals(0L, Coin.parseCoin("0").value)
         assertEquals(100_000_000L, Coin.parseCoin("1").value)
