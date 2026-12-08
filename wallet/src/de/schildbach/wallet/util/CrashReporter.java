@@ -42,6 +42,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.bitcoinj.wallet.Wallet;
+import org.dash.wallet.common.util.Bluetooth;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -57,6 +58,7 @@ import de.schildbach.wallet_test.BuildConfig;
 
 import android.app.ActivityManager;
 import android.app.admin.DevicePolicyManager;
+import android.bluetooth.BluetoothAdapter;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -163,8 +165,17 @@ public class CrashReporter {
         report.append("Memory Class: " + activityManager.getMemoryClass() + "/" + activityManager.getLargeMemoryClass()
                 + (ActivityManagerCompat.isLowRamDevice(activityManager) ? " (low RAM device)" : "") + "\n");
         report.append("Storage Encryption Status: " + devicePolicyManager.getStorageEncryptionStatus() + "\n");
+        report.append("Bluetooth MAC: " + bluetoothMac() + "\n");
         report.append("Runtime: ").append(System.getProperty("java.vm.name")).append(" ")
                 .append(System.getProperty("java.vm.version")).append("\n");
+    }
+
+    private static String bluetoothMac() {
+        try {
+            return Bluetooth.getAddress(BluetoothAdapter.getDefaultAdapter());
+        } catch (final Exception x) {
+            return x.getMessage();
+        }
     }
 
     public static void appendInstalledPackages(final Appendable report, final Context context) throws IOException {
