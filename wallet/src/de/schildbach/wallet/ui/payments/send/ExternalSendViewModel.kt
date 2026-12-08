@@ -496,12 +496,6 @@ class ExternalSendViewModel internal constructor(
     val uiState: StateFlow<ExternalSendUIState> = _uiState.asStateFlow()
 
     /**
-     * A Shielded Max came back lower ([NotSentReason.MAX_FEE_CHANGED]) and was acknowledged: the
-     * confirm sheet for the lower Max opens when the executor is Idle again. Never submits.
-     */
-    private var reconfirmLoweredMax = false
-
-    /**
      * [ExternalSendUIState.openTransactionResult] as its own flow, for the fragment's
      * resumed-and-unlocked delivery. It may lag [uiState] by a dispatch; [takeTransactionResult]
      * checks the live state.
@@ -555,13 +549,6 @@ class ExternalSendViewModel internal constructor(
                     is ExternalSendExecution.Finished -> ExternalSendStatus.Done(execution.result)
                 }
                 _uiState.update { it.copy(status = status) }
-                // A Max returned lower ([NotSentReason.MAX_FEE_CHANGED]) opens a NEW confirm
-                // sheet once the outcome is cleared: a fresh Confirm and authentication, never
-                // an automatic send.
-                if (status == ExternalSendStatus.Idle && reconfirmLoweredMax) {
-                    reconfirmLoweredMax = false
-                    onAmountContinue()
-                }
             }
             .launchIn(viewModelScope)
     }
@@ -828,7 +815,7 @@ class ExternalSendViewModel internal constructor(
                     return@transformLatest
                 }
                 var max = service.maxSendable(source, destinationKind)
-                readWithdrawalCoreFee(source, destinationKind, generation)
+                var fee = readWithdrawalCoreFee(source, destinationKind, generation)
                 emit(balance to max)
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and the
                 // balance feed is distinct: an unchanged balance never re-reads it. So a failed
@@ -837,15 +824,19 @@ class ExternalSendViewModel internal constructor(
                 // be read, which an unchanged balance would never re-read either; only for a
                 // balance a Max could exist for, so an empty or CoinJoin-only wallet is not polled.
                 // Shielded → Core likewise, while the protocol version cannot be read
-                // ([retriesUnknownMax]).
-                val retry = retriesUnknownMax(source, destinationKind, balance)
-                while (max == null && retry) {
+                // ([retriesUnknownMax]). A pair whose typed bound uses the live Core fee rule
+                // ([boundUsesWithdrawalCoreFee]) also re-reads that rule while it is unknown and a
+                // Max is (or can still be) known, so the bound is not left conservative after one
+                // failed read; each is published as it arrives.
+                val retryMax = retriesUnknownMax(source, destinationKind, balance)
+                val needsFee = boundUsesWithdrawalCoreFee(source, destinationKind)
+                while ((max == null && retryMax) || (needsFee && fee == null && (max != null || retryMax))) {
                     delay(maxRetryDelayMs)
-                    max = service.maxSendable(source, destinationKind)
-                    if (max != null) {
-                        readWithdrawalCoreFee(source, destinationKind, generation)
-                        emit(balance to max)
+                    if (max == null) {
+                        max = service.maxSendable(source, destinationKind)
+                        if (max != null) emit(balance to max)
                     }
+                    if (needsFee && fee == null) fee = readWithdrawalCoreFee(source, destinationKind, generation)
                 }
             }
             .onEach { (balance, max) ->
@@ -857,11 +848,12 @@ class ExternalSendViewModel internal constructor(
     /**
      * For a pair whose typed bound uses it ([boundUsesWithdrawalCoreFee]), the live Core fee rule,
      * read where the Max is read and published while [generation] is current; null for every
-     * other pair (and while unknown).
+     * other pair (and while unknown). Returns what was read.
      */
-    private suspend fun readWithdrawalCoreFee(source: SendBalance, destinationKind: SendBalance, generation: Int) {
+    private suspend fun readWithdrawalCoreFee(source: SendBalance, destinationKind: SendBalance, generation: Int): Dash? {
         val fee = if (boundUsesWithdrawalCoreFee(source, destinationKind)) service.withdrawalCoreFee() else null
         if (generation == balanceGeneration) _uiState.update { it.copy(withdrawalCoreFee = fee) }
+        return fee
     }
 
     /**
@@ -1030,9 +1022,9 @@ class ExternalSendViewModel internal constructor(
             ?.takeIf { it.reason == NotSentReason.MAX_FEE_CHANGED }?.adjustedAmount
             ?.takeIf { (executor.state.value as? ExternalSendExecution.Finished)?.request?.let(::isThisFormsMax) == true }
         if (loweredMax != null) {
-            // The lower Max becomes the amount, still a Max, and a new confirm sheet opens for it
-            // once the outcome is cleared ([reconfirmLoweredMax]); the user confirms and
-            // authenticates again. Set before the executor can reach Idle.
+            // The lower Max becomes the amount, still a Max, and nothing more: the user taps
+            // Continue for a fresh confirm sheet and authenticates again. Set before the executor
+            // can reach Idle.
             _uiState.update {
                 it.copy(
                     maxAmount = loweredMax,
@@ -1042,7 +1034,6 @@ class ExternalSendViewModel internal constructor(
                     confirm = null
                 )
             }
-            reconfirmLoweredMax = true
             saveAmount()
             executor.acknowledge()
         } else if (result is ExternalSendResult.NotSent) {

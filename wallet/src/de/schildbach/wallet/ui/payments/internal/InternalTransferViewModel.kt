@@ -270,12 +270,6 @@ class InternalTransferViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(InternalTransferUIState())
     val uiState: StateFlow<InternalTransferUIState> = _uiState.asStateFlow()
 
-    /**
-     * A Shielded Max came back lower ([NotSentReason.MAX_FEE_CHANGED]) and was acknowledged: the
-     * confirm sheet for the lower Max opens when the executor is Idle again. Never submits.
-     */
-    private var reconfirmLoweredMax = false
-
     private var balanceJob: Job? = null
     private var balanceGeneration = 0
 
@@ -335,13 +329,6 @@ class InternalTransferViewModel @Inject constructor(
                 }
                 _uiState.update {
                     it.copy(status = status, sendingHidden = it.sendingHidden && status is ExternalSendStatus.Sending)
-                }
-                // A Max returned lower ([NotSentReason.MAX_FEE_CHANGED]) opens a NEW confirm
-                // sheet once the outcome is cleared: a fresh Confirm and authentication, never
-                // an automatic transfer.
-                if (status == ExternalSendStatus.Idle && reconfirmLoweredMax) {
-                    reconfirmLoweredMax = false
-                    onContinue()
                 }
             }
             .launchIn(viewModelScope)
@@ -512,21 +499,24 @@ class InternalTransferViewModel @Inject constructor(
                     return@transformLatest
                 }
                 var max = service.maxSendable(from, to)
-                readWithdrawalCoreFee(from, to, generation)
+                var fee = readWithdrawalCoreFee(from, to, generation)
                 emit(max)
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and an
                 // unchanged balance never re-reads it (as in the External Send). So a failed
                 // read is retried on the balance poll cadence until it is known; so is a
                 // Shielded → Core Max unknown while the protocol version cannot be read
-                // ([retriesUnknownMax]).
-                val retry = retriesUnknownMax(from, to, balance)
-                while (max == null && retry) {
+                // ([retriesUnknownMax]). A pair whose typed bound uses the live Core fee rule
+                // ([boundUsesWithdrawalCoreFee]) also re-reads that rule while it is unknown and a
+                // Max is (or can still be) known; each is published as it arrives.
+                val retryMax = retriesUnknownMax(from, to, balance)
+                val needsFee = boundUsesWithdrawalCoreFee(from, to)
+                while ((max == null && retryMax) || (needsFee && fee == null && (max != null || retryMax))) {
                     delay(ExternalSendServiceImpl.BALANCE_POLL_MS)
-                    max = service.maxSendable(from, to)
-                    if (max != null) {
-                        readWithdrawalCoreFee(from, to, generation)
-                        emit(max)
+                    if (max == null) {
+                        max = service.maxSendable(from, to)
+                        if (max != null) emit(max)
                     }
+                    if (needsFee && fee == null) fee = readWithdrawalCoreFee(from, to, generation)
                 }
             }
             .onEach { max: Dash? ->
@@ -722,9 +712,9 @@ class InternalTransferViewModel @Inject constructor(
             ?.takeIf { it.reason == NotSentReason.MAX_FEE_CHANGED }?.adjustedAmount
             ?.takeIf { (executor.state.value as? InternalTransferExecution.Finished)?.request?.let(::isThisFormsMax) == true }
         if (loweredMax != null) {
-            // The lower Max becomes the amount, still a Max, and a new confirm sheet opens for it
-            // once the outcome is cleared ([reconfirmLoweredMax]). Set before the executor can
-            // reach Idle.
+            // The lower Max becomes the amount, still a Max, and nothing more: the user taps
+            // Continue for a fresh confirm sheet and authenticates again. Set before the executor
+            // can reach Idle.
             _uiState.update {
                 it.copy(
                     maxAmount = loweredMax,
@@ -733,7 +723,6 @@ class InternalTransferViewModel @Inject constructor(
                     confirm = null
                 )
             }
-            reconfirmLoweredMax = true
             saveAmount()
             executor.acknowledge()
             return
@@ -764,10 +753,12 @@ class InternalTransferViewModel @Inject constructor(
     /**
      * For a pair whose typed bound uses it ([boundUsesWithdrawalCoreFee]), the live Core fee rule,
      * read where the Max is read and published while [generation] is current; null otherwise.
+     * Returns what was read.
      */
-    private suspend fun readWithdrawalCoreFee(from: SendBalance, to: SendBalance, generation: Int) {
+    private suspend fun readWithdrawalCoreFee(from: SendBalance, to: SendBalance, generation: Int): Dash? {
         val fee = if (boundUsesWithdrawalCoreFee(from, to)) service.withdrawalCoreFee() else null
         if (generation == balanceGeneration) _uiState.update { it.copy(withdrawalCoreFee = fee) }
+        return fee
     }
 
     /** Close on the sending overlay: the transfer continues on the app scope. */

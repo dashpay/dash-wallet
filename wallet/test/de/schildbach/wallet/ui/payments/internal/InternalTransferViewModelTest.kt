@@ -908,7 +908,7 @@ class InternalTransferViewModelTest {
     }
 
     @Test
-    fun `a Shielded Max whose fee changed opens a new confirm for the lower Max, never auto-submitted`() {
+    fun `a Shielded Max whose fee changed puts the lower Max in the field, and Continue opens a fresh confirm`() {
         val lowered = oneDash - Dash(500L)
         service.balances.getValue(SHIELDED).value = twoDash
         service.max[SHIELDED to CORE] = oneDash
@@ -925,6 +925,15 @@ class InternalTransferViewModelTest {
         )
 
         viewModel.onResultAcknowledged()
+        // The field holds the lowered Max, still a Max; no sheet opens and nothing is submitted.
+        assertEquals(ExternalSendStatus.Idle, viewModel.state.status)
+        assertNull(viewModel.state.confirm)
+        assertEquals(lowered, viewModel.state.amount)
+        assertTrue(viewModel.state.isMax)
+        assertEquals(1, service.transfers.size)
+
+        // Continue opens a fresh confirm sheet for the lowered Max.
+        viewModel.onContinue()
         val confirm = requireNotNull(viewModel.state.confirm)
         assertEquals(lowered, confirm.request.amount)
         assertTrue(confirm.request.isMax)
@@ -971,6 +980,28 @@ class InternalTransferViewModelTest {
         assertNull(again.state.confirm)
         assertNull(again.state.maxAmount)
         assertEquals(2, service.transfers.size)
+    }
+
+    @Test
+    fun `a failed Core fee read is retried with the Max known, until typing the Max fits at protocol 13`() {
+        service.balances.getValue(SHIELDED).value = twoDash
+        service.max[SHIELDED to CORE] = oneDash
+        service.withdrawalFee = null // the version read fails while the Max is read
+        val viewModel = buildViewModel()
+        viewModel.onSwap() // Shielded → Core
+        viewModel.type("1")
+        assertEquals(oneDash, viewModel.state.maxSendable)
+        assertNull(viewModel.state.withdrawalCoreFee)
+        assertTrue(viewModel.state.insufficientBalance)
+
+        // The balance does not change; the retry re-reads the rule (protocol 13).
+        service.withdrawalFee = Dash(0L)
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(Dash(0L), viewModel.state.withdrawalCoreFee)
+        assertEquals(oneDash, viewModel.state.limitFor(isMax = false))
+        assertFalse(viewModel.state.insufficientBalance)
+        assertTrue(viewModel.state.canContinue)
     }
 
     @Test

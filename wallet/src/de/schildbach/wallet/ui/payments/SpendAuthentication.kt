@@ -17,11 +17,23 @@
 
 package de.schildbach.wallet.ui.payments
 
+import androidx.fragment.app.FragmentActivity
+import org.dash.wallet.common.services.AuthenticationManager
+
 /**
- * `pinOnly` for the authentication of every Advanced payment (External Send, Internal Transfer):
- * always the PIN, never biometrics. Basic Send allows biometrics below the user's biometric limit,
- * but an Advanced payment has no enforceable upper bound on the debit: every fee shown is an
- * estimate (even a Core reserve depends on the inputs the send selects later), and nothing caps
- * the send at the approved total, so no total can be checked against that limit.
+ * The Confirm handoff of every Advanced payment (External Send, Internal Transfer): authenticate
+ * with the PIN, never biometrics, and run [submit] once only when that succeeds; a cancelled or
+ * failed authentication (null) submits nothing.
+ *
+ * Always the PIN: Basic Send allows biometrics below the user's biometric limit, but an Advanced
+ * payment has no enforceable upper bound on the debit. Every fee shown is an estimate (even a
+ * Core reserve depends on the inputs the send selects later), and nothing caps the send at the
+ * approved total, so no total can be checked against that limit.
  */
-internal const val ADVANCED_PAYMENT_PIN_ONLY = true
+internal suspend fun authenticateThenSubmit(
+    authManager: AuthenticationManager,
+    activity: FragmentActivity,
+    submit: () -> Unit
+) {
+    if (authManager.authenticate(activity, pinOnly = true) != null) submit()
+}

@@ -34,7 +34,6 @@ import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
-import de.schildbach.wallet.ui.payments.ADVANCED_PAYMENT_PIN_ONLY
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.shielded.toKeypadString
 import de.schildbach.wallet_test.R
@@ -611,12 +610,6 @@ class ExternalSendViewModelTest {
 
     // ── confirm and send ─────────────────────────────────────────────────────
 
-    /** Advanced payments have no enforceable upper bound on the debit: always the PIN. */
-    @Test
-    fun advancedPayments_alwaysRequireThePin() {
-        assertTrue(ADVANCED_PAYMENT_PIN_ONLY)
-    }
-
     @Test
     fun confirm_carriesTheExactRequest_andTheFee() {
         service.balances.getValue(SendBalance.CORE).value = twoDash
@@ -1032,7 +1025,7 @@ class ExternalSendViewModelTest {
      * NEW confirm sheet that needs a fresh Confirm (and authentication); it is never sent by itself.
      */
     @Test
-    fun shieldedMax_feeChanged_opensANewConfirmForTheLowerMax_neverAutoSubmitted() {
+    fun shieldedMax_feeChanged_putsTheLowerMaxInTheField_andContinueOpensAFreshConfirm() {
         val lowered = oneDash - Dash(500L)
         service.balances.getValue(SendBalance.SHIELDED).value = twoDash
         service.max[SendBalance.SHIELDED] = oneDash
@@ -1050,13 +1043,20 @@ class ExternalSendViewModelTest {
         assertEquals(R.string.external_send_not_sent_max_fee_changed, resultContentFor(done.result).message)
 
         viewModel.onResultAcknowledged()
+        // The field holds the lowered Max, still a Max; no sheet opens and nothing is submitted.
+        assertEquals(ExternalSendStatus.Idle, viewModel.uiState.value.status)
+        assertNull(viewModel.uiState.value.confirm)
+        assertEquals(lowered, viewModel.uiState.value.amount)
+        assertTrue(viewModel.uiState.value.isMax)
+        assertEquals(1, service.sends.size)
+
+        // Continue opens a fresh confirm sheet for the lowered Max.
+        viewModel.onAmountContinue()
         val confirm = requireNotNull(viewModel.uiState.value.confirm)
         assertEquals(lowered, confirm.request.amount)
         assertTrue(confirm.request.isMax)
         assertEquals(SendBalance.SHIELDED, confirm.request.source)
-        // Not submitted: only the first attempt reached the service.
         assertEquals(1, service.sends.size)
-        assertEquals(ExternalSendStatus.Idle, viewModel.uiState.value.status)
 
         // A fresh Confirm sends exactly the lower Max.
         service.sendResult = ExternalSendResult.Sent(null)
@@ -1108,6 +1108,30 @@ class ExternalSendViewModelTest {
         // The form keeps its own (confirmed) amount, never the lowered one.
         assertEquals(oneDash, viewModel.uiState.value.amount)
         assertEquals(1, service.sends.size)
+    }
+
+    @Test
+    fun shieldedToCore_aFailedCoreFeeRead_isRetried_withTheMaxKnown_untilTypingTheMaxFitsAt13() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = oneDash
+        service.withdrawalFee = null // the version read fails while the Max is read
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        viewModel.type("1")
+        assertEquals(oneDash, viewModel.uiState.value.maxSendable)
+        assertNull(viewModel.uiState.value.withdrawalCoreFee)
+        // Conservative while unknown: typing the Max does not fit.
+        assertTrue(viewModel.uiState.value.exceedsBalance)
+
+        // The balance does not change; the retry re-reads the rule (protocol 13).
+        service.withdrawalFee = Dash(0L)
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(Dash(0L), viewModel.uiState.value.withdrawalCoreFee)
+        assertEquals(oneDash, viewModel.uiState.value.limit)
+        assertFalse(viewModel.uiState.value.exceedsBalance)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
     }
 
     @Test
