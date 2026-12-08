@@ -150,20 +150,23 @@ internal fun reportSectionFailureLine(name: String, failureClass: String): Strin
     "\n[$name not collected: $failureClass]\n"
 
 /**
- * The report's "Last block seen" value: the SDK's header tip [height] and that
- * block's timestamp in UTC. The SDK reports 0 for either while it does not
- * know it, which is printed as unknown, never as block 0 or 1970.
+ * The report's "Last block seen" value: the SDK's header tip [height] and the
+ * SDK's tip timestamp in UTC. The SDK publishes the two separately, so while
+ * headers are catching up the time can be a later block's than [height]: they
+ * are labelled as two readings, never as one block's height and time. The SDK
+ * reports 0 for either while it does not know it, which is printed as unknown,
+ * never as block 0 or 1970.
  */
 internal fun sdkLastBlockSeen(height: Long, tipUnixSeconds: Long): String {
-    if (height <= 0) return "unknown"
+    val block = if (height > 0) height.toString() else "unknown"
     val time = if (tipUnixSeconds > 0) {
         SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'UTC'", Locale.US)
             .apply { timeZone = TimeZone.getTimeZone("UTC") }
             .format(Date(tipUnixSeconds * 1000))
     } else {
-        "time unknown"
+        "unknown"
     }
-    return "$height ($time)"
+    return "$block, tip time $time"
 }
 
 /**
