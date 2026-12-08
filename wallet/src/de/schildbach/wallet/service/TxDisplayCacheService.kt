@@ -135,6 +135,9 @@ class TxDisplayCacheService @Inject constructor(
         private const val SDK_RECORD_COUNT_WAIT_POLLS = 24
         private const val SDK_RECORD_COUNT_WAIT_INTERVAL_MS = 5_000L
         private val log = LoggerFactory.getLogger(TxDisplayCacheService::class.java)
+
+        /** The wait between attempts to build an empty history cache from the dashj wallet. */
+        private const val COLD_REBUILD_RETRY_DELAY_MS = 10_000L
     }
 
     // Single-threaded worker scope — all mutations to wrappedTransactionList, metadata,
@@ -365,17 +368,15 @@ class TxDisplayCacheService @Inject constructor(
                         return@flatMapLatest emptyFlow()
                     }
                 } else {
-                    // The same rule as the hydration above: a failed rebuild must not end
-                    // this subscription. Its row count is still a known zero, or its rows
-                    // are written, so the next emission retries it or takes the warm path.
-                    try {
-                        rebuildWrappedList(mask)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        log.warn("history rebuild from the dashj wallet failed; the next emission retries it", e)
-                        return@flatMapLatest emptyFlow()
-                    }
+                    // A failed rebuild must not end this subscription, and nothing else
+                    // runs it again: the wallet and the filter have not changed, and the
+                    // live Pager it would publish does not exist yet. So it is retried
+                    // here until it succeeds. A new wallet or filter cancels the wait, and
+                    // a retry decides its write mode afresh (updateDisplayCache).
+                    retryUntilSuccess(
+                        COLD_REBUILD_RETRY_DELAY_MS,
+                        onFailure = { e -> log.warn("history rebuild from the dashj wallet failed; retrying", e) }
+                    ) { rebuildWrappedList(mask) }
                 }
                 val allFilter = TxDirectionFilter(TxDirection.ALL, wallet)
                 walletData.observeTransactions(true, allFilter)
@@ -409,8 +410,8 @@ class TxDisplayCacheService @Inject constructor(
                 reconcileSafely("gift card rows") { reconcileGiftCardRows() }
 
                 // Against what the rows were last decorated with, not the previous
-                // emission: an emission that failed below is decorated with the next one.
-                val changedIds = metadataAppliedToRows.changedSince(newMetadata).mapTo(HashSet()) { it.toString() }
+                // emission, plus every row an emission that failed below had started on.
+                val changedIds = metadataAppliedToRows.startApplying(newMetadata).mapTo(HashSet()) { it.toString() }
                 reconcileSafely("group memos") { reconcileGroupMemos(changedIds) }
 
                 if (changedIds.isEmpty()) {
@@ -2270,23 +2271,56 @@ internal fun mergeDisplayEntryPreservingSdkStamped(
 internal fun dashjMayWriteDisplayRows(cutoverCommitted: Boolean): Boolean = !cutoverCommitted
 
 /**
- * The last map a collector finished applying, so that it can ask what changed since
- * then. A collector that compares each emission with the previous one loses the
- * changes of an emission it failed to apply: the next emission no longer differs.
+ * What a collector has finished applying of the maps it is given, so that it can
+ * ask what is left to apply. A collector that compares each emission with the
+ * previous one loses the changes of an emission it failed to apply: the next
+ * emission no longer differs.
+ *
+ * A failed emission may have applied some of its keys and not others, so a key it
+ * started on stays reported, whatever its value becomes, until [markApplied].
  * Not thread-safe: one collector owns it.
  */
 internal class AppliedBaseline<K, V> {
     private var applied: Map<K, V> = emptyMap()
+    private val started = HashSet<K>()
 
-    /** The keys whose value in [current] differs from the applied one, and the keys it no longer has. */
-    fun changedSince(current: Map<K, V>): Set<K> = buildSet {
-        current.forEach { (key, value) -> if (value != applied[key]) add(key) }
-        applied.keys.forEach { key -> if (key !in current) add(key) }
+    /**
+     * The keys to apply from [current]: those whose value differs from the applied
+     * one, those it no longer has, and those an earlier call returned that were
+     * never marked applied.
+     */
+    fun startApplying(current: Map<K, V>): Set<K> {
+        current.forEach { (key, value) -> if (value != applied[key]) started.add(key) }
+        applied.keys.forEach { key -> if (key !in current) started.add(key) }
+        return started.toSet()
     }
 
-    /** Call when everything [changedSince] reported for [current] has been applied. */
+    /** Call when every key [startApplying] returned for [current] has been applied. */
     fun markApplied(current: Map<K, V>) {
         applied = current
+        started.clear()
+    }
+}
+
+/**
+ * Runs [block] until it returns, waiting [delayMillis] after each failure.
+ * Cancellation ends it, including during the wait.
+ */
+internal suspend fun retryUntilSuccess(
+    delayMillis: Long,
+    onFailure: (Exception) -> Unit = {},
+    block: suspend () -> Unit
+) {
+    while (true) {
+        try {
+            block()
+            return
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            onFailure(e)
+            delay(delayMillis)
+        }
     }
 }
 

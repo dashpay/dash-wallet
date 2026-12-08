@@ -77,13 +77,54 @@ class TxDisplayCacheCollectorSurvivalTest {
         // The memo of "a" was edited and "b" removed, and decorating the rows failed:
         // markApplied is not reached.
         val edited = mapOf("a" to "edited")
-        assertEquals(setOf("a", "b"), baseline.changedSince(edited))
+        assertEquals(setOf("a", "b"), baseline.startApplying(edited))
 
         // The next emission carries the same values for "a" and "b" and one new row.
         val next = edited + ("c" to "memo")
-        assertEquals(setOf("a", "b", "c"), baseline.changedSince(next))
+        assertEquals(setOf("a", "b", "c"), baseline.startApplying(next))
 
         baseline.markApplied(next)
-        assertEquals(emptySet<String>(), baseline.changedSince(next))
+        assertEquals(emptySet<String>(), baseline.startApplying(next))
+    }
+
+    /** A failed emission may have written some rows: the row of "a" can hold "edited". */
+    @Test
+    fun `a key that was started on is reported even when its value returns to the applied one`() {
+        val baseline = AppliedBaseline<String, String>()
+        val original = mapOf("a" to "memo")
+        baseline.markApplied(original)
+
+        assertEquals(setOf("a"), baseline.startApplying(mapOf("a" to "edited")))
+
+        // The user puts the memo back before any emission was applied in full.
+        assertEquals(setOf("a"), baseline.startApplying(original))
+        baseline.markApplied(original)
+        assertEquals(emptySet<String>(), baseline.startApplying(original))
+    }
+
+    @Test
+    fun `a failing block is run again until it succeeds`() = runBlocking {
+        var attempts = 0
+        val failures = mutableListOf<String?>()
+        retryUntilSuccess(delayMillis = 1, onFailure = { failures += it.message }) {
+            attempts++
+            if (attempts < 3) throw IllegalStateException("attempt $attempts")
+        }
+        assertEquals(3, attempts)
+        assertEquals(listOf("attempt 1", "attempt 2"), failures)
+    }
+
+    @Test
+    fun `cancellation ends the retries`() {
+        var attempts = 0
+        assertThrows(CancellationException::class.java) {
+            runBlocking {
+                retryUntilSuccess(delayMillis = 1) {
+                    attempts++
+                    throw CancellationException("stop")
+                }
+            }
+        }
+        assertEquals(1, attempts)
     }
 }
