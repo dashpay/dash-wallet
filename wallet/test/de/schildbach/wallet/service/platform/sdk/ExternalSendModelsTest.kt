@@ -527,6 +527,22 @@ class ExternalSendModelsTest {
     }
 
     @Test
+    fun notSentReasonFor_theTopUpMinimumRefusal_isBelowTopUpMinimum_matchedExactly() {
+        assertEquals(
+            NotSentReason.BELOW_TOP_UP_MINIMUM,
+            notSentReasonFor(SdkWriteResult.NotBroadcast(BELOW_IDENTITY_TOP_UP_MINIMUM_REASON))
+        )
+        // Only the top-up's own reason: the text inside another failure is not that refusal.
+        assertEquals(
+            NotSentReason.GENERIC,
+            notSentReasonFor(
+                SdkWriteResult.NotBroadcast("wrapped", RuntimeException(BELOW_IDENTITY_TOP_UP_MINIMUM_REASON))
+            )
+        )
+        assertEquals(NotSentReason.GENERIC, notSentReasonFor(SdkWriteResult.NotBroadcast("a top-up is already in progress")))
+    }
+
+    @Test
     fun notSentReasonFor_platformShieldCapacityExceeded_isInsufficientFunds() {
         val error = DashSdkError.PlatformWallet.PlatformShieldCapacityExceeded("capacity exceeded")
         for (thrown in listOf<Throwable>(error, RuntimeException("shield failed", error))) {
@@ -536,6 +552,59 @@ class ExternalSendModelsTest {
                 NotSentReason.INSUFFICIENT_FUNDS,
                 notSentReasonFor(classified as SdkWriteResult.NotBroadcast)
             )
+        }
+    }
+
+    @Test
+    fun minimumSendAmount_isTheStaticProtocolMinimumOfEachPair() {
+        val b = SendBalance.entries
+        val expected = mapOf(
+            // → Platform: DPP min_output_amount, except the unshield.
+            (SendBalance.CORE to SendBalance.PLATFORM) to 500L,
+            (SendBalance.PLATFORM to SendBalance.PLATFORM) to 500L,
+            (SendBalance.IDENTITY to SendBalance.PLATFORM) to 500L,
+            // → Core withdrawals: 1 000 duffs to the recipient + the 190-duff Core fee on top.
+            (SendBalance.SHIELDED to SendBalance.CORE) to 1_000L,
+            (SendBalance.PLATFORM to SendBalance.CORE) to 1_000L,
+            (SendBalance.IDENTITY to SendBalance.CORE) to 1_000L,
+            (SendBalance.PLATFORM to SendBalance.IDENTITY) to 200L
+        )
+        for (source in b) {
+            for (destination in b) {
+                assertEquals(
+                    "$source → $destination",
+                    expected[source to destination]?.let(::Dash),
+                    minimumSendAmount(source, destination, isMax = false)
+                )
+                val max = if (source == SendBalance.SHIELDED && destination == SendBalance.CORE) {
+                    // The Max withdraws the amount itself: the whole gross minimum.
+                    Dash(ceilCreditsToDuffs(PLATFORM_MIN_WITHDRAWAL_CREDITS))
+                } else {
+                    expected[source to destination]?.let(::Dash)
+                }
+                assertEquals("$source → $destination Max", max, minimumSendAmount(source, destination, isMax = true))
+            }
+        }
+        assertEquals(Dash(1_190), minimumSendAmount(SendBalance.SHIELDED, SendBalance.CORE, isMax = true))
+        // The typed withdrawal minimum is exactly what coreWithdrawalCreditsOrNull accepts.
+        val typed = requireNotNull(minimumSendAmount(SendBalance.PLATFORM, SendBalance.CORE, isMax = false))
+        assertTrue(coreWithdrawalCreditsOrNull(typed.duffs * CREDITS_PER_DUFF) != null)
+        assertNull(coreWithdrawalCreditsOrNull((typed.duffs - 1) * CREDITS_PER_DUFF))
+    }
+
+    @Test
+    fun coreTopUpMinimum_appliesOnlyToANewCoreToIdentityLock() {
+        val minimum = Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)
+        for (source in SendBalance.entries) {
+            for (destination in SendBalance.entries) {
+                for (route in CoreTopUpRoute.entries + listOf<CoreTopUpRoute?>(null)) {
+                    val expected = minimum.takeIf {
+                        source == SendBalance.CORE && destination == SendBalance.IDENTITY &&
+                            route == CoreTopUpRoute.NEW_LOCK
+                    }
+                    assertEquals("$source → $destination $route", expected, coreTopUpMinimumAmount(source, destination, route))
+                }
+            }
         }
     }
 }

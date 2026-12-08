@@ -23,24 +23,29 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
+import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
 import de.schildbach.wallet.service.platform.sdk.ExternalSendServiceImpl
 import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.IdentityResolution
+import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
+import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import de.schildbach.wallet.service.platform.sdk.externalSendSupport
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
+import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -96,14 +101,37 @@ sealed class ExternalSendStatus {
 }
 
 /**
- * Whether a send from [source] to a Core address withdraws [amount][ExternalSendRequest.amount]
- * itself, with DPP taking the asset unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]) out of it:
- * a Shielded → Core Max. Every other withdrawal to Core withdraws the fee on top of the amount
- * (`ExternalSendServiceImpl.sendFromShielded`). Shared by the External Send and Internal
- * Transfer confirm sheets.
+ * Why the amount page blocks Continue for the amount entered, shown under the amount. Shared by
+ * the External Send and the Internal Transfer ([amountEntryProblem]).
  */
-internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isMax: Boolean): Boolean =
-    isMax && toCore && source == SendBalance.SHIELDED
+sealed class AmountEntryProblem {
+    /** The amount is above what the source can pay ("Insufficient funds", as the Send screen). */
+    object InsufficientFunds : AmountEntryProblem()
+
+    /** The amount is below the pair's [minimum] ([minimumSendAmount]); the send would refuse it. */
+    data class BelowMinimum(val minimum: Dash) : AmountEntryProblem()
+}
+
+/**
+ * What to say about [amount]: nothing for a zero (or empty) amount; else [insufficient] first
+ * (more than the source holds can never be sent, whatever the minimum), then an amount below
+ * [minimum]. Null when neither applies.
+ */
+/**
+ * The send-time top-up refusal of a new lock below the minimum
+ * ([NotSentReason.BELOW_TOP_UP_MINIMUM]): the first proof that the top-up needs a new lock, so the
+ * amount pages take it back to the amount (route [CoreTopUpRoute.NEW_LOCK], BelowMinimum) instead
+ * of showing a Not sent outcome. Shared by the External Send and the Internal Transfer.
+ */
+internal fun isTopUpMinimumRefusal(result: ExternalSendResult): Boolean =
+    (result as? ExternalSendResult.NotSent)?.reason == NotSentReason.BELOW_TOP_UP_MINIMUM
+
+internal fun amountEntryProblem(amount: Dash, insufficient: Boolean, minimum: Dash?): AmountEntryProblem? = when {
+    !amount.isPositive -> null
+    insufficient -> AmountEntryProblem.InsufficientFunds
+    minimum != null && amount.isLessThan(minimum) -> AmountEntryProblem.BelowMinimum(minimum)
+    else -> null
+}
 
 /** A Core → Core pair. */
 internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
@@ -203,6 +231,10 @@ data class ExternalSendConfirm(
  *   switch rounds fiat to two decimals, a dropped Max leaves its text): never re-parsed until
  *   the user edits the amount (see `ShieldedTransferViewModel`'s pinnedAmount).
  * @property identityResolution for an identity destination: null while checking.
+ * @property coreTopUpRoute for an identity destination, what a Core top-up of it would do now
+ *   ([ExternalSendService.coreTopUpRoute]): a new lock is held to the top-up minimum
+ *   ([coreTopUpMinimumAmount]). Null until read (treated as unknown: no minimum, the send decides);
+ *   read for the current destination only.
  * @property sourceChosenByUser the user picked [source] in the sheet; until then the first
  *   supported source is chosen automatically as the inputs arrive.
  * @property finished the user acknowledged a terminal outcome other than not-sent: the flow is
@@ -228,6 +260,7 @@ data class ExternalSendUIState(
     val hasIdentity: Boolean? = null,
     val destinationIsOwnIdentity: Boolean? = null,
     val identityResolution: IdentityResolution? = null,
+    val coreTopUpRoute: CoreTopUpRoute? = null,
     val balance: Dash? = null,
     val maxSendable: Dash? = null,
     val showSourceSheet: Boolean = false,
@@ -309,8 +342,27 @@ data class ExternalSendUIState(
     private val maxIsTheBound: Boolean
         get() = destination?.let { maxBoundsAmount(source, balanceKindOf(it)) } == true
 
+    /**
+     * The amount is above [limit], or above the known [balance] even while [limit] is unknown
+     * (a pair whose Max is its bound, with that Max not read): no pair can send more than the
+     * source holds, so that is reported, not only blocked.
+     */
     val exceedsBalance: Boolean
-        get() = limit?.let { amount.isGreaterThan(it) } == true
+        get() = limit?.let { amount.isGreaterThan(it) } == true || balance?.let { amount.isGreaterThan(it) } == true
+
+    /**
+     * The least amount the selected pair accepts ([minimumSendAmount]), or for a Core top-up that
+     * builds a new lock the top-up minimum ([coreTopUpMinimumAmount]); null without one.
+     */
+    val minimumAmount: Dash?
+        get() = destination?.let {
+            val kind = balanceKindOf(it)
+            minimumSendAmount(source, kind, isMax) ?: coreTopUpMinimumAmount(source, kind, coreTopUpRoute)
+        }
+
+    /** Why Continue is blocked for the amount entered, shown under the amount ([amountEntryProblem]). */
+    val amountProblem: AmountEntryProblem?
+        get() = amountEntryProblem(amount, exceedsBalance, minimumAmount)
 
     /** An identity destination must be confirmed to exist (AC8); NotFound or Unknown blocks. */
     val identityBlocks: Boolean
@@ -325,6 +377,7 @@ data class ExternalSendUIState(
             balance != null &&
             limit != null &&
             !exceedsBalance &&
+            amountProblem == null &&
             (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
             !identityBlocks &&
             formEditable
@@ -413,6 +466,7 @@ class ExternalSendViewModel internal constructor(
     private var balanceGeneration = 0
     private var identityJob: Job? = null
     private var ownIdentityJob: Job? = null
+    private var topUpRouteJob: Job? = null
     private var feeJob: Job? = null
 
     init {
@@ -450,9 +504,16 @@ class ExternalSendViewModel internal constructor(
                     is ExternalSendExecution.Sending -> ExternalSendStatus.Sending(
                         hasShieldedLeg(execution.request.source, balanceKindOf(execution.request.destination))
                     )
-                    is ExternalSendExecution.Finished -> ExternalSendStatus.Done(execution.result)
+                    is ExternalSendExecution.Finished -> if (returnsToAmount(execution)) {
+                        ExternalSendStatus.Idle
+                    } else {
+                        ExternalSendStatus.Done(execution.result)
+                    }
                 }
                 _uiState.update { it.copy(status = status) }
+                if (execution is ExternalSendExecution.Finished && returnsToAmount(execution)) {
+                    onTopUpMinimumRefused()
+                }
             }
             .launchIn(viewModelScope)
     }
@@ -561,6 +622,7 @@ class ExternalSendViewModel internal constructor(
                 destination = destination,
                 destinationIsOwnIdentity = if (sameDestination) it.destinationIsOwnIdentity else null,
                 identityResolution = if (sameDestination) it.identityResolution else null,
+                coreTopUpRoute = if (sameDestination) it.coreTopUpRoute else null,
                 sourceChosenByUser = it.sourceChosenByUser && sameDestination,
                 amountText = amount?.toKeypadString() ?: if (sameDestination) it.amountText else "0",
                 dashMode = if (amount != null) true else it.dashMode,
@@ -578,6 +640,8 @@ class ExternalSendViewModel internal constructor(
         if (!sameDestination || _uiState.value.identityResolution == null) {
             checkIdentity(destination)
         }
+        // Re-read on every entry: a lock may have been built or completed since.
+        checkCoreTopUpRoute(destination)
         if (!autoPickSource()) {
             restartBalance()
         }
@@ -780,12 +844,92 @@ class ExternalSendViewModel internal constructor(
         }
     }
 
+    /**
+     * Read [ExternalSendUIState.coreTopUpRoute] for [destination] (off the main thread, in the
+     * service). A read for an earlier destination is cancelled, and a result lands only while
+     * [destination] is still the one shown, so a stale route never applies to another identity.
+     * The route on show is kept until the new one lands: it was read for this same identity.
+     */
+    private fun checkCoreTopUpRoute(destination: SendDestination) {
+        topUpRouteJob?.cancel()
+        topUpRouteJob = null
+        if (destination !is SendDestination.Identity) return
+        val id = destination.identityIdBase58
+        topUpRouteJob = viewModelScope.launch {
+            val route = service.coreTopUpRoute(id)
+            _uiState.update { if (it.destination == destination) it.copy(coreTopUpRoute = route) else it }
+        }
+    }
+
+    /**
+     * [request]'s amount is below the least its pair accepts now: the static minimum, or the Core
+     * top-up minimum once a new lock is known for the shown destination ([coreTopUpMinimumAmount]).
+     * A route that lands while the sheet is open is applied here, so Confirm closes the sheet
+     * instead of doing nothing.
+     */
+    private fun belowMinimumNow(request: ExternalSendRequest): Boolean {
+        val state = _uiState.value
+        val kind = balanceKindOf(request.destination)
+        val route = state.coreTopUpRoute.takeIf { state.destination == request.destination }
+        val minimum = minimumSendAmount(request.source, kind, request.isMax)
+            ?: coreTopUpMinimumAmount(request.source, kind, route)
+        return minimum != null && request.amount.isLessThan(minimum)
+    }
+
+    /**
+     * A finished send that goes back to the amount instead of an outcome: the top-up minimum
+     * refusal ([isTopUpMinimumRefusal]) of a request to the destination on show. Any other screen
+     * state (another destination) shows it as a Not sent outcome, so the user still learns the
+     * top-up was not sent.
+     */
+    private fun returnsToAmount(execution: ExternalSendExecution.Finished): Boolean =
+        isTopUpMinimumRefusal(execution.result) && _uiState.value.destination == execution.request.destination
+
+    /**
+     * The send to the destination on show was refused as a new top-up lock below the minimum
+     * ([isTopUpMinimumRefusal]): nothing was sent. Back to the amount, as a Not sent outcome
+     * acknowledged (Max dropped, its amount kept), with the route a new lock for that destination
+     * (the one on show, [returnsToAmount]) so the page shows BelowMinimum and Continue stays
+     * blocked. No outcome screen, and no route re-read now (a read in flight is dropped): the send just established the new lock.
+     */
+    private fun onTopUpMinimumRefused() {
+        topUpRouteJob?.cancel()
+        topUpRouteJob = null
+        feeJob?.cancel()
+        _uiState.update {
+            it.copy(
+                confirm = null,
+                coreTopUpRoute = CoreTopUpRoute.NEW_LOCK,
+                maxAmount = null,
+                maxPending = false,
+                pinnedAmount = if (it.isMax) it.amount else it.pinnedAmount
+            )
+        }
+        saveAmount()
+        executor.acknowledge()
+    }
+
     // ── Confirm and send ─────────────────────────────────────────────────────
 
+    /**
+     * Continue: opens the confirm sheet at once, never waiting. For a Core → Identity send it also
+     * starts a fresh top-up route read ([checkCoreTopUpRoute], not awaited) whose result replaces
+     * the cached route when it lands, so a stale UNKNOWN or RESUMES_LOCK is always re-checked. A
+     * new lock that lands while the sheet is open makes Confirm ([confirmedRequest], [submit])
+     * close it back to the amount page with BelowMinimum. A Confirm before the read lands
+     * proceeds; [SdkTransparentTopUp]'s send-time check refuses a sub-minimum new lock.
+     */
     fun onAmountContinue() {
         val state = _uiState.value
         if (!state.canContinueAmount) return
         val destination = state.destination ?: return
+        openConfirm(state, destination)
+        if (state.source == SendBalance.CORE && destination is SendDestination.Identity) {
+            checkCoreTopUpRoute(destination)
+        }
+    }
+
+    private fun openConfirm(state: ExternalSendUIState, destination: SendDestination) {
         // The SDK wallet is captured here, without suspending: the send is refused unless the
         // same wallet is still bound when it runs.
         val request = ExternalSendRequest(
@@ -841,11 +985,19 @@ class ExternalSendViewModel internal constructor(
      * balance became unknown with the sheet up (e.g. a shielded spend began reconciling), the
      * sheet is closed (as [onDismissConfirm]) and null returned, so Confirm returns the user to
      * the amount step instead of doing nothing; [submit] re-checks the same after authentication.
+     * So is a request below its pair's minimum as known now ([belowMinimumNow]: a Core top-up
+     * route that landed after the sheet opened), and the amount page then shows BelowMinimum.
      */
     fun confirmedRequest(): ExternalSendRequest? {
         val state = _uiState.value
         val confirm = state.confirm ?: return null
         if (state.balance == null) {
+            onDismissConfirm()
+            return null
+        }
+        // A route read after the sheet opened (Continue's wait timed out) can rule the amount
+        // out: back to the amount page, which says why.
+        if (belowMinimumNow(confirm.request)) {
             onDismissConfirm()
             return null
         }
@@ -859,12 +1011,13 @@ class ExternalSendViewModel internal constructor(
      * (`sendableShieldedBalance`). Only that readiness is re-checked, not the live amount: the
      * captured [request] is what the user authorized. That refusal closes the sheet (as
      * [onDismissConfirm]), so the user lands back on the amount step instead of re-authenticating
-     * against a Confirm that does nothing.
+     * against a Confirm that does nothing. The same for a request below its pair's minimum as
+     * known now ([belowMinimumNow]).
      */
     fun submit(request: ExternalSendRequest): Boolean {
         val state = _uiState.value
         if (state.confirm?.request != request) return false
-        if (state.balance == null) {
+        if (state.balance == null || belowMinimumNow(request)) {
             onDismissConfirm()
             return false
         }
@@ -888,6 +1041,9 @@ class ExternalSendViewModel internal constructor(
         val status = _uiState.value.status as? ExternalSendStatus.Done ?: return
         if (status.result is ExternalSendResult.NotSent) {
             executor.acknowledge()
+            // The send may have built or completed a top-up lock (an earlier one completed
+            // instead, say): what the next top-up would do is read again.
+            _uiState.value.destination?.let(::checkCoreTopUpRoute)
             // Max is chosen again deliberately; the amount it was stays exact.
             _uiState.update {
                 it.copy(

@@ -299,6 +299,30 @@ private fun ConfirmNotes(notes: List<ConfirmNote>) {
     }
 }
 
+/**
+ * Under the From / To cards: why Continue is blocked for the amount entered
+ * ([AmountEntryProblem]), red, centred, as the other status lines of the Advanced amount pages.
+ * Nothing when [problem] is null. Shared by the External Send and the Internal Transfer.
+ */
+@Composable
+internal fun AmountProblemText(problem: AmountEntryProblem?) {
+    val text = when (problem) {
+        null -> return
+        AmountEntryProblem.InsufficientFunds -> stringResource(R.string.send_coins_error_insufficient_money)
+        is AmountEntryProblem.BelowMinimum ->
+            stringResource(R.string.advanced_send_below_minimum, problem.minimum.toDisplayString())
+    }
+    Text(
+        text = text,
+        style = MyTheme.Typography.BodySmall,
+        color = LocalDashColors.current.red,
+        textAlign = TextAlign.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp)
+    )
+}
+
 // ── Progress and outcome ────────────────────────────────────────────────────
 
 /**
@@ -482,6 +506,9 @@ internal fun notSentMessageFor(reason: NotSentReason): Int = when (reason) {
     NotSentReason.IN_PROGRESS -> R.string.external_send_not_sent_in_progress
     NotSentReason.BALANCE_CHANGED -> R.string.external_send_not_sent_balance_changed
     NotSentReason.EARLIER_TOP_UP_COMPLETED -> R.string.external_send_not_sent_earlier_top_up_completed
+    // The screen of that destination / pair turns it into BelowMinimum ([isTopUpMinimumRefusal]);
+    // any other screen that collects it shows it as an ordinary Not sent.
+    NotSentReason.BELOW_TOP_UP_MINIMUM -> R.string.external_send_not_sent_generic
     NotSentReason.OWN_SHIELDED_ADDRESS -> R.string.external_send_not_sent_own_shielded_address
     NotSentReason.GENERIC -> R.string.external_send_not_sent_generic
 }

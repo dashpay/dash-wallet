@@ -19,8 +19,10 @@ package de.schildbach.wallet.ui.payments.send
 
 import androidx.lifecycle.SavedStateHandle
 import de.schildbach.wallet.service.platform.sdk.Bech32m
+import de.schildbach.wallet.service.platform.sdk.CORE_MIN_IDENTITY_TOP_UP_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
@@ -59,6 +61,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -106,10 +109,22 @@ class ExternalSendViewModelTest {
         override fun observeHasIdentity(): Flow<Boolean?> = hasIdentity
         override suspend fun isOwnIdentity(identityIdBase58: String): Boolean? = ownIdentity
         override suspend fun resolveIdentity(identityIdBase58: String): IdentityResolution = resolution
+
+        var topUpRoute: CoreTopUpRoute = CoreTopUpRoute.NEW_LOCK
+
+        /** When set for an identity, [coreTopUpRoute] answers from it (a slow lock lookup). */
+        val topUpRouteGates = mutableMapOf<String, CompletableDeferred<CoreTopUpRoute>>()
+        val topUpRouteReads = mutableListOf<String>()
+        override suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute {
+            topUpRouteReads += identityIdBase58
+            return topUpRouteGates[identityIdBase58]?.await() ?: topUpRoute
+        }
         /** When set, [estimateFee] suspends on it (a slow fee read). */
         var feeGate: CompletableDeferred<Unit>? = null
         var lastFeeIsMax: Boolean? = null
+        var feeReads = 0
         override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance, isMax: Boolean): FeeEstimate? {
+            feeReads++
             lastFeeIsMax = isMax
             feeGate?.await()
             return fee
@@ -1883,5 +1898,467 @@ class ExternalSendViewModelTest {
         assertEquals(2, service.platformResumes)
         buildViewModel()
         assertEquals(3, service.platformResumes)
+    }
+
+    // ── amount entry: insufficient funds and the pair minimums ───────────────
+
+    /** An amount page for [source] → [destination] with [amount] typed, 2 DASH balance and Max. */
+    private fun amountState(
+        source: SendBalance,
+        destination: SendDestination,
+        amount: Dash,
+        isMax: Boolean = false
+    ) = ExternalSendUIState(
+        step = ExternalSendStep.AMOUNT,
+        destination = destination,
+        source = source,
+        hasIdentity = true,
+        destinationIsOwnIdentity = false,
+        identityResolution = IdentityResolution.Found("alice"),
+        amountText = amount.toKeypadString(),
+        maxAmount = if (isMax) amount else null,
+        balance = twoDash,
+        maxSendable = if (isMax) amount else oneDash
+    )
+
+    private fun assertBelowMinimum(state: ExternalSendUIState, minimum: Long) {
+        assertEquals(AmountEntryProblem.BelowMinimum(Dash(minimum)), state.amountProblem)
+        assertFalse(state.canContinueAmount)
+    }
+
+    private fun assertAllowed(state: ExternalSendUIState) {
+        assertNull(state.amountProblem)
+        assertTrue(state.canContinueAmount)
+    }
+
+    @Test
+    fun toPlatform_belowThePlatformMinimumOutput_isBlockedAndSaysWhy_fromCorePlatformAndIdentity() {
+        val toPlatform = SendDestination.Platform(platformAddress)
+        for (source in listOf(SendBalance.CORE, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+            // QA: 400 duffs → Platform reached the confirm sheet and failed there.
+            assertBelowMinimum(amountState(source, toPlatform, Dash(400)), 500)
+            assertBelowMinimum(amountState(source, toPlatform, Dash(499)), 500)
+            assertAllowed(amountState(source, toPlatform, Dash(500)))
+        }
+        // The unshield has no output minimum.
+        assertAllowed(amountState(SendBalance.SHIELDED, toPlatform, Dash(1)))
+    }
+
+    @Test
+    fun toCore_belowTheWithdrawalMinimum_isBlockedAndSaysWhy_fromShieldedPlatformAndIdentity() {
+        val toCore = SendDestination.Core(coreAddress)
+        for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+            // The Core fee is withdrawn on top: 1 000 + 190 = 1 190 duffs, DPP's minimum.
+            assertBelowMinimum(amountState(source, toCore, Dash(999)), 1_000)
+            assertAllowed(amountState(source, toCore, Dash(1_000)))
+        }
+        // Core → Core is no withdrawal.
+        assertAllowed(amountState(SendBalance.CORE, toCore, Dash(999)))
+    }
+
+    @Test
+    fun shieldedToCoreMax_withdrawsTheAmountItself_soItNeedsTheWholeWithdrawalMinimum() {
+        val toCore = SendDestination.Core(coreAddress)
+        val minimum = 1_000 + WITHDRAWAL_CORE_FEE_DUFFS
+        assertBelowMinimum(amountState(SendBalance.SHIELDED, toCore, Dash(minimum - 1), isMax = true), minimum)
+        assertAllowed(amountState(SendBalance.SHIELDED, toCore, Dash(minimum), isMax = true))
+        // A Platform or Identity Max pays the recipient the amount: the typed minimum applies.
+        assertAllowed(amountState(SendBalance.PLATFORM, toCore, Dash(1_000), isMax = true))
+    }
+
+    @Test
+    fun platformToIdentity_belowTheIdentityFundingMinimum_isBlocked() {
+        val toIdentity = SendDestination.Identity(identityId)
+        assertBelowMinimum(amountState(SendBalance.PLATFORM, toIdentity, Dash(199)), 200)
+        assertAllowed(amountState(SendBalance.PLATFORM, toIdentity, Dash(200)))
+        assertAllowed(amountState(SendBalance.SHIELDED, toIdentity, Dash(1)))
+    }
+
+    @Test
+    fun aZeroAmount_showsNoProblem() {
+        val state = amountState(SendBalance.CORE, SendDestination.Platform(platformAddress), Dash.ZERO)
+        assertNull(state.amountProblem)
+        assertFalse(state.canContinueAmount)
+    }
+
+    @Test
+    fun anAmountAboveTheBalance_isInsufficient_evenWhileTheMaxThatBoundsThePairIsUnknown() {
+        // QA: 9.5 DASH typed against 2.7112818 on Platform → Core; Max unknown.
+        for (destination in listOf(SendDestination.Core(coreAddress), SendDestination.Identity(identityId))) {
+            val state = amountState(SendBalance.PLATFORM, destination, Dash(950_000_000L))
+                .copy(balance = Dash(271_128_180L), maxSendable = null)
+            assertNull(state.limit)
+            assertTrue(state.exceedsBalance)
+            assertEquals(AmountEntryProblem.InsufficientFunds, state.amountProblem)
+            assertFalse(state.canContinueAmount)
+            // Under the balance it stays blocked (unknown Max), with nothing claimed.
+            val under = state.copy(amountText = "1")
+            assertFalse(under.exceedsBalance)
+            assertNull(under.amountProblem)
+            assertFalse(under.canContinueAmount)
+        }
+        // A pair bounded by its known Max: above the Max is insufficient too.
+        val overMax = amountState(SendBalance.SHIELDED, SendDestination.Shielded(shieldedAddress), Dash.COIN * 3L)
+        assertEquals(AmountEntryProblem.InsufficientFunds, overMax.amountProblem)
+    }
+
+    @Test
+    fun insufficientFunds_isReportedBeforeTheMinimum() {
+        val state = amountState(SendBalance.PLATFORM, SendDestination.Platform(platformAddress), Dash(400))
+            .copy(balance = Dash(300), maxSendable = null)
+        assertEquals(AmountEntryProblem.InsufficientFunds, state.amountProblem)
+        assertFalse(state.canContinueAmount)
+    }
+
+    @Test
+    fun aTypedAmountBelowThePlatformMinimum_neverOpensTheConfirmSheet() {
+        service.balances.getValue(SendBalance.CORE).value = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        viewModel.type("0.000004")
+        assertEquals(AmountEntryProblem.BelowMinimum(Dash(500)), viewModel.uiState.value.amountProblem)
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+        viewModel.onAmountContinue()
+        assertNull(viewModel.uiState.value.confirm)
+
+        // Exactly the minimum: Continue opens the sheet.
+        viewModel.onKeyInput("back_long")
+        assertNull(viewModel.uiState.value.amountProblem)
+        viewModel.type("0.000005")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+        viewModel.onAmountContinue()
+        assertEquals(Dash(500), viewModel.uiState.value.confirm?.request?.amount)
+    }
+
+    @Test
+    fun amountEntryProblem_order_zeroThenInsufficientThenMinimum() {
+        val minimum = Dash(500)
+        assertNull(amountEntryProblem(Dash.ZERO, insufficient = true, minimum = minimum))
+        assertEquals(AmountEntryProblem.InsufficientFunds, amountEntryProblem(Dash(1), true, minimum))
+        assertEquals(AmountEntryProblem.BelowMinimum(minimum), amountEntryProblem(Dash(499), false, minimum))
+        assertNull(amountEntryProblem(Dash(500), false, minimum))
+        assertNull(amountEntryProblem(Dash(1), false, null))
+    }
+
+    // ── amount entry: the Core identity top-up minimum (a new lock only) ─────
+
+    private val otherIdentityId = Base58.encode(ByteArray(32) { (it + 1).toByte() })
+
+    /** Core → the user's own identity [id] on the amount page, 1 DASH on Core. */
+    private fun coreTopUpViewModel(id: String = identityId): ExternalSendViewModel {
+        service.ownIdentity = true
+        service.balances.getValue(SendBalance.CORE).value = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(id)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        assertEquals(SendSupport.SUPPORTED, viewModel.uiState.value.supportOf(SendBalance.CORE))
+        return viewModel
+    }
+
+    @Test
+    fun coreToIdentity_aFreshTopUpBelowTheTopUpMinimum_isBlockedAndSaysWhy_andNeverOpensTheSheet() {
+        service.topUpRoute = CoreTopUpRoute.NEW_LOCK
+        val viewModel = coreTopUpViewModel()
+        assertEquals(listOf(identityId), service.topUpRouteReads)
+        assertEquals(CoreTopUpRoute.NEW_LOCK, viewModel.uiState.value.coreTopUpRoute)
+        // 50 499 duffs: reached the confirm sheet and failed at send time before.
+        viewModel.type("0.00050499")
+        assertEquals(
+            AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)),
+            viewModel.uiState.value.amountProblem
+        )
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+        viewModel.onAmountContinue()
+        assertNull(viewModel.uiState.value.confirm)
+
+        // Exactly the minimum: Continue opens the sheet.
+        viewModel.onKeyInput("back_long")
+        viewModel.type("0.000505")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+        viewModel.onAmountContinue()
+        assertEquals(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS), viewModel.uiState.value.confirm?.request?.amount)
+    }
+
+    @Test
+    fun coreToIdentity_withAResumableLock_isNotHeldToTheTopUpMinimum() {
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        val viewModel = coreTopUpViewModel()
+        viewModel.type("0.0001")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+        viewModel.onAmountContinue()
+        assertEquals(Dash(10_000), viewModel.uiState.value.confirm?.request?.amount)
+    }
+
+    @Test
+    fun coreToIdentity_anUnknownRoute_isNotBlocked_theSendDecides() {
+        service.topUpRoute = CoreTopUpRoute.UNKNOWN
+        val viewModel = coreTopUpViewModel()
+        viewModel.type("0.0001")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun coreToIdentity_whileTheRouteIsUnread_aBelowMinimumAmountIsNotBlocked_untilANewLockIsKnown() {
+        // A read that never returns (SDK not started) must not leave Continue off without a word:
+        // an unread route is unknown, and the send decides.
+        val gate = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGates[identityId] = gate
+        val viewModel = coreTopUpViewModel()
+        assertNull(viewModel.uiState.value.coreTopUpRoute)
+        viewModel.type("0.0001")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+
+        // Once a new lock is known, the same amount is blocked and says why.
+        gate.complete(CoreTopUpRoute.NEW_LOCK)
+        assertEquals(
+            AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)),
+            viewModel.uiState.value.amountProblem
+        )
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun coreToIdentity_aRouteReadForAnEarlierIdentity_neverAppliesToTheNewOne() {
+        val first = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGates[identityId] = first
+        val viewModel = coreTopUpViewModel()
+        // The user goes back and picks another own identity, which has a resumable lock.
+        service.topUpRouteGates[otherIdentityId] = CompletableDeferred(CoreTopUpRoute.RESUMES_LOCK)
+        viewModel.onBack()
+        viewModel.goToAmount(otherIdentityId)
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, viewModel.uiState.value.coreTopUpRoute)
+        // The first identity's late answer is dropped.
+        first.complete(CoreTopUpRoute.NEW_LOCK)
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, viewModel.uiState.value.coreTopUpRoute)
+        viewModel.type("0.0001")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun coreToIdentity_aNotSentOutcome_readsTheRouteAgain() {
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED)
+        val viewModel = coreTopUpViewModel()
+        viewModel.type("0.0001")
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        assertTrue(viewModel.submit(request))
+        // The earlier lock was completed instead: the next top-up builds a new one.
+        service.topUpRoute = CoreTopUpRoute.NEW_LOCK
+        viewModel.onResultAcknowledged()
+        assertEquals(CoreTopUpRoute.NEW_LOCK, viewModel.uiState.value.coreTopUpRoute)
+        assertEquals(
+            AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)),
+            viewModel.uiState.value.amountProblem
+        )
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun theTopUpMinimum_appliesOnlyToCoreToIdentity() {
+        val toIdentity = SendDestination.Identity(identityId)
+        for (source in listOf(SendBalance.PLATFORM, SendBalance.SHIELDED)) {
+            val state = amountState(source, toIdentity, Dash(10_000)).copy(coreTopUpRoute = CoreTopUpRoute.NEW_LOCK)
+            assertNull(state.amountProblem)
+            assertTrue(state.canContinueAmount)
+        }
+        val toPlatform = amountState(SendBalance.CORE, SendDestination.Platform(platformAddress), Dash(10_000))
+            .copy(coreTopUpRoute = CoreTopUpRoute.NEW_LOCK)
+        assertNull(toPlatform.amountProblem)
+        assertTrue(toPlatform.canContinueAmount)
+    }
+
+    // ── Continue never waits; it re-reads the Core top-up route ──────────────
+
+    /** Core → own identity with a sub-minimum amount typed, the first route read held open. */
+    private fun pendingCoreTopUp(): Pair<ExternalSendViewModel, CompletableDeferred<CoreTopUpRoute>> {
+        val gate = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGates[identityId] = gate
+        val viewModel = coreTopUpViewModel()
+        viewModel.type("0.0001")
+        assertNull(viewModel.uiState.value.coreTopUpRoute)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+        return viewModel to gate
+    }
+
+    @Test
+    fun continue_opensTheSheetAtOnce_withTheRouteUnreadOrUnknown() {
+        val (unread, _) = pendingCoreTopUp()
+        unread.onAmountContinue()
+        assertEquals(Dash(10_000), unread.uiState.value.confirm?.request?.amount)
+
+        service.topUpRouteGates.clear()
+        service.topUpRoute = CoreTopUpRoute.UNKNOWN
+        val unknown = coreTopUpViewModel()
+        unknown.type("0.0001")
+        unknown.onAmountContinue()
+        assertEquals(Dash(10_000), unknown.uiState.value.confirm?.request?.amount)
+    }
+
+    @Test
+    fun continue_readsTheRouteAgain_soACachedUnknownIsRefreshed() {
+        service.topUpRoute = CoreTopUpRoute.UNKNOWN
+        val viewModel = coreTopUpViewModel()
+        assertEquals(CoreTopUpRoute.UNKNOWN, viewModel.uiState.value.coreTopUpRoute)
+        val reads = service.topUpRouteReads.size
+        viewModel.type("0.0001")
+        // An identity attached since: the next top-up builds a new lock.
+        service.topUpRoute = CoreTopUpRoute.NEW_LOCK
+        viewModel.onAmountContinue()
+        assertEquals(reads + 1, service.topUpRouteReads.size)
+        assertEquals(CoreTopUpRoute.NEW_LOCK, viewModel.uiState.value.coreTopUpRoute)
+        // The sheet opened at once; Confirm now takes the user back to the page, which says why.
+        assertNull(viewModel.confirmedRequest())
+        assertNull(viewModel.uiState.value.confirm)
+        assertEquals(
+            AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)),
+            viewModel.uiState.value.amountProblem
+        )
+        assertTrue(service.sends.isEmpty())
+    }
+
+    @Test
+    fun continue_onlyReadsTheRouteForCoreToIdentity() {
+        service.balances.getValue(SendBalance.CORE).value = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        viewModel.type("0.001")
+        viewModel.onAmountContinue()
+        assertNotNull(viewModel.uiState.value.confirm)
+        assertTrue(service.topUpRouteReads.isEmpty())
+    }
+
+    @Test
+    fun aNewLockLandingWhileTheSheetIsOpen_closesItOnConfirm_neverADeadConfirm() {
+        val (viewModel, _) = pendingCoreTopUp()
+        val fresh = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGates[identityId] = fresh
+        viewModel.onAmountContinue()
+        assertNotNull(viewModel.uiState.value.confirm)
+        fresh.complete(CoreTopUpRoute.NEW_LOCK)
+        assertNull(viewModel.confirmedRequest())
+        assertNull(viewModel.uiState.value.confirm)
+        assertEquals(
+            AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)),
+            viewModel.uiState.value.amountProblem
+        )
+        assertTrue(service.sends.isEmpty())
+    }
+
+    @Test
+    fun aNewLockLandingDuringAuthentication_refusesTheSubmit_andClosesTheSheet() {
+        val (viewModel, _) = pendingCoreTopUp()
+        val fresh = CompletableDeferred<CoreTopUpRoute>()
+        service.topUpRouteGates[identityId] = fresh
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        fresh.complete(CoreTopUpRoute.NEW_LOCK)
+        assertFalse(viewModel.submit(request))
+        assertNull(viewModel.uiState.value.confirm)
+        assertTrue(service.sends.isEmpty())
+    }
+
+    @Test
+    fun confirmWhileTheFreshReadIsInFlight_proceeds_theSendTimeCheckIsTheBackstop() {
+        val (viewModel, _) = pendingCoreTopUp()
+        service.topUpRouteGates[identityId] = CompletableDeferred()
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        assertTrue(viewModel.submit(request))
+        assertEquals(listOf(request), service.sends.map { it.copy(coreMaxFee = null) })
+    }
+
+    @Test
+    fun editingTheAmountThenContinue_alwaysOpensTheSheet_andNothingOpensWithoutATap() {
+        val (viewModel, gate) = pendingCoreTopUp()
+        viewModel.onAmountContinue()
+        viewModel.onDismissConfirm()
+        viewModel.type("1")
+        gate.complete(CoreTopUpRoute.RESUMES_LOCK)
+        // A route landing never opens a sheet by itself.
+        assertNull(viewModel.uiState.value.confirm)
+        viewModel.onKeyInput("back")
+        assertNull(viewModel.uiState.value.confirm)
+        // Every tap opens the sheet for the amount on show.
+        viewModel.type("2")
+        viewModel.onAmountContinue()
+        assertEquals(Dash(12_000), viewModel.uiState.value.confirm?.request?.amount)
+    }
+
+    // ── the send-time top-up minimum refusal: back to the amount ─────────────
+
+    @Test
+    fun theSendTimeTopUpMinimumRefusal_returnsToTheAmountWithBelowMinimum_notANotSentOutcome() {
+        // The page thought a lock would be resumed (or could not tell); the send found a new one.
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.BELOW_TOP_UP_MINIMUM)
+        val viewModel = coreTopUpViewModel()
+        viewModel.type("0.0001")
+        viewModel.onAmountContinue()
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+        assertEquals(1, service.sends.size)
+
+        with(viewModel.uiState.value) {
+            assertEquals(ExternalSendStatus.Idle, status)
+            assertNull(confirm)
+            assertFalse(finished)
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(CoreTopUpRoute.NEW_LOCK, coreTopUpRoute)
+            assertEquals(AmountEntryProblem.BelowMinimum(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS)), amountProblem)
+            assertFalse(canContinueAmount)
+            assertEquals(Dash(10_000), amount)
+        }
+        assertEquals(ExternalSendExecution.Idle, executor.state.value)
+        // Continue stays blocked: nothing else is sent.
+        viewModel.onAmountContinue()
+        assertNull(viewModel.uiState.value.confirm)
+        assertEquals(1, service.sends.size)
+    }
+
+    @Test
+    fun otherNotSentReasons_keepTheirOutcome() {
+        service.topUpRoute = CoreTopUpRoute.RESUMES_LOCK
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.GENERIC)
+        val viewModel = coreTopUpViewModel()
+        viewModel.type("0.0001")
+        viewModel.onAmountContinue()
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+        assertEquals(
+            ExternalSendStatus.Done(ExternalSendResult.NotSent(NotSentReason.GENERIC)),
+            viewModel.uiState.value.status
+        )
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, viewModel.uiState.value.coreTopUpRoute)
+    }
+
+    @Test
+    fun theTopUpMinimumRefusal_ofAnotherDestination_isAnOrdinaryNotSentOutcome_neverAcknowledgedSilently() {
+        // The refused top-up finished while no screen for its identity was on show.
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.BELOW_TOP_UP_MINIMUM)
+        assertTrue(
+            executor.submit(
+                ExternalSendRequest(SendBalance.CORE, SendDestination.Identity(identityId), Dash(10_000), false, WALLET_A)
+            )
+        )
+        service.ownIdentity = true
+        service.balances.getValue(SendBalance.CORE).value = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(otherIdentityId)
+
+        val notSent = ExternalSendResult.NotSent(NotSentReason.BELOW_TOP_UP_MINIMUM)
+        assertEquals(ExternalSendStatus.Done(notSent), viewModel.uiState.value.status)
+        assertEquals(ExternalSendExecution.Finished(service.sends.single(), notSent), executor.state.value)
+        assertNull(viewModel.uiState.value.amountProblem)
+        // The existing generic Not sent copy; acknowledged like any other Not sent.
+        assertEquals(R.string.external_send_not_sent_generic, notSentMessageFor(NotSentReason.BELOW_TOP_UP_MINIMUM))
+        viewModel.onResultAcknowledged()
+        assertEquals(ExternalSendExecution.Idle, executor.state.value)
+        assertEquals(ExternalSendStatus.Idle, viewModel.uiState.value.status)
     }
 }

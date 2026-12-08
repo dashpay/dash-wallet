@@ -58,18 +58,23 @@ class SdkTransparentTopUpTest {
         var topUpFromCoreCalls = 0
         var lockQueryCalls = 0
 
-        override suspend fun boundWalletIdOrNull(): String? = walletId
+        var boundWallet: () -> String? = { walletId }
+        var managedRef: () -> ManagedIdentityRef? = { ManagedIdentityRef(identityId, registrationIndex) }
+        var lastLockQueryIndex: Int? = null
+
+        override suspend fun boundWalletIdOrNull(): String? = boundWallet()
 
         override suspend fun resolveManagedIdentity(
             walletIdHex: String,
             identityIdBase58: String
-        ): ManagedIdentityRef? = ManagedIdentityRef(identityId, registrationIndex)
+        ): ManagedIdentityRef? = managedRef()
 
         override suspend fun unresolvedTopUpAssetLock(
             walletIdHex: String,
             registrationIndex: Int
         ): TrackedAssetLock? {
             lockQueryCalls++
+            lastLockQueryIndex = registrationIndex
             return unresolvedLock()
         }
 
@@ -465,5 +470,70 @@ class SdkTransparentTopUpTest {
             SdkWriteResult.Broadcast(55_000L),
             runBlocking { topUpOf(plain).topUp(identityBase58, amountDuffs, newUserIntent = true) }
         )
+    }
+
+    // ── coreTopUpRoute: the amount pages' preflight ──────────────────────
+
+    private fun preflightTopUp(source: FakeSource) = SdkTransparentTopUp(
+        source = source,
+        cutoverCommitted = { true },
+        fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
+    ).also { it.ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined }
+
+    @Test
+    fun coreTopUpRoute_noUnresolvedLock_isANewLock_andAnUnresolvedOneIsResumed() {
+        val source = fakeSource()
+        val topUp = preflightTopUp(source)
+        assertEquals(CoreTopUpRoute.NEW_LOCK, runBlocking { topUp.coreTopUpRoute(identityBase58) })
+        // The resume gate's own lookup, for the identity's registration index.
+        assertEquals(registrationIndex, source.lastLockQueryIndex)
+
+        source.unresolvedLock = { trackedLock() }
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, runBlocking { topUp.coreTopUpRoute(identityBase58) })
+        // A read only: nothing built or resumed.
+        assertEquals(0, source.topUpFromCoreCalls)
+        assertEquals(0, source.resumeCalls)
+    }
+
+    @Test
+    fun coreTopUpRoute_aFailedOrImpossibleLookup_isUnknown_neverANewLock() {
+        val source = fakeSource()
+        val topUp = preflightTopUp(source)
+        source.unresolvedLock = { throw java.io.IOException("recovery query") }
+        assertEquals(CoreTopUpRoute.UNKNOWN, runBlocking { topUp.coreTopUpRoute(identityBase58) })
+
+        source.unresolvedLock = { null }
+        source.managedRef = { null }
+        assertEquals(CoreTopUpRoute.UNKNOWN, runBlocking { topUp.coreTopUpRoute(identityBase58) })
+        source.managedRef = { throw java.io.IOException("managed list") }
+        assertEquals(CoreTopUpRoute.UNKNOWN, runBlocking { topUp.coreTopUpRoute(identityBase58) })
+
+        source.managedRef = { ManagedIdentityRef(identityId, registrationIndex) }
+        source.boundWallet = { null }
+        assertEquals(CoreTopUpRoute.UNKNOWN, runBlocking { topUp.coreTopUpRoute(identityBase58) })
+        source.boundWallet = { throw java.io.IOException("bind") }
+        assertEquals(CoreTopUpRoute.UNKNOWN, runBlocking { topUp.coreTopUpRoute(identityBase58) })
+
+        source.boundWallet = { walletId }
+        assertEquals(CoreTopUpRoute.UNKNOWN, runBlocking { topUp.coreTopUpRoute("  ") })
+    }
+
+    @Test
+    fun coreTopUpRoute_agreesWithTheSendTimeFloor() {
+        // NEW_LOCK ⇔ the send refuses a below-minimum amount; RESUMES_LOCK ⇔ it does not.
+        val source = fakeSource()
+        source.onTopUpFromCore = { 1L }
+        source.onResume = { 1L }
+        val topUp = preflightTopUp(source)
+        val below = CORE_MIN_IDENTITY_TOP_UP_DUFFS - 1
+
+        assertEquals(CoreTopUpRoute.NEW_LOCK, runBlocking { topUp.coreTopUpRoute(identityBase58) })
+        val fresh = runBlocking { topUp.topUpTransparent(identityBase58, below, newUserIntent = true) }
+        assertEquals(BELOW_IDENTITY_TOP_UP_MINIMUM_REASON, (fresh as SdkWriteResult.NotBroadcast).reason)
+
+        source.unresolvedLock = { trackedLock() }
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, runBlocking { topUp.coreTopUpRoute(identityBase58) })
+        val resumed = runBlocking { topUp.topUpTransparent(identityBase58, below, newUserIntent = true) }
+        assertTrue("expected Broadcast, got $resumed", resumed is SdkWriteResult.Broadcast)
     }
 }

@@ -78,6 +78,12 @@ class InternalTransferServiceImplTest {
         override fun currentWalletIdOrNull(): String? = walletId
         override suspend fun isOwnIdentity(identityIdBase58: String): Boolean? = true
         override suspend fun resolveIdentity(identityIdBase58: String) = IdentityResolution.Found(null)
+        var topUpRoute: CoreTopUpRoute = CoreTopUpRoute.NEW_LOCK
+        val topUpRouteReads = mutableListOf<String>()
+        override suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute {
+            topUpRouteReads += identityIdBase58
+            return topUpRoute
+        }
         override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance, isMax: Boolean) =
             pairFees[source to destinationKind]
         override suspend fun maxSendable(source: SendBalance, destinationKind: SendBalance) =
@@ -712,5 +718,25 @@ class InternalTransferServiceImplTest {
         assertTrue(reads >= 2)
         source.flag = MutableStateFlow<Boolean?>(null)
         assertEquals(false, service.observeShieldedEnabled().first())
+    }
+
+    // ── the Core top-up route preflight ──────────────────────────────────────
+
+    @Test
+    fun `the Core top-up route is the External Send's, for the user's own identity`() = runBlocking {
+        for (route in CoreTopUpRoute.entries) {
+            external.topUpRoute = route
+            assertEquals(route, service.coreTopUpRoute())
+        }
+        assertEquals(List(CoreTopUpRoute.entries.size) { ownIdentity }, external.topUpRouteReads)
+    }
+
+    @Test
+    fun `without an own identity, or with the record unreadable, the Core top-up route is unknown`() = runBlocking {
+        source.identity = Result.success(null)
+        assertEquals(CoreTopUpRoute.UNKNOWN, service.coreTopUpRoute())
+        source.identity = Result.failure(IOException("unreadable"))
+        assertEquals(CoreTopUpRoute.UNKNOWN, service.coreTopUpRoute())
+        assertTrue(external.topUpRouteReads.isEmpty())
     }
 }
