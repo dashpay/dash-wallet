@@ -1,29 +1,43 @@
-# txMetadata migration plan for `feat/kotlin-sdk-phase-1`
+# txMetadata migration plan for `feat/kotlin-sdk-phase-2`
 
-**Updated:** 2026-11-18
+**Updated:** 2026-12-08
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
-**Status:** Plan only; no implementation or PR submitted.
+**Status:** Started on `fix/tx-metadata-sdk-migration` from the phase 2 release base. Generic reads passed the first-page comparison with legacy SDK 5.1.0 on public testnet.
 
 ## Current state and decisions
 
-- `feat/kotlin-sdk-phase-1` at `d3ca768727bc6b59c2edd8b455907e0643d7f86e` pins `org.dashj:dash-sdk-android:5.1.0-int36-20261106.165805-1`. Its production metadata fetch and publish still call legacy `BlockchainIdentity.getTxMetaData` and `publishTxMetaData` in `PlatformSyncService`. The existing `SdkTxMetadataSource` supplies local default transaction rows; it does **not** fetch Platform metadata. The debug decrypt probe's production source throws `UnsupportedOperationException` because its earlier encrypted-document API never merged.
+- `feat/kotlin-sdk-phase-2` at `d0193cb315f46affd6683cb320affa3abe7a3778` pins `org.dashj:dash-sdk-android:5.2.0-int04-20261207.013613-1`. Its production metadata fetch and publish still call legacy `BlockchainIdentity.getTxMetaData` and `publishTxMetaData` in `PlatformSyncService`. The existing `SdkTxMetadataSource` supplies local default transaction rows; it does **not** fetch Platform metadata. The debug decrypt probe's production source throws `UnsupportedOperationException` because its earlier encrypted-document API never merged.
 - The pinned SDK's generic `Documents.search(..., startAt: Int)` forwards to native `dash_sdk_document_search`, where any positive `start_at` fails with `start_at pagination is not yet implemented. Use limit instead.` The 100-document limit is **per generic query**. The current legacy metadata query also fetches one page at a time, so repeated timestamp-based sweeps may accumulate more than 100, but a full restore is not guaranteed when a page is full or many documents share `$updatedAt`.
 - Contact requests use a different Rust query that pages with `Start::StartAfter(document_id)`; that does not make generic `Documents.search` paginated. Swift's generic `documentList` calls the same native search and converts its `startAfter`/`startAt` strings to a numeric `start_at`; it has the same generic-query limitation. This says nothing about any separate Swift contact-request sync path.
 - **Test the pinned SDK's generic document read and create route first.** Record an end-to-end failure before requesting any SDK change. If complete restore cannot be built with that route, request only the missing query capability; if legacy key derivation cannot be reproduced with the current wallet APIs, request only the missing derivation capability. Keep the txMetadata codec and sync orchestration in the Android wallet. The earlier encrypted-document work in [Platform #4277](https://github.com/dashpay/platform/pull/4277) was reverted by [#4279](https://github.com/dashpay/platform/pull/4279); [#4243](https://github.com/dashpay/platform/pull/4243) did not merge. Do not assume those APIs exist in the pinned AAR.
+
+## Phase 2 testnet results, 2026-12-08
+
+On an arm64 emulator, `Documents.search` and legacy `TxMetadata.get(ownerId)` returned the same three documents in ascending `$updatedAt` order. Their IDs, timestamps, key indices and encrypted bytes matched. The generic result wraps the page in a `documents` array and encodes `encryptedMetadata` as base64. The [instrumented test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataGenericReadTest.kt) records the legacy IDs and ciphertext hashes so this comparison can be repeated with the Kotlin SDK alone.
+
+A separate call with the same owner filter and sort, `limit = 1` and `startAt = 1`, returned `Internal error: start_at pagination is not yet implemented. Use limit instead.` This establishes the behavior of the numeric argument on int04. Section 2 still needs a complete restore across a page boundary, a generic create, and key derivation and decryption tests.
+
+Run the opt-in read test on an Android test device with public testnet access.
+
+```sh
+./gradlew :wallet:connected_testNet3DebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=de.schildbach.wallet.service.platform.TxMetadataGenericReadTest \
+  -Pandroid.testInstrumentationRunnerArguments.txMetadataTestnet=true
+```
 
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
 
-- [ ] Record the exact legacy `wallet-utils.txMetadata` contract ID on each supported network and its `keyIndex`, `encryptionKeyIndex`, `encryptedMetadata` fields, 32–4096-byte encrypted payload bound, and `($ownerId, $updatedAt)` index. Confirm that no contract change is needed for existing documents.
+- [ ] Verify the legacy wallet-utils system contract (`7CSFGeF4WNzgDmx94zwvHkYaG3Dx4XEe5LFsFgJswLbm` on testnet and mainnet) on each supported network and its `keyIndex`, `encryptionKeyIndex`, `encryptedMetadata` fields, 32–4096-byte encrypted payload bound, and `($ownerId, $updatedAt)` index. Confirm that no contract change is needed for existing documents.
 - [ ] Capture legacy-authored encrypted documents and the known plaintext as test fixtures, including version 0 CBOR, version 1 protobuf, multiple batches, nondefault key indices, and a restored wallet. Verify the exact hardened derivation path, key bytes, AES-256-CBC padding, payload header/IV layout, and txid byte order against the legacy implementation. Do this before replacing production reads.
 - [ ] Define the restore acceptance case: more than 100 documents, including more than 100 with the same `$updatedAt`, must all be fetched exactly once per sweep. A restart and a later update must not lose or duplicate metadata.
 
 ### 2. Prove the generic document route with the pinned SDK
 
-- [ ] Use the pinned AAR on testnet to fetch legacy-authored `wallet-utils.txMetadata` documents through `Documents.search`. Verify contract lookup, `$ownerId` filtering, `$updatedAt ASC` order, document IDs, key indices, `encryptedMetadata` bytes, and the actual FFI JSON shape. Compare IDs and payloads with the legacy client.
+- [x] Use the pinned AAR on testnet to fetch legacy-readable `wallet-utils.txMetadata` documents through `Documents.search`. Verify contract lookup, `$ownerId` filtering, `$updatedAt ASC` order, document IDs, key indices, `encryptedMetadata` bytes, and the actual FFI JSON shape. Compare IDs and payloads with the legacy client.
 - [ ] Create a testnet `txMetadata` document through generic `DocumentTransactions.create` using a legacy-compatible encrypted fixture. Confirm it is owned by the expected identity and can be fetched and decrypted by the legacy client. Record any signing, schema, serialization, or payload-size failure.
 - [ ] Exercise every usable generic-query continuation or range option on the **published AAR**, including the exposed `startAt`, and try a complete 101+ document restore. Include more than 100 documents with one `$updatedAt`; a timestamp-only window is acceptable only if this case has a proven way to finish without skips or duplicates. Record exact inputs, outputs, and native errors.
 - [ ] Test existing wallet/mnemonic APIs against the legacy metadata-key vectors on both networks and multiple indices. The public `deriveIdentityKeyPair(walletId, identityIndex, keyIndex)` stops at an identity key slot; determine experimentally whether another existing route supplies the required hardened descendants.
@@ -38,7 +52,7 @@
 
 ### 4. Publish and pin an SDK build only if a change is required
 
-- [ ] If section 3 produces a Platform change, merge it, publish an Android AAR containing the matching native library and Kotlin bindings, and update the `dashSdkVersion` pin on this fix branch before merging into `feat/kotlin-sdk-phase-1`. Otherwise retain the current pin.
+- [ ] If section 3 produces a Platform change, merge it, publish an Android AAR containing the matching native library and Kotlin bindings, and update the `dashSdkVersion` pin on this fix branch before merging into `feat/kotlin-sdk-phase-2`. Otherwise retain the current pin.
 - [ ] Verify the **published AAR**, not only Platform source, against each previously failing generic read/create, complete-restore, or key-vector test.
 - [ ] If Swift changes, verify its package/build uses the matching native FFI before claiming Swift pagination is fixed.
 
@@ -71,6 +85,6 @@
 
 ## Source anchors
 
-- [Pinned Platform native search rejects `start_at`](https://github.com/dashpay/platform/blob/9766bab24a14af7cfbcafe33b466a777db8f868c/packages/rs-sdk-ffi/src/document/queries/search.rs#L199-L215); [Kotlin `Documents.search` forwards it](https://github.com/dashpay/platform/blob/9766bab24a14af7cfbcafe33b466a777db8f868c/packages/kotlin-sdk/sdk/src/main/kotlin/org/dashfoundation/dashsdk/queries/PlatformQueries.kt#L884-L898).
-- [Contact-request cursor implementation](https://github.com/dashpay/platform/blob/9766bab24a14af7cfbcafe33b466a777db8f868c/packages/rs-sdk/src/platform/dashpay/contact_request_queries.rs#L110-L175); [Swift generic `documentList` cursor conversion](https://github.com/dashpay/platform/blob/9da740bcb22bd16e7e7738e5ede7940ea45c6c22/packages/swift-sdk/Sources/SwiftDashSDK/FFI/PlatformQueryExtensions.swift#L754-L869).
-- [Wallet-utils `txMetadata` schema](https://github.com/dashpay/platform/blob/9766bab24a14af7cfbcafe33b466a777db8f868c/packages/wallet-utils-contract/schema/v1/wallet-utils-contract-documents.json); [wallet branch metadata fetch/publish](https://github.com/dashpay/dash-wallet/blob/d3ca768727bc6b59c2edd8b455907e0643d7f86e/wallet/src/de/schildbach/wallet/service/platform/PlatformSyncService.kt#L1879-L1904); [wallet branch SDK pin](https://github.com/dashpay/dash-wallet/blob/d3ca768727bc6b59c2edd8b455907e0643d7f86e/build.gradle#L7-L12).
+- [Pinned Platform native search rejects `start_at`](https://github.com/dashpay/platform/blob/075a0647cd1a0d3647fbe55c52c5b1d941ba0939/packages/rs-sdk-ffi/src/document/queries/search.rs#L199-L215); [Kotlin `Documents.search` forwards it](https://github.com/dashpay/platform/blob/075a0647cd1a0d3647fbe55c52c5b1d941ba0939/packages/kotlin-sdk/sdk/src/main/kotlin/org/dashfoundation/dashsdk/queries/PlatformQueries.kt#L1006-L1019).
+- [Contact-request cursor implementation](https://github.com/dashpay/platform/blob/075a0647cd1a0d3647fbe55c52c5b1d941ba0939/packages/rs-sdk/src/platform/dashpay/contact_request_queries.rs#L110-L175); [Swift generic `documentList` cursor conversion](https://github.com/dashpay/platform/blob/075a0647cd1a0d3647fbe55c52c5b1d941ba0939/packages/swift-sdk/Sources/SwiftDashSDK/FFI/PlatformQueryExtensions.swift#L855-L975).
+- [Wallet-utils `txMetadata` schema](https://github.com/dashpay/platform/blob/075a0647cd1a0d3647fbe55c52c5b1d941ba0939/packages/wallet-utils-contract/schema/v1/wallet-utils-contract-documents.json); [wallet legacy fetch](https://github.com/dashpay/dash-wallet/blob/d0193cb315f46affd6683cb320affa3abe7a3778/wallet/src/de/schildbach/wallet/service/platform/PlatformSyncService.kt#L1954-L1978); [wallet branch SDK pin](https://github.com/dashpay/dash-wallet/blob/d0193cb315f46affd6683cb320affa3abe7a3778/build.gradle#L20-L28).
