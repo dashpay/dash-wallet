@@ -905,8 +905,9 @@ interface ShieldedBalanceService {
     /**
      * Withdraw [amount] from the shielded pool to the Core L1 address
      * [addressBase58] (Type 19). The network converts credits → duffs at
-     * the fixed 1000:1 rate; the L1 fee rate is pinned to 1 duff/byte
-     * (the only DPP-accepted Fibonacci rate the example app uses). Rust
+     * the fixed 1000:1 rate; the L1 fee rate is the SDK's default withdrawal
+     * rate ([WithdrawalCoreFeeRate], 144 duffs/byte on 5.2.0-int04), and
+     * DPP takes the asset unlock's Core fee out of [amount]. Rust
      * re-validates the address against the wallet's network. Blocks for
      * the ~30s proof.
      */

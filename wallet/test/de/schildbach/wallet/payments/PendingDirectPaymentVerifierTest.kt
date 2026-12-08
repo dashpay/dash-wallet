@@ -552,6 +552,44 @@ class PendingDirectPaymentVerifierTest {
     }
 
     @Test
+    fun `discarding a payment the user removed frees the inputs, the record and the funding gate`() = runBlocking {
+        val tx = createTransaction()
+        verifier.quarantine(tx, paymentUrl, "CTXSpend")
+        assertTrue("no reservation is held, so it blocks SDK funding", verifier.hasUnprotectedPendingPayment())
+
+        assertTrue(verifier.discardRemovedByUser(tx.txId))
+
+        tx.inputs.forEach { assertFalse(wallet.isLockedOutput(it.outpoint)) }
+        coVerify { config.remove(tx.txId) }
+        assertFalse(verifier.isTracked(tx.txId))
+        assertFalse(verifier.hasUnprotectedPendingPayment())
+        // its metadata stays: should the payee still broadcast it, sync shows it with what was recorded
+        coVerify(exactly = 0) { metadataProvider.forgetTransaction(any()) }
+    }
+
+    @Test
+    fun `discarding a removed transaction that has no pending payment is already settled`() = runBlocking {
+        assertTrue(verifier.discardRemovedByUser(createTransaction().txId))
+        coVerify(exactly = 0) { config.remove(any()) }
+    }
+
+    @Test
+    fun `a removed transaction's payment is not discarded on an unreadable or foreign record`() = runBlocking {
+        val tx = createTransaction()
+        verifier.quarantine(tx, paymentUrl, "CTXSpend")
+        val stored = config.getAllOrThrow().single()
+
+        coEvery { config.getAllOrThrow() } returns listOf(stored.copy(walletId = "ff".repeat(32)))
+        assertFalse("another wallet's record", verifier.discardRemovedByUser(tx.txId))
+
+        coEvery { config.getAllOrThrow() } throws IllegalStateException("unreadable")
+        assertFalse("an unreadable store is not an empty one", verifier.discardRemovedByUser(tx.txId))
+
+        coVerify(exactly = 0) { config.remove(any()) }
+        tx.inputs.forEach { assertTrue(wallet.isLockedOutput(it.outpoint)) }
+    }
+
+    @Test
     fun `awaitRestored blocks until persisted quarantines have their locks back`() = runBlocking {
         val tx = createTransaction()
         val gate = CompletableDeferred<Unit>()
@@ -1432,6 +1470,36 @@ class PendingDirectPaymentVerifierTest {
         // resolved (committed or definitively released): the store no longer holds it
         coEvery { config.getAllOrThrow() } returns emptyList()
         assertFalse(verifier.hasUnprotectedPendingPayment())
+    }
+
+    @Test
+    fun `a reload of the SDK wallet manager drops the held reservations and leaves funding unprotected`() =
+        runBlocking {
+            val tx = createTransaction()
+            verifier.quarantine(tx, paymentUrl, "CTXSpend", reservation = reservationFor(tx))
+            assertFalse("held reservation: protected", verifier.hasUnprotectedPendingPayment())
+
+            verifier.forgetEngineReservations()
+
+            assertTrue("the reservation died with the old engine", verifier.hasUnprotectedPendingPayment())
+            assertTrue("still watched", verifier.isTracked(tx.txId))
+        }
+
+    @Test
+    fun `a discard whose record removal fails is not reported gone until the removal lands`() = runBlocking {
+        verifier.removalRetryInitialMs = 60_000L
+        val (stored, failRemovals) = storeWithFlakyRemovals()
+        val tx = createTransaction()
+        verifier.quarantine(tx, paymentUrl, "CTXSpend")
+        failRemovals.set(true)
+
+        assertFalse("the record is still on disk", verifier.discardRemovedByUser(tx.txId))
+        assertFalse("asked again before the retry lands", verifier.discardRemovedByUser(tx.txId))
+        tx.inputs.forEach { assertFalse(wallet.isLockedOutput(it.outpoint)) }
+
+        failRemovals.set(false)
+        stored.clear()
+        assertTrue("gone from disk", verifier.discardRemovedByUser(tx.txId))
     }
 
     @Test

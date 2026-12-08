@@ -23,10 +23,11 @@ import org.dash.wallet.common.money.Dash
 /**
  * A fee for one exact send. [exact] false = an estimate or an upper bound, shown as "~".
  *
- * @property withdrawalCoreFee for a Shielded → Core withdrawal, the part of [fee] that is the
- *   asset unlock's Core fee DPP takes out of the withdrawn amount under the protocol version this
- *   estimate read (`withdrawalCoreFeeCredits`: zero before v14). A Shielded → Core Max's
- *   recipient receives the amount minus it. Null for every other pair.
+ * @property withdrawalCoreFee for a withdrawal to Core (Shielded, Platform or Identity → Core),
+ *   the part of [fee] that is the asset unlock's Core fee DPP takes out of the withdrawn amount
+ *   under the protocol version this estimate read (`withdrawalCoreFeeCredits`: zero before v14),
+ *   withdrawn on top of the amount. The confirm step records it and the send checks it is still
+ *   the live one. Null for every other pair.
  */
 data class FeeEstimate(val fee: Dash, val exact: Boolean, val withdrawalCoreFee: Dash? = null)
 
@@ -75,6 +76,14 @@ enum class NotSentReason {
      * executed; sending again tops up the requested amount.
      */
     EARLIER_TOP_UP_COMPLETED,
+
+    /**
+     * Core → identity: the top-up would have built a NEW asset lock below Platform's top-up
+     * minimum ([CORE_MIN_IDENTITY_TOP_UP_DUFFS]) and refused it before building anything
+     * ([BELOW_IDENTITY_TOP_UP_MINIMUM_REASON]). The amount pages show it as the amount being
+     * below that minimum, not as an outcome.
+     */
+    BELOW_TOP_UP_MINIMUM,
 
     /** Shielded → Shielded to the wallet's own Shielded address: not a payment, refused. */
     OWN_SHIELDED_ADDRESS,
@@ -156,6 +165,15 @@ interface ExternalSendService {
     suspend fun resolveIdentity(identityIdBase58: String): IdentityResolution
 
     /**
+     * Whether a Core → Identity send to [identityIdBase58] would now build a new top-up asset
+     * lock, and so needs at least [CORE_MIN_IDENTITY_TOP_UP_DUFFS] ([coreTopUpMinimumAmount]),
+     * or resume an earlier unresolved one (any amount). [CoreTopUpRoute.UNKNOWN] when it cannot
+     * be told; the send then decides. The amount pages' preflight, off the main thread; never
+     * throws (except cancellation). See [SdkTransparentTopUp.coreTopUpRoute].
+     */
+    suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute
+
+    /**
      * Fee for a send from [source] into a [destinationKind] balance ([balanceKindOf] of the
      * destination), or null when it cannot be known before the send (never fabricated). [isMax]:
      * the send is the pair's Max, which for Core → Core spends every coin a payment can spend
@@ -167,10 +185,10 @@ interface ExternalSendService {
 
     /**
      * The Max amount, or null when unknown: for Core → Core the whole spendable balance,
-     * GROSS of the fee (the recipient receives it minus the [estimateFee] reserve); for Shielded → Core the
-     * amount withdrawn (the recipient receives it minus the asset unlock's Core fee from protocol
-     * 14, [FeeEstimate.withdrawalCoreFee]); for every
-     * other pair the amount the recipient receives (balance minus the fee paid on top).
+     * GROSS of the fee (the recipient receives it minus the [estimateFee] reserve); for every
+     * other pair the amount the recipient receives (balance minus the fee paid on top; for
+     * Shielded → Core that fee includes the asset unlock's Core fee DPP carves out under the live
+     * protocol version, [FeeEstimate.withdrawalCoreFee], and the gross is capped at 500 DASH).
      * [destinationKind] is [balanceKindOf] of the destination. For the pairs where
      * [maxBoundsAmount] holds it is also the largest amount the send accepts.
      */
@@ -206,8 +224,7 @@ interface ExternalSendService {
      * Platform / Identity / Shielded → Core: from protocol 14 DPP takes the Core fee of the
      * asset unlock out of the withdrawn amount, so [amount] plus that fee
      * (`withdrawalCoreFeeCredits` of the live version, zero before 14) is withdrawn and the
-     * recipient receives exactly [amount] (a Shielded → Core [isMax] send withdraws [amount]
-     * itself, and the recipient receives it minus that fee). [confirmedWithdrawalCoreFee] is the
+     * recipient receives exactly [amount], an [isMax] send included. [confirmedWithdrawalCoreFee] is the
      * Core fee the user confirmed under ([withdrawalCoreFee] / [FeeEstimate.withdrawalCoreFee]):
      * a send to Core from Platform, Identity or Shielded is refused before anything is selected
      * or signed when it is null, when the live protocol version is unknown, or when the live

@@ -44,6 +44,11 @@ import org.junit.Test
 import java.io.IOException
 
 class InternalTransferServiceImplTest {
+    init {
+        // The fakes size the Core fee at the SDK rate (production reads it from the SDK).
+        useSdkWithdrawalCoreFeeRate()
+    }
+
 
     private companion object {
         const val WALLET_A = "wallet-a"
@@ -78,6 +83,12 @@ class InternalTransferServiceImplTest {
         override fun currentWalletIdOrNull(): String? = walletId
         override suspend fun isOwnIdentity(identityIdBase58: String): Boolean? = true
         override suspend fun resolveIdentity(identityIdBase58: String) = IdentityResolution.Found(null)
+        var topUpRoute: CoreTopUpRoute = CoreTopUpRoute.NEW_LOCK
+        val topUpRouteReads = mutableListOf<String>()
+        override suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute {
+            topUpRouteReads += identityIdBase58
+            return topUpRoute
+        }
         override suspend fun estimateFee(source: SendBalance, destinationKind: SendBalance, isMax: Boolean) =
             pairFees[source to destinationKind]
         override suspend fun maxSendable(source: SendBalance, destinationKind: SendBalance) =
@@ -99,7 +110,7 @@ class InternalTransferServiceImplTest {
 
         /** The confirmed withdrawal Core fee each send carried, in order. */
         val confirmedFees = mutableListOf<Dash?>()
-        var withdrawalFee: Dash? = Dash(WITHDRAWAL_CORE_FEE_DUFFS)
+        var withdrawalFee: Dash? = Dash(withdrawalCoreFeeDuffs())
         override suspend fun withdrawalCoreFee(): Dash? = withdrawalFee
 
         /** Runs inside every send, after it is recorded. */
@@ -218,7 +229,7 @@ class InternalTransferServiceImplTest {
     )
 
     private fun transfer(from: SendBalance, to: SendBalance, isMax: Boolean = false, wallet: String? = WALLET_A) =
-        runBlocking { service.transfer(from, to, amount, isMax, wallet, Dash(WITHDRAWAL_CORE_FEE_DUFFS)) }
+        runBlocking { service.transfer(from, to, amount, isMax, wallet, Dash(withdrawalCoreFeeDuffs())) }
 
     private fun assertNothingSubmitted() {
         assertEquals(emptyList<Send>(), external.sends)
@@ -229,7 +240,7 @@ class InternalTransferServiceImplTest {
 
     @Test
     fun `a transfer to Core passes the confirmed Core fee rule to the send, which checks it`() {
-        val confirmed = Dash(WITHDRAWAL_CORE_FEE_DUFFS)
+        val confirmed = Dash(withdrawalCoreFeeDuffs())
         for (from in listOf(SHIELDED, IDENTITY, PLATFORM)) {
             runBlocking { service.transfer(from, CORE, amount, false, WALLET_A, confirmed) }
         }
@@ -731,5 +742,25 @@ class InternalTransferServiceImplTest {
         assertTrue(reads >= 2)
         source.flag = MutableStateFlow<Boolean?>(null)
         assertEquals(false, service.observeShieldedEnabled().first())
+    }
+
+    // ── the Core top-up route preflight ──────────────────────────────────────
+
+    @Test
+    fun `the Core top-up route is the External Send's, for the user's own identity`() = runBlocking {
+        for (route in CoreTopUpRoute.entries) {
+            external.topUpRoute = route
+            assertEquals(route, service.coreTopUpRoute())
+        }
+        assertEquals(List(CoreTopUpRoute.entries.size) { ownIdentity }, external.topUpRouteReads)
+    }
+
+    @Test
+    fun `without an own identity, or with the record unreadable, the Core top-up route is unknown`() = runBlocking {
+        source.identity = Result.success(null)
+        assertEquals(CoreTopUpRoute.UNKNOWN, service.coreTopUpRoute())
+        source.identity = Result.failure(IOException("unreadable"))
+        assertEquals(CoreTopUpRoute.UNKNOWN, service.coreTopUpRoute())
+        assertTrue(external.topUpRouteReads.isEmpty())
     }
 }

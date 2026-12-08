@@ -58,7 +58,8 @@ import androidx.compose.ui.unit.dp
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.NotSentReason
-import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.WithdrawalCoreFeeRate
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.ui.shielded.toDisplayString
 import de.schildbach.wallet.ui.shielded.toFiatAt
 import de.schildbach.wallet_test.R
@@ -280,13 +281,17 @@ internal data class ConfirmNote(@StringRes val text: Int, @DrawableRes val icon:
         /**
          * A withdrawal to Core confirmed before protocol 14: if the upgrade activates before Drive
          * processes it (it can be queued, e.g. by the daily withdrawal limit), the recipient
-         * receives up to the asset unlock's Core fee less. The fee comes from the constant.
+         * receives up to the asset unlock's Core fee less, sized at the SDK's Core fee rate
+         * ([withdrawalCoreFeeDuffs]). Null while that rate is unreadable (no figure is guessed;
+         * the withdrawal itself is refused then).
          */
-        fun payoutMayDropAtUpgrade() = ConfirmNote(
-            R.string.external_send_upgrade_may_lower_payout,
-            R.drawable.ic_system_message_info,
-            Dash(WITHDRAWAL_CORE_FEE_DUFFS).toDisplayString()
-        )
+        fun payoutMayDropAtUpgrade(): ConfirmNote? = WithdrawalCoreFeeRate.duffsPerByteOrNull()?.let {
+            ConfirmNote(
+                R.string.external_send_upgrade_may_lower_payout,
+                R.drawable.ic_system_message_info,
+                Dash(withdrawalCoreFeeDuffs()).toDisplayString()
+            )
+        }
 
         /** Something takes time (icon `info-rect-small`). */
         fun notInstant(@StringRes text: Int) = ConfirmNote(text, R.drawable.ic_system_message_info)
@@ -315,6 +320,30 @@ private fun ConfirmNotes(notes: List<ConfirmNote>) {
             )
         }
     }
+}
+
+/**
+ * Under the From / To cards: why Continue is blocked for the amount entered
+ * ([AmountEntryProblem]), red, centred, as the other status lines of the Advanced amount pages.
+ * Nothing when [problem] is null. Shared by the External Send and the Internal Transfer.
+ */
+@Composable
+internal fun AmountProblemText(problem: AmountEntryProblem?) {
+    val text = when (problem) {
+        null -> return
+        AmountEntryProblem.InsufficientFunds -> stringResource(R.string.send_coins_error_insufficient_money)
+        is AmountEntryProblem.BelowMinimum ->
+            stringResource(R.string.advanced_send_below_minimum, problem.minimum.toDisplayString())
+    }
+    Text(
+        text = text,
+        style = MyTheme.Typography.BodySmall,
+        color = LocalDashColors.current.red,
+        textAlign = TextAlign.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp)
+    )
 }
 
 // ── Progress and outcome ────────────────────────────────────────────────────
@@ -501,6 +530,9 @@ internal fun notSentMessageFor(reason: NotSentReason): Int = when (reason) {
     NotSentReason.BALANCE_CHANGED -> R.string.external_send_not_sent_balance_changed
     NotSentReason.MAX_FEE_CHANGED -> R.string.external_send_not_sent_max_fee_changed
     NotSentReason.EARLIER_TOP_UP_COMPLETED -> R.string.external_send_not_sent_earlier_top_up_completed
+    // The screen of that destination / pair turns it into BelowMinimum ([isTopUpMinimumRefusal]);
+    // any other screen that collects it shows it as an ordinary Not sent.
+    NotSentReason.BELOW_TOP_UP_MINIMUM -> R.string.external_send_not_sent_generic
     NotSentReason.OWN_SHIELDED_ADDRESS -> R.string.external_send_not_sent_own_shielded_address
     NotSentReason.GENERIC -> R.string.external_send_not_sent_generic
 }

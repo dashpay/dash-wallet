@@ -284,6 +284,7 @@ private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendAction
             belowAmount = {
                 Spacer(modifier = Modifier.height(20.dp))
                 FromToCards(uiState, actions)
+                AmountProblemText(uiState.amountProblem)
                 IdentityStatus(uiState, actions.onRetryIdentity)
             },
             primaryButton = {
@@ -543,7 +544,7 @@ private fun ConfirmSheet(uiState: ExternalSendUIState, confirm: ExternalSendConf
     }
     SendConfirmSheet(
         // What the recipient receives (a Core → Core Max: the amount minus the fee, unknown
-        // while the fee is; a Shielded → Core Max: the amount minus the Core fee).
+        // while the fee is; a withdrawal to Core pays its Core fee on top of the amount).
         amount = confirm.recipientAmount?.takeIf { !confirm.feeIncluded || !confirm.feeLoading },
         rate = uiState.rate,
         fiatCode = uiState.fiatCode,
@@ -581,7 +582,7 @@ internal fun externalConfirmNotes(
         add(ConfirmNote.becomesPublic(publicNote))
     }
     // A withdrawal to Core confirmed before protocol 14 ([ExternalSendConfirm.payoutMayDropAtUpgrade]).
-    if (payoutMayDropAtUpgrade) add(ConfirmNote.payoutMayDropAtUpgrade())
+    if (payoutMayDropAtUpgrade) ConfirmNote.payoutMayDropAtUpgrade()?.let(::add)
 }
 
 // ── Icons and names ─────────────────────────────────────────────────────────

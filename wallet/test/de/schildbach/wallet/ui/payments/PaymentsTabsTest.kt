@@ -18,6 +18,8 @@
 package de.schildbach.wallet.ui.payments
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -40,8 +42,55 @@ class PaymentsTabsTest {
     }
 
     @Test
-    fun `Basic mode shows exactly the two legacy tabs`() {
-        assertEquals(PaymentsFragment.tabIdsFor(showInternalTab = false), PaymentsFragment.BASIC_TAB_IDS)
+    fun `Basic mode shows Internal only with Platform and the shielded flag on`() {
+        assertTrue(basicShowsInternalTab(supportsPlatform = true, shieldedFlag = true))
+        assertFalse(basicShowsInternalTab(supportsPlatform = false, shieldedFlag = true))
+        assertFalse(basicShowsInternalTab(supportsPlatform = true, shieldedFlag = false))
+        assertFalse(basicShowsInternalTab(supportsPlatform = true, shieldedFlag = null))
+    }
+
+    @Test
+    fun `the kept tab wins over the launch argument and the recent tab`() {
+        assertEquals(
+            PaymentsFragment.ACTIVE_TAB_PAY,
+            initialBasicTabId(
+                savedTabId = PaymentsFragment.ACTIVE_TAB_PAY,
+                argTabId = PaymentsFragment.ACTIVE_TAB_RECEIVE,
+                recentTabId = PaymentsFragment.ACTIVE_TAB_INTERNAL
+            )
+        )
+    }
+
+    @Test
+    fun `without a kept tab the launch argument wins over the recent tab`() {
+        assertEquals(
+            PaymentsFragment.ACTIVE_TAB_RECEIVE,
+            initialBasicTabId(
+                savedTabId = null,
+                argTabId = PaymentsFragment.ACTIVE_TAB_RECEIVE,
+                recentTabId = PaymentsFragment.ACTIVE_TAB_PAY
+            )
+        )
+    }
+
+    @Test
+    fun `without a kept tab or an argument the recent tab opens`() {
+        assertEquals(
+            PaymentsFragment.ACTIVE_TAB_PAY,
+            initialBasicTabId(savedTabId = null, argTabId = null, recentTabId = PaymentsFragment.ACTIVE_TAB_PAY)
+        )
+    }
+
+    @Test
+    fun `a kept Internal tab opens Receive when the Basic screen has two tabs`() {
+        val tabId = initialBasicTabId(
+            savedTabId = PaymentsFragment.ACTIVE_TAB_INTERNAL,
+            argTabId = PaymentsFragment.ACTIVE_TAB_PAY,
+            recentTabId = PaymentsFragment.ACTIVE_TAB_PAY
+        )
+        val twoTabs = PaymentsFragment.tabIdsFor(showInternalTab = false)
+        assertEquals(0, AdvancedPaymentsFragment.positionOf(twoTabs, tabId))
+        assertEquals(PaymentsFragment.ACTIVE_TAB_RECEIVE, twoTabs[0])
     }
 
     @Test
