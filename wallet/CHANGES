@@ -1,4 +1,43 @@
 DashPay Wallet
+v12.1.0
+  Includes everything in v11.9.3: the launcher balance widget hides the balance when Autohide Balance is on (#1646)
+
+  Advanced Send/Receive (#1804)
+  - An Advanced mode switch in Settings (#1675)
+  - In Advanced mode, one Payments screen sends, receives and moves Dash between the Core, Shielded, Platform and Identity balances (#1677)
+  - Receive into any balance with its own QR code and address (#1677)
+  - Send to an outside address from any balance (#1680)
+  - Transfer between your own balances (#1683)
+  - The basic Payments screen keeps its Internal tab, and the selected tab survives a restart (#1816)
+  - Show a fee and total for Platform and Identity sends (#1811)
+  - Size the Core → Core fee and Max like the Send screen (#1801)
+  - Say why Continue is blocked, and check the minimum amount when it is entered (#1807)
+  - Share the payment request, not the bare address, after Specify amount (#1808)
+
+  History
+  - Show shielded-pool activity in the Home history (#1690)
+  - Filter the Home history by several types at once, as on iOS (#1800)
+  - Remove an unconfirmed transaction the network does not have (#1805)
+
+  Shielded
+  - The shielded balance stays visible after a spend, as on iOS (#1724)
+
+  Sending
+  - Pay the network's 100 duffs/byte fee rate, with resized fee reserves, so payments go through when the network is busy (#1796)
+  - Fixed payments and gift cards are limited to what the SDK can actually send (#1802)
+  - Withdrawals from Platform pay 144 duffs/byte; Shielded → Core Max is what the recipient receives (#1815)
+
+  Explore Dash
+  - Show CTX gift card barcodes in the format the API returns (#1688)
+  - Draw the gift card barcode on a white panel in dark mode (#1744)
+  - A cancelled barcode render no longer shows an error (#1747)
+
+  Maintenance
+  - Updated to Dash Platform Kotlin SDK 5.2.0-int04 (#1796, #1802, #1815)
+  - The DEX amount screen uses the shared amount entry page (#1678)
+  - Devnet builds reject a malformed sakuraCorePort; other builds ignore it (#1661)
+  - Translated the new strings into German, French, Italian, Polish, Russian, Portuguese and Spanish (#1821)
+
 v12.0.3
   Sending
   - Retry a payment-request preview that was refused while the wallet was syncing (#1714)
