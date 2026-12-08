@@ -629,8 +629,11 @@ class PlatformSynchronizationService @Inject constructor(
                 // lifetime under the starter's monitor, and the waiter re-checks
                 // it after the heal: a kick of an ended lifetime can neither arm a
                 // waiter that outlives its service nor replace or cancel the
-                // waiter the current lifetime armed.
-                val stillCurrent = { serviceLifetime.get() == lifetime }
+                // waiter the current lifetime armed. A kick cancelled by stopSdkEngines()
+                // counts as ended too: its arm after the stop, or its waiter after the
+                // heal, must not start L1 while a wallet-manager reload is under way.
+                val kick = coroutineContext.job
+                val stillCurrent = { serviceLifetime.get() == lifetime && !kick.isCancelled }
                 if (started) bindHealL1Starter.cancel(stillCurrent) else bindHealL1Starter.arm(stillCurrent)
                 // Platform-address (BLAST) balance sync: without it credits other
                 // wallets send to our Platform addresses never show up. Same
@@ -951,7 +954,15 @@ class PlatformSynchronizationService @Inject constructor(
     }
 
     override suspend fun stopSdkEngines() {
-        startupKickJob?.cancel()
+        // Cancelled and waited for (bounded): a kick past its last suspension still arms the
+        // bind-heal waiter after its start declined, and that waiter, armed after the cancel
+        // below, would start L1 later (in the middle of a wallet-manager reload, say).
+        startupKickJob?.let { kick ->
+            kick.cancel()
+            if (withTimeoutOrNull(STOP_SYNC_JOIN_TIMEOUT) { kick.join() } == null) {
+                log.warn("the SDK engine start kick did not finish within {}", STOP_SYNC_JOIN_TIMEOUT)
+            }
+        }
         bindHealL1Starter.cancel()
         runCatching { l1ShadowSyncService.stop() }
             .onFailure { log.warn("failed to stop the L1 shadow sync on shutdown", it) }
