@@ -29,6 +29,7 @@ import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.unit.dp
 import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import androidx.transition.Fade
 import androidx.transition.Slide
@@ -37,20 +38,25 @@ import androidx.viewpager2.adapter.FragmentStateAdapter
 import androidx.viewpager2.widget.ViewPager2
 import com.google.android.material.transition.MaterialFadeThrough
 import dagger.hilt.android.AndroidEntryPoint
+import de.schildbach.wallet.Constants
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.FragmentPaymentsBinding
+import kotlinx.coroutines.launch
 import org.dash.wallet.common.ui.observeOnDestroy
 import org.dash.wallet.common.ui.segmented_picker.SegmentedOption
 import org.dash.wallet.common.ui.viewBinding
 import androidx.core.content.edit
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.segmented_picker.SegmentedPicker
+import javax.inject.Inject
 
 @AndroidEntryPoint
 class PaymentsFragment : Fragment(R.layout.fragment_payments) {
 
     companion object {
         private const val PREFS_RECENT_TAB = "recent_tab"
+        private const val STATE_SELECTED_TAB = "selected_tab"
         const val ARG_ACTIVE_TAB = "active_tab"
         const val ARG_SOURCE = "source"
 
@@ -59,9 +65,6 @@ class PaymentsFragment : Fragment(R.layout.fragment_payments) {
         const val ACTIVE_TAB_RECEIVE = 0
         const val ACTIVE_TAB_PAY = 1
         const val ACTIVE_TAB_INTERNAL = 2
-
-        /** The Basic mode tabs: Receive | Send, never Internal. */
-        val BASIC_TAB_IDS: List<Int> = tabIdsFor(showInternalTab = false)
 
         /**
          * Tab ids in display order. With [showInternalTab] off this is exactly
@@ -75,8 +78,29 @@ class PaymentsFragment : Fragment(R.layout.fragment_payments) {
         }
     }
 
+    @Inject lateinit var dashPayConfig: DashPayConfig
+
     private val binding by viewBinding(FragmentPaymentsBinding::bind)
     private var selectedTab by mutableIntStateOf(0)
+
+    /**
+     * The logical tab the user is on, once known: restored in [onCreate], updated on every page
+     * selection, and kept across view recreation while the fragment is on the back stack (back
+     * from Contacts), so a rebuilt pager reopens it rather than the launch tab ([activateTab]).
+     */
+    private var keptTabId: Int? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState?.containsKey(STATE_SELECTED_TAB) == true) {
+            keptTabId = savedInstanceState.getInt(STATE_SELECTED_TAB)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        keptTabId?.let { outState.putInt(STATE_SELECTED_TAB, it) }
+    }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
@@ -92,10 +116,17 @@ class PaymentsFragment : Fragment(R.layout.fragment_payments) {
             findNavController().popBackStack()
         }
 
-        // Basic mode has only Receive | Send: transfers between the user's own balances are
-        // the Advanced payments screen's Internal tab. A stored or requested Internal tab
-        // falls back to Receive (activateTab).
-        setupTabs(BASIC_TAB_IDS)
+        // The shielded "Internal" tab ([PaymentsInternalFragment]) is flag-gated; the flag is read
+        // once at screen build. Flags off ⇒ exactly the two pre-existing tabs, and a stored or
+        // requested Internal tab opens Receive (activateTab).
+        viewLifecycleOwner.lifecycleScope.launch {
+            val shieldedFlag = if (Constants.SUPPORTS_PLATFORM) {
+                dashPayConfig.get(DashPayConfig.USE_KOTLIN_SDK_SHIELDED)
+            } else {
+                null
+            }
+            setupTabs(tabIdsFor(basicShowsInternalTab(Constants.SUPPORTS_PLATFORM, shieldedFlag)))
+        }
     }
 
     private fun setupTabs(tabIds: List<Int>) {
@@ -133,8 +164,15 @@ class PaymentsFragment : Fragment(R.layout.fragment_payments) {
             }
         }
 
+        // Item ids are the logical tab ids, not positions: the tab set is 2 or 3 tabs depending on
+        // the shielded flag, so a restored page must be matched to its tab, never to its position
+        // (a saved Send page must not come back under the Internal label).
         val adapter = object : FragmentStateAdapter(this) {
             override fun getItemCount(): Int = tabIds.size
+
+            override fun getItemId(position: Int): Long = tabIds[position].toLong()
+
+            override fun containsItem(itemId: Long): Boolean = tabIds.any { it.toLong() == itemId }
 
             override fun createFragment(position: Int): Fragment {
                 val fragment = when (tabIds[position]) {
@@ -146,35 +184,61 @@ class PaymentsFragment : Fragment(R.layout.fragment_payments) {
             }
         }
 
+        // Decide the tab before attaching: attaching can report a page selection (position 0)
+        // of its own, which would otherwise overwrite the kept tab.
+        val activeTabId = initialBasicTabId(
+            savedTabId = keptTabId,
+            argTabId = if (arguments?.containsKey(ARG_ACTIVE_TAB) == true) {
+                requireArguments().getInt(ARG_ACTIVE_TAB, ACTIVE_TAB_RECEIVE)
+            } else {
+                null
+            },
+            recentTabId = requireActivity().getPreferences(Context.MODE_PRIVATE)
+                .getInt(PREFS_RECENT_TAB, ACTIVE_TAB_RECEIVE)
+        )
+
         binding.pager.adapter = adapter
         viewLifecycleOwner.observeOnDestroy { binding.pager.adapter = null }
         binding.pager.registerOnPageChangeCallback(object: ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
                 super.onPageSelected(position)
+                val tabId = tabIds.getOrNull(position) ?: return
                 selectedTab = position
+                keptTabId = tabId
 
                 if (arguments?.containsKey(ARG_ACTIVE_TAB) != true) {
                     val preferences = requireActivity().getPreferences(Context.MODE_PRIVATE)
                     // store the logical tab id — stays valid if the flag flips
-                    preferences.edit { putInt(PREFS_RECENT_TAB, tabIds[position]) }
+                    preferences.edit { putInt(PREFS_RECENT_TAB, tabId) }
                 }
             }
         })
 
-        activateTab(tabIds)
+        activateTab(tabIds, activeTabId)
     }
 
-    private fun activateTab(tabIds: List<Int>) {
-        val activeTabId = if (arguments?.containsKey(ARG_ACTIVE_TAB) == true) {
-            requireArguments().getInt(ARG_ACTIVE_TAB, ACTIVE_TAB_RECEIVE)
-        } else {
-            val preferences = requireActivity().getPreferences(Context.MODE_PRIVATE)
-            preferences.getInt(PREFS_RECENT_TAB, ACTIVE_TAB_RECEIVE)
-        }
-
-        // A tab this screen does not show (Internal, stored before Basic mode dropped it) opens Receive.
+    private fun activateTab(tabIds: List<Int>, activeTabId: Int) {
+        // A tab this screen does not show (Internal with the flags off) opens Receive.
         val position = AdvancedPaymentsFragment.positionOf(tabIds, activeTabId)
         selectedTab = position
+        keptTabId = tabIds[position]
         binding.pager.setCurrentItem(position, false)
     }
 }
+
+/**
+ * Whether the Basic payments screen shows the "Internal" tab ([PaymentsInternalFragment]): only
+ * where Platform is supported and the shielded flag reads true. An unread flag (null) hides it.
+ * The Advanced screen has its own rule ([advancedPaymentsTabIds]).
+ */
+internal fun basicShowsInternalTab(supportsPlatform: Boolean, shieldedFlag: Boolean?): Boolean =
+    supportsPlatform && shieldedFlag == true
+
+/**
+ * The logical tab the Basic payments screen opens on: the tab the user was on ([savedTabId], kept
+ * across view recreation and restored after process death) wins over the launch argument
+ * ([argTabId]), which wins over the last tab used ([recentTabId]). A tab the screen does not show
+ * falls back to Receive later ([AdvancedPaymentsFragment.positionOf]).
+ */
+internal fun initialBasicTabId(savedTabId: Int?, argTabId: Int?, recentTabId: Int): Int =
+    savedTabId ?: argTabId ?: recentTabId
