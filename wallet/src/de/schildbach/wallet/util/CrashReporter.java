@@ -25,20 +25,25 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.Formatter;
 import java.util.GregorianCalendar;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.bitcoinj.core.Transaction;
 import org.bitcoinj.core.TransactionOutput;
 import org.bitcoinj.wallet.Wallet;
-import org.dash.wallet.common.util.Bluetooth;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,7 +59,6 @@ import de.schildbach.wallet_test.BuildConfig;
 
 import android.app.ActivityManager;
 import android.app.admin.DevicePolicyManager;
-import android.bluetooth.BluetoothAdapter;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -75,6 +79,11 @@ public class CrashReporter {
     private static File crashTraceFile;
 
     private static final TimeZone UTC = TimeZone.getTimeZone("UTC");
+
+    /** A file name that holds exactly one number of at most 18 digits (it must fit a long). */
+    private static final Pattern NUMBERED_NAME = Pattern.compile("(\\D*)(\\d{1,18})(\\D*)");
+    static final int MIN_SERIES_FILES = 5;
+    static final int MAX_LISTED_FILES = 50;
 
     private static final Logger log = LoggerFactory.getLogger(CrashReporter.class);
 
@@ -141,7 +150,14 @@ public class CrashReporter {
         report.append("Time: " + Build.TIME + "\n");
         report.append("Type: " + Build.TYPE + "\n");
         report.append("User: " + Build.USER + "\n");
-        report.append("Configuration: " + config + "\n");
+        // The fields support reads; Configuration.toString() adds a long tail of vendor fields.
+        report.append("Configuration: locales " + config.getLocales().toLanguageTags() + ", font scale "
+                + config.fontScale + ", sw" + config.smallestScreenWidthDp + "dp w" + config.screenWidthDp + "dp h"
+                + config.screenHeightDp + "dp, " + config.densityDpi + "dpi, "
+                + (config.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE ? "land" : "port")
+                + ((config.uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                        == android.content.res.Configuration.UI_MODE_NIGHT_YES ? ", night" : "")
+                + "\n");
         report.append("Screen Layout: size "
                 + (config.screenLayout & android.content.res.Configuration.SCREENLAYOUT_SIZE_MASK) + " long "
                 + (config.screenLayout & android.content.res.Configuration.SCREENLAYOUT_LONG_MASK) + "\n");
@@ -149,17 +165,8 @@ public class CrashReporter {
         report.append("Memory Class: " + activityManager.getMemoryClass() + "/" + activityManager.getLargeMemoryClass()
                 + (ActivityManagerCompat.isLowRamDevice(activityManager) ? " (low RAM device)" : "") + "\n");
         report.append("Storage Encryption Status: " + devicePolicyManager.getStorageEncryptionStatus() + "\n");
-        report.append("Bluetooth MAC: " + bluetoothMac() + "\n");
         report.append("Runtime: ").append(System.getProperty("java.vm.name")).append(" ")
                 .append(System.getProperty("java.vm.version")).append("\n");
-    }
-
-    private static String bluetoothMac() {
-        try {
-            return Bluetooth.getAddress(BluetoothAdapter.getDefaultAdapter());
-        } catch (final Exception x) {
-            return x.getMessage();
-        }
     }
 
     public static void appendInstalledPackages(final Appendable report, final Context context) throws IOException {
@@ -235,7 +242,6 @@ public class CrashReporter {
         report.append("Network: " + Constants.NETWORK_PARAMETERS.getId() + "\n");
         if (wallet != null) {
             report.append("Encrypted: " + wallet.isEncrypted() + "\n");
-            report.append("Keychain size: " + wallet.getKeyChainGroupSize() + "\n");
 
             final Set<Transaction> transactions = wallet.getTransactions(true);
             int numInputs = 0;
@@ -250,11 +256,12 @@ public class CrashReporter {
                         numSpentOutputs++;
                 }
             }
-            report.append("Transactions: " + transactions.size() + "\n");
-            report.append("Inputs: " + numInputs + "\n");
-            report.append("Outputs: " + numOutputs + " (spent: " + numSpentOutputs + ")\n");
-            report.append(
-                    "Last block seen: " + wallet.getLastBlockSeenHeight() + " (" + wallet.getLastBlockSeenHash() + ")\n");
+            // The dashj wallet's own counters: after the SDK cutover it no longer syncs L1, so these are
+            // not the wallet's history or chain tip.
+            report.append("dashj wallet (not L1 after the SDK cutover): keychain " + wallet.getKeyChainGroupSize()
+                    + ", transactions " + transactions.size() + ", inputs " + numInputs + ", outputs " + numOutputs
+                    + " (spent: " + numSpentOutputs + "), last block seen " + wallet.getLastBlockSeenHeight() + " ("
+                    + wallet.getLastBlockSeenHash() + ")\n");
         } else {
             // Degraded launch: the wallet protobuf failed to load (or safe mode
             // skipped it) — the report must still go out.
@@ -273,20 +280,102 @@ public class CrashReporter {
                 .append("/").append(Long.toString(filesDir.getUsableSpace() / 1024)).append(" kB\n");
     }
 
-    private static void appendDir(final Appendable report, final File file, final int indent) throws IOException {
+    /**
+     * Lists a directory tree for the report, sorted by name. Two kinds of bulk content get one summary line
+     * instead of a line per file, so storage that grows with the chain (the SDK's segment_NNNNNN.dat files)
+     * cannot bury the rest of the report:
+     * a series of at least {@link #MIN_SERIES_FILES} files whose names differ only in one number, and the
+     * remaining files of a directory that holds more than {@link #MAX_LISTED_FILES} of them.
+     */
+    static void appendDir(final Appendable report, final File file, final int indent) throws IOException {
+        appendIndent(report, indent);
+        report.append(String.format(Locale.US, "%s %8d  %s\n", formatTime(file.lastModified()), file.length(),
+                file.getName()));
+
+        final File[] children = file.listFiles();
+        if (children == null)
+            return;
+        Arrays.sort(children, (lhs, rhs) -> lhs.getName().compareTo(rhs.getName()));
+
+        // Group the numbered files by what surrounds the number ("segment_" + ".dat").
+        final Map<String, List<File>> series = new HashMap<>();
+        for (final File child : children) {
+            final String key = seriesKey(child);
+            if (key != null)
+                series.computeIfAbsent(key, k -> new ArrayList<>()).add(child);
+        }
+        final List<File> others = new ArrayList<>();
+        for (final File child : children) {
+            final String key = seriesKey(child);
+            if (!child.isDirectory() && (key == null || series.get(key).size() < MIN_SERIES_FILES))
+                others.add(child);
+        }
+        final boolean summarizeOthers = others.size() > MAX_LISTED_FILES;
+
+        final Set<String> summarized = new HashSet<>();
+        boolean othersSummarized = false;
+        for (final File child : children) {
+            final String key = seriesKey(child);
+            if (child.isDirectory()) {
+                appendDir(report, child, indent + 1);
+            } else if (key != null && series.get(key).size() >= MIN_SERIES_FILES) {
+                if (summarized.add(key))
+                    appendSummary(report, indent + 1, series.get(key), true);
+            } else if (!summarizeOthers) {
+                appendDir(report, child, indent + 1);
+            } else if (!othersSummarized) {
+                othersSummarized = true;
+                appendSummary(report, indent + 1, others, false);
+            }
+        }
+    }
+
+    /** The name with its number cut out, or null for a directory or a name that is not exactly one number. */
+    private static String seriesKey(final File file) {
+        if (file.isDirectory())
+            return null;
+        final Matcher matcher = NUMBERED_NAME.matcher(file.getName());
+        return matcher.matches() ? matcher.group(1) + '\0' + matcher.group(3) : null;
+    }
+
+    private static long seriesNumber(final File file) {
+        final Matcher matcher = NUMBERED_NAME.matcher(file.getName());
+        return matcher.matches() ? Long.parseLong(matcher.group(2)) : 0;
+    }
+
+    /** One line for many files: the count, the total size, the name range and the modified-time range. */
+    private static void appendSummary(final Appendable report, final int indent, final List<File> files,
+            final boolean numbered) throws IOException {
+        File first = files.get(0);
+        File last = first;
+        long totalSize = 0;
+        long oldest = Long.MAX_VALUE;
+        long newest = Long.MIN_VALUE;
+        for (final File f : files) {
+            // Numbered files are ranged by their number; the rest arrive sorted by name.
+            if (numbered && seriesNumber(f) < seriesNumber(first))
+                first = f;
+            if (!numbered || seriesNumber(f) > seriesNumber(last))
+                last = f;
+            totalSize += f.length();
+            final long modified = f.lastModified();
+            oldest = Math.min(oldest, modified);
+            newest = Math.max(newest, modified);
+        }
+        appendIndent(report, indent);
+        report.append(String.format(Locale.US, "%d files, %d bytes, %s .. %s, modified %s .. %s\n", files.size(),
+                totalSize, first.getName(), last.getName(), formatTime(oldest), formatTime(newest)));
+    }
+
+    private static void appendIndent(final Appendable report, final int indent) throws IOException {
         for (int i = 0; i < indent; i++)
             report.append("  - ");
+    }
 
-        final Formatter formatter = new Formatter(report);
+    private static String formatTime(final long millis) {
         final Calendar calendar = new GregorianCalendar(UTC);
-        calendar.setTimeInMillis(file.lastModified());
-        formatter.format(Locale.US, "%tF %tT %8d  %s\n", calendar, calendar, file.length(), file.getName());
-        formatter.close();
-
-        final File[] files = file.listFiles();
-        if (files != null)
-            for (final File f : files)
-                appendDir(report, f, indent + 1);
+        calendar.setTimeInMillis(millis);
+        return String.format(Locale.US, "%tF %tT", calendar, calendar);
     }
 
     public static void saveBackgroundTrace(final Throwable throwable, final PackageInfo packageInfo) {
