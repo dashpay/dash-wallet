@@ -19,10 +19,22 @@ On an arm64 emulator, `Documents.search` and legacy `TxMetadata.get(ownerId)` re
 
 A separate call with the same owner filter and sort, `limit = 1` and `startAt = 1`, returned `Internal error: start_at pagination is not yet implemented. Use limit instead.` This establishes the behavior of the numeric argument on int04. Section 2 still needs a complete restore across a page boundary, a generic create, and key derivation and decryption tests.
 
-Run the opt-in read test on an Android test device with public testnet access.
+Run on an Android test device with public testnet access. At phase 2 commit `d0193cb31`, two other instrumentation sources (`DatabaseMigrationTest` and `SecurityGuardMultiThreadingTest`) fail to compile. This temporary Gradle init script compiles the Platform test directory for this invocation. The runner then selects the metadata test.
 
 ```sh
-./gradlew :wallet:connected_testNet3DebugAndroidTest \
+mkdir -p build
+cat > build/txmetadata-tests.init.gradle <<'EOF'
+gradle.beforeProject { p ->
+    if (p.path == ':wallet') {
+        p.plugins.withId('com.android.application') {
+            p.androidComponents.finalizeDsl { dsl ->
+                dsl.sourceSets.androidTest.java.setSrcDirs([p.file('androidTest/de/schildbach/wallet/service/platform')])
+            }
+        }
+    }
+}
+EOF
+./gradlew -I build/txmetadata-tests.init.gradle :wallet:connected_testNet3DebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.class=de.schildbach.wallet.service.platform.TxMetadataGenericReadTest \
   -Pandroid.testInstrumentationRunnerArguments.txMetadataTestnet=true
 ```
