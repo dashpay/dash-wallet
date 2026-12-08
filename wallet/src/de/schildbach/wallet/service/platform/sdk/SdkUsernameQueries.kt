@@ -331,7 +331,7 @@ class SdkUsernameQueries internal constructor(
             } else {
                 // Both the budget expiring and the SDK's own null already mean
                 // "fall back to dashj" here, so the bound needs no extra branch.
-                val json = boundedSdkPlatformQuery("dpns.search[$text]") {
+                val json = boundedSdkPlatformQuery("dpns.search") {
                     source.search(
                         Names.normalizeString(text),
                         if (limit > 0) limit else 0
@@ -411,7 +411,7 @@ class SdkUsernameQueries internal constructor(
         // costs seconds and drops the whole batch to dashj instead of stalling
         // it for ~1.8 min per contact.
         val payload = try {
-            boundedSdkPlatformQuery("dpns.usernames[$identityId]") {
+            boundedSdkPlatformQuery("dpns.usernames") {
                 source.usernames(identityId, USERNAMES_LIMIT)
             }
         } catch (e: Exception) {
@@ -431,7 +431,7 @@ class SdkUsernameQueries internal constructor(
         val contract = contractOrNull() ?: return null
         val normalized = Names.normalizeString(username)
         val payload = try {
-            boundedSdkPlatformQuery("dpns.resolve[$normalized]") { source.resolve(normalized) }
+            boundedSdkPlatformQuery("dpns.resolve") { source.resolve(normalized) }
         } catch (e: Exception) {
             if (SdkDpnsMapping.isNotFound(e)) {
                 // dashj parity: names.get returns null for unregistered names.
@@ -452,7 +452,7 @@ class SdkUsernameQueries internal constructor(
     private suspend fun exactMatchDocuments(text: String, contract: DataContract): List<Document>? {
         val normalized = Names.normalizeString(text)
         val payload = try {
-            boundedSdkPlatformQuery("dpns.resolve[$normalized]") { source.resolve(normalized) }
+            boundedSdkPlatformQuery("dpns.resolve") { source.resolve(normalized) }
         } catch (e: Exception) {
             if (SdkDpnsMapping.isNotFound(e)) return emptyList()
             throw e

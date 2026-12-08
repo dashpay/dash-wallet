@@ -40,12 +40,14 @@ import de.schildbach.wallet.service.platform.sdk.CutoverState
 import de.schildbach.wallet.service.platform.sdk.CutoverUiDataService
 import de.schildbach.wallet.service.platform.sdk.dashjEngineMayStart
 import de.schildbach.wallet.transactions.TxDirectionFilter
-import de.schildbach.wallet.transactions.TxFilterType
+import de.schildbach.wallet.transactions.TxDirection
+import de.schildbach.wallet.transactions.TxFilterGates
 import de.schildbach.wallet.transactions.coinjoin.CoinJoinMixingTxSet
 import de.schildbach.wallet.transactions.coinjoin.CoinJoinTxWrapperFactory
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.main.HistoryRowView
+import de.schildbach.wallet.ui.main.historyGroupHeaderOf
 import de.schildbach.wallet.ui.transactions.TransactionRowView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -161,8 +163,9 @@ class TxDisplayCacheService @Inject constructor(
     private val _txDataSource = MutableStateFlow<TxDataSource>(TxDataSource.Empty)
     private val _liveFilterFlag = MutableStateFlow(0)
 
-    // Internal filter driven by setFilter() calls from the ViewModel
-    private val _currentFilter = MutableStateFlow(TxFilterType.ALL)
+    // The Home filter's category mask (TxFilterUiState.queryMask; 0 = no filtering),
+    // driven by setFilter() calls from the ViewModel.
+    private val _currentFilter = MutableStateFlow(0)
 
     @Volatile private var metadata: Map<TxId, PresentableTxMetadata> = mapOf()
 
@@ -222,13 +225,12 @@ class TxDisplayCacheService @Inject constructor(
                                 ) as HistoryRowView
                             }
                             .insertSeparators { before: HistoryRowView?, after: HistoryRowView? ->
-                                val afterDate = (after as? TransactionRowView)?.let {
-                                    Instant.ofEpochMilli(it.time).atZone(ZoneId.systemDefault()).toLocalDate()
-                                } ?: return@insertSeparators null
-                                val beforeDate = (before as? TransactionRowView)?.let {
-                                    Instant.ofEpochMilli(it.time).atZone(ZoneId.systemDefault()).toLocalDate()
-                                }
-                                if (beforeDate != afterDate) HistoryRowView(null, afterDate) else null
+                                // A dated header per local day, then one trailing "Date unknown"
+                                // header for the undated shielded rows (they sort last).
+                                val afterHeader = (after as? TransactionRowView)?.let { historyGroupHeaderOf(it) }
+                                    ?: return@insertSeparators null
+                                val beforeHeader = (before as? TransactionRowView)?.let { historyGroupHeaderOf(it) }
+                                if (beforeHeader != afterHeader) afterHeader else null
                             }
                     }
                 }
@@ -249,17 +251,16 @@ class TxDisplayCacheService @Inject constructor(
             if (cachedRows.isNotEmpty()) {
                 val contacts = contactsByTxId
                 val historyRows = ArrayList<HistoryRowView>(cachedRows.size + 32)
-                var prevDate: LocalDate? = null
+                var prevHeader: HistoryRowView? = null
                 for (entry in cachedRows) {
                     val txRow = entry.toTransactionRowView(
                         contacts[entry.rowId],
                         iconBitmapForEntryCold(entry)
                     )
-                    val date = Instant.ofEpochMilli(txRow.time)
-                        .atZone(ZoneId.systemDefault()).toLocalDate()
-                    if (date != prevDate) {
-                        historyRows.add(HistoryRowView(null, date))
-                        prevDate = date
+                    val header = historyGroupHeaderOf(txRow)
+                    if (header != prevHeader) {
+                        historyRows.add(header)
+                        prevHeader = header
                     }
                     historyRows.add(txRow)
                 }
@@ -271,10 +272,9 @@ class TxDisplayCacheService @Inject constructor(
             }
         }
 
-        combine(_currentFilter, walletData.observeWallet()) { direction, wallet -> direction to wallet }
-            .flatMapLatest { (direction, wallet) ->
+        combine(_currentFilter, walletData.observeWallet()) { mask, wallet -> mask to wallet }
+            .flatMapLatest { (mask, wallet) ->
                 if (wallet == null) return@flatMapLatest emptyFlow()
-                val filter = TxDirectionFilter(direction, wallet)
                 // _txDataSource (not wrappedTransactionList) is the right "already running" check:
                 // the RoomLive fast path below only loads active CoinJoin/CrowdNode groups into
                 // wrappedTransactionList (initializeFactoriesFromCache), so a plain wallet with only
@@ -320,8 +320,8 @@ class TxDisplayCacheService @Inject constructor(
                     coinJoinWrapperFactory?.wallet === wallet &&
                     (cachedRowCount == null || cachedRowCount > 0)
                 ) {
-                    log.info("direction changed to {} — switching filter flag only", direction)
-                    _liveFilterFlag.value = filter.direction.toFilterFlag()
+                    log.info("filter changed to mask {} — switching filter flag only", mask)
+                    _liveFilterFlag.value = mask
                     _currentPagingSource.value?.invalidate()
                 } else if (cachedRowCount == null || cachedRowCount > 0) {
                     // Publish the live pipeline BEFORE hydrating the group factories: the
@@ -335,7 +335,7 @@ class TxDisplayCacheService @Inject constructor(
                     // the factory at its previous value, fails the check, and the next
                     // emission re-enters this branch instead of taking the flag-only fast
                     // path.
-                    _liveFilterFlag.value = filter.direction.toFilterFlag()
+                    _liveFilterFlag.value = mask
                     // Re-assigning the RoomLive singleton does not emit from the StateFlow, so
                     // the live Pager (still the previous wallet's) would otherwise keep running
                     // with its captured filter — invalidate it explicitly, as the same-wallet
@@ -359,14 +359,22 @@ class TxDisplayCacheService @Inject constructor(
                         return@flatMapLatest emptyFlow()
                     }
                 } else {
-                    rebuildWrappedList(filter)
+                    rebuildWrappedList(mask)
                 }
-                val allFilter = TxDirectionFilter(TxFilterType.ALL, wallet)
+                val allFilter = TxDirectionFilter(TxDirection.ALL, wallet)
                 walletData.observeTransactions(true, allFilter)
                     .batchAndFilterUpdates(BATCHING_PERIOD)
                     .onEach { txs -> updateWrappedListForTransactions(txs) }
             }
-            .catch { e -> log.error("transactionsDirection flow error", e) }
+            .catch { e -> log.error("transaction filter flow error", e) }
+            .launchIn(serviceScope)
+
+        // The pre-cutover half of the schema-25 category re-flag, once per loaded wallet.
+        walletData.observeWallet()
+            .filterNotNull()
+            .distinctUntilChanged { old, new -> old === new }
+            .onEach { wallet -> reconcileSafely("legacy filter flags") { reflagLegacyDashjRows(wallet) } }
+            .catch { e -> log.error("legacy filter re-flag flow error", e) }
             .launchIn(serviceScope)
 
         metadataProvider.observePresentableMetadata()
@@ -679,12 +687,24 @@ class TxDisplayCacheService @Inject constructor(
     }
 
     /**
-     * Called by the ViewModel when the user changes the transaction filter tab.
-     * Primes the initial filter if not yet set; subsequent calls update in-place.
+     * Called by the ViewModel when the Home filter selection changes: [mask] is the
+     * selection's [de.schildbach.wallet.transactions.TxFilterUiState.queryMask] (0 = no
+     * filtering). Primes the initial filter if not yet set; subsequent calls update in-place.
      */
-    fun setFilter(direction: TxFilterType) {
-        _currentFilter.value = direction
+    fun setFilter(mask: Int) {
+        _currentFilter.value = mask
     }
+
+    /**
+     * Whether the history holds any Rewards / Masternode row, for the filter sheet's gated
+     * rows: two EXISTS probes over the display cache, re-evaluated on every table change.
+     * Room runs them off the main thread.
+     */
+    fun observeFilterGates(): Flow<TxFilterGates> = combine(
+        txDisplayCacheDao.observeAnyRowWithFlag(TxDisplayCacheEntry.FLAG_REWARDS),
+        txDisplayCacheDao.observeAnyRowWithFlag(TxDisplayCacheEntry.FLAG_MASTERNODE)
+    ) { hasRewards, hasMasternode -> TxFilterGates(hasRewards, hasMasternode) }
+        .distinctUntilChanged()
 
     /**
      * Synchronous in-memory lookup — returns null if [rowId] is not yet loaded.
@@ -909,8 +929,7 @@ class TxDisplayCacheService @Inject constructor(
             }
             wrappedTransactionList = emptyList()
             _txDataSource.value = TxDataSource.Empty
-            val filter = TxDirectionFilter(_currentFilter.value, wallet)
-            rebuildWrappedList(filter)
+            rebuildWrappedList(_currentFilter.value)
         }
     }
 
@@ -977,7 +996,8 @@ class TxDisplayCacheService @Inject constructor(
      * rescan) the cutover state is read under that lock and nothing is cleared
      * once it is committed: the SDK writes under the same lock from then on, so a
      * cutover that commits after an earlier check cannot have its rows deleted.
-     * A wallet wipe clears whatever the state.
+     * A wallet wipe clears whatever the state, and also the shielded-activity rows;
+     * a rescan clears the L1 rows only.
      *
      * The lock also orders the group-memo marker reset against a reconcile in
      * flight. The marker is a group count: left as it is, the next wallet's
@@ -988,7 +1008,14 @@ class TxDisplayCacheService @Inject constructor(
             if (onlyIfDashjOwns && !rescanMayClearHistoryCache(cutoverCommittedOrUnknown())) {
                 return@withLock false
             }
-            txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
+            if (onlyIfDashjOwns) {
+                // A rescan re-derives the L1 rows only: the shielded-activity rows are
+                // not dashj-derived, and nothing dashj-side would write them back.
+                txDisplayCacheDao.replaceAllWithMemberships(emptyList(), emptyList())
+            } else {
+                // A wallet wipe: every row, L1 and shielded, with the memberships.
+                txDisplayCacheDao.clearAllWithMemberships()
+            }
             groupMemosReconciledForGroupCount = -1
             true
         }
@@ -1002,7 +1029,7 @@ class TxDisplayCacheService @Inject constructor(
         _currentPagingSource.value?.invalidate()
     }
 
-    private suspend fun rebuildWrappedList(filter: TxDirectionFilter) {
+    private suspend fun rebuildWrappedList(filterMask: Int) {
         _isBuildingCache.value = true
         try {
             walletData.wallet?.let { wallet ->
@@ -1040,7 +1067,7 @@ class TxDisplayCacheService @Inject constructor(
                 // over this rebuild's rows, with no later re-hydration.
                 coinJoinWrapperFactory = cjFactory
 
-                updateDisplayCache(wrapped.toList(), filter.direction.toFilterFlag())
+                updateDisplayCache(wrapped.toList(), filterMask)
 
                 _isBuildingCache.value = false
                 _transactionsLoaded.value = true
@@ -1132,6 +1159,16 @@ class TxDisplayCacheService @Inject constructor(
                 .onFailure { log.warn("could not request the SDK reconcile", it) }
         }
         _txDataSource.value = TxDataSource.RoomLive
+        // The filter flag set above reaches the live Pager only through a new
+        // PagingSource. Room invalidates the current one only when this rebuild changed
+        // a row, and it often changes none: mode NONE writes nothing, and a REPLACE or
+        // SEED_MISSING of a wallet with no L1 rows (a shielded-only history; getCount()
+        // counts L1 rows only, so every filter change of such a wallet lands here)
+        // changes nothing either. Invalidate it explicitly, as the fast path does. When
+        // the live Pager is only being created now (the source was Empty), there is no
+        // current source or a stale one, and invalidating it is harmless: the factory
+        // reads the flag set above either way.
+        _currentPagingSource.value?.invalidate()
     }
 
     private fun groupEntriesOf(wrappers: Collection<TransactionWrapper>): List<TxGroupCacheEntry> =
@@ -1820,30 +1857,59 @@ class TxDisplayCacheService @Inject constructor(
     }
 
     private fun computeFilterFlags(wrapper: TransactionWrapper): Int {
+        if (wrapper is CoinJoinMixingTxSet) return dashjFilterFlags(isCoinJoinSet = true)
         val bag = walletData.transactionBag
-        var flags = 0
-        if (wrapper is CoinJoinMixingTxSet) {
-            flags = TxDisplayCacheEntry.FLAG_COINJOIN
-        } else {
-            if (wrapper.transactions.values.any { TxDirectionFilter(TxFilterType.SENT, bag).matches(it.dashjTx) }) {
-                flags = flags or TxDisplayCacheEntry.FLAG_SENT
-            }
-            if (wrapper.transactions.values.any { TxDirectionFilter(TxFilterType.RECEIVED, bag).matches(it.dashjTx) }) {
-                flags = flags or TxDisplayCacheEntry.FLAG_RECEIVED
-            }
-            val firstTxId = wrapper.transactions.keys.first()
-            if (ServiceName.isDashSpend(metadata[TxId.wrap(firstTxId)]?.service)) {
-                flags = flags or TxDisplayCacheEntry.FLAG_GIFT_CARD or TxDisplayCacheEntry.FLAG_SENT
-            }
-        }
-        return flags
+        val txs = wrapper.transactions.values.map { it.dashjTx }
+        val firstTxId = wrapper.transactions.keys.first()
+        return dashjFilterFlags(
+            isCoinJoinSet = false,
+            anySent = txs.any { TxDirectionFilter(TxDirection.SENT, bag).matches(it) },
+            anyReceived = txs.any { TxDirectionFilter(TxDirection.RECEIVED, bag).matches(it) },
+            isGiftCard = ServiceName.isDashSpend(metadata[TxId.wrap(firstTxId)]?.service),
+            special = dashjSpecialCategory(txs)
+        )
     }
 
-    private fun TxFilterType.toFilterFlag(): Int = when (this) {
-        TxFilterType.SENT      -> TxDisplayCacheEntry.FLAG_SENT
-        TxFilterType.RECEIVED  -> TxDisplayCacheEntry.FLAG_RECEIVED
-        TxFilterType.GIFT_CARD -> TxDisplayCacheEntry.FLAG_GIFT_CARD
-        TxFilterType.ALL       -> 0
+    /**
+     * Give the cached rows of the held dashj wallet's coinbase and masternode special
+     * transactions their Rewards / Masternode category ([planLegacyCategoryReflag]) — the
+     * pre-cutover half of the schema-25 re-flag (see [de.schildbach.wallet.database.AppDatabaseMigrations.migration24to25]).
+     * Rows written before the categories existed keep their old flags until something
+     * rewrites them, and the warm-cache start never does. Runs once per wallet load,
+     * off the main thread (the single-threaded IO [serviceScope]), only while dashj owns
+     * the rows. Flags only, each row by compare-and-set; a row that is not cached, or that
+     * another writer changed meanwhile, keeps its flags (the next load retries). Idempotent:
+     * once the rows carry their category nothing is written. Fails closed: an unreadable
+     * cutover state counts as committed (no write), and any read failure writes nothing.
+     */
+    private suspend fun reflagLegacyDashjRows(wallet: org.bitcoinj.wallet.Wallet) {
+        if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return
+        val specialByTxId = HashMap<String, Int>()
+        // Dead (double-spent / conflicted) transactions included: the cache is built from
+        // the same set (wrapAllTransactions reads getTransactions(true)) and keeps their
+        // rows as error rows, so they need their category too.
+        for (tx in wallet.getTransactions(true)) {
+            val category = dashjSpecialCategory(listOf(tx))
+            if (category != 0) specialByTxId[tx.txId.toString()] = category
+        }
+        if (specialByTxId.isEmpty()) return
+        var changed = 0
+        displayCacheRefreshBus.rowWrites.withLock {
+            if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return@withLock
+            val existing = HashMap<String, TxDisplayCacheEntry>()
+            for (chunk in specialByTxId.keys.toList().chunked(500)) {
+                txDisplayCacheDao.getEntriesByIds(chunk).forEach { existing[it.rowId] = it }
+            }
+            for (update in planLegacyCategoryReflag(existing, specialByTxId)) {
+                changed += txDisplayCacheDao.updateFilterFlagsIfUnchanged(
+                    update.rowId, update.expectedFlags, update.newFlags
+                )
+            }
+        }
+        if (changed > 0) {
+            log.info("legacy filter re-flag: {} coinbase/masternode row(s) took their category", changed)
+            _currentPagingSource.value?.invalidate()
+        }
     }
 
     @VisibleForTesting
@@ -1909,6 +1975,67 @@ internal fun planSwapRowDecorations(
         swapStatus = order.status.name
     )
     decorated.takeIf { it != existing }
+}
+
+/**
+ * The Home filter flags of one dashj-era row (pure; [TxDisplayCacheService]'s writer):
+ * a CoinJoin mixing set is [TxDisplayCacheEntry.FLAG_COINJOIN] alone; otherwise Sent /
+ * Received by direction and a gift card is Gift card + Sent — unless the row is a
+ * coinbase or a masternode special tx ([special], from [dashjSpecialCategory]), which
+ * belongs to Rewards / Masternode ONLY (dashwallet-ios `categories(of:)`), gift-card bit kept.
+ */
+internal fun dashjFilterFlags(
+    isCoinJoinSet: Boolean,
+    anySent: Boolean = false,
+    anyReceived: Boolean = false,
+    isGiftCard: Boolean = false,
+    special: Int = 0
+): Int {
+    if (isCoinJoinSet) return TxDisplayCacheEntry.FLAG_COINJOIN
+    var flags = 0
+    if (anySent) flags = flags or TxDisplayCacheEntry.FLAG_SENT
+    if (anyReceived) flags = flags or TxDisplayCacheEntry.FLAG_RECEIVED
+    if (isGiftCard) flags = flags or GIFT_CARD_ROW_FLAGS
+    return if (special != 0) TxDisplayCacheEntry.withExclusiveCategories(flags, special) else flags
+}
+
+/** Whether a dashj transaction type is a masternode special tx (ProRegTx, ProUpServTx, ProUpRegTx, ProUpRevTx). */
+internal fun isMasternodeSpecialTxType(type: Transaction.Type?): Boolean = when (type) {
+    Transaction.Type.TRANSACTION_PROVIDER_REGISTER,
+    Transaction.Type.TRANSACTION_PROVIDER_UPDATE_SERVICE,
+    Transaction.Type.TRANSACTION_PROVIDER_UPDATE_REGISTRAR,
+    Transaction.Type.TRANSACTION_PROVIDER_UPDATE_REVOKE -> true
+    else -> false
+}
+
+/**
+ * The exclusive category of a row's dashj transactions: [TxDisplayCacheEntry.FLAG_REWARDS]
+ * when every one is a coinbase, [TxDisplayCacheEntry.FLAG_MASTERNODE] when every one is a
+ * masternode special tx, else 0 (the row's direction decides).
+ */
+internal fun dashjSpecialCategory(txs: Collection<Transaction>): Int = when {
+    txs.isEmpty() -> 0
+    txs.all { it.isCoinBase || it.type == Transaction.Type.TRANSACTION_COINBASE } -> TxDisplayCacheEntry.FLAG_REWARDS
+    txs.all { isMasternodeSpecialTxType(it.type) } -> TxDisplayCacheEntry.FLAG_MASTERNODE
+    else -> 0
+}
+
+/** One flags-only re-flag of [planLegacyCategoryReflag]: [rowId] from [expectedFlags] to [newFlags]. */
+internal data class FilterFlagsUpdate(val rowId: String, val expectedFlags: Int, val newFlags: Int)
+
+/**
+ * The flags-only updates that give cached rows their exclusive category (pure):
+ * [specialByTxId] maps a txid to its [dashjSpecialCategory]; only rows present in
+ * [existingByRowId] (keyed by txid) whose flags differ are returned. A missing row is
+ * left alone (nothing to fix, or not readable: fail closed).
+ */
+internal fun planLegacyCategoryReflag(
+    existingByRowId: Map<String, TxDisplayCacheEntry>,
+    specialByTxId: Map<String, Int>
+): List<FilterFlagsUpdate> = specialByTxId.mapNotNull { (txId, category) ->
+    val row = existingByRowId[txId] ?: return@mapNotNull null
+    val flags = TxDisplayCacheEntry.withExclusiveCategories(row.filterFlags, category)
+    if (flags == row.filterFlags) null else FilterFlagsUpdate(row.rowId, row.filterFlags, flags)
 }
 
 /** The filter flags every gift-card row carries: a purchase is a send. */

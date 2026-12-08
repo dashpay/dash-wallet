@@ -25,14 +25,20 @@ import de.schildbach.wallet.database.dao.DashPayProfileDao
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.dao.TopUpsDao
+import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.database.entity.TopUp
+import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.BlockchainService
 import de.schildbach.wallet.service.BlockchainServiceImpl
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.AssetLockKind
 import de.schildbach.wallet.service.platform.sdk.AssetLockKindResolver
 import de.schildbach.wallet.service.platform.sdk.CutoverUiDataService
+import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetail
 import de.schildbach.wallet.service.platform.sdk.SdkTopUpRecoveryService
+import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
+import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetailState
+import de.schildbach.wallet.service.platform.sdk.platformActivityDetailFeed
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetailProvider
 import de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalRequest
@@ -82,6 +88,9 @@ class TransactionResultViewModel @Inject constructor(
     private val cutoverUiDataService: CutoverUiDataService,
     private val assetLockKindResolver: AssetLockKindResolver,
     private val sdkTopUpRecoveryService: SdkTopUpRecoveryService,
+    private val shieldedBalanceService: ShieldedBalanceService,
+    private val txDisplayCacheDao: TxDisplayCacheDao,
+    private val displayCacheRefreshBus: DisplayCacheRefreshBus,
     private val unconfirmedTxRemovalService: UnconfirmedTxRemovalService,
     val analytics: AnalyticsService,
     val walletApplication: WalletApplication
@@ -126,6 +135,71 @@ class TransactionResultViewModel @Inject constructor(
     private val _sdkDirectionOverride = MutableStateFlow<SdkTxDetail?>(null)
     val sdkDirectionOverride: StateFlow<SdkTxDetail?>
         get() = _sdkDirectionOverride
+
+    /**
+     * The shielded-pool activity entry a `shielded:` Home row opens (no Core
+     * transaction exists for it), as of the latest activity emission. Null
+     * until [loadPlatformActivity] has read it.
+     */
+    private val _platformActivityDetail = MutableStateFlow<PlatformActivityDetail?>(null)
+    val platformActivityDetail: StateFlow<PlatformActivityDetail?> = _platformActivityDetail.asStateFlow()
+
+    /**
+     * True once the detail can no longer be shown (malformed id, no ready
+     * wallet, the entry failed / disappeared, the wallet changed, the read
+     * failed) — the sheet closes instead of showing a fabricated or stale detail.
+     */
+    private val _platformActivityLoadFailed = MutableStateFlow(false)
+    val platformActivityLoadFailed: StateFlow<Boolean> = _platformActivityLoadFailed.asStateFlow()
+
+    /**
+     * The fiat rate stored on the shielded-activity row [loadPlatformActivity] follows
+     * (the rate its Home row shows), or null while it has none — the sheet then shows
+     * no fiat value, as the L1 sheet does for a transaction without a rate.
+     */
+    private val _platformActivityRate = MutableStateFlow<org.bitcoinj.utils.ExchangeRate?>(null)
+    val platformActivityRate: StateFlow<org.bitcoinj.utils.ExchangeRate?> = _platformActivityRate.asStateFlow()
+
+    private var platformActivityLoad: Job? = null
+
+    /**
+     * Follow the detail of a shielded-activity history row live
+     * ([platformActivityDetailFeed]: pending → confirmed in place, a failed
+     * entry closes the sheet), collected off the main thread in the ViewModel
+     * scope. Idempotent across view recreation: a running follow is kept.
+     */
+    fun loadPlatformActivity(rowId: String) {
+        if (platformActivityLoad != null) return
+        platformActivityLoad = viewModelScope.launch(Dispatchers.IO) {
+            platformActivityDetailFeed(
+                shieldedBalanceService,
+                rowId,
+                // L1 display writes: an own withdrawal's Core payout closes its sheet.
+                refreshSignals = displayCacheRefreshBus.changes
+            ).collect { state ->
+                when (state) {
+                    is PlatformActivityDetailState.Shown -> _platformActivityDetail.value = state.detail
+                    PlatformActivityDetailState.Unavailable -> {
+                        // Value-free: no id, amount or memo.
+                        log.warn("shielded activity detail unavailable")
+                        _platformActivityLoadFailed.value = true
+                    }
+                }
+            }
+        }
+        // The rate lives on the display row (stamped by ShieldedHistoryRowSync), not
+        // in the activity entry. A failed read only leaves the fiat value hidden.
+        viewModelScope.launch(Dispatchers.IO) {
+            txDisplayCacheDao.observeEntryById(rowId)
+                .map { it?.exchangeRateOrNull() }
+                .distinctUntilChanged()
+                .catch { t ->
+                    if (t is CancellationException) throw t
+                    log.warn("shielded activity detail: rate read failed ({})", t.javaClass.simpleName)
+                }
+                .collect { _platformActivityRate.value = it }
+        }
+    }
 
     private val _transactionMetadata: MutableStateFlow<TransactionMetadata?> = MutableStateFlow(null)
     val transactionMetadata

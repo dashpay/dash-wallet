@@ -8,13 +8,19 @@ buildscript {
         // truth for both the dependency coordinate (wallet/build.gradle) and the
         // DASH_SDK_VERSION BuildConfig field shown on the About screen once the
         // cutover hands L1 ownership to the SDK.
-        // 5.2.0-int02 = v5.2-dev at 429a000c31 plus the int42/int43 carry. It is the
-        // first build with platform#6499: every Core transaction pays 100 duffs/byte,
-        // and the rate is readable as CoreTransactionBuilder.defaultFeeRateSatPerKb.
-        // Its dash-sdk.db is Room schema 21, as int43's is.
+        // 5.2.0-int04 = v5.2-dev at 075a0647cd plus the int42/int43 carry, platform#6534
+        // (ManagedCoreWallet.pooledSpendableBalance / pooledMaxSendable, the engine's own
+        // Max figure net of the fee, as in int03) and platform#6571: credit
+        // withdrawals (Platform address, Shielded and Identity -> Core) pay 144
+        // duffs/byte by default, readable as WithdrawalFees.defaultCoreFeePerByte,
+        // and preflightWithdrawal(Reason) now require the rate. It keeps int02's
+        // platform#6499 (every Core transaction pays 100 duffs/byte) and the v5.2-dev
+        // bindings External Send uses (platform#5860 topUpIdentityFromAddresses,
+        // #5873 shieldedShieldToRecipient, #5896 shieldedShieldFromIdentityToRecipient).
+        // Its dash-sdk.db is Room schema 21, as int02's and int03's are.
         // Recipe: HashEngineering/dash-wallet-qa
-        // recipes/platform/5.2.0-int02.yaml.
-        dashSdkVersion = '5.2.0-int02-20261204.193906-1'
+        // recipes/platform/5.2.0-int04.yaml.
+        dashSdkVersion = '5.2.0-int04-20261207.013613-1'
         // Legacy dashj-platform SDK (org.dashj.platform). The 5.1.0 release on
         // Maven Central, for Platform 5.1; it replaces the 5.1.0-dev.3 snapshot.
         // It keeps the 5.0.1 client calls DashConnect needs (getProtocolVersion,

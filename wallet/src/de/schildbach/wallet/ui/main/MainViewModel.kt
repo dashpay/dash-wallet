@@ -50,10 +50,10 @@ import de.schildbach.wallet.service.platform.sdk.CoinJoinFundsMigrationService
 import de.schildbach.wallet.service.platform.sdk.MIXED_FUNDS_PROMPT_HARD_SUPPRESSED
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
-import de.schildbach.wallet.service.platform.sdk.shieldedReadRetryDelayMs
 import de.schildbach.wallet.service.L1SyncStatusService
 import de.schildbach.wallet.service.L1SyncUiStatus
-import de.schildbach.wallet.transactions.TxFilterType
+import de.schildbach.wallet.transactions.TxFilterCategory
+import de.schildbach.wallet.transactions.TxFilterUiState
 import de.schildbach.wallet.ui.dashpay.BaseContactsViewModel
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -103,6 +103,7 @@ import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.services.analytics.AnalyticsTimer
 import org.dash.wallet.common.transactions.TransactionWrapper
+import org.dash.wallet.common.util.readRetryDelayMs
 import org.dash.wallet.integrations.maya.api.DispatchingSwapProvider
 import org.dash.wallet.integrations.maya.utils.SwapBackend
 import org.slf4j.LoggerFactory
@@ -165,14 +166,13 @@ class MainViewModel @Inject constructor(
     val cachedRows: StateFlow<List<HistoryRowView>> get() = txDisplayCacheService.cachedRows
     val transactions: Flow<PagingData<HistoryRowView>> get() = txDisplayCacheService.transactions
 
-    private val _transactionsDirection = MutableStateFlow(TxFilterType.ALL)
-    var transactionsDirection: TxFilterType
-        get() = _transactionsDirection.value
-        set(value) {
-            _transactionsDirection.value = value
-            savedStateHandle[DIRECTION_KEY] = value
-            txDisplayCacheService.setFilter(value)
-        }
+    /**
+     * The Home history filter (multi-select categories + the Rewards/Masternode gates).
+     * ViewModel state only: it survives rotation with this ViewModel and is never
+     * persisted, so every launch starts with everything selected (dashwallet-ios parity).
+     */
+    private val _txFilterState = MutableStateFlow(TxFilterUiState())
+    val txFilterState: StateFlow<TxFilterUiState> = _txFilterState.asStateFlow()
 
     private val _isBlockchainSynced = MutableLiveData<Boolean>()
     val isBlockchainSynced: LiveData<Boolean>
@@ -254,7 +254,7 @@ class MainViewModel @Inject constructor(
         .retryWhen { e, attempt ->
             log.warn("hideBalance read failed (attempt {})", attempt, e)
             emit(true)
-            delay(shieldedReadRetryDelayMs(attempt))
+            delay(readRetryDelayMs(attempt))
             true
         }
         .stateIn(
@@ -262,6 +262,21 @@ class MainViewModel @Inject constructor(
             started = SharingStarted.Eagerly,
             initialValue = true
         )
+    /**
+     * The Settings "Advanced mode" switch, which picks the payments screen (see
+     * [de.schildbach.wallet.ui.payments.paymentsRoute]). Held here so a tap on the
+     * bottom-nav payments item or a Home shortcut reads it without touching disk.
+     * False (basic mode) until the first read lands and while a read is failing:
+     * observeAdvancedMode() emits false on an error and keeps retrying, so this
+     * Eagerly-collected flow never completes.
+     */
+    val advancedMode: StateFlow<Boolean> = walletUIConfig.observeAdvancedMode()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = false
+        )
+
     private val _remindMetadata = MutableStateFlow(false)
     val remindMetadata = _remindMetadata.asStateFlow()
     val showTapToHideHint = walletUIConfig.observe(WalletUIConfig.SHOW_TAP_TO_HIDE_HINT).asLiveData()
@@ -374,10 +389,23 @@ class MainViewModel @Inject constructor(
     // end DashPay
 
     init {
-        // Restore the saved filter and prime the service with it.
-        val savedDirection: TxFilterType = savedStateHandle[DIRECTION_KEY] ?: TxFilterType.ALL
-        _transactionsDirection.value = savedDirection
-        txDisplayCacheService.setFilter(savedDirection)
+        // An earlier version saved its single-choice filter here (a TxFilterType); the
+        // filter is no longer saved, so drop the stale value instead of carrying it into
+        // every later save.
+        savedStateHandle.remove<Any>(LEGACY_FILTER_KEY)
+        // Prime the service with the initial (unfiltered) selection, then keep the gated
+        // filter rows in step with the history. A failed gate read keeps the previous
+        // gates (unknown is never "offered") and is retried.
+        txDisplayCacheService.setFilter(_txFilterState.value.queryMask)
+        txDisplayCacheService.observeFilterGates()
+            .flowOn(Dispatchers.IO)
+            .retryWhen { e, attempt ->
+                log.warn("filter gate read failed (attempt {}): {}", attempt, e.javaClass.simpleName)
+                delay(readRetryDelayMs(attempt))
+                true
+            }
+            .onEach { gates -> updateTxFilter { it.withGates(gates) } }
+            .launchIn(viewModelScope)
         log.info("STARTUP MainViewModel init at {}", System.currentTimeMillis())
 
         // ANR FIX — this collector MUST NOT run on the main thread.
@@ -601,9 +629,11 @@ class MainViewModel @Inject constructor(
         // unset may authorize a zero; an unreadable one is unknown.
         enabledFlag = dashPayConfig.observePreservingErrors(DashPayConfig.USE_KOTLIN_SDK_SHIELDED)
             .map { Constants.SUPPORTS_PLATFORM && it == true },
+        // The RAW store, not the display hold: Home adds it to live Core, so a
+        // held pre-spend amount could double count (see [homeShieldedBalance]).
         live = { shieldedBalanceService.observeShieldedBalance() },
         status = { shieldedBalanceService.shieldedSyncStatus },
-        maybeStale = { shieldedBalanceService.shieldedBalanceMaybeStale },
+        reconciling = { shieldedBalanceService.shieldedSpendReconciling },
         onError = { e, attempt -> log.error("home shielded balance flow error (attempt {})", attempt, e) }
     )
 
@@ -619,21 +649,57 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch { walletUIConfig.set(WalletUIConfig.SHOW_TAP_TO_HIDE_HINT, false) }
     }
 
-    fun logDirectionChangedEvent(direction: TxFilterType) {
-        val directionParameter = when (direction) {
-            TxFilterType.ALL -> "all_transactions"
-            TxFilterType.SENT -> "sent_transactions"
-            TxFilterType.RECEIVED -> "received_transactions"
-            TxFilterType.GIFT_CARD -> "gift_cards"
+    /** The filter sheet's "All" row: every category selected. */
+    fun selectAllTxFilters() = updateTxFilter(logChange = true) { it.withAll() }
+
+    /** A filter row's "Only" button: [category] alone. */
+    fun selectOnlyTxFilter(category: TxFilterCategory) = updateTxFilter(logChange = true) { it.withOnly(category) }
+
+    /** A filter row's checkbox; the last checked offered box stays checked. */
+    fun toggleTxFilter(category: TxFilterCategory) = updateTxFilter(logChange = true) { it.withToggled(category) }
+
+    /**
+     * Apply [transform] to the filter state and hand the resulting query mask to the
+     * history service (applied live). [logChange]: a user change, logged once when the
+     * selection actually changed.
+     */
+    private fun updateTxFilter(logChange: Boolean = false, transform: (TxFilterUiState) -> TxFilterUiState) {
+        val before = _txFilterState.value
+        val after = transform(before)
+        if (after == before) return
+        _txFilterState.value = after
+        if (after.queryMask != before.queryMask) txDisplayCacheService.setFilter(after.queryMask)
+        if (logChange && after.selected != before.selected) logFilterChangedEvent(after)
+    }
+
+    /**
+     * The existing filter analytics event, with which categories are shown: "all_transactions",
+     * a single category's name (the old values for Sent / Received / Gift cards) or "multiple".
+     * No new events; nothing about the history itself is logged.
+     */
+    private fun logFilterChangedEvent(state: TxFilterUiState) {
+        val single = state.selectedOffered.singleOrNull()
+        val parameter = when {
+            state.allSelected -> "all_transactions"
+            single == TxFilterCategory.SENT -> "sent_transactions"
+            single == TxFilterCategory.RECEIVED -> "received_transactions"
+            single == TxFilterCategory.GIFT_CARD -> "gift_cards"
+            // Rewards and Masternode are offered only to a wallet whose history holds such
+            // a row, so naming them would tell analytics a fact about the history. They log
+            // "multiple", a value every wallet also produces (several ungated categories).
+            single == TxFilterCategory.REWARDS || single == TxFilterCategory.MASTERNODE -> "multiple"
+            single == TxFilterCategory.SHIELDED_SENT -> "shielded_sent"
+            single == TxFilterCategory.SHIELDED_RECEIVED -> "shielded_received"
+            else -> "multiple"
         }
         analytics.logEvent(
             AnalyticsConstants.Home.TRANSACTION_FILTER,
             mapOf(
-                AnalyticsConstants.Parameter.VALUE to directionParameter
+                AnalyticsConstants.Parameter.VALUE to parameter
             )
         )
 
-        if (direction == TxFilterType.GIFT_CARD) {
+        if (!state.allSelected && single == TxFilterCategory.GIFT_CARD) {
             analytics.logEvent(AnalyticsConstants.DashSpend.FILTER_GIFT_CARD, mapOf())
         }
     }
@@ -984,8 +1050,9 @@ class MainViewModel @Inject constructor(
     }
 
     companion object {
-        private const val DIRECTION_KEY = "tx_direction"
         private const val TIME_SKEW_TOLERANCE = 3600000L // 1 hour
+        /** Where an earlier version saved its filter ([de.schildbach.wallet.transactions.TxFilterType]); removed on start. */
+        internal const val LEGACY_FILTER_KEY = "tx_direction"
         /** Retry cadence for the self-healing Platform-availability poll (see init). */
         private const val PLATFORM_AVAILABILITY_RETRY_MS = 30_000L
 
@@ -1019,17 +1086,17 @@ internal fun homeShieldedBalanceFlow(
     enabledFlag: Flow<Boolean>,
     live: () -> Flow<Dash>,
     status: () -> Flow<ShieldedSyncStatus>,
-    maybeStale: () -> Flow<Boolean>,
+    reconciling: () -> Flow<Boolean>,
     onError: (Throwable, Long) -> Unit,
-    retryDelayMs: (Long) -> Long = ::shieldedReadRetryDelayMs
+    retryDelayMs: (Long) -> Long = ::readRetryDelayMs
 ): Flow<Dash?> = enabledFlag
     .distinctUntilChanged()
     .flatMapLatest { enabled ->
         if (!enabled) {
             flowOf(Dash.ZERO)
         } else {
-            combine(live(), status(), maybeStale()) { balance, syncStatus, stale ->
-                homeShieldedBalance(syncStatus, balance, stale)
+            combine(live(), status(), reconciling()) { balance, syncStatus, spendReconciling ->
+                homeShieldedBalance(syncStatus, balance, spendReconciling)
             }
         }
     }
@@ -1049,10 +1116,14 @@ internal fun homeShieldedBalanceFlow(
  * The persisted last-known balance is deliberately NOT used here: it is one
  * install-wide value that can't be proven to belong to the loaded wallet.
  *
- * After a local shielded spend ([balanceMaybeStale]) the amount is unknown
- * until the service clears the flag (the note balance has settled) — even
- * while READY: once the first pass completes the status stays READY through
- * later sync passes, so READY alone does not mean the spend has settled.
+ * While a local shielded spend is reconciling ([spendReconciling]) the amount
+ * is unknown too, even while READY (READY persists through later passes, so
+ * it does not mean the spend has settled). The header ADDS this amount to the
+ * live Core balance: after a Shielded → own-Core withdrawal Core can see the
+ * payout before the note store reflects the debit, so any pre-spend figure —
+ * the raw store's or the More card's held display value — would count the
+ * same funds twice. [live] is therefore the raw store
+ * (`observeShieldedBalance`), never the display hold.
  *
  * Platform identity is deliberately NOT consulted: with the shielded flag
  * on, `SdkWalletBinder` binds identity-free wallets too (fund → shield →
@@ -1063,12 +1134,8 @@ internal fun homeShieldedBalanceFlow(
 internal fun homeShieldedBalance(
     status: ShieldedSyncStatus,
     live: Dash,
-    balanceMaybeStale: Boolean
-): Dash? = when {
-    balanceMaybeStale -> null
-    status == ShieldedSyncStatus.READY -> live
-    else -> null
-}
+    spendReconciling: Boolean
+): Dash? = if (status == ShieldedSyncStatus.READY && !spendReconciling) live else null
 
 /**
  * Pick the DISPLAY form of the requested username, pure and host-testable.

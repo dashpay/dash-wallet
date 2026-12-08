@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
@@ -39,6 +40,7 @@ import org.bitcoinj.core.Address
 import org.dash.wallet.common.money.Dash
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.errors.mapNativeErrors
+import org.dashfoundation.dashsdk.wallet.ManagedCoreWallet
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -677,6 +679,27 @@ interface SdkL1SendSource {
     suspend fun pooledSpendableUtxoCount(walletIdHex: String): Int? = null
 
     /**
+     * [spendableBalanceDuffs] without its wallet-wide fallback: the engine's gross balance of
+     * exactly the accounts `ALL_SPENDABLE` funds (`ManagedCoreWallet.pooledSpendableBalance`,
+     * resolved as the builder resolves them), or null when it cannot be read. For a maximum
+     * that must not include coins the build cannot spend. Default null.
+     */
+    suspend fun pooledSpendableBalanceDuffs(walletIdHex: String): Long? = null
+
+    /**
+     * The engine's own Max: the largest single payment the `ALL_SPENDABLE` funding set can make
+     * at the SDK's default fee rate, net of that fee (`ManagedCoreWallet.pooledMaxSendable`,
+     * SDK 5.2.0-int03, dashpay/platform#6534). It prices one output and no change, leaves out
+     * coins worth no more than their own input fee, and counts at most the 500 largest coins,
+     * so it is the amount an ORDINARY payment with default coin selection can send, never what
+     * a `SelectionStrategy.ALL` drain delivers: Send Max stays on the drain and does not use it. Inputs another in-flight build has reserved are
+     * not subtracted: the build stays the final check. 0 when nothing above dust can be sent.
+     * Null when it cannot be read; never throws but a cancellation. Default null: sources
+     * without an engine.
+     */
+    suspend fun pooledMaxSendableDuffs(walletIdHex: String): Long? = null
+
+    /**
      * Run [block] while holding this source's app-owned core-send lock.
      * [SdkL1SendService] wraps the send-all attempt AND its single
      * adjust-down retry in ONE acquisition, so a concurrent plain send
@@ -1062,6 +1085,32 @@ internal class DashSdkL1SendSource(
         }
     }
 
+    override suspend fun pooledSpendableBalanceDuffs(walletIdHex: String): Long? =
+        readPooled(walletIdHex, "pooled balance") { core -> core.pooledSpendableBalance() }
+
+    override suspend fun pooledMaxSendableDuffs(walletIdHex: String): Long? =
+        readPooled(walletIdHex, "pooled max-sendable") { core -> core.pooledMaxSendable() }
+
+    /**
+     * An engine read of the `ALL_SPENDABLE` pool under its wallet-manager lock, so off the
+     * caller's thread. The engine resolves the accounts exactly as the builder does. Contained:
+     * null on any failure or a negative answer, and each caller decides what unknown means.
+     */
+    private suspend fun readPooled(
+        walletIdHex: String,
+        what: String,
+        read: (ManagedCoreWallet) -> Long
+    ): Long? = try {
+        service.ensureStarted()
+        service.walletManagerOrNull()?.wallets?.value?.get(walletIdHex)?.let { wallet ->
+            withContext(Dispatchers.IO) { wallet.coreWallet().use(read) }.takeIf { it >= 0L }
+        }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        log.warn("SDK l1Send: $what read failed", t)
+        null
+    }
+
     override suspend fun buildDeferredPayment(
         walletIdHex: String,
         recipients: List<Pair<String, Long>>
@@ -1230,6 +1279,15 @@ internal class DashSdkL1SendSource(
 // ── The send service ──────────────────────────────────────────────────
 
 /**
+ * Whether the cutover is committed, failing closed: an unreadable state THROWS instead of
+ * reading as "not committed" (read with its errors kept,
+ * [DashPayConfig.observePreservingErrors]); an absent state is a real answer, not
+ * committed. Top-level so services that cannot depend on [SdkL1SendService] (DI) share it.
+ */
+internal suspend fun DashPayConfig.cutoverCommittedOrThrow(): Boolean =
+    !dashjEngineMayStart(CutoverState.fromStored(observePreservingErrors(DashPayConfig.CUTOVER_STATE).first()))
+
+/**
  * Phase 5b of the dashj → Kotlin SDK migration
  * (`docs/kotlin-sdk-migration-plan.md`): route the app's NORMAL L1 SEND —
  * a plain Dash payment to a base58 address — through the Kotlin SDK,
@@ -1322,6 +1380,11 @@ class SdkL1SendService internal constructor(
      * constructions that don't provide it.
      */
     private val l1Progress: () -> ShadowSyncProgress = { ShadowSyncProgress.IDLE },
+    /**
+     * [l1Progress] as it changes, for [fullScanReadyFlow]. The default never leaves IDLE: the
+     * gate stays closed, as [l1Progress]'s does.
+     */
+    private val l1ProgressFlow: () -> Flow<ShadowSyncProgress> = { flowOf(ShadowSyncProgress.IDLE) },
     /**
      * Send-all guard (funds-critical): does the HELD dashj wallet still
      * track ANY app-locked output ([org.bitcoinj.wallet.Wallet.lockOutput] —
@@ -1431,6 +1494,7 @@ class SdkL1SendService internal constructor(
             }
         },
         l1Progress = { l1ShadowSyncService.progress.value },
+        l1ProgressFlow = { l1ShadowSyncService.progress },
         hasAppLockedSpendableOutputs = {
             // The held dashj wallet stays the AUTHORITY on app-side locks
             // post-cutover (CrowdNode locks via WalletDataAdapter →
@@ -1576,6 +1640,20 @@ class SdkL1SendService internal constructor(
         minOf(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(pooledUtxoCountOrNull()))
 
     /**
+     * The fee reserve for a payment of (nearly) the whole pooled balance, which must spend every
+     * coin a payment can spend: [sendAllFeeReserveDuffs] over
+     * [SdkL1SendSource.pooledSpendableUtxoCount], NOT capped (the capped [sendFeeReserveDuffs]
+     * would leave such a payment short of its fee in a wallet of many small coins). CoinJoin
+     * coins are not counted. Null when the wallet is not bound or the count cannot be read: no
+     * figure is a safe bound then. Null too when the count is zero: a Max is only asked for with
+     * a positive pooled balance, so a zero count is the Room output mirror lagging the native
+     * balance (a first coin received before its row), not a wallet with no coins, and a reserve
+     * for no inputs could not fund the payment. Reads only; throws nothing but a cancellation.
+     */
+    suspend fun maxPaymentFeeReserveDuffs(): Long? =
+        pooledUtxoCountOrNull()?.takeIf { it > 0 }?.let { sendAllFeeReserveDuffs(it) }
+
+    /**
      * The fee a Max preview shows for a send-all of [spendableDuffs], or null when no send-all
      * of it can deliver anything.
      *
@@ -1595,6 +1673,27 @@ class SdkL1SendService internal constructor(
     }
 
     /**
+     * The engine's Max for the bound wallet ([SdkL1SendSource.pooledMaxSendableDuffs]): the
+     * largest fixed payment it can make right now, net of its fee. Null when the wallet is not
+     * bound, the engine cannot answer, or the scan is not at the chain tip ([probeFullScanGate]):
+     * mid-replay the engine's ledger is being rebuilt, and its Max can be partial or inflated
+     * while the shown balance is held. Reads only; throws nothing but a cancellation.
+     */
+    suspend fun pooledMaxSendableDuffsOrNull(): Long? = try {
+        if (!probeFullScanGate().allowed) {
+            null
+        } else {
+            source.boundWalletIdOrNull()?.let { source.pooledMaxSendableDuffs(it) }
+                // A rewind that began while the native read ran is not caught by the probe above.
+                ?.takeIf { probeFullScanGate().allowed }
+        }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        log.warn("SDK l1Send: pooled max-sendable read failed", t)
+        null
+    }
+
+    /**
      * [probeSendGate] without the first-scan relaxation: the scan must be at the chain tip now,
      * whether or not the wallet has finished its first scan
      * ([ShadowSyncProgress.firstSyncDone]). For everything that takes or quotes ALL of the
@@ -1605,6 +1704,16 @@ class SdkL1SendService internal constructor(
      */
     internal fun probeFullScanGate(): WalletFundingGate =
         evaluateWalletFundingGate(safeProgress().copy(firstSyncDone = false))
+
+    /**
+     * Whether [probeFullScanGate] is open, as the engine's progress changes: when the engine's
+     * Max ([pooledMaxSendableDuffsOrNull]) becomes readable or stops being. The engine's own
+     * evidence, not the Room blockchain state: a reconnect at the same height can reopen the
+     * gate with no change to the replay flag or the height there.
+     */
+    fun fullScanReadyFlow(): Flow<Boolean> = l1ProgressFlow()
+        .map { evaluateWalletFundingGate(it.copy(firstSyncDone = false)).allowed }
+        .distinctUntilChanged()
 
     /**
      * Attempt the SDK L1 send. One broadcast attempt, classified by
@@ -2175,6 +2284,15 @@ class SdkL1SendService internal constructor(
         seamOutputLockRegistry.outputsAppLocked("SDK $operation", hasAppLockedSpendableOutputs)
 
     /**
+     * [hasProtectedOutputs] for a caller that pays (nearly) the whole pooled balance as an
+     * ORDINARY fixed-amount send rather than through [sendToAddress]'s drain, which checks it
+     * itself: External Send's Core → Core Max. Like the Maya max deposit, such a payment all but
+     * sweeps the wallet, so it would spend the same protected outputs. Fail closed; blocking
+     * (reads the held dashj wallet), so call it off the main thread.
+     */
+    fun maxPaymentWouldSpendProtectedOutputs(): Boolean = hasProtectedOutputs("l1MaxPayment")
+
+    /**
      * The largest amount a MAYACHAIN deposit can pay a vault right now:
      * spendable balance MINUS a fee reserve ([mayaMaxFeeReserveDuffs]).
      *
@@ -2208,7 +2326,8 @@ class SdkL1SendService internal constructor(
      *
      * Returns 0 when the reserve exceeds the spendable balance (the caller
      * surfaces "not enough funds" rather than quoting a negative amount).
-     * Throws like [buildDeferredMayaDeposit] on gate/bind failures.
+     * Throws like [buildDeferredMayaDeposit] on gate/bind failures, and when
+     * the pooled balance cannot be read.
      */
     suspend fun maxMayaDepositDuffs(memoSizeBytes: Int = MAX_MAYA_MEMO_BYTES): Long {
         require(memoSizeBytes in 1..MAX_MAYA_MEMO_BYTES) {
@@ -2236,7 +2355,12 @@ class SdkL1SendService internal constructor(
         check(!hasProtectedOutputs("l1MayaMaxDeposit")) {
             "wallet has app-locked outputs (CrowdNode); a max swap deposit would spend them"
         }
-        val spendable = source.spendableBalanceDuffs(walletIdHex)
+        // The balance of exactly the coins the deposit spends (ALL_SPENDABLE). No fallback to
+        // the wallet-wide balance: it includes CoinJoin, and a maximum taken from it, less a
+        // reserve sized for the pooled coins, names a deposit the build cannot fund.
+        val spendable = checkNotNull(source.pooledSpendableBalanceDuffs(walletIdHex)) {
+            "the pooled spendable balance is unavailable"
+        }
         // The coins the deposit can spend, the same set [spendable] sums. The wallet-wide
         // count includes CoinJoin coins, and enough of them made the reserve exceed the
         // balance and the maximum read zero. It stays as the fallback when the pooled count
@@ -2533,10 +2657,7 @@ class SdkL1SendService internal constructor(
      * with its errors kept, [DashPayConfig.observePreservingErrors]). An absent
      * state is still a real answer: not committed.
      */
-    suspend fun cutoverCommittedOrThrow(): Boolean =
-        !dashjEngineMayStart(
-            CutoverState.fromStored(dashPayConfig.observePreservingErrors(DashPayConfig.CUTOVER_STATE).first())
-        )
+    suspend fun cutoverCommittedOrThrow(): Boolean = dashPayConfig.cutoverCommittedOrThrow()
 
     /**
      * [cutoverCommittedOrThrow] as a tri-state: null when the state cannot be read. For a decision

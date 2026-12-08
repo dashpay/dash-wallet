@@ -172,6 +172,14 @@
 
         </LinearLayout>
 
+        <!-- Shielded-activity detail rows above From/To (Type). -->
+        <LinearLayout
+            android:id="@+id/platform_rows_top"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone" />
+
         <androidx.constraintlayout.widget.ConstraintLayout
             android:id="@+id/inputs_container"
             android:layout_width="match_parent"
@@ -248,6 +256,14 @@
                 app:layout_constraintTop_toTopOf="parent" />
         </androidx.constraintlayout.widget.ConstraintLayout>
 
+        <!-- Shielded-activity detail rows after From/To (To, Address, Status, Block). -->
+        <LinearLayout
+            android:id="@+id/platform_rows_middle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone" />
+
         <androidx.constraintlayout.widget.ConstraintLayout
             android:id="@+id/fee_container"
             android:layout_width="match_parent"
@@ -288,6 +304,14 @@
                 app:tint="@color/content_primary" />
         </androidx.constraintlayout.widget.ConstraintLayout>
 
+        <!-- Shielded-activity detail rows after the fee (Identity ID). -->
+        <LinearLayout
+            android:id="@+id/platform_rows_bottom"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone" />
+
         <androidx.constraintlayout.widget.ConstraintLayout
             android:id="@+id/date_container"
             android:layout_width="match_parent"
@@ -318,6 +342,18 @@
                 app:layout_constraintTop_toTopOf="parent"
                 tools:text="2014-01-19 01:40" />
         </androidx.constraintlayout.widget.ConstraintLayout>
+
+        <!-- Restore note of an unresolved shielded spend (Platform activity detail only). -->
+        <TextView
+            android:id="@+id/platform_restore_note"
+            style="@style/Overline.Tertiary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:paddingVertical="12dp"
+            android:text="@string/transaction_details_shielded_spend_restore_note"
+            android:visibility="gone"
+            tools:visibility="visible" />
     </LinearLayout>
 
     <RelativeLayout
