@@ -62,6 +62,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Before
 import org.junit.Test
 
 /**
@@ -73,6 +74,11 @@ import org.junit.Test
  * faked via [ShieldedSource].
  */
 class ShieldedBalanceServiceTest {
+    @Before
+    fun installSdkWithdrawalCoreFeeRate() {
+        useSdkWithdrawalCoreFeeRate()
+    }
+
 
     private val walletIdHex = "ab".repeat(32)
     private val walletIdBytes = ByteArray(32) { 0xab.toByte() }
@@ -1770,7 +1776,7 @@ class ShieldedBalanceServiceTest {
 
         // Only the SECOND withdrawal's payout (its principal less the Core fee) has landed.
         source.coreReceipts[walletIdHex to address] =
-            listOf(CoreReceiptCandidate(70_000L - WITHDRAWAL_CORE_FEE_DUFFS, t0 + 120_000L))
+            listOf(CoreReceiptCandidate(70_000L - withdrawalCoreFeeDuffs(), t0 + 120_000L))
         assertEquals(CounterpartyOwnership.OWN, service.counterpartyOwnership(walletIdHex, firstEntry))
         assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, secondEntry))
 
@@ -1781,8 +1787,8 @@ class ShieldedBalanceServiceTest {
 
         // Both payouts landed: both settled.
         source.coreReceipts[walletIdHex to address] = listOf(
-            CoreReceiptCandidate(50_000L - WITHDRAWAL_CORE_FEE_DUFFS, t0 + 90_000L),
-            CoreReceiptCandidate(70_000L - WITHDRAWAL_CORE_FEE_DUFFS, t0 + 120_000L)
+            CoreReceiptCandidate(50_000L - withdrawalCoreFeeDuffs(), t0 + 90_000L),
+            CoreReceiptCandidate(70_000L - withdrawalCoreFeeDuffs(), t0 + 120_000L)
         )
         assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, firstEntry))
         assertEquals(CounterpartyOwnership.OWN_PAID_ON_CORE, service.counterpartyOwnership(walletIdHex, secondEntry))
@@ -1824,7 +1830,7 @@ class ShieldedBalanceServiceTest {
         // The store's table must not be re-read: a failing read proves it.
         source.activityFailure = IllegalStateException("must not be read")
         source.coreReceipts[walletIdHex to address] =
-            listOf(CoreReceiptCandidate(70_000L - WITHDRAWAL_CORE_FEE_DUFFS, t0 + 120_000L))
+            listOf(CoreReceiptCandidate(70_000L - withdrawalCoreFeeDuffs(), t0 + 120_000L))
 
         val result = service.counterpartyOwnerships(walletIdHex, snapshot)
 
@@ -2905,14 +2911,32 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
-    fun withdraw_success_pinsFibonacciCoreFee() = runBlocking {
+    fun withdraw_success_paysTheSdkDefaultCoreFeeRate() = runBlocking {
         val source = readySource()
         val result = service(source).withdrawToCore(" yWithdrawTarget ", Dash(3))
 
         assertTrue(result is SdkWriteResult.Broadcast)
         assertEquals("yWithdrawTarget", source.lastCoreAddress)
         assertEquals(3_000L, source.lastAmountCredits)
-        assertEquals(1, source.lastCoreFeePerByte)
+        // WithdrawalFees.defaultCoreFeePerByte (platform#6571), the rate the Core-fee figures use.
+        assertEquals(SDK_WITHDRAWAL_CORE_FEE_PER_BYTE, source.lastCoreFeePerByte)
+        assertEquals(WithdrawalCoreFeeRate.duffsPerByte(), source.lastCoreFeePerByte)
+    }
+
+    @Test
+    fun withdraw_whenTheSdkRateIsUnreadable_isNotBroadcast_withoutSourceCalls() = runBlocking {
+        val source = readySource()
+        // A JVM test cannot load the native library: the SDK read fails, as on a broken install.
+        WithdrawalCoreFeeRate.clearForTests()
+        val result = try {
+            service(source).withdrawToCore("yWithdrawTarget", Dash(3))
+        } finally {
+            useSdkWithdrawalCoreFeeRate()
+        }
+
+        assertTrue(result is SdkWriteResult.NotBroadcast)
+        assertNull(source.lastCoreFeePerByte)
+        assertEquals(0, source.interactions())
     }
 
     // ── Writes: broadcast-failure classification ──────────────────────────

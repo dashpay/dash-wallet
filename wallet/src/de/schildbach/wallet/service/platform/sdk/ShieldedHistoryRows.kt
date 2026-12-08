@@ -198,15 +198,27 @@ private fun isWithinCoreReceiptWindow(receiptMs: Long, activityMs: Long): Boolea
 }
 
 /**
+ * The Core fee rate, in duffs/byte, the wallet's withdrawals paid before SDK 5.2.0-int04
+ * (platform#6571 moved them to [WithdrawalCoreFeeRate]). History only: withdrawals made then
+ * keep their payout, so their Core receipts must still match.
+ */
+private const val PRE_INT04_WITHDRAWAL_CORE_FEE_PER_BYTE = 1L
+
+/**
  * The payout amounts (duffs) an own withdrawal of [principalCredits] (the recorded gross) can
- * have: the gross itself (before protocol v14), or the gross less the asset unlock's Core fee
- * ([WITHDRAWAL_CORE_FEE_DUFFS]), which Platform carves out of it from v14. Empty when the
- * principal is unknown (0).
+ * have: the gross itself (before protocol v14), or the gross less the asset unlock's Core fee,
+ * which Platform carves out of it from v14: at today's rate ([withdrawalCoreFeeDuffs], left out
+ * when the rate is unreadable) or at the 1 duff/byte the wallet paid before SDK 5.2.0-int04.
+ * Empty when the principal is unknown (0).
  */
 internal fun expectedWithdrawalPayoutsDuffs(principalCredits: Long): Set<Long> {
     if (principalCredits <= 0) return emptySet()
     val gross = principalCredits / CREDITS_PER_DUFF
-    return setOfNotNull(gross, (gross - WITHDRAWAL_CORE_FEE_DUFFS).takeIf { it > 0 })
+    val coreFees = setOfNotNull(
+        WithdrawalCoreFeeRate.duffsPerByteOrNull()?.let { ASSET_UNLOCK_TX_SIZE_BYTES * it },
+        ASSET_UNLOCK_TX_SIZE_BYTES * PRE_INT04_WITHDRAWAL_CORE_FEE_PER_BYTE
+    )
+    return setOf(gross) + coreFees.mapNotNull { fee -> (gross - fee).takeIf { it > 0 } }
 }
 
 /**

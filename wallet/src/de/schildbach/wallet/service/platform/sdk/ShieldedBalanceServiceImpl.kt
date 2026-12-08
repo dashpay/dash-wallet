@@ -4341,8 +4341,12 @@ class ShieldedBalanceServiceImpl internal constructor(
         if (address.isEmpty()) {
             return notBroadcast("withdrawToCore", "empty core address", null)
         }
+        // The SDK's withdrawal rate (platform#6571), read before anything is submitted:
+        // unreadable is unknown, never a guessed rate.
+        val coreFeePerByte = WithdrawalCoreFeeRate.duffsPerByteOrNull()
+            ?: return notBroadcast("withdrawToCore", "withdrawal Core fee rate unreadable", null)
         return runShieldedWrite("withdrawToCore", amount, expectedWalletIdHex) { walletId, credits ->
-            source.withdraw(walletId, address, credits, WITHDRAW_CORE_FEE_PER_BYTE)
+            source.withdraw(walletId, address, credits, coreFeePerByte)
         }
     }
 
@@ -4753,13 +4757,6 @@ class ShieldedBalanceServiceImpl internal constructor(
 
         /** The one ZIP-32 shielded account the app binds (example-app parity). */
         internal const val DEFAULT_SHIELDED_ACCOUNT = 0
-
-        /**
-         * L1 fee rate for shielded withdrawals, duffs/byte. DPP only
-         * accepts Fibonacci-sequence rates; 1 is the default the SDK and
-         * its example apps use.
-         */
-        internal const val WITHDRAW_CORE_FEE_PER_BYTE = 1
 
         /**
          * The protocol's asset-lock base cost in duffs

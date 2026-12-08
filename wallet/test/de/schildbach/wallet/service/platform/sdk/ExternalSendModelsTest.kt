@@ -26,9 +26,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 class ExternalSendModelsTest {
+    @Before
+    fun setUp() {
+        useSdkWithdrawalCoreFeeRate()
+    }
 
     private val main = AddressNetwork.DASH_MAINNET
     private val test = AddressNetwork.DASH_TESTNET
@@ -563,7 +568,8 @@ class ExternalSendModelsTest {
             (SendBalance.CORE to SendBalance.PLATFORM) to 500L,
             (SendBalance.PLATFORM to SendBalance.PLATFORM) to 500L,
             (SendBalance.IDENTITY to SendBalance.PLATFORM) to 500L,
-            // → Core withdrawals: 1 000 duffs to the recipient + the 190-duff Core fee on top.
+            // → Core withdrawals: 1 000 duffs to the recipient + the 27 360-duff Core fee (190
+            // bytes × the SDK's 144 duffs/byte) on top, a Shielded → Core Max included.
             (SendBalance.SHIELDED to SendBalance.CORE) to 1_000L,
             (SendBalance.PLATFORM to SendBalance.CORE) to 1_000L,
             (SendBalance.IDENTITY to SendBalance.CORE) to 1_000L,
@@ -574,22 +580,33 @@ class ExternalSendModelsTest {
                 assertEquals(
                     "$source → $destination",
                     expected[source to destination]?.let(::Dash),
-                    minimumSendAmount(source, destination, isMax = false)
+                    minimumSendAmount(source, destination)
                 )
-                val max = if (source == SendBalance.SHIELDED && destination == SendBalance.CORE) {
-                    // The Max withdraws the amount itself: the whole gross minimum.
-                    Dash(ceilCreditsToDuffs(PLATFORM_MIN_WITHDRAWAL_CREDITS))
-                } else {
-                    expected[source to destination]?.let(::Dash)
-                }
-                assertEquals("$source → $destination Max", max, minimumSendAmount(source, destination, isMax = true))
             }
         }
-        assertEquals(Dash(1_190), minimumSendAmount(SendBalance.SHIELDED, SendBalance.CORE, isMax = true))
-        // The typed withdrawal minimum is exactly what coreWithdrawalCreditsOrNull accepts.
-        val typed = requireNotNull(minimumSendAmount(SendBalance.PLATFORM, SendBalance.CORE, isMax = false))
-        assertTrue(coreWithdrawalCreditsOrNull(typed.duffs * CREDITS_PER_DUFF) != null)
-        assertNull(coreWithdrawalCreditsOrNull((typed.duffs - 1) * CREDITS_PER_DUFF))
+        // The withdrawal minimum is exactly what coreWithdrawalCreditsOrNull accepts: the gross
+        // minimum (28 360 duffs) less the Core fee.
+        assertEquals(28_360L, ceilCreditsToDuffs(platformMinWithdrawalCredits()))
+        for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+            val typed = requireNotNull(minimumSendAmount(source, SendBalance.CORE))
+            assertTrue(coreWithdrawalCreditsOrNull(typed.duffs * CREDITS_PER_DUFF) != null)
+            assertNull(coreWithdrawalCreditsOrNull((typed.duffs - 1) * CREDITS_PER_DUFF))
+        }
+    }
+
+    @Test
+    fun minimumSendAmount_toCore_isUnknown_whenTheSdkRateIsUnreadable() {
+        // A JVM test cannot load the native library: the SDK read fails, as on a broken install.
+        WithdrawalCoreFeeRate.clearForTests()
+        try {
+            for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+                assertNull("$source", minimumSendAmount(source, SendBalance.CORE))
+            }
+            // Pairs that do not withdraw keep their minimum.
+            assertEquals(Dash(500L), minimumSendAmount(SendBalance.PLATFORM, SendBalance.PLATFORM))
+        } finally {
+            useSdkWithdrawalCoreFeeRate()
+        }
     }
 
     @Test

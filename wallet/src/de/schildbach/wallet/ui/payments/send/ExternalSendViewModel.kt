@@ -34,7 +34,6 @@ import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
-import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
 import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
@@ -45,7 +44,6 @@ import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
-import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeIncluded
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -113,11 +111,6 @@ sealed class AmountEntryProblem {
 }
 
 /**
- * What to say about [amount]: nothing for a zero (or empty) amount; else [insufficient] first
- * (more than the source holds can never be sent, whatever the minimum), then an amount below
- * [minimum]. Null when neither applies.
- */
-/**
  * The send-time top-up refusal of a new lock below the minimum
  * ([NotSentReason.BELOW_TOP_UP_MINIMUM]): the first proof that the top-up needs a new lock, so the
  * amount pages take it back to the amount (route [CoreTopUpRoute.NEW_LOCK], BelowMinimum) instead
@@ -126,6 +119,11 @@ sealed class AmountEntryProblem {
 internal fun isTopUpMinimumRefusal(result: ExternalSendResult): Boolean =
     (result as? ExternalSendResult.NotSent)?.reason == NotSentReason.BELOW_TOP_UP_MINIMUM
 
+/**
+ * What to say about [amount]: nothing for a zero (or empty) amount; else [insufficient] first
+ * (more than the source holds can never be sent, whatever the minimum), then an amount below
+ * [minimum]. Null when neither applies.
+ */
 internal fun amountEntryProblem(amount: Dash, insufficient: Boolean, minimum: Dash?): AmountEntryProblem? = when {
     !amount.isPositive -> null
     insufficient -> AmountEntryProblem.InsufficientFunds
@@ -146,22 +144,6 @@ internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Bo
 internal fun coreToCoreMaxCanExist(balance: Dash): Boolean =
     balance.duffs >= sendAllFeeReserveDuffs(1) + CORE_PAYMENT_DUST_LIMIT_DUFFS
 
-/** What the recipient of a [withdrawalCoreFeeIncluded] withdrawal of [amount] receives. */
-internal fun amountAfterWithdrawalCoreFee(amount: Dash): Dash = amount - Dash(WITHDRAWAL_CORE_FEE_DUFFS)
-
-/**
- * What an amount from [source] may not exceed, given [maxSendable]. A Shielded → Core
- * [maxSendable] is the GROSS withdrawal a Max makes ([withdrawalCoreFeeIncluded]); a typed amount
- * has the Core fee withdrawn on top of it, so it is bounded by that Max minus the Core fee.
- * Every other pair's bound is [maxSendable] itself. Null when [maxSendable] is.
- */
-internal fun maxAmountBound(source: SendBalance, toCore: Boolean, isMax: Boolean, maxSendable: Dash?): Dash? =
-    if (maxSendable != null && toCore && source == SendBalance.SHIELDED && !isMax) {
-        amountAfterWithdrawalCoreFee(maxSendable)
-    } else {
-        maxSendable
-    }
-
 /**
  * The confirm sheet: [request] is exactly what Confirm sends. [fee] null with [feeLoading] false
  * means the fee cannot be known before the send (never fabricated).
@@ -181,24 +163,14 @@ data class ExternalSendConfirm(
         get() = request.isMax && request.source == SendBalance.CORE && request.destination is SendDestination.Core
 
     /**
-     * A Shielded → Core Max withdraws [ExternalSendRequest.amount] itself, and DPP takes the asset
-     * unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]) out of it: the recipient receives the amount
-     * minus that fee. Every other withdrawal to Core withdraws the fee on top of the amount.
-     */
-    val coreFeeIncluded: Boolean
-        get() = withdrawalCoreFeeIncluded(request.source, request.destination is SendDestination.Core, request.isMax)
-
-    /**
      * What the recipient receives: the amount; for a Core → Core Max the amount minus the fee
-     * (null while the fee is loading or unknown: the gross amount would overstate it); for a
-     * Shielded → Core Max the amount minus the Core fee.
+     * (null while the fee is loading or unknown: the gross amount would overstate it). Every
+     * withdrawal to Core, a Shielded → Core Max included, withdraws the asset unlock's Core fee
+     * on top of the amount (`ExternalSendServiceImpl.sendFromShielded`), so its recipient
+     * receives the amount and the fee carries the Core fee.
      */
     val recipientAmount: Dash?
-        get() = when {
-            feeIncluded -> fee?.let { request.amount - it.fee }
-            coreFeeIncluded -> amountAfterWithdrawalCoreFee(request.amount)
-            else -> request.amount
-        }
+        get() = if (feeIncluded) fee?.let { request.amount - it.fee } else request.amount
 
     /**
      * What leaves the balance: what the recipient receives plus the fee (null while the fee is
@@ -335,8 +307,7 @@ data class ExternalSendUIState(
             if (source == SendBalance.CORE && destination is SendDestination.Core && !isMax) {
                 return coreToCoreAmountCeilingDuffs(balance?.duffs)?.let(::Dash)
             }
-            val bound = maxAmountBound(source, destination is SendDestination.Core, isMax, maxSendable)
-            return if (maxIsTheBound) bound else bound ?: balance
+            return if (maxIsTheBound) maxSendable else maxSendable ?: balance
         }
 
     private val maxIsTheBound: Boolean
@@ -357,7 +328,7 @@ data class ExternalSendUIState(
     val minimumAmount: Dash?
         get() = destination?.let {
             val kind = balanceKindOf(it)
-            minimumSendAmount(source, kind, isMax) ?: coreTopUpMinimumAmount(source, kind, coreTopUpRoute)
+            minimumSendAmount(source, kind) ?: coreTopUpMinimumAmount(source, kind, coreTopUpRoute)
         }
 
     /** Why Continue is blocked for the amount entered, shown under the amount ([amountEntryProblem]). */
@@ -871,7 +842,7 @@ class ExternalSendViewModel internal constructor(
         val state = _uiState.value
         val kind = balanceKindOf(request.destination)
         val route = state.coreTopUpRoute.takeIf { state.destination == request.destination }
-        val minimum = minimumSendAmount(request.source, kind, request.isMax)
+        val minimum = minimumSendAmount(request.source, kind)
             ?: coreTopUpMinimumAmount(request.source, kind, route)
         return minimum != null && request.amount.isLessThan(minimum)
     }

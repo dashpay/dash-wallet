@@ -34,7 +34,8 @@ import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
-import de.schildbach.wallet.service.platform.sdk.WITHDRAWAL_CORE_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.useSdkWithdrawalCoreFeeRate
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.shielded.toKeypadString
 import de.schildbach.wallet_test.R
@@ -202,6 +203,7 @@ class ExternalSendViewModelTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(mainDispatcher)
+        useSdkWithdrawalCoreFeeRate()
         executor = newExecutor()
     }
 
@@ -470,8 +472,8 @@ class ExternalSendViewModelTest {
 
     @Test
     fun platformToCore_isBoundedByItsMaxOnly_neverByTheBalance() {
-        // MO-1121 QA: 0.02039398 on Platform; the withdrawal fee reserve leaves 0.01638708.
-        val cap = Dash(1_638_708L)
+        // MO-1121 QA: 0.02039398 on Platform; the fee reserve and the 27 360-duff Core fee leave 0.01611538.
+        val cap = Dash(1_611_538L)
         service.balances.getValue(SendBalance.PLATFORM).value = Dash(2_039_398L)
         val viewModel = buildViewModel()
         viewModel.goToAmount(coreAddress)
@@ -505,8 +507,8 @@ class ExternalSendViewModelTest {
         )
         assertTrue(over.exceedsBalance)
         assertFalse(over.canContinueAmount)
-        assertTrue(over.copy(amountText = "0.01638708").canContinueAmount)
-        assertFalse(over.copy(amountText = "0.01638709").canContinueAmount)
+        assertTrue(over.copy(amountText = "0.01611538").canContinueAmount)
+        assertFalse(over.copy(amountText = "0.01611539").canContinueAmount)
         // Other pairs keep the balance as the bound while their Max is unknown.
         assertTrue(over.copy(source = SendBalance.SHIELDED, maxSendable = null).canContinueAmount)
     }
@@ -1210,7 +1212,9 @@ class ExternalSendViewModelTest {
     }
 
     @Test
-    fun amountLimit_typedShieldedToCore_isMaxMinusTheCoreFee_aMaxIsMaxItself() {
+    fun amountLimit_shieldedToCore_isMax_forATypedAmountAndAMaxAlike() {
+        // D-60S4-01: the Shielded → Core Max is already what the recipient receives (the Core
+        // fee is withdrawn on top of it as of a typed amount), so it bounds both.
         val typed = ExternalSendUIState(
             step = ExternalSendStep.AMOUNT,
             destination = SendDestination.Core(coreAddress),
@@ -1219,11 +1223,10 @@ class ExternalSendViewModelTest {
             balance = Dash.COIN * 2L,
             maxSendable = oneDash
         )
-        // The Core fee is withdrawn on top of a typed amount: the Max figure itself does not fit.
-        assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), typed.limit)
-        assertTrue(typed.exceedsBalance)
-        assertFalse(typed.canContinueAmount)
-        // A Max withdraws it itself.
+        assertEquals(oneDash, typed.limit)
+        assertFalse(typed.exceedsBalance)
+        assertTrue(typed.canContinueAmount)
+        assertTrue(typed.copy(amountText = "1.00000001").exceedsBalance)
         val max = typed.copy(maxAmount = oneDash)
         assertTrue(max.isMax)
         assertEquals(oneDash, max.limit)
@@ -1234,25 +1237,25 @@ class ExternalSendViewModelTest {
     }
 
     @Test
-    fun confirm_withdrawalsToCore_payTheRecipientTheAmount_exceptAShieldedMax_whichCarriesTheCoreFee() {
+    fun confirm_withdrawalsToCore_payTheRecipientTheAmount_aShieldedMaxIncluded() {
         val toCore = SendDestination.Core(coreAddress)
         // Shielded → Core, not Max: the Core fee is withdrawn on top (and is part of the fee).
         val shieldedSend = ExternalSendConfirm(
             ExternalSendRequest(SendBalance.SHIELDED, toCore, oneDash, false, WALLET_A),
-            FeeEstimate(Dash(2_191), exact = false),
+            // The 2 001-duff pool fee plus the Core fee (27 360 duffs at 144 duffs/byte).
+            FeeEstimate(Dash(2_001 + withdrawalCoreFeeDuffs()), exact = false),
             feeLoading = false
         )
-        assertFalse(shieldedSend.coreFeeIncluded)
         assertEquals(oneDash, shieldedSend.recipientAmount)
-        assertEquals(oneDash + Dash(2_191), shieldedSend.total)
+        assertEquals(oneDash + Dash(2_001 + withdrawalCoreFeeDuffs()), shieldedSend.total)
 
-        // Shielded → Core Max: the Max itself is withdrawn, the recipient gets it minus the Core fee.
+        // Shielded → Core Max (D-60S4-01): the same as a typed amount. The recipient gets the
+        // Max, and the Total (Max + pool fee + Core fee) is the whole shielded balance.
         val shieldedMax = shieldedSend.copy(request = shieldedSend.request.copy(isMax = true))
-        assertTrue(shieldedMax.coreFeeIncluded)
         assertFalse(shieldedMax.feeIncluded)
-        assertEquals(oneDash - Dash(WITHDRAWAL_CORE_FEE_DUFFS), shieldedMax.recipientAmount)
-        // What leaves the balance: the Max plus the pool fee (2 191 − 190).
-        assertEquals(oneDash + Dash(2_001), shieldedMax.total)
+        assertEquals(oneDash, shieldedMax.recipientAmount)
+        assertEquals(oneDash + Dash(2_001 + withdrawalCoreFeeDuffs()), shieldedMax.total)
+        assertTrue(shieldedMax.canConfirm)
 
         // Platform / Identity → Core: the recipient gets the confirmed amount.
         for (source in listOf(SendBalance.PLATFORM, SendBalance.IDENTITY)) {
@@ -1261,7 +1264,6 @@ class ExternalSendViewModelTest {
                 null,
                 feeLoading = false
             )
-            assertFalse(confirm.coreFeeIncluded)
             assertEquals(oneDash, confirm.recipientAmount)
         }
         // Platform / Identity → Core add the fee (unknown → no total).
@@ -1295,7 +1297,6 @@ class ExternalSendViewModelTest {
                 val pair = "$source → $destination (max=$isMax)"
                 val c = confirm(source, destination, isMax)
                 assertFalse(pair, c.feeIncluded)
-                assertFalse(pair, c.coreFeeIncluded)
                 assertFalse(pair, requireNotNull(c.fee).exact)
                 assertEquals(pair, oneDash, c.recipientAmount)
                 assertEquals(pair, oneDash + Dash(100_000), c.total)
@@ -1948,7 +1949,7 @@ class ExternalSendViewModelTest {
     fun toCore_belowTheWithdrawalMinimum_isBlockedAndSaysWhy_fromShieldedPlatformAndIdentity() {
         val toCore = SendDestination.Core(coreAddress)
         for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
-            // The Core fee is withdrawn on top: 1 000 + 190 = 1 190 duffs, DPP's minimum.
+            // The Core fee is withdrawn on top: 1 000 + 27 360 = 28 360 duffs, DPP's minimum.
             assertBelowMinimum(amountState(source, toCore, Dash(999)), 1_000)
             assertAllowed(amountState(source, toCore, Dash(1_000)))
         }
@@ -1957,12 +1958,11 @@ class ExternalSendViewModelTest {
     }
 
     @Test
-    fun shieldedToCoreMax_withdrawsTheAmountItself_soItNeedsTheWholeWithdrawalMinimum() {
+    fun shieldedToCoreMax_isTheRecipientAmount_soTheTypedMinimumApplies() {
+        // D-60S4-01: the Max is what the recipient receives, the Core fee withdrawn on top.
         val toCore = SendDestination.Core(coreAddress)
-        val minimum = 1_000 + WITHDRAWAL_CORE_FEE_DUFFS
-        assertBelowMinimum(amountState(SendBalance.SHIELDED, toCore, Dash(minimum - 1), isMax = true), minimum)
-        assertAllowed(amountState(SendBalance.SHIELDED, toCore, Dash(minimum), isMax = true))
-        // A Platform or Identity Max pays the recipient the amount: the typed minimum applies.
+        assertBelowMinimum(amountState(SendBalance.SHIELDED, toCore, Dash(999), isMax = true), 1_000)
+        assertAllowed(amountState(SendBalance.SHIELDED, toCore, Dash(1_000), isMax = true))
         assertAllowed(amountState(SendBalance.PLATFORM, toCore, Dash(1_000), isMax = true))
     }
 

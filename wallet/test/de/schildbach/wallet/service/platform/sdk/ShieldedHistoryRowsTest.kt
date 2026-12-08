@@ -24,9 +24,15 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 class ShieldedHistoryRowsTest {
+    @Before
+    fun setUp() {
+        useSdkWithdrawalCoreFeeRate()
+    }
+
 
     private val resolve: (Int) -> String = { "res:$it" }
 
@@ -1013,8 +1019,30 @@ class ShieldedHistoryRowsTest {
 
     @Test
     fun expectedPayouts_areThePrincipalOrItLessTheCoreFee() {
-        assertEquals(setOf(70_000L, 70_000L - WITHDRAWAL_CORE_FEE_DUFFS), expectedWithdrawalPayoutsDuffs(70_000_000L))
+        // Today's Core fee (27 360 duffs at the SDK's 144 duffs/byte), and the 190 duffs
+        // (1 duff/byte) the wallet's withdrawals paid before SDK 5.2.0-int04.
+        assertEquals(
+            setOf(70_000L, 70_000L - withdrawalCoreFeeDuffs(), 70_000L - 190L),
+            expectedWithdrawalPayoutsDuffs(70_000_000L)
+        )
+        assertEquals(42_640L, 70_000L - withdrawalCoreFeeDuffs())
         assertTrue(expectedWithdrawalPayoutsDuffs(0L).isEmpty())
+    }
+
+    @Test
+    fun aShieldedToCoreMax_recordsMaxPlusTheCoreFee_andItsReceiptOfTheMaxMatches() {
+        // D-60S4-01: a Max withdraws Max + the Core fee, like a typed amount; the recorded gross
+        // is that sum and the recipient's receipt is the Max itself.
+        val max = 970_639L
+        val grossCredits = (max + withdrawalCoreFeeDuffs()) * 1_000L
+        assertTrue(max in expectedWithdrawalPayoutsDuffs(grossCredits))
+        assertEquals(
+            setOf("max"),
+            withdrawalsPaidOnCore(
+                listOf(AwaitingCoreReceipt("max", activityMs, expectedWithdrawalPayoutsDuffs(grossCredits))),
+                listOf(CoreReceiptCandidate(max, activityMs + 60_000L))
+            )
+        )
     }
 
     @Test
@@ -1066,11 +1094,9 @@ class ShieldedHistoryRowsTest {
         val p2pkh = byteArrayOf(0x76, 0xa9.toByte(), 0x14) + hash + byteArrayOf(0x88.toByte(), 0xac.toByte())
         val spend = entry(ShieldedActivityKindTag.SHIELDED_SPEND, counterparty = p2pkh, feeCredits = null)
         assertEquals(-5_000L, planRow(spend, resolve, CounterpartyOwnership.EXTERNAL)!!.valueSatoshis)
-        // The payout matching still accepts the gross and the net.
-        assertEquals(
-            setOf(5_000L, 5_000L - WITHDRAWAL_CORE_FEE_DUFFS),
-            expectedWithdrawalPayoutsDuffs(gross.amountCredits)
-        )
+        // The payout matching still accepts the gross and the net: below today's Core fee only
+        // the net of a withdrawal made at the pre-5.2.0-int04 rate (1 duff/byte, 190 duffs).
+        assertEquals(setOf(5_000L, 5_000L - 190L), expectedWithdrawalPayoutsDuffs(gross.amountCredits))
     }
 
     @Test

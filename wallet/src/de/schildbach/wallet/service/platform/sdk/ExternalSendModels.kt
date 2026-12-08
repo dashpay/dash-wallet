@@ -362,43 +362,37 @@ fun maxBoundsAmount(source: SendBalance, destinationKind: SendBalance): Boolean 
     source == SendBalance.PLATFORM && (destinationKind == SendBalance.CORE || destinationKind == SendBalance.IDENTITY)
 
 /**
- * Whether a send from [source] to a Core address withdraws the amount itself, with DPP taking
- * the asset unlock's Core fee ([WITHDRAWAL_CORE_FEE_DUFFS]) out of it: a Shielded → Core Max.
- * Every other withdrawal to Core withdraws the fee on top of the amount
- * (`ExternalSendServiceImpl.sendFromShielded`). Shared by the External Send and Internal
- * Transfer confirm sheets and by [minimumSendAmount].
- */
-internal fun withdrawalCoreFeeIncluded(source: SendBalance, toCore: Boolean, isMax: Boolean): Boolean =
-    isMax && toCore && source == SendBalance.SHIELDED
-
-/**
- * The least amount (as confirmed: what the recipient is sent, or for a
- * [withdrawalCoreFeeIncluded] Max what is withdrawn) a send from [source] to [destinationKind]
- * accepts, built only from the static protocol minimums [ExternalSendService.send] enforces.
- * Null when the pair has no such minimum. The amount pages block Continue below it, and the
- * send refuses it before anything is selected or signed.
+ * The least amount (as confirmed: what the recipient is sent, a Max included) a send from
+ * [source] to [destinationKind] accepts, built only from the protocol minimums
+ * [ExternalSendService.send] enforces. Null when the pair has no such minimum, or when it cannot
+ * be known (below). The amount pages block Continue below it, and the send refuses it before
+ * anything is selected or signed.
  *
  * - Core, Platform or Identity → Platform: [PLATFORM_MIN_OUTPUT_CREDITS] (500 duffs). DPP's
  *   `min_output_amount` bounds every explicit Platform-address output: the asset-lock funding
  *   (Core), the address funds transfer (Platform) and the identity credit transfer to addresses
  *   (Identity). Shielded → Platform (the unshield) has no output minimum in DPP.
  * - Shielded, Platform or Identity → Core (a withdrawal): the gross withdrawal must reach
- *   [PLATFORM_MIN_WITHDRAWAL_CREDITS] ([coreWithdrawalCreditsOrNull]). A typed amount has
- *   [WITHDRAWAL_CORE_FEE_CREDITS] withdrawn on top, so it needs 1 000 duffs; a Shielded → Core
- *   Max withdraws the amount itself, so it needs the whole 1 190 duffs.
+ *   [platformMinWithdrawalCredits] ([coreWithdrawalCreditsOrNull]). Every amount, a Max
+ *   included, has [withdrawalCoreFeeCredits] withdrawn on top, so it needs 1 000 duffs. Both
+ *   figures come from the SDK's Core fee rate ([WithdrawalCoreFeeRate]): while it is unreadable
+ *   the minimum is unknown (null; never thrown from a UI getter). The fee and Max of those
+ *   pairs are unknown then too, and the send refuses them (NotSent), so nothing is sent below
+ *   a minimum the page could not show.
  * - Platform → Identity: DPP's [PLATFORM_MIN_IDENTITY_FUNDING_CREDITS] (200 duffs).
  * - Every other pair: null. Core → Core is no withdrawal; its dust limit
  *   ([CORE_PAYMENT_DUST_LIMIT_DUFFS]) is applied to a Max by the Max computation, and the Core
  *   top-up minimum ([CORE_MIN_IDENTITY_TOP_UP_DUFFS]) gates only a new lock, not a resumed one,
  *   so the amount pages add it per destination ([coreTopUpMinimumAmount]).
  */
-internal fun minimumSendAmount(source: SendBalance, destinationKind: SendBalance, isMax: Boolean): Dash? {
+internal fun minimumSendAmount(source: SendBalance, destinationKind: SendBalance): Dash? {
     val credits = when (destinationKind) {
         SendBalance.PLATFORM -> PLATFORM_MIN_OUTPUT_CREDITS.takeIf { source != SendBalance.SHIELDED }
-        SendBalance.CORE -> when {
-            source == SendBalance.CORE -> null
-            withdrawalCoreFeeIncluded(source, toCore = true, isMax = isMax) -> PLATFORM_MIN_WITHDRAWAL_CREDITS
-            else -> PLATFORM_MIN_WITHDRAWAL_CREDITS - WITHDRAWAL_CORE_FEE_CREDITS
+        SendBalance.CORE -> if (source == SendBalance.CORE || WithdrawalCoreFeeRate.duffsPerByteOrNull() == null) {
+            null
+        } else {
+            // The rate was read above: these reads return the cached rate and cannot throw.
+            platformMinWithdrawalCredits() - withdrawalCoreFeeCredits()
         }
         SendBalance.IDENTITY -> PLATFORM_MIN_IDENTITY_FUNDING_CREDITS.takeIf { source == SendBalance.PLATFORM }
         SendBalance.SHIELDED -> null
@@ -459,7 +453,7 @@ enum class SendSupport {
  *    risk). [destinationIsOwnIdentity] null (could not tell) fails closed.
  * 3. The partial-amount `ManagedPlatformWallet.withdrawCredits(coreAddress, inputs, …)`
  *    with inputs the wallet selects ([selectPlatformWithdrawalInputs]); amounts below the
- *    withdrawal minimum ([PLATFORM_MIN_WITHDRAWAL_CREDITS], over the amount plus the Core
+ *    withdrawal minimum ([platformMinWithdrawalCredits], over the amount plus the Core
  *    fee withdrawn on top, [coreWithdrawalCreditsOrNull]) are refused before signing.
  * 4. `shieldedShieldToRecipient` (Type 15 to a third party's Orchard address; the SDK
  *    selects the Platform-address inputs).
