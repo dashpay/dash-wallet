@@ -23,6 +23,7 @@ import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.shielded.shieldedMaxFeeAdjustment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import org.dash.wallet.common.money.Dash
 import org.dashfoundation.dashsdk.credits.FundingInput
 import org.dashj.platform.dpp.identifier.Identifier
 import org.slf4j.LoggerFactory
@@ -237,8 +238,8 @@ internal class DashSdkInviteOverageSource(
  * that carries that remainder the rest of the way:
  *
  *   1. UNSHIELD (Type 17) the overage from the claimer's pool to the
- *      wallet's own Platform receive address
- *      ([ShieldedBalanceService.unshieldToCredits]), with the established
+ *      wallet's own Platform address, held for both in-pass attempts
+ *      ([ShieldedBalanceService.withSelfUnshieldDestination]), with the established
  *      max-spend fee convergence ([shieldedMaxFeeAdjustment]): the change
  *      note holds EXACTLY the overage, so the first attempt is short by the
  *      Rust-computed fee and the one adjusted retry spends the note in full.
@@ -546,7 +547,20 @@ class ShieldedInviteOverageTopUp internal constructor(
             return UnshieldStep.Retry
         }
         val requested = creditsToDash(record.overageCredits)
-        when (val first = shieldedBalanceService.unshieldToCredits(requested)) {
+        // Both in-pass attempts credit ONE held own Platform destination: the fee-adjusted retry
+        // reuses the first attempt's row instead of holding another (holds are never released).
+        return shieldedBalanceService.withSelfUnshieldDestination(expectedWalletIdHex = null) { unshield ->
+            unshieldWithFeeConvergence(record, requested, unshield)
+        }
+    }
+
+    /** [unshieldOverage]'s full-amount attempt and its single fee-adjusted retry, via [unshield]. */
+    private suspend fun unshieldWithFeeConvergence(
+        record: PendingInviteOverage,
+        requested: Dash,
+        unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>
+    ): UnshieldStep {
+        when (val first = unshield(requested)) {
             is SdkWriteResult.Broadcast -> return UnshieldStep.Landed(record.overageCredits)
             is SdkWriteResult.Ambiguous -> {
                 // MAY be on chain: never re-broadcast in this pass. The next
@@ -558,7 +572,7 @@ class ShieldedInviteOverageTopUp internal constructor(
             is SdkWriteResult.NotBroadcast -> {
                 val adjustment = shieldedMaxFeeAdjustment(requested, first)
                 if (adjustment != null) {
-                    when (val second = shieldedBalanceService.unshieldToCredits(adjustment.adjustedAmount)) {
+                    when (val second = unshield(adjustment.adjustedAmount)) {
                         is SdkWriteResult.Broadcast ->
                             return UnshieldStep.Landed(record.overageCredits - adjustment.deficitCredits)
                         is SdkWriteResult.Ambiguous -> {
