@@ -432,4 +432,17 @@ class ContactSupportViewModelTest {
         assertThrows(IOException::class.java) { writingTo(dest) { fail("never opened") } }
         assertTrue(File(dest, "earlier").exists())
     }
+
+    @Test
+    fun sdkLastBlockSeen_printsTheHeightAndTheBlockTimeInUtc() {
+        assertEquals("2584123 (2026-12-07 16:00:32 UTC)", sdkLastBlockSeen(2_584_123, 1_796_659_232))
+    }
+
+    @Test
+    fun sdkLastBlockSeen_saysUnknown_whenTheSdkHasNoTip() {
+        // 0 is the SDK's "not known": never block 0, never 1970.
+        assertEquals("unknown", sdkLastBlockSeen(0, 0))
+        assertEquals("unknown", sdkLastBlockSeen(0, 1_796_659_232))
+        assertEquals("2584123 (time unknown)", sdkLastBlockSeen(2_584_123, 0))
+    }
 }

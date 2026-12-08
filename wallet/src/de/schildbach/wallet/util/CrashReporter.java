@@ -41,8 +41,6 @@ import java.util.TimeZone;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import org.bitcoinj.core.Transaction;
-import org.bitcoinj.core.TransactionOutput;
 import org.bitcoinj.wallet.Wallet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -191,7 +189,8 @@ public class CrashReporter {
             final PackageInfoProvider packageInfoProvider,
             final Configuration configuration,
             final Wallet wallet,
-            final PowerManager powerManager
+            final PowerManager powerManager,
+            final String lastBlockSeen
     ) throws IOException {
         final PackageInfo pi = packageInfoProvider.getPackageInfo();
         final Calendar calendar = new GregorianCalendar(UTC);
@@ -242,31 +241,12 @@ public class CrashReporter {
         report.append("Network: " + Constants.NETWORK_PARAMETERS.getId() + "\n");
         if (wallet != null) {
             report.append("Encrypted: " + wallet.isEncrypted() + "\n");
-
-            final Set<Transaction> transactions = wallet.getTransactions(true);
-            int numInputs = 0;
-            int numOutputs = 0;
-            int numSpentOutputs = 0;
-            for (final Transaction tx : transactions) {
-                numInputs += tx.getInputs().size();
-                final List<TransactionOutput> outputs = tx.getOutputs();
-                numOutputs += outputs.size();
-                for (final TransactionOutput txout : outputs) {
-                    if (!txout.isAvailableForSpending())
-                        numSpentOutputs++;
-                }
-            }
-            // The dashj wallet's own counters: after the SDK cutover it no longer syncs L1, so these are
-            // not the wallet's history or chain tip.
-            report.append("dashj wallet (not L1 after the SDK cutover): keychain " + wallet.getKeyChainGroupSize()
-                    + ", transactions " + transactions.size() + ", inputs " + numInputs + ", outputs " + numOutputs
-                    + " (spent: " + numSpentOutputs + "), last block seen " + wallet.getLastBlockSeenHeight() + " ("
-                    + wallet.getLastBlockSeenHash() + ")\n");
         } else {
             // Degraded launch: the wallet protobuf failed to load (or safe mode
             // skipped it) — the report must still go out.
             report.append("Wallet: NOT LOADED (degraded launch — load failed or was skipped by safe mode)\n");
         }
+        report.append("Last block seen: ").append(lastBlockSeen).append("\n");
 
         report.append("Databases:");
         for (final String db : packageInfoProvider.getDatabases())
