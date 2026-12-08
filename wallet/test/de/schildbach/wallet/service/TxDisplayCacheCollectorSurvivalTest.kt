@@ -68,4 +68,22 @@ class TxDisplayCacheCollectorSurvivalTest {
             }
         }
     }
+
+    @Test
+    fun `changes of an emission that was not applied are reported again with the next one`() {
+        val baseline = AppliedBaseline<String, String>()
+        baseline.markApplied(mapOf("a" to "memo", "b" to "memo"))
+
+        // The memo of "a" was edited and "b" removed, and decorating the rows failed:
+        // markApplied is not reached.
+        val edited = mapOf("a" to "edited")
+        assertEquals(setOf("a", "b"), baseline.changedSince(edited))
+
+        // The next emission carries the same values for "a" and "b" and one new row.
+        val next = edited + ("c" to "memo")
+        assertEquals(setOf("a", "b", "c"), baseline.changedSince(next))
+
+        baseline.markApplied(next)
+        assertEquals(emptySet<String>(), baseline.changedSince(next))
+    }
 }

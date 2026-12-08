@@ -169,6 +169,12 @@ class TxDisplayCacheService @Inject constructor(
 
     @Volatile private var metadata: Map<TxId, PresentableTxMetadata> = mapOf()
 
+    /**
+     * What the metadata collector has finished decorating the history rows with.
+     * [metadata] is the latest emission, applied or not. Touched only by that collector.
+     */
+    private val metadataAppliedToRows = AppliedBaseline<TxId, PresentableTxMetadata>()
+
     /** The mixing-group count at the last full [reconcileGroupMemos]; -1 = none yet this process. */
     @Volatile private var groupMemosReconciledForGroupCount = -1
     @Volatile private var contacts: Map<String, DashPayProfile> = mapOf()
@@ -359,7 +365,17 @@ class TxDisplayCacheService @Inject constructor(
                         return@flatMapLatest emptyFlow()
                     }
                 } else {
-                    rebuildWrappedList(mask)
+                    // The same rule as the hydration above: a failed rebuild must not end
+                    // this subscription. Its row count is still a known zero, or its rows
+                    // are written, so the next emission retries it or takes the warm path.
+                    try {
+                        rebuildWrappedList(mask)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        log.warn("history rebuild from the dashj wallet failed; the next emission retries it", e)
+                        return@flatMapLatest emptyFlow()
+                    }
                 }
                 val allFilter = TxDirectionFilter(TxDirection.ALL, wallet)
                 walletData.observeTransactions(true, allFilter)
@@ -382,7 +398,6 @@ class TxDisplayCacheService @Inject constructor(
         // the collection for the rest of the process.
         metadataProvider.observePresentableMetadata()
             .onEachSurviving("metadata") { newMetadata ->
-                val oldMetadata = this.metadata
                 this.metadata = newMetadata
 
                 // Swap rows first, and UNCONDITIONALLY: their decoration comes from the
@@ -393,10 +408,9 @@ class TxDisplayCacheService @Inject constructor(
                 // Gift-card rows and mixing-group memos the same way, for the same reason.
                 reconcileSafely("gift card rows") { reconcileGiftCardRows() }
 
-                val changedIds = buildSet<String> {
-                    newMetadata.forEach { (id, meta) -> if (meta != oldMetadata[id]) add(id.toString()) }
-                    oldMetadata.forEach { (id, _) -> if (id !in newMetadata) add(id.toString()) }
-                }
+                // Against what the rows were last decorated with, not the previous
+                // emission: an emission that failed below is decorated with the next one.
+                val changedIds = metadataAppliedToRows.changedSince(newMetadata).mapTo(HashSet()) { it.toString() }
                 reconcileSafely("group memos") { reconcileGroupMemos(changedIds) }
 
                 if (changedIds.isEmpty()) {
@@ -406,6 +420,7 @@ class TxDisplayCacheService @Inject constructor(
                     // so cached gift card rows pick up the now-available bitmap from the
                     // refreshed in-memory metadata, without rewriting any rows.
                     _currentPagingSource.value?.invalidate()
+                    metadataAppliedToRows.markApplied(newMetadata)
                     return@onEachSurviving
                 }
 
@@ -573,6 +588,7 @@ class TxDisplayCacheService @Inject constructor(
                         )
                     }
                 }
+                metadataAppliedToRows.markApplied(newMetadata)
             }
             .catch { e -> log.error("metadata flow error", e) }
             .launchIn(serviceScope)
@@ -2253,6 +2269,27 @@ internal fun mergeDisplayEntryPreservingSdkStamped(
  */
 internal fun dashjMayWriteDisplayRows(cutoverCommitted: Boolean): Boolean = !cutoverCommitted
 
+/**
+ * The last map a collector finished applying, so that it can ask what changed since
+ * then. A collector that compares each emission with the previous one loses the
+ * changes of an emission it failed to apply: the next emission no longer differs.
+ * Not thread-safe: one collector owns it.
+ */
+internal class AppliedBaseline<K, V> {
+    private var applied: Map<K, V> = emptyMap()
+
+    /** The keys whose value in [current] differs from the applied one, and the keys it no longer has. */
+    fun changedSince(current: Map<K, V>): Set<K> = buildSet {
+        current.forEach { (key, value) -> if (value != applied[key]) add(key) }
+        applied.keys.forEach { key -> if (key !in current) add(key) }
+    }
+
+    /** Call when everything [changedSince] reported for [current] has been applied. */
+    fun markApplied(current: Map<K, V>) {
+        applied = current
+    }
+}
+
 private val collectorLog = LoggerFactory.getLogger("TxDisplayCacheService.collectors")
 
 /**
@@ -2265,8 +2302,8 @@ private val collectorLog = LoggerFactory.getLogger("TxDisplayCacheService.collec
  * collector throw ("Wallet is null"), after which no gift-card title, memo or
  * service icon reached a history row until the app was restarted.
  *
- * The work of the failed emission is not repeated: the caller's next emission, or
- * its own periodic reconcile, has to cover it.
+ * The work of the failed emission is not repeated here: the caller covers it with
+ * its next emission (see [AppliedBaseline]) or its own periodic reconcile.
  */
 internal fun <T> Flow<T>.onEachSurviving(what: String, action: suspend (T) -> Unit): Flow<T> = onEach { value ->
     try {
