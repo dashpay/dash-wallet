@@ -145,6 +145,20 @@ class TxDisplayCacheCollectorSurvivalTest {
         Unit
     }
 
+    /** The work recovered another way (a filter pick) while the tick was waiting. */
+    @Test
+    fun `a withdrawn tick never fires, and a later failure can schedule again`() = runBlocking {
+        val retry = RetryTick(this, delayMillis = 50)
+        retry.schedule()
+        retry.cancel()
+        delay(150)
+        assertEquals(0, retry.ticks.value)
+
+        retry.schedule()
+        withTimeout(5_000) { retry.ticks.first { it == 1 } }
+        Unit
+    }
+
     @Test
     fun `the failure callback is not called for a cancellation`() {
         var failures = 0

@@ -51,8 +51,10 @@ import de.schildbach.wallet.ui.main.historyGroupHeaderOf
 import de.schildbach.wallet.ui.transactions.TransactionRowView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -379,6 +381,11 @@ class TxDisplayCacheService @Inject constructor(
                         historyInitRetry.schedule()
                         return@flatMapLatest emptyFlow()
                     }
+                    // Hydrating over a count that could not be read may have found no
+                    // rows at all, and nothing replays the wallet's settled transactions.
+                    // The initialization stays pending until a count is read: a zero then
+                    // takes the rebuild, anything else the flag-only path above.
+                    if (cachedRowCount == null) historyInitRetry.schedule()
                 } else {
                     // A failed rebuild must not end this subscription, and nothing else
                     // runs it again: the wallet and the filter have not changed, and the
@@ -396,6 +403,11 @@ class TxDisplayCacheService @Inject constructor(
                         return@flatMapLatest emptyFlow()
                     }
                 }
+                // Initialized from a known row count: a retry still waiting from an earlier
+                // failure (a filter pick got here first) is withdrawn. Its tick would only
+                // replace the collector below, and with it any update that collector is
+                // still batching.
+                if (cachedRowCount != null) historyInitRetry.cancel()
                 val allFilter = TxDirectionFilter(TxDirection.ALL, wallet)
                 walletData.observeTransactions(true, allFilter)
                     .batchAndFilterUpdates(BATCHING_PERIOD)
@@ -2343,16 +2355,30 @@ internal class AppliedBaseline<K, V> {
 internal class RetryTick(private val scope: CoroutineScope, private val delayMillis: Long) {
     private val _ticks = MutableStateFlow(0)
     val ticks: StateFlow<Int> = _ticks.asStateFlow()
-    private val waiting = AtomicBoolean(false)
+    private val lock = Any()
+    private var waiting: Job? = null
 
-    fun schedule() {
-        if (!waiting.compareAndSet(false, true)) return
-        scope.launch {
+    fun schedule() = synchronized(lock) {
+        if (waiting != null) return@synchronized
+        // LAZY, so the job is in `waiting` before its body can clear it.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             delay(delayMillis)
-            // Cleared before the tick: a pass it starts that fails schedules the next one.
-            waiting.set(false)
-            _ticks.value += 1
+            synchronized(lock) {
+                // A cancel() that came after the delay ended still withdraws the tick.
+                if (waiting !== coroutineContext[Job]) return@launch
+                // Cleared before the tick: a pass it starts that fails schedules the next one.
+                waiting = null
+                _ticks.value += 1
+            }
         }
+        waiting = job
+        job.start()
+    }
+
+    /** Withdraws a tick that is still waiting: the work it was for has succeeded since. */
+    fun cancel() = synchronized(lock) {
+        waiting?.cancel()
+        waiting = null
     }
 }
 
