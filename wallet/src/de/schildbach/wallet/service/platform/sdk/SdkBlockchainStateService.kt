@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -112,6 +113,7 @@ class SdkBlockchainStateService internal constructor(
      */
     private val lastEngineActivityMs: () -> Long = { 0L }
 ) {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Inject
     constructor(
         dashPayConfig: DashPayConfig,
@@ -125,12 +127,23 @@ class SdkBlockchainStateService internal constructor(
         progress = l1ShadowSyncService.progress,
         // The SDK's SPV tip timestamp feed — collected lazily so the SDK
         // is only ever touched once the cutover gate is active.
-        tipUnixSeconds = flow {
-            sdkService.ensureStarted()
-            val manager = checkNotNull(sdkService.walletManagerOrNull()) {
-                "SDK wallet manager missing after ensureStarted()"
+        // Follows the manager across an in-place reload ([DashSdkService.reloadWalletManager]):
+        // the old manager's flow never emits again.
+        // A failure is caught per manager, so it ends only that manager's feed: the next reload
+        // still starts a new one (the consumer's own catch would end the whole subscription).
+        tipUnixSeconds = sdkService.walletManagerGeneration.flatMapLatest {
+            flow {
+                sdkService.ensureStarted()
+                val manager = checkNotNull(sdkService.walletManagerOrNull()) {
+                    "SDK wallet manager missing after ensureStarted()"
+                }
+                emitAll(manager.spvTipUnixSecondsFlow)
+            }.catch { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                LoggerFactory.getLogger(SdkBlockchainStateService::class.java)
+                    .warn("SPV tip timestamp feed failed for this wallet manager; falling back to the estimator", e)
+                emit(0L)
             }
-            emitAll(manager.spvTipUnixSecondsFlow)
         },
         applyUpdate = blockchainStateDataProvider::updateSdkBlockchainState,
         clearDerivedState = blockchainStateDataProvider::clearSdkDerivedState,

@@ -42,6 +42,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.paging.LoadState
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -52,7 +53,7 @@ import de.schildbach.wallet.data.InvitationValidationState
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
 import de.schildbach.wallet.service.platform.work.RestoreIdentityOperation
-import de.schildbach.wallet.transactions.TxFilterType
+import de.schildbach.wallet.transactions.TxFilterUiState
 import de.schildbach.wallet.ui.InviteHandlerViewModel
 import de.schildbach.wallet.ui.PendingInvitation
 import de.schildbach.wallet.ui.dashpay.user.DashPayUserBottomSheet
@@ -89,6 +90,7 @@ import de.schildbach.wallet.util.toNeutralFiat
 import de.schildbach.wallet.util.toTxId
 import de.schildbach.wallet.util.toSha256Hash
 import de.schildbach.wallet.service.L1SyncUiStatus
+import de.schildbach.wallet.service.platform.sdk.isShieldedActivityRowId
 import de.schildbach.wallet.service.syncHeaderPercentLabel
 import kotlinx.coroutines.flow.map
 
@@ -157,6 +159,13 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
                 if (rowView is TransactionRowView) {
                     if (isProfileClick && rowView.contact != null) {
                         DashPayUserBottomSheet.newInstance(rowView.contact).show(requireActivity())
+                    } else if (isShieldedActivityRowId(rowView.id)) {
+                        // A shielded-pool activity row ("shielded:<account>:<entry>"): no
+                        // Core tx and never a txid — open the Platform activity detail
+                        // instead of the txid / group-loader paths below.
+                        viewModel.logEvent(AnalyticsConstants.Home.TRANSACTION_DETAILS)
+                        TransactionDetailsDialogFragment.newInstance(activityRowId = rowView.id)
+                            .show(requireActivity())
                     } else {
                         // For rows loaded from the display cache, txWrapper is null.
                         // Fall back to the live wrapper list so CoinJoin groups still open.
@@ -278,15 +287,13 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
             }
         })
 
-        updateFilterButtonLabel(viewModel.transactionsDirection)
         binding.transactionFilterBtn.setOnClickListener {
-            val dialogFragment = TransactionsFilterDialog(viewModel.transactionsDirection) { direction, _ ->
-                viewModel.transactionsDirection = direction
-                viewModel.logDirectionChangedEvent(direction)
-                updateFilterButtonLabel(direction)
+            TransactionsFilterDialog().show(requireActivity())
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.txFilterState.collect { updateFilterButtonLabel(it) }
             }
-
-            dialogFragment.show(requireActivity())
         }
 
         header = HistoryHeaderAdapter(
@@ -740,15 +747,16 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
         binding.walletTransactionsList.scrollToPosition(0)
     }
 
-    /** Names the active filter on the Filter button itself, e.g. "Filter: Received". */
-    private fun updateFilterButtonLabel(direction: TxFilterType) {
-        binding.transactionFilterBtn.text = when (direction) {
-            TxFilterType.ALL -> getString(R.string.explore_filter)
-            TxFilterType.SENT -> getString(R.string.filter_button_label, getString(R.string.sent_transactions))
-            TxFilterType.RECEIVED ->
-                getString(R.string.filter_button_label, getString(R.string.received_transactions))
-            TxFilterType.GIFT_CARD ->
-                getString(R.string.filter_button_label, getString(R.string.explore_filter_gift_cards))
+    /**
+     * Names the active filter on the Filter button itself: "Filter" with everything
+     * offered checked, "Filter: Received" with one category, "Filter (3)" with several.
+     */
+    private fun updateFilterButtonLabel(state: TxFilterUiState) {
+        val selected = state.selectedOffered
+        binding.transactionFilterBtn.text = when {
+            state.allSelected -> getString(R.string.explore_filter)
+            selected.size == 1 -> getString(R.string.filter_button_label, getString(selected.single().titleRes()))
+            else -> getString(R.string.filter_button_label_count, selected.size)
         }
     }
 

@@ -76,7 +76,11 @@ class SdkL1SendServiceTest {
         var externalAddress: String? = null,
         // Interface default: enumeration unavailable → the service uses the
         // flat SEND_ALL_FEE_RESERVE_DUFFS fallback reserve.
-        var onPooledUtxoCount: () -> Int? = { null }
+        var onPooledUtxoCount: () -> Int? = { null },
+        // Interface default: the engine cannot give its Max → the drain stays the send-all.
+        var onPooledMax: () -> Long? = { null },
+        // Interface default: the strict pooled balance is unavailable.
+        var onPooledBalance: () -> Long? = { null }
     ) : SdkL1SendSource {
         var boundCalls = 0
         var sendCalls = 0
@@ -179,6 +183,19 @@ class SdkL1SendServiceTest {
         override suspend fun pooledSpendableUtxoCount(walletIdHex: String): Int? {
             pooledUtxoCountCalls++
             return onPooledUtxoCount()
+        }
+
+        var pooledMaxCalls = 0
+        var pooledBalanceCalls = 0
+
+        override suspend fun pooledSpendableBalanceDuffs(walletIdHex: String): Long? {
+            pooledBalanceCalls++
+            return onPooledBalance()
+        }
+
+        override suspend fun pooledMaxSendableDuffs(walletIdHex: String): Long? {
+            pooledMaxCalls++
+            return onPooledMax()
         }
 
         override suspend fun sendAllToAddress(
@@ -1359,7 +1376,8 @@ class SdkL1SendServiceTest {
 
     @Test
     fun sendAllFloor_isSpendableMinusReserve_clampedToOne() {
-        assertEquals(4_990_000L, sendAllFloorDuffs(5_000_000L))
+        assertEquals(5_000_000L - SEND_ALL_FEE_RESERVE_DUFFS, sendAllFloorDuffs(5_000_000L))
+        assertEquals(4_000_000L, sendAllFloorDuffs(5_000_000L))
         assertEquals(1L, sendAllFloorDuffs(SEND_ALL_FEE_RESERVE_DUFFS))
         assertEquals(1L, sendAllFloorDuffs(SEND_ALL_FEE_RESERVE_DUFFS - 1))
         assertEquals(1L, sendAllFloorDuffs(0L))
@@ -1434,17 +1452,39 @@ class SdkL1SendServiceTest {
 
     @Test
     fun sendAllFeeReserve_isSizeBased_withTheFlatFallback() {
-        // Model: (10 + n·148 + 68) bytes at 1 duff/byte, +50%.
-        assertEquals((10L + 0L * 148L + 68L) * 3L / 2L, sendAllFeeReserveDuffs(0))
-        assertEquals((10L + 1L * 148L + 68L) * 3L / 2L, sendAllFeeReserveDuffs(1))
-        assertEquals((10L + 10L * 148L + 68L) * 3L / 2L, sendAllFeeReserveDuffs(10))
+        // Model: the fee of (10 + n·148 + 68) bytes at the send fee rate.
+        assertEquals(100_000L, L1_FEE_RATE_DUFFS_PER_KB)
+        assertEquals((10L + 0L * 148L + 68L) * 100L, sendAllFeeReserveDuffs(0))
+        assertEquals((10L + 1L * 148L + 68L) * 100L, sendAllFeeReserveDuffs(1))
+        assertEquals((10L + 10L * 148L + 68L) * 100L, sendAllFeeReserveDuffs(10))
         // A 200-input wallet needs far more than the old flat reserve —
         // the exact case dashwallet-ios#928 fixed.
-        assertEquals((10L + 200L * 148L + 68L) * 3L / 2L, sendAllFeeReserveDuffs(200))
+        assertEquals((10L + 200L * 148L + 68L) * 100L, sendAllFeeReserveDuffs(200))
         assertTrue(sendAllFeeReserveDuffs(200) > SEND_ALL_FEE_RESERVE_DUFFS)
         // Enumeration unavailable → the flat fallback, never a failure.
         assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(null))
         assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, sendAllFeeReserveDuffs(-1))
+    }
+
+    @Test
+    fun l1Fee_isTheEnginesRoundedUpFeeAtTheSendRate() {
+        // key-wallet FeeRate::calculate_fee: rate × size / 1000, rounded up.
+        assertEquals(0L, l1FeeDuffs(0))
+        assertEquals(100L, l1FeeDuffs(1))
+        // One input, two outputs: 10 + 148 + 68 bytes.
+        assertEquals(22_600L, l1FeeDuffs(226))
+        assertEquals(0L, l1FeeDuffs(-5))
+        // The reserve bounds the fee of a payment that spends every pooled coin and
+        // leaves change (n inputs, 2 outputs), and so any payment spending fewer.
+        for (inputs in listOf(1, 2, 7, 64, 300)) {
+            val allInputsWithChange = l1FeeDuffs(10L + inputs * 148L + 2L * 34L)
+            assertTrue(sendAllFeeReserveDuffs(inputs) >= allInputsWithChange)
+            assertTrue(sendAllFeeReserveDuffs(inputs) >= l1FeeDuffs(10L + 148L + 68L))
+        }
+        // The flat fallback is the fee of a 10 000-byte transaction.
+        assertEquals(l1FeeDuffs(10_000L), SEND_ALL_FEE_RESERVE_DUFFS)
+        // The neutral copy other modules quote a maximum with (DashSpend).
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, org.dash.wallet.common.util.Constants.SEND_FEE_RESERVE.duffs)
     }
 
     // ── Step B: send-all (drain) — post-cutover orchestration ────────────
@@ -1508,6 +1548,106 @@ class SdkL1SendServiceTest {
             .sendToAddress(validAddress, amount, emptyWallet = true)
         assertEquals(SdkWriteResult.Broadcast(txid), result)
         assertEquals(listOf(5_000_000L - SEND_ALL_FEE_RESERVE_DUFFS), source.sendAllFloors)
+    }
+
+    @Test
+    fun sendFeeReserve_isTheCostOfSpendingEveryCoin_cappedAtTheFlatReserve() = runBlocking {
+        val source = drainReadySource(spendable = 5_000_000L)
+        val service = service(source, enabled = false, cutoverState = "CUT_OVER")
+        // One coin: the fee of one input and two outputs, not the flat reserve.
+        source.onPooledUtxoCount = { 1 }
+        assertEquals(22_600L, service.sendFeeReserveDuffs())
+        // Many small coins: no more than the flat reserve.
+        source.onPooledUtxoCount = { 500 }
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendFeeReserveDuffs())
+        // Count unavailable, or its read throws: the flat reserve, never a failure.
+        source.onPooledUtxoCount = { null }
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendFeeReserveDuffs())
+        source.onPooledUtxoCount = { throw IllegalStateException("room unavailable") }
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendFeeReserveDuffs())
+    }
+
+    @Test
+    fun maxPaymentFeeReserve_isTheCostOfSpendingEveryCoin_uncapped_nullWhenUnknown() = runBlocking {
+        val source = drainReadySource(spendable = 5_000_000L)
+        val service = service(source, enabled = false, cutoverState = "CUT_OVER")
+        source.onPooledUtxoCount = { 1 }
+        assertEquals(22_600L, service.maxPaymentFeeReserveDuffs())
+        // Many small coins: the whole fee, above the flat reserve a fixed payment is capped at.
+        source.onPooledUtxoCount = { 500 }
+        assertEquals((10L + 500L * 148L + 68L) * 100L, service.maxPaymentFeeReserveDuffs())
+        // Count unavailable, zero (the output mirror lagging a positive balance), or its read
+        // throws: no figure (no safe bound), never a failure.
+        source.onPooledUtxoCount = { null }
+        assertEquals(null, service.maxPaymentFeeReserveDuffs())
+        source.onPooledUtxoCount = { 0 }
+        assertEquals(null, service.maxPaymentFeeReserveDuffs())
+        source.onPooledUtxoCount = { throw IllegalStateException("room unavailable") }
+        assertEquals(null, service.maxPaymentFeeReserveDuffs())
+    }
+
+    @Test
+    fun sendAllFeePreview_estimatesTheDrainsFee_andRefusesOnlyWhatNoCoinCanDeliver() = runBlocking {
+        val source = drainReadySource(spendable = 5_000_000L)
+        val service = service(source, enabled = false, cutoverState = "CUT_OVER")
+        // One coin, one output: 10 + 148 + 34 bytes. Below the two-output reserve of a payment,
+        // so a coin worth a little more than this can still be sent in full.
+        source.onPooledUtxoCount = { 1 }
+        assertEquals(19_200L, service.sendAllFeePreviewDuffs(22_000L))
+        assertTrue(19_200L < service.sendFeeReserveDuffs())
+        // 200 coins: far above the flat reserve, which would understate what the drain pays.
+        source.onPooledUtxoCount = { 200 }
+        assertEquals((10L + 200L * 148L + 34L) * 100L, service.sendAllFeePreviewDuffs(100_000_000L))
+        // The count includes coins the send-all cannot spend: an estimate at or above the
+        // balance is not believed, and the one-coin fee is shown instead of a refusal.
+        source.onPooledUtxoCount = { 101 }
+        assertEquals(19_200L, service.sendAllFeePreviewDuffs(500_000L))
+        // Count unavailable: the flat reserve when it fits, else the one-coin fee.
+        source.onPooledUtxoCount = { null }
+        assertEquals(SEND_ALL_FEE_RESERVE_DUFFS, service.sendAllFeePreviewDuffs(5_000_000L))
+        assertEquals(19_200L, service.sendAllFeePreviewDuffs(500_000L))
+        // Not even one coin's fee: nothing can arrive.
+        assertEquals(null, service.sendAllFeePreviewDuffs(19_200L))
+        assertEquals(null, service.sendAllFeePreviewDuffs(0L))
+    }
+
+    @Test
+    fun sendAll_staysOnTheDrain_evenWhenTheEngineGivesItsMax() = runBlocking {
+        // The engine's Max is the amount of a fixed payment, not what a drain delivers; Send
+        // Max keeps the drain and its preview keeps the coin-count estimate.
+        val source = drainReadySource(spendable = 5_000_000L).apply { onPooledMax = { 4_980_000L } }
+        val service = service(source, enabled = false, cutoverState = "CUT_OVER")
+        val result = service.sendToAddress(validAddress, Dash(5_000_000L), emptyWallet = true)
+        assertEquals(SdkWriteResult.Broadcast(txid), result)
+        assertEquals(1, source.sendAllCalls)
+        assertEquals(0, source.sendCalls)
+        source.onPooledUtxoCount = { 1 }
+        assertEquals(19_200L, service.sendAllFeePreviewDuffs(5_000_000L))
+    }
+
+    @Test
+    fun theEngineMax_isUnknown_whileTheScanIsBehindTheTip() = runBlocking {
+        // Mid-replay the engine's ledger is being rebuilt behind a held balance: its Max can be
+        // partial or inflated, so it is not given until the scan is at the tip again.
+        val source = drainReadySource().apply { onPooledMax = { 4_980_000L } }
+        assertEquals(4_980_000L, service(source).pooledMaxSendableDuffsOrNull())
+        val behind = service(
+            source,
+            progress = { caughtUpProgress().copy(filterHeight = 1_400_000, overallPercent = 0.978) }
+        )
+        assertEquals(null, behind.pooledMaxSendableDuffsOrNull())
+    }
+
+    @Test
+    fun theEngineMax_isUnknown_whenARewindBeginsWhileItIsRead() = runBlocking {
+        var progress = caughtUpProgress()
+        val source = drainReadySource().apply {
+            onPooledMax = {
+                progress = caughtUpProgress().copy(filterHeight = 1_400_000, overallPercent = 0.978)
+                4_980_000L
+            }
+        }
+        assertEquals(null, service(source, progress = { progress }).pooledMaxSendableDuffsOrNull())
     }
 
     // ── Step B fix round: the app-locked-output drain guard ──────────────
@@ -1826,6 +1966,7 @@ class SdkL1SendServiceTest {
     private fun mayaSource(spendable: Long, feeDuffs: Long, deliverable: Long = 0L) = FakeSource(
         boundWalletId = { walletId },
         onSpendable = { spendable },
+        onPooledBalance = { spendable },
         onMayaDepositFee = { _, _ -> feeDuffs },
         externalAddress = validAddress
     ).apply { drainDeliverable = deliverable }
@@ -1853,10 +1994,44 @@ class SdkL1SendServiceTest {
     }
 
     @Test
+    fun maxMayaDepositSizesItsReserveByThePooledCoins_notTheWalletWideCount() = runBlocking {
+        // A wallet of 2 ordinary coins and 400 CoinJoin coins. The deposit can spend only the
+        // two, and the wallet-wide count once made the reserve exceed the balance and the
+        // maximum read zero.
+        val source = mayaSource(spendable = 1_000_000L, feeDuffs = 500L)
+        source.onPooledUtxoCount = { 2 }
+        val expected = 1_000_000L - mayaMaxFeeReserveDuffs(2, SdkL1SendService.MAX_MAYA_MEMO_BYTES)
+        assertEquals(expected, service(source, utxoCount = { 402 }).maxMayaDepositDuffs())
+        assertTrue(expected > 0L)
+    }
+
+    @Test
+    fun maxMayaDepositIsRefused_whenThePooledBalanceIsUnreadable() = runBlocking {
+        // The wallet-wide balance includes CoinJoin; a maximum taken from it, less a reserve
+        // sized for the pooled coins, names a deposit the build cannot fund.
+        val source = mayaSource(spendable = 5_000_000L, feeDuffs = 500L).apply { onPooledBalance = { null } }
+        try {
+            service(source).maxMayaDepositDuffs()
+            fail("expected no Max quote without the pooled balance")
+        } catch (e: IllegalStateException) {
+            assertTrue(e.message!!.contains("pooled spendable balance is unavailable"))
+        }
+        assertEquals("never the wallet-wide fallback", 0, source.spendableCalls)
+    }
+
+    @Test
+    fun maxMayaDepositFallsBackToTheWalletWideCount_whenThePooledCountIsUnreadable() = runBlocking {
+        val source = mayaSource(spendable = 10_000_000L, feeDuffs = 500L)
+        source.onPooledUtxoCount = { throw IllegalStateException("room unavailable") }
+        val expected = 10_000_000L - mayaMaxFeeReserveDuffs(40, SdkL1SendService.MAX_MAYA_MEMO_BYTES)
+        assertEquals(expected, service(source, utxoCount = { 40 }).maxMayaDepositDuffs())
+    }
+
+    @Test
     fun maxMayaDepositReservesForTheWorstCaseMemoByDefault() = runBlocking {
         // The default sizes the data carrier at the 80-byte ceiling, so a
         // shorter real memo only over-reserves -- the safe direction. Needs a
-        // wallet big enough that the 1000-duff floor is not what decides the
+        // wallet big enough that the reserve's floor is not what decides the
         // reserve; see the floor test below.
         val source = mayaSource(spendable = 10_000_000L, feeDuffs = 500L)
         val worstCase = service(source, utxoCount = { 40 }).maxMayaDepositDuffs()
@@ -1866,14 +2041,20 @@ class SdkL1SendServiceTest {
 
     @Test
     fun theReserveFloorDominatesASmallWallet() = runBlocking {
-        // Sized purely by bytes, a one-input deposit would reserve only a few
-        // hundred duffs, so the 1000-duff floor is what actually applies -- and
-        // it makes the memo size irrelevant at that scale. Pinned so the floor
-        // is not mistaken for a bug when a small wallet quotes identically for
-        // any memo length.
-        assertEquals(1000L, mayaMaxFeeReserveDuffs(1, SdkL1SendService.MAX_MAYA_MEMO_BYTES))
-        assertEquals(1000L, mayaMaxFeeReserveDuffs(1, 10))
-        assertTrue(mayaMaxFeeReserveDuffs(40, SdkL1SendService.MAX_MAYA_MEMO_BYTES) > 1000L)
+        // Sized purely by bytes, a one-input deposit would reserve less than the
+        // fee of 1000 bytes, so that floor is what actually applies -- and it
+        // makes the memo size irrelevant at that scale. Pinned so the floor is
+        // not mistaken for a bug when a small wallet quotes identically for any
+        // memo length.
+        val floor = l1FeeDuffs(1000L)
+        assertEquals(floor, mayaMaxFeeReserveDuffs(1, SdkL1SendService.MAX_MAYA_MEMO_BYTES))
+        assertEquals(floor, mayaMaxFeeReserveDuffs(1, 10))
+        assertTrue(mayaMaxFeeReserveDuffs(40, SdkL1SendService.MAX_MAYA_MEMO_BYTES) > floor)
+        // Above the floor it is the fee of twice the estimated size.
+        assertEquals(
+            l1FeeDuffs((40L * 148L + 34L + 80L + 11L + 34L + 10L) * 2L),
+            mayaMaxFeeReserveDuffs(40, SdkL1SendService.MAX_MAYA_MEMO_BYTES)
+        )
     }
 
     @Test

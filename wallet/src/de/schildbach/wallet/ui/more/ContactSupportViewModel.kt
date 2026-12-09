@@ -69,6 +69,7 @@ import java.nio.file.Files
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.TreeSet
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
@@ -153,6 +154,26 @@ internal fun reportSectionFailureLine(name: String, failure: Throwable): String 
 
 internal fun reportSectionFailureLine(name: String, failureClass: String): String =
     "\n[$name not collected: $failureClass]\n"
+
+/**
+ * The report's "Last block seen" value: the SDK's header tip [height] and the
+ * SDK's tip timestamp in UTC. The SDK publishes the two separately, so while
+ * headers are catching up the time can be a later block's than [height]: they
+ * are labelled as two readings, never as one block's height and time. The SDK
+ * reports 0 for either while it does not know it, which is printed as unknown,
+ * never as block 0 or 1970.
+ */
+internal fun sdkLastBlockSeen(height: Long, tipUnixSeconds: Long): String {
+    val block = if (height > 0) height.toString() else "unknown"
+    val time = if (tipUnixSeconds > 0) {
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'UTC'", Locale.US)
+            .apply { timeZone = TimeZone.getTimeZone("UTC") }
+            .format(Date(tipUnixSeconds * 1000))
+    } else {
+        "unknown"
+    }
+    return "$block, tip time $time"
+}
 
 /**
  * The report sent when generating the full one failed outright: the user's
@@ -908,8 +929,8 @@ class ContactSupportViewModel @Inject constructor(
     @Throws(IOException::class)
     private fun collectApplicationInfo(): CharSequence {
         val applicationInfo = java.lang.StringBuilder()
-        // The application info walks the dashj wallet's transactions on this
-        // IO thread; give it the wallet's Context, as [collectWalletDump] does.
+        // The application info reads the dashj wallet on this IO thread; give
+        // it the wallet's Context, as [collectWalletDump] does.
         val wallet = wallet
         wallet?.let { org.bitcoinj.core.Context.propagate(it.context) }
         CrashReporter.appendApplicationInfo(
@@ -919,6 +940,12 @@ class ContactSupportViewModel @Inject constructor(
             wallet,
             application.getSystemService(
                 PowerManager::class.java
+            ),
+            // Read from what the SDK has already published: the report never
+            // starts the SDK, so both are 0 while it is not running.
+            sdkLastBlockSeen(
+                l1ShadowSyncService.progress.value.headerHeight,
+                sdkService.walletManagerOrNull()?.spvTipUnixSecondsFlow?.value ?: 0
             )
         )
         return applicationInfo

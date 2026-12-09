@@ -118,11 +118,28 @@ class ShieldedInviteOverageTopUpTest {
         return map
     }
 
+    /**
+     * One entry per [ShieldedBalanceService.withSelfUnshieldDestination] scope [balanceService]'s
+     * mock ran: the duffs of each unshield in it, in order (all to one held destination).
+     */
+    private val unshieldScopes = mutableListOf<MutableList<Long>>()
+
     private fun balanceService(
         poolCredits: Long = overageCredits,
         ready: Boolean = true,
         settled: Boolean = true
     ): ShieldedBalanceService = mockk {
+        val mock = this
+        // The interface's default: each unshield in the scope is [unshieldToCredits], recorded per scope.
+        coEvery { withSelfUnshieldDestination<Any?>(any(), any()) } coAnswers {
+            val walletIdHex = firstArg<String?>()
+            val block = secondArg<suspend (suspend (Dash) -> SdkWriteResult<Unit>) -> Any?>()
+            val scope = mutableListOf<Long>().also { unshieldScopes += it }
+            block { amount ->
+                scope += amount.duffs
+                mock.unshieldToCredits(amount, walletIdHex)
+            }
+        }
         coEvery { ensureShieldedReady() } returns ready
         coEvery { observeShieldedBalance() } returns MutableStateFlow(creditsToDash(poolCredits))
         every { shieldedSyncStatus } returns MutableStateFlow(
@@ -229,6 +246,13 @@ class ShieldedInviteOverageTopUpTest {
         val outcome = service(backing, balance, source).runPending()
 
         assertEquals(InviteOverageOutcome.DONE, outcome)
+        // Both attempts in ONE held-destination scope, unpinned: the fee-adjusted retry reuses the
+        // first attempt's destination instead of holding another row.
+        assertEquals(
+            listOf(listOf(creditsToDash(overageCredits).duffs, creditsToDash(netCredits).duffs)),
+            unshieldScopes
+        )
+        coVerify(exactly = 1) { balance.withSelfUnshieldDestination<Any?>(null, any()) }
         coVerify(exactly = 1) {
             source.topUpFromAddresses(
                 Identifier.from(identityId).toBuffer(),

@@ -29,12 +29,12 @@ import de.schildbach.wallet.database.dao.BlockchainStateDao
 import de.schildbach.wallet.database.dao.DashPayContactRequestDao
 import de.schildbach.wallet.payments.SendCoinsTaskRunner
 import de.schildbach.wallet.security.BiometricHelper
-import de.schildbach.wallet.service.platform.sdk.SEND_ALL_FEE_RESERVE_DUFFS
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.ContactAddressAlreadyPaidException
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddressProvider
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentTarget
+import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.util.AnrException
 import kotlinx.coroutines.CancellationException
@@ -53,6 +53,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.withContext
 import org.bitcoinj.core.Address
@@ -62,6 +63,8 @@ import org.bitcoinj.core.ECKey
 import org.bitcoinj.core.InsufficientMoneyException
 import org.bitcoinj.core.Transaction
 import org.bitcoinj.evolution.AssetLockTransaction
+import org.bitcoinj.script.Script
+import org.bitcoinj.script.ScriptPattern
 import org.bitcoinj.utils.ExchangeRate
 import org.bitcoinj.wallet.AuthenticationKeyChain
 import org.bitcoinj.wallet.SendRequest
@@ -327,8 +330,46 @@ class SendCoinsViewModel @Inject constructor(
         val checkedBalance: Coin?,
         val cutoverCommitted: Boolean,
         val result: DryRunResult?,
-        val exception: Exception?
-    )
+        val exception: Exception?,
+        /**
+         * Set when the outcome rests on the engine's Max as read in one sync state: the
+         * [syncRevision] read before it, when that Max refused the payment or could not be had
+         * (the scan behind the tip). A Max read mid-replay can be partial, and one that comes once
+         * the scan is at the tip can refuse what passed without it, so the outcome holds only
+         * while the sync state is still the one it was read in.
+         */
+        val maxSyncRevision: Long? = null
+    ) {
+        val refusedByMax: Boolean get() = exception is InsufficientMoneyException && maxSyncRevision != null
+    }
+
+    /**
+     * Counts the moves of the sync state (a replay starting or ending, a new best block), for
+     * [DryRunOutcome.maxSyncRevision]. Written by its observer before it reads
+     * [dryRunOutcome]; [publishDryRun] writes [dryRunOutcome] before it reads this.
+     */
+    @Volatile
+    private var syncRevision = 0L
+
+    /**
+     * Moves [syncRevision] and checks again a dry run decided by, or without, the engine's Max.
+     * Only while the user is entering the payment: once submission has adopted the outcome, a
+     * re-run would clear it from under the send. [resetState] checks it again on return to INPUT.
+     */
+    private fun onSyncStateMoved() {
+        syncRevision++
+        if (isSyncStale(dryRunOutcome) && !sendInFlight.get() && state.value == State.INPUT) {
+            scheduleDryRun()
+        }
+    }
+
+    /** Whether [outcome] must be checked again: a balance, engine or sync move since it was decided. */
+    private fun isStale(outcome: DryRunOutcome?): Boolean =
+        isBalanceStale(outcome) || isEngineStale(outcome) || isSyncStale(outcome)
+
+    /** Whether [outcome] rests on a Max read, or its absence, in an earlier sync state. */
+    private fun isSyncStale(outcome: DryRunOutcome?): Boolean =
+        outcome?.maxSyncRevision?.let { it != syncRevision } == true
 
     /**
      * The latest dry run's outcome; null while one is running ([executeDryrun]
@@ -510,6 +551,26 @@ class SendCoinsViewModel @Inject constructor(
             }
             .launchIn(viewModelScope)
 
+        // A post-cutover dry run refused by the engine's Max ([executeDryrun]) can have read it
+        // mid-replay. The Max can then grow while the shown balance does not (a replay rebuilds
+        // the ledger behind a held total), and nothing else would check the payment again.
+        // When the sync state moves (a replay starts or ends, a block arrives), check such a
+        // refusal again, and a pass decided without the Max; one still being decided is caught
+        // when it publishes ([publishDryRun]).
+        blockchainStateDao.observeState()
+            .filterNotNull()
+            // The scan reaching the tip too: the replay flag and the header height can both
+            // stay put while it does, and the engine's Max becomes readable then.
+            .map { Triple(it.replaying, it.bestChainHeight, it.percentageSync == 100) }
+            .distinctUntilChanged()
+            .onEach { onSyncStateMoved() }
+            .launchIn(viewModelScope)
+        // ...and when the engine's Max becomes readable or stops being, by the engine's own
+        // evidence: a reconnect at the same height can reopen it with none of the above moving.
+        sendCoinsTaskRunner.observeMaxSendableReadable()
+            .onEach { onSyncStateMoved() }
+            .launchIn(viewModelScope)
+
         // DISPLAY-only "max sendable" feed. Post-cutover the dashj max-output balance
         // freezes at 0 (dashj is held), so this routes through the cutover overlay in
         // WalletApplication.observeMaxOutputBalance() and shows the SDK's live total;
@@ -677,7 +738,10 @@ class SendCoinsViewModel @Inject constructor(
         if (sentUndelivered()) {
             throw SendRefusedException("an earlier send went out and awaits the screen; nothing was sent")
         }
-        if (!sendInFlight.compareAndSet(false, true)) {
+        // Under dryRunLock, as a dry run's clearing is ([clearDryRunUnlessSending]): one queued
+        // before this claim either cleared first (and the send sees no confirmed outcome) or
+        // sees the claim and leaves the outcome this send adopts.
+        if (!synchronized(dryRunLock) { sendInFlight.compareAndSet(false, true) }) {
             throw SendRefusedException("a send is already in progress; nothing was sent")
         }
         // Saved with the screen's state: should the process die before this send ends, the
@@ -910,7 +974,11 @@ class SendCoinsViewModel @Inject constructor(
         // "0", blanking the field mid-entry.
         // Only a failure of the CURRENT amount: an earlier amount's shortfall
         // subtracted from the amount now entered would be meaningless.
-        return currentOutcome()?.exception is InsufficientMoneyException &&
+        // Never to the engine's Max: it can be read mid-replay, and replacing the amount with a
+        // partial Max would lose what the user entered once the replay ends.
+        val outcome = currentOutcome()
+        return outcome?.exception is InsufficientMoneyException &&
+            !outcome.refusedByMax &&
             currentAmount.isLessThan(maxOutputAmount.value ?: Coin.ZERO) &&
             getAdjustedAmount().isGreaterThan(Coin.ZERO)
     }
@@ -939,7 +1007,7 @@ class SendCoinsViewModel @Inject constructor(
         _state.postValue(State.INPUT)
         if (refreshContactOnReset.getAndSet(false)) {
             refreshContactPayment()
-        } else if (currentDryRun() == null) {
+        } else if (currentDryRun() == null || isStale(currentOutcome())) {
             scheduleDryRun()
         }
     }
@@ -1122,6 +1190,15 @@ class SendCoinsViewModel @Inject constructor(
         }
     }
 
+    /**
+     * [clearDryRun], unless a send has claimed the outcome it confirmed ([sendInFlight]): a dry
+     * run queued before the send (a sync or balance move) would clear it from under the send.
+     * Null then; [resetState] checks the payment again once the send is over.
+     */
+    private fun clearDryRunUnlessSending(): Long? = synchronized(dryRunLock) {
+        if (sendInFlight.get()) null else clearDryRun()
+    }
+
     /** Clears the outcome and supersedes any running dry run; returns the new generation. */
     private fun clearDryRun(): Long = synchronized(dryRunLock) {
         dryRunOutcome = null
@@ -1174,17 +1251,26 @@ class SendCoinsViewModel @Inject constructor(
         if (rerunForEngine) {
             engineRerunFor = observed
         }
-        if (balanceStale || rerunForEngine) {
+        // Likewise for the sync state: an outcome resting on a Max read before it moved.
+        val syncStale = isSyncStale(outcome)
+        if (balanceStale || rerunForEngine || syncStale) {
             log.info(
                 "the {} changed during the dry run; checking the payment again",
-                if (balanceStale) "balance" else "engine mode"
+                when {
+                    balanceStale -> "balance"
+                    rerunForEngine -> "engine mode"
+                    else -> "sync state"
+                }
             )
             scheduleDryRun()
         }
     }
 
     private suspend fun executeDryrun(amount: Coin) {
-        val generation = clearDryRun()
+        val generation = clearDryRunUnlessSending() ?: run {
+            log.info("a send is in progress; its dry run is kept, and checked again on return to input")
+            return
+        }
         // The payee this dry run checks — read after clearing: a resolution
         // that publishes later clears again and runs its own dry run.
         val resolved = payee.get()
@@ -1198,12 +1284,23 @@ class SendCoinsViewModel @Inject constructor(
         val basePaymentIntent = resolved.intent
         // Post-cutover, the balance this dry run decides on (read once).
         var checkedBalance: Coin? = null
+        // Set when the outcome rests on a Max read in this sync state ([DryRunOutcome.maxSyncRevision]).
+        var maxSyncRevision: Long? = null
         fun outcome(
             result: DryRunResult?,
             exception: Exception?,
             cutoverCommitted: Boolean,
             sendAllBalance: Coin? = null
-        ) = DryRunOutcome(resolved, amount, sendAllBalance, checkedBalance, cutoverCommitted, result, exception)
+        ) = DryRunOutcome(
+            resolved,
+            amount,
+            sendAllBalance,
+            checkedBalance,
+            cutoverCommitted,
+            result,
+            exception,
+            maxSyncRevision
+        )
         var cutoverCommitted = false
         log.info("executeDryRun started")
         val currentThread = Thread.currentThread()
@@ -1252,14 +1349,16 @@ class SendCoinsViewModel @Inject constructor(
             // and the dashj completeTx path below is byte-identical to before.
             val maxOutput = checkedBalance
             if (maxOutput != null) {
-                // Reserve = the SDK's own send-all fee reserve
-                // (SEND_ALL_FEE_RESERVE_DUFFS, SdkL1SendService.kt) — ~40x a
-                // typical 1-in/2-out fee, so the gate is strictly NO LOOSER than
-                // the SDK plain-send precondition (amount + actual fee <=
-                // spendable): a dry-run "pass" cannot reach an SDK send that then
-                // reports insufficient funds. It doubles as the deterministic,
-                // display-only fee preview shown in the confirm dialog.
-                val feeReserve = Coin.valueOf(SEND_ALL_FEE_RESERVE_DUFFS)
+                // The SDK's fee reserve (sendFeeReserveDuffs, SdkL1SendService.kt): at the
+                // send fee rate, the fee of spending every coin a payment can spend, capped
+                // at the flat reserve. It is the fee preview of the confirm dialog. The real
+                // send decides, and fails closed on a shortfall.
+                val feeReserve = sendCoinsTaskRunner.sdkSendFeeReserve()
+                // The least any payment costs: one coin in, the payee and change out. An amount
+                // that does not leave this is refused here. The reserve above assumes
+                // every coin is spent, which a payment funded by one large coin does not do,
+                // so it is shown, never used to refuse.
+                val leastFee = feeReserve.coerceAtMost(Coin.valueOf(sendAllFeeReserveDuffs(1)))
 
                 // Send-max (drain) detection. An editable amount equal to the
                 // full SDK-overlaid balance is a send-all: mirrors the
@@ -1282,6 +1381,13 @@ class SendCoinsViewModel @Inject constructor(
                     amount == maxOutput
 
                 if (isSendAll) {
+                    // A send-all spends every coin into one output, so its fee is
+                    // estimated from the coin count; the capped reserve of a fixed
+                    // payment would understate it for a wallet of many coins. Null:
+                    // the balance does not cover the fee of sending even one coin,
+                    // so nothing would arrive.
+                    val sendAllFee = sendCoinsTaskRunner.sdkSendAllFee(maxOutput)
+                        ?: throw InsufficientMoneyException(Coin.SATOSHI)
                     // Flag the UNSIGNED dry-run request as emptyWallet so both the
                     // confirm dialog (gross/delivered split) and the real send
                     // (which carries this decision — see signAndSendPayment) route
@@ -1293,12 +1399,12 @@ class SendCoinsViewModel @Inject constructor(
                     publishDryRun(
                         generation,
                         outcome(
-                            // feeEstimate: display-only floor; the drain pays the smaller real fee
+                            // feeEstimate: an estimate of the drain's fee; the engine charges the real one
                             DryRunResult(
                                 amount,
                                 sendRequest,
                                 emptyWallet = true,
-                                feeEstimate = feeReserve,
+                                feeEstimate = sendAllFee,
                                 payee = resolved
                             ),
                             exception = null,
@@ -1310,12 +1416,32 @@ class SendCoinsViewModel @Inject constructor(
                     return
                 }
 
-                if (amount.add(feeReserve).isGreaterThan(maxOutput)) {
+                if (amount.add(leastFee).isGreaterThan(maxOutput)) {
                     // Same signal the dashj path raises, so the existing
                     // insufficient-funds message and the (clamped) auto-adjust
-                    // behave identically.
-                    throw InsufficientMoneyException(amount.add(feeReserve).subtract(maxOutput))
+                    // behave identically. Checked against the balance this screen shows,
+                    // so the confirmed amount and fee preview below always fit in it.
+                    throw InsufficientMoneyException(amount.add(leastFee).subtract(maxOutput))
                 }
+                // The engine's Max can only make this stricter: no build can pay more than it.
+                // It prices one P2PKH output, so only a payment of exactly that shape is held to
+                // it; a P2SH output is smaller and can pay a little more. Read with the sync
+                // revision it belongs to, as it can be partial mid-replay.
+                val readInRevision = syncRevision
+                val paysOneP2pkhOutput = basePaymentIntent.outputs?.singleOrNull()
+                    ?.let { ScriptPattern.isP2PKH(Script(it.scriptData)) } == true
+                if (paysOneP2pkhOutput) {
+                    val maxSendable = sendCoinsTaskRunner.sdkMaxSendable()
+                    if (maxSendable == null) {
+                        // Passed without the Max: checked again once the sync state moves.
+                        maxSyncRevision = readInRevision
+                    } else if (amount.isGreaterThan(maxSendable)) {
+                        maxSyncRevision = readInRevision
+                        throw InsufficientMoneyException(amount.subtract(maxSendable))
+                    }
+                }
+                // Never show a fee the balance could not pay beside this amount.
+                val feePreview = feeReserve.coerceAtMost(maxOutput.subtract(amount))
                 log.info("executeDryRun finished (cutover-aware: SDK-overlaid affordability)")
                 monitorJob.cancel()
                 publishDryRun(
@@ -1326,7 +1452,7 @@ class SendCoinsViewModel @Inject constructor(
                             amount,
                             sendRequest,
                             sendRequest.emptyWallet,
-                            feeEstimate = feeReserve,
+                            feeEstimate = feePreview,
                             payee = resolved
                         ),
                         exception = null,

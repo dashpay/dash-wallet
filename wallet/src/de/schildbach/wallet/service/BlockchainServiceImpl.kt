@@ -256,6 +256,9 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     }
 
     companion object {
+        /** How often, a second apart, a removal waits for a payment under way to let go of the funding lock. */
+        private const val APPLY_TX_REMOVALS_ATTEMPTS = 30
+        private const val APPLY_TX_REMOVALS_RETRY_MS = 1_000L
         private const val MINIMUM_PEER_COUNT = 16
         // The idle thresholds, the history ring size and the idle RULE now
         // live in SyncActivityIdleDetector.kt (same package) so they are
@@ -568,6 +571,14 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     }
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
+
+    /**
+     * The removal sequences of unconfirmed transactions this service runs (the start's owed
+     * removals, the Remove button's ACTION_APPLY_TX_REMOVALS). Teardown cancels and waits for them
+     * before it shuts the SDK down, so none starts the engines after it.
+     */
+    private val txRemovalJob = SupervisorJob(serviceJob)
+    private val txRemovalScope = CoroutineScope(Dispatchers.IO + txRemovalJob)
     private val onCreateCompleted = CompletableDeferred<Unit>()
 
     internal fun refuseWalletInitialization() {
@@ -820,6 +831,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
 
     @Inject lateinit var serviceConfig: BlockchainServiceConfig
     @Inject lateinit var pendingDirectPaymentVerifier: PendingDirectPaymentVerifier
+    @Inject lateinit var unconfirmedTxRemovalService: de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService
     @Inject lateinit var analyticsService: AnalyticsService
     @Inject lateinit var securityFunctions: AuthenticationManager
     @Inject lateinit var cutoverCoordinator: de.schildbach.wallet.service.platform.sdk.CutoverCoordinator
@@ -2047,7 +2059,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
         }
 
         @SuppressLint("Wakelock")
-        private fun checkService() {
+        private suspend fun checkService() {
             log.info("check()")
             val wallet = application.wallet
             if (impediments.isEmpty() && peerGroup == null) {
@@ -2080,7 +2092,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                 peerGroup = PeerGroup(Constants.NETWORK_PARAMETERS, blockChain, headerChain)
                 if (Constants.SUPPORTS_PLATFORM) {
                     platformRepo.platform.setMasternodeListManager(dashSystemService.system.masternodeListManager)
-                    platformSyncService.resume()
+                    resumeSdkEngines()
                 }
                 if (resetMNListsOnPeerGroupStart) {
                     resetMNListsOnPeerGroupStart = false
@@ -2879,6 +2891,20 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
 
                 // re-lock inputs of BIP70 payments with an unknown result and keep watching for them
                 pendingDirectPaymentVerifier.resume()
+                // Finish the removals of unconfirmed transactions whose rows went at this start.
+                // A removal still to be applied with the SDK runtime already open (only this
+                // service restarted, not the process) is applied as the Remove button does it.
+                // Under the removal lock, as is every engine start of this service
+                // (resumeSdkEngines): no start is issued while a removal reloads the manager.
+                txRemovalScope.launch {
+                    applyTxRemovalsMutex.withLock {
+                        if (unconfirmedTxRemovalService.hasUnapplied()) {
+                            applyOwedTxRemovalsLocked()
+                        } else {
+                            unconfirmedTxRemovalService.finishOwed()
+                        }
+                    }
+                }
                 peerConnectivityListener = PeerConnectivityListener()
                 blockchainStateDataProvider.setConnectedPeerCount(0)
                 broadcastPeerState(0)
@@ -3215,7 +3241,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                     // harmlessly re-kicks what init() already started. Scoped to the
                     // post-cutover branch: the pre-cutover path keeps its original
                     // resume()-at-peergroup-start behavior, unchanged.
-                    platformSyncService.resume()
+                    resumeSdkEngines()
                 }
 
                 // FIX 2: keep the DASHJ_SYNC_DIAGNOSTIC toggle effective on a LIVE
@@ -3354,6 +3380,77 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     }
 
     /**
+     * Starts the SDK engines for this service start ([PlatformSyncService.resume]) under
+     * [applyTxRemovalsMutex]: a start kick issued while a removal stops the engines and reloads
+     * the wallet manager would start the engine on the manager being closed. Called inline from
+     * the start's own work, which teardown waits for.
+     */
+    private suspend fun resumeSdkEngines() = applyTxRemovalsMutex.withLock {
+        platformSyncService.resume()
+    }
+
+    /**
+     * One [applyUnconfirmedTxRemovals] at a time, from its engine stop to its engine start, and no
+     * engine start of this service ([resumeSdkEngines]) in the middle of one.
+     */
+    private val applyTxRemovalsMutex = Mutex()
+
+    /**
+     * ACTION_APPLY_TX_REMOVALS, sent by the Remove button once a removal is recorded: when the
+     * SDK owns L1, stops the SDK engines, reloads the SDK wallets from the database without the
+     * removed transactions
+     * ([de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService.applyNow]), starts
+     * the engines again and settles what the removal left (`finishOwed`, which also owes the
+     * recovery filter rescan). Never throws except cancellation; nothing is reloaded before the
+     * cutover or when the ownership cannot be read, and the removal then stays owed for the next
+     * start. Serialized whole ([applyTxRemovalsMutex]): a second command never stops, reloads or
+     * starts the engines in the middle of another's sequence.
+     */
+    private suspend fun applyUnconfirmedTxRemovals() = applyTxRemovalsMutex.withLock { applyOwedTxRemovalsLocked() }
+
+    /** [applyUnconfirmedTxRemovals]'s sequence; the caller holds [applyTxRemovalsMutex]. */
+    private suspend fun applyOwedTxRemovalsLocked() {
+        val sdkOwnsL1 = try {
+            cutoverCoordinator.sdkOwnsL1Flow().first()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("could not read the L1 ownership; not applying the transaction removals now", e)
+            false
+        }
+        if (!sdkOwnsL1) return
+        // The engines are stopped and the manager replaced only under the funding lock held
+        // exclusive, which a payment under way holds shared: nothing selecting coins, broadcasting
+        // or consuming a reservation is cut off, and no send runs across the swap. Exclusive is
+        // fail-fast, so a payment under way is waited out here a bounded number of times; failing
+        // that, the engines are left running and the removal stays owed for the next start.
+        var applied = false
+        for (attempt in 1..APPLY_TX_REMOVALS_ATTEMPTS) {
+            val swapped = application.fundingSelectionLock.tryExclusive {
+                platformSyncService.stopSdkEngines()
+                unconfirmedTxRemovalService.applyNow()
+                // Again: a start kick issued before this sequence and already past its cancel point
+                // may have started the engines on the old manager meanwhile, and a running engine
+                // would make the start below a no-op for the new one.
+                platformSyncService.stopSdkEngines()
+            }
+            if (swapped != null) {
+                applied = true
+                break
+            }
+            delay(APPLY_TX_REMOVALS_RETRY_MS)
+        }
+        if (!applied) {
+            log.warn("a payment kept the funding lock; the transaction removals are applied at the next start")
+            return
+        }
+        // Not in a finally: a cancellation here is the service going away, and its next start
+        // starts the engines (and applies whatever is still owed) anyway.
+        platformSyncService.resume()
+        unconfirmedTxRemovalService.finishOwed()
+    }
+
+    /**
      * The SDK half of ACTION_RESET_BLOCKCHAIN: when the SDK owns L1
      * (cutover committed + SDK L1 engine enabled), owe the SPV filter
      * rescan durably ([SdkWalletBinder.oweSpvRescanForReset]) so the
@@ -3466,6 +3563,9 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                         notificationAddresses.clear()
                         nm!!.cancel(Constants.NOTIFICATION_ID_COINS_RECEIVED)
                     }
+                } else if (BlockchainService.ACTION_APPLY_TX_REMOVALS == action) {
+                    log.info("applying the recorded removals of unconfirmed transactions")
+                    txRemovalScope.launch { applyUnconfirmedTxRemovals() }
                 } else if (BlockchainService.ACTION_RESET_BLOCKCHAIN == action) {
                     log.info("will reset blockchain state on service shutdown")
                     resetBlockchainOnShutdown = true
@@ -3697,6 +3797,12 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                     wallet.removeCoinsReceivedEventListener(walletEventListener)
 
                     stopMonitoringOlderTransactions(wallet)
+                }
+                // A removal cancelled here, or one launched after this (it never runs), stays
+                // owed, and the next start applies it.
+                txRemovalJob.cancel()
+                if (withTimeoutOrNull(5_000) { txRemovalJob.join() } == null) {
+                    log.warn("a transaction removal did not stop within 5 s; shutting the SDK down anyway")
                 }
                 platformSyncService.shutdown()
                 // Snapshot peerGroup into a local. onDestroy() may proceed without the check()

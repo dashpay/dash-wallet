@@ -99,6 +99,35 @@ interface SendPaymentService {
         session: WalletSession? = null
     ): String
 
+    /**
+     * Fee headroom to take off the balance when quoting the most a payment can spend, before
+     * anything is built. Default: the flat reserve ([Constants.SEND_FEE_RESERVE]). The wallet
+     * narrows it to what spending its own coins can cost.
+     */
+    suspend fun sendFeeReserve(): Dash = org.dash.wallet.common.util.Constants.SEND_FEE_RESERVE
+
+    /**
+     * The largest single payment the wallet can make now, net of its fee, as the payment
+     * engine computes it; no payment above it can be funded. Null when not known (the default,
+     * and before the wallet's payment engine owns its coins): callers then hold back
+     * [sendFeeReserve] instead.
+     */
+    suspend fun maxSendable(): Dash? = null
+
+    /**
+     * Whether payments are built by the engine whose [maxSendable] is the ceiling. When true, a
+     * null [maxSendable] means the ceiling is not known now (the scan is not at the tip, or the
+     * engine cannot answer), not that [sendFeeReserve] bounds it: the shown balance can then be
+     * more than the engine can spend. False by default, and before the engine owns the coins.
+     */
+    suspend fun paysWithinMaxSendable(): Boolean = false
+
+    /**
+     * Whether [maxSendable] can be read now, as that changes, by the payment engine's own sync
+     * evidence. Empty by default: nothing to follow before the engine owns the coins.
+     */
+    fun observeMaxSendableReadable(): kotlinx.coroutines.flow.Flow<Boolean> = kotlinx.coroutines.flow.emptyFlow()
+
     /** Fee/total estimate for sending [amount] to [address]. */
     suspend fun estimateNetworkFee(
         address: String,

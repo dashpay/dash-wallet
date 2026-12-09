@@ -19,6 +19,7 @@ package de.schildbach.wallet.service.platform.sdk
 
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
+import de.schildbach.wallet_test.R
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -83,11 +84,19 @@ data class SdkTxDetail(
     /**
      * The Platform-funding role of this transaction when it is a wallet-authored
      * asset lock the app-side records identify (identity upgrade / top-up /
-     * invite). The SDK records these as INTERNAL moves; classified app-side so
-     * the detail sheet renders "sent to" + the "…Fee" title instead of the
-     * "moved internally to" internal-move presentation. Null for a plain move.
+     * invite / Platform-address or third-party shielded send). The SDK records these as INTERNAL
+     * moves; classified app-side so the detail sheet renders "sent to" + the
+     * kind's title instead of the "moved internally to" internal-move
+     * presentation. Null for a plain move.
      */
-    val assetLockKind: AssetLockKind? = null
+    val assetLockKind: AssetLockKind? = null,
+    /**
+     * The Core → Shielded lock of a payment to an address not provably the wallet's own
+     * ([AssetLockKind.isShieldSend]): its recorded recipient and lock amount, which the
+     * sheet shows as "Amount locked" and To. Null for every other transaction, or when
+     * the lock could not be read.
+     */
+    val shieldLock: ShieldLockDetail? = null
 ) {
     /** True when the wallet's balance decreased (sent / internal move). */
     val isSent: Boolean get() = netAmountDuffs < 0 || direction == L1TxUiDirection.OUTGOING ||
@@ -100,6 +109,33 @@ data class SdkTxDetail(
      */
     val isInternal: Boolean get() = assetLockKind == null &&
         (direction == L1TxUiDirection.INTERNAL || direction == L1TxUiDirection.COINJOIN)
+}
+
+/**
+ * How the L1 detail sheet presents a Core → Shielded payment to an address not provably
+ * the wallet's own (dashwallet-ios `TxDetailModel` parity): the heading "Amount locked",
+ * the lock amount (the shielded pool fee included — what was locked, not what the
+ * recipient received) and the full recipient address as To.
+ */
+internal data class ShieldSendSheet(
+    val headingRes: Int,
+    val amountDuffs: Long,
+    /** The full recipient address; null when the SDK recorded none (the sheet keeps its outputs). */
+    val toAddress: String?
+)
+
+/**
+ * [ShieldSendSheet] of this detail, or null when it is not a sent Core → Shielded payment
+ * ([AssetLockKind.isShieldSend]). Without a readable lock the amount is the transaction's
+ * own. Pure — host-testable.
+ */
+internal fun SdkTxDetail.shieldSendSheet(): ShieldSendSheet? {
+    if (!isSent || assetLockKind?.isShieldSend != true) return null
+    return ShieldSendSheet(
+        headingRes = R.string.transaction_details_amount_locked,
+        amountDuffs = shieldLock?.amountDuffs ?: kotlin.math.abs(netAmountDuffs),
+        toAddress = shieldLock?.recipientAddress
+    )
 }
 
 /**
@@ -173,7 +209,9 @@ internal fun buildSdkTxDetail(
     // list rather than risk showing the contact's own output as ours and
     // falling back to "entirely self", the exact bug this fixes for a known,
     // recurring wallet state.
-    ownershipUnknown: Boolean = false
+    ownershipUnknown: Boolean = false,
+    // The Core → Shielded lock of a [AssetLockKind.isShieldSend] payment, see [SdkTxDetail.shieldLock].
+    shieldLock: ShieldLockDetail? = null
 ): SdkTxDetail {
     val outputs = decoded?.outputs.orEmpty()
 
@@ -238,7 +276,8 @@ internal fun buildSdkTxDetail(
         outputAddresses = outputAddresses,
         hasOpReturn = outputs.any { it.scriptPubkey.firstOrNull() == OP_RETURN },
         decodeFailed = decoded == null,
-        assetLockKind = assetLockKind
+        assetLockKind = assetLockKind,
+        shieldLock = shieldLock?.takeIf { assetLockKind?.isShieldSend == true }
     )
 }
 
@@ -549,6 +588,21 @@ class SdkTxDetailProvider internal constructor(
         // lock (upgrade / top-up / invite) so the sheet renders "sent to" + the
         // "…Fee" title instead of "moved internally to". Null for a plain move.
         val assetLockKind = assetLockKindResolver.kindFor(txIdDisplayHex.lowercase())
+        // A Core → Shielded payment shows its lock amount and recipient. Fail-soft: an
+        // unreadable lock leaves the sheet on the transaction's own amount and outputs.
+        val shieldLock = if (assetLockKind?.isShieldSend == true) {
+            try {
+                assetLockKindResolver.shieldLockDetailFor(txIdDisplayHex.lowercase())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                LoggerFactory.getLogger(SdkTxDetailProvider::class.java)
+                    .warn("shield lock read failed ({}); the sheet shows the transaction", t.javaClass.simpleName)
+                null
+            }
+        } else {
+            null
+        }
 
         return buildSdkTxDetail(
             record = record,
@@ -557,7 +611,8 @@ class SdkTxDetailProvider internal constructor(
             inputTxoAddresses = inputTxos.map { it?.address },
             inputTxoValues = inputTxos.map { it?.amount },
             assetLockKind = assetLockKind,
-            ownershipUnknown = ownershipUnknown
+            ownershipUnknown = ownershipUnknown,
+            shieldLock = shieldLock
         )
     }
 

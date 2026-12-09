@@ -542,4 +542,17 @@ class ContactSupportViewModelTest {
 
         assertEquals("{\"refreshToken\":\n\"$MASK\"}\n", out.toString(Charsets.UTF_8.name()))
     }
+
+    @Test
+    fun sdkLastBlockSeen_printsTheHeightAndTheTipTimeInUtcAsTwoReadings() {
+        assertEquals("2584123, tip time 2026-12-07 16:00:32 UTC", sdkLastBlockSeen(2_584_123, 1_796_659_232))
+    }
+
+    @Test
+    fun sdkLastBlockSeen_saysUnknown_forEachReadingTheSdkDoesNotHave() {
+        // 0 is the SDK's "not known": never block 0, never 1970.
+        assertEquals("unknown, tip time unknown", sdkLastBlockSeen(0, 0))
+        assertEquals("unknown, tip time 2026-12-07 16:00:32 UTC", sdkLastBlockSeen(0, 1_796_659_232))
+        assertEquals("2584123, tip time unknown", sdkLastBlockSeen(2_584_123, 0))
+    }
 }

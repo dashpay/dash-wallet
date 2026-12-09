@@ -966,6 +966,57 @@ class SendCoinsTaskRunner @Inject constructor(
     suspend fun isCutoverCommitted(): Boolean = sdkL1SendService.cutoverCommitted()
 
     /**
+     * The fee reserve of a fixed payment the SDK sends: what the send screen's dry run holds
+     * back from the balance and shows as the fee ([SdkL1SendService.sendFeeReserveDuffs]).
+     */
+    suspend fun sdkSendFeeReserve(): Coin = Coin.valueOf(sdkL1SendService.sendFeeReserveDuffs())
+
+    /**
+     * [sdkSendFeeReserve] for callers outside the wallet module, once the cutover is committed.
+     * Before it dashj builds the payment at its own rate, and the allowance is the one those
+     * callers held back then: twenty times dashj's fee per kB.
+     */
+    override suspend fun sendFeeReserve(): Dash =
+        if (sdkL1SendService.cutoverCommitted()) {
+            Dash.valueOf(sdkL1SendService.sendFeeReserveDuffs())
+        } else {
+            org.dash.wallet.common.util.Constants.DEFAULT_TX_FEE.multiply(20)
+        }
+
+    /**
+     * The fee a Max preview shows for a send-all of [spendable], or null when it can deliver
+     * nothing ([SdkL1SendService.sendAllFeePreviewDuffs]).
+     */
+    suspend fun sdkSendAllFee(spendable: Coin): Coin? =
+        sdkL1SendService.sendAllFeePreviewDuffs(spendable.value)?.let { Coin.valueOf(it) }
+
+    /**
+     * The engine's Max: the largest fixed payment the SDK can make now, net of its fee
+     * ([SdkL1SendService.pooledMaxSendableDuffsOrNull]). No build can pay more; one of this or
+     * less can, unless another payment holds the coins. Null when the engine cannot answer.
+     */
+    suspend fun sdkMaxSendable(): Coin? =
+        sdkL1SendService.pooledMaxSendableDuffsOrNull()?.let { Coin.valueOf(it) }
+
+    /** Whether [sdkMaxSendable] can be read (the scan is at the tip), as that changes. */
+    override fun observeMaxSendableReadable(): kotlinx.coroutines.flow.Flow<Boolean> =
+        sdkL1SendService.fullScanReadyFlow()
+
+    /**
+     * [sdkMaxSendable] for callers outside the wallet module, once the cutover is committed.
+     * Null before it (dashj builds the payment) and when the engine cannot answer.
+     */
+    override suspend fun maxSendable(): Dash? =
+        if (sdkL1SendService.cutoverCommitted()) {
+            sdkL1SendService.pooledMaxSendableDuffsOrNull()?.let { Dash.valueOf(it) }
+        } else {
+            null
+        }
+
+    /** True once the cutover is committed: the SDK builds the payment. An unreadable state fails closed. */
+    override suspend fun paysWithinMaxSendable(): Boolean = sdkL1SendService.cutoverCommittedOrUnknown() ?: true
+
+    /**
      * [isCutoverCommitted] as it changes: the current value, then each change;
      * `null` while the state cannot be read (retried until it can — see
      * [SdkL1SendService.cutoverCommittedFlow]). Fail closed on `null`.

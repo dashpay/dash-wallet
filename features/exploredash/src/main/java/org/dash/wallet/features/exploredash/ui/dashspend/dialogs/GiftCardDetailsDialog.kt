@@ -70,7 +70,10 @@ import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.zxing.BarcodeFormat
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.entity.GiftCard
@@ -97,11 +100,14 @@ import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.ui.dashspend.DashSpendViewModel
 import org.dash.wallet.features.exploredash.ui.explore.MerchantLogo
+import org.slf4j.LoggerFactory
 import java.text.DecimalFormat
 import java.text.NumberFormat
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Currency
+
+private val log = LoggerFactory.getLogger(GiftCardDetailsDialog::class.java)
 
 @AndroidEntryPoint
 class GiftCardDetailsDialog : ComposeBottomSheet() {
@@ -570,7 +576,7 @@ private fun BarcodeSection(
     val colors = LocalDashColors.current
     var barcodeBitmap by remember(barcode) { mutableStateOf<Bitmap?>(null) }
     var barcodeError by remember(barcode) { mutableStateOf(false) }
-    var isQrCode by remember(barcode) { mutableStateOf(false) }
+    var isSquareBarcode by remember(barcode) { mutableStateOf(false) }
     var containerWidthPx by remember { mutableIntStateOf(0) }
     val barcodeHeightPx = with(density) { 108.dp.toPx().toInt() }
 
@@ -582,10 +588,20 @@ private fun BarcodeSection(
                 withContext(Dispatchers.Default) {
                     Qr.bitmap(barcode.value, barcode.barcodeFormat, Size(containerWidthPx, barcodeHeightPx))
                 }
-            } catch (_: Exception) {
+            } catch (e: CancellationException) {
+                // A width or barcode change restarted this effect; the new run owns the state.
+                throw e
+            } catch (e: Exception) {
+                // A failing encoder can outrun cancellation; the restarted run owns the state.
+                currentCoroutineContext().ensureActive()
+                log.error(
+                    "failed to render a ${barcode.value.length}-char ${barcode.barcodeFormat} barcode: " +
+                        e.javaClass.simpleName
+                )
                 null
             }
-            isQrCode = barcode.barcodeFormat == BarcodeFormat.QR_CODE
+            isSquareBarcode = barcode.barcodeFormat == BarcodeFormat.QR_CODE ||
+                barcode.barcodeFormat == BarcodeFormat.AZTEC
             if (bitmap != null) {
                 barcodeBitmap = bitmap
                 onMaxBrightness(true)
@@ -595,10 +611,19 @@ private fun BarcodeSection(
         }
     }
 
+    // Scanners need dark bars on a light background, so the panel stays white in dark mode too.
+    val panelModifier = if (barcodeBitmap != null) {
+        Modifier.background(MyTheme.ColorScheme.White, RoundedCornerShape(10.dp))
+    } else {
+        Modifier
+    }
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 20.dp)
+            .padding(vertical = 12.dp)
+            .then(panelModifier)
+            .padding(vertical = 8.dp)
             .onGloballyPositioned { containerWidthPx = it.size.width },
         contentAlignment = Alignment.Center
     ) {
@@ -615,7 +640,7 @@ private fun BarcodeSection(
             }
 
             barcodeBitmap != null -> {
-                val barcodeHeight = if (isQrCode) 160.dp else 78.dp
+                val barcodeHeight = if (isSquareBarcode) 160.dp else 78.dp
                 Image(
                     bitmap = barcodeBitmap!!.asImageBitmap(),
                     contentDescription = null,

@@ -147,6 +147,61 @@ class SdkTxDetailTest {
         blockTimestampSec = 0
     )
 
+    // ── Core → Shielded payment (detail sheet) ───────────────────────
+
+    @Test
+    fun `a shield send's sheet reads Amount locked with the lock amount and the full recipient`() {
+        val lock = ShieldLockDetail(recipientAddress = "tdash1fullrecipientaddress", amountDuffs = 300_000L, maxStatusRaw = 2)
+        for (kind in listOf(AssetLockKind.SHIELD_EXTERNAL, AssetLockKind.SHIELD_UNDECIDED)) {
+            val detail = buildSdkTxDetail(
+                record = record(netAmountDuffs = -300_241, feeDuffs = 241, directionCode = 2),
+                decoded = decoded,
+                myOutputAddresses = emptySet(),
+                inputTxoAddresses = listOf(null),
+                inputTxoValues = listOf(null),
+                assetLockKind = kind,
+                shieldLock = lock
+            )
+            assertTrue(detail.isSent)
+            assertFalse("never the moved-internally presentation", detail.isInternal)
+            val sheet = detail.shieldSendSheet()
+            assertNotNull(sheet)
+            assertEquals(de.schildbach.wallet_test.R.string.transaction_details_amount_locked, sheet?.headingRes)
+            assertEquals(300_000L, sheet?.amountDuffs)
+            assertEquals("tdash1fullrecipientaddress", sheet?.toAddress)
+        }
+    }
+
+    @Test
+    fun `an own shield keeps its sheet and drops a shield lock it was handed`() {
+        val detail = buildSdkTxDetail(
+            record = record(netAmountDuffs = -300_241, feeDuffs = 241, directionCode = 2),
+            decoded = decoded,
+            myOutputAddresses = emptySet(),
+            inputTxoAddresses = listOf(null),
+            inputTxoValues = listOf(null),
+            assetLockKind = AssetLockKind.SHIELD,
+            shieldLock = ShieldLockDetail("tdash1own", 300_000L, 4)
+        )
+        assertNull(detail.shieldLock)
+        assertNull(detail.shieldSendSheet())
+    }
+
+    @Test
+    fun `a shield send without a readable lock keeps the transaction amount and outputs`() {
+        val detail = buildSdkTxDetail(
+            record = record(netAmountDuffs = -300_241, feeDuffs = 241, directionCode = 2),
+            decoded = decoded,
+            myOutputAddresses = emptySet(),
+            inputTxoAddresses = listOf(null),
+            inputTxoValues = listOf(null),
+            assetLockKind = AssetLockKind.SHIELD_EXTERNAL
+        )
+        val sheet = detail.shieldSendSheet()
+        assertEquals(300_241L, sheet?.amountDuffs)
+        assertNull(sheet?.toAddress)
+    }
+
     // ── Outgoing send ─────────────────────────────────────────────────
 
     @Test
