@@ -1002,7 +1002,10 @@ class SendCoinsTaskRunner @Inject constructor(
         onTransactionCreated: (suspend (String) -> Unit)?
     ): TxInfo = sentTxInfo(payWithDashUrlTx(dashUri, serviceName, recovery, session, onTransactionCreated), walletData)
 
-    /** A payment URL for a log line: in full only on a test network (rule 6.1). */
+    /**
+     * A payment URL for a log line or an exception message, which callers log: in full only on a
+     * test network (rule 6.1).
+     */
     private fun urlForLog(url: String?): String = LogPrivacy.url(url, LogPrivacy.fullDetail(NETWORK_PARAMETERS.id))
 
     /**
@@ -1030,14 +1033,14 @@ class SendCoinsTaskRunner @Inject constructor(
         val byteStream = response.body?.byteStream()
 
         if (byteStream == null || contentType.isNullOrEmpty()) {
-            throw IOException("Null response for the payment request: $requestUrl")
+            throw IOException("Null response for the payment request: ${urlForLog(requestUrl)}")
         }
 
         val paymentIntent = paymentIntentParser.parse(byteStream, contentType)
 
         if (!basePaymentIntent.isExtendedBy(paymentIntent, true, de.schildbach.wallet.Constants.ADDRESS_NETWORK)) {
             log.info("BIP72 trust check failed")
-            throw IllegalStateException("BIP72 trust check failed: $requestUrl")
+            throw IllegalStateException("BIP72 trust check failed: ${urlForLog(requestUrl)}")
         }
 
         paymentIntent
@@ -1754,7 +1757,7 @@ class SendCoinsTaskRunner @Inject constructor(
         log.info("tx sent via http")
 
         val byteStream = response.body?.byteStream()
-            ?: throw IOException("Null response for the payment request: $requestUrl")
+            ?: throw IOException("Null response for the payment request: ${urlForLog(requestUrl)}")
         val paymentAck = byteStream.use { Protos.PaymentACK.parseFrom(it) }
         val acknowledged = PaymentProtocol.parsePaymentAck(paymentAck).memo != "nack"
         log.info("received {} via http", if (acknowledged) "ack" else "nack")

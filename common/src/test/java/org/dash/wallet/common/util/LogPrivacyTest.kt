@@ -25,12 +25,17 @@ import org.junit.Test
 
 class LogPrivacyTest {
     @Test
-    fun fullDetail_onlyOnATestNetwork() {
+    fun fullDetail_onlyOnAKnownTestNetwork() {
         assertTrue(LogPrivacy.fullDetail(DashNetworks.TESTNET))
-        assertTrue(LogPrivacy.fullDetail("org.dash.devnet.sakura"))
+        assertTrue(LogPrivacy.fullDetail("org.dash.dev"))
+        assertTrue(LogPrivacy.fullDetail("org.dash.dev.sakura"))
         assertFalse(LogPrivacy.fullDetail(DashNetworks.MAINNET))
-        // An unknown network is treated as mainnet.
+        // Anything unknown is treated as mainnet.
         assertFalse(LogPrivacy.fullDetail(null))
+        assertFalse(LogPrivacy.fullDetail(""))
+        assertFalse(LogPrivacy.fullDetail("unknown"))
+        assertFalse(LogPrivacy.fullDetail("org.bitcoin.production"))
+        assertFalse(LogPrivacy.fullDetail("org.dash.development"))
     }
 
     @Test
