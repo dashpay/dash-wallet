@@ -3,6 +3,11 @@
 Status: plan, 2026-10-28. Branch: `docs/dashconnect-sdk-migration` (first based on `feat/kotlin-sdk-phase-1`; now on
 [#1716](https://github.com/dashpay/dash-wallet/pull/1716)'s branch, which is on `feat/kotlin-sdk-phase-2`).
 
+Updated 2026-12-08: Android follows iOS ADR-0080 ([decision 5](#decisions-2026-11-17)). After the cutover DashConnect
+answers only `dashpay://connect`; `dash-key:` and `dash-st:` are refused on every network, and token purchase is
+dropped. With it go PR-1, the `dash-st:` parser checks, the purchase-signing key setup and DashConnect's only call into
+`addMissingKeys`. Items dropped for this are marked "dropped 2026-12-08 (ADR-0080)" below.
+
 Refreshed for 5.2.0-int04 on 2026-12-08. The base now pins `dashSdkVersion = '5.2.0-int04-20261207.013613-1'`:
 v5.2-dev at `075a0647cd` plus carries (recipe `HashEngineering/dash-wallet-qa` `recipes/platform/5.2.0-int04.yaml`).
 The Kotlin claims below were checked against the int04 sources jar, and the Rust claims against a `dashpay/platform`
@@ -11,8 +16,8 @@ checkout at `075a0647cd`. What changed for DashConnect since int36:
 - `DocumentTransactions.delete` lost its `signingKeyId` parameter: Rust now picks the key for document delete and
   delete-by-values (#6228). So PR-6's binding needs no key parameter, and the wallet no longer chooses the delete key.
 - `ParsedBatchedTransition.Token.amount` is a `DirectPurchase`'s total agreed price, and `tokenCount` its count. int36
-  had this too (the parser sources are identical); the plan had missed it. PR-1's typed-price condition is met on
-  paper; the phase 0 run on the vectors still decides PR-1.
+  had this too (the parser sources are identical); the plan had missed it. Moot since PR-1 was dropped 2026-12-08
+  (ADR-0080).
 - #5683 (refetch the identity before an identity update) and #5823 are in int04. Kotlin binds #5823's unproven
   `getRecentStateTransitionStatus`, and a proved `getStateTransitionStatusByHash`, through the new `PlatformBlocks`;
   it does not bind `state_transition_outcome`.
@@ -24,15 +29,15 @@ checkout at `075a0647cd`. What changed for DashConnect since int36:
 - The iOS section was rechecked on 2026-12-08 against iOS `develop` @ `2540c0d8e` (see
   [How dashwallet-ios does it](#how-dashwallet-ios-does-it-rechecked-2026-12-08)). iOS no longer answers `dash-key:` or
   `dash-st:` and has no token purchase (ADR-0080, Proposed), judges request age by the device clock (ADR-0079,
-  Proposed), and no longer picks the delete key. Android's plan for `dash-key:`/`dash-st:` is unchanged until the
-  [open question](#open-questions) is answered. New, proposed: **PR-8**, a protocol-version read that reports failure.
+  Proposed), and no longer picks the delete key. Android follows ADR-0080 (decision 5). New, proposed: **PR-8**, a
+  protocol-version read that reports failure.
 
 Updated 2026-11-12 for SDK 5.1.0-int36. `feat/kotlin-sdk-phase-1`, and so this branch, pins
 `dashSdkVersion = '5.1.0-int36-20261106.165805-1'`. The `dash-st:` decoder (PR-1,
 `StateTransitionParser` from v5.1-dev `97f51a2bb`, Rust #4273/#4584) is in the int36 AAR, so the int32 backport is
 no longer needed. PR-1 is available but unverified: nobody has run it on a real `dash-st:` link or on the test
 vectors, and it closes only once phase 0 shows it exposes the agreed price as a typed field and parses the vectors
-correctly. PR-2 and PR-3 still block. Key registration through
+correctly (PR-1 dropped 2026-12-08, ADR-0080). PR-2 and PR-3 still block. Key registration through
 `BlockchainIdentity.addMissingKeys` and the identity-key backfill are now covered too.
 
 Updated 2026-11-17 for recent `dashpay/platform` PRs (see
@@ -66,7 +71,7 @@ The maintainer answered the plan's three open questions, and settled how DashCon
 
 1. **Bindings.** HashEngineering writes the Kotlin/JNI bindings: PR-2 (#5421), PR-3 (#5715), PR-6 (#5419) and
    PR-7 (a public signer handle for a wallet `NativeSignerBridge`; added 2026-12-08, see [Signing](#signing)).
-   PR-1, PR-4 and PR-5 stay as they are; they depend on the phase 0 checks.
+   PR-4 and PR-5 stay as they are; they depend on the phase 0 checks. (PR-1 was dropped with decision 5.)
 2. **Contract-group consent: the iOS model.** The wallet reads the group's owner and `adminIds` only (#5421). A
    group with admins, or whose admins can't be read, is treated as administered, and the approve sheet warns that
    others can add contracts the key will act in, as iOS does. There is no member query. Android's consent code and
@@ -84,6 +89,31 @@ The maintainer answered the plan's three open questions, and settled how DashCon
    `dash_connect_unavailable_message` (`wallet/res/values/strings_app_connect.xml:4`) gives the wrong reason, and
    `invalid_link` (`wallet/res/values/strings-dashpay.xml:430`) says the link is invalid. So the toast needs one new
    string in every locale, with its wording taken from the designer's Figma copy, not written by us.
+5. **Only `dashpay://connect`: Android follows iOS ADR-0080** (decided 2026-12-08). iOS #1554 (`118ad8d3d`,
+   2026-12-07; ADR-0080, DIP dashpay/dips#181) refuses `dash-key:` and `dash-st:` on every network and removed token
+   purchase. ADR-0080 is still "Proposed" on iOS; Android's decision stands either way. After the cutover the SDK
+   DashConnect answers only `dashpay://connect`. Every `dash-key:` and `dash-st:` code is refused by its scheme alone,
+   before its version, network or body is read, and there is no token purchase.
+
+   What iOS shows: both schemes stay registered (`DashWallet/Info.plist:90-91`), "so a link of an older app gets the
+   message" (ADR-0080). The Home scanner and an opened link both hand the code to the Connections screen
+   (`DWQRScanModel.m:198`, `DWURLParser.m:41`, `DashConnectDeepLink.swift:66`), which answers both the same way
+   (`ConnectionsViewModel.swift:866-869`, `refuseLegacyCode` :986): one error, `AppConnect.legacyCodeRefusal`
+   (`AppConnectLogin.swift:55-57`), saying the app uses an older kind of code and asking for a DashPay connect link
+   or code. Scan and link do not differ. Only scanners that read no DashConnect code (Send, the lock screen) answer
+   "Not a Dash QR code" (`DWQRScanModel.m:333`).
+
+   Android does the same: the scan paths that route DashConnect today and `MainActivity.handleIntent` send
+   `dash-key:`/`dash-st:` to the Connections screen, which shows one refusal for a scan and a link alike. The
+   unrecognised-QR error (`input_parser_cannot_classify`, `common/src/main/res/values/strings.xml:160`) does not
+   match iOS: it does not say why or what to ask the app for. `DashConnectUri.LEGACY_KEY_REQUEST_ERROR`
+   (`DashConnectUri.kt:111`) is a hard-coded English constant for v1 `dash-key:` that says to generate a new QR code,
+   which is wrong advice here. So the refusal needs one new string in every locale, worded from Figma copy.
+
+   With decision 4: before the cutover nothing changes. Every DashConnect link (`dash-key:`, `dash-st:`,
+   `dashpay://connect`) gets the "not supported yet" toast, and every DashConnect scan gets the unrecognised-QR error.
+   After the cutover `dashpay://connect` is answered and `dash-key:`/`dash-st:` get the refusal. The toast and the
+   refusal are two different strings (not yet, and never).
 
 ## Relation to #1540
 
@@ -93,22 +123,27 @@ the DashConnect part of it:
 
 | #1540 step | DashConnect (this plan) |
 |---|---|
-| 1. Resolve hard SDK gaps | This doc is the DashConnect half of step 1. What still blocks is the four bindings (PR-2, PR-3, PR-6, PR-7), the SDK bump and the phase 0 testnet checks; token purchase also depends on PR-1. Encrypted txMetadata is out of scope here. |
+| 1. Resolve hard SDK gaps | This doc is the DashConnect half of step 1. What still blocks is the four bindings (PR-2, PR-3, PR-6, PR-7), the SDK bump and the phase 0 testnet checks. Encrypted txMetadata is out of scope here. |
 | 2. Remove hidden `Platform` dependencies | Step 2 is [#1716](https://github.com/dashpay/dash-wallet/pull/1716) ("remove the hidden dependencies on the legacy Platform client"), which this doc sits on. It adds a wallet-owned contract-ID registry, `service/platform/SystemContractIds.kt`, for `dpns`, `dashpay`, `wallet-utils` and `identity-verify`. For an app name it does not know, it returns null and the caller asks the legacy client. DashConnect's app, `app-connect-system` (`AppConnectSession.kt:64`), is not in the registry: `register()` (:504) adds it to the legacy client's `apps` at runtime, so DashConnect still uses the legacy client, as the [call map](#call-map) shows. #1716 changes no DashConnect code; it only updates two DashConnect tests for its new constructor arguments and moves one balance stub to `sdkIdentityQueries.creditBalance`. DashConnect adds nothing to step 2; its `Platform` uses go in the DashConnect change itself. #1716 also builds the legacy client on first use, so on a wallet that has not used it yet, opening DashConnect can be what builds it and loads `libsdklib`. That is expected until DashConnect moves. It is untested on a device. |
 | 3. Port reads, removing each fallback after a parity check | DashConnect does not follow the read-then-write order. It has no legacy path before the cutover ([Decisions](#decisions-2026-11-17)), so its reads and writes move in one change. There is no parity period and no fallback to remove. |
-| 4. Port writes and recovery; a write with an uncertain outcome is never retried as a new write | Same single change. The no-retry rule is met by the iOS-style outcome handling in [Phase 4](#phase-4-move-reads-then-writes): record an intent, no retry, read again on a non-consensus failure, and report a failed purchase as "outcome unknown". |
+| 4. Port writes and recovery; a write with an uncertain outcome is never retried as a new write | Same single change. The no-retry rule is met by the iOS-style outcome handling in [Phase 4](#phase-4-move-reads-then-writes): record an intent, no retry, read again on a non-consensus failure. |
 | 5. Remove the legacy client and `libsdklib.so`, then verify | [Phase 5](#phase-5-remove-the-legacy-path) takes DashConnect off #1540's list but does not finish step 5. `libsdklib.so` stays while DashPay (`PlatformRepo`, `PlatformSyncService`) and `addMissingKeys` still use it. |
 
 [kotlin-platform#43](https://github.com/dashpay/kotlin-platform/issues/43) (the `addMissingKeys` duplicate-key race)
-goes away only when DashPay's key registration moves to `IdentityUpdates` under #1540 step 4. DashConnect leaving
-`addMissingKeys` does not fix it for DashPay. That port must still issue the identity's existing wallet-controlled
-keys before it decides what is missing, or the same multi-device race comes back on the new SDK (see
-[Key registration](#key-registration)).
+goes away only when DashPay's key registration moves to `IdentityUpdates` under #1540 step 4. DashConnect reached
+`addMissingKeys` only to register the purchase-signing CRITICAL key (`ensureCriticalAuthenticationKey`). With token
+purchase dropped (decision 5), DashConnect does not call `addMissingKeys` at all and registers no wallet keys, so #43
+is a DashPay-only issue and not a DashConnect blocker. DashPay's port must still issue the identity's existing
+wallet-controlled keys before it decides what is missing, or the same multi-device race comes back on the new SDK
+(see [Key registration](#key-registration)).
 
 What users see: DashConnect is on today in prod, testnet and devnet (`Constants.SUPPORTS_CONNECT = true` on master
 and in v11.9.2, `wallet/src/de/schildbach/wallet/Constants.java`). Because it is hidden before the cutover
 ([Decisions](#decisions-2026-11-17), item 4), any release from this line that ships before the cutover removes
-DashConnect for existing users until the cutover ships.
+DashConnect for existing users until the cutover ships. Today's Android (master, v11.9.2) also answers `dash-key:`
+logins and `dash-st:` token purchases in prod (`AndroidManifest.xml` keeps both schemes). After the cutover those
+flows stop working by design (decision 5): an app must ask with `dashpay://connect`, and an app that still shows a
+`dash-key:` or `dash-st:` code gets the refusal.
 
 ## Scope
 
@@ -121,9 +156,10 @@ All Platform calls live in `wallet/src/de/schildbach/wallet/ui/more/connections/
 | `AppConnectKeyState.kt`, `AppConnectGroupConsent.kt`, `AppConnectPlan.kt`, `IdentityUpdateBatches.kt` | 429 | Types only: `IdentityPublicKey`, `Identifier`, `Purpose`, `SecurityLevel`, contract bounds |
 
 Outside that folder, DashConnect also reaches two wallet services that sign through the old
-SDK and dashj: `IdentityRepository.ensureCriticalAuthenticationKey` (key registration, see
+SDK and dashj: `IdentityRepository.ensureCriticalAuthenticationKey` (purchase-signing key
+registration, token purchase only, dropped 2026-12-08 (ADR-0080); see
 [Key registration](#key-registration)) and `PlatformRepo.requireIdentityChainKeys` (the
-identity-key backfill, see [Signing](#signing)).
+identity-key backfill, used by login, revoke and shared-profile revoke too; see [Signing](#signing)).
 
 The protocol code (`protocol/`, about 840 lines: QR parsing, ECDH and AES-GCM, DIP-13
 derivation) uses dashj and BouncyCastle, not an SDK. The UI, ViewModel and grant store
@@ -147,8 +183,8 @@ the sources and KDoc and has not been run.
 | `platform.documents.create(LOCATOR, identity.id, fields)` then `doc.revision = 1`: builds the response document locally (:548-549) | Folded into `DocumentTransactions.create`: the wallet passes only `propertiesJson` | The old build (kotlin-platform `DocumentFactory.create`) generates entropy, derives `$id` from it and sets `$revision` = 1; it sets no timestamps. Rust builds the document from the JSON (`document.rs:249`) with a placeholder id, and the SDK generates the entropy and the real id at broadcast (`None` entropy, :241, :284). rs-dpp sets the revision and any required timestamps such as `$createdAt` (`versioned_methods.rs:67`, :136). The three response fields are byte arrays and must go in as hex strings, not the `ByteArray` map used today; Rust's `document_properties_from_json` (`document.rs:1107`, new since int36) sanitizes the JSON against the schema and turns hex (or base64) byte arrays into native bytes. Phase 0 check: the response is accepted and reads back with the same bytes. |
 | `platform.rustSdk` and `CoreBlockHeight(platform.coreBlockHeight)`, with `BlockHeight(10000)`, passed to the put (:553-554) | `walletHandle` replaces the SDK handle; no core height | The wallet handle owns the Rust SDK (`self.sdk`, `document.rs:211`). `create` takes no block height or core height: Rust passes 0 for both to the document build, commented "set by Platform" (:252-253), so the wallet no longer needs `platform.coreBlockHeight` here. |
 | `dashsdk.deleteDocumentSdk`: response cleanup (:572), which passes the whole document (`doc.toNative()`) | `DocumentTransactions.delete(walletHandle, ownerId, contractId, documentType, documentId, signerHandle)` (`DocumentTransactions.kt:194`): delete by ID only. int36's `signingKeyId` parameter is gone: Rust picks the key (#6228). int04 adds `eraseAndObserve` (:218), also by ID | **PR-6**. `loginKeyResponse` is index-only; iOS deletes it by its values (#5419, `platform_wallet_document_delete_by_values`), which has no Kotlin binding in int04. At `075a0647cd` that FFI no longer takes a `signing_key_id` (#6228): Rust picks the key as for delete by ID. |
-| `dashsdk.submitTokenPurchaseSdk` (:186) | `tokens.Tokens.purchase(identityId, tokenContractId, tokenPosition, amount, expectedTotalCost, signingKeyId, signerHandle)` (`Tokens.kt:259`, unchanged from int36) | None. The wallet rebuilds the purchase from decoded fields, as v2 requires. iOS has dropped token purchase; see [Open questions](#open-questions). |
-| `IdentityRepository.ensureCriticalAuthenticationKey` (:206), which ends in `BlockchainIdentity.addMissingKeys` | `IdentityUpdates.addKey` / `update`, after the wallet's own missing-key check | See [Key registration](#key-registration). |
+| `dashsdk.submitTokenPurchaseSdk` (:186) | — | Dropped 2026-12-08 (ADR-0080): no token purchase. Removed in phase 5. |
+| `IdentityRepository.ensureCriticalAuthenticationKey` (:206), which ends in `BlockchainIdentity.addMissingKeys` | — | Dropped 2026-12-08 (ADR-0080): purchase only. Removed in phase 5; see [Key registration](#key-registration). |
 
 ### Reads
 
@@ -164,32 +200,13 @@ the sources and KDoc and has not been run.
 | `client.getContractGroup` (:266) | The owner and `adminIds` read in the next row | **PR-2**. With the iOS consent model ([Decisions](#decisions-2026-11-17)) the wallet no longer reads the group's members; consent uses the owner and `adminIds` from #5421. |
 | `client.getContractGroupOwner` (:709) | — | **PR-2** (binding only). #5421's proved `dash_sdk_contract_group_get_info` returns `{ownerId, adminIds, name?, description?}` in rs-sdk-ffi and Swift; it has no Kotlin/JNI binding in int04. int04's `queries.Groups.info` (`PlatformQueries.kt:540`) is a token group's info at a position (required power and members), not this; `ContractBounds.ContractGroup` (`IdentityUpdates.kt:159`) is a key's bounds. |
 | `client.getPlatformTime` (13 calls) | — | **PR-3** (binding only). int04's `SystemQueries` has `epochsInfo` and `refreshProtocolVersion` but no block time, and no keys read returns `blockTimeMs`. #5715's `platform_wallet_fetch_identity_public_keys` returns `blockTimeMs`, which is what iOS uses; it has no Kotlin binding. int04's new `queries.PlatformBlocks` (`sdk.blocks`, protocol version 15 and up, so not mainnet at 14 yet) has proved block times, but neither read is a current Platform time: `getBlocks(startHeight, count)` gives `PlatformBlock.timeMs` (`PlatformBlocks.kt:136`) only for a height the caller already knows, and `TransitionStatusByHash.blockTimeMs` (:216) only for the block of a given transition. Options to check, not a replacement for PR-3. |
-| `dashsdk.prepareTokenPurchaseSdk` (:121, :152) | `identity.StateTransitionParser.parse(ByteArray): ParsedStateTransition` | Available, unverified (PR-1). The sources are identical in int36 and int04. `Token.amount` is a `DirectPurchase`'s total agreed price (KDoc, `StateTransitionParser.kt:80-91`). See below. iOS has dropped `dash-st:`; see [Open questions](#open-questions). |
-
-`StateTransitionParser.parse` returns a `ParsedStateTransition` with `isSigned`, `complete`,
-`ownerId` and `kind`. The kinds are `Batch`, `CreditTransfer`, `DataContractCreate`,
-`DataContractUpdate`, `IdentityUpdate` and `Other`. `Batch.getTransitions()` returns
-`ParsedBatchedTransition.Document` / `.Token`, and `Token` exposes `tokenId`,
-`tokenContractPosition`, `action`, `amount`, `tokenCount`, `recipientId`, `dataContractId`,
-`complete` and `details`. For a `DirectPurchase`, `amount` is the total agreed price and
-`tokenCount` the token count (KDoc, `StateTransitionParser.kt:80-91`). The file is identical
-in int36 and int04, so int36 had this too; the plan missed it. All of this comes from the
-sources and KDoc; the parser has not been run on a real `dash-st:` link or on the vectors in
-`wallet/test/app-connect-vectors.json`.
-
-It is a parser only. The wallet still enforces the rules `prepare_token_purchase_sdk`
-enforces today: unsigned, a single direct purchase, no trailing bytes (`complete`), and a
-token ID that matches the request. That is wallet work in phase 4. The agreed total price,
-which `prepareTokenPurchaseSdk` returns today, is the typed `Token.amount`, as documented.
-PR-1 closes when phase 0 shows that `amount` carries that price on the test vectors and on a
-real link, and that the parser parses the vectors correctly. If it does not, PR-1 becomes a
-small Platform PR.
+| `dashsdk.prepareTokenPurchaseSdk` (:121, :152) | — | Dropped 2026-12-08 (ADR-0080): no `dash-st:` decoding, so `StateTransitionParser` and PR-1 are not needed. Removed in phase 5. |
 
 ### Signing
 
 Today every write passes a kotlin-platform `Signer`. Login (:392), revoke (:618) and
-shared-profile revoke (:687) wrap dashj's `WalletSignerCallback`; the token purchase (:162)
-signs directly with the key it finds on dashj's identity chain. Between them they sign with
+shared-profile revoke (:687) wrap dashj's `WalletSignerCallback`; the token purchase (:162,
+dropped 2026-12-08 (ADR-0080)) signs directly with the key it finds on dashj's identity chain. Between them they sign with
 the identity keys on dashj's BLOCKCHAIN_IDENTITY chain and with the per-app keys DashConnect
 derives (DIP-13 sub-features 6 and 7). Since #5649 (in int36 and int04) the SDK can derive those app
 keys too: `PlatformWalletManager.deriveConnectKey` (`ConnectSubFeature`, over
@@ -197,13 +214,13 @@ keys too: `PlatformWalletManager.deriveConnectKey` (`ConnectSubFeature`, over
 pre-rotation path (`wallet/PlatformWalletManager.kt:857-986` in int04, unchanged from int36's :651-780).
 
 Because those signers only find keys issued on dashj's identity chain, approve (:313),
-revoke (:604), purchase (:150) and `revokeSharedProfileKeys` (:683) run the identity-key
+revoke (:604), purchase (:150, dropped) and `revokeSharedProfileKeys` (:683) run the identity-key
 backfill before signing, through `AppConnectSession.readSigningIdentity` (:90). It calls
-`PlatformRepo.requireIdentityChainKeys` (`PlatformRepo.kt:603`, which runs
-`issueIdentityChainKeys`, :606, serialized by `identityChainBackfillLock`, :133).
-`setupPurchaseSigningKey` (:193) reads the identity through `readIdentity` instead; its
-backfill runs inside `addMissingKeys` only when keys look missing (see
-[Key registration](#key-registration)). The backfill came from dash-wallet #1693, now merged into `feat/kotlin-sdk-phase-1`. An identity
+`PlatformRepo.requireIdentityChainKeys` (`PlatformRepo.kt:605`, which runs
+`issueIdentityChainKeys`, serialized by `identityChainBackfillLock`, :135). So the backfill is
+shared with `dashpay://connect`, not purchase-only. `setupPurchaseSigningKey` (:193, dropped)
+reads the identity through `readIdentity` instead; its backfill runs inside `addMissingKeys`
+only when keys look missing (see [Key registration](#key-registration)). The backfill came from dash-wallet #1693, now merged into `feat/kotlin-sdk-phase-1`. An identity
 the Kotlin SDK created reaches dashj without its keys issued on that chain.
 
 The new SDK takes a `signerHandle`. `ffi.NativeSignerBridge` is public and abstract
@@ -232,25 +249,30 @@ once nothing else signs identity keys through dashj: DashPay still reaches it th
 
 ### Key registration
 
-`IdentityRepository.addMissingKeys` (`IdentityRepository.kt:666`) registers the missing
+`IdentityRepository.addMissingKeys` (`IdentityRepository.kt:700`) registers the missing
 DashPay keys (transfer, encryption) and, for a purchase, the CRITICAL authentication key.
-It reaches the old SDK's `BlockchainIdentity.addMissingKeys` (:715), an old-SDK identity
+It reaches the old SDK's `BlockchainIdentity.addMissingKeys` (:749), an old-SDK identity
 update signed through `WalletSignerCallback`. Two paths reach it:
 
-- DashPay's `upgradeIdentity` (:642).
+- DashPay's `upgradeIdentity` (:676).
 - DashConnect purchase setup: `AppConnectSession.setupPurchaseSigningKey` (:193) calls
-  `ensureCriticalAuthenticationKey` (:197, `IdentityRepository.kt:655`).
+  `ensureCriticalAuthenticationKey` (:206, `IdentityRepository.kt:689`). Dropped 2026-12-08
+  (ADR-0080). It is DashConnect's only path into `addMissingKeys`, and the only caller of
+  `includeCriticalAuthenticationKey = true`. `dashpay://connect` adds app keys through the
+  identity update in the call map, not through `addMissingKeys`, so after the move
+  DashConnect registers no wallet keys.
 
-On the SDK path this becomes `IdentityUpdates.addKey` (or `update` for several keys at
-once). The wallet decides which keys are missing itself, against the identity it has just
-refetched, and builds the `IdentityPubkey`s from its own derivation.
+What follows is for DashPay's port under #1540, no longer for DashConnect. On the SDK path
+this becomes `IdentityUpdates.addKey` (or `update` for several keys at once). The wallet
+decides which keys are missing itself, against the identity it has just refetched, and
+builds the `IdentityPubkey`s from its own derivation.
 
 That also removes the race in
 [kotlin-platform#43](https://github.com/dashpay/kotlin-platform/issues/43): the old SDK
 refetches the identity and decides from keys not yet issued on the dashj chain, so it can
 register a duplicate paid key. Today's guard is the strict backfill before the check:
 `addMissingKeys` calls `requireIdentityChainKeys` only when keys look missing
-(`IdentityRepository.kt:680`), then checks again. The SDK path does not need it.
+(`IdentityRepository.kt:714`), then checks again. The SDK path does not need it.
 
 Upstream, #5683 (merged 2026-11-18 into v5.2-dev, in int04) makes the SDK refetch the
 identity before it builds an identity update (`update.rs:145`). It is the same multi-device
@@ -283,7 +305,7 @@ bound).
 | Protocol version gate | A proved current-epoch read, `sdk.getCurrentEpoch()` (`dash_sdk_system_get_current_epoch`, platform #4453; PDS:1095-1103), which throws when it fails. iOS does not use the SDK's refreshed version, because a failed proved refresh keeps the old value without an error (`rs-sdk/src/sdk.rs:885-913` at `075a0647cd`). | No current-epoch binding; `SystemQueries.epochsInfo` with no start reads from epoch 0. The wallet's `DashSdkService.currentProtocolVersion` already probes before it refreshes; see the call map and **PR-8** (proposed). |
 | App keys | SDK `deriveConnectKey` (sub-features 6 and 7) and `deriveLegacyAppEncryptionKey`. The rotation search is app code (V2L:498-536): rotation 0, 1, 2… until a key is not on the identity, capped at that purpose's key count, then the legacy path on testnet/devnet only. | Same SDK calls (#5649). The rotation search is wallet work. |
 | Contract bounds | Not in the proved keys read. Read from iOS's persisted key rows (PDS:3761-3782). | Not in the proved keys read either; read them from the SDK's persisted rows. |
-| Token purchase (`dash-st:`) | None. iOS #1554 (`118ad8d3d`, 2026-12-07; ADR-0080, status Proposed; DIP dashpay/dips#181) refuses both `dash-key:` and `dash-st:` on every network (`Protocol/DashConnectUri.swift:6`, :16-21) and removed both parsers and the token purchase. Only `dashpay://connect` is answered. | Matching APIs: `StateTransitionParser.parse`, `Tokens.purchase`. Whether Android follows iOS is an [open question](#open-questions). |
+| Token purchase (`dash-st:`) | None. iOS #1554 (`118ad8d3d`, 2026-12-07; ADR-0080, status Proposed; DIP dashpay/dips#181) refuses both `dash-key:` and `dash-st:` on every network (`Protocol/DashConnectUri.swift:6`, :16-25) and removed both parsers and the token purchase. Only `dashpay://connect` is answered; both codes get one refusal, `AppConnect.legacyCodeRefusal` (`AppConnectLogin.swift:55-57`), for a scan and a link alike. | Android follows (decision 5, 2026-12-08): nothing to port; the purchase code is removed in phase 5. |
 | Outcome handling | Does not use #5823. Records an intent before submit; writes have a 60 s timeout and never retry (`AppConnectWriteExecutor`). A consensus error means Refused; any other failure leads to reading again (the identity, or the response document by `appEphemeralPubKeyHash`). | `DashSdkError.consensusError` exists (`errors/DashSdkError.kt:68`), so the same design ports. int04 also has `PlatformBlocks.getStateTransitionStatusByHash` (proved only for `IN_BLOCK`, PV15+), an option for the read-again step; see [Phase 4](#phase-4-move-reads-then-writes). |
 
 Takeaways:
@@ -297,7 +319,8 @@ Takeaways:
   needs the SDK built with a proof-time tolerance; check that for the Android build.
 - iOS's contract-keys read supports PR-4 being unnecessary; the testnet check in phase 0 still decides it.
 - Android adopts iOS's consent model, so PR-2 needs no member query ([Decisions](#decisions-2026-11-17)).
-- The rotation search is app code on iOS and will be wallet code on Android. iOS no longer has token-purchase checks.
+- The rotation search is app code on iOS and will be wallet code on Android.
+- Neither app has token purchase or answers `dash-key:`/`dash-st:` (ADR-0080; Android's decision 5).
 - iOS judges request age by the device clock (ADR-0079, Proposed) and keeps block time for expiry. If Android does
   the same, PR-3's block time is needed for expiry and the stale bound only.
 - iOS-style outcome handling (no #5823, no retry, read again on a non-consensus failure) ports with what int04 has.
@@ -310,7 +333,7 @@ needs to land on the line the next int build is cut from.
 
 | PR | What | Owner | Where to start | Status upstream |
 |---|---|---|---|---|
-| **PR-1** | The `dash-st:` state-transition decoder for Kotlin. | — (depends on phase 0) | `identity.StateTransitionParser` (v5.1-dev `97f51a2bb`, Rust #4273/#4584; identical in int04). A `DirectPurchase`'s total agreed price is already typed: `ParsedBatchedTransition.Token.amount`, with the count in `tokenCount` (KDoc, `StateTransitionParser.kt:80-91`, in int36 too). | **Available in int36 and int04, unverified.** The typed price is documented; not yet run on a real `dash-st:` link or the test vectors. **Closes only when phase 0 shows `amount` carries the agreed total price and the parser parses `wallet/test/app-connect-vectors.json` correctly.** If not, this becomes a small Platform PR. The wallet's own checks are wallet work in phase 4 (see [Reads](#reads)). iOS has dropped `dash-st:` (ADR-0080); if Android follows, PR-1 goes away ([Open questions](#open-questions)). |
+| ~~PR-1~~ | The `dash-st:` decoder (typed price). | — | — | Dropped 2026-12-08 (ADR-0080): Android refuses `dash-st:` (decision 5). |
 | **PR-2** | Contract-group owner and admins for Kotlin: bind #5421. | HashEngineering | Bind #5421 (`rs-sdk-ffi/src/group/queries/contract_group_info.rs`, `dash_sdk_contract_group_get_info`, merged 2026-10-15, Swift-only today) in `rs-unified-sdk-jni` and `queries.*`. No new Rust. | Rust merged (#5421, in int04's base); no Kotlin binding in int04. No open PR for the binding (searched 2026-12-08). The binding alone, since Android adopts iOS's consent model (owner and admins plus a warning, no member list; see [Decisions](#decisions-2026-11-17)). |
 | **PR-3** | Platform block time: bind #5715 in Kotlin/JNI. | HashEngineering | #5715's `platform_wallet_fetch_identity_public_keys` returns `blockTimeMs` from the proof metadata; iOS uses it as `snapshot.platformTime` (PDS:1241). No new Rust. Under iOS's ADR-0079 (Proposed) the block time judges key and connection expiry and the stale bound, not whether a request is from the future. It also gives a typed keys read with limits and `expired_at_proof_time`. Freshness needs the SDK built with a proof-time tolerance (Swift KDoc). | Rust merged (#5715, in int36's and int04's bases); no Kotlin binding in int04. No open PR for the binding (searched 2026-12-08). int04's `PlatformBlocks` gives block times but no current Platform time (see [Reads](#reads)). |
 | **PR-4** (only if needed) | The current proved contract-key ID for an identity, contract and purpose. | — (depends on phase 0) | kotlin-platform `app_connect.rs` `fetch_current_contract_key_id_with_sdk`. | Probably not needed: #5491 (in int36 and int04) makes `fetchContractKeys` return the proved keys, and iOS reads the current key through the same FFI (`sdk.identityGetContractKeys`, PDS:2324-2334, up to 3 tries, PDS:2263-2265). Still decided by the phase 0 testnet check. |
@@ -323,8 +346,7 @@ The remaining Platform work is now mostly Kotlin/JNI bindings of Rust that alrea
 #5421 (PR-2), #5715 (PR-3) and #5419 (PR-6), all three written by HashEngineering. All three
 block the migration, and none is bound in int04. HashEngineering also writes PR-7, the public
 signer handle the delegating signer needs; it blocks phase 3. PR-1
-is conditional on the phase 0 price and vector check, and on whether Android keeps `dash-st:`.
-PR-4 and PR-5 are probably not needed and depend on what the other checks in phase 0 find.
+was dropped with `dash-st:` (decision 5). PR-4 and PR-5 are probably not needed and depend on what the other checks in phase 0 find.
 PR-8 is proposed and probably not needed.
 
 ### Swift PRs that need Kotlin counterparts
@@ -375,12 +397,12 @@ merge commit against `075a0647cd` (int04's base) and `9766bab24a` (int36's).
 - Once PR-7 lands, check that a delegating signer can add the app keys for one identity update, the way iOS's `withAdditionalSigningKeys` does (phase 3). PR-7 is needed because `SignerNative.createSigner` is `internal` in int04.
 - Check that after the cutover `KeystoreSigner` holds the identity keys of an identity dashj created before it, since `ConnectSigner` has no dashj fallback (phase 3).
 - Check whether Android's SDK build has the proof-time tolerance that #5715's freshness check needs (see PR-3).
-- Run `StateTransitionParser` on a real `dash-st:` link and on the vectors in `wallet/test/app-connect-vectors.json`, and check that `Token.amount` carries the agreed total price, as its KDoc says (`StateTransitionParser.kt:80-91`), and `tokenCount` the count (decides PR-1). PR-1 closes only if the vectors parse correctly and the price is right; if not, PR-1 becomes a small Platform PR.
+- ~~Run `StateTransitionParser` on a `dash-st:` link and the vectors (decided PR-1).~~ Dropped 2026-12-08 (ADR-0080). (`wallet/test/app-connect-vectors.json` has no `dash-st:` vector anyway; its request and response vectors are shared with `dashpay://connect` and stay.)
 - The SDK does derive app keys (#5649, `PlatformWalletManager.deriveConnectKey`). Check instead that it derives the same keys the wallet derives today for sub-features 6 and 7, at the same rotation level, and that keys registered on the legacy (pre-rotation) path are still found through `deriveLegacyAppEncryptionKey`. If both hold, phase 3 can take app keys from the SDK.
 
 ### Phase 1: Platform PRs and SDK bump
 
-Open PR-2, PR-3, PR-6 and PR-7 (HashEngineering's bindings; and PR-1, PR-4 and PR-5 if phase 0 calls for them, PR-8 if its open question does) in `dashpay/platform` and
+Open PR-2, PR-3, PR-6 and PR-7 (HashEngineering's bindings; and PR-4 and PR-5 if phase 0 calls for them, PR-8 if its open question does) in `dashpay/platform` and
 publish a new `dash-sdk-android` build from the 5.2 line (int04 is cut from v5.2-dev), then bump `dashSdkVersion` and
 `gradle/verification-metadata.xml`.
 
@@ -388,7 +410,7 @@ publish a new `dash-sdk-android` build from the 5.2 line (int04 is cut from v5.2
 
 DashConnect does not run before the cutover ([Decisions](#decisions-2026-11-17)), so there is
 no two-implementation seam and no `LegacyConnectPlatform`. `AppConnectSession` calls the SDK
-through a `ConnectPlatform` covering the roughly 15 operations in the call map, with one
+through a `ConnectPlatform` covering the roughly dozen operations left in the call map, with one
 implementation, `SdkConnectPlatform`, or calls the SDK directly. If `ConnectPlatform` stays an
 interface, its only reason is testing: unit tests run `AppConnectSession` against a fake.
 
@@ -403,13 +425,15 @@ The gate hides every entry point, not just the screen:
 - The Connections row in Tools (`ToolsScreen.kt:332`). It already shows only when
   `ConnectAvailability.availability` is true (`ToolsViewModel.kt:189`), so the gate goes into
   that value.
-- Scanned DashConnect QR codes (`dash-key:`, `dash-st:`, `dashpay://connect`). Three scan paths
-  send them to the Connections screen: home (`WalletFragment.kt:324`), the address input
-  (`DashAddressInputFragment.kt:45`) and Payments' Pay (`PaymentsPayFragment.kt:163`). Each
-  checks `Constants.SUPPORTS_CONNECT` today; each should check the gate instead.
+- Scanned DashConnect QR codes (`dash-key:`, `dash-st:`, `dashpay://connect`), all found by
+  `DashConnectUri.isConnectUri` (`DashConnectUri.kt:213`). Four scan paths send them to the
+  Connections screen: home (`WalletFragment.kt:337` in Advanced mode, :361 otherwise), the
+  address input (`DashAddressInputFragment.kt:45`), Payments' Pay (`PaymentsPayFragment.kt:164`)
+  and Advanced Send (`AdvancedSendFragment.kt:146-150`). Each checks `Constants.SUPPORTS_CONNECT`
+  today; each should check the gate instead.
 - Links opened from a browser or another app. The manifest routes `dash-key:`, `dash-st:` and
   `dashpay://connect` to `MainActivity` (`AndroidManifest.xml:131-152`), and `handleIntent`
-  sends them to the Connections screen (`MainActivity.kt:546-557`). The intent filters stay,
+  sends them to the Connections screen (`MainActivity.kt:548-557`). The intent filters stay,
   since the manifest can't follow a runtime gate, so `handleIntent` checks it.
 
 Before the cutover a scanned or opened DashConnect URI is treated as unsupported, not routed
@@ -417,6 +441,16 @@ to a screen that says DashConnect is off. A scanned QR falls through to the norm
 unrecognised-QR error, as it already does where the build has DashConnect off. An opened link
 opens the wallet as usual and shows a short toast that the link isn't supported yet (the one
 new string, see [Decisions](#decisions-2026-11-17)); it is not routed anywhere.
+
+After the cutover (decision 5) only `dashpay://connect` is answered. The `dash-key:`/`dash-st:`
+intent filter stays, only so an opened link gets the refusal: iOS keeps both schemes registered
+for the same reason (`Info.plist:90-91`, ADR-0080). Without the filter an older app's link would
+open nothing, or another app, and the user would not learn why. `isConnectUri` keeps
+recognising both schemes so the four scan paths and `handleIntent` still route them to the
+Connections screen, which refuses them before any parse, username or busy check, with one
+message for a scan and a link (decision 5). The check is on the scheme alone; iOS compares it
+case-insensitively (`isLegacyUri`, `DashConnectUri.swift:16-25`), while today's `isKeyUri`/`isStUri` are
+case-sensitive (`DashConnectUri.kt:200-202`).
 
 ### Phase 3: signer
 
@@ -445,10 +479,10 @@ key is not on the identity, capped at that purpose's key count, then try the leg
 
 ### Phase 4: move reads, then writes
 
-1. Reads: identity, contracts, protocol version, documents, DPNS name, key budget, contract key ID, and the `dash-st:` decoder (`StateTransitionParser` plus the wallet's checks).
+1. Reads: identity, contracts, protocol version, documents, DPNS name, key budget, contract key ID. (The `dash-st:` decoder: dropped 2026-12-08, ADR-0080.)
 2. PR-2 and PR-3 reads: contract-group owner and `adminIds` (#5421), Platform time (the `blockTimeMs` of the keys read, as iOS does). Contract bounds come from the SDK's persisted key rows, not the proved keys read.
 3. Contract-group consent (wallet work from the consent decision): `AppConnectGroupConsent`, the `VerifiedContractGroup` usage in `AppConnectSession` and `AppConnectPlan` (including `requireGroupScopes` and the approve sheet's `consentText`), and the stored group scopes move from listing members to the owner and admins plus a warning. A group with admins, or whose admins can't be read, is treated as administered, and the sheet warns that others can add contracts the key will act in, as iOS does. The sheet change needs a design or copy decision against the Figma first (iOS's wording is `DashConnectPermissionText.swift:88` and :123); see [Open questions](#open-questions).
-4. Writes, smallest blast radius first: delete the response document (needs PR-6: by values; Rust picks the key, #6228, on iOS and Kotlin alike), create it, identity update (login, then revoke), key registration (`addKey` with the wallet's own missing-key check), token purchase.
+4. Writes, smallest blast radius first: delete the response document (needs PR-6: by values; Rust picks the key, #6228, on iOS and Kotlin alike), create it, identity update (login, then revoke). (Key registration and token purchase: dropped 2026-12-08, ADR-0080.)
 
 The steps are an order of work, not separate releases. There is no legacy path to keep, so
 DashConnect ships on the SDK only once every call has moved, and the kotlin-platform calls
@@ -457,8 +491,7 @@ are removed in the same change (phase 5). Map the new SDK's errors (`DashSdkErro
 record an intent before submit, a 60 s timeout per write and no retry
 (`AppConnectWriteExecutor`); a consensus error (`DashSdkError.consensusError` in Kotlin)
 means Refused, any other failure means read again (the identity, or the response document
-by `appEphemeralPubKeyHash`), and a failed purchase is reported "outcome unknown" with no
-retry. #5823's proven `state_transition_outcome` (or the unproven
+by `appEphemeralPubKeyHash`). #5823's proven `state_transition_outcome` (or the unproven
 `getRecentStateTransitionStatus`) is not needed for that; iOS does not use it. #5823 is in
 int04's base, but Kotlin binds only `getRecentStateTransitionStatus` (unproved), through
 `queries.PlatformBlocks`; `state_transition_outcome` has no Kotlin binding. int04's
@@ -480,37 +513,75 @@ DashConnect then no longer needs the identity-key backfill (`requireIdentityChai
 backfill may still be needed for DashPay, which reaches it through `addMissingKeys`
 (`upgradeIdentity`), until that path moves to the SDK too.
 
+The same change removes everything that exists only for `dash-key:`, `dash-st:` and token
+purchase (decision 5):
+
+- Parsers: `DashConnectUri.parseKeyRequest` (`DashConnectUri.kt:120`), `parseStRequest` (:259),
+  `DashStRequest` (:44), the `dash-key:` branch of `parseRequest` (:193) and
+  `LEGACY_KEY_REQUEST_ERROR` (:111). `isKeyUri`/`isStUri` become one scheme-only check used to
+  refuse (phase 2). `dashpay://connect` keeps `parseConnectRequest` (:154) and the request
+  types it fills (`DashKeyRequest`, `AppConnectRequest`).
+- Token purchase: `AppConnectSession.prepareTokenPurchase`, `submitTokenPurchase` and
+  `setupPurchaseSigningKey` (:116-212), and the CRITICAL/`ECDSA_HASH160` branch of `signingKey`
+  (:524; MASTER and HIGH stay for login, revoke and the response document);
+  `TokenPurchaseApproval.kt`, `TokenPurchaseSubmission.kt`, `ApproveTokenPurchaseDialog.kt`; the
+  purchase calls in `DashConnectRepository` (:139-146) and `PlatformDashConnectRepository`
+  (:129-142); the purchase state and actions in `ConnectionsViewModel` (:87-89, :318-322,
+  :380-435) and the dialog in `ConnectionsFragment` (:172); the purchase receipts in
+  `DashConnectConfig` (`dash_st_purchases`, :99, :150-180; decide whether to clear the stored
+  key or leave it).
+- Purchase-signing setup: `IdentityRepository.ensureCriticalAuthenticationKey` (:170, :689) and
+  the `includeCriticalAuthenticationKey` parameter of `addMissingKeys` (:700-727), which only it
+  sets. `addMissingKeys` itself stays for DashPay's `upgradeIdentity`.
+- Strings: `dash_st_*` in `wallet/res/values*/strings_app_connect.xml` (`dash_st_purchase_*`,
+  `dash_st_key_setup*`, including `dash_st_key_setup_warning`), in every locale.
+- Tests for the above: `TokenPurchaseTest`, `TokenPurchaseSubmissionTest`, `DashStUriTest`, the
+  purchase-migration tests in `IdentityRepositoryConnectKeyTest` (:205-245) and the `dash-key:`
+  parser cases.
+
+Not purchase-only, so it stays: the identity-key backfill (login and revoke use it until they
+move), CRITICAL-level app grants in a `dashpay://connect` login (`AppConnectSession.kt:330`,
+`AppConnectPlan.kt:155`, :216; strings `dash_connect_capability_act_tokens*`), with which the
+app buys tokens with its own key, and the request and response vectors.
+
+For kotlin-platform#43 this means DashConnect is no longer involved: it has no path into
+`addMissingKeys` once purchase setup is gone, so #43 and the backfill guard in
+`addMissingKeys` are DashPay's alone (see [Relation to #1540](#relation-to-1540)).
+
 The cutover gate from phase 2 is deleted when the cutover itself is removed or simplified,
-and the pre-cutover toast and its string go with it.
+and the pre-cutover toast and its string go with it. The refusal and the `dash-key:`/`dash-st:`
+intent filter stay.
 
 ## Testing
 
 - Unit: the existing DashConnect suites against a fake `ConnectPlatform`; a `ConnectSigner`
-  test that signs with an app key and passes identity keys to `KeystoreSigner`; decoder
-  vectors from `wallet/test/app-connect-vectors.json` through `StateTransitionParser` plus
-  the wallet's checks; a key-registration test that adds nothing when the refetched
-  identity already has the key; consent tests that a group with admins, and a group whose
-  admins can't be read, are both treated as administered and carry the warning; a gate test
-  that DashConnect is unavailable before the cutover.
+  test that signs with an app key and passes identity keys to `KeystoreSigner`; consent tests
+  that a group with admins, and a group whose admins can't be read, are both treated as
+  administered and carry the warning; a gate test that DashConnect is unavailable before the
+  cutover; refusal tests that every `dash-key:` and `dash-st:` code, on every network and in
+  any case, is refused before any parse, from a scan and from a link, with the one message.
+  (The `dash-st:` decoder and key-registration tests: dropped 2026-12-08, ADR-0080.)
 - Device (testnet, PV14): login, the Connections list, revoke, reconnect, Reset Wallet and
   same-seed restore. These passed on the legacy path on 2026-10-28 (Pixel 9 emulator,
   identity created by the Kotlin SDK) and must pass again on the new one, after the cutover.
   Before the cutover, check that the Connections row is hidden, that a scanned DashConnect QR
   gets the unrecognised-QR error, and that an opened DashConnect link lands on the home screen and shows the not-supported toast.
-- Token purchase has never run on a live network on either path. It needs a testnet token
-  with a direct-purchase price and a `dash-st:` link generator.
+  After the cutover, check that a scanned and an opened `dash-key:` and `dash-st:` code each
+  show the refusal and change nothing.
+- Token purchase on a live network: dropped 2026-12-08 (ADR-0080).
 
 ## Open questions
 
 The three questions of 2026-10-28 are answered (see [Decisions](#decisions-2026-11-17)). What
-is left (the last two added after the iOS recheck of 2026-12-08):
+is left (the PR-8 question added after the iOS recheck of 2026-12-08; whether Android follows ADR-0080 was
+answered the same day, decision 5):
 
 - The approve sheet under the iOS consent model: its layout and copy for the owner, the admins
   and the "others can add contracts the key will act in" warning need a decision against the
   Figma. iOS's wording is `DashConnectPermissionText.swift:88` and :123; do not port it without
   that decision.
-- iOS dropped `dash-key:` and `dash-st:` (ADR-0080, Proposed). Does Android follow? If so, PR-1, the `dash-st:`
-  parser and vector checks, token purchase and the `dash-key:`/`dash-st:` intent filters and gate text go away.
+- The `dash-key:`/`dash-st:` refusal (decision 5) needs its copy from Figma, as the pre-cutover toast does. iOS's
+  wording is `AppConnectLogin.swift:55-57`; do not port it without that copy.
 - Add PR-8, or accept the SDK's refresh behaviour? DashConnect's gate today (`AppConnectSession.requireProtocolVersion`
   :104, `ConnectAvailability`) reads the legacy client's version after a proved query and keeps the highest in memory.
   On the SDK it can use `DashSdkService.currentProtocolVersion`, which probes before it refreshes, so a failed read is
