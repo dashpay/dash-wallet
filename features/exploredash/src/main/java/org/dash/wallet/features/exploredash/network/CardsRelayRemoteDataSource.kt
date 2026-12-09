@@ -83,11 +83,11 @@ class CardsRelayRemoteDataSource(
             .readTimeout(20.seconds.toJavaDuration())
             .also { client ->
                 authenticator?.let { client.authenticator(it) }
-                // Testnet only for now: log bodies to record API behaviour. Card numbers and pins
-                // in order bodies are mock values on the staging server.
+                // Request lines and status codes only: bodies carry access and refresh tokens, the
+                // login email, card numbers and pins, none of which belong in the device log.
                 val logging = HttpLoggingInterceptor { message -> log.info(message) }
                 logging.redactHeader("Authorization")
-                logging.level = HttpLoggingInterceptor.Level.BODY
+                logging.level = HttpLoggingInterceptor.Level.BASIC
                 client.addInterceptor(logging)
             }
             .build()

@@ -300,8 +300,15 @@ class DashSpendViewModel @Inject constructor(
      * ([getGiftCardDiscount]), not the merchant's best. The one price the confirmation shows and
      * checkout checks against the ceiling, so the two never differ by a cent.
      */
-    fun cartPrice(): BigDecimal =
-        giftCardOrderInfo.value.entries.sumOf { (denomination, quantity) ->
+    fun cartPrice(): BigDecimal = priceOf(giftCardOrderInfo.value)
+
+    /**
+     * What [cards] (denomination to quantity) cost in USD at the selected provider's discount for
+     * each denomination. Rounded up to the cent, except for CardsRelay, which quotes to the
+     * nearest cent: rounding up there shows a cent more than the order will ask for.
+     */
+    fun priceOf(cards: Map<Double, Int>): BigDecimal =
+        cards.entries.sumOf { (denomination, quantity) ->
             denomination.toBigDecimal()
                 .multiply(quantity.toBigDecimal())
                 // In decimal: 1.0 - 0.0247 is 0.9753000000000001 as a double, which rounds a
@@ -313,7 +320,10 @@ class DashSpendViewModel @Inject constructor(
                         getGiftCardDiscount(denomination).toBigDecimal().setScale(DISCOUNT_SCALE, RoundingMode.HALF_UP)
                     )
                 )
-        }.setScale(2, RoundingMode.UP)
+        }.setScale(
+            2,
+            if (selectedProvider == GiftCardProviderType.CardsRelay) RoundingMode.HALF_UP else RoundingMode.UP
+        )
 
     /**
      * Reads the fee reserve again and republishes the balance, so a screen that opens after a

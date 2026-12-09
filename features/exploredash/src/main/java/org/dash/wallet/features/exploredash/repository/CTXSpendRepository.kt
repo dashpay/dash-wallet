@@ -48,6 +48,9 @@ class CTXSpendException(
     var resourceString: ResourceString? = null
     var giftCardResponse: GiftCardInfo? = null
     var txId: String? = null
+
+    /** The order was not fulfilled but its payment is being, or has been, refunded: nothing for the user to do. */
+    var isRefund: Boolean = false
     private val errorMap: Map<String, Any>
 
     constructor(message: ResourceString, giftCardResponse: GiftCardInfo? = null) : this("") {

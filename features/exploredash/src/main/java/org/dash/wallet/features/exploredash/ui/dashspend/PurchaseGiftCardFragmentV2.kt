@@ -67,6 +67,7 @@ import org.dash.wallet.features.exploredash.utils.PiggyCardsTestMerchants
 import org.dash.wallet.features.exploredash.utils.exploreViewModels
 import org.slf4j.LoggerFactory
 import java.math.BigDecimal
+import java.math.RoundingMode
 import java.text.NumberFormat
 import kotlin.math.max
 
@@ -241,6 +242,7 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                         mode,
                         amountText,
                         totalDouble,
+                        denominationQuantities.toMap(),
                         merchant,
                         minFiat,
                         maxFiat,
@@ -263,7 +265,9 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                     canContinue = canContinue,
                     errorText = errorText,
                     discountHintText = discountHintText,
-                    allowedQuantities = merchant?.quantities ?: mapOf()
+                    allowedQuantities = merchant?.quantities ?: mapOf(),
+                    // CardsRelay takes one card per order for a flexible amount
+                    showMultipleTab = viewModel.selectedProvider != GiftCardProviderType.CardsRelay
                 )
 
                 PurchaseGiftCardScreenV2(
@@ -461,6 +465,7 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
         mode: GiftCardPurchaseMode,
         amountText: String,
         totalDouble: Double,
+        denominationQuantities: Map<Double, Int>,
         merchant: Merchant?,
         minFiat: FiatValue?,
         maxFiat: FiatValue?,
@@ -468,8 +473,7 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
     ): String {
         merchant ?: return ""
         if (isBlockchainReplaying) return ""
-        val savingsFraction = merchant.savingsFraction
-        if (savingsFraction == 0.0) return ""
+        if (merchant.savingsFraction == 0.0) return ""
         val amount = when (mode) {
             GiftCardPurchaseMode.FlexibleSingle -> {
                 try {
@@ -491,11 +495,20 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
             if (minFiat != null && amount.isLessThan(minFiat)) return ""
             if (maxFiat != null && amount.isGreaterThan(maxFiat)) return ""
         }
-        val discountedAmount = amount.discountBy(savingsFraction)
+        // Priced as the confirmation and checkout price it: each amount at its own discount (a range
+        // card's saving depends on the amount), not the merchant's lowest
+        val cards = when (mode) {
+            GiftCardPurchaseMode.FlexibleSingle -> mapOf(amount.toBigDecimal().toDouble() to 1)
+            else -> denominationQuantities
+        }
+        val price = viewModel.priceOf(cards)
+        val face = amount.toBigDecimal()
+        val savingsFraction = BigDecimal.ONE.subtract(price.divide(face, 6, RoundingMode.HALF_UP)).toDouble()
+        if (savingsFraction == 0.0) return ""
         return getString(
             R.string.purchase_gift_card_discount_hint,
             amount.toFormattedString(),
-            discountedAmount.toFormattedStringRoundUp(),
+            FiatValue.parseFiat(Constants.USD_CURRENCY, price.toPlainString()).toFormattedString(),
             GenericUtils.formatPercent(savingsFraction)
         )
     }

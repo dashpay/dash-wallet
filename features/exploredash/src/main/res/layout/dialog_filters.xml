@@ -201,6 +201,18 @@
                         android:paddingVertical="16dp"
                         android:drawableStart="@drawable/ic_piggy_cards_small"
                         android:text="@string/piggycards_gift_cards" />
+
+                    <CheckBox
+                        android:id="@+id/cardsrelay_option"
+                        style="@style/CheckBox"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:drawablePadding="8dp"
+                        android:paddingVertical="16dp"
+                        android:drawableStart="@drawable/ic_cardsrelay_small"
+                        android:text="@string/cardsrelay_gift_cards"
+                        android:visibility="gone" />
                 </LinearLayout>
             </androidx.cardview.widget.CardView>
 

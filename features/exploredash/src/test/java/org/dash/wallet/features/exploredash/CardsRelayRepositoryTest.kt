@@ -1,0 +1,191 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+package org.dash.wallet.features.exploredash
+
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.test.runTest
+import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayCard
+import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayMerchantResponse
+import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderRequest
+import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderResponse
+import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayRefund
+import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelaySavingsBand
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.DenominationType
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.LoginRequest
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.RefreshTokenResponse
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.VerifyEmailRequest
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
+import org.dash.wallet.features.exploredash.network.authenticator.TokenAuthenticator
+import org.dash.wallet.features.exploredash.network.service.cardsrelay.CardsRelayApi
+import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
+import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardShoppingCart
+import org.dash.wallet.features.exploredash.utils.CardsRelayConfig
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import retrofit2.Response
+
+class CardsRelayRepositoryTest {
+    private val fixedId = "bd4f671e-ae08-5c46-8045-be47e6c63a3b-fixed"
+    private val rangeId = "1ac062d8-46f5-5123-a4ae-d497a573743c-range"
+    private val refundAddress = "ydiJqDF7311FmQdBR4jYNUM1tjtJikLFFa"
+
+    private val fixed = CardsRelayMerchantResponse(
+        id = fixedId,
+        enabled = true,
+        denominationsType = "fixed",
+        denominations = listOf("10", "25", "50", "100"),
+        savingsPercentage = 70,
+        savingsByDenomination = mapOf("10" to 70, "25" to 72, "100" to 70),
+        redeemType = "number",
+        stock = mapOf("10" to 3, "25" to 2, "50" to 0, "100" to 3)
+    )
+    private val range = CardsRelayMerchantResponse(
+        id = rangeId,
+        enabled = true,
+        denominationsType = "range",
+        denominations = listOf("5", "200"),
+        savingsPercentage = 70,
+        savingsByRange = listOf(
+            CardsRelaySavingsBand("5", "53.75", 71),
+            CardsRelaySavingsBand("53.75", "200", 70)
+        )
+    )
+
+    private class FakeApi(
+        private val merchants: Map<String, CardsRelayMerchantResponse>,
+        var order: CardsRelayOrderResponse
+    ) : CardsRelayApi {
+        val requests = mutableListOf<Pair<String, CardsRelayOrderRequest>>()
+        override suspend fun login(loginRequest: LoginRequest): Response<Unit> = Response.success(Unit)
+        override suspend fun verifyEmail(verifyEmailRequest: VerifyEmailRequest): RefreshTokenResponse? = null
+        override suspend fun createOrder(idempotencyKey: String, request: CardsRelayOrderRequest): CardsRelayOrderResponse {
+            requests.add(idempotencyKey to request)
+            return order
+        }
+        override suspend fun getOrder(id: String) = order
+        override suspend fun getOrderByTxId(txid: String) = order
+        override suspend fun getMerchant(id: String) = merchants.getValue(id)
+    }
+
+    private fun unpaidOrder() = CardsRelayOrderResponse(
+        id = "1551abb9-2ab8-4ced-979c-96c3e84a37e1",
+        status = "unpaid",
+        paymentCryptoAmount = "0.335689",
+        paymentCryptoCurrency = "DASH",
+        paymentFiatAmount = "9.93",
+        paymentFiatCurrency = "USD",
+        rate = "29.581",
+        percentDiscount = "0.7",
+        paymentUrls = mapOf("DASH.DASH" to "dash:yPhbJEGGoCp2sdp9yQtgFnFxzHSacLfFpw?amount=0.335689"),
+        refundAddress = refundAddress
+    )
+
+    private fun repository(api: FakeApi): CardsRelayRepository {
+        val walletData = mockk<WalletDataProvider> {
+            every { currentReceiveAddressStringLive() } returns refundAddress
+        }
+        return CardsRelayRepository(api, mockk<CardsRelayConfig>(relaxed = true), mockk<TokenAuthenticator>(), walletData)
+    }
+
+    @Test
+    fun `fixed merchant maps stock and denominations`() = runTest {
+        val details = repository(FakeApi(mapOf(fixedId to fixed), unpaidOrder())).getMerchant(fixedId)!!
+        assertEquals(DenominationType.Fixed.value, details.denominationsType)
+        assertEquals(listOf(10.0, 25.0, 50.0, 100.0), details.denominations)
+        assertEquals(0, details.quantity[50.0])
+        assertEquals(2, details.quantity[25.0])
+    }
+
+    @Test
+    fun `range merchant is stored as min-max`() = runTest {
+        val details = repository(FakeApi(mapOf(rangeId to range), unpaidOrder())).getMerchant(rangeId)!!
+        assertEquals(DenominationType.MinMax.value, details.denominationsType)
+        assertEquals(5.0, details.minimumCardPurchase, 0.0)
+        assertEquals(200.0, details.maximumCardPurchase, 0.0)
+    }
+
+    @Test
+    fun `discount comes from the denomination or the band for the amount`() = runTest {
+        val repo = repository(FakeApi(mapOf(fixedId to fixed, rangeId to range), unpaidOrder()))
+        repo.getMerchant(fixedId)
+        repo.getMerchant(rangeId)
+        assertEquals(0.0072, repo.getGiftCardDiscount(fixedId, 25.0), 1e-9)
+        assertEquals(0.0071, repo.getGiftCardDiscount(rangeId, 5.0), 1e-9)
+        assertEquals(0.0070, repo.getGiftCardDiscount(rangeId, 100.0), 1e-9)
+        // sold out: no entry in savingsByDenomination, falls back to the lowest saving
+        assertEquals(0.0070, repo.getGiftCardDiscount(fixedId, 50.0), 1e-9)
+    }
+
+    @Test
+    fun `fixed order sends items, range order sends fiatAmount, both with the refund address`() = runTest {
+        val api = FakeApi(mapOf(fixedId to fixed, rangeId to range), unpaidOrder())
+        val repo = repository(api)
+
+        val cards = repo.orderGiftcard("DASH", "USD", GiftCardShoppingCart(25.0, 2), fixedId)
+        assertEquals(2, cards.size)
+        assertEquals("25.00", cards.first().fiatAmount)
+        val (key, fixedRequest) = api.requests[0]
+        assertTrue(key.isNotBlank())
+        assertEquals("25", fixedRequest.items!!.single().denomination)
+        assertEquals(2, fixedRequest.items!!.single().quantity)
+        assertNull(fixedRequest.fiatAmount)
+        assertEquals(refundAddress, fixedRequest.refundAddress)
+
+        repo.orderGiftcard("DASH", "USD", GiftCardShoppingCart(5.0, 1), rangeId)
+        val (secondKey, rangeRequest) = api.requests[1]
+        assertTrue(secondKey != key)
+        assertEquals("5.00", rangeRequest.fiatAmount)
+        assertNull(rangeRequest.items)
+    }
+
+    @Test
+    fun `fulfilled order maps one card per entry`() = runTest {
+        val order = unpaidOrder().copy(
+            status = "fulfilled",
+            cards = listOf(CardsRelayCard("pin", "MOCK-1", "4821"), CardsRelayCard("pin", "MOCK-2", "9034"))
+        )
+        val cards = repository(FakeApi(emptyMap(), order)).getGiftCard(order.id)
+        assertEquals(listOf("MOCK-1", "MOCK-2"), cards.map { it.cardNumber })
+        assertEquals(listOf("4821", "9034"), cards.map { it.cardPin })
+        assertTrue(cards.all { it.status == GiftCardStatus.FULFILLED })
+    }
+
+    @Test
+    fun `rejected order carries its reason and refund, unknown status reads as paid`() = runTest {
+        val api = FakeApi(emptyMap(), unpaidOrder().copy(status = "rejected", reason = "REFUND_PENDING"))
+        val repo = repository(api)
+        repo.getGiftCard("x").single().let {
+            assertEquals(GiftCardStatus.REJECTED, it.status)
+            assertEquals("REFUND_PENDING", it.rejectionReason)
+            assertNull(it.refundTxId)
+        }
+
+        api.order = unpaidOrder().copy(
+            status = "rejected",
+            reason = "REFUNDED",
+            refund = CardsRelayRefund("3f2a", "0.4999", refundAddress, "2026-12-01T10:00:00Z")
+        )
+        assertEquals("3f2a", repo.getGiftCard("x").single().refundTxId)
+
+        api.order = unpaidOrder().copy(status = "under_review")
+        assertEquals(GiftCardStatus.PAID, repo.getGiftCard("x").single().status)
+    }
+}

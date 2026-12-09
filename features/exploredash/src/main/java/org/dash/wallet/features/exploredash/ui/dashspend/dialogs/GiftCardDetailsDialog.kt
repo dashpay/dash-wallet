@@ -313,7 +313,7 @@ internal fun GiftCardDetailsView(
                 )
             }
 
-            if (shouldShowError) {
+            if (shouldShowError && (uiState.error as? CTXSpendException)?.isRefund != true) {
                 val supportLabel = when ((uiState.error as? CTXSpendException)?.serviceName) {
                     ServiceName.CTXSpend -> stringResource(R.string.gift_card_contact_ctx)
                     ServiceName.PiggyCards -> stringResource(R.string.gift_card_contact_piggycards)

@@ -17,6 +17,8 @@
 
 package org.dash.wallet.features.exploredash.utils
 
+import org.dash.wallet.common.money.DashNetworks
+
 /**
  * CardsRelay client API v1 (guide of 1 Dec 2026). Only a staging server on Dash testnet exists,
  * so every network uses it until a production URL is published.
@@ -37,4 +39,11 @@ object CardsRelayConstants {
 
     const val MODE_FIXED = "fixed"
     const val MODE_RANGE = "range"
+
+    /** Rejection reasons that mean the payment is being, or has been, returned. */
+    const val REASON_REFUND_PENDING = "REFUND_PENDING"
+    const val REASON_REFUNDED = "REFUNDED"
+
+    /** CardsRelay merchants are published only in the testnet explore v5 dataset for now. */
+    fun isAvailable(networkId: String) = networkId != DashNetworks.MAINNET
 }

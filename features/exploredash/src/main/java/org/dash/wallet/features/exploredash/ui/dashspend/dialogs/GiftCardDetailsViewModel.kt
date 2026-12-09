@@ -56,12 +56,14 @@ import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
+import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.slf4j.LoggerFactory
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
 import javax.inject.Inject
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 data class GiftCardUIState(
@@ -95,6 +97,10 @@ class GiftCardDetailsViewModel @Inject constructor(
 ) : ViewModel() {
     companion object {
         private val log = LoggerFactory.getLogger(GiftCardDetailsViewModel::class.java)
+        private val POLL_INITIAL_DELAY = 1.seconds
+        private val FAST_POLL_PERIOD = 0.5.seconds
+        private val FAST_POLL_WINDOW = 60.seconds
+        private val SLOW_POLL_PERIOD = 5.seconds
     }
 
     lateinit var transactionId: String
@@ -152,13 +158,28 @@ class GiftCardDetailsViewModel @Inject constructor(
                     card.number == null && card.merchantUrl.isNullOrEmpty() && card.note != null
                 }
                 if (needsPolling && tickerJob?.isActive != true) {
-                    tickerJob = TickerFlow(period = 0.5.seconds, initialDelay = 1.seconds)
+                    tickerJob = pollingFlow()
                         .cancellable()
                         .onEach { fetchGiftCardInfo(transactionId) }
                         .launchIn(viewModelScope)
                 }
             }
             .launchIn(viewModelScope)
+    }
+
+    /**
+     * Polls the service for the order: every [FAST_POLL_PERIOD] for the first [FAST_POLL_WINDOW], then
+     * every [SLOW_POLL_PERIOD]. A card normally arrives within seconds; one that is being retried or
+     * held for review can stay paid for minutes or hours, and needs no request twice a second.
+     */
+    private fun pollingFlow(): Flow<Unit> = flow {
+        delay(POLL_INITIAL_DELAY)
+        val start = System.currentTimeMillis()
+        while (true) {
+            emit(Unit)
+            val elapsed = (System.currentTimeMillis() - start).milliseconds
+            delay(if (elapsed < FAST_POLL_WINDOW) FAST_POLL_PERIOD else SLOW_POLL_PERIOD)
+        }
     }
 
     // for testing/debugging only
@@ -179,7 +200,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 newCards.forEach {
                     giftCardDao.updateGiftCard(it)
                 }
-                tickerJob = TickerFlow(period = 0.5.seconds, initialDelay = 1.seconds)
+                tickerJob = pollingFlow()
                     .cancellable()
                     .onEach { fetchGiftCardInfo(transactionId) }
                     .launchIn(viewModelScope)
@@ -535,18 +556,22 @@ class GiftCardDetailsViewModel @Inject constructor(
                                 val newState = uiState.value.copy(
                                     status = giftCard.status,
                                     queries = uiState.value.queries + 1,
-                                    error = CTXSpendException(
-                                        ResourceString(
-                                            R.string.gift_card_rejected,
-                                            listOf(
-                                                providerName,
-                                                giftCard.id,
-                                                giftCard.paymentId ?: "",
-                                                txid
-                                            )
-                                        ),
-                                        giftCard
-                                    )
+                                    error = if (isCardsRelay) {
+                                        cardsRelayRejection(giftCard, txid)
+                                    } else {
+                                        CTXSpendException(
+                                            ResourceString(
+                                                R.string.gift_card_rejected,
+                                                listOf(
+                                                    providerName,
+                                                    giftCard.id,
+                                                    giftCard.paymentId ?: "",
+                                                    txid
+                                                )
+                                            ),
+                                            giftCard
+                                        )
+                                    }
                                 )
                                 cancelTicker()
                                 newState
@@ -593,6 +618,30 @@ class GiftCardDetailsViewModel @Inject constructor(
             }
         }
     }
+
+    /**
+     * What a rejected CardsRelay order means for the user. A refund pending or sent needs nothing from
+     * them, so it is not presented as a failure to report; other reasons name the order and payment.
+     */
+    private fun cardsRelayRejection(giftCard: GiftCardInfo, txid: String): CTXSpendException =
+        when (giftCard.rejectionReason) {
+            CardsRelayConstants.REASON_REFUND_PENDING -> CTXSpendException(
+                ResourceString(R.string.gift_card_refund_pending),
+                giftCard
+            ).apply { isRefund = true }
+            CardsRelayConstants.REASON_REFUNDED -> CTXSpendException(
+                giftCard.refundTxId?.let { ResourceString(R.string.gift_card_refunded_tx, listOf(it)) }
+                    ?: ResourceString(R.string.gift_card_refunded),
+                giftCard
+            ).apply { isRefund = true }
+            else -> CTXSpendException(
+                ResourceString(
+                    R.string.gift_card_rejected_order,
+                    listOf(GiftCardProviderType.CardsRelay.name, giftCard.id, txid)
+                ),
+                giftCard
+            )
+        }
 
     private suspend fun updateGiftCard(index: Int, number: String, pinCode: String?) {
         val giftCard = uiState.value.giftCards.find { it.index == index } ?: return

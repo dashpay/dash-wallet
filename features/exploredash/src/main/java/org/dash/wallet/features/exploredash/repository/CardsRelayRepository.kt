@@ -242,7 +242,9 @@ class CardsRelayRepository(
             redeemUrlChallenge = card?.redeemUrlChallenge,
             fiatAmount = cardFiatAmount,
             fiatCurrency = paymentFiatCurrency,
-            paymentUrls = paymentUrls
+            paymentUrls = paymentUrls,
+            rejectionReason = reason,
+            refundTxId = refund?.txId
         )
     }
 
