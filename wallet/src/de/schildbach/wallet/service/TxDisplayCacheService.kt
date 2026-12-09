@@ -136,8 +136,8 @@ class TxDisplayCacheService @Inject constructor(
         private const val SDK_RECORD_COUNT_WAIT_INTERVAL_MS = 5_000L
         private val log = LoggerFactory.getLogger(TxDisplayCacheService::class.java)
 
-        /** The wait between attempts to build an empty history cache from the dashj wallet. */
-        private const val COLD_REBUILD_RETRY_DELAY_MS = 10_000L
+        /** The wait before a failed pass of a collector is run again ([RetryTick]). */
+        private const val RETRY_DELAY_MS = 10_000L
     }
 
     // Single-threaded worker scope — all mutations to wrappedTransactionList, metadata,
@@ -177,6 +177,15 @@ class TxDisplayCacheService @Inject constructor(
      * [metadata] is the latest emission, applied or not. Touched only by that collector.
      */
     private val metadataAppliedToRows = AppliedBaseline<TxId, PresentableTxMetadata>()
+
+    /**
+     * Runs a failed pass again when nothing else would: the wallet/filter decision
+     * after a failed rebuild of an empty cache, and the metadata decoration that
+     * [metadataAppliedToRows] still holds as started. Each re-run reads the state
+     * as it is then, so it never acts on a wallet that has since been replaced.
+     */
+    private val historyInitRetry = RetryTick(serviceScope, RETRY_DELAY_MS)
+    private val metadataRetry = RetryTick(serviceScope, RETRY_DELAY_MS)
 
     /** The mixing-group count at the last full [reconcileGroupMemos]; -1 = none yet this process. */
     @Volatile private var groupMemosReconciledForGroupCount = -1
@@ -281,7 +290,9 @@ class TxDisplayCacheService @Inject constructor(
             }
         }
 
-        combine(_currentFilter, walletData.observeWallet()) { mask, wallet -> mask to wallet }
+        combine(_currentFilter, walletData.observeWallet(), historyInitRetry.ticks) { mask, wallet, _ ->
+            mask to wallet
+        }
             .flatMapLatest { (mask, wallet) ->
                 if (wallet == null) return@flatMapLatest emptyFlow()
                 // _txDataSource (not wrappedTransactionList) is the right "already running" check:
@@ -370,13 +381,19 @@ class TxDisplayCacheService @Inject constructor(
                 } else {
                     // A failed rebuild must not end this subscription, and nothing else
                     // runs it again: the wallet and the filter have not changed, and the
-                    // live Pager it would publish does not exist yet. So it is retried
-                    // here until it succeeds. A new wallet or filter cancels the wait, and
-                    // a retry decides its write mode afresh (updateDisplayCache).
-                    retryUntilSuccess(
-                        COLD_REBUILD_RETRY_DELAY_MS,
-                        onFailure = { e -> log.warn("history rebuild from the dashj wallet failed; retrying", e) }
-                    ) { rebuildWrappedList(mask) }
+                    // live Pager it would publish does not exist yet. The retry is a new
+                    // emission, so it makes the whole decision above again from a fresh
+                    // row count: once the SDK has written rows it takes the warm path,
+                    // which publishes the live Pager and writes nothing.
+                    try {
+                        rebuildWrappedList(mask)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        log.warn("history rebuild from the dashj wallet failed; retrying", e)
+                        historyInitRetry.schedule()
+                        return@flatMapLatest emptyFlow()
+                    }
                 }
                 val allFilter = TxDirectionFilter(TxDirection.ALL, wallet)
                 walletData.observeTransactions(true, allFilter)
@@ -397,8 +414,10 @@ class TxDisplayCacheService @Inject constructor(
         // Each collector below takes its emissions through [onEachSurviving]: one that
         // throws is logged and the next is still handled. A terminal catch alone ends
         // the collection for the rest of the process.
-        metadataProvider.observePresentableMetadata()
-            .onEachSurviving("metadata") { newMetadata ->
+        // A retry tick delivers the latest metadata again, for the rows a failed
+        // emission left undecorated: the provider does not emit unchanged metadata.
+        combine(metadataProvider.observePresentableMetadata(), metadataRetry.ticks) { latest, _ -> latest }
+            .onEachSurviving("metadata", onFailure = { metadataRetry.schedule() }) { newMetadata ->
                 this.metadata = newMetadata
 
                 // Swap rows first, and UNCONDITIONALLY: their decoration comes from the
@@ -427,7 +446,10 @@ class TxDisplayCacheService @Inject constructor(
 
                 // After the cutover dashj writes no rows ([dashjMayWriteDisplayRows]):
                 // every changed row is decorated from the metadata directly, below.
-                val dashjWritesRows = dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())
+                // Nor without a wallet: a wipe resets the cutover state after the wallet
+                // has left memory, and the wrappers of that wallet cannot be rendered.
+                val dashjWritesRows = dashjMayWriteDisplayRows(cutoverCommittedOrUnknown()) &&
+                    walletApplication.hasWallet()
                 val inMemoryWrappers = if (!dashjWritesRows) {
                     emptyList()
                 } else {
@@ -438,7 +460,7 @@ class TxDisplayCacheService @Inject constructor(
                 val inMemoryTxIds = inMemoryWrappers.flatMap { it.transactions.keys }.toSet()
                 val missingTxIds = if (dashjWritesRows) changedIds.filter { it !in inMemoryTxIds } else emptyList()
                 val lazyWrappers = if (missingTxIds.isNotEmpty()) {
-                    val cacheEntries = txGroupCacheDao.getGroupsForTxIds(missingTxIds)
+                    val cacheEntries = missingTxIds.chunked(500).flatMap { txGroupCacheDao.getGroupsForTxIds(it) }
                     val loadedById = HashMap<String, TransactionWrapper>()
                     cacheEntries.mapNotNull { entry ->
                         loadedById[entry.groupId]
@@ -476,7 +498,9 @@ class TxDisplayCacheService @Inject constructor(
                     displayCacheRefreshBus.rowWrites.withLock {
                         if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return@withLock
                         val rowIds = newEntries.map { it.rowId }
-                        val existingByRowId = txDisplayCacheDao.getEntriesByIds(rowIds).associateBy { it.rowId }
+                        val existingByRowId = rowIds.chunked(500)
+                            .flatMap { txDisplayCacheDao.getEntriesByIds(it) }
+                            .associateBy { it.rowId }
                         val entries = newEntries.map { entry ->
                             val existing = existingByRowId[entry.rowId] ?: return@map entry
                             var result = entry
@@ -1318,7 +1342,9 @@ class TxDisplayCacheService @Inject constructor(
 
         if (unknownTxs.isNotEmpty()) {
             val unknownKeys = unknownTxs.map { it.txId.toString() }
-            val cachedByTxId = txGroupCacheDao.getGroupsForTxIds(unknownKeys).associateBy { it.txId }
+            val cachedByTxId = unknownKeys.chunked(500)
+                .flatMap { txGroupCacheDao.getGroupsForTxIds(it) }
+                .associateBy { it.txId }
             val loadedById = mutableList.associateByTo(HashMap()) { it.id }
 
             for (tx in unknownTxs) {
@@ -2303,23 +2329,24 @@ internal class AppliedBaseline<K, V> {
 }
 
 /**
- * Runs [block] until it returns, waiting [delayMillis] after each failure.
- * Cancellation ends it, including during the wait.
+ * A signal to run a failed pass again after [delayMillis], for a collector whose
+ * inputs will not emit again on their own. The collector combines [ticks] into its
+ * inputs and calls [schedule] when a pass fails. Calls made while a tick is already
+ * waiting are folded into it. The pass a tick starts works from the inputs as they
+ * are then.
  */
-internal suspend fun retryUntilSuccess(
-    delayMillis: Long,
-    onFailure: (Exception) -> Unit = {},
-    block: suspend () -> Unit
-) {
-    while (true) {
-        try {
-            block()
-            return
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            onFailure(e)
+internal class RetryTick(private val scope: CoroutineScope, private val delayMillis: Long) {
+    private val _ticks = MutableStateFlow(0)
+    val ticks: StateFlow<Int> = _ticks.asStateFlow()
+    private val waiting = AtomicBoolean(false)
+
+    fun schedule() {
+        if (!waiting.compareAndSet(false, true)) return
+        scope.launch {
             delay(delayMillis)
+            // Cleared before the tick: a pass it starts that fails schedules the next one.
+            waiting.set(false)
+            _ticks.value += 1
         }
     }
 }
@@ -2336,16 +2363,21 @@ private val collectorLog = LoggerFactory.getLogger("TxDisplayCacheService.collec
  * collector throw ("Wallet is null"), after which no gift-card title, memo or
  * service icon reached a history row until the app was restarted.
  *
- * The work of the failed emission is not repeated here: the caller covers it with
- * its next emission (see [AppliedBaseline]) or its own periodic reconcile.
+ * The work of the failed emission is not repeated here: [onFailure] is where the
+ * caller arranges that ([RetryTick], with [AppliedBaseline] for what is left to do).
  */
-internal fun <T> Flow<T>.onEachSurviving(what: String, action: suspend (T) -> Unit): Flow<T> = onEach { value ->
+internal fun <T> Flow<T>.onEachSurviving(
+    what: String,
+    onFailure: () -> Unit = {},
+    action: suspend (T) -> Unit
+): Flow<T> = onEach { value ->
     try {
         action(value)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         collectorLog.error("{} emission failed; the collector keeps running", what, e)
+        onFailure()
     }
 }
 

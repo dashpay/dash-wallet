@@ -18,11 +18,18 @@
 package de.schildbach.wallet.service
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test
@@ -102,29 +109,52 @@ class TxDisplayCacheCollectorSurvivalTest {
         assertEquals(emptySet<String>(), baseline.startApplying(original))
     }
 
+    /** The metadata collector as wired: a failed pass is run again on a tick, with nothing new emitted. */
     @Test
-    fun `a failing block is run again until it succeeds`() = runBlocking {
-        var attempts = 0
-        val failures = mutableListOf<String?>()
-        retryUntilSuccess(delayMillis = 1, onFailure = { failures += it.message }) {
-            attempts++
-            if (attempts < 3) throw IllegalStateException("attempt $attempts")
-        }
-        assertEquals(3, attempts)
-        assertEquals(listOf("attempt 1", "attempt 2"), failures)
+    fun `a failed pass is run again on the retry tick without a new input`() = runBlocking {
+        val retry = RetryTick(this, delayMillis = 1)
+        val input = MutableStateFlow("metadata")
+        val baseline = AppliedBaseline<String, String>()
+        val applied = CompletableDeferred<Set<String>>()
+        var passes = 0
+        val collector = combine(input, retry.ticks) { latest, _ -> latest }
+            .onEachSurviving("test", onFailure = { retry.schedule() }) { latest ->
+                val keys = baseline.startApplying(mapOf("a" to latest))
+                if (++passes == 1) throw IllegalStateException("row update failed")
+                baseline.markApplied(mapOf("a" to latest))
+                applied.complete(keys)
+            }
+            .launchIn(this)
+
+        assertEquals(setOf("a"), withTimeout(5_000) { applied.await() })
+        assertEquals(2, passes)
+        collector.cancel()
     }
 
     @Test
-    fun `cancellation ends the retries`() {
-        var attempts = 0
+    fun `calls made while a tick is waiting are folded into it`() = runBlocking {
+        val retry = RetryTick(this, delayMillis = 50)
+        repeat(3) { retry.schedule() }
+        withTimeout(5_000) { retry.ticks.first { it == 1 } }
+        delay(150)
+        assertEquals(1, retry.ticks.value)
+
+        // A pass started by the tick can fail again and ask for the next one.
+        retry.schedule()
+        withTimeout(5_000) { retry.ticks.first { it == 2 } }
+        Unit
+    }
+
+    @Test
+    fun `the failure callback is not called for a cancellation`() {
+        var failures = 0
         assertThrows(CancellationException::class.java) {
             runBlocking {
-                retryUntilSuccess(delayMillis = 1) {
-                    attempts++
-                    throw CancellationException("stop")
-                }
+                flowOf(1)
+                    .onEachSurviving("test", onFailure = { failures++ }) { throw CancellationException("stop") }
+                    .collect()
             }
         }
-        assertEquals(1, attempts)
+        assertEquals(0, failures)
     }
 }
