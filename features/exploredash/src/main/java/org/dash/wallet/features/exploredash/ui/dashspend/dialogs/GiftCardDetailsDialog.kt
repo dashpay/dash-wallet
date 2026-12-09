@@ -317,6 +317,7 @@ internal fun GiftCardDetailsView(
                 val supportLabel = when ((uiState.error as? CTXSpendException)?.serviceName) {
                     ServiceName.CTXSpend -> stringResource(R.string.gift_card_contact_ctx)
                     ServiceName.PiggyCards -> stringResource(R.string.gift_card_contact_piggycards)
+                    ServiceName.CardsRelay -> stringResource(R.string.gift_card_contact_support)
                     else -> stringResource(R.string.gift_card_contact_support)
                 }
                 DashList {
@@ -350,10 +351,10 @@ internal fun GiftCardDetailsView(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                val poweredByRes = if (uiState.serviceName == ServiceName.CTXSpend) {
-                    R.drawable.ic_ctx_logo_blue
-                } else {
-                    R.drawable.ic_piggycards_logo
+                val poweredByRes = when (uiState.serviceName) {
+                    ServiceName.CTXSpend -> R.drawable.ic_ctx_logo_blue
+                    ServiceName.CardsRelay -> R.drawable.ic_dashspend_logo
+                    else -> R.drawable.ic_piggycards_logo
                 }
                 Image(
                     painter = painterResource(poweredByRes),

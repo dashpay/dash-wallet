@@ -140,6 +140,7 @@ class DashSpendViewModelTest {
         val repositoryFactory = mock<DashSpendRepositoryFactory> {
             on { create(eq(GiftCardProviderType.CTX)) } doReturn ctxRepository
             on { create(eq(GiftCardProviderType.PiggyCards)) } doReturn piggyCardsRepository
+            on { create(eq(GiftCardProviderType.CardsRelay)) } doReturn mock<DashSpendRepository>()
         }
 
         return DashSpendViewModel(

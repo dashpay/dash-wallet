@@ -232,10 +232,10 @@ private fun PoweredByFooter(serviceName: String?) {
             color = colors.textTertiary,
             textAlign = TextAlign.Center
         )
-        val poweredByRes = if (serviceName == ServiceName.CTXSpend) {
-            R.drawable.ic_ctx_logo_blue
-        } else {
-            R.drawable.ic_piggycards_logo
+        val poweredByRes = when (serviceName) {
+            ServiceName.CTXSpend -> R.drawable.ic_ctx_logo_blue
+            ServiceName.CardsRelay -> R.drawable.ic_dashspend_logo
+            else -> R.drawable.ic_piggycards_logo
         }
         Image(
             painter = painterResource(poweredByRes),

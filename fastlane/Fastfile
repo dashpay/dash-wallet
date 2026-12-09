@@ -523,7 +523,8 @@ platform :android do
     if flavor == "prod" || flavor.nil?
       puts "Downloading the production database"
     else
-      file_name = "explore/explore-v4-testnet.db"
+      # CardsRelay (testnet only) is published only in the v5 dataset
+      file_name = "explore/explore-v5-testnet.db"
       puts "Downloading the test database"
     end
 

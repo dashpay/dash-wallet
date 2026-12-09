@@ -281,6 +281,7 @@
 
     <!-- PiggyCards -->
     <string name="log_in_to_piggycards_account_desc">Your email will not be shared with anyone other than PiggyCards.</string>
+    <string name="log_in_to_cardsrelay_account_desc">Your email will not be shared with anyone other than CardsRelay.</string>
     
     <!-- Provider Selection -->
     <string name="select_gift_card_provider">Select gift card provider</string>

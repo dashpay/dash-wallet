@@ -260,7 +260,7 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                         GiftCardProviderType.CTX -> safeNavigate(
                             DashSpendUserAuthFragmentDirections.authToPurchaseGiftCardFragment()
                         )
-                        GiftCardProviderType.PiggyCards -> safeNavigate(
+                        GiftCardProviderType.PiggyCards, GiftCardProviderType.CardsRelay -> safeNavigate(
                             DashSpendUserAuthFragmentDirections.authToPurchaseGiftCardFragmentV2()
                         )
                     }

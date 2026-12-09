@@ -6,6 +6,7 @@ import androidx.annotation.StringRes
 import kotlinx.parcelize.Parcelize
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.features.exploredash.R
+import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 
 //
 @Parcelize
@@ -31,11 +32,21 @@ sealed class GiftCardProviderType(
         ServiceName.PiggyCards
     )
 
+    /** Testnet only for now: its merchants are published only in the explore v5 dataset. */
+    data object CardsRelay : GiftCardProviderType(
+        "CardsRelay",
+        R.drawable.ic_dashspend_logo,
+        R.string.log_in_to_cardsrelay_account_desc,
+        CardsRelayConstants.TERMS_URL,
+        ServiceName.CardsRelay
+    )
+
     companion object {
         fun fromProviderName(name: String): GiftCardProviderType {
             return when (name) {
                 CTX.name -> CTX
                 PiggyCards.name -> PiggyCards
+                CardsRelay.name -> CardsRelay
                 else -> CTX
             }
         }

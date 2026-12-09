@@ -1,0 +1,96 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model
+
+import com.google.gson.annotations.SerializedName
+
+data class CardsRelayOrderItem(
+    @SerializedName("denomination") val denomination: String,
+    @SerializedName("quantity") val quantity: Int
+)
+
+/**
+ * POST /gift-cards. A fixed card is ordered with [items]; a range card with [fiatAmount] alone
+ * (one card of that amount). [refundAddress] is required and cannot be changed later.
+ */
+data class CardsRelayOrderRequest(
+    @SerializedName("merchantId") val merchantId: String,
+    @SerializedName("fiatCurrency") val fiatCurrency: String,
+    @SerializedName("cryptoCurrency") val cryptoCurrency: String,
+    @SerializedName("refundAddress") val refundAddress: String,
+    @SerializedName("items") val items: List<CardsRelayOrderItem>? = null,
+    @SerializedName("fiatAmount") val fiatAmount: String? = null
+)
+
+data class CardsRelayCard(
+    @SerializedName("redeemType") val redeemType: String? = null,
+    @SerializedName("number") val number: String? = null,
+    @SerializedName("pin") val pin: String? = null,
+    @SerializedName("barcodeUrl") val barcodeUrl: String? = null,
+    @SerializedName("redeemUrl") val redeemUrl: String? = null,
+    @SerializedName("redeemUrlChallenge") val redeemUrlChallenge: String? = null
+)
+
+data class CardsRelayRefund(
+    @SerializedName("txId") val txId: String? = null,
+    @SerializedName("cryptoAmount") val cryptoAmount: String? = null,
+    @SerializedName("address") val address: String? = null,
+    @SerializedName("sentAt") val sentAt: String? = null
+)
+
+/** The body of POST /gift-cards, GET /gift-cards/{id} and GET /gift-cards?txid=. */
+data class CardsRelayOrderResponse(
+    @SerializedName("id") val id: String,
+    /** unpaid, paid, fulfilled or rejected; an unknown status is to be read as paid. */
+    @SerializedName("status") val status: String,
+    /** Set when rejected: QUOTE_EXPIRED, UNDERPAID, CANCELLED, REFUND_PENDING or REFUNDED. */
+    @SerializedName("reason") val reason: String? = null,
+    @SerializedName("paymentCryptoAmount") val paymentCryptoAmount: String? = null,
+    @SerializedName("paymentCryptoCurrency") val paymentCryptoCurrency: String? = null,
+    @SerializedName("paymentFiatAmount") val paymentFiatAmount: String? = null,
+    @SerializedName("paymentFiatCurrency") val paymentFiatCurrency: String? = null,
+    @SerializedName("rate") val rate: String? = null,
+    @SerializedName("percentDiscount") val percentDiscount: String? = null,
+    @SerializedName("paymentUrls") val paymentUrls: Map<String, String>? = null,
+    @SerializedName("expiresAt") val expiresAt: String? = null,
+    @SerializedName("refundAddress") val refundAddress: String? = null,
+    @SerializedName("cards") val cards: List<CardsRelayCard>? = null,
+    @SerializedName("refund") val refund: CardsRelayRefund? = null
+)
+
+data class CardsRelaySavingsBand(
+    @SerializedName("min") val min: String,
+    @SerializedName("max") val max: String,
+    @SerializedName("bps") val bps: Int
+)
+
+/** GET /merchants/{id}: live detail for one catalogue entry ({productId}-fixed or -range). */
+data class CardsRelayMerchantResponse(
+    @SerializedName("id") val id: String,
+    @SerializedName("enabled") val enabled: Boolean = false,
+    /** fixed or range; a range has [denominations] = [min, max]. */
+    @SerializedName("denominationsType") val denominationsType: String,
+    @SerializedName("denominations") val denominations: List<String> = listOf(),
+    /** Lowest saving across the card, signed basis points net of fees. */
+    @SerializedName("savingsPercentage") val savingsPercentage: Int? = null,
+    @SerializedName("savingsByDenomination") val savingsByDenomination: Map<String, Int>? = null,
+    @SerializedName("savingsByRange") val savingsByRange: List<CardsRelaySavingsBand>? = null,
+    @SerializedName("redeemType") val redeemType: String? = null,
+    /** Fixed cards only: how many of each denomination one order may buy (0 = sold out). */
+    @SerializedName("stock") val stock: Map<String, Int>? = null
+)

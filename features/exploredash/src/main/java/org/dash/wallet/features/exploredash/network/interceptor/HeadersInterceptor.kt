@@ -25,14 +25,15 @@ import javax.inject.Inject
 
 class HeadersInterceptor @Inject constructor(
     private val config: CTXSpendConfig,
-    private val includeAuthorization: Boolean = true
+    private val includeAuthorization: Boolean = true,
+    private val clientId: String = CTXSpendConstants.CLIENT_ID
 ) : Interceptor {
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
         val requestBuilder = original.newBuilder()
         requestBuilder.header("Accept", "application/json")
-        requestBuilder.header(CTXSpendConstants.CLIENT_ID_PARAM_NAME, CTXSpendConstants.CLIENT_ID)
+        requestBuilder.header(CTXSpendConstants.CLIENT_ID_PARAM_NAME, clientId)
 
         val accessToken = if (includeAuthorization) {
             runBlocking {
