@@ -22,7 +22,7 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.payments.FundingSelectionLock
 import de.schildbach.wallet.payments.SubmissionMark
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
-import de.schildbach.wallet.ui.shielded.shieldedMaxFeeAdjustment
+import de.schildbach.wallet.ui.shielded.isShieldedFeeShortfall
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -537,7 +537,7 @@ class InternalTransferServiceImpl internal constructor(
             unshield(value)
         }
         val result = attempt(amount)
-        if (isMax && result is SdkWriteResult.NotBroadcast && shieldedMaxFeeAdjustment(amount, result) != null) {
+        if (isMax && result is SdkWriteResult.NotBroadcast && isShieldedFeeShortfall(amount, result)) {
             log.info("internal transfer {}: max spend short by the pool fee; not sent", pair)
             return@withSelfUnshieldDestination ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED)
         }

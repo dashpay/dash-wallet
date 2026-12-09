@@ -56,6 +56,17 @@ public class WalletUri {
     }
 
     public static WalletUri parse(Uri input) throws PaymentURI.ParseException {
+        // The link is untrusted (exported handler): anything unchecked the parse throws (an
+        // opaque URI's getQueryParameter, an address decode) is an invalid link, never an
+        // exception on the activity thread.
+        try {
+            return parseChecked(input);
+        } catch (RuntimeException e) {
+            throw new PaymentURI.ParseException("Invalid wallet link");
+        }
+    }
+
+    private static WalletUri parseChecked(Uri input) throws PaymentURI.ParseException {
         input = normalizeUri(input);
         String missingParameterFormat = "Missing %s parameter";
         if (!SCHEME.equals(input.getScheme())) {
@@ -68,10 +79,15 @@ public class WalletUri {
             // The link is untrusted (exported handler): a bad amount is an invalid link, reported
             // by the caller's ParseException path, never an exception on the activity thread. Once
             // this passes, getAmount() cannot throw for this URI.
+            final Coin amount;
             try {
-                parseAmount(input.getQueryParameter(FIELD_AMOUNT));
+                amount = parseAmount(input.getQueryParameter(FIELD_AMOUNT));
             } catch (IllegalArgumentException e) {
                 throw new PaymentURI.ParseException("Invalid amount");
+            }
+            // A negative amount cannot be paid (and the payment URI it becomes refuses it).
+            if (amount.isNegative()) {
+                throw new PaymentURI.ParseException("Negative amount");
             }
             String rawAddress = input.getQueryParameter(FIELD_PAY);
             String address;

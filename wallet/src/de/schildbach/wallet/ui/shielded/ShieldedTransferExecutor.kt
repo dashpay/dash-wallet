@@ -241,6 +241,27 @@ internal fun shieldedMaxFeeAdjustment(
 }
 
 /**
+ * Whether a pre-broadcast [failure] of a spend of [requested] is a pool-FEE shortfall: the note
+ * selection reports a positive deficit while the available notes still cover [requested] (the
+ * principal is there; the fee of the notes it needs is not). Unlike [shieldedMaxFeeAdjustment] it
+ * does not need a positive smaller amount, so a small Max whose whole value the extra fee would
+ * consume is still a fee shortfall. A missing principal (available below [requested]) or an
+ * unreadable report is not.
+ */
+internal fun isShieldedFeeShortfall(requested: Dash, failure: SdkWriteResult.NotBroadcast): Boolean {
+    val match = notBroadcastMessages(failure)
+        .firstNotNullOfOrNull { INSUFFICIENT_SHIELDED_BALANCE.find(it) } ?: return false
+    val available = match.groupValues[1].toLongOrNull() ?: return false
+    val required = match.groupValues[2].toLongOrNull() ?: return false
+    val requestedCredits = try {
+        dashToCredits(requested)
+    } catch (e: ArithmeticException) {
+        return false
+    }
+    return required > available && available >= requestedCredits
+}
+
+/**
  * App-scoped owner of the shielded internal-transfer spend, so the ~30s
  * Halo 2 proof + broadcast survives the transfer screen (and its
  * ViewModel): the user can dismiss the proving dialog, switch screens or

@@ -17,7 +17,11 @@
 
 package de.schildbach.wallet.ui.util
 
+import de.schildbach.wallet.Constants
 import de.schildbach.wallet_test.R
+import org.bitcoinj.core.Address
+import org.bitcoinj.core.ECKey
+import java.math.BigInteger
 import org.bitcoinj.core.Transaction
 import org.dash.wallet.common.data.PaymentIntent
 import org.junit.Assert.assertEquals
@@ -30,7 +34,8 @@ import org.junit.Test
  * address-only payment that drops its `r=`. Loose address extraction stays for unstructured text.
  */
 class InputParserDashUriTest {
-    private val address = "yjSvwyLB5X4dqQqVMPMu6UdrFpYZ3u9v5U"
+    /** An address of the flavor's own network (testnet or mainnet), so the success cases hold in every flavor. */
+    private val address = Address.fromKey(Constants.NETWORK_PARAMETERS, ECKey.fromPrivate(BigInteger.valueOf(7L))).toBase58()
 
     private class Recording(input: String) : InputParser.StringInputParser(input, true) {
         val intents = mutableListOf<PaymentIntent>()

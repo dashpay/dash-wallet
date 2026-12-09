@@ -993,9 +993,9 @@ class ExternalSendServiceImplTest {
         val unknown = source().apply { protocolVersion = { null } }
         val sUnknown = service(unknown)
         assertNull(sUnknown.estimateFee(SendBalance.SHIELDED, balanceKindOf(core)))
-        // An unknown version does not make the Max unknown: it assumes the full (protocol-14) Core
-        // fee, never more than a known version allows (the send itself refuses an unknown version).
-        assertEquals(Dash(1_000_000L - 2_001L - coreFee), sUnknown.maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
+        // An unknown version makes the Max unknown (no fee is assumed); the amount pages re-read it
+        // while the version read fails.
+        assertNull(sUnknown.maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
         // A typed send and a Max are both refused before anything is submitted.
         assertEquals(
             ExternalSendResult.NotSent(NotSentReason.GENERIC),
@@ -1750,6 +1750,56 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
+    fun shieldedToCore_belowTheMinimumOfTheCheckedFeeRule_isRefusedBeforeSigning() = runBlocking {
+        // The minimum of the checked fee rule (1 000 duffs gross at 13) is enforced at send time,
+        // before the proof: an amount priced under another rule never reaches DPP below it.
+        val source = source().apply { protocolVersion = { 13 } }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.GENERIC),
+            service(source).send(SendBalance.SHIELDED, core, Dash(999L), false, confirmedWithdrawalCoreFee = confirmedAt13)
+        )
+        assertTrue(source.shieldedAmounts.isEmpty())
+        assertEquals(
+            ExternalSendResult.Sent(null),
+            service(source).send(SendBalance.SHIELDED, core, Dash(1_000L), false, confirmedWithdrawalCoreFee = confirmedAt13)
+        )
+        assertEquals(listOf(Dash(1_000L)), source.shieldedAmounts)
+    }
+
+    @Test
+    fun shieldedMax_aFeeShortfallLeavingNoPositiveAmount_isStillMaxFeeChanged() = runBlocking {
+        // A 1-duff Shielded → Platform Max whose extra pool fee consumes it whole: still the fee
+        // shortfall (MAX_FEE_CHANGED), not a generic insufficient-funds.
+        val oneDuff = Dash(1L)
+        val source = source().apply {
+            shieldedResult = {
+                SdkWriteResult.NotBroadcast(
+                    "pre-broadcast",
+                    RuntimeException("Insufficient shielded balance: available 1000, required 501000")
+                )
+            }
+        }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED),
+            service(source).send(SendBalance.SHIELDED, platform, oneDuff, isMax = true)
+        )
+        assertEquals(listOf(oneDuff), source.shieldedAmounts)
+        // Missing principal (the balance moved) stays an ordinary insufficient-funds.
+        val moved = source().apply {
+            shieldedResult = {
+                SdkWriteResult.NotBroadcast(
+                    "pre-broadcast",
+                    RuntimeException("Insufficient shielded balance: available 500, required 501000")
+                )
+            }
+        }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS),
+            service(moved).send(SendBalance.SHIELDED, platform, oneDuff, isMax = true)
+        )
+    }
+
+    @Test
     fun shieldedToCoreMax_isCappedAtThe500DashWithdrawalMaximum_andATypedAmountAboveIsRefused() = runBlocking {
         val capDuffs = PLATFORM_MAX_WITHDRAWAL_CREDITS / 1_000L
         val coreFee = withdrawalCoreFeeDuffs()
@@ -1773,9 +1823,6 @@ class ExternalSendServiceImplTest {
         assertNull(shieldedToCoreMaxDuffs(1_000L + coreFee - 1, withdrawalCoreFeeCredits(14)))
         assertEquals(1_000L, shieldedToCoreMaxDuffs(1_000L + coreFee, withdrawalCoreFeeCredits(14)))
         assertEquals(1_000L, shieldedToCoreMaxDuffs(1_000L, withdrawalCoreFeeCredits(13)))
-        // Unknown version: the full (protocol-14) Core fee is assumed, not "unknown".
-        assertNull(shieldedToCoreMaxDuffs(1_000L, null))
-        assertEquals(1_000L, shieldedToCoreMaxDuffs(1_000L + coreFee, null))
     }
 
     @Test

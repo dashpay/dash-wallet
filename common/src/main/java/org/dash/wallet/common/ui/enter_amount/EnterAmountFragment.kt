@@ -392,6 +392,15 @@ class EnterAmountFragment : Fragment(R.layout.fragment_enter_amount) {
 
             if (value.indexOf(decimalSeparator) < 0) {
                 value.append(decimalSeparator)
+                // Rolled back when the amount view refuses it (an amount past the parser's length
+                // bound), as for a digit.
+                try {
+                    binding.amountView.input = value.toString()
+                } catch (_: Exception) {
+                    value.deleteCharAt(value.length - 1)
+                    binding.amountView.input = value.toString()
+                }
+                return
             }
 
             binding.amountView.input = value.toString()

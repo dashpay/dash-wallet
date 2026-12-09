@@ -30,7 +30,7 @@ import de.schildbach.wallet.payments.SubmissionMark
 import de.schildbach.wallet.payments.isCompleteTxFailure
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.shielded.assetLockMaxFeeReserve
-import de.schildbach.wallet.ui.shielded.shieldedMaxFeeAdjustment
+import de.schildbach.wallet.ui.shielded.isShieldedFeeShortfall
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -293,13 +293,11 @@ internal fun coreWithdrawalCreditsOrNull(recipientCredits: Long, coreFeeCredits:
  * [availableDuffs] (the shielded balance less the pool fee). The gross is capped at DPP's
  * [PLATFORM_MAX_WITHDRAWAL_CREDITS] (500 DASH), which `preflight_shielded_withdrawal` enforces,
  * and must reach [platformMinWithdrawalCredits] (so the Max is at least 1 000 duffs); null below
- * it. While the protocol version is unknown ([coreFeeCredits] null) the full Core fee
- * ([withdrawalCoreFeeCredits], protocol 14) is assumed: the Max is never more than a known version
- * allows, and an unknown version does not by itself make the Max unknown (the send refuses it).
- * Throws [IllegalStateException] when the SDK's Core fee rate is needed and unreadable.
+ * it. The caller passes the fee of a KNOWN protocol version: while the version is unknown the Max
+ * is unknown too (no fee is assumed), and the amount pages re-read it until the version is read.
  */
-internal fun shieldedToCoreMaxDuffs(availableDuffs: Long, coreFeeCredits: Long?): Long? {
-    val coreFeeDuffs = (coreFeeCredits ?: withdrawalCoreFeeCredits()) / CREDITS_PER_DUFF
+internal fun shieldedToCoreMaxDuffs(availableDuffs: Long, coreFeeCredits: Long): Long? {
+    val coreFeeDuffs = coreFeeCredits / CREDITS_PER_DUFF
     val grossCap = PLATFORM_MAX_WITHDRAWAL_CREDITS / CREDITS_PER_DUFF
     val gross = availableDuffs.coerceAtMost(grossCap)
     if (gross < ceilCreditsToDuffs(platformMinWithdrawalCredits(coreFeeDuffs * CREDITS_PER_DUFF))) return null
@@ -968,7 +966,17 @@ internal class DashSdkExternalSendSource(
     override suspend fun shieldedFeeCredits(kind: ShieldedFeeKind): Long? =
         shieldedBalanceService.estimateShieldedFeeCredits(kind)
 
-    override suspend fun spendableUtxoCount(): Int? = walletData.spendableUtxoCount().takeIf { it > 0 }
+    /**
+     * The SDK wallet's own unspent-output count (after the cutover the SDK owns L1; the held dashj
+     * wallet's count is frozen), the same read [SdkL1SendService] sizes its reserves from. Null
+     * when no SDK wallet is bound or the count is unavailable: the reserves it sizes are unknown.
+     */
+    override suspend fun spendableUtxoCount(): Int? {
+        val walletIdHex = sdkService.boundWalletIdOrNull() ?: return null
+        return DashSdkCutoverUiSource(sdkService, onStoredNetsRepaired = {})
+            .currentSpendableUtxoCount(walletIdHex)
+            ?.takeIf { it > 0 }
+    }
 
     override suspend fun currentProtocolVersion(): Int? = sdkService.currentProtocolVersion()
 
@@ -1551,9 +1559,9 @@ class ExternalSendServiceImpl internal constructor(
      *   out short by the fee of more notes is not sent ([NotSentReason.MAX_FEE_CHANGED]); no
      *   lower amount is offered. Shielded → Core is what the RECIPIENT receives
      *   ([shieldedToCoreMaxDuffs]): that figure less the Core fee DPP carves out under the live
-     *   protocol version ([withdrawalCoreFeeCredits], the full fee while the version is unknown),
-     *   which the send withdraws on top, with the gross capped at the 500 DASH withdrawal maximum
-     *   and null below the minimum withdrawal.
+     *   protocol version ([withdrawalCoreFeeCredits]), which the send withdraws on top, with the
+     *   gross capped at the 500 DASH withdrawal maximum and null below the minimum withdrawal.
+     *   Null while the protocol version (or the SDK's Core fee rate) is unknown.
      * - Platform → Core: [platformToCoreMaxDuffsOrNull] — what the recipient receives from the
      *   largest withdrawal the send's input selection accepts (the first-sorting input keeps
      *   the SDK preflight's fee reserve; from v14 DPP carves the Core fee out of the withdrawal,
@@ -1581,8 +1589,10 @@ class ExternalSendServiceImpl internal constructor(
                 } else {
                     val max = balance - Dash(ceilCreditsToDuffs(feeCredits))
                     if (destinationKind == SendBalance.CORE) {
+                        // Unknown version (or rate): the Max is unknown, never priced on an
+                        // assumed fee; the amount pages re-read it while the version is unknown.
                         val coreFee = withContext(ioDispatcher) { withdrawalCoreFeeCreditsOrNull() }
-                        shieldedToCoreMaxDuffs(max.duffs, coreFee)?.let(::Dash)
+                        coreFee?.let { shieldedToCoreMaxDuffs(max.duffs, it) }?.let(::Dash)
                     } else {
                         max.takeIf { it.isPositive }
                     }
@@ -2462,17 +2472,26 @@ class ExternalSendServiceImpl internal constructor(
         } else {
             amount
         }
-        // DPP's 500 DASH gross withdrawal maximum ([PLATFORM_MAX_WITHDRAWAL_CREDITS],
-        // `preflight_shielded_withdrawal`): refused here, before anything is signed.
-        if (toCore && value.duffs > PLATFORM_MAX_WITHDRAWAL_CREDITS / CREDITS_PER_DUFF) {
-            return notSent(pair, NotSentReason.GENERIC, "above the withdrawal maximum")
+        // DPP's withdrawal bounds for the checked Core fee rule: the 500 DASH gross maximum
+        // ([PLATFORM_MAX_WITHDRAWAL_CREDITS], `preflight_shielded_withdrawal`) and the minimum
+        // ([platformMinWithdrawalCredits], which grows by the fee from protocol 14), refused here
+        // before anything is signed, so an amount priced under an older rule (a Max read at 13,
+        // confirmed after 14 activated) never costs a proof.
+        if (toCore) {
+            val coreFeeCredits = checkNotNull(withdrawalCoreFeeCredits) { "withdrawal to Core without its checked fee" }
+            if (value.duffs > PLATFORM_MAX_WITHDRAWAL_CREDITS / CREDITS_PER_DUFF) {
+                return notSent(pair, NotSentReason.GENERIC, "above the withdrawal maximum")
+            }
+            if (value.duffs < ceilCreditsToDuffs(platformMinWithdrawalCredits(coreFeeCredits))) {
+                return notSent(pair, NotSentReason.GENERIC, "below the withdrawal minimum")
+            }
         }
         val result = attempt(value)
         // A Max short by the pool fee (more notes than the single-note estimate), not by missing
-        // principal ([shieldedMaxFeeAdjustment] non-null), is never sent with less than confirmed
+        // principal ([isShieldedFeeShortfall]), is never sent with less than confirmed
         // and no lower amount is offered: the wallet cannot price the notes a smaller send would
         // select. Nothing was broadcast (NotBroadcast proves it).
-        if (isMax && result is SdkWriteResult.NotBroadcast && shieldedMaxFeeAdjustment(value, result) != null) {
+        if (isMax && result is SdkWriteResult.NotBroadcast && isShieldedFeeShortfall(value, result)) {
             log.info("external send {}: max spend short by the pool fee; not sent", pair)
             return ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED)
         }

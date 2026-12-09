@@ -34,6 +34,8 @@ import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
+import de.schildbach.wallet.service.platform.sdk.ASSET_UNLOCK_TX_SIZE_BYTES
+import de.schildbach.wallet.service.platform.sdk.SDK_WITHDRAWAL_CORE_FEE_PER_BYTE
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import de.schildbach.wallet.service.platform.sdk.useSdkWithdrawalCoreFeeRate
 import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
@@ -159,7 +161,8 @@ class ExternalSendViewModelTest {
         }
 
         /** The live withdrawal Core fee rule ([ExternalSendService.withdrawalCoreFee]); null = unknown. */
-        var withdrawalFee: Dash? = Dash(withdrawalCoreFeeDuffs())
+        // From the test constants, not the SDK read: the fake is built before setUp() installs the rate.
+        var withdrawalFee: Dash? = Dash(ASSET_UNLOCK_TX_SIZE_BYTES * SDK_WITHDRAWAL_CORE_FEE_PER_BYTE)
         override suspend fun withdrawalCoreFee(): Dash? = withdrawalFee
 
         var platformResumes = 0
@@ -724,7 +727,8 @@ class ExternalSendViewModelTest {
         // version no longer makes the Max unknown, so nothing re-reads it on an unchanged balance.
         service.balances.getValue(SendBalance.SHIELDED).value = Dash(1_000L)
         service.max[SendBalance.SHIELDED] = null
-        service.withdrawalFee = null
+        // The protocol version is known: the null Max is a real "none".
+        service.withdrawalFee = Dash(0L)
         val viewModel = buildViewModel()
         viewModel.goToAmount(coreAddress)
         viewModel.onSourceSelected(SendBalance.SHIELDED)
@@ -733,6 +737,37 @@ class ExternalSendViewModelTest {
         mainDispatcher.scheduler.runCurrent()
         assertEquals(reads, service.maxReads)
         assertNull(viewModel.uiState.value.maxSendable)
+    }
+
+    @Test
+    fun shieldedToCore_aMaxUnknownWhileTheVersionReadFails_isReReadUntilTheVersionIsKnown() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = null // the service cannot price it: version unknown
+        service.withdrawalFee = null
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        assertNull(viewModel.uiState.value.maxSendable)
+
+        // The version read recovers with the balance unchanged: the poll brings the Max back.
+        service.withdrawalFee = Dash(0L)
+        service.max[SendBalance.SHIELDED] = oneDash
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(oneDash, viewModel.uiState.value.maxSendable)
+        // And it stops once the Max is known.
+        val reads = service.maxReads
+        mainDispatcher.scheduler.advanceTimeBy(3 * ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(reads, service.maxReads)
+    }
+
+    @Test
+    fun maxAwaitsProtocolVersion_onlyForShieldedToCore_whileTheVersionIsUnknown() = runBlocking {
+        assertTrue(maxAwaitsProtocolVersion(SendBalance.SHIELDED, SendBalance.CORE) { null })
+        assertFalse(maxAwaitsProtocolVersion(SendBalance.SHIELDED, SendBalance.CORE) { Dash(0L) })
+        assertFalse(maxAwaitsProtocolVersion(SendBalance.SHIELDED, SendBalance.PLATFORM) { null })
+        assertFalse(maxAwaitsProtocolVersion(SendBalance.PLATFORM, SendBalance.CORE) { null })
     }
 
     @Test

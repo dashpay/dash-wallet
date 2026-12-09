@@ -110,7 +110,8 @@ class InternalTransferServiceImplTest {
 
         /** The confirmed withdrawal Core fee each send carried, in order. */
         val confirmedFees = mutableListOf<Dash?>()
-        var withdrawalFee: Dash? = Dash(withdrawalCoreFeeDuffs())
+        // From the test constants, not the SDK read (no dependency on the rate being installed first).
+        var withdrawalFee: Dash? = Dash(ASSET_UNLOCK_TX_SIZE_BYTES * SDK_WITHDRAWAL_CORE_FEE_PER_BYTE)
         override suspend fun withdrawalCoreFee(): Dash? = withdrawalFee
 
         /** Runs inside every send, after it is recorded. */

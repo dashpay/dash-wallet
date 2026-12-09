@@ -18,6 +18,7 @@
 package de.schildbach.wallet.ui.payments.internal
 
 import androidx.lifecycle.SavedStateHandle
+import de.schildbach.wallet.service.platform.sdk.ASSET_UNLOCK_TX_SIZE_BYTES
 import de.schildbach.wallet.service.platform.sdk.CORE_MIN_IDENTITY_TOP_UP_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
@@ -26,6 +27,7 @@ import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.InternalTransferService
 import de.schildbach.wallet.service.platform.sdk.InternalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.NotSentReason
+import de.schildbach.wallet.service.platform.sdk.SDK_WITHDRAWAL_CORE_FEE_PER_BYTE
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendBalance.CORE
 import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY
@@ -100,7 +102,7 @@ class InternalTransferViewModelTest {
             return fee
         }
         override suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash? = max[from to to]
-        var withdrawalFee: Dash? = Dash(190)
+        var withdrawalFee: Dash? = Dash(ASSET_UNLOCK_TX_SIZE_BYTES * SDK_WITHDRAWAL_CORE_FEE_PER_BYTE)
         override suspend fun withdrawalCoreFee(): Dash? = withdrawalFee
 
         var topUpRoute: CoreTopUpRoute = CoreTopUpRoute.NEW_LOCK
@@ -518,7 +520,8 @@ class InternalTransferViewModelTest {
     fun `a Shielded to Core balance too small to withdraw is not polled`() {
         service.balances.getValue(SHIELDED).value = Dash(1_000L)
         service.max[SHIELDED to CORE] = null
-        service.withdrawalFee = null
+        // The protocol version is known: the null Max is a real "none".
+        service.withdrawalFee = Dash(0L)
         val viewModel = buildViewModel()
         viewModel.onSwap() // Shielded → Core
         assertNull(viewModel.state.maxSendable)
@@ -527,6 +530,22 @@ class InternalTransferViewModelTest {
         mainDispatcher.scheduler.advanceTimeBy(3 * ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
         mainDispatcher.scheduler.runCurrent()
         assertNull(viewModel.state.maxSendable)
+    }
+
+    @Test
+    fun `a Shielded to Core Max unknown while the version read fails is re-read until it is known`() {
+        service.balances.getValue(SHIELDED).value = twoDash
+        service.max[SHIELDED to CORE] = null
+        service.withdrawalFee = null
+        val viewModel = buildViewModel()
+        viewModel.onSwap() // Shielded → Core
+        assertNull(viewModel.state.maxSendable)
+
+        service.withdrawalFee = Dash(0L)
+        service.max[SHIELDED to CORE] = oneDash
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(oneDash, viewModel.state.maxSendable)
     }
 
     @Test

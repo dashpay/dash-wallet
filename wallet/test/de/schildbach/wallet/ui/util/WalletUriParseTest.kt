@@ -19,7 +19,11 @@ package de.schildbach.wallet.ui.util
 
 import android.app.Application
 import android.net.Uri
+import de.schildbach.wallet.Constants
 import org.bitcoinj.core.Coin
+import org.bitcoinj.core.Address
+import org.bitcoinj.core.ECKey
+import java.math.BigInteger
 import org.dash.wallet.common.payments.parsers.PaymentURI
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -37,7 +41,8 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [29], manifest = Config.NONE)
 class WalletUriParseTest {
-    private val address = "yjSvwyLB5X4dqQqVMPMu6UdrFpYZ3u9v5U"
+    /** An address of the flavor's own network (testnet or mainnet), so the success cases hold in every flavor. */
+    private val address = Address.fromKey(Constants.NETWORK_PARAMETERS, ECKey.fromPrivate(BigInteger.valueOf(7L))).toBase58()
 
     private fun link(amount: String): Uri =
         Uri.parse("${WalletUri.SCHEME}://?pay=$address&amount=$amount&sender=test")
@@ -51,6 +56,24 @@ class WalletUriParseTest {
             "0.000000001"
         )) {
             assertThrows(bad.take(16), PaymentURI.ParseException::class.java) { WalletUri.parse(link(bad)) }
+        }
+    }
+
+    @Test
+    fun `a negative amount is an invalid link, not a crash later`() {
+        assertThrows(PaymentURI.ParseException::class.java) { WalletUri.parse(link("-1")) }
+        assertThrows(PaymentURI.ParseException::class.java) { WalletUri.parse(link("-0.00000001")) }
+    }
+
+    @Test
+    fun `anything else unchecked in the parse is an invalid link`() {
+        // An opaque URI: Uri.getQueryParameter would throw UnsupportedOperationException.
+        assertThrows(PaymentURI.ParseException::class.java) {
+            WalletUri.parse(Uri.parse("${WalletUri.SCHEME}:pay=$address&amount=1"))
+        }
+        // A malformed pay address.
+        assertThrows(PaymentURI.ParseException::class.java) {
+            WalletUri.parse(Uri.parse("${WalletUri.SCHEME}://?pay=notanaddress&amount=1&sender=test"))
         }
     }
 

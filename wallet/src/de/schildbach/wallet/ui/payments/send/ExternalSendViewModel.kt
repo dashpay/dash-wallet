@@ -183,6 +183,19 @@ internal fun retriesUnknownMax(source: SendBalance, destinationKind: SendBalance
 internal fun payoutMayDropAtUpgrade(source: SendBalance, toCore: Boolean, confirmedCoreFee: Dash?): Boolean =
     withdrawsToCore(source, toCore) && confirmedCoreFee?.duffs == 0L
 
+/**
+ * Whether an unknown Max of a [source] → [destinationKind] pair may only be waiting for the
+ * protocol version: a Shielded → Core Max is unknown while the version (or the SDK's Core fee
+ * rate) cannot be read ([readWithdrawalCoreFee], [ExternalSendService.withdrawalCoreFee] null).
+ * True only then, so a null Max for a known version (a balance too small to withdraw) is never
+ * polled. Shared by the External Send and Internal Transfer amount pages.
+ */
+internal suspend fun maxAwaitsProtocolVersion(
+    source: SendBalance,
+    destinationKind: SendBalance,
+    readWithdrawalCoreFee: suspend () -> Dash?
+): Boolean = source == SendBalance.SHIELDED && destinationKind == SendBalance.CORE && readWithdrawalCoreFee() == null
+
 /** A Core → Core pair. */
 internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
     source == SendBalance.CORE && destinationKind == SendBalance.CORE
@@ -838,9 +851,11 @@ class ExternalSendViewModel internal constructor(
                 // its Max is unknown while the payable-coin count behind its fee reserve cannot
                 // be read, which an unchanged balance would never re-read either; only for a
                 // balance a Max could exist for, so an empty or CoinJoin-only wallet is not polled
-                // ([retriesUnknownMax]).
+                // ([retriesUnknownMax]). A Shielded → Core Max is unknown while the protocol
+                // version cannot be read: it is re-read while that read itself fails, never while
+                // the version is known and the Max a real "none" ([maxAwaitsProtocolVersion]).
                 val retry = retriesUnknownMax(source, destinationKind, balance)
-                while (max == null && retry) {
+                while (max == null && (retry || maxAwaitsProtocolVersion(source, destinationKind) { service.withdrawalCoreFee() })) {
                     delay(maxRetryDelayMs)
                     max = service.maxSendable(source, destinationKind)
                     if (max != null) emit(balance to max)

@@ -42,6 +42,7 @@ import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountEntryProblem
 import de.schildbach.wallet.ui.payments.send.confirmedWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.isTopUpMinimumRefusal
+import de.schildbach.wallet.ui.payments.send.maxAwaitsProtocolVersion
 import de.schildbach.wallet.ui.payments.send.payoutMayDropAtUpgrade
 import de.schildbach.wallet.ui.payments.send.retriesUnknownMax
 import de.schildbach.wallet.ui.payments.send.withdrawsToCore
@@ -527,9 +528,10 @@ class InternalTransferViewModel @Inject constructor(
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and an
                 // unchanged balance never re-reads it (as in the External Send). So a failed
                 // read is retried on the balance poll cadence until it is known
-                // ([retriesUnknownMax]).
+                // ([retriesUnknownMax]); so is a Shielded → Core Max while the protocol version
+                // read itself fails ([maxAwaitsProtocolVersion]), never a real "none".
                 val retry = retriesUnknownMax(from, to, balance)
-                while (max == null && retry) {
+                while (max == null && (retry || maxAwaitsProtocolVersion(from, to) { service.withdrawalCoreFee() })) {
                     delay(ExternalSendServiceImpl.BALANCE_POLL_MS)
                     max = service.maxSendable(from, to)
                     if (max != null) emit(max)
