@@ -19,6 +19,8 @@ package org.dash.wallet.features.exploredash
 
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
+import org.dash.wallet.features.exploredash.ui.dashspend.DashSpendUserAuthFragment
+import org.dash.wallet.features.exploredash.ui.dashspend.DashSpendUserAuthFragment.Companion.canNavigateOnSuccess
 import org.dash.wallet.features.exploredash.ui.dashspend.DashSpendUserAuthFragment.Companion.isSubmitEditorAction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -74,5 +76,27 @@ class DashSpendUserAuthSubmitTest {
     fun otherActionsDoNotSubmit() {
         assertFalse(isSubmitEditorAction(EditorInfo.IME_NULL, key(KeyEvent.ACTION_DOWN)))
         assertFalse(isSubmitEditorAction(EditorInfo.IME_ACTION_DONE, null))
+    }
+
+    private val authScreen = DashSpendUserAuthFragment::class.java.name
+
+    @Test
+    fun successNavigatesWhenResumedOnThisScreen() {
+        assertTrue(canNavigateOnSuccess(resumed = true, stateSaved = false, authScreen, authScreen))
+    }
+
+    @Test
+    fun successIsHeldWhileInTheBackground() {
+        // FragmentNavigator ignores navigate() once the FragmentManager has saved its state.
+        assertFalse(canNavigateOnSuccess(resumed = false, stateSaved = true, authScreen, authScreen))
+        assertFalse(canNavigateOnSuccess(resumed = false, stateSaved = false, authScreen, authScreen))
+        assertFalse(canNavigateOnSuccess(resumed = true, stateSaved = true, authScreen, authScreen))
+    }
+
+    @Test
+    fun successIsHeldWhileAnotherDestinationIsOnTop() {
+        // A dialog destination is not a FragmentNavigator.Destination: no class name.
+        assertFalse(canNavigateOnSuccess(resumed = true, stateSaved = false, null, authScreen))
+        assertFalse(canNavigateOnSuccess(resumed = true, stateSaved = false, "some.OtherFragment", authScreen))
     }
 }
