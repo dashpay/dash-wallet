@@ -521,7 +521,16 @@ class GiftCardDetailsViewModel @Inject constructor(
                                         )
                                         return@forEachIndexed
                                     }
-                                    if (!giftCard.cardNumber.isNullOrEmpty()) {
+                                    if (isCardsRelay && !giftCard.redeemUrl.isNullOrEmpty()) {
+                                        // a CardsRelay link card also has a number: keep both, in one write
+                                        updateGiftCardWithURL(
+                                            cardIndex,
+                                            giftCard.redeemUrl,
+                                            giftCard.redeemUrlChallenge,
+                                            giftCard.cardNumber,
+                                            giftCard.cardPin
+                                        )
+                                    } else if (!giftCard.cardNumber.isNullOrEmpty()) {
                                         updateGiftCard(cardIndex, giftCard.cardNumber, giftCard.cardPin)
                                         log.info("$providerName: saving barcode for: ${giftCard.barcodeUrl}")
                                         giftCard.barcodeUrl?.let {
@@ -657,14 +666,22 @@ class GiftCardDetailsViewModel @Inject constructor(
         logOnPurchaseEvents(giftCard)
     }
 
-    private suspend fun updateGiftCardWithURL(index: Int, redeemUrl: String, redeemUrlChallenge: String?) {
+    private suspend fun updateGiftCardWithURL(
+        index: Int,
+        redeemUrl: String,
+        redeemUrlChallenge: String?,
+        number: String? = null,
+        pin: String? = null
+    ) {
         val giftCard = uiState.value.giftCards.find { it.index == index } ?: return
 
         applicationScope.launch {
             metadataProvider.updateGiftCardMetadata(
                 giftCard.copyCard(
                     merchantUrl = redeemUrl,
-                    redeemUrlChallenge = redeemUrlChallenge
+                    redeemUrlChallenge = redeemUrlChallenge,
+                    number = number ?: giftCard.number,
+                    pin = pin ?: giftCard.pin
                 )
             )
         }.join()
