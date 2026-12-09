@@ -19,7 +19,6 @@ package org.dash.wallet.common.util
 
 import com.google.common.io.BaseEncoding
 import okhttp3.OkHttpClient
-import okhttp3.logging.HttpLoggingInterceptor
 import org.dash.wallet.common.money.Coin
 import org.dash.wallet.common.money.MonetaryFormat
 import org.dash.wallet.common.BuildConfig
@@ -85,7 +84,7 @@ object Constants {
         .writeTimeout(20, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .addInterceptor(
-            CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BASIC) { log.info(it) }
+            CredentialRedactor.httpLoggingInterceptor(fullDetail = false) { log.info(it) }
         )
         .build()
     @JvmField

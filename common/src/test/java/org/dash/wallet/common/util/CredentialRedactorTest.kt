@@ -24,7 +24,6 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
-import okhttp3.logging.HttpLoggingInterceptor
 import org.dash.wallet.common.util.CredentialRedactor.MASK
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -194,7 +193,7 @@ class CredentialRedactorTest {
     fun httpLoggingInterceptor_masksBodiesAndHeaders_beforeTheSinkSeesThem() {
         val logged = mutableListOf<String>()
         val client = OkHttpClient.Builder()
-            .addInterceptor(CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY) { logged += it })
+            .addInterceptor(CredentialRedactor.httpLoggingInterceptor(fullDetail = true, developerOverride = false) { logged += it })
             .addInterceptor { chain ->
                 // Stands in for the server: answers a refresh with new tokens.
                 Response.Builder()
@@ -232,7 +231,7 @@ class CredentialRedactorTest {
         val logged = mutableListOf<String>()
         val client = OkHttpClient.Builder()
             .addInterceptor(
-                CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY, maskRedemptionValues = false) {
+                CredentialRedactor.httpLoggingInterceptor(fullDetail = true, developerOverride = false) {
                     logged += it
                 }
             )
@@ -286,5 +285,58 @@ class CredentialRedactorTest {
 
         assertEquals("{\"otp\":\"$MASK\"}\n", redactor.redact("{\"otp\":\"1\"}\n"))
         assertEquals("\"not a secret\"\n", redactor.redact("\"not a secret\"\n"))
+    }
+
+    /** Calls a stand-in server that answers with a gift card and a token, through [interceptor]. */
+    private fun logOneCall(interceptor: okhttp3.Interceptor) {
+        val client = OkHttpClient.Builder()
+            .addInterceptor(interceptor)
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        "{\"number\":\"6006-1234\",\"accessToken\":\"a1\"}"
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }
+            .build()
+        client.newCall(Request.Builder().url("https://api.example.test/gift-cards/g1").build())
+            .execute().use { it.body?.string() }
+    }
+
+    @Test
+    fun httpLoggingInterceptor_onMainnet_logsTheRequestLine_andNoBody() {
+        val logged = mutableListOf<String>()
+
+        logOneCall(CredentialRedactor.httpLoggingInterceptor(fullDetail = false, developerOverride = false) { logged += it })
+
+        val text = logged.joinToString("\n")
+        assertTrue(text, text.contains("--> GET https://api.example.test/gift-cards/g1"))
+        assertTrue(text, text.contains("<-- 200"))
+        assertFalse(text, text.contains("6006-1234"))
+        assertFalse(text, text.contains("accessToken"))
+    }
+
+    @Test
+    fun httpLoggingInterceptor_developerOverride_logsBodies_butStillMasksCredentials() {
+        val logged = mutableListOf<String>()
+
+        logOneCall(CredentialRedactor.httpLoggingInterceptor(fullDetail = false, developerOverride = true) { logged += it })
+
+        val text = logged.joinToString("\n")
+        assertTrue(text, text.contains("6006-1234"))
+        assertFalse(text, text.contains("\"a1\""))
+    }
+
+    @Test
+    fun exchangeRateApiKey_isMaskedInAUrl() {
+        assertEquals(
+            "--> GET https://v6.exchangerate-api.com/v6/$MASK/latest/USD",
+            redact("--> GET https://v6.exchangerate-api.com/v6/cb83a189f4780ccfde2883d6/latest/USD")
+        )
     }
 }

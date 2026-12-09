@@ -18,7 +18,6 @@ package org.dash.wallet.features.exploredash.network
 
 import okhttp3.Authenticator
 import okhttp3.OkHttpClient
-import okhttp3.logging.HttpLoggingInterceptor
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.money.DashNetworks
@@ -87,14 +86,11 @@ class RemoteDataSource @Inject constructor(
             .readTimeout(20.seconds.toJavaDuration())
             .also { client ->
                 authenticator?.let { client.authenticator(it) }
-                //                if (BuildConfig.DEBUG) { TODO
-                // Card numbers, PINs and redeem links are logged in full only on a test network (rule 6.1).
-                val logging = CredentialRedactor.httpLoggingInterceptor(
-                    HttpLoggingInterceptor.Level.BODY,
-                    maskRedemptionValues = !LogPrivacy.fullDetail(walletData.networkId)
-                ) { message -> log.info(message) }
+                // Bodies only against CTX's staging backend on a test network (rule 6.10).
+                val logging = CredentialRedactor.httpLoggingInterceptor(LogPrivacy.fullDetail(walletData.networkId)) {
+                    log.info(it)
+                }
                 client.addInterceptor(logging)
-                //                }
             }
             .build()
     }

@@ -23,8 +23,6 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 import okhttp3.OkHttpClient
-import okhttp3.logging.HttpLoggingInterceptor
-import org.dash.wallet.common.BuildConfig
 import org.dash.wallet.common.util.CredentialRedactor
 import org.dash.wallet.integrations.maya.api.CurrencyBeaconApi
 import org.dash.wallet.integrations.maya.api.DispatchingSwapProvider
@@ -41,6 +39,7 @@ import org.dash.wallet.integrations.maya.swapkit.SwapKitAuthInterceptor
 import org.dash.wallet.integrations.maya.swapkit.SwapKitConstants
 import org.dash.wallet.integrations.maya.swapkit.SwapKitEndpoint
 import org.dash.wallet.integrations.maya.utils.MayaConstants
+import org.slf4j.LoggerFactory
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import javax.inject.Singleton
@@ -91,12 +90,12 @@ abstract class MayaModule {
                 .callTimeout(20.seconds.toJavaDuration())
                 .readTimeout(20.seconds.toJavaDuration())
                 .addInterceptor(SwapKitAuthInterceptor(SwapKitConstants.API_KEY))
-                .also { builder ->
-                    if (BuildConfig.DEBUG) {
-                        val logging = CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY)
-                        builder.addInterceptor(logging)
+                // SwapKit is live on every network, and quotes carry addresses: request lines only (rule 6.10).
+                .addInterceptor(
+                    CredentialRedactor.httpLoggingInterceptor(fullDetail = false) {
+                        LoggerFactory.getLogger("SwapKitEndpoint").info(it)
                     }
-                }
+                )
                 .build()
             return Retrofit.Builder()
                 .baseUrl(SwapKitConstants.BASE_URL)

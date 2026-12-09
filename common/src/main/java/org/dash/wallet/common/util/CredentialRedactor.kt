@@ -18,6 +18,7 @@
 package org.dash.wallet.common.util
 
 import okhttp3.logging.HttpLoggingInterceptor
+import org.dash.wallet.common.BuildConfig
 
 /**
  * Masks service credentials in text bound for a log: access and refresh
@@ -95,6 +96,9 @@ object CredentialRedactor {
 
     /** An Imgur image URL whose last segment is the delete hash: `DELETE /3/image/<deletehash>`. */
     private val imgurImageUrl = Regex("(api\\.imgur\\.com/3/image/)[A-Za-z0-9]+", RegexOption.IGNORE_CASE)
+
+    /** The exchangerate-api.com URL, whose first path segment after `/v6/` is the API key. */
+    private val exchangeRateApiKey = Regex("(exchangerate-api\\.com/v6/)[A-Za-z0-9]+", RegexOption.IGNORE_CASE)
     private val bearerValue = Regex("\\bBearer\\s+[A-Za-z0-9._~+/=-]+", RegexOption.IGNORE_CASE)
 
     /** A credential's JSON key ending a line, its value on the next. */
@@ -104,7 +108,8 @@ object CredentialRedactor {
 
     /** Cheap first pass: most log lines name none of these and skip the patterns. */
     private val mayContainSecret = Regex(
-        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash|imgur|osk|pk|signup|aggcode|" +
+        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash|imgur|osk|pk|" +
+            "signup|aggcode|exchangerate|" +
             "number|pin|claim|barcode|redeem",
         RegexOption.IGNORE_CASE
     )
@@ -128,6 +133,7 @@ object CredentialRedactor {
         result = formValue.replace(result) { "${it.groupValues[1]}=$MASK" }
         result = encodedFormValue.replace(result) { "${it.groupValues[1]}%3D$MASK" }
         result = imgurImageUrl.replace(result) { "${it.groupValues[1]}$MASK" }
+        result = exchangeRateApiKey.replace(result) { "${it.groupValues[1]}$MASK" }
         return bearerValue.replace(result) { "Bearer $MASK" }
     }
 
@@ -157,20 +163,30 @@ object CredentialRedactor {
     }
 
     /**
-     * An [HttpLoggingInterceptor] at [level] that masks the credential headers
-     * and passes every line through [redact] before [sink] sees it. The only
-     * way an HTTP client in this app may log its traffic. Pass
-     * [maskRedemptionValues] false only on a test network ([LogPrivacy.fullDetail]).
+     * The HTTP logger every client in the app uses: one policy (rule 6.10).
+     *
+     * Full bodies when [fullDetail], which a caller passes only for a service
+     * whose test backend it is talking to on a test network
+     * ([LogPrivacy.fullDetail]), or when a developer sets `httpBodyLogging=true`
+     * in local.properties ([developerOverride], debug builds only). Otherwise
+     * request lines only (method, URL, status, timing). Never decided by
+     * `BuildConfig.DEBUG`: `prodDebug` is mainnet on the live services.
+     *
+     * Credentials are masked in every case, and gift card redemption values
+     * unless bodies are logged in full. [sink] is the caller's slf4j logger,
+     * so every client writes to both wallet.log and logcat.
      */
     @JvmStatic
     @JvmOverloads
     fun httpLoggingInterceptor(
-        level: HttpLoggingInterceptor.Level,
-        maskRedemptionValues: Boolean = true,
-        sink: HttpLoggingInterceptor.Logger = HttpLoggingInterceptor.Logger.DEFAULT
-    ): HttpLoggingInterceptor =
-        HttpLoggingInterceptor { message -> sink.log(redact(message, maskRedemptionValues)) }.apply {
-            this.level = level
+        fullDetail: Boolean,
+        developerOverride: Boolean = BuildConfig.HTTP_BODY_LOGGING,
+        sink: HttpLoggingInterceptor.Logger
+    ): HttpLoggingInterceptor {
+        val bodies = fullDetail || developerOverride
+        return HttpLoggingInterceptor { message -> sink.log(redact(message, maskRedemptionValues = !bodies)) }.apply {
+            level = if (bodies) HttpLoggingInterceptor.Level.BODY else HttpLoggingInterceptor.Level.BASIC
             SECRET_HEADERS.forEach { redactHeader(it) }
         }
+    }
 }

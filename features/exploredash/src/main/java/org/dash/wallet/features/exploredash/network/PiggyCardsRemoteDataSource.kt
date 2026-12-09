@@ -18,7 +18,6 @@ package org.dash.wallet.features.exploredash.network
 
 import okhttp3.Authenticator
 import okhttp3.OkHttpClient
-import okhttp3.logging.HttpLoggingInterceptor
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.money.DashNetworks
@@ -76,11 +75,9 @@ class PiggyCardsRemoteDataSource @Inject constructor(
     }
 
     private fun getOkHttpClient(authenticator: Authenticator? = null): OkHttpClient {
-        // Card numbers, PINs and claim links are logged in full only on a test network (rule 6.1).
-        val loggingInterceptor = CredentialRedactor.httpLoggingInterceptor(
-            HttpLoggingInterceptor.Level.BODY,
-            maskRedemptionValues = !LogPrivacy.fullDetail(walletData.networkId)
-        ) { log.info(it) }
+        // Bodies only against PiggyCards' dev backend on a test network (rule 6.10).
+        val fullDetail = LogPrivacy.fullDetail(walletData.networkId)
+        val loggingInterceptor = CredentialRedactor.httpLoggingInterceptor(fullDetail) { log.info(it) }
 
         return OkHttpClient.Builder()
             .connectTimeout(20.seconds.toJavaDuration())

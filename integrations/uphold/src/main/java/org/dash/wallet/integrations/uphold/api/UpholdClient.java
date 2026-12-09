@@ -89,7 +89,7 @@ public class UpholdClient {
 
         String baseUrl = UpholdConstants.CLIENT_BASE_URL;
         HttpLoggingInterceptor loggingIntercepter =
-                CredentialRedactor.httpLoggingInterceptor(HttpLoggingInterceptor.Level.BODY, true, message -> log.info(message));
+                CredentialRedactor.httpLoggingInterceptor(UpholdConstants.INSTANCE.isSandbox(), message -> log.info(message));
         OkHttpClient okClient = new OkHttpClient.Builder()
                 .addInterceptor(headerInterceptor)
                 .addInterceptor(loggingIntercepter)

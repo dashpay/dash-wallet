@@ -25,6 +25,7 @@ through SLF4J with the cause; never `printStackTrace`, and never swallow the cau
 Public txids do not make their link to this wallet public (#1601). The pattern: return `NOT_SHARED` without computing
 anything.
 
+
 **6.5 Wallet wipe/reset.**
 - SDK secret erasure is a checked postcondition.
 - Fence every secret writer before erasing (`WalletSecretWriteFence`).
@@ -50,3 +51,12 @@ anything.
 - Pin the exact timestamped artifact you tested, e.g. `'0.1.0-v42int28-20261002.062748-1'`, and add a comment naming the
   release to move to (#1597, #1584, #1564).
 - Where no immutable artifact exists yet, the bot accepts it as an explicitly deferred production-release gate.
+
+**6.10 Every HTTP client logs through `CredentialRedactor.httpLoggingInterceptor`, one policy.** Full bodies only
+against a service's test backend on a test network: CTX staging, PiggyCards dev, the Uphold sandbox
+(`LogPrivacy.fullDetail(networkId)`). Request lines only (method, URL, status, timing) everywhere else, including
+services that are live on every network (Coinbase, Maya, SwapKit, the rate APIs) and the shared
+`Constants.HTTP_CLIENT`. Never gate on `BuildConfig.DEBUG`. Log through the caller's slf4j logger, so the output
+reaches both wallet.log and logcat. Credentials are masked in every case. To see full bodies while debugging, set
+`httpBodyLogging=true` in your own `local.properties` (never committed). It applies to debug builds only:
+release builds hard-code `BuildConfig.HTTP_BODY_LOGGING` to false, and CI never sets it.
