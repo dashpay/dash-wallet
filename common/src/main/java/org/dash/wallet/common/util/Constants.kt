@@ -84,7 +84,8 @@ object Constants {
         .writeTimeout(20, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .addInterceptor(
-            CredentialRedactor.httpLoggingInterceptor(fullDetail = false) { log.info(it) }
+            // Payment invoices go through this client, and their paths are private (rule 6.10).
+            CredentialRedactor.httpLoggingInterceptor(fullDetail = false, hostOnlyUrls = true) { log.info(it) }
         )
         .build()
     @JvmField

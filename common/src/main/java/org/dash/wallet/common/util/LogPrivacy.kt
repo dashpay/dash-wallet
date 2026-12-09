@@ -17,7 +17,7 @@
 
 package org.dash.wallet.common.util
 
-import org.dash.wallet.common.money.DashNetworks
+import org.dash.wallet.common.payments.parsers.AddressNetwork
 import java.net.URI
 import java.net.URISyntaxException
 
@@ -31,12 +31,15 @@ import java.net.URISyntaxException
  */
 object LogPrivacy {
     /**
-     * Whether 6.1 material may be logged in full on [networkId]: only on a test network. Never
-     * decided by `BuildConfig.DEBUG`: a mainnet debug build (`prodDebug`) uses the live services.
-     * An unknown network is treated as mainnet.
+     * Whether 6.1 material may be logged in full on [networkId]: only on a known Dash test network,
+     * testnet (which staging builds use too) or a devnet (`org.dash.dev`, `org.dash.dev.<name>`).
+     * Any other id, unknown or mainnet, is treated as mainnet. Never decided by `BuildConfig.DEBUG`:
+     * a mainnet debug build (`prodDebug`) uses the live services.
      */
     @JvmStatic
-    fun fullDetail(networkId: String?): Boolean = networkId != null && networkId != DashNetworks.MAINNET
+    fun fullDetail(networkId: String?): Boolean = networkId == AddressNetwork.ID_TESTNET ||
+        networkId == AddressNetwork.ID_DEVNET ||
+        networkId?.startsWith(AddressNetwork.ID_DEVNET + ".") == true
 
     /** [value] as a log line may show it: in full when [fullDetail], otherwise only its length. */
     @JvmStatic

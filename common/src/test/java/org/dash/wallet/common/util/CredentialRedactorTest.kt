@@ -339,4 +339,19 @@ class CredentialRedactorTest {
             redact("--> GET https://v6.exchangerate-api.com/v6/cb83a189f4780ccfde2883d6/latest/USD")
         )
     }
+
+    @Test
+    fun httpLoggingInterceptor_hostOnlyUrls_dropsThePathAndQuery() {
+        val logged = mutableListOf<String>()
+
+        logOneCall(
+            CredentialRedactor.httpLoggingInterceptor(fullDetail = false, hostOnlyUrls = true, developerOverride = false) {
+                logged += it
+            }
+        )
+
+        val text = logged.joinToString("\n")
+        assertTrue(text, text.contains("--> GET https://api.example.test"))
+        assertFalse(text, text.contains("gift-cards"))
+    }
 }

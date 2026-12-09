@@ -97,6 +97,9 @@ object CredentialRedactor {
     /** An Imgur image URL whose last segment is the delete hash: `DELETE /3/image/<deletehash>`. */
     private val imgurImageUrl = Regex("(api\\.imgur\\.com/3/image/)[A-Za-z0-9]+", RegexOption.IGNORE_CASE)
 
+    /** A URL, with its scheme and host as group 1 and the rest after it. */
+    private val urlPathAndQuery = Regex("(https?://[^/\\s?#]+)[^\\s]*", RegexOption.IGNORE_CASE)
+
     /** The exchangerate-api.com URL, whose first path segment after `/v6/` is the API key. */
     private val exchangeRateApiKey = Regex("(exchangerate-api\\.com/v6/)[A-Za-z0-9]+", RegexOption.IGNORE_CASE)
     private val bearerValue = Regex("\\bBearer\\s+[A-Za-z0-9._~+/=-]+", RegexOption.IGNORE_CASE)
@@ -173,18 +176,25 @@ object CredentialRedactor {
      * `BuildConfig.DEBUG`: `prodDebug` is mainnet on the live services.
      *
      * Credentials are masked in every case, and gift card redemption values
-     * unless bodies are logged in full. [sink] is the caller's slf4j logger,
-     * so every client writes to both wallet.log and logcat.
+     * unless bodies are logged in full. [hostOnlyUrls] logs each URL as its
+     * scheme and host, for a client whose paths are private, such as payment
+     * invoices. [sink] is the caller's slf4j logger, so every client writes to
+     * both wallet.log and logcat.
      */
     @JvmStatic
     @JvmOverloads
     fun httpLoggingInterceptor(
         fullDetail: Boolean,
+        hostOnlyUrls: Boolean = false,
         developerOverride: Boolean = BuildConfig.HTTP_BODY_LOGGING,
         sink: HttpLoggingInterceptor.Logger
     ): HttpLoggingInterceptor {
         val bodies = fullDetail || developerOverride
-        return HttpLoggingInterceptor { message -> sink.log(redact(message, maskRedemptionValues = !bodies)) }.apply {
+        val shortenUrls = hostOnlyUrls && !bodies
+        return HttpLoggingInterceptor { message ->
+            val text = if (shortenUrls) urlPathAndQuery.replace(message) { it.groupValues[1] } else message
+            sink.log(redact(text, maskRedemptionValues = !bodies))
+        }.apply {
             level = if (bodies) HttpLoggingInterceptor.Level.BODY else HttpLoggingInterceptor.Level.BASIC
             SECRET_HEADERS.forEach { redactHeader(it) }
         }

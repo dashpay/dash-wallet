@@ -55,8 +55,8 @@ anything.
 **6.10 Every HTTP client logs through `CredentialRedactor.httpLoggingInterceptor`, one policy.** Full bodies only
 against a service's test backend on a test network: CTX staging, PiggyCards dev, the Uphold sandbox
 (`LogPrivacy.fullDetail(networkId)`). Request lines only (method, URL, status, timing) everywhere else, including
-services that are live on every network (Coinbase, Maya, SwapKit, the rate APIs) and the shared
-`Constants.HTTP_CLIENT`. Never gate on `BuildConfig.DEBUG`. Log through the caller's slf4j logger, so the output
+services that are live on every network (Coinbase, Maya, SwapKit, the rate APIs). The shared `Constants.HTTP_CLIENT`
+carries payment invoices, whose paths are private, so it logs each URL as its scheme and host only (`hostOnlyUrls`). Never gate on `BuildConfig.DEBUG`. Log through the caller's slf4j logger, so the output
 reaches both wallet.log and logcat. Credentials are masked in every case. To see full bodies while debugging, set
 `httpBodyLogging=true` in your own `local.properties` (never committed). It applies to debug builds only:
 release builds hard-code `BuildConfig.HTTP_BODY_LOGGING` to false, and CI never sets it.
