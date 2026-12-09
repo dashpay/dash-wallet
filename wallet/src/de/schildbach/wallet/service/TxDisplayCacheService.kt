@@ -376,6 +376,7 @@ class TxDisplayCacheService @Inject constructor(
                         throw e
                     } catch (e: Exception) {
                         log.warn("group factory hydration from cache failed; the next emission retries it", e)
+                        historyInitRetry.schedule()
                         return@flatMapLatest emptyFlow()
                     }
                 } else {
@@ -424,14 +425,14 @@ class TxDisplayCacheService @Inject constructor(
                 // swap-orders table by txid and needs no dashj wrapper, so it must not be
                 // gated on either the changedIds diff below or on the wrapper being
                 // resolvable (see reconcileSwapRows).
-                reconcileSafely("swap rows") { reconcileSwapRows() }
+                if (!reconcileSafely("swap rows") { reconcileSwapRows() }) metadataRetry.schedule()
                 // Gift-card rows and mixing-group memos the same way, for the same reason.
-                reconcileSafely("gift card rows") { reconcileGiftCardRows() }
+                if (!reconcileSafely("gift card rows") { reconcileGiftCardRows() }) metadataRetry.schedule()
 
                 // Against what the rows were last decorated with, not the previous
                 // emission, plus every row an emission that failed below had started on.
                 val changedIds = metadataAppliedToRows.startApplying(newMetadata).mapTo(HashSet()) { it.toString() }
-                reconcileSafely("group memos") { reconcileGroupMemos(changedIds) }
+                if (!reconcileSafely("group memos") { reconcileGroupMemos(changedIds) }) metadataRetry.schedule()
 
                 if (changedIds.isEmpty()) {
                     // PresentableTxMetadata.equals ignores the decoded icon bitmap, so a
@@ -719,11 +720,13 @@ class TxDisplayCacheService @Inject constructor(
                 // just inserted or re-stamped may have lost (or never had) its swap
                 // decoration. Re-derive it from the swap orders before refreshing the
                 // readers, so the list never settles on a plain "Sending" row for a swap.
-                reconcileSafely("swap rows") { reconcileSwapRows() }
+                if (!reconcileSafely("swap rows") { reconcileSwapRows() }) metadataRetry.schedule()
                 // Nor of gift cards: a purchase it inserted is a plain send until now.
-                reconcileSafely("gift card rows") { reconcileGiftCardRows() }
+                if (!reconcileSafely("gift card rows") { reconcileGiftCardRows() }) metadataRetry.schedule()
                 // Nor of memos: a mixing group it just created has none.
-                reconcileSafely("group memos") { reconcileGroupMemos(changedTxIds = null) }
+                if (!reconcileSafely("group memos") { reconcileGroupMemos(changedTxIds = null) }) {
+                    metadataRetry.schedule()
+                }
                 _currentPagingSource.value?.invalidate()
             }
             .catch { e -> log.error("display cache refresh bus flow error", e) }
@@ -1890,17 +1893,19 @@ class TxDisplayCacheService @Inject constructor(
      * Run one decoration reconciler so that its failure does not end the observer
      * it runs in: the `catch` of those flows completes the subscription, and no
      * later metadata emission or write signal would reach the history again. A
-     * failed reconcile is retried on the next trigger.
+     * failed reconcile is retried on the next trigger: false is returned for the
+     * caller to arrange one, since a settled wallet may never produce another.
      */
-    private suspend fun reconcileSafely(what: String, block: suspend () -> Unit) {
+    private suspend fun reconcileSafely(what: String, block: suspend () -> Unit): Boolean =
         try {
             block()
+            true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             log.warn("{} reconcile failed; retried on the next trigger", what, e)
+            false
         }
-    }
 
     private fun computeFilterFlags(wrapper: TransactionWrapper): Int {
         if (wrapper is CoinJoinMixingTxSet) return dashjFilterFlags(isCoinJoinSet = true)
