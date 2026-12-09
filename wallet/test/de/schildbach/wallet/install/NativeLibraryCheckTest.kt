@@ -19,90 +19,80 @@ package de.schildbach.wallet.install
 
 import de.schildbach.wallet.install.NativeLibraryCheck.State
 import org.junit.Assert.assertEquals
-import org.junit.Rule
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.junit.rules.TemporaryFolder
-import java.io.IOException
 
 class NativeLibraryCheckTest {
 
-    @get:Rule
-    val tmp = TemporaryFolder()
+    private val abiDir = "/data/app/x/base.apk!/lib/arm64-v8a"
 
-    private val base = "/data/app/x/base.apk"
-    private val armSplit = "/data/app/x/split_config.arm64_v8a.apk"
-    private val arm64 = listOf("arm64-v8a", "armeabi-v7a", "armeabi")
-
-    private fun libs(abi: String) = NativeLibraryCheck.REQUIRED_LIBRARIES.map { "lib/$abi/$it" }
-
-    private fun check(
-        apks: Map<String, Collection<String>?>,
-        abis: List<String> = arm64,
-        nativeDir: String? = null
-    ): State = NativeLibraryCheck.inspect(apks.keys.toList(), nativeDir, abis) { path ->
-        apks[path] ?: throw IOException("unreadable")
-    }
+    /** A class loader lookup that finds exactly [present]. */
+    private fun check(present: Collection<String>): State =
+        NativeLibraryCheck.inspect { name -> if (name in present) "$abiDir/lib$name.so" else null }
 
     @Test
-    fun playInstallWithAbiSplit_isPresent() {
-        assertEquals(State.PRESENT, check(mapOf(armSplit to libs("arm64-v8a"), base to emptyList())))
-    }
-
-    @Test
-    fun universalApk_isPresent() {
-        assertEquals(State.PRESENT, check(mapOf(base to libs("arm64-v8a") + libs("x86_64"))))
+    fun everyLibraryFound_isPresent() {
+        assertEquals(State.PRESENT, check(NativeLibraryCheck.REQUIRED_LIBRARIES))
     }
 
     // The 12.0.2 crash: the base APK of a bundle installed without its config.<abi> split.
     @Test
-    fun baseApkOnly_isMissing() {
-        assertEquals(State.MISSING, check(mapOf(base to emptyList())))
+    fun noLibraryFound_isMissing() {
+        assertEquals(State.MISSING, check(emptyList()))
     }
 
     @Test
-    fun librariesOnlyForAnotherAbi_isMissing() {
-        assertEquals(State.MISSING, check(mapOf(base to libs("x86_64"))))
+    fun eachRequiredLibraryAbsent_isMissing() {
+        for (absent in NativeLibraryCheck.REQUIRED_LIBRARIES) {
+            assertEquals(absent, State.MISSING, check(NativeLibraryCheck.REQUIRED_LIBRARIES - absent))
+        }
     }
 
     @Test
-    fun oneRequiredLibraryAbsent_isMissing() {
-        assertEquals(State.MISSING, check(mapOf(base to libs("arm64-v8a").drop(1))))
+    fun requiredSet_coversStartupLibrariesOnly() {
+        val required = NativeLibraryCheck.REQUIRED_LIBRARIES
+        assertTrue(required.containsAll(listOf("sdklib", "dash_sdk_jni", "dashjbls", "pthread")))
+        // dashj's X11 falls back to Java hashing without its library.
+        assertFalse("x11" in required)
     }
 
     @Test
-    fun x86_64Emulator_isPresent() {
-        assertEquals(
-            State.PRESENT,
-            check(mapOf(base to libs("arm64-v8a") + libs("x86_64")), abis = listOf("x86_64", "x86"))
+    fun lookupThrows_isUnknown() {
+        assertEquals(State.UNKNOWN, NativeLibraryCheck.inspect { throw IllegalStateException("boom") })
+    }
+
+    @Test
+    fun lookupThrowsLinkageError_isUnknown() {
+        assertEquals(State.UNKNOWN, NativeLibraryCheck.inspect { throw NoSuchMethodError("findLibrary") })
+    }
+
+    @Test
+    fun lookupThrowsAfterAMiss_isUnknown() {
+        var calls = 0
+        val state = NativeLibraryCheck.inspect {
+            if (calls++ == 0) null else throw SecurityException("denied")
+        }
+        assertEquals(State.UNKNOWN, state)
+    }
+
+    @Test
+    fun crashReportingComponents_runOnAnIncompleteInstall() {
+        val factory = WalletAppComponentFactory.Companion
+        assertTrue(factory.isCrashReportingComponent("com.google.firebase.provider.FirebaseInitProvider"))
+        assertTrue(
+            factory.isCrashReportingComponent(
+                "com.google.android.datatransport.runtime.scheduling.jobscheduling.JobInfoSchedulerService"
+            )
         )
-    }
-
-    @Test
-    fun unreadableApk_isUnknown_evenWhenOthersLackLibraries() {
-        assertEquals(State.UNKNOWN, check(mapOf(armSplit to null, base to emptyList())))
-    }
-
-    @Test
-    fun unreadableApk_afterLibrariesFound_isPresent() {
-        assertEquals(State.PRESENT, check(mapOf(armSplit to libs("arm64-v8a"), base to null)))
-    }
-
-    @Test
-    fun noAbisOrNoApks_isUnknown() {
-        assertEquals(State.UNKNOWN, check(mapOf(base to emptyList()), abis = emptyList()))
-        assertEquals(State.UNKNOWN, check(emptyMap()))
-    }
-
-    @Test
-    fun extractedLibraries_arePresent_withoutReadingApks() {
-        val dir = tmp.newFolder("lib")
-        NativeLibraryCheck.REQUIRED_LIBRARIES.forEach { java.io.File(dir, it).createNewFile() }
-        assertEquals(State.PRESENT, check(mapOf(base to null), nativeDir = dir.path))
-    }
-
-    @Test
-    fun emptyNativeLibraryDir_fallsBackToApks() {
-        val dir = tmp.newFolder("lib")
-        assertEquals(State.MISSING, check(mapOf(base to emptyList()), nativeDir = dir.path))
+        assertTrue(
+            factory.isCrashReportingComponent(
+                "com.google.android.datatransport.runtime.scheduling.jobscheduling." +
+                    "AlarmManagerSchedulerBroadcastReceiver"
+            )
+        )
+        assertFalse(factory.isCrashReportingComponent("de.schildbach.wallet.service.BootstrapReceiver"))
+        assertFalse(factory.isCrashReportingComponent("androidx.work.impl.background.systemjob.SystemJobService"))
+        assertFalse(factory.isCrashReportingComponent("androidx.startup.InitializationProvider"))
     }
 }

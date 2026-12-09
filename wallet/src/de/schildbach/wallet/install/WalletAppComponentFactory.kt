@@ -34,9 +34,14 @@ import androidx.core.app.CoreComponentFactory
  * every component. When [NativeLibraryCheck] finds the libraries affirmatively
  * missing, it returns inert stand-ins instead of the real classes, so nothing
  * that could load native code ever runs: no Hilt graph, no
- * `WalletApplication.onCreate`, no receiver, service, job or provider. Every
- * activity becomes [IncompleteInstallActivity], which asks the user to install
- * the app from Google Play.
+ * `WalletApplication.onCreate`, no receiver, service, job or provider of the
+ * wallet or AndroidX. Every activity becomes [IncompleteInstallActivity], which
+ * asks the user to install the app from Google Play.
+ *
+ * Firebase's own components run as usual: its init provider sets up FirebaseApp,
+ * and DataTransport's scheduler job and alarm receiver retry the upload of the
+ * Crashlytics report that [IncompleteInstallApplication] queues. None of them
+ * load the wallet's native code.
  *
  * In every other case ([NativeLibraryCheck.State.PRESENT] or
  * [NativeLibraryCheck.State.UNKNOWN]) it defers to [CoreComponentFactory], the
@@ -45,7 +50,7 @@ import androidx.core.app.CoreComponentFactory
 class WalletAppComponentFactory : CoreComponentFactory() {
 
     override fun instantiateClassLoader(cl: ClassLoader, aInfo: ApplicationInfo): ClassLoader {
-        NativeLibraryCheck.inspectOnce(aInfo)
+        NativeLibraryCheck.inspectOnce(cl, aInfo)
         return super.instantiateClassLoader(cl, aInfo)
     }
 
@@ -66,7 +71,7 @@ class WalletAppComponentFactory : CoreComponentFactory() {
     }
 
     override fun instantiateReceiver(cl: ClassLoader, className: String, intent: Intent?): BroadcastReceiver {
-        return if (NativeLibraryCheck.isIncompleteInstall) {
+        return if (NativeLibraryCheck.isIncompleteInstall && !isCrashReportingComponent(className)) {
             InertReceiver()
         } else {
             super.instantiateReceiver(cl, className, intent)
@@ -74,7 +79,7 @@ class WalletAppComponentFactory : CoreComponentFactory() {
     }
 
     override fun instantiateService(cl: ClassLoader, className: String, intent: Intent?): Service {
-        if (!NativeLibraryCheck.isIncompleteInstall) {
+        if (!NativeLibraryCheck.isIncompleteInstall || isCrashReportingComponent(className)) {
             return super.instantiateService(cl, className, intent)
         }
         // A job that the scheduler binds expects a JobService binder. Loading the
@@ -90,17 +95,24 @@ class WalletAppComponentFactory : CoreComponentFactory() {
     }
 
     override fun instantiateProvider(cl: ClassLoader, className: String): ContentProvider {
-        // Firebase's provider only sets up FirebaseApp, which the incomplete-install
-        // application uses to report the install to Crashlytics. Every other provider
-        // (the wallet's own, AndroidX startup, WorkManager) is replaced.
-        return if (NativeLibraryCheck.isIncompleteInstall && className != FIREBASE_INIT_PROVIDER) {
+        // Every provider but Firebase's (the wallet's own, AndroidX startup,
+        // WorkManager) is replaced.
+        return if (NativeLibraryCheck.isIncompleteInstall && !isCrashReportingComponent(className)) {
             InertProvider()
         } else {
             super.instantiateProvider(cl, className)
         }
     }
 
-    private companion object {
-        const val FIREBASE_INIT_PROVIDER = "com.google.firebase.provider.FirebaseInitProvider"
+    internal companion object {
+        /**
+         * Firebase's init provider and DataTransport's upload scheduler (its
+         * `JobInfoSchedulerService` and `AlarmManagerSchedulerBroadcastReceiver`), which
+         * the incomplete-install application needs to deliver its Crashlytics report.
+         */
+        fun isCrashReportingComponent(className: String): Boolean {
+            return className == "com.google.firebase.provider.FirebaseInitProvider" ||
+                className.startsWith("com.google.android.datatransport.")
+        }
     }
 }
