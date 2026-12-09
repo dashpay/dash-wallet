@@ -19,7 +19,8 @@ checkout at `075a0647cd`. What changed for DashConnect since int36:
 - PR-2 (#5421), PR-3 (#5715) and PR-6 (#5419) still have no Kotlin binding in int04.
 - #5588 merged on 2026-12-07, after `075a0647cd`, so it is not in int04.
 - Found while checking, true of int36 too: `SignerNative` is `internal`, so wallet Kotlin cannot register its own
-  `NativeSignerBridge` (see [Signing](#signing)). The delegating signer may need a small SDK change after all.
+  `NativeSignerBridge` (see [Signing](#signing)). The delegating signer needs a small SDK change after all: **PR-7**,
+  added 2026-12-08, which HashEngineering writes.
 
 Updated 2026-11-12 for SDK 5.1.0-int36. `feat/kotlin-sdk-phase-1`, and so this branch, pins
 `dashSdkVersion = '5.1.0-int36-20261106.165805-1'`. The `dash-st:` decoder (PR-1,
@@ -42,7 +43,8 @@ shrink to the #5421 binding alone if Android adopts iOS's consent model (an open
 needed for the calls it named.
 
 Updated 2026-11-17 with the maintainer's answers to the three open questions (see [Decisions](#decisions-2026-11-17)).
-HashEngineering writes the Kotlin/JNI bindings for PR-2 (#5421), PR-3 (#5715) and PR-6 (#5419). Android adopts
+HashEngineering writes the Kotlin/JNI bindings for PR-2 (#5421), PR-3 (#5715) and PR-6 (#5419), and since 2026-12-08
+PR-7 (a public signer handle for a wallet `NativeSignerBridge`). Android adopts
 iOS's contract-group consent model, so PR-2 is the #5421 binding alone and there is no member query. DashConnect does
 not run before the cutover: one SDK implementation, no legacy path, and the kotlin-platform calls go in the same
 change.
@@ -57,7 +59,8 @@ DashConnect code. This plan moves DashConnect onto the new SDK and marks the poi
 
 The maintainer answered the plan's three open questions, and settled how DashConnect looks before the cutover:
 
-1. **Bindings.** HashEngineering writes the Kotlin/JNI bindings: PR-2 (#5421), PR-3 (#5715) and PR-6 (#5419).
+1. **Bindings.** HashEngineering writes the Kotlin/JNI bindings: PR-2 (#5421), PR-3 (#5715), PR-6 (#5419) and
+   PR-7 (a public signer handle for a wallet `NativeSignerBridge`; added 2026-12-08, see [Signing](#signing)).
    PR-1, PR-4 and PR-5 stay as they are; they depend on the phase 0 checks.
 2. **Contract-group consent: the iOS model.** The wallet reads the group's owner and `adminIds` only (#5421). A
    group with admins, or whose admins can't be read, is treated as administered, and the approve sheet warns that
@@ -85,7 +88,7 @@ the DashConnect part of it:
 
 | #1540 step | DashConnect (this plan) |
 |---|---|
-| 1. Resolve hard SDK gaps | This doc is the DashConnect half of step 1. What still blocks is the three bindings (PR-2, PR-3, PR-6), the SDK bump and the phase 0 testnet checks; token purchase also depends on PR-1. Encrypted txMetadata is out of scope here. |
+| 1. Resolve hard SDK gaps | This doc is the DashConnect half of step 1. What still blocks is the four bindings (PR-2, PR-3, PR-6, PR-7), the SDK bump and the phase 0 testnet checks; token purchase also depends on PR-1. Encrypted txMetadata is out of scope here. |
 | 2. Remove hidden `Platform` dependencies | Step 2 is [#1716](https://github.com/dashpay/dash-wallet/pull/1716) ("remove the hidden dependencies on the legacy Platform client"), which this doc sits on. It adds a wallet-owned contract-ID registry, `service/platform/SystemContractIds.kt`, for `dpns`, `dashpay`, `wallet-utils` and `identity-verify`. For an app name it does not know, it returns null and the caller asks the legacy client. DashConnect's app, `app-connect-system` (`AppConnectSession.kt:64`), is not in the registry: `register()` (:504) adds it to the legacy client's `apps` at runtime, so DashConnect still uses the legacy client, as the [call map](#call-map) shows. #1716 changes no DashConnect code; it only updates two DashConnect tests for its new constructor arguments and moves one balance stub to `sdkIdentityQueries.creditBalance`. DashConnect adds nothing to step 2; its `Platform` uses go in the DashConnect change itself. #1716 also builds the legacy client on first use, so on a wallet that has not used it yet, opening DashConnect can be what builds it and loads `libsdklib`. That is expected until DashConnect moves. It is untested on a device. |
 | 3. Port reads, removing each fallback after a parity check | DashConnect does not follow the read-then-write order. It has no legacy path before the cutover ([Decisions](#decisions-2026-11-17)), so its reads and writes move in one change. There is no parity period and no fallback to remove. |
 | 4. Port writes and recovery; a write with an uncertain outcome is never retried as a new write | Same single change. The no-retry rule is met by the iOS-style outcome handling in [Phase 4](#phase-4-move-reads-then-writes): record an intent, no retry, read again on a non-consensus failure, and report a failed purchase as "outcome unknown". |
@@ -204,8 +207,9 @@ The new SDK takes a `signerHandle`. `ffi.NativeSignerBridge` is public and abstr
 `SignerNative.createSigner(bridge)` and answers with `completeSign`. But `SignerNative` is
 `internal` (`ffi/SignerNative.kt:7`, in int36 too), so wallet Kotlin cannot call
 `createSigner` or `completeSign`; only Java can reach them, through the object's instance,
-which is not a supported API. A wallet signer needs a public factory for a signer handle (a
-small SDK change) or that Java workaround; the plan had missed this. int04 replaced int36's
+which is not a supported API. A wallet signer needs a small SDK change, **PR-7** (a public
+signer-handle factory, or `KeystoreSigner.withAdditionalSigningKeys` as on iOS); the plan had
+missed this. HashEngineering writes PR-7, and the wallet does not go through Java. int04 replaced int36's
 `SignerNative.signWithPrivateKey(privateKey, network, data)` with
 `signWithIdentityPrivateKey(keyType, publicKey, privateKey, network, data)`, which checks in
 Rust that the private key is the key's before it signs; a custom signer that signs inside
@@ -262,7 +266,7 @@ neither bound). The iOS column is still iOS at `b2f006996`, not re-read for this
 
 | Operation | iOS | Kotlin int04 |
 |---|---|---|
-| Identity update (login, disconnect) | `ManagedPlatformWallet.updateIdentity(..., signer:)` → `platform_wallet_update_identity_with_signer` (PDS:2204-2209 login, PDS:3481-3490 disconnect). Rust picks the MASTER key (`rs-platform-wallet .../network/update.rs:150`). Wrapped in `signer.withAdditionalSigningKeys(derivedKeys)` (platform#4273) so the new app keys can sign; they are never stored. | `IdentityUpdates.update` reaches the same Rust, so MASTER is chosen the same way (at `075a0647cd` through the rs-sdk rule, `update.rs:178`, after a refetch, #5683). `KeystoreSigner` has no `withAdditionalSigningKeys`, but `NativeSignerBridge` is public, so the wallet can write a delegating signer. Registering it needs `SignerNative.createSigner`, which is `internal` in int36 and int04, so a public factory (a small SDK change) or a Java call (see [Signing](#signing)). |
+| Identity update (login, disconnect) | `ManagedPlatformWallet.updateIdentity(..., signer:)` → `platform_wallet_update_identity_with_signer` (PDS:2204-2209 login, PDS:3481-3490 disconnect). Rust picks the MASTER key (`rs-platform-wallet .../network/update.rs:150`). Wrapped in `signer.withAdditionalSigningKeys(derivedKeys)` (platform#4273) so the new app keys can sign; they are never stored. | `IdentityUpdates.update` reaches the same Rust, so MASTER is chosen the same way (at `075a0647cd` through the rs-sdk rule, `update.rs:178`, after a refetch, #5683). `KeystoreSigner` has no `withAdditionalSigningKeys`, but `NativeSignerBridge` is public, so the wallet can write a delegating signer. Registering it needs `SignerNative.createSigner`, which is `internal` in int36 and int04, so it waits on **PR-7** (a public signer-handle factory, or `withAdditionalSigningKeys` like iOS; see [Signing](#signing)). |
 | Response document create | No key ID passed; Rust `select_document_signing_key` picks AUTH ECDSA at the document type's security level. | `DocumentTransactions.create` is the same FFI. At `075a0647cd` the Rust choice is `select_document_create_signing_key`, which also checks contract bounds and prefers keys without limits. |
 | Response document delete | Delete by values (`platform_wallet_document_delete_by_values`, #5419), because `loginKeyResponse` is `indexOnly` (PDS:2490-2498). The key is chosen in app code: `selectDocumentSigningKeyId` (PDS:3884-3934), enabled AUTH ECDSA, HIGH before CRITICAL, lowest ID. | Delete by ID only, and since #6228 with no key parameter. Android passes the whole document to kotlin-platform `deleteDocumentSdk` today (`AppConnectSession.kt` ~:572). **New gap, PR-6.** At `075a0647cd` Rust's delete by values also picks the key itself (#6228), so the Kotlin binding takes no key and `selectDocumentSigningKeyId` has no Kotlin counterpart. |
 | Platform time | No time endpoint. The proof-metadata block time of the keys read, `FetchedIdentityPublicKeys.blockTimeMs` (`platform_wallet_fetch_identity_public_keys`, #5715), becomes `snapshot.platformTime` (PDS:1054). It feeds request freshness, binding terms and expiry, and connection expiry. | No keys read with `blockTimeMs`; #5715 is not bound. `PlatformBlocks` (PV15+) has block times but no current Platform time (see [Reads](#reads)). |
@@ -276,9 +280,9 @@ neither bound). The iOS column is still iOS at `b2f006996`, not re-read for this
 Takeaways:
 
 - The remaining Platform work is mostly Kotlin/JNI bindings of Rust that already exists: #5421 (PR-2), #5715
-  (PR-3) and #5419 (PR-6).
+  (PR-3) and #5419 (PR-6), plus PR-7 so the wallet can register its own signer.
 - For identity update and document create, the SDK chooses the key, on iOS and Kotlin alike. What DashConnect needs
-  is a delegating signer that adds the app keys (wallet code, phase 3). iOS chooses the delete key in app code, but
+  is a delegating signer that adds the app keys (wallet code, phase 3, on PR-7). iOS chooses the delete key in app code, but
   at int04's base Rust chooses it for delete by values too (#6228), so the Kotlin path has no app-chosen key. PR-5
   is probably not needed for those calls.
 - #5715 also gives a typed keys read with limits and `expired_at_proof_time`. The Swift KDoc notes that freshness
@@ -302,10 +306,12 @@ needs to land on the line the next int build is cut from.
 | **PR-4** (only if needed) | The current proved contract-key ID for an identity, contract and purpose. | — (depends on phase 0) | kotlin-platform `app_connect.rs` `fetch_current_contract_key_id_with_sdk`. | Probably not needed: #5491 (in int36 and int04) makes `fetchContractKeys` return the proved keys, and iOS reads the current key from the same raw call (PDS:4117-4126, up to 3 tries). Still decided by the phase 0 testnet check. |
 | **PR-5** (probably not needed) | Let the caller choose the signing key on `IdentityUpdates.update` and `DocumentTransactions.create`. | — (depends on phase 0) | If ever needed, it builds on #5588 (public, protocol-14-aware signing-key selection; merged 2026-12-07, after int04's base) and #5961 (open). | Probably not needed for these two calls: Rust picks MASTER for the identity update and, for create, an AUTH key the document type's security level admits and whose contract bounds cover it, on iOS and Kotlin alike. The real need is a delegating signer (wallet code, phase 3). Since #6228 Rust also picks the key for delete, by ID and by values, so PR-6 needs no app-chosen key. Phase 0 still confirms the keys on testnet. |
 | **PR-6** | Delete an index-only document by its values, for Kotlin: bind #5419. | HashEngineering | #5419's `platform_wallet_document_delete_by_values` (merged, in int36's and int04's bases). iOS (pinned to `dabbec09c9`) passes the document's properties and a `signingKeyId` (PDS:2490-2498), and chooses the key in app code (`selectDocumentSigningKeyId`, PDS:3884-3934). At `075a0647cd` the FFI takes the properties and no key ID (#6228, `rs-platform-wallet-ffi/src/document.rs:337`); Rust picks the key. | Rust merged; no Kotlin binding in int04. `DocumentTransactions.delete` is delete-by-ID only, so the SDK path cannot delete `loginKeyResponse` until this lands. No open PR (searched 2026-12-08). |
+| **PR-7** | A supported way for wallet code to get a signer handle from its own `NativeSignerBridge`, so `ConnectSigner` (phase 3) can add the app keys to `KeystoreSigner`. Added 2026-12-08. | HashEngineering | `SignerNative` is `internal object` (`ffi/SignerNative.kt:7`) with `createSigner(bridge)` (:26) and `completeSign` (:37); `NativeSignerBridge` is public and abstract (:111). Only `KeystoreSigner` calls them (`security/KeystoreSigner.kt:74`, :154). Two ways, to be chosen when it is written: (a) a public signer-handle factory (public `createSigner`/`completeSign`, or a wrapper over them): the wallet owns signing and the completion protocol for the extra keys; (b) `KeystoreSigner.withAdditionalSigningKeys`, like iOS (platform#4273): the SDK keeps the completion protocol, and the wallet passes only the keys. | Not in int04. No open PR. **Blocks phase 3.** |
 
 The remaining Platform work is now mostly Kotlin/JNI bindings of Rust that already exists:
 #5421 (PR-2), #5715 (PR-3) and #5419 (PR-6), all three written by HashEngineering. All three
-block the migration, and none is bound in int04. PR-1
+block the migration, and none is bound in int04. HashEngineering also writes PR-7, the public
+signer handle the delegating signer needs; it blocks phase 3. PR-1
 is conditional on the phase 0 price and vector check. PR-4 and PR-5 are probably not needed
 and depend on what the other checks in phase 0 find.
 
@@ -327,6 +333,7 @@ merge commit against `075a0647cd` (int04's base) and `9766bab24a` (int36's).
 | #5961 | Open, stacked on #5588 (base `feat/platform-wallet-signing-requirement`); not in int04 | Don't pick a budgeted or expiring key for data contract create or update. |
 | #5683 | Merged 2026-11-18 (v5.2-dev), in int04, not in int36 | Refetch the identity before building an identity update; see [Key registration](#key-registration). |
 | PR-2, PR-3, PR-6 | Rust merged, in int04's base | #5421, #5715 and #5419 are merged; int04 has no Kotlin binding for any of them, and no open PR binds them (searched 2026-12-08). HashEngineering writes the bindings. |
+| PR-7 | Not started; not in int04 | `SignerNative` is `internal`. HashEngineering writes it (added 2026-12-08). |
 
 ## Phases
 
@@ -334,7 +341,7 @@ merge commit against `075a0647cd` (int04's base) and `9766bab24a` (int36's).
 
 - Check `Identities.fetchContractKeys` against `getCurrentContractKeyId` on testnet (decides PR-4). Since #5491 it returns the proved keys, so PR-4 is probably not needed.
 - Check on testnet which key `IdentityUpdates.update` and `DocumentTransactions.create` sign with. From the Rust and iOS, expect MASTER for the update and, for create, an AUTH key the document type's security level admits and whose contract bounds cover it (unlimited and ECDSA keys first), which would mean PR-5 is not needed. Also check which key Rust picks for the `loginKeyResponse` delete, since the wallet no longer chooses it (#6228).
-- Check that a delegating `NativeSignerBridge` can add the app keys for one identity update, the way iOS's `withAdditionalSigningKeys` does (phase 3), and settle how the wallet gets its signer handle, since `SignerNative.createSigner` is `internal`.
+- Once PR-7 lands, check that a delegating signer can add the app keys for one identity update, the way iOS's `withAdditionalSigningKeys` does (phase 3). PR-7 is needed because `SignerNative.createSigner` is `internal` in int04.
 - Check that after the cutover `KeystoreSigner` holds the identity keys of an identity dashj created before it, since `ConnectSigner` has no dashj fallback (phase 3).
 - Check whether Android's SDK build has the proof-time tolerance that #5715's freshness check needs (see PR-3).
 - Run `StateTransitionParser` on a real `dash-st:` link and on the vectors in `wallet/test/app-connect-vectors.json`, and check that `Token.amount` carries the agreed total price, as its KDoc says (`StateTransitionParser.kt:80-91`), and `tokenCount` the count (decides PR-1). PR-1 closes only if the vectors parse correctly and the price is right; if not, PR-1 becomes a small Platform PR.
@@ -342,7 +349,7 @@ merge commit against `075a0647cd` (int04's base) and `9766bab24a` (int36's).
 
 ### Phase 1: Platform PRs and SDK bump
 
-Open PR-2, PR-3 and PR-6 (HashEngineering's bindings; and PR-1, PR-4 and PR-5 if phase 0 calls for them) in `dashpay/platform` and
+Open PR-2, PR-3, PR-6 and PR-7 (HashEngineering's bindings; and PR-1, PR-4 and PR-5 if phase 0 calls for them) in `dashpay/platform` and
 publish a new `dash-sdk-android` build from the 5.2 line (int04 is cut from v5.2-dev), then bump `dashSdkVersion` and
 `gradle/verification-metadata.xml`.
 
@@ -396,8 +403,10 @@ key to `KeystoreSigner`. The app keys are held only for the operation and never 
 `KeystoreSigner` has no such method in int04 either (it gained only an internal one-key mode,
 `forBoundKey`, for masternode votes). `NativeSignerBridge` is public, so the wallet can write
 the signer, but turning it into a `signerHandle` needs `SignerNative.createSigner`, which is
-`internal` (see [Signing](#signing)): a small SDK change for a public factory, unless the
-wallet goes through Java.
+`internal` (see [Signing](#signing)). So phase 3 waits on **PR-7**: either a public
+signer-handle factory, with which `ConnectSigner` is a wallet `NativeSignerBridge` that signs
+and completes for the app keys itself, or `KeystoreSigner.withAdditionalSigningKeys`, with
+which the SDK keeps the completion protocol and the wallet hands it the app keys, as on iOS.
 
 The rotation search is wallet code, as on iOS (V2L:496-540): derive rotation 0, 1, 2… until a
 key is not on the identity, capped at that purpose's key count, then try the legacy path
