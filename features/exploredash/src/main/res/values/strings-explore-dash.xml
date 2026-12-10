@@ -260,6 +260,11 @@
     <string name="gift_card_refund_pending">This card could not be issued. Your payment is being refunded to your wallet; there is nothing you need to do.</string>
     <string name="gift_card_refunded">This card could not be issued. Your payment was refunded to your wallet.</string>
     <string name="gift_card_refunded_tx">This card could not be issued. Your payment was refunded to your wallet in transaction %s.</string>
+    <string name="gift_card_order_expired_paid">This order expired before your payment was confirmed. CardsRelay will either complete it or return your payment to your wallet; you do not need to pay again.</string>
+    <string name="gift_card_order_cancelled_paid">This order was cancelled. Your payment will be returned to your wallet; you do not need to pay again.</string>
+    <string name="gift_card_partial_refund_pending">%1$d of the cards in this order could not be issued. Their value is being refunded to your wallet.</string>
+    <string name="gift_card_partial_refunded">%1$d of the cards in this order could not be issued. Their value was refunded to your wallet.</string>
+    <string name="gift_card_barcode_value">Barcode</string>
     <string name="gift_card_rejected_order">This order was rejected. Please contact %1$s Support with order id %2$s and transaction id %3$s.</string>
     <string name="gift_card_rejected">The payment has been rejected.  Please contact %s Support with gift card id %s and payment id %s and transaction id %s.</string>
     <string name="gift_card_redeem_url_not_supported">The payment has was made for merchant that supplies a redeem URL, but that is not currently supported.  Please contact %s Support with gift card id %s and payment id %s and transaction id %s.</string>

@@ -75,7 +75,9 @@ data class GiftCardUIState(
     val error: Exception? = null,
     val serviceName: String? = null,
     val status: GiftCardStatus? = null,
-    val queries: Int = 0
+    val queries: Int = 0,
+    /** Information about the order shown under its cards (CardsRelay: cards being refunded). */
+    val notice: ResourceString? = null
 ) {
     private val position: Int get() = giftCards.indexOfFirst { it.index == index }
     val giftCard: GiftCard? get() = position.takeIf { it >= 0 }?.let { giftCards[it] }
@@ -144,6 +146,9 @@ class GiftCardDetailsViewModel @Inject constructor(
                             when {
                                 it.barcodeValue != null && it.barcodeFormat != null ->
                                     Barcode(it.barcodeValue!!, it.barcodeFormat!!)
+                                it.barcodeValue != null ->
+                                    // a value with no format we can draw is shown as text, never as the number
+                                    null
                                 it.number != null ->
                                     // in case the barcodeValue is missing
                                     Barcode(it.number!!, BarcodeFormat.CODE_128)
@@ -530,6 +535,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                                             giftCard.cardNumber,
                                             giftCard.cardPin
                                         )
+                                    } else if (isCardsRelay && !giftCard.cardNumber.isNullOrEmpty()) {
+                                        updateCardsRelayCard(cardIndex, giftCard)
                                     } else if (!giftCard.cardNumber.isNullOrEmpty()) {
                                         updateGiftCard(cardIndex, giftCard.cardNumber, giftCard.cardPin)
                                         log.info("$providerName: saving barcode for: ${giftCard.barcodeUrl}")
@@ -550,18 +557,22 @@ class GiftCardDetailsViewModel @Inject constructor(
                                 uiState.value.copy(
                                     status = giftCard.status,
                                     queries = uiState.value.queries + 1,
-                                    error = null
+                                    error = null,
+                                    notice = if (isCardsRelay) partialRefundNotice(giftCard) else null
                                 )
                             }
 
                             GiftCardStatus.REJECTED -> {
-                                log.error("$providerName returned error: rejected")
-                                analyticsService.logError(
-                                    CTXSpendException("$providerName returned error: rejected", giftCard, ""),
-                                    "$providerName returned error: rejected ${
-                                    giftCard.merchantName
-                                    } for ${giftCard.fiatAmount} ${giftCard.fiatCurrency}"
-                                )
+                                // reported once: a CardsRelay order with a refund to come is still polled
+                                if (uiState.value.status != GiftCardStatus.REJECTED) {
+                                    log.error("$providerName returned error: rejected")
+                                    analyticsService.logError(
+                                        CTXSpendException("$providerName returned error: rejected", giftCard, ""),
+                                        "$providerName returned error: rejected ${
+                                        giftCard.merchantName
+                                        } for ${giftCard.fiatAmount} ${giftCard.fiatCurrency}"
+                                    )
+                                }
                                 val newState = uiState.value.copy(
                                     status = giftCard.status,
                                     queries = uiState.value.queries + 1,
@@ -582,7 +593,10 @@ class GiftCardDetailsViewModel @Inject constructor(
                                         )
                                     }
                                 )
-                                cancelTicker()
+                                // a CardsRelay refund still to come moves on to REFUNDED: keep watching
+                                if (!(isCardsRelay && giftCard.rejectionReason in CardsRelayConstants.REFUND_TO_COME)) {
+                                    cancelTicker()
+                                }
                                 newState
                             }
 
@@ -634,6 +648,16 @@ class GiftCardDetailsViewModel @Inject constructor(
      */
     private fun cardsRelayRejection(giftCard: GiftCardInfo, txid: String): CTXSpendException =
         when (giftCard.rejectionReason) {
+            // The wallet paid, so a payment that reached a closed order is either honoured (a late
+            // payment within 24 hours) or returned: never ask for it again.
+            CardsRelayConstants.REASON_QUOTE_EXPIRED -> CTXSpendException(
+                ResourceString(R.string.gift_card_order_expired_paid),
+                giftCard
+            ).apply { isRefund = true }
+            CardsRelayConstants.REASON_CANCELLED -> CTXSpendException(
+                ResourceString(R.string.gift_card_order_cancelled_paid),
+                giftCard
+            ).apply { isRefund = true }
             CardsRelayConstants.REASON_REFUND_PENDING -> CTXSpendException(
                 ResourceString(R.string.gift_card_refund_pending),
                 giftCard
@@ -651,6 +675,38 @@ class GiftCardDetailsViewModel @Inject constructor(
                 giftCard
             )
         }
+
+    /**
+     * Saves a CardsRelay card in one write: its number and pin, and the barcode it gives as
+     * barcodeValue and barcodeFormat. Without a value the card number is drawn, as for other
+     * providers; a value in a format the wallet cannot draw is kept and shown as text.
+     */
+    private suspend fun updateCardsRelayCard(index: Int, giftCard: GiftCardInfo) {
+        val card = uiState.value.giftCards.find { it.index == index } ?: return
+        val barcodeValue = giftCard.barcodeContent?.takeIf { it.isNotBlank() }
+        applicationScope.launch {
+            metadataProvider.updateGiftCardMetadata(
+                card.copyCard(
+                    number = giftCard.cardNumber,
+                    pin = giftCard.cardPin,
+                    barcodeValue = barcodeValue,
+                    barcodeFormat = barcodeValue?.let { giftCard.barcodeFormat }
+                )
+            )
+        }.join()
+
+        logOnPurchaseEvents(card)
+    }
+
+    /** Some cards of a fulfilled multi-card CardsRelay order could not be issued and are refunded. */
+    private fun partialRefundNotice(giftCard: GiftCardInfo): ResourceString? {
+        val cards = giftCard.partialRefundCards?.takeIf { it > 0 } ?: return null
+        return if (giftCard.partialRefundStatus == CardsRelayConstants.REASON_REFUNDED) {
+            ResourceString(R.string.gift_card_partial_refunded, listOf(cards))
+        } else {
+            ResourceString(R.string.gift_card_partial_refund_pending, listOf(cards))
+        }
+    }
 
     private suspend fun updateGiftCard(index: Int, number: String, pinCode: String?) {
         val giftCard = uiState.value.giftCards.find { it.index == index } ?: return

@@ -41,9 +41,27 @@ data class CardsRelayCard(
     @SerializedName("redeemType") val redeemType: String? = null,
     @SerializedName("number") val number: String? = null,
     @SerializedName("pin") val pin: String? = null,
+    /** A sample picture on mock cards only; it encodes nothing and is never shown. */
     @SerializedName("barcodeUrl") val barcodeUrl: String? = null,
+    /** What the card's barcode encodes; can be present whatever the redeemType. */
+    @SerializedName("barcodeValue") val barcodeValue: String? = null,
+    /** code128, code128a, itf, code39, pdf417, ean13, upca or qr. */
+    @SerializedName("barcodeFormat") val barcodeFormat: String? = null,
     @SerializedName("redeemUrl") val redeemUrl: String? = null,
     @SerializedName("redeemUrlChallenge") val redeemUrlChallenge: String? = null
+)
+
+/**
+ * Set on a multi-card order that ended fulfilled with only some of its cards issued: [cardsRefunded]
+ * cards are refunded. [status] (REFUND_PENDING or REFUNDED) says whether the refund was sent.
+ */
+data class CardsRelayPartialRefund(
+    @SerializedName("cardsRefunded") val cardsRefunded: Int? = null,
+    @SerializedName("status") val status: String? = null,
+    @SerializedName("txId") val txId: String? = null,
+    @SerializedName("cryptoAmount") val cryptoAmount: String? = null,
+    @SerializedName("address") val address: String? = null,
+    @SerializedName("sentAt") val sentAt: String? = null
 )
 
 data class CardsRelayRefund(
@@ -66,11 +84,14 @@ data class CardsRelayOrderResponse(
     @SerializedName("paymentFiatCurrency") val paymentFiatCurrency: String? = null,
     @SerializedName("rate") val rate: String? = null,
     @SerializedName("percentDiscount") val percentDiscount: String? = null,
+    /** The order's saving in signed basis points; exact, where [percentDiscount] is rounded. */
+    @SerializedName("savings") val savings: Int? = null,
     @SerializedName("paymentUrls") val paymentUrls: Map<String, String>? = null,
     @SerializedName("expiresAt") val expiresAt: String? = null,
     @SerializedName("refundAddress") val refundAddress: String? = null,
     @SerializedName("cards") val cards: List<CardsRelayCard>? = null,
-    @SerializedName("refund") val refund: CardsRelayRefund? = null
+    @SerializedName("refund") val refund: CardsRelayRefund? = null,
+    @SerializedName("partialRefund") val partialRefund: CardsRelayPartialRefund? = null
 )
 
 data class CardsRelaySavingsBand(

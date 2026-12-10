@@ -44,6 +44,13 @@ object CardsRelayConstants {
     const val REASON_REFUND_PENDING = "REFUND_PENDING"
     const val REASON_REFUNDED = "REFUNDED"
 
+    /** A payment that reached an order after its window closed, or after CardsRelay cancelled it. */
+    const val REASON_QUOTE_EXPIRED = "QUOTE_EXPIRED"
+    const val REASON_CANCELLED = "CANCELLED"
+
+    /** Rejected orders whose state still moves on (to paid or to REFUNDED): keep polling them. */
+    val REFUND_TO_COME = setOf(REASON_REFUND_PENDING, REASON_QUOTE_EXPIRED, REASON_CANCELLED)
+
     /** CardsRelay merchants are published only in the testnet explore v5 dataset for now. */
     fun isAvailable(networkId: String) = networkId != DashNetworks.MAINNET
 }

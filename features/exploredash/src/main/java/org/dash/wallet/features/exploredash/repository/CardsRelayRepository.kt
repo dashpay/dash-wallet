@@ -16,6 +16,7 @@
  */
 package org.dash.wallet.features.exploredash.repository
 
+import com.google.zxing.BarcodeFormat
 import kotlinx.coroutines.flow.Flow
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.currentReceiveAddressStringOffMain
@@ -211,6 +212,17 @@ class CardsRelayRepository(
             ?: amount.stripTrailingZeros().toPlainString()
     }
 
+    private fun barcodeFormatOf(format: String?): BarcodeFormat? = when (format?.lowercase()) {
+        "code128", "code128a" -> BarcodeFormat.CODE_128
+        "itf" -> BarcodeFormat.ITF
+        "code39" -> BarcodeFormat.CODE_39
+        "pdf417" -> BarcodeFormat.PDF_417
+        "ean13" -> BarcodeFormat.EAN_13
+        "upca" -> BarcodeFormat.UPC_A
+        "qr" -> BarcodeFormat.QR_CODE
+        else -> null
+    }
+
     private fun CardsRelayOrderResponse.giftCardStatus(): GiftCardStatus = when (status.lowercase()) {
         "unpaid" -> GiftCardStatus.UNPAID
         "paid" -> GiftCardStatus.PAID
@@ -229,14 +241,19 @@ class CardsRelayRepository(
             id = id,
             merchantName = null,
             status = giftCardStatus(),
-            barcodeUrl = card?.barcodeUrl,
+            // barcodeUrl is a sample picture on mock cards and encodes nothing: never used
+            barcodeUrl = null,
+            barcodeContent = card?.barcodeValue?.takeIf { it.isNotBlank() },
+            // null with a barcodeContent means the value is shown as text, not drawn
+            barcodeFormat = barcodeFormatOf(card?.barcodeFormat),
             cardNumber = card?.number,
             cardPin = card?.pin,
             cryptoAmount = paymentCryptoAmount,
             cryptoCurrency = paymentCryptoCurrency,
             paymentCryptoNetwork = paymentCryptoCurrency,
             paymentId = id,
-            percentDiscount = percentDiscount,
+            // savings is exact; percentDiscount is rounded to one decimal place
+            percentDiscount = savings?.let { BigDecimal(it).movePointLeft(2).toPlainString() } ?: percentDiscount,
             rate = rate,
             redeemUrl = card?.redeemUrl,
             redeemUrlChallenge = card?.redeemUrlChallenge,
@@ -244,7 +261,9 @@ class CardsRelayRepository(
             fiatCurrency = paymentFiatCurrency,
             paymentUrls = paymentUrls,
             rejectionReason = reason,
-            refundTxId = refund?.txId
+            refundTxId = refund?.txId,
+            partialRefundCards = partialRefund?.cardsRefunded,
+            partialRefundStatus = partialRefund?.status
         )
     }
 

@@ -306,6 +306,12 @@ internal fun GiftCardDetailsView(
                 onRefresh = onRefresh
             )
 
+            uiState.notice?.let { notice ->
+                DashList {
+                    ListItem(title = stringResource(notice.resourceId, *notice.args.toTypedArray()))
+                }
+            }
+
             DashList {
                 NavigationRow(
                     label = stringResource(R.string.purchase_view_transaction),
@@ -501,6 +507,24 @@ private fun GiftCardItemCard(
                         modifier = Modifier
                             .size(14.dp)
                             .clickable { onCopyNumber(giftCard.number!!) }
+                    )
+                }
+            )
+        }
+
+        // A barcode value in a format the wallet cannot draw is shown as text
+        val barcodeText = giftCard?.barcodeValue?.takeIf { giftCard.barcodeFormat == null }
+        if (barcodeText != null && !shouldShowError) {
+            ListItem(
+                label = stringResource(R.string.gift_card_barcode_value),
+                trailingText = barcodeText,
+                trailingTrailingIcon = {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_copy),
+                        contentDescription = null,
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clickable { onCopyNumber(barcodeText) }
                     )
                 }
             )

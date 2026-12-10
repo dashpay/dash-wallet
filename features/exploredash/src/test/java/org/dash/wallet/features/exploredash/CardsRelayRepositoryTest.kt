@@ -16,6 +16,7 @@
  */
 package org.dash.wallet.features.exploredash
 
+import com.google.zxing.BarcodeFormat
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
@@ -23,6 +24,7 @@ import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayCard
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayMerchantResponse
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderRequest
+import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayPartialRefund
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderResponse
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayRefund
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelaySavingsBand
@@ -166,6 +168,59 @@ class CardsRelayRepositoryTest {
         assertEquals(listOf("MOCK-1", "MOCK-2"), cards.map { it.cardNumber })
         assertEquals(listOf("4821", "9034"), cards.map { it.cardPin })
         assertTrue(cards.all { it.status == GiftCardStatus.FULFILLED })
+    }
+
+    @Test
+    fun `barcode comes from barcodeValue and barcodeFormat, never barcodeUrl`() = runTest {
+        val order = unpaidOrder().copy(
+            status = "fulfilled",
+            cards = listOf(
+                CardsRelayCard(
+                    redeemType = "barcode",
+                    number = "TEST-7F77-6584-D002",
+                    pin = "2353",
+                    barcodeUrl = "https://api-staging1.cardsrelay.com/test-assets/barcode.png",
+                    barcodeValue = "1234567890123456",
+                    barcodeFormat = "code128"
+                ),
+                CardsRelayCard(redeemType = "number", number = "TEST-2", barcodeValue = "9876", barcodeFormat = "aztec"),
+                CardsRelayCard(redeemType = "number", number = "TEST-3")
+            )
+        )
+        val cards = repository(FakeApi(emptyMap(), order)).getGiftCard(order.id)
+        assertNull(cards[0].barcodeUrl)
+        assertEquals("1234567890123456", cards[0].barcodeContent)
+        assertEquals(BarcodeFormat.CODE_128, cards[0].barcodeFormat)
+        // a format the wallet cannot draw: the value is kept, to be shown as text
+        assertEquals("9876", cards[1].barcodeContent)
+        assertNull(cards[1].barcodeFormat)
+        assertNull(cards[2].barcodeContent)
+    }
+
+    @Test
+    fun `order discount comes from savings, else percentDiscount`() = runTest {
+        val api = FakeApi(emptyMap(), unpaidOrder().copy(percentDiscount = "0.8", savings = 80))
+        val repo = repository(api)
+        assertEquals("0.80", repo.getGiftCard("x").single().percentDiscount)
+        api.order = unpaidOrder().copy(percentDiscount = "0.7", savings = null)
+        assertEquals("0.7", repo.getGiftCard("x").single().percentDiscount)
+    }
+
+    @Test
+    fun `partially refunded order keeps its issued cards and the refund status`() = runTest {
+        val api = FakeApi(
+            emptyMap(),
+            unpaidOrder().copy(
+                status = "fulfilled",
+                cards = listOf(CardsRelayCard("number", "TEST-1")),
+                partialRefund = CardsRelayPartialRefund(cardsRefunded = 2, status = "REFUND_PENDING")
+            )
+        )
+        val card = repository(api).getGiftCard("x").single()
+        assertEquals(GiftCardStatus.FULFILLED, card.status)
+        assertEquals("TEST-1", card.cardNumber)
+        assertEquals(2, card.partialRefundCards)
+        assertEquals("REFUND_PENDING", card.partialRefundStatus)
     }
 
     @Test
