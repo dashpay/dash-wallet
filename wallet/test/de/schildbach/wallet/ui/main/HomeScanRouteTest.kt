@@ -37,8 +37,28 @@ class HomeScanRouteTest {
 
     // The route no longer depends on the mode: Basic mode's External Send refuses a Platform
     // address or identity itself (ExternalSendViewModelTest).
-    private fun route(input: String) =
-        homeScanRoute(input, network, supportsConnect = true, isDashConnect = connect)
+    private val identityId = Base58.encode(ByteArray(32) { (255 - it).toByte() })
+
+    private fun route(input: String, advanced: Boolean = true) =
+        homeScanRoute(input, advanced, network, supportsConnect = true, isDashConnect = connect)
+
+    @Test
+    fun basicMode_anIdentityIdOpensTheContactPaymentFlow() {
+        assertEquals(HomeScanRoute.PayToUser(identityId), route(identityId, advanced = false))
+        assertEquals(HomeScanRoute.ExternalSend(identityId), route(identityId, advanced = true))
+    }
+
+    @Test
+    fun basicMode_routesEveryOtherScanAsAdvancedMode() {
+        for (
+            input in listOf(
+                coreAddress, platformAddress, shieldedAddress, "dash:$shieldedAddress?amount=1",
+                mainnetCoreAddress, "dash-key:abc", "dash:$coreAddress?label=Alice", "garbage"
+            )
+        ) {
+            assertEquals(input, route(input, advanced = true), route(input, advanced = false))
+        }
+    }
 
     @Test
     fun destinationsOpenExternalSend() {
@@ -66,6 +86,7 @@ class HomeScanRouteTest {
                 "dash-key:abc", // DashConnect
                 "dash:$coreAddress?r=https://example.com/invoice", // BIP70
                 "dash:$coreAddress?user=alice", // a DashPay contact's QR: the contact payment flow
+                "dash:$coreAddress?amount=1&label=Alice", // a label: the memo only that flow keeps
                 "pay:?r=https://example.com/invoice", // AnyPay
                 "garbage" // private key / raw tx / unrecognised: StringInputParser decides
             )

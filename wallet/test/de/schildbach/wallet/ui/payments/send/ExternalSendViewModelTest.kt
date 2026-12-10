@@ -595,6 +595,43 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun turningAdvancedModeOff_dropsPlatformAndIdentityClipboardSuggestions() {
+        val viewModel = buildViewModel()
+        viewModel.onClipboardRead("$platformAddress $identityId $shieldedAddress")
+        assertEquals(listOf(platformAddress, identityId, shieldedAddress), viewModel.uiState.value.clipboardEntries)
+
+        advancedMode.value = false
+        assertEquals(listOf(shieldedAddress), viewModel.uiState.value.clipboardEntries)
+    }
+
+    @Test
+    fun aModeSwitchDuringASend_isAppliedOnceTheFormIsEditableAgain() {
+        val gate = CompletableDeferred<ExternalSendResult>()
+        service.sendGate = gate
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
+        viewModel.type("1")
+        viewModel.onAmountContinue()
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+
+        // Switched off mid-send: what the send shows is kept.
+        advancedMode.value = false
+        assertEquals(ExternalSendStep.AMOUNT, viewModel.uiState.value.step)
+        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
+
+        // Not sent, acknowledged: back to editing under Basic mode's rules.
+        gate.complete(ExternalSendResult.NotSent(NotSentReason.NOT_SYNCED))
+        viewModel.onResultAcknowledged()
+        with(viewModel.uiState.value) {
+            assertTrue(formEditable)
+            assertEquals(ExternalSendStep.ADDRESS, step)
+            assertTrue(destinationNeedsAdvancedMode)
+        }
+    }
+
+    @Test
     fun turningAdvancedModeOff_dropsAPlatformSourceForACoreDestination() {
         val viewModel = buildViewModel()
         viewModel.goToAmount(coreAddress)
@@ -1464,26 +1501,26 @@ class ExternalSendViewModelTest {
         val connect = { input: String -> input.startsWith("dash-key:") }
         assertEquals(
             AdvancedScanAction.DashConnect("dash-key:abc"),
-            AdvancedSendViewModel.scanActionFor("dash-key:abc", network, supportsConnect = true, isDashConnect = connect)
+            AdvancedSendViewModel.scanActionFor("dash-key:abc", network, supportsConnect = true, isDashConnect = connect, advancedMode = true)
         )
         assertEquals(
             AdvancedScanAction.Error(wrongNetwork = false),
-            AdvancedSendViewModel.scanActionFor("dash-key:abc", network, supportsConnect = false, isDashConnect = connect)
+            AdvancedSendViewModel.scanActionFor("dash-key:abc", network, supportsConnect = false, isDashConnect = connect, advancedMode = true)
         )
         val bip70 = "dash:$coreAddress?r=https://example.com/invoice"
         assertEquals(
             AdvancedScanAction.PaymentRequest(bip70),
-            AdvancedSendViewModel.scanActionFor(bip70, network, true, connect)
+            AdvancedSendViewModel.scanActionFor(bip70, network, true, connect, advancedMode = true)
         )
         val uri = "dash:$coreAddress?amount=1"
-        assertEquals(AdvancedScanAction.ExternalSend(uri), AdvancedSendViewModel.scanActionFor(uri, network, true, connect))
+        assertEquals(AdvancedScanAction.ExternalSend(uri), AdvancedSendViewModel.scanActionFor(uri, network, true, connect, advancedMode = true))
         assertEquals(
             AdvancedScanAction.ExternalSend(identityId),
-            AdvancedSendViewModel.scanActionFor(identityId, network, true, connect)
+            AdvancedSendViewModel.scanActionFor(identityId, network, true, connect, advancedMode = true)
         )
         assertEquals(
             AdvancedScanAction.Error(wrongNetwork = true),
-            AdvancedSendViewModel.scanActionFor(mainnetCoreAddress, network, true, connect)
+            AdvancedSendViewModel.scanActionFor(mainnetCoreAddress, network, true, connect, advancedMode = true)
         )
     }
 
@@ -1496,7 +1533,7 @@ class ExternalSendViewModelTest {
                 assertEquals(
                     input,
                     AdvancedScanAction.ExternalSend(input),
-                    AdvancedSendViewModel.scanActionFor(input, network, true, connect)
+                    AdvancedSendViewModel.scanActionFor(input, network, true, connect, advancedMode = true)
                 )
             }
         }
@@ -1506,7 +1543,7 @@ class ExternalSendViewModelTest {
                 assertEquals(
                     input,
                     AdvancedScanAction.Error(wrongNetwork = true),
-                    AdvancedSendViewModel.scanActionFor(input, network, true, connect)
+                    AdvancedSendViewModel.scanActionFor(input, network, true, connect, advancedMode = true)
                 )
             }
         }
@@ -1518,12 +1555,12 @@ class ExternalSendViewModelTest {
         for (input in listOf("dash-key:abc", "dash-st:abc", "dashpay://connect?x=1")) {
             assertEquals(
                 AdvancedScanAction.DashConnect(input),
-                AdvancedSendViewModel.scanActionFor(input, network, true, DashConnectUri::isConnectUri)
+                AdvancedSendViewModel.scanActionFor(input, network, true, DashConnectUri::isConnectUri, advancedMode = true)
             )
         }
         assertEquals(
             AdvancedScanAction.ExternalSend(identityId),
-            AdvancedSendViewModel.scanActionFor(identityId, network, true, DashConnectUri::isConnectUri)
+            AdvancedSendViewModel.scanActionFor(identityId, network, true, DashConnectUri::isConnectUri, advancedMode = true)
         )
     }
 
@@ -2213,6 +2250,29 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun scanAction_inBasicMode_paysAnIdentityThroughTheContactFlow() {
+        val connect = { _: String -> false }
+        assertEquals(
+            AdvancedScanAction.PayToUser(identityId),
+            AdvancedSendViewModel.scanActionFor(identityId, network, true, connect, advancedMode = false)
+        )
+        // Advanced mode keeps the external send (an identity top-up).
+        assertEquals(
+            AdvancedScanAction.ExternalSend(identityId),
+            AdvancedSendViewModel.scanActionFor(identityId, network, true, connect, advancedMode = true)
+        )
+        // Every other destination routes the same in both modes; Basic mode's External Send
+        // refuses a Platform address itself.
+        for (input in listOf(coreAddress, shieldedAddress, platformAddress)) {
+            assertEquals(
+                input,
+                AdvancedScanAction.ExternalSend(input),
+                AdvancedSendViewModel.scanActionFor(input, network, true, connect, advancedMode = false)
+            )
+        }
+    }
+
+    @Test
     fun scanAction_keepsEveryInvoiceFormatOnTheBasicPath() {
         val connect = { _: String -> false }
         for (invoice in listOf(
@@ -2221,23 +2281,26 @@ class ExternalSendViewModelTest {
             "dash:?r=https://example.com/invoice",
             "dash:$shieldedAddress?r=https://example.com/invoice",
             // A DashPay contact's QR: the contact payment flow, also from the address page.
-            "dash:$coreAddress?user=alice"
+            "dash:$coreAddress?user=alice",
+            // A label (the transaction's memo) and a Bluetooth address: only that flow keeps them.
+            "dash:$coreAddress?amount=1&label=Alice",
+            "dash:$coreAddress?bt=001122334455"
         )) {
-            assertEquals(invoice, AdvancedScanAction.PaymentRequest(invoice), AdvancedSendViewModel.scanActionFor(invoice, network, true, connect))
+            assertEquals(invoice, AdvancedScanAction.PaymentRequest(invoice), AdvancedSendViewModel.scanActionFor(invoice, network, true, connect, advancedMode = true))
         }
         val request = "dash:$shieldedAddress?amount=1"
-        assertEquals(AdvancedScanAction.ExternalSend(request), AdvancedSendViewModel.scanActionFor(request, network, true, connect))
+        assertEquals(AdvancedScanAction.ExternalSend(request), AdvancedSendViewModel.scanActionFor(request, network, true, connect, advancedMode = true))
         assertEquals(
             AdvancedScanAction.Error(wrongNetwork = true),
-            AdvancedSendViewModel.scanActionFor("dash:$mainnetCoreAddress", network, true, connect)
+            AdvancedSendViewModel.scanActionFor("dash:$mainnetCoreAddress", network, true, connect, advancedMode = true)
         )
         assertEquals(
             AdvancedScanAction.Error(wrongNetwork = false),
-            AdvancedSendViewModel.scanActionFor("bitcoin:abc", network, true, connect)
+            AdvancedSendViewModel.scanActionFor("bitcoin:abc", network, true, connect, advancedMode = true)
         )
         assertEquals(
             AdvancedScanAction.Error(wrongNetwork = false),
-            AdvancedSendViewModel.scanActionFor("3QJmnh", network, true, connect)
+            AdvancedSendViewModel.scanActionFor("3QJmnh", network, true, connect, advancedMode = true)
         )
     }
 

@@ -22,6 +22,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
+import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,14 +30,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
+import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.payments.parsers.DashPaymentIntentParser
 import org.dash.wallet.common.util.Constants
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import javax.inject.Inject
 
-/** @property showSendToUsername the user has an identity, so they can pick a contact. */
-data class AdvancedSendUIState(val showSendToUsername: Boolean = false)
+/**
+ * @property showSendToUsername the user has an identity, so they can pick a contact.
+ * @property advancedMode the Settings "Advanced mode" switch; false (Basic mode) until read.
+ */
+data class AdvancedSendUIState(val showSendToUsername: Boolean = false, val advancedMode: Boolean = false)
 
 /** What a scanned QR code leads to on the Advanced Send tab. */
 sealed class AdvancedScanAction {
@@ -52,6 +57,15 @@ sealed class AdvancedScanAction {
      */
     data class PaymentRequest(val input: String) : AdvancedScanAction()
 
+    /**
+     * Basic mode: an identity ID ([userId]), paid through the contact payment flow (SendCoins
+     * with `PaymentIntent.fromUserId`) as Basic mode always did, never the external send, which
+     * does not offer identities in Basic mode.
+     */
+    data class PayToUser(val userId: String) : AdvancedScanAction() {
+        override fun toString(): String = "PayToUser(<redacted>)"
+    }
+
     /** A destination of this network: the external send flow, pre-filled with [input]. */
     data class ExternalSend(val input: String) : AdvancedScanAction()
 
@@ -63,14 +77,17 @@ sealed class AdvancedScanAction {
 @HiltViewModel
 class AdvancedSendViewModel @Inject constructor(
     service: ExternalSendService,
+    walletUIConfig: WalletUIConfig,
     private val analytics: AnalyticsService
 ) : ViewModel() {
 
     companion object {
         /**
          * Route a scanned [input], in order: a DashConnect code ([isDashConnect], only when
-         * [supportsConnect]); a plain destination of this network, including a `dash:` URI
-         * without `r=` ([detectSendDestination] Valid) → the external flow; a wrong-network
+         * [supportsConnect]); in Basic mode ([advancedMode] false) an identity ID → the contact
+         * payment flow ([AdvancedScanAction.PayToUser]); a plain destination of this network,
+         * including a `dash:` URI without `r=` ([detectSendDestination] Valid) → the external
+         * flow; a wrong-network
          * one → that error; anything else the Basic Send tab's [DashPaymentIntentParser] owns
          * (`dash:`/`DASH:-` URIs and AnyPay `pay:` links that are not a plain destination, e.g.
          * BIP70 `r=` invoices) → the Basic path; everything else → invalid QR.
@@ -79,11 +96,15 @@ class AdvancedSendViewModel @Inject constructor(
             input: String,
             network: AddressNetwork,
             supportsConnect: Boolean,
-            isDashConnect: (String) -> Boolean
+            isDashConnect: (String) -> Boolean,
+            advancedMode: Boolean
         ): AdvancedScanAction {
             if (supportsConnect && isDashConnect(input)) return AdvancedScanAction.DashConnect(input)
             val parse = detectSendDestination(input, network)
+            val destination = (parse as? DestinationParse.Valid)?.destination
             return when {
+                !advancedMode && destination is SendDestination.Identity ->
+                    AdvancedScanAction.PayToUser(destination.identityIdBase58)
                 parse is DestinationParse.Valid -> AdvancedScanAction.ExternalSend(input)
                 // Never carries `r=` (an invoice link is Invalid there), so no invoice is lost.
                 parse is DestinationParse.WrongNetwork -> AdvancedScanAction.Error(wrongNetwork = true)
@@ -108,6 +129,11 @@ class AdvancedSendViewModel @Inject constructor(
     init {
         service.observeHasIdentity()
             .onEach { has -> _uiState.update { it.copy(showSendToUsername = has == true) } }
+            .launchIn(viewModelScope)
+
+        // A failed read emits false: Basic mode.
+        walletUIConfig.observeAdvancedMode()
+            .onEach { advanced -> _uiState.update { it.copy(advancedMode = advanced) } }
             .launchIn(viewModelScope)
     }
 

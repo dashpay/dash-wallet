@@ -262,6 +262,21 @@ class MainViewModel @Inject constructor(
             started = SharingStarted.Eagerly,
             initialValue = true
         )
+    /**
+     * The Settings "Advanced mode" switch, which decides where a Home scan of an identity ID
+     * goes (see [de.schildbach.wallet.ui.main.homeScanRoute]). Held here so a scan result
+     * reads it without touching disk.
+     * False (basic mode) until the first read lands and while a read is failing:
+     * observeAdvancedMode() emits false on an error and keeps retrying, so this
+     * Eagerly-collected flow never completes.
+     */
+    val advancedMode: StateFlow<Boolean> = walletUIConfig.observeAdvancedMode()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = false
+        )
+
     private val _remindMetadata = MutableStateFlow(false)
     val remindMetadata = _remindMetadata.asStateFlow()
     val showTapToHideHint = walletUIConfig.observe(WalletUIConfig.SHOW_TAP_TO_HIDE_HINT).asLiveData()

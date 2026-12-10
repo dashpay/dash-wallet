@@ -52,6 +52,7 @@ import de.schildbach.wallet.ui.payments.PaymentsFragmentDirections
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.launch
+import org.dash.wallet.common.data.PaymentIntent
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.payments.parsers.DashPaymentIntentParser
 import org.dash.wallet.common.payments.parsers.PaymentIntentParserException
@@ -148,7 +149,8 @@ class AdvancedSendFragment : Fragment() {
             input,
             AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
             Constants.SUPPORTS_CONNECT,
-            DashConnectUri::isConnectUri
+            DashConnectUri::isConnectUri,
+            viewModel.uiState.value.advancedMode
         )
         when (action) {
             is AdvancedScanAction.DashConnect -> {
@@ -158,6 +160,7 @@ class AdvancedSendFragment : Fragment() {
                 }
             }
             is AdvancedScanAction.PaymentRequest -> payInvoice(action.input)
+            is AdvancedScanAction.PayToUser -> openContactPayment(requireContext(), action.userId, source)
             is AdvancedScanAction.ExternalSend -> openExternalSend(action.input)
             is AdvancedScanAction.Error -> showError(
                 getString(if (action.wrongNetwork) R.string.external_send_wrong_network else R.string.advanced_send_invalid_qr)
@@ -200,6 +203,16 @@ internal suspend fun openScannedPaymentRequest(context: Context, input: String, 
     } catch (ex: PaymentIntentParserException) {
         ex.localizedMessage.format(context.resources)
     }
+
+/**
+ * Basic mode's scan of an identity ID ([AdvancedScanAction.PayToUser]): the contact payment flow,
+ * SendCoins with `PaymentIntent.fromUserId`, as the older Send tab and Home scan opened it.
+ */
+internal fun openContactPayment(context: Context, userId: String, source: String) {
+    val paymentIntent = PaymentIntent.fromUserId(userId)
+    paymentIntent.source = source
+    SendCoinsActivity.start(context, paymentIntent)
+}
 
 /** Figma 6894:49841: one menu card, 20dp under the tab picker. */
 @Composable

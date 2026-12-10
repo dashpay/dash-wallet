@@ -57,6 +57,7 @@ import org.dash.wallet.common.data.PaymentIntent
 import de.schildbach.wallet.ui.*
 import de.schildbach.wallet.ui.payments.PaymentsFragment
 import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
+import de.schildbach.wallet.ui.payments.send.openContactPayment
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import de.schildbach.wallet.ui.payments.paymentsRoute
 import de.schildbach.wallet.ui.payments.SweepWalletActivity
@@ -325,13 +326,15 @@ class WalletFragment : Fragment(R.layout.home_content) {
     /**
      * A Home "Scan QR" result. The payments Send tab's classification picks
      * Platform/Shielded/Core/identity destinations for the external send flow (which, in Basic
-     * mode, refuses a Platform address or identity and says why); everything else takes the
-     * legacy [handleString] path.
+     * mode, refuses a Platform address and says why); in Basic mode an identity ID opens the
+     * contact payment flow, as it always did; everything else takes the legacy [handleString]
+     * path.
      */
     private fun handleScanResult(input: String) {
         // fully qualified: this file already imports org.dash.wallet.common.util.Constants
         val route = homeScanRoute(
             input,
+            viewModel.advancedMode.value,
             AddressNetwork.fromId(de.schildbach.wallet.Constants.NETWORK_PARAMETERS.id),
             de.schildbach.wallet.Constants.SUPPORTS_CONNECT,
             DashConnectUri::isConnectUri
@@ -344,6 +347,7 @@ class WalletFragment : Fragment(R.layout.home_content) {
                 getString(R.string.external_send_wrong_network),
                 getString(R.string.button_dismiss)
             ).show(requireActivity())
+            is HomeScanRoute.PayToUser -> openContactPayment(requireContext(), route.userId, source = "")
             HomeScanRoute.Legacy -> handleString(input, R.string.button_scan, R.string.input_parser_cannot_classify)
         }
     }

@@ -234,9 +234,11 @@ private val DASH_NETWORKS = listOf(AddressNetwork.DASH_MAINNET, AddressNetwork.D
  * `ReceiveViewModel.amountRequestPayload`) through [detectNonCoreDashUri]. A URI that
  * carries a BIP70 payment request (`r=`) is [DestinationParse.Invalid] here: the
  * merchant's invoice flow owns it, and paying the fallback address would bypass the
- * invoice. So is a Core URI that names a DashPay user (`user=`, what a contact's receive
- * QR carries): the contact payment flow owns it (it resolves the contact and pays a
- * contact address), and paying the bare address would bypass it.
+ * invoice. So is a Core URI that carries what only the older Send screen honours
+ * ([legacyFlowOwns]): a DashPay user (`user=`, what a contact's receive QR carries: that flow
+ * resolves the contact and pays a contact address), a `label` (kept there as the
+ * transaction's memo) or a Bluetooth address (`bt`). Paying the bare address here would
+ * drop them.
  *
  * Pure and total: it never throws, whatever the input (anything unexpected is
  * [DestinationParse.Invalid]).
@@ -361,6 +363,17 @@ private fun parseUriAmountDuffs(value: String, network: AddressNetwork): Long? {
     return duffs.takeIf { it <= network.maxMoney }
 }
 
+/**
+ * Whether a Core `dash:` URI carries what the older Send screen (`PaymentIntent.fromPaymentUri`
+ * → SendCoins) honours and the external send cannot: a DashPay user (`user`: the contact
+ * payment flow), a `label` (the transaction's memo) or a Bluetooth address (`bt`).
+ */
+private fun legacyFlowOwns(uri: PaymentURI): Boolean =
+    uri.user != null || uri.label != null || uri.getParameterByName(BLUETOOTH_MAC_URI_PARAM) != null
+
+/** `org.dash.wallet.common.util.Bluetooth.MAC_URI_PARAM`, which this pure model cannot reach (Android). */
+private const val BLUETOOTH_MAC_URI_PARAM = "bt"
+
 private fun detectCoreDashUri(input: String, network: AddressNetwork): DestinationParse {
     // Parsed without a network expectation, so a wrong-network address is reported
     // as such instead of as a generic parse failure.
@@ -370,9 +383,8 @@ private fun detectCoreDashUri(input: String, network: AddressNetwork): Destinati
         return DestinationParse.Invalid
     }
     if (uri.paymentRequestUrl != null) return DestinationParse.Invalid
-    // A DashPay contact's QR: the contact payment flow (SendCoins) owns it, as the invoice
-    // flow owns `r=` above.
-    if (uri.user != null) return DestinationParse.Invalid
+    // The older Send screen owns it, as the invoice flow owns `r=` above.
+    if (legacyFlowOwns(uri)) return DestinationParse.Invalid
     val address = uri.address ?: return DestinationParse.Invalid
     return when (val core = detectCoreAddress(address, network)) {
         is DestinationParse.Valid -> {

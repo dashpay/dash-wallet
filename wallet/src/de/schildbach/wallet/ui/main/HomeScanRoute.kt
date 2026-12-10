@@ -34,22 +34,33 @@ sealed class HomeScanRoute {
 
     /** An address of another Dash network. */
     object WrongNetwork : HomeScanRoute()
+
+    /** Basic mode: an identity ID, paid through the contact payment flow as Basic mode always did. */
+    data class PayToUser(val userId: String) : HomeScanRoute() {
+        override fun toString(): String = "PayToUser(<redacted>)"
+    }
 }
 
 /**
  * Routes a Home scan, in both modes, as the payments Send tab does
- * ([AdvancedSendViewModel.scanActionFor]): plain destinations go to the external send flow, a
+ * ([AdvancedSendViewModel.scanActionFor]): in Basic mode ([advancedMode] false, also while the
+ * setting is unknown) an identity ID goes to the contact payment flow; plain destinations go
+ * to the external send flow, a
  * wrong-network address shows that error, and everything else (DashConnect, BIP70/AnyPay
  * requests, private keys, raw transactions, unrecognised input) keeps the legacy path, which
  * reports its own errors.
  */
 fun homeScanRoute(
     input: String,
+    advancedMode: Boolean,
     network: AddressNetwork,
     supportsConnect: Boolean,
     isDashConnect: (String) -> Boolean
 ): HomeScanRoute {
-    return when (val action = AdvancedSendViewModel.scanActionFor(input, network, supportsConnect, isDashConnect)) {
+    return when (
+        val action = AdvancedSendViewModel.scanActionFor(input, network, supportsConnect, isDashConnect, advancedMode)
+    ) {
+        is AdvancedScanAction.PayToUser -> HomeScanRoute.PayToUser(action.userId)
         is AdvancedScanAction.ExternalSend -> HomeScanRoute.ExternalSend(action.input)
         is AdvancedScanAction.Error -> if (action.wrongNetwork) HomeScanRoute.WrongNetwork else HomeScanRoute.Legacy
         is AdvancedScanAction.DashConnect, is AdvancedScanAction.PaymentRequest -> HomeScanRoute.Legacy

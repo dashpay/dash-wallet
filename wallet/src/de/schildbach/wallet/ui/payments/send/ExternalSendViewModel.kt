@@ -515,19 +515,21 @@ class ExternalSendViewModel internal constructor(
                         ExternalSendStatus.Done(execution.result)
                     }
                 }
+                val wasEditable = _uiState.value.formEditable
                 _uiState.update { it.copy(status = status) }
                 if (execution is ExternalSendExecution.Finished && returnsToAmount(execution)) {
                     onTopUpMinimumRefused()
+                }
+                // Back to editing (a send not sent, acknowledged): the mode may have changed
+                // while the form was held, so its rules are applied now.
+                if (!wasEditable && _uiState.value.formEditable && _uiState.value.advancedMode != null) {
+                    applyModeToForm()
                 }
             }
             .launchIn(viewModelScope)
     }
 
-    /**
-     * The first read starts the flow ([restoreOrSeed]). A later switch only matters while the
-     * form is editable: a destination the new mode does not send to returns the flow to the
-     * address page (which says why), and a source it does not list is re-picked.
-     */
+    /** The first read starts the flow ([restoreOrSeed]); a later switch applies [applyModeToForm]. */
     private fun onAdvancedModeChanged(advanced: Boolean) {
         val firstRead = _uiState.value.advancedMode == null
         _uiState.update { it.copy(advancedMode = advanced) }
@@ -535,8 +537,26 @@ class ExternalSendViewModel internal constructor(
             restoreOrSeed()
             return
         }
+        applyModeToForm()
+    }
+
+    /**
+     * Applies the current mode to the form: clipboard suggestions it does not send to are
+     * dropped; while the form is editable, a destination it does not send to returns the flow
+     * to the address page (which says why), and a source it does not list is re-picked. A
+     * running or unacknowledged send keeps what it shows (Continue re-checks the mode); this
+     * runs again once the form is editable ([executor] status collector).
+     */
+    private fun applyModeToForm() {
+        _uiState.update { state ->
+            state.copy(
+                clipboardEntries = state.clipboardEntries.filter { entry ->
+                    val parse = detectSendDestination(entry, network)
+                    parse is DestinationParse.Valid && state.allowsBalance(balanceKindOf(parse.destination))
+                }
+            )
+        }
         val state = _uiState.value
-        // A running or unacknowledged send keeps what it shows; Continue re-checks the mode.
         if (!state.formEditable) return
         val destination = state.destination
         if (state.step == ExternalSendStep.AMOUNT && destination != null &&

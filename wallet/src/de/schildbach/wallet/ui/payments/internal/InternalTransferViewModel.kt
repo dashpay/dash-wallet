@@ -313,6 +313,7 @@ class InternalTransferViewModel @Inject constructor(
             .onEach { advanced ->
                 _uiState.update { it.copy(advancedMode = advanced) }
                 reconcilePair()
+                dismissConfirmNotInMode()
             }
             .launchIn(viewModelScope)
 
@@ -400,6 +401,20 @@ class InternalTransferViewModel @Inject constructor(
                 pinnedAmount = savedState.get<Long>(KEY_PINNED_DUFFS)?.let(::Dash)
             )
         }
+    }
+
+    /**
+     * An open confirm sheet for a pair the mode no longer offers (Advanced mode switched off)
+     * closes, as [onDismissConfirm]. Confirm would refuse it anyway ([InternalTransferUIState.support]);
+     * a running transfer is not touched.
+     */
+    private fun dismissConfirmNotInMode() {
+        val state = _uiState.value
+        val request = state.confirm?.request ?: return
+        if (state.status != ExternalSendStatus.Idle) return
+        val advanced = state.advancedMode == true
+        if (balanceAllowedInMode(request.from, advanced) && balanceAllowedInMode(request.to, advanced)) return
+        onDismissConfirm()
     }
 
     private fun balanceOrNull(name: String): SendBalance? = SendBalance.entries.firstOrNull { it.name == name }

@@ -236,6 +236,35 @@ class InternalTransferViewModelTest {
     }
 
     @Test
+    fun `turning Advanced mode off closes an open Platform confirm sheet`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to PLATFORM] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(PLATFORM)
+        viewModel.onMaxClick()
+        viewModel.onContinue()
+        assertNotNull(viewModel.state.confirm)
+
+        advancedMode.value = false
+        assertNull(viewModel.state.confirm)
+        assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
+    }
+
+    @Test
+    fun `a confirm sheet the mode still offers stays open`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to SHIELDED] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.onMaxClick()
+        viewModel.onContinue()
+        val confirm = requireNotNull(viewModel.state.confirm)
+
+        advancedMode.value = false
+        assertEquals(confirm.request, viewModel.state.confirm?.request)
+    }
+
+    @Test
     fun `turning Advanced mode off drops the user's Platform pair for Core to Shielded`() {
         val viewModel = buildViewModel()
         viewModel.onShowPicker(InternalTransferPicker.TO)

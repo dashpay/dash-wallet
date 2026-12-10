@@ -190,16 +190,18 @@ class ExternalSendFragment : Fragment() {
 
     /**
      * A scanned code, classified as the Send tab does ([AdvancedSendViewModel.scanActionFor]):
-     * a DashConnect code opens Connections and a payment request (BIP70/AnyPay, a DashPay
-     * contact's QR, …) its own flow, as the older "Send to address" screen did; a destination,
-     * or anything unusable, goes into the address field, which validates it and says why.
+     * a DashConnect code opens Connections, a payment request (BIP70/AnyPay, a DashPay
+     * contact's QR, …) its own flow, as the older "Send to address" screen did, and in Basic
+     * mode an identity ID the contact payment flow; a destination, or anything unusable, goes
+     * into the address field, which validates it and says why.
      */
     private fun handleScan(input: String) {
         val action = AdvancedSendViewModel.scanActionFor(
             input,
             AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
             Constants.SUPPORTS_CONNECT,
-            DashConnectUri::isConnectUri
+            DashConnectUri::isConnectUri,
+            viewModel.uiState.value.advancedMode == true
         )
         when (action) {
             is AdvancedScanAction.DashConnect -> {
@@ -218,6 +220,7 @@ class ExternalSendFragment : Fragment() {
                     getString(R.string.button_dismiss)
                 ).show(activity)
             }
+            is AdvancedScanAction.PayToUser -> openContactPayment(requireContext(), action.userId, source = "")
             is AdvancedScanAction.ExternalSend, is AdvancedScanAction.Error -> viewModel.onAddressChanged(input)
         }
     }

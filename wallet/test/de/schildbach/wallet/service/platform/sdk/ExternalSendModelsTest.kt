@@ -227,10 +227,13 @@ class ExternalSendModelsTest {
             DestinationParse.Invalid,
             detectSendDestination("dash:$coreMainP2pkh?amount=1&user=alice", main)
         )
+        // A label (the transaction's memo there) and a Bluetooth address: that flow too.
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreMainP2pkh?label=alice", main))
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreMainP2pkh?bt=001122334455", main))
         // Other optional parameters stay a plain destination.
         assertEquals(
             DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), null),
-            detectSendDestination("dash:$coreMainP2pkh?label=alice", main)
+            detectSendDestination("dash:$coreMainP2pkh?message=thanks", main)
         )
     }
 

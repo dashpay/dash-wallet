@@ -57,7 +57,7 @@ import de.schildbach.wallet.ui.payments.send.AdvancedSendFragment
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.FragmentAdvancedPaymentsBinding
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.ui.components.DashWalletTheme
@@ -80,7 +80,7 @@ import javax.inject.Inject
  *
  * Receive is [AdvancedReceiveFragment] (the Compose [ReceivePage]), Send is
  * [AdvancedSendFragment] (MO-1121) and Internal is [InternalTransferFragment] (MO-1125). The tab
- * set is decided once per view, after the mode (and in Basic mode the shielded flag) is read. The enter/exit transitions are on
+ * set follows the mode (and in Basic mode the shielded flag, read with each mode value). The enter/exit transitions are on
  * the NavOptions (see [paymentsRoute]). There is no close control: like the other
  * bottom-nav screens it is left through the bottom navigation or Back.
  *
@@ -165,17 +165,23 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
             }
         }
 
-        // Decided before the pager is attached, from the mode and (Basic mode) the shielded flag.
-        // An unreadable mode is Basic (observeAdvancedMode emits false); an unreadable flag hides
-        // Basic mode's Internal tab, as on the Basic screen.
+        // Decided before the pager is attached, from the mode and (Basic mode) the shielded flag,
+        // and again on every later mode value: an unreadable mode is Basic (observeAdvancedMode
+        // emits false) and is retried, so a recovered read rebuilds the tabs to match the pages,
+        // which follow the mode themselves. An unreadable flag hides Basic mode's Internal tab, as
+        // on the Basic screen.
+        tabIds = null
+        viewLifecycleOwner.observeOnDestroy { binding.pager.adapter = null }
         viewLifecycleOwner.lifecycleScope.launch {
-            val advancedMode = walletUIConfig.observeAdvancedMode().first()
-            val shieldedFlag = if (!advancedMode && Constants.SUPPORTS_PLATFORM) {
-                dashPayConfig.get(DashPayConfig.USE_KOTLIN_SDK_SHIELDED)
-            } else {
-                null
+            walletUIConfig.observeAdvancedMode().distinctUntilChanged().collect { advancedMode ->
+                val shieldedFlag = if (!advancedMode && Constants.SUPPORTS_PLATFORM) {
+                    dashPayConfig.get(DashPayConfig.USE_KOTLIN_SDK_SHIELDED)
+                } else {
+                    null
+                }
+                val ids = paymentsTabIds(Constants.SUPPORTS_PLATFORM, advancedMode, shieldedFlag)
+                if (ids != tabIds) showTabs(ids)
             }
-            setupPager(paymentsTabIds(Constants.SUPPORTS_PLATFORM, advancedMode, shieldedFlag))
         }
 
         // MainActivity's destination listener sets the bottom navigation from `ShowNavBar` (true
@@ -195,34 +201,42 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
         viewLifecycleOwner.observeOnDestroy { navController.removeOnDestinationChangedListener(destinationListener) }
     }
 
-    private fun setupPager(ids: List<Int>) {
+    /**
+     * Shows the tabs [ids]: attaches the pager on the first call for this view, and later
+     * updates the one adapter's tab set ([TabsAdapter.tabIds]), which keeps the pages of the
+     * tabs still shown and drops the others ([TabsAdapter.containsItem]). The selected tab is
+     * kept when it is still shown, otherwise Receive opens.
+     */
+    private fun showTabs(ids: List<Int>) {
         val binding = this.binding
         tabIds = ids
-        val adapter = TabsAdapter(this, ids, source = arguments?.getString(ARG_SOURCE) ?: "")
-        // Only the top picker changes tabs: a sideways drag belongs to the page's own
-        // content (the Receive balance switch scrolls sideways), never to the pager.
-        binding.pager.isUserInputEnabled = false
-        viewLifecycleOwner.observeOnDestroy { binding.pager.adapter = null }
-        binding.pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
-            override fun onPageSelected(position: Int) {
-                val tabId = ids.getOrNull(position) ?: return
-                selectedTabId = tabId
-                applyBottomNavigation()
-
-                if (arguments?.containsKey(ARG_ACTIVE_TAB) != true) {
-                    requireActivity().getPreferences(Context.MODE_PRIVATE)
-                        .edit { putInt(PREFS_RECENT_TAB, tabId) }
-                }
-            }
-        })
-
         // Decide the tab before attaching: attaching can report a page selection of its own.
-        // A tab this view does not show (Basic mode's Internal with the shielded flag off) opens Receive.
         val position = positionOf(ids, selectedTabId)
-        // Attached populated, as PaymentsFragment does: ViewPager2 hands the adapter its saved
-        // pages when it is attached, so after a rotation the retained Receive child and its
-        // ViewModel are reused and the selected balance is kept.
-        binding.pager.adapter = adapter
+        val adapter = binding.pager.adapter as? TabsAdapter
+        if (adapter == null) {
+            // Only the top picker changes tabs: a sideways drag belongs to the page's own
+            // content (the Receive balance switch scrolls sideways), never to the pager.
+            binding.pager.isUserInputEnabled = false
+            binding.pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
+                override fun onPageSelected(position: Int) {
+                    val tabId = tabIds?.getOrNull(position) ?: return
+                    selectedTabId = tabId
+                    applyBottomNavigation()
+
+                    if (arguments?.containsKey(ARG_ACTIVE_TAB) != true) {
+                        requireActivity().getPreferences(Context.MODE_PRIVATE)
+                            .edit { putInt(PREFS_RECENT_TAB, tabId) }
+                    }
+                }
+            })
+            // Attached populated, as PaymentsFragment does: ViewPager2 hands the adapter its
+            // saved pages when it is attached, so after a rotation the retained Receive child
+            // and its ViewModel are reused and the selected balance is kept.
+            binding.pager.adapter = TabsAdapter(this, ids, source = arguments?.getString(ARG_SOURCE) ?: "")
+        } else {
+            adapter.tabIds = ids
+            adapter.notifyDataSetChanged()
+        }
         selectedTabId = ids[position]
         binding.pager.setCurrentItem(position, false)
         // setCurrentItem reports no selection when the position is unchanged.
@@ -306,7 +320,7 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
      */
     private class TabsAdapter(
         fragment: Fragment,
-        private val tabIds: List<Int>,
+        var tabIds: List<Int>,
         private val source: String
     ) : FragmentStateAdapter(fragment) {
         override fun getItemCount(): Int = tabIds.size
