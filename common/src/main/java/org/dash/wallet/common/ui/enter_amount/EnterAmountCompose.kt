@@ -41,7 +41,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import org.dash.wallet.common.R
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.components.LocalDashColors
@@ -70,12 +72,56 @@ fun processAmountKeyInput(current: String, key: String, maxDecimalPlaces: Int = 
     }
 }
 
+/** Figma "Numeric keyboard" (Design system - Android 7639:286): the key height. */
+val NUMERIC_KEY_HEIGHT = 50.dp
+
+/** The smallest key height [numericKeyHeightFor] shrinks to on a short page. */
+val NUMERIC_KEY_MIN_HEIGHT = 40.dp
+
+/** Figma 7639:286: the gap between key rows and between the keys of a row. */
+private val NUMERIC_KEY_GAP = 10.dp
+
+/** Figma 7639:286: the panel's top and side padding, and the padding under its content. */
+private val NUMERIC_PANEL_PADDING = 20.dp
+private val NUMERIC_PANEL_BOTTOM_PADDING = 16.dp
+
+/** Figma 7639:286 digits: Title L Regular, 20/25. */
+private val NumericKeyTextStyle = MyTheme.Typography.TitleLarge.copy(fontSize = 20.sp, lineHeight = 25.sp)
+
+/**
+ * The share of a page's height the keypad panel may take, as in the design (Figma's 336 dp panel
+ * on the 754 dp a 420 × 912 dp screen leaves under the payments header): see [numericKeyHeightFor].
+ */
+const val NUMERIC_KEYPAD_PAGE_SHARE = 0.45f
+
+/**
+ * The key height that keeps a keypad panel within [NUMERIC_KEYPAD_PAGE_SHARE] of [pageHeight],
+ * the height the page holding it gets (not the screen's: system bars and a screen header take
+ * their share first). [otherContentHeight] is what the panel holds besides the four key rows (its
+ * paddings and gaps, and a primary button with its gap). [NUMERIC_KEY_HEIGHT] where the page has
+ * room, never less than [NUMERIC_KEY_MIN_HEIGHT].
+ */
+fun numericKeyHeightFor(pageHeight: Dp, otherContentHeight: Dp): Dp {
+    val keys = (pageHeight * NUMERIC_KEYPAD_PAGE_SHARE - otherContentHeight) / 4
+    return keys.coerceIn(NUMERIC_KEY_MIN_HEIGHT, NUMERIC_KEY_HEIGHT)
+}
+
+/**
+ * The height a [NumericKeyboardCompose] panel spends besides its four key rows: its top and bottom
+ * padding and the three row gaps, plus [bottomSlotHeight] (a primary button and the gap above it).
+ */
+fun numericKeypadChromeHeight(bottomSlotHeight: Dp): Dp =
+    NUMERIC_PANEL_PADDING + NUMERIC_PANEL_BOTTOM_PADDING + NUMERIC_KEY_GAP * 3 + bottomSlotHeight
+
 /**
  * 4×3 numeric keyboard for amount entry — fires [onKeyInput] with "0"–"9", ".", "back", or "back_long".
+ * Sized as Figma "Numeric keyboard" (Design system - Android 7639:286): [keyHeight] keys (50 dp by
+ * default; [numericKeyHeightFor] shrinks them on a short page) 10 dp apart, 20 dp panel padding at
+ * the top and sides and 16 dp under the content.
  *
  * The panel has rounded top corners only and is meant to sit flush with the screen's bottom edge.
  * [bottomSlot] is rendered inside the same panel below the keyboard rows — typically a primary
- * action button (e.g. Continue).
+ * action button (e.g. Continue), which sets its own gap above it.
  *
  * When [enabled] is false the keys are dimmed and don't respond to taps (e.g. while offline). The
  * [bottomSlot] is not affected — it manages its own enabled state.
@@ -88,6 +134,7 @@ fun NumericKeyboardCompose(
     // Label shown on the decimal key (e.g. ',' for a German locale). Display only: the key
     // emitted through [onKeyInput] is always ".", so input handling stays locale-independent.
     decimalSeparator: Char = '.',
+    keyHeight: Dp = NUMERIC_KEY_HEIGHT,
     bottomSlot: (@Composable ColumnScope.() -> Unit)? = null,
     onKeyInput: (String) -> Unit
 ) {
@@ -105,55 +152,61 @@ fun NumericKeyboardCompose(
                 color = colors.backgroundSecondary,
                 shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
             )
-            .padding(start = 20.dp, top = 20.dp, end = 20.dp, bottom = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+            .padding(
+                start = NUMERIC_PANEL_PADDING,
+                top = NUMERIC_PANEL_PADDING,
+                end = NUMERIC_PANEL_PADDING,
+                bottom = NUMERIC_PANEL_BOTTOM_PADDING
+            )
     ) {
-        rows.forEach { row ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                row.forEach { key ->
-                    val isBack = key == "back"
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(56.dp)
-                            .alpha(if (enabled) 1f else DISABLED_KEY_ALPHA)
-                            .background(
-                                color = colors.backgroundSecondary,
-                                shape = RoundedCornerShape(10.dp)
-                            )
-                            .then(
-                                if (enabled) {
-                                    Modifier.combinedClickable(
-                                        onClick = { onKeyInput(key) },
-                                        onLongClick = if (isBack) {
-                                            { onKeyInput("back_long") }
-                                        } else {
-                                            null
-                                        }
-                                    )
-                                } else {
-                                    Modifier
-                                }
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (isBack) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_delete_backward),
-                                contentDescription = null,
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        } else {
-                            Text(
-                                text = if (key == ".") decimalSeparator.toString() else key,
-                                style = MyTheme.Typography.TitleLarge,
-                                color = colors.textPrimary,
-                                textAlign = TextAlign.Center
-                            )
+        Column(verticalArrangement = Arrangement.spacedBy(NUMERIC_KEY_GAP)) {
+            rows.forEach { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(NUMERIC_KEY_GAP)
+                ) {
+                    row.forEach { key ->
+                        val isBack = key == "back"
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(keyHeight)
+                                .alpha(if (enabled) 1f else DISABLED_KEY_ALPHA)
+                                .background(
+                                    color = colors.backgroundSecondary,
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                .then(
+                                    if (enabled) {
+                                        Modifier.combinedClickable(
+                                            onClick = { onKeyInput(key) },
+                                            onLongClick = if (isBack) {
+                                                { onKeyInput("back_long") }
+                                            } else {
+                                                null
+                                            }
+                                        )
+                                    } else {
+                                        Modifier
+                                    }
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isBack) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_delete_backward),
+                                    contentDescription = null,
+                                    tint = colors.textPrimary,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            } else {
+                                Text(
+                                    text = if (key == ".") decimalSeparator.toString() else key,
+                                    style = NumericKeyTextStyle,
+                                    color = colors.textPrimary,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
                         }
                     }
                 }
