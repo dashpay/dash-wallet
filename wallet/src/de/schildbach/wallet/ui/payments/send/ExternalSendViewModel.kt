@@ -265,6 +265,14 @@ data class ExternalSendUIState(
     val formEditable: Boolean
         get() = status == ExternalSendStatus.Idle && !finished
 
+    /**
+     * The mode has been read and the flow started (prefill, process restore): until then the
+     * address page takes no input ([ExternalSendViewModel.onAddressChanged]), so the screen
+     * disables it and holds a scan result until this is true.
+     */
+    val acceptsInput: Boolean
+        get() = advancedMode != null
+
     /** Whether this mode sends from or to [balance] ([balanceAllowedInMode]); unread = Basic. */
     fun allowsBalance(balance: SendBalance): Boolean = balanceAllowedInMode(balance, advancedMode == true)
 
@@ -642,7 +650,7 @@ class ExternalSendViewModel internal constructor(
      * before it would be overwritten, or combined with the restored amount and source.
      */
     fun onAddressChanged(input: String) {
-        if (_uiState.value.advancedMode == null) return
+        if (!_uiState.value.acceptsInput) return
         setAddress(input)
     }
 
@@ -666,6 +674,8 @@ class ExternalSendViewModel internal constructor(
      * [MAX_CLIPBOARD_ENTRIES]th entry.
      */
     fun onClipboardRead(text: String?) {
+        // Before the mode is read nothing could be picked (see [ExternalSendUIState.acceptsInput]).
+        if (!_uiState.value.acceptsInput) return
         val entries = text.orEmpty()
             .take(MAX_CLIPBOARD_CHARS)
             .splitToSequence(WHITESPACE)
@@ -682,6 +692,7 @@ class ExternalSendViewModel internal constructor(
     }
 
     fun onClipboardEntrySelected(entry: String) {
+        if (!_uiState.value.acceptsInput) return
         onAddressChanged(entry)
         _uiState.update { it.copy(clipboardShown = false, clipboardEntries = emptyList()) }
     }

@@ -113,7 +113,8 @@ public abstract class InputParser {
 
                     error(x, R.string.input_parser_invalid_paymentrequest, x.getMessage());
                 }
-            } else if (input.startsWith(DASH_SCHEME + ":")) {
+            } else if (input.regionMatches(true, 0, DASH_SCHEME + ":", 0, DASH_SCHEME.length() + 1)) {
+                // URI schemes are case-insensitive (RFC 3986), as PaymentURI reads them.
                 try {
                     final PaymentURI bitcoinUri = new PaymentURI(null, input);
                     final String address = AddressUtil.getCorrectAddress(bitcoinUri, Constants.ADDRESS_NETWORK);

@@ -81,7 +81,9 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
             }
 
             return@withContext parseRequest(serializedPaymentRequest)
-        } else if (inputStr.startsWith(Constants.DASH_SCHEME + ":")) {
+        } else if (inputStr.startsWith(Constants.DASH_SCHEME + ":", ignoreCase = true)) {
+            // URI schemes are case-insensitive (RFC 3986), and PaymentURI reads them so: a
+            // `DASH:<address>?…` QR (uppercase for a compact alphanumeric QR) is a payment URI.
             try {
                 val paymentUri = PaymentURI(null, inputStr)
                 val address = AddressUtil.getCorrectAddress(paymentUri, params)

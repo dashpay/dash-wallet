@@ -41,6 +41,7 @@ import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet_test.R
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.Sha256Hash
 import org.dash.wallet.common.Configuration
@@ -82,7 +83,12 @@ class ExternalSendFragment : Fragment() {
     ) { result ->
         val input = result.data?.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT)
         if (result.resultCode == Activity.RESULT_OK && input != null) {
-            handleScan(input)
+            // Held until the mode is read: it decides the scan's route, and the flow takes no
+            // input before then.
+            viewLifecycleOwner.lifecycleScope.launch {
+                viewModel.uiState.first { it.acceptsInput }
+                handleScan(input)
+            }
         }
     }
 

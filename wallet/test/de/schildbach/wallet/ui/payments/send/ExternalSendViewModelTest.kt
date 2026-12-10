@@ -546,12 +546,17 @@ class ExternalSendViewModelTest {
         val mode = MutableSharedFlow<Boolean>()
         advancedModeSource = mode
         val viewModel = buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to coreAddress)))
+        // The screen disables the address page meanwhile; any input that still arrives is ignored.
+        assertFalse(viewModel.uiState.value.acceptsInput)
         viewModel.onAddressChanged(shieldedAddress)
+        viewModel.onClipboardRead(shieldedAddress)
         viewModel.onClipboardEntrySelected(shieldedAddress)
         assertEquals("", viewModel.uiState.value.addressInput)
+        assertFalse(viewModel.uiState.value.clipboardShown)
 
         runBlocking { mode.emit(true) }
         with(viewModel.uiState.value) {
+            assertTrue(acceptsInput)
             assertEquals(coreAddress, addressInput)
             assertEquals(ExternalSendStep.AMOUNT, step)
             assertEquals(SendDestination.Core(coreAddress), destination)

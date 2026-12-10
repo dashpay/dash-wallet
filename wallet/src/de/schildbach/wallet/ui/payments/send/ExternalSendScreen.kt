@@ -189,6 +189,8 @@ private fun AddressPage(uiState: ExternalSendUIState, actions: ExternalSendActio
                     placeholder = stringResource(R.string.external_send_address_placeholder),
                     message = errorRes?.let { stringResource(it) },
                     isError = errorRes != null,
+                    // Until the mode is read the flow takes no input (a scan result is held).
+                    enabled = uiState.acceptsInput,
                     onScanClick = actions.onScanClick
                 )
 
@@ -200,6 +202,7 @@ private fun AddressPage(uiState: ExternalSendUIState, actions: ExternalSendActio
                         style = Style.TintedBlue,
                         size = Size.Medium,
                         stretch = false,
+                        isEnabled = uiState.acceptsInput,
                         onClick = actions.onShowClipboard
                     )
                 }
