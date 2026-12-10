@@ -36,6 +36,7 @@ import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.ui.enter_amount.NumericKeyboardView
@@ -366,6 +367,9 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                 log.warn("DashSpend: could not check the ${args.service.name} login: ${e::class.simpleName}", e)
                 false
             }
+            // PiggyCards' token refresh catches cancellation and returns false, so the check can
+            // return normally after this view was destroyed: stop before touching the binding.
+            ensureActive()
             if (signedIn) {
                 log.info("DashSpend: already signed in to {}, leaving the code screen", args.service.name)
                 pendingSuccess = true
