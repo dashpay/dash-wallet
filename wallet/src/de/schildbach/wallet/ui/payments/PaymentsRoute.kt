@@ -48,8 +48,8 @@ enum class PaymentsRoute(
  * screen ([AdvancedPaymentsFragment]) in both modes. Basic mode (Advanced mode off)
  * is that same screen with the Advanced-mode balances hidden, which the screen and
  * its pages decide from the setting themselves; an unread setting is Basic mode.
- * The older Basic screen ([PaymentsFragment]) is kept, and is still opened by the
- * payments deep links.
+ * The payments deep link (Explore's Send / Receive Dash) opens the same screen
+ * (nav_home.xml). The older Basic screen ([PaymentsFragment]) is kept, unused.
  */
 fun paymentsRoute(): PaymentsRoute = PaymentsRoute.ADVANCED
 

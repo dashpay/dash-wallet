@@ -143,8 +143,6 @@
             android:name="active_tab"
             app:argType="integer" />
 
-        <deepLink app:uri="android-app://hashengineering.darkcoin.wallet/payments/{active_tab}/{source}"/>
-
         <action
             android:id="@+id/payments_to_contacts"
             app:destination="@id/contactsFragment" />
@@ -173,8 +171,10 @@
     <!--
         The payments screen (MO-1123, Figma 6860:47472 / 7062:49303, with the
         bottom navigation), in Advanced and Basic mode alike: Basic mode hides
-        the Advanced-mode balances (see PaymentsRoute.kt). paymentsFragment is
-        kept for the payments deep links. Its tabs host the same child fragments as
+        the Advanced-mode balances (see PaymentsRoute.kt). It also owns the
+        payments deep link (Explore's Send Dash / Receive Dash,
+        DeepLinkDestination.SendDash / ReceiveDash), so nothing opens the older
+        paymentsFragment any more; it is kept for now. Its tabs host the same child fragments as
         paymentsFragment, which navigate with PaymentsFragmentDirections, so
         the actions below keep paymentsFragment's action ids.
     -->
@@ -190,6 +190,9 @@
         <argument
             android:name="ShowNavBar"
             android:defaultValue="true" />
+
+        <!-- {active_tab}: PaymentsFragment.ACTIVE_TAB_*; {source}: the analytics source (ARG_SOURCE). -->
+        <deepLink app:uri="android-app://hashengineering.darkcoin.wallet/payments/{active_tab}/{source}"/>
 
         <action
             android:id="@+id/payments_to_contacts"
