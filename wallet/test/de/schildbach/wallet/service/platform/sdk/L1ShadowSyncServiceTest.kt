@@ -1600,6 +1600,10 @@ class L1ShadowSyncServiceTest {
         delay(100)
         assertNull("not saved while the rescan is owed", firstSyncRecord)
         assertFalse(service.progress.value.firstSyncDone)
+        // …and the old tip does not open the gate either, nor end the replay.
+        assertTrue(service.progress.value.rescanOwed)
+        assertFalse(evaluateWalletFundingGate(service.progress.value).allowed)
+        assertTrue(service.progress.value.replayActive)
         source.progressFlow.value = behindTip()
         withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
         assertFalse(evaluateWalletFundingGate(service.progress.value).allowed)
@@ -1614,6 +1618,45 @@ class L1ShadowSyncServiceTest {
         source.progressFlow.value = behindTip()
         withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
         assertTrue(evaluateWalletFundingGate(service.progress.value).allowed)
+        service.stop()
+    }
+
+    /**
+     * The race the record's lock closes: a scanner start, with progress still at the old tip,
+     * while the rescan is being owed. Neither the start nor its samples may save the record
+     * before the owed flag is there; once it is, they refuse to.
+     */
+    @Test
+    fun firstSync_aScannerStartWhileTheRescanIsBeingOwed_cannotSaveTheRecord() = runBlocking {
+        val source = FakeSource(boundWalletId = walletIdHex)
+        source.walletSyncedHeight = 100
+        val service = service(source, cutoverState = "CUT_OVER")
+        assertTrue(service.startIfEnabled())
+        source.progressFlow.value = atTip()
+        withTimeout(5_000) { while (!service.progress.value.firstSyncDone) delay(5) }
+        service.stop()
+
+        val oweGate = CompletableDeferred<Unit>()
+        val owing = launch(Dispatchers.Default) {
+            service.forgetFirstSyncDoneThenOweRescan("blockchain rescan") {
+                oweGate.await()
+                recoveryRescanOwed = true
+                true
+            }
+        }
+        withTimeout(5_000) { while (firstSyncRecord != null) delay(5) }
+        val starting = launch(Dispatchers.Default) { service.startIfEnabled() }
+        delay(200)
+        assertNull("not saved while the rescan is being owed", firstSyncRecord)
+
+        oweGate.complete(Unit)
+        owing.join()
+        starting.join()
+        source.progressFlow.value = atTip().copy(overallPercentage = 0.9999)
+        withTimeout(5_000) { while (service.progress.value.phase != ShadowSyncPhase.SYNCED) delay(5) }
+        delay(100)
+        assertNull("not saved once it is owed", firstSyncRecord)
+        assertFalse(evaluateWalletFundingGate(service.progress.value).allowed)
         service.stop()
     }
 

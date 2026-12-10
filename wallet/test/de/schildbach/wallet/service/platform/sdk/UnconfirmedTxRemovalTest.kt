@@ -454,6 +454,15 @@ class UnconfirmedTxRemovalTest {
     private val locks = mockk<InstantSendLockDao>()
     private val sdk = mockk<DashSdkService>(relaxed = true)
     private val binder = mockk<SdkWalletBinder>(relaxed = true)
+
+    /** The first-sync record can be removed; when false the rescan must not be owed. */
+    private var firstSyncRecordRemoved = true
+    private val scanner = mockk<L1ShadowSyncService> {
+        // As the scanner does: the owe runs only once the record is gone.
+        coEvery { forgetFirstSyncDoneThenOweRescan(any(), any()) } coAnswers {
+            firstSyncRecordRemoved && secondArg<suspend () -> Boolean>().invoke()
+        }
+    }
     private var fullRescanOwed: Boolean? = null
     private val dashPayConfig = mockk<de.schildbach.wallet.ui.dashpay.utils.DashPayConfig> {
         coEvery {
@@ -477,6 +486,7 @@ class UnconfirmedTxRemovalTest {
             sdk, config, locks, displayCache, Lazy { verifier }, coordinator,
             { txId -> (explorerByTx[txId] ?: explorerAnswer).also { afterExplorer() } },
             Lazy { binder },
+            Lazy { scanner },
             dashPayConfig,
             de.schildbach.wallet.service.DisplayCacheRefreshBus()
         )
@@ -807,6 +817,26 @@ class UnconfirmedTxRemovalTest {
         service().finishOwed()
 
         coVerify(exactly = 1) { binder.oweSpvRescanForReset() }
+    }
+
+    /** The rescan is a first scan again: the record goes before it is owed, or nothing is owed. */
+    @Test
+    fun finishingOwesTheRescanAsAFirstScan_andNotWhenTheRecordCannotBeRemoved() = runBlocking {
+        config.add(owed.copy(excised = true))
+        coEvery { verifier.discardRemovedByUser(any()) } returns true
+        coEvery { binder.oweSpvRescanForReset() } returns true
+        val service = service()
+
+        firstSyncRecordRemoved = false
+        service.finishOwed()
+        coVerify(exactly = 0) { binder.oweSpvRescanForReset() }
+        assertEquals("the removal stays owed", 1, config.getAllOrThrow().size)
+
+        firstSyncRecordRemoved = true
+        service.finishOwed()
+        coVerify(exactly = 2) { scanner.forgetFirstSyncDoneThenOweRescan("transaction removal", any()) }
+        coVerify(exactly = 1) { binder.oweSpvRescanForReset() }
+        assertEquals(emptyList<OwedUnconfirmedTxRemoval>(), config.getAllOrThrow())
     }
 
     @Test

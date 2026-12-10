@@ -261,6 +261,7 @@ class UnconfirmedTxRemovalService @Inject constructor(
     private val cutoverCoordinator: CutoverCoordinator,
     private val explorer: TransactionExplorer,
     private val walletBinder: Lazy<SdkWalletBinder>,
+    private val scanner: Lazy<L1ShadowSyncService>,
     private val dashPayConfig: DashPayConfig,
     private val displayCacheRefreshBus: DisplayCacheRefreshBus
 ) {
@@ -515,8 +516,15 @@ class UnconfirmedTxRemovalService @Inject constructor(
         // The safety net that restores a removed transaction that is in a block after all: a
         // rescan from the wallet's birth, owed durably, the debt the binder keeps until the rewind
         // has reached disk ([SdkWalletBinder.oweSpvRescanForReset]). One already owed (a Rescan
-        // Blockchain's) covers it.
-        if (!fullRescanOwed() && !walletBinder.get().oweSpvRescanForReset()) {
+        // Blockchain's) covers it. Owed as a first scan, as a Rescan Blockchain is
+        // ([L1ShadowSyncService.forgetFirstSyncDoneThenOweRescan]): the removed transaction's
+        // inputs read unspent again, so every send waits for the rescan; if the first-sync record
+        // cannot be removed, nothing is owed and the removal stays owed.
+        if (!fullRescanOwed() &&
+            !scanner.get().forgetFirstSyncDoneThenOweRescan("transaction removal") {
+                walletBinder.get().oweSpvRescanForReset()
+            }
+        ) {
             log.warn("the recovery rescan for removed transaction {} could not be owed yet", removal.txIdHex)
             return
         }
