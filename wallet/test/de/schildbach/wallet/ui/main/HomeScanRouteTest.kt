@@ -18,9 +18,18 @@
 package de.schildbach.wallet.ui.main
 
 import de.schildbach.wallet.service.platform.sdk.Bech32m
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.payments.parsers.Base58
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HomeScanRouteTest {
@@ -93,5 +102,33 @@ class HomeScanRouteTest {
         ) {
             assertEquals(input, HomeScanRoute.Legacy, route(input))
         }
+    }
+
+    /**
+     * A recreated MainActivity's view model has not read the setting when the scan result
+     * arrives: the route waits for the stored value, so an identity ID scanned in Advanced
+     * mode still opens External Send, not Basic mode's contact payment flow.
+     */
+    @Test
+    fun awaitAdvancedMode_waitsForTheStoredSetting_notTheCachedInitialValue() = runBlocking {
+        val readLands = CompletableDeferred<Unit>()
+        val slowRead = flow {
+            readLands.await()
+            emit(true)
+        }
+        val advanced = async { awaitAdvancedMode(slowRead, fallback = { false }) }
+        yield()
+        assertFalse("still waiting for the read", advanced.isCompleted)
+        readLands.complete(Unit)
+        assertTrue(advanced.await())
+        assertEquals(HomeScanRoute.ExternalSend(identityId), route(identityId, advanced.await()))
+        assertFalse(awaitAdvancedMode(flowOf(false), fallback = { true }))
+    }
+
+    @Test
+    fun awaitAdvancedMode_aReadThatNeverLands_usesTheFallback() = runBlocking {
+        val stuck = flow<Boolean> { awaitCancellation() }
+        assertTrue(awaitAdvancedMode(stuck, fallback = { true }, timeoutMs = 50))
+        assertFalse(awaitAdvancedMode(stuck, fallback = { false }, timeoutMs = 50))
     }
 }

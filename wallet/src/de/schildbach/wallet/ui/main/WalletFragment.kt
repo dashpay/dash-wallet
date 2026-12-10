@@ -331,10 +331,20 @@ class WalletFragment : Fragment(R.layout.home_content) {
      * path.
      */
     private fun handleScanResult(input: String) {
+        lifecycleScope.launch {
+            // The setting as stored, not advancedMode.value: after Android recreated this
+            // activity behind the camera, the new view model may not have read it yet.
+            val advancedMode = viewModel.readAdvancedMode()
+            if (view == null) return@launch
+            routeScanResult(input, advancedMode)
+        }
+    }
+
+    private fun routeScanResult(input: String, advancedMode: Boolean) {
         // fully qualified: this file already imports org.dash.wallet.common.util.Constants
         val route = homeScanRoute(
             input,
-            viewModel.advancedMode.value,
+            advancedMode,
             AddressNetwork.fromId(de.schildbach.wallet.Constants.NETWORK_PARAMETERS.id),
             de.schildbach.wallet.Constants.SUPPORTS_CONNECT,
             DashConnectUri::isConnectUri

@@ -19,6 +19,9 @@ package de.schildbach.wallet.ui.main
 
 import de.schildbach.wallet.ui.payments.send.AdvancedScanAction
 import de.schildbach.wallet.ui.payments.send.AdvancedSendViewModel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 
 /** Where a QR scanned from the Home "Scan QR" shortcut goes. */
@@ -66,3 +69,23 @@ fun homeScanRoute(
         is AdvancedScanAction.DashConnect, is AdvancedScanAction.PaymentRequest -> HomeScanRoute.Legacy
     }
 }
+
+/** How long a Home scan waits for the Advanced mode setting's first read before using the fallback. */
+internal const val ADVANCED_MODE_READ_TIMEOUT_MS = 2_000L
+
+/**
+ * The Advanced mode setting for routing a Home scan: the first value [setting] emits, not a
+ * cached state that may still hold its initial `false`.
+ *
+ * A scan result is delivered as MainActivity resumes. When Android destroyed MainActivity
+ * behind the camera, that resume is a new activity with a new MainViewModel whose
+ * `advancedMode` has not read the setting yet. An identity ID scanned in Advanced mode would
+ * then go to Basic mode's contact payment flow, not to External Send (12.1.0 feedback showed
+ * the recreation, then the same QR routed correctly on the next scan). A read that has not
+ * landed within [timeoutMs] gives [fallback], the cached state.
+ */
+suspend fun awaitAdvancedMode(
+    setting: Flow<Boolean>,
+    fallback: () -> Boolean,
+    timeoutMs: Long = ADVANCED_MODE_READ_TIMEOUT_MS
+): Boolean = withTimeoutOrNull(timeoutMs) { setting.first() } ?: fallback()

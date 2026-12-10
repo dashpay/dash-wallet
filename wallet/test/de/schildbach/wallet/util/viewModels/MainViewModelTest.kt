@@ -52,6 +52,7 @@ import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.ui.main.MainViewModel
 import io.mockk.*
 import junit.framework.TestCase.assertEquals
+import junit.framework.TestCase.assertFalse
 import junit.framework.TestCase.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -59,6 +60,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import de.schildbach.wallet.transactions.TxFilterCategory
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
@@ -600,6 +603,58 @@ class MainViewModelTest {
         assertEquals(true, viewModel.advancedMode.value)
         saved.value = false
         assertEquals(false, viewModel.advancedMode.value)
+    }
+
+    /**
+     * A Home scan routes on [MainViewModel.readAdvancedMode]: while the setting's first read has
+     * not landed, [MainViewModel.advancedMode] still holds its initial false, and the scan
+     * must wait for the stored value instead of routing on that.
+     */
+    @Test(timeout = 5000)
+    fun `readAdvancedMode waits for the stored setting, not the cached initial value`() = runBlocking {
+        val readLands = kotlinx.coroutines.CompletableDeferred<Unit>()
+        every { uiConfigMock.observeAdvancedMode() } returns flow {
+            readLands.await()
+            emit(true)
+        }
+
+        val viewModel = MainViewModel(
+            analyticsService,
+            configMock,
+            uiConfigMock,
+            exchangeRatesMock,
+            walletDataMock,
+            walletApp,
+            identityRepository,
+            platformRepo,
+            platformService,
+            platformSyncService,
+            blockchainIdentityConfigMock,
+            savedStateMock,
+            blockchainStateMock,
+            biometricHelper,
+            deviceInfoProvider,
+            invitationsDaoMock,
+            usernameRequestDaoMock,
+            userAgentDaoMock,
+            dashPayProfileDaoMock,
+            mockDashPayConfig,
+            dashPayContactRequestDao,
+            txDisplayCacheService,
+            coinJoinFundsMigrationService,
+            l1SyncStatusService,
+            contactRequestNotificationService,
+            swapProvider,
+            sdkBindRetryService,
+            shieldedBalanceService
+        )
+
+        assertEquals("not read yet", false, viewModel.advancedMode.value)
+        val read = async { viewModel.readAdvancedMode() }
+        yield()
+        assertFalse("waits for the read", read.isCompleted)
+        readLands.complete(Unit)
+        assertEquals(true, read.await())
     }
 
     /**
