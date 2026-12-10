@@ -21,19 +21,21 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import okhttp3.Authenticator
 import okhttp3.Cache
 import okhttp3.OkHttpClient
-import okhttp3.logging.HttpLoggingInterceptor
-import org.dash.wallet.common.BuildConfig
+import org.dash.wallet.common.util.CredentialRedactor
 import org.dash.wallet.integrations.coinbase.CoinbaseConstants
 import org.dash.wallet.integrations.coinbase.repository.remote.CustomCacheInterceptor
 import org.dash.wallet.integrations.coinbase.repository.remote.HeadersInterceptor
 import org.dash.wallet.integrations.coinbase.repository.remote.TokenAuthenticator
 import org.dash.wallet.integrations.coinbase.service.CoinBaseTokenRefreshApi
 import org.dash.wallet.integrations.coinbase.utils.CoinbaseConfig
+import org.slf4j.LoggerFactory
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import javax.inject.Inject
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaDuration
+
+private val log = LoggerFactory.getLogger(RemoteDataSource::class.java)
 
 class RemoteDataSource @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -72,11 +74,8 @@ class RemoteDataSource @Inject constructor(
             ))
             .also { client ->
                 authenticator?.let { client.authenticator(it) }
-                if (BuildConfig.DEBUG) {
-                    val logging = HttpLoggingInterceptor()
-                    logging.level = HttpLoggingInterceptor.Level.BODY
-                    client.addInterceptor(logging)
-                }
+                // Coinbase is live on every network: request lines only (rule 6.10).
+                client.addInterceptor(CredentialRedactor.httpLoggingInterceptor(fullDetail = false) { log.info(it) })
             }.build()
     }
 }

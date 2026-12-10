@@ -18,10 +18,11 @@ package org.dash.wallet.features.exploredash.network
 
 import okhttp3.Authenticator
 import okhttp3.OkHttpClient
-import okhttp3.logging.HttpLoggingInterceptor
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.money.DashNetworks
+import org.dash.wallet.common.util.CredentialRedactor
+import org.dash.wallet.common.util.LogPrivacy
 import org.dash.wallet.features.exploredash.network.authenticator.TokenAuthenticator
 import org.dash.wallet.features.exploredash.network.interceptor.ErrorHandlingInterceptor
 import org.dash.wallet.features.exploredash.network.interceptor.HeadersInterceptor
@@ -85,12 +86,11 @@ class RemoteDataSource @Inject constructor(
             .readTimeout(20.seconds.toJavaDuration())
             .also { client ->
                 authenticator?.let { client.authenticator(it) }
-                //                if (BuildConfig.DEBUG) { TODO
-                val logging = HttpLoggingInterceptor { message -> log.info(message) }
-                logging.redactHeader("Authorization")
-                logging.level = HttpLoggingInterceptor.Level.BODY
+                // Bodies only against CTX's staging backend on a test network (rule 6.10).
+                val logging = CredentialRedactor.httpLoggingInterceptor(LogPrivacy.fullDetail(walletData.networkId)) {
+                    log.info(it)
+                }
                 client.addInterceptor(logging)
-                //                }
             }
             .build()
     }
