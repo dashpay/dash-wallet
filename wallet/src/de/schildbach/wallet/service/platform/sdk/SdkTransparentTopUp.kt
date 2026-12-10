@@ -354,6 +354,14 @@ class SdkTransparentTopUp internal constructor(
      * Default false: constructions that don't wire the gate keep their behavior.
      */
     private val freshFundingBlocked: suspend () -> Boolean = { false },
+    /**
+     * The L1 funding gate for a fixed amount ([SdkL1SendService.probeSendGate]): a FRESH funding
+     * build spends Core coins like a payment, so it waits for the wallet's scan as one does
+     * (during its first scan, a Rescan Blockchain or another owed rescan). Refused with
+     * [L1_FUNDING_GATE_CLOSED_REASON]. Resuming a tracked lock is not asked: it spends no new
+     * coins. Default open: constructions that don't wire the gate keep their behavior.
+     */
+    private val l1FundingGate: () -> WalletFundingGate = { WalletFundingGate(true, "not wired") },
     /** Shared with a resubmission's reactivation; see [de.schildbach.wallet.payments.FundingSelectionLock]. */
     private val fundingSelection: de.schildbach.wallet.payments.FundingSelectionLock
 ) {
@@ -374,6 +382,7 @@ class SdkTransparentTopUp internal constructor(
             assetLockKindResolver.seed(displayHex, kind)
         },
         freshFundingBlocked = { fundingGate.isFreshFundingBlocked() },
+        l1FundingGate = { sdkL1SendService.probeSendGate() },
         fundingSelection = fundingGate.selectionLock
     )
 
@@ -665,6 +674,13 @@ class SdkTransparentTopUp internal constructor(
         // Nothing has been spent, so the purchase is the user's to retry once that resolves.
         if (existingLock == null && isFreshFundingBlockedSafe()) {
             return SdkWriteResult.NotBroadcast(L1_PENDING_PAYMENT_UNPROTECTED_REASON)
+        }
+        // …and while the wallet's scan has not caught up as a payment needs (a queued purchase
+        // that runs during a Rescan Blockchain, a send whose screen check passed just before one).
+        // Nothing has been spent; the purchase is the user's to retry once the wallet is synced.
+        if (existingLock == null) {
+            val gate = l1FundingGate()
+            if (!gate.allowed) return SdkWriteResult.NotBroadcast("$L1_FUNDING_GATE_CLOSED_REASON: ${gate.reason}")
         }
 
         // THE funding spend — one attempt (resume or fresh build).

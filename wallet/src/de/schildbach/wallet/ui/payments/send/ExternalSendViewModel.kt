@@ -53,10 +53,12 @@ import de.schildbach.wallet.ui.shielded.toKeypadStringTwoDecimals
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
@@ -68,9 +70,11 @@ import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.data.WalletUIConfig
+import org.dash.wallet.common.data.entity.BlockchainState
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
 import org.dash.wallet.common.payments.parsers.AddressNetwork
+import org.dash.wallet.common.services.BlockchainStateProvider
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.ui.enter_amount.processAmountKeyInput
 import org.dash.wallet.common.util.toFiat
@@ -103,6 +107,12 @@ sealed class ExternalSendStatus {
  * the External Send and the Internal Transfer ([amountEntryProblem]).
  */
 sealed class AmountEntryProblem {
+    /**
+     * The wallet's sync blocks a Core send now ([syncBlocksSend]): the Send screen's "not fully
+     * synced" message. Shown whatever the amount, as on the Send screen.
+     */
+    object NotSynced : AmountEntryProblem()
+
     /** The amount is above what the source can pay ("Insufficient funds", as the Send screen). */
     object InsufficientFunds : AmountEntryProblem()
 
@@ -120,16 +130,56 @@ internal fun isTopUpMinimumRefusal(result: ExternalSendResult): Boolean =
     (result as? ExternalSendResult.NotSent)?.reason == NotSentReason.BELOW_TOP_UP_MINIMUM
 
 /**
- * What to say about [amount]: nothing for a zero (or empty) amount; else [insufficient] first
+ * What to say about [amount]: [notSynced] first, whatever the amount (the Send screen shows it
+ * before any amount is entered); nothing else for a zero (or empty) amount; else [insufficient]
  * (more than the source holds can never be sent, whatever the minimum), then an amount below
- * [minimum]. Null when neither applies.
+ * [minimum]. Null when none applies.
  */
-internal fun amountEntryProblem(amount: Dash, insufficient: Boolean, minimum: Dash?): AmountEntryProblem? = when {
+internal fun amountEntryProblem(
+    amount: Dash,
+    insufficient: Boolean,
+    minimum: Dash?,
+    notSynced: Boolean
+): AmountEntryProblem? = when {
+    notSynced -> AmountEntryProblem.NotSynced
     !amount.isPositive -> null
     insufficient -> AmountEntryProblem.InsufficientFunds
     minimum != null && amount.isLessThan(minimum) -> AmountEntryProblem.BelowMinimum(minimum)
     else -> null
 }
+
+/**
+ * What the wallet's L1 sync lets a Core send do now, by the Send screen's rule
+ * (`SendCoinsViewModel`). [fixedBlocked] is [BlockchainState.blocksFixedPayment]: until the
+ * wallet's first scan is over (a restore, the first scan after the cutover, a Rescan Blockchain)
+ * anything short of synced blocks, after it only a sync failure does. [maxBlocked] holds back a
+ * Max, a send of everything the wallet holds, whenever the wallet is not synced (the Send
+ * screen's `maxBlockedByCatchUp`): coins a catch-up finds would go out with it. Shared by the
+ * External Send and the Internal Transfer.
+ */
+data class CoreSendSync(val fixedBlocked: Boolean, val maxBlocked: Boolean) {
+    companion object {
+        fun of(state: BlockchainState, firstSyncDone: Boolean): CoreSendSync = CoreSendSync(
+            fixedBlocked = state.blocksFixedPayment(firstSyncDone),
+            maxBlocked = state.replaying || !state.isSynced()
+        )
+    }
+}
+
+/** [CoreSendSync] as the blockchain state and the first-scan answer change, as the Send screen reads them. */
+internal fun BlockchainStateProvider.observeCoreSendSync(): Flow<CoreSendSync> =
+    observeState()
+        .filterNotNull()
+        .combine(observeFirstSyncDone(), CoreSendSync::of)
+        .distinctUntilChanged()
+
+/**
+ * Whether the wallet's sync blocks a send from [source] now. Only a Core send: it spends the
+ * coins the L1 scan finds, and Platform, identity and shielded funds do not wait for it. [sync]
+ * null (not read yet) blocks it; the send's own funding gate decides again at confirm.
+ */
+internal fun syncBlocksSend(source: SendBalance, isMax: Boolean, sync: CoreSendSync?): Boolean =
+    source == SendBalance.CORE && (sync == null || if (isMax) sync.maxBlocked else sync.fixedBlocked)
 
 /** A Core → Core pair. */
 internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
@@ -209,6 +259,8 @@ data class ExternalSendConfirm(
  *   read for the current destination only.
  * @property sourceChosenByUser the user picked [source] in the sheet; until then the first
  *   supported source is chosen automatically as the inputs arrive.
+ * @property coreSendSync what the wallet's sync lets a Core send do ([syncBlocksSend]); null
+ *   until read, which blocks a Core send.
  * @property finished the user acknowledged a terminal outcome other than not-sent: the flow is
  *   over and the form, which still holds the sent amount, stays inert while the screen leaves
  *   (the executor returning to Idle must not re-enable it).
@@ -238,6 +290,7 @@ data class ExternalSendUIState(
     val showSourceSheet: Boolean = false,
     val confirm: ExternalSendConfirm? = null,
     val status: ExternalSendStatus = ExternalSendStatus.Idle,
+    val coreSendSync: CoreSendSync? = null,
     val finished: Boolean = false
 ) {
     /**
@@ -333,7 +386,7 @@ data class ExternalSendUIState(
 
     /** Why Continue is blocked for the amount entered, shown under the amount ([amountEntryProblem]). */
     val amountProblem: AmountEntryProblem?
-        get() = amountEntryProblem(amount, exceedsBalance, minimumAmount)
+        get() = amountEntryProblem(amount, exceedsBalance, minimumAmount, syncBlocksSend(source, isMax, coreSendSync))
 
     /** An identity destination must be confirmed to exist (AC8); NotFound or Unknown blocks. */
     val identityBlocks: Boolean
@@ -366,6 +419,7 @@ class ExternalSendViewModel internal constructor(
     private val executor: ExternalSendExecutor,
     walletUIConfig: WalletUIConfig,
     exchangeRates: ExchangeRatesProvider,
+    blockchainStateProvider: BlockchainStateProvider,
     private val savedState: SavedStateHandle,
     private val network: AddressNetwork,
     private val maxRetryDelayMs: Long = ExternalSendServiceImpl.BALANCE_POLL_MS
@@ -377,12 +431,14 @@ class ExternalSendViewModel internal constructor(
         executor: ExternalSendExecutor,
         walletUIConfig: WalletUIConfig,
         exchangeRates: ExchangeRatesProvider,
+        blockchainStateProvider: BlockchainStateProvider,
         savedState: SavedStateHandle
     ) : this(
         service,
         executor,
         walletUIConfig,
         exchangeRates,
+        blockchainStateProvider,
         savedState,
         AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id)
     )
@@ -458,6 +514,10 @@ class ExternalSendViewModel internal constructor(
             .onEach { code -> _uiState.update { it.copy(fiatCode = code) } }
             .flatMapLatest(exchangeRates::observeExchangeRate)
             .onEach { rate -> _uiState.update { it.copy(rate = rate?.fiat) } }
+            .launchIn(viewModelScope)
+
+        blockchainStateProvider.observeCoreSendSync()
+            .onEach { sync -> _uiState.update { it.copy(coreSendSync = sync) } }
             .launchIn(viewModelScope)
 
         // Finish an interrupted Core → Platform send, if any (background, app-scoped).
@@ -838,6 +898,10 @@ class ExternalSendViewModel internal constructor(
      * A route that lands while the sheet is open is applied here, so Confirm closes the sheet
      * instead of doing nothing.
      */
+    /** Whether the wallet's sync blocks [request] now ([syncBlocksSend]). */
+    private fun syncBlocksNow(request: ExternalSendRequest): Boolean =
+        syncBlocksSend(request.source, request.isMax, _uiState.value.coreSendSync)
+
     private fun belowMinimumNow(request: ExternalSendRequest): Boolean {
         val state = _uiState.value
         val kind = balanceKindOf(request.destination)
@@ -957,7 +1021,9 @@ class ExternalSendViewModel internal constructor(
      * sheet is closed (as [onDismissConfirm]) and null returned, so Confirm returns the user to
      * the amount step instead of doing nothing; [submit] re-checks the same after authentication.
      * So is a request below its pair's minimum as known now ([belowMinimumNow]: a Core top-up
-     * route that landed after the sheet opened), and the amount page then shows BelowMinimum.
+     * route that landed after the sheet opened), and the amount page then shows BelowMinimum, and
+     * a Core send the wallet's sync blocks now ([syncBlocksNow]: a Rescan Blockchain started with
+     * the sheet up), and the page then shows the Send screen's "not fully synced" message.
      */
     fun confirmedRequest(): ExternalSendRequest? {
         val state = _uiState.value
@@ -967,8 +1033,8 @@ class ExternalSendViewModel internal constructor(
             return null
         }
         // A route read after the sheet opened (Continue's wait timed out) can rule the amount
-        // out: back to the amount page, which says why.
-        if (belowMinimumNow(confirm.request)) {
+        // out, and so can a sync that now blocks the send: back to the amount page, which says why.
+        if (belowMinimumNow(confirm.request) || syncBlocksNow(confirm.request)) {
             onDismissConfirm()
             return null
         }
@@ -983,12 +1049,13 @@ class ExternalSendViewModel internal constructor(
      * captured [request] is what the user authorized. That refusal closes the sheet (as
      * [onDismissConfirm]), so the user lands back on the amount step instead of re-authenticating
      * against a Confirm that does nothing. The same for a request below its pair's minimum as
-     * known now ([belowMinimumNow]).
+     * known now ([belowMinimumNow]), and for a Core send the wallet's sync blocks now
+     * ([syncBlocksNow]).
      */
     fun submit(request: ExternalSendRequest): Boolean {
         val state = _uiState.value
         if (state.confirm?.request != request) return false
-        if (state.balance == null || belowMinimumNow(request)) {
+        if (state.balance == null || belowMinimumNow(request) || syncBlocksNow(request)) {
             onDismissConfirm()
             return false
         }

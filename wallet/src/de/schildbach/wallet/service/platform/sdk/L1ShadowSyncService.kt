@@ -161,7 +161,16 @@ data class ShadowSyncProgress(
      * [evaluateWalletFundingGate] then lets a send through while the engine is merely catching
      * up. False when not known.
      */
-    val firstSyncDone: Boolean = false
+    val firstSyncDone: Boolean = false,
+    /**
+     * A rescan to birth is owed and its rewind is not durable yet
+     * ([de.schildbach.wallet.ui.dashpay.utils.DashPayConfig.SDK_RECOVERY_RESCAN_OWED]: Rescan
+     * Blockchain, a recovered wallet's reset, a removed transaction), or that flag could not be
+     * read. Until the rewind shows, the heights can still be the old tip's, so
+     * [evaluateWalletFundingGate] refuses every L1 send and [replayActive] holds the replay open
+     * (the blockchain-state row stays "replaying"). False when nothing is owed.
+     */
+    val rescanOwed: Boolean = false
 ) {
     /** The shadow chain is fully synced — parity mismatches count as real from here. */
     val synced: Boolean get() = phase == ShadowSyncPhase.SYNCED
@@ -471,7 +480,7 @@ internal fun shadowProgressLine(p: ShadowSyncProgress): String = String.format(
  * sampling — for as long as the pipeline lags. Pure — host-testable.
  */
 internal val ShadowSyncProgress.replayActive: Boolean get() =
-    !(synced || scanCaughtUpToTip) || blockPipelineLagging
+    rescanOwed || !(synced || scanCaughtUpToTip) || blockPipelineLagging
 
 /**
  * One structured `ReplayMemTelemetry` line: process memory (native heap
@@ -3666,6 +3675,19 @@ class L1ShadowSyncService internal constructor(
         }
     }
 
+    /**
+     * Whether a rescan to birth is owed ([ShadowSyncProgress.rescanOwed]); true when the flag
+     * cannot be read, so the funding gate stays closed.
+     */
+    private suspend fun readRescanOwed(): Boolean = try {
+        dashPayConfig.getPreservingErrors(DashPayConfig.SDK_RECOVERY_RESCAN_OWED) == true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        log.warn("could not read the owed-rescan flag; sends stay closed", t)
+        true
+    }
+
     /** The saved record, or null when there is none or it cannot be read (strict gate). */
     private suspend fun readFirstSyncDone(): String? = try {
         dashPayConfig.get(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET)
@@ -3678,12 +3700,18 @@ class L1ShadowSyncService internal constructor(
 
     /**
      * Saves that [walletIdHex] finished its first scan. False when nothing was saved: the write
-     * failed, or the SDK does not own L1 yet (before the cutover this scan is a shadow next to
-     * dashj, whose own replay still blocks the send screens).
+     * failed, the SDK does not own L1 yet (before the cutover this scan is a shadow next to
+     * dashj, whose own replay still blocks the send screens), or a rescan to birth is still owed
+     * ([DashPayConfig.SDK_RECOVERY_RESCAN_OWED], or that flag cannot be read). Until that rewind
+     * is durable a snapshot can still report the height the scan had before it, and the strict
+     * gate passing on it does not mean the rescan reached the tip.
      */
     private suspend fun recordFirstSyncDone(walletIdHex: String): Boolean = try {
         firstSyncRecordMutex.withLock {
-            if (!firstSyncRecordingAllowed || !readCutoverCommitted()) {
+            if (!firstSyncRecordingAllowed || !readCutoverCommitted() ||
+                // A failed read throws, and nothing is saved (the catch below).
+                dashPayConfig.getPreservingErrors(DashPayConfig.SDK_RECOVERY_RESCAN_OWED) == true
+            ) {
                 false
             } else {
                 dashPayConfig.set(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET, walletIdHex)
@@ -3733,7 +3761,8 @@ class L1ShadowSyncService internal constructor(
                 walletSyncedHeight = _engineWalletSyncedHeight.value,
                 sessionHeaderStart = sessionHeaderStart,
                 sessionFilterStart = sessionFilterStart,
-                firstSyncDone = sessionWalletIdHex != null && firstSyncDoneWalletIdHex == sessionWalletIdHex
+                firstSyncDone = sessionWalletIdHex != null && firstSyncDoneWalletIdHex == sessionWalletIdHex,
+                rescanOwed = readRescanOwed()
             )
             // The first time the strict gate passes for this wallet, its first scan
             // is over: saved, so later catch-ups do not block sending.
@@ -3763,20 +3792,45 @@ class L1ShadowSyncService internal constructor(
      * the scan that rebuilds them is a first scan again. False when it could not be removed,
      * in which case nothing may be deleted. The session running now does not write the record
      * again ([firstSyncRecordingAllowed]); the next one may.
+     *
+     * [then] runs only once the record is gone, still under [firstSyncRecordMutex], and its
+     * result is returned: see [forgetFirstSyncDoneThenOweRescan]. It must not take
+     * [progressPublishMutex], which is taken before this lock, never after it.
      */
-    private suspend fun forgetFirstSyncDone(what: String): Boolean = try {
+    private suspend fun forgetFirstSyncDone(what: String, then: suspend () -> Boolean = { true }): Boolean =
         firstSyncRecordMutex.withLock {
-            // First, and kept even if the removal fails: only the next session writes it again.
-            firstSyncRecordingAllowed = false
-            dashPayConfig.remove(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET)
-            firstSyncDoneWalletIdHex = null
+            val removed = try {
+                // First, and kept even if the removal fails: only the next session writes it again.
+                firstSyncRecordingAllowed = false
+                dashPayConfig.remove(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET)
+                firstSyncDoneWalletIdHex = null
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                log.warn("{}: could not remove the first-sync record; it does not go ahead", what, t)
+                false
+            }
+            removed && then()
         }
-        true
-    } catch (e: CancellationException) {
-        throw e
-    } catch (t: Throwable) {
-        log.warn("{}: could not remove the first-sync record; nothing deleted", what, t)
-        false
+
+    /**
+     * Settings → Rescan Blockchain and the recovery reset keep the wallet's rows but rewind its
+     * scan to birth, and every send waits for that scan to reach the tip again, as during the
+     * wallet's first scan. So the first-sync record is removed ([forgetFirstSyncDone]) and only
+     * then [oweRescan] records the rescan as owed. Both happen under [firstSyncRecordMutex], so
+     * a session that starts between them cannot save the record before the owed flag is there
+     * for [recordFirstSyncDone] to see. The live progress is then published again at once, so
+     * the funding gate does not keep the removed record for up to a second.
+     *
+     * False, and [oweRescan] never run, when the record could not be removed: the rescan must
+     * not be armed with the record still saved. Otherwise [oweRescan]'s result. Throws nothing
+     * but a cancellation, as long as [oweRescan] does not.
+     */
+    internal suspend fun forgetFirstSyncDoneThenOweRescan(what: String, oweRescan: suspend () -> Boolean): Boolean {
+        val owed = forgetFirstSyncDone(what, oweRescan)
+        publishProgress(null)
+        return owed
     }
 
     /**

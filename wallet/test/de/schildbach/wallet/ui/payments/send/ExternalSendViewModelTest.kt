@@ -53,10 +53,12 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.dash.wallet.common.data.WalletUIConfig
+import org.dash.wallet.common.data.entity.BlockchainState
 import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.payments.parsers.Base58
+import org.dash.wallet.common.services.BlockchainStateProvider
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -192,6 +194,7 @@ class ExternalSendViewModelTest {
 
     private companion object {
         const val WALLET_A = "wallet-a"
+        val SYNCED = CoreSendSync(fixedBlocked = false, maxBlocked = false)
     }
 
     private val service = FakeService()
@@ -199,6 +202,22 @@ class ExternalSendViewModelTest {
     private lateinit var executor: ExternalSendExecutor
 
     private val mainDispatcher = UnconfinedTestDispatcher()
+
+    /** The blockchain-state row the screens read; synced by default. */
+    private val chainState = MutableStateFlow<BlockchainState?>(syncedState())
+
+    /** The scanner's first-scan answer (`BlockchainStateProvider.observeFirstSyncDone`). */
+    private val firstSyncDone = MutableStateFlow(true)
+
+    private fun syncedState() = BlockchainState(
+        null, 1_000, false, java.util.EnumSet.noneOf(BlockchainState.Impediment::class.java), 0, 0, 100
+    )
+
+    /** What `WalletApplication.resetBlockchainInProcess` writes for a Rescan Blockchain. */
+    private fun replayingState() = syncedState().copy(replaying = true, percentageSync = 0)
+
+    /** A wallet past its first scan catching up on blocks mined while the app was away. */
+    private fun catchingUpState() = syncedState().copy(replaying = true, percentageSync = 97)
 
     @Before
     fun setUp() {
@@ -224,7 +243,11 @@ class ExternalSendViewModelTest {
         val rates = mockk<ExchangeRatesProvider> {
             every { observeExchangeRate(any()) } returns flowOf(rate)
         }
-        return ExternalSendViewModel(service, executor, walletUIConfig, rates, savedState, network)
+        val blockchainState = mockk<BlockchainStateProvider> {
+            every { observeState() } returns chainState
+            every { observeFirstSyncDone() } returns firstSyncDone
+        }
+        return ExternalSendViewModel(service, executor, walletUIConfig, rates, blockchainState, savedState, network)
     }
 
     private fun ExternalSendViewModel.goToAmount(address: String) {
@@ -520,7 +543,8 @@ class ExternalSendViewModelTest {
             destination = SendDestination.Platform(platformP2shAddress),
             source = SendBalance.CORE,
             amountText = "1",
-            balance = twoDash
+            balance = twoDash,
+            coreSendSync = SYNCED
         )
         assertFalse(state.canContinueAmount)
         // A P2PKH Platform address is payable from Core.
@@ -1908,7 +1932,8 @@ class ExternalSendViewModelTest {
         source: SendBalance,
         destination: SendDestination,
         amount: Dash,
-        isMax: Boolean = false
+        isMax: Boolean = false,
+        coreSendSync: CoreSendSync? = SYNCED
     ) = ExternalSendUIState(
         step = ExternalSendStep.AMOUNT,
         destination = destination,
@@ -1919,7 +1944,8 @@ class ExternalSendViewModelTest {
         amountText = amount.toKeypadString(),
         maxAmount = if (isMax) amount else null,
         balance = twoDash,
-        maxSendable = if (isMax) amount else oneDash
+        maxSendable = if (isMax) amount else oneDash,
+        coreSendSync = coreSendSync
     )
 
     private fun assertBelowMinimum(state: ExternalSendUIState, minimum: Long) {
@@ -2033,13 +2059,121 @@ class ExternalSendViewModelTest {
     }
 
     @Test
-    fun amountEntryProblem_order_zeroThenInsufficientThenMinimum() {
+    fun amountEntryProblem_order_notSyncedThenZeroThenInsufficientThenMinimum() {
         val minimum = Dash(500)
-        assertNull(amountEntryProblem(Dash.ZERO, insufficient = true, minimum = minimum))
-        assertEquals(AmountEntryProblem.InsufficientFunds, amountEntryProblem(Dash(1), true, minimum))
-        assertEquals(AmountEntryProblem.BelowMinimum(minimum), amountEntryProblem(Dash(499), false, minimum))
-        assertNull(amountEntryProblem(Dash(500), false, minimum))
-        assertNull(amountEntryProblem(Dash(1), false, null))
+        assertNull(amountEntryProblem(Dash.ZERO, insufficient = true, minimum = minimum, notSynced = false))
+        assertEquals(AmountEntryProblem.InsufficientFunds, amountEntryProblem(Dash(1), true, minimum, false))
+        assertEquals(AmountEntryProblem.BelowMinimum(minimum), amountEntryProblem(Dash(499), false, minimum, false))
+        assertNull(amountEntryProblem(Dash(500), false, minimum, false))
+        assertNull(amountEntryProblem(Dash(1), false, null, false))
+        // As on the Send screen, before any amount is entered and ahead of every other problem.
+        assertEquals(AmountEntryProblem.NotSynced, amountEntryProblem(Dash.ZERO, false, null, true))
+        assertEquals(AmountEntryProblem.NotSynced, amountEntryProblem(Dash(1), true, minimum, true))
+    }
+
+    // ── amount entry: the wallet's sync (Rescan Blockchain) ──────────────────
+
+    /**
+     * A Rescan Blockchain: the row is marked replaying and the first-sync record is removed, so
+     * the scanner answers false. A Core send is blocked before confirm, a fixed amount and Max
+     * alike, with the Send screen's message; once the rescan reaches the tip (the record is saved
+     * again) both open in the same screen.
+     */
+    @Test
+    fun coreSend_duringARescan_isBlockedBeforeConfirm_andOpensAtTheTip() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.type("0.01")
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+
+        chainState.value = replayingState()
+        firstSyncDone.value = false
+        assertEquals(AmountEntryProblem.NotSynced, viewModel.uiState.value.amountProblem)
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+        viewModel.onAmountContinue()
+        assertNull("no confirm sheet", viewModel.uiState.value.confirm)
+        viewModel.onMaxClick()
+        assertTrue(viewModel.uiState.value.isMax)
+        assertEquals(AmountEntryProblem.NotSynced, viewModel.uiState.value.amountProblem)
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+
+        // The rescan reaches the tip: the row is synced and the record saved again.
+        chainState.value = syncedState()
+        firstSyncDone.value = true
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+        viewModel.onKeyInput("back_long")
+        viewModel.type("0.01")
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+    }
+
+    /** #1721's rule stays: a catch-up after the first scan allows a fixed amount, never Max. */
+    @Test
+    fun coreSend_duringAnOrdinaryCatchUp_allowsAFixedAmount_butNotMax() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = oneDash
+        chainState.value = catchingUpState()
+        firstSyncDone.value = true
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.type("0.01")
+        assertNull(viewModel.uiState.value.amountProblem)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+
+        viewModel.onMaxClick()
+        assertEquals(AmountEntryProblem.NotSynced, viewModel.uiState.value.amountProblem)
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+    }
+
+    /** A sync failure blocks even after the first scan, as `BlockchainState.blocksFixedPayment`. */
+    @Test
+    fun coreSend_isBlockedByASyncFailure_evenAfterTheFirstScan() {
+        val failed = syncedState().apply { impediments.add(BlockchainState.Impediment.NETWORK) }
+        assertEquals(CoreSendSync(fixedBlocked = true, maxBlocked = true), CoreSendSync.of(failed, true))
+        assertEquals(CoreSendSync(fixedBlocked = false, maxBlocked = false), CoreSendSync.of(syncedState(), false))
+    }
+
+    @Test
+    fun onlyACoreSend_waitsForTheSync_andUnknownBlocksIt() {
+        val blocked = CoreSendSync(fixedBlocked = true, maxBlocked = true)
+        val core = amountState(SendBalance.CORE, SendDestination.Core(coreAddress), Dash(1_000_000), coreSendSync = blocked)
+        assertEquals(AmountEntryProblem.NotSynced, core.amountProblem)
+        assertFalse(core.canContinueAmount)
+        assertEquals(AmountEntryProblem.NotSynced, core.copy(coreSendSync = null).amountProblem)
+        for (source in listOf(SendBalance.PLATFORM, SendBalance.SHIELDED, SendBalance.IDENTITY)) {
+            assertNull(source.name, amountState(source, SendDestination.Core(coreAddress), oneDash, coreSendSync = blocked).amountProblem)
+            assertNull(source.name, amountState(source, SendDestination.Core(coreAddress), oneDash, coreSendSync = null).amountProblem)
+        }
+    }
+
+    /** A rescan started with the confirm sheet up closes it, and the page says why. */
+    @Test
+    fun coreSend_rescanWithTheSheetUp_closesItAndRefusesTheSubmit() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.type("0.01")
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.uiState.value.confirm?.request)
+
+        chainState.value = replayingState()
+        firstSyncDone.value = false
+        assertFalse(viewModel.submit(request))
+        assertNull(viewModel.uiState.value.confirm)
+        assertTrue(service.sends.isEmpty())
+        assertEquals(AmountEntryProblem.NotSynced, viewModel.uiState.value.amountProblem)
+
+        chainState.value = syncedState()
+        firstSyncDone.value = true
+        viewModel.onAmountContinue()
+        assertNotNull(viewModel.confirmedRequest())
+        chainState.value = replayingState()
+        firstSyncDone.value = false
+        assertNull(viewModel.confirmedRequest())
+        assertNull(viewModel.uiState.value.confirm)
     }
 
     // ── amount entry: the Core identity top-up minimum (a new lock only) ─────

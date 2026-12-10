@@ -334,6 +334,46 @@ class SdkTransparentTopUpTest {
         assertEquals(1, source.resumeCalls)
     }
 
+    // ── the L1 funding gate (a Rescan Blockchain, the first scan) ─────────
+
+    private val closedGate = WalletFundingGate(false, "SDK L1 rescan is owed; its rewind is not durable yet")
+
+    @Test
+    fun freshTopUp_refusedWhileTheL1FundingGateIsClosed() {
+        val source = fakeSource()
+        source.onTopUpFromCore = { 42_000L }
+        val topUp = SdkTransparentTopUp(
+            source = source,
+            cutoverCommitted = { true },
+            l1FundingGate = { closedGate },
+            fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
+        )
+
+        val result = runBlocking { topUp.topUp(identityBase58, amountDuffs, newUserIntent = true) }
+
+        assertTrue(result is SdkWriteResult.NotBroadcast)
+        assertTrue((result as SdkWriteResult.NotBroadcast).reason.contains(L1_FUNDING_GATE_CLOSED_REASON))
+        assertEquals("no fresh coin selection while the wallet is not synced", 0, source.topUpFromCoreCalls)
+    }
+
+    @Test
+    fun resumingAnExistingLock_isNotBlockedByAClosedL1FundingGate() {
+        val source = fakeSource()
+        source.unresolvedLock = { trackedLock() }
+        source.onResume = { 42_000L }
+        val topUp = SdkTransparentTopUp(
+            source = source,
+            cutoverCommitted = { true },
+            l1FundingGate = { closedGate },
+            fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
+        )
+
+        val result = runBlocking { topUp.topUp(identityBase58, amountDuffs, newUserIntent = false) }
+
+        assertTrue(result is SdkWriteResult.Broadcast)
+        assertEquals(1, source.resumeCalls)
+    }
+
     // ── the lock txid reported to External Send ───────────────────────────
 
     private fun topUpOf(source: FakeSource, freshFundingBlocked: Boolean = false) = SdkTransparentTopUp(

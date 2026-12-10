@@ -403,7 +403,8 @@ private fun DirectionRow(
 
 /**
  * Under the cards: why the pair cannot be transferred, a refused Confirm, or why the amount
- * blocks Continue ("Insufficient funds" (AC7) or below the pair's minimum, [AmountProblemText]).
+ * blocks Continue (the wallet not synced for a transfer from Core, "Insufficient funds" (AC7) or
+ * below the pair's minimum, [AmountProblemText]).
  */
 @Composable
 private fun PairStatus(uiState: InternalTransferUIState) {
