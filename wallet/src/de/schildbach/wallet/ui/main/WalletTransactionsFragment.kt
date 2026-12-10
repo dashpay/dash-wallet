@@ -336,6 +336,23 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
             }
         })
 
+        // Re-applies the shared policy from the inputs last seen. Used by the isBuildingCache
+        // observer and by the cache commit, so rows that commit after the observer's initial
+        // delivery clear the loading overlay instead of leaving it over displayed history.
+        fun applyListPolicy(building: Boolean) {
+            val policy = transactionsListPolicy(
+                cacheAdapterAttached = cacheAdapterAttached,
+                cacheHasRows = cacheHasRows,
+                refreshState = lastRefreshState,
+                transactionsLoaded = viewModel.transactionsLoaded.value,
+                isBuildingCache = building,
+                liveItemCount = liveAdapter.itemCount,
+                headerIsEmpty = header.isEmpty()
+            )
+            binding.loading.isVisible = policy.isLoading
+            if (policy.isEmpty) showEmptyView() else showTransactionList()
+        }
+
         // Fast cache path — ListAdapter.submitList() dispatches DiffUtil once on a background
         // thread, then posts a single update to the main thread.  No Paging3 coroutine chain.
         // Note: we collect ALL emissions (including emptyList) so that when the cache is
@@ -348,7 +365,10 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
                 // background thread before the RecyclerView is updated, so setting the flag here
                 // (rather than in the commit callback) could let one of those collectors see
                 // cacheHasRows = true while the cache adapter still shows zero items.
-                cacheAdapter.submitList(rows) { cacheHasRows = rows.isNotEmpty() }
+                cacheAdapter.submitList(rows) {
+                    cacheHasRows = rows.isNotEmpty()
+                    if (cacheAdapterAttached) applyListPolicy(viewModel.isBuildingCache.value)
+                }
                 // The startup snapshot can arrive after the live side has already taken over and
                 // settled on its own (possibly empty) answer — cacheAdapterAttached excludes that
                 // case so a late cache emission doesn't force showTransactionList() over a correctly
@@ -476,17 +496,7 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
             // rebuild that completes without a fresh loadStateFlow emission still lands on the
             // correct loading/empty state instead of leaving the screen at whatever that
             // emission last decided.
-            val policy = transactionsListPolicy(
-                cacheAdapterAttached = cacheAdapterAttached,
-                cacheHasRows = cacheHasRows,
-                refreshState = lastRefreshState,
-                transactionsLoaded = viewModel.transactionsLoaded.value,
-                isBuildingCache = building,
-                liveItemCount = liveAdapter.itemCount,
-                headerIsEmpty = header.isEmpty()
-            )
-            binding.loading.isVisible = policy.isLoading
-            if (policy.isEmpty) showEmptyView() else showTransactionList()
+            applyListPolicy(building)
             if (!building && pendingManualRefresh) {
                 pendingManualRefresh = false
                 Toast.makeText(requireContext(), R.string.history_refresh_complete, Toast.LENGTH_SHORT).show()
