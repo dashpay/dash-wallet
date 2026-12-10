@@ -585,24 +585,30 @@ class ExternalSendViewModel internal constructor(
             val maxPending = maxAmount == null && savedState.get<Boolean>(KEY_MAX_PENDING) == true
             val pinnedAmount = savedState.get<Long>(KEY_PINNED_DUFFS)?.let(::Dash)
             enterAmountStep(parse.destination, amount = null)
-            // A saved source this mode does not list (Advanced mode switched off) is not restored.
-            if (chosen && source != null && source in _uiState.value.sources) {
+            // A saved source this mode does not offer (Advanced mode switched off) is not
+            // restored. Only the mode decides here: an Identity pick is restored while the
+            // identity is still unknown, and kept until it is known ([autoPickSource]).
+            if (chosen && source != null && _uiState.value.allowsBalance(source)) {
                 selectSource(source, byUser = true)
             }
-            // After the source: restoring the source must not turn the saved Max into a pending one.
+            // A saved Max is exact only for the source it was read for. When another source is
+            // selected now, it becomes a pending Max of that source, as a source switch does
+            // ([selectSource]). Otherwise restoring the source must not turn the saved Max into
+            // a pending one.
+            val maxFollows = maxAmount != null && source != _uiState.value.source
             _uiState.update {
                 it.copy(
-                    amountText = amountText,
+                    amountText = if (maxFollows) "0" else amountText,
                     dashMode = dashMode,
-                    maxAmount = maxAmount,
-                    maxPending = maxPending,
-                    pinnedAmount = pinnedAmount
+                    maxAmount = if (maxFollows) null else maxAmount,
+                    maxPending = maxPending || maxFollows,
+                    pinnedAmount = if (maxFollows) null else pinnedAmount
                 )
             }
             saveAmount()
             // The source's Max may already have been read before the pending Max was restored:
             // read it again so the restored pending Max resolves.
-            if (maxPending) restartBalance()
+            if (_uiState.value.maxPending) restartBalance()
         }
     }
 
@@ -793,13 +799,19 @@ class ExternalSendViewModel internal constructor(
     /**
      * Until the user picks a source: the destination's own kind if it can pay, otherwise the
      * first supported one in Core, Shielded, Platform, Identity order ([defaultSendSource]). A
-     * user's pick that is no longer listed (identity gone, Advanced mode off) is dropped.
-     * Returns whether the balance observation was restarted.
+     * user's pick that is no longer listed (identity gone, Advanced mode off) is dropped, but
+     * an Identity pick is kept while the identity is unknown ([ExternalSendUIState.hasIdentity]
+     * null: not read yet, or a failed read): only a confirmed absence drops it. Continue stays
+     * blocked meanwhile (the source is not listed). Returns whether the balance observation
+     * was restarted.
      */
     private fun autoPickSource(): Boolean {
         val state = _uiState.value
         val destination = state.destination ?: return false
-        if (state.sourceChosenByUser && state.source in state.sources) return false
+        val identityUnknown = state.source == SendBalance.IDENTITY &&
+            state.hasIdentity == null &&
+            state.allowsBalance(SendBalance.IDENTITY)
+        if (state.sourceChosenByUser && (state.source in state.sources || identityUnknown)) return false
         val pick = defaultSendSource(state.sources, balanceKindOf(destination)) {
             state.supportOf(it) == SendSupport.SUPPORTED
         }

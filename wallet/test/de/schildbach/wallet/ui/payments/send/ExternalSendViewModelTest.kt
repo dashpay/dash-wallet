@@ -426,6 +426,96 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun aRestoredIdentityPick_isKeptWhileTheIdentityIsUnknown_andDroppedOnlyWhenAbsent() {
+        // The mode is read before the identity: the restore runs with hasIdentity still unknown.
+        service.hasIdentity.value = null
+        val saved = SavedStateHandle(
+            mapOf(
+                ExternalSendViewModel.KEY_SEEDED to true,
+                ExternalSendViewModel.KEY_ADDRESS to coreAddress,
+                ExternalSendViewModel.KEY_STEP to ExternalSendStep.AMOUNT.name,
+                ExternalSendViewModel.KEY_SOURCE to SendBalance.IDENTITY.name,
+                ExternalSendViewModel.KEY_SOURCE_CHOSEN to true
+            )
+        )
+        val viewModel = buildViewModel(saved)
+        with(viewModel.uiState.value) {
+            assertEquals(SendBalance.IDENTITY, source)
+            assertTrue(sourceChosenByUser)
+            // Not listed while unknown: nothing can be sent from it yet.
+            assertFalse(canContinueAmount)
+        }
+
+        service.hasIdentity.value = true
+        assertEquals(SendBalance.IDENTITY, viewModel.uiState.value.source)
+        assertTrue(viewModel.uiState.value.sourceChosenByUser)
+
+        // A confirmed absence drops it for the destination's own kind.
+        service.hasIdentity.value = false
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        assertFalse(viewModel.uiState.value.sourceChosenByUser)
+    }
+
+    @Test
+    fun aRestoredMax_ofASourceThatIsNotRestored_becomesTheNewSourcesMax() {
+        // Saved in Advanced mode: Platform paying a Core address, at Platform's 1 DASH Max.
+        advancedMode.value = false
+        val coreMax = Dash(3_064_752)
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = coreMax
+        val saved = SavedStateHandle(
+            mapOf(
+                ExternalSendViewModel.KEY_SEEDED to true,
+                ExternalSendViewModel.KEY_ADDRESS to coreAddress,
+                ExternalSendViewModel.KEY_STEP to ExternalSendStep.AMOUNT.name,
+                ExternalSendViewModel.KEY_SOURCE to SendBalance.PLATFORM.name,
+                ExternalSendViewModel.KEY_SOURCE_CHOSEN to true,
+                ExternalSendViewModel.KEY_AMOUNT to "1",
+                ExternalSendViewModel.KEY_MAX_DUFFS to oneDash.duffs
+            )
+        )
+        with(buildViewModel(saved).uiState.value) {
+            assertEquals(SendBalance.CORE, source)
+            assertFalse(maxPending)
+            assertTrue(isMax)
+            // Core's own Max, never Platform's 1 DASH.
+            assertEquals(coreMax, amount)
+        }
+    }
+
+    @Test
+    fun aRestoredMax_ofTheRestoredSource_staysExact() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = Dash(1_500_000)
+        val saved = SavedStateHandle(
+            mapOf(
+                ExternalSendViewModel.KEY_SEEDED to true,
+                ExternalSendViewModel.KEY_ADDRESS to coreAddress,
+                ExternalSendViewModel.KEY_STEP to ExternalSendStep.AMOUNT.name,
+                ExternalSendViewModel.KEY_SOURCE to SendBalance.SHIELDED.name,
+                ExternalSendViewModel.KEY_SOURCE_CHOSEN to true,
+                ExternalSendViewModel.KEY_MAX_DUFFS to oneDash.duffs
+            )
+        )
+        with(buildViewModel(saved).uiState.value) {
+            assertEquals(SendBalance.SHIELDED, source)
+            assertEquals(oneDash, maxAmount)
+            assertFalse(maxPending)
+        }
+    }
+
+    @Test
+    fun sendsAtOrAboveTheBiometricLimit_needThePin() {
+        assertFalse(externalSendRequiresPin(Dash(49_999_999), 0.5f))
+        assertTrue(externalSendRequiresPin(Dash(50_000_000), 0.5f))
+        assertTrue(externalSendRequiresPin(twoDash, 0.5f))
+        assertFalse(externalSendRequiresPin(twoDash, 5f))
+        // A limit that does not parse fails closed.
+        assertTrue(externalSendRequiresPin(Dash(1), Float.NaN))
+        assertTrue(externalSendRequiresPin(Dash(1), Float.POSITIVE_INFINITY))
+    }
+
+    @Test
     fun theFlowWaitsForTheModeBeforeUsingThePrefill() {
         val mode = MutableSharedFlow<Boolean>()
         advancedModeSource = mode
