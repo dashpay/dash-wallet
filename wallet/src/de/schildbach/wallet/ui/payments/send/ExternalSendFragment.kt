@@ -38,6 +38,7 @@ import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
+import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet_test.R
@@ -59,7 +60,8 @@ import javax.inject.Inject
 /**
  * The Advanced-mode external send flow (MO-1121), a `nav_home` destination without the bottom
  * navigation. Its argument [ExternalSendViewModel.ARG_PREFILL] is an already-validated scanned
- * destination; without it the flow starts on the empty address page.
+ * destination; without it the flow starts on the empty address page. The quick scan opens it
+ * on its own in [QuickSendActivity] (`nav_quick_send`), where it is the only screen.
  *
  * Confirm captures the exact request, then asks for PIN/biometric, then hands it to the
  * app-scoped [ExternalSendExecutor]: leaving the screen does not cancel the send.
@@ -172,11 +174,19 @@ class ExternalSendFragment : Fragment() {
         if (!viewModel.onBack()) leave()
     }
 
+    /**
+     * Back out of this screen. In the quick send ([QuickSendActivity]) it is the only screen,
+     * so its activity finishes instead: a pop would leave an empty screen.
+     */
     private fun leave() {
         val navController = findNavController()
         // A second tap while the pop runs would pop the payments screen too.
         if (navController.currentDestination?.id == R.id.externalSendFragment) {
-            navController.popBackStack()
+            if (navController.previousBackStackEntry == null) {
+                activity?.finish()
+            } else {
+                navController.popBackStack()
+            }
         }
     }
 
@@ -225,6 +235,10 @@ class ExternalSendFragment : Fragment() {
         val navController = findNavController()
         if (navController.currentDestination?.getAction(R.id.externalSend_to_connections) != null) {
             navController.navigate(ExternalSendFragmentDirections.externalSendToConnections(link))
+        } else {
+            // The quick send (QuickSendActivity) has no Connections screen: open it in
+            // the main screen, whose lock screen asks for the PIN first.
+            startActivity(MainActivity.createDashConnectIntent(requireContext(), link))
         }
     }
 
@@ -317,14 +331,15 @@ class ExternalSendFragment : Fragment() {
 
     /**
      * Pops back to Home (the bottom navigation follows the destination change). Falls back
-     * to [leave] when Home is not on the back stack so the user is never stranded here.
+     * to [leave] when Home is not on the back stack (the quick send has none), so the user is
+     * never stranded here.
      */
     private fun leaveToHome() {
         val navController = findNavController()
         // A second tap while the pop runs would act on the screen below.
         if (navController.currentDestination?.id == R.id.externalSendFragment) {
             if (!navController.popBackStack(R.id.walletFragment, false)) {
-                navController.popBackStack()
+                leave()
             }
         }
     }

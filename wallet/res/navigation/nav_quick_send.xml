@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?><!--
+  ~ Copyright 2026 Dash Core Group.
+  ~
+  ~ This program is free software: you can redistribute it and/or modify
+  ~ it under the terms of the GNU General Public License as published by
+  ~ the Free Software Foundation, either version 3 of the License, or
+  ~ (at your option) any later version.
+  ~
+  ~ This program is distributed in the hope that it will be useful,
+  ~ but WITHOUT ANY WARRANTY; without even the implied warranty of
+  ~ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  ~ GNU General Public License for more details.
+  ~
+  ~ You should have received a copy of the GNU General Public License
+  ~ along with this program.  If not, see <http://www.gnu.org/licenses/>.
+  -->
+
+<!-- The quick scan's external send (QuickSendActivity): the only screen, so it has no
+     Connections action; a DashConnect code scanned here opens the main screen instead. -->
+<navigation xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/nav_quick_send"
+    app:startDestination="@id/externalSendFragment">
+
+    <fragment
+        android:id="@+id/externalSendFragment"
+        android:name="de.schildbach.wallet.ui.payments.send.ExternalSendFragment"
+        android:label="External send">
+
+        <argument
+            android:name="prefill"
+            android:defaultValue="@null"
+            app:argType="string"
+            app:nullable="true" />
+
+        <argument
+            android:name="ShowNavBar"
+            android:defaultValue="false" />
+    </fragment>
+</navigation>
