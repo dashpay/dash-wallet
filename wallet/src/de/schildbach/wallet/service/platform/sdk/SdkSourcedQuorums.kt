@@ -67,11 +67,13 @@ import javax.inject.Singleton
  * SDK's `TrustedHttpContextProvider` — no dashj masternode list anywhere
  * in the chain, and no circular proof dependency.
  *
- * `BlockchainServiceImpl` hands this manager to
+ * `PlatformServiceImplementation` applies this manager to the legacy client
+ * when it creates the client and no other manager was supplied, and
+ * `BlockchainServiceImpl` hands it over again through
  * `platformRepo.platform.setMasternodeListManager(...)` when the cutover
- * gate resolves to "hold the dashj engine", which wires all three layers
- * at once: the app's own quorum callback, `DapiClient`'s rust-registered
- * internal provider, and the DAPI address provider (whose empty
+ * gate resolves to "hold the dashj engine". Either wires both layers at
+ * once: `DapiClient`'s rust-registered internal provider (the only quorum
+ * callback the rust stack calls) and the DAPI address provider (whose empty
  * masternode list makes it fall back to the network's default HP
  * masternode list — addresses stay available).
  *
@@ -355,8 +357,10 @@ class SdkQuorumDataSource @Inject constructor(
     fun quorumThresholdKeys(): Map<String, ByteArray> = cache.snapshot()
 
     /**
-     * The bridge manager to hand to
+     * The bridge manager for the legacy client: applied at client creation
+     * by `PlatformServiceImplementation`, and handed to
      * `platformRepo.platform.setMasternodeListManager(...)` post-cutover.
+     * Construction only; keys are fetched on the first lookup.
      */
     fun createMasternodeListManager(): SimplifiedMasternodeListManager =
         SdkSourcedMasternodeListManager(Constants.CONTEXT) { quorumThresholdKeys() }
