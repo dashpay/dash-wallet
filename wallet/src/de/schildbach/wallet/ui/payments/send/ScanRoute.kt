@@ -15,66 +15,71 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-package de.schildbach.wallet.ui.main
 
-import de.schildbach.wallet.ui.payments.send.AdvancedScanAction
-import de.schildbach.wallet.ui.payments.send.AdvancedSendViewModel
+package de.schildbach.wallet.ui.payments.send
+
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 
-/** Where a QR scanned from the Home "Scan QR" shortcut goes. */
-sealed class HomeScanRoute {
-    /** The legacy Home handling: DashConnect, then `StringInputParser` (BIP70, sweep, raw tx, Core address). */
-    object Legacy : HomeScanRoute()
+/**
+ * Where a QR scanned outside the payments Send tab goes: the Home "Scan QR" shortcut and the
+ * quick scan (`SendCoinsQrActivity`: the lock screen's Scan to Send, the launcher shortcut and
+ * the home-screen widget). Each host decides how to open the route.
+ */
+sealed class ScanRoute {
+    /** The legacy handling: `StringInputParser` (BIP70/AnyPay, a contact's QR, sweep, raw tx). */
+    object Legacy : ScanRoute()
+
+    /** A DashConnect `dash-key:` / `dash-st:` / `dashpay://` code, for the Connections screen. */
+    data class DashConnect(val input: String) : ScanRoute()
 
     /**
      * A destination of this network (Core, Platform, Shielded, identity), pre-filled. In Basic
      * mode the external send flow refuses a Platform address or identity and says why.
      */
-    data class ExternalSend(val input: String) : HomeScanRoute()
+    data class ExternalSend(val input: String) : ScanRoute()
 
     /** An address of another Dash network. */
-    object WrongNetwork : HomeScanRoute()
+    object WrongNetwork : ScanRoute()
 
     /** Basic mode: an identity ID, paid through the contact payment flow as Basic mode always did. */
-    data class PayToUser(val userId: String) : HomeScanRoute() {
+    data class PayToUser(val userId: String) : ScanRoute() {
         override fun toString(): String = "PayToUser(<redacted>)"
     }
 }
 
 /**
- * Routes a Home scan, in both modes, as the payments Send tab does
- * ([AdvancedSendViewModel.scanActionFor]): in Basic mode ([advancedMode] false, also while the
- * setting is unknown) an identity ID goes to the contact payment flow; plain destinations go
- * to the external send flow, a
- * wrong-network address shows that error, and everything else (DashConnect, BIP70/AnyPay
- * requests, private keys, raw transactions, unrecognised input) keeps the legacy path, which
- * reports its own errors.
+ * Routes a scan, in both modes, as the payments Send tab does
+ * ([AdvancedSendViewModel.scanActionFor]): a DashConnect code goes to Connections; in Basic mode
+ * ([advancedMode] false, also while the setting is unknown) an identity ID goes to the contact
+ * payment flow; plain destinations go to the external send flow, a wrong-network address shows
+ * that error, and
+ * everything else (BIP70/AnyPay requests, a contact's QR, private keys, raw transactions,
+ * unrecognised input) keeps the legacy path, which reports its own errors.
  */
-fun homeScanRoute(
+fun scanRoute(
     input: String,
     advancedMode: Boolean,
     network: AddressNetwork,
     supportsConnect: Boolean,
     isDashConnect: (String) -> Boolean
-): HomeScanRoute {
-    return when (
-        val action = AdvancedSendViewModel.scanActionFor(input, network, supportsConnect, isDashConnect, advancedMode)
-    ) {
-        is AdvancedScanAction.PayToUser -> HomeScanRoute.PayToUser(action.userId)
-        is AdvancedScanAction.ExternalSend -> HomeScanRoute.ExternalSend(action.input)
-        is AdvancedScanAction.Error -> if (action.wrongNetwork) HomeScanRoute.WrongNetwork else HomeScanRoute.Legacy
-        is AdvancedScanAction.DashConnect, is AdvancedScanAction.PaymentRequest -> HomeScanRoute.Legacy
-    }
+): ScanRoute = when (
+    val action = AdvancedSendViewModel.scanActionFor(input, network, supportsConnect, isDashConnect, advancedMode)
+) {
+    is AdvancedScanAction.DashConnect -> ScanRoute.DashConnect(action.input)
+    is AdvancedScanAction.PayToUser -> ScanRoute.PayToUser(action.userId)
+    is AdvancedScanAction.ExternalSend -> ScanRoute.ExternalSend(action.input)
+    is AdvancedScanAction.Error -> if (action.wrongNetwork) ScanRoute.WrongNetwork else ScanRoute.Legacy
+    is AdvancedScanAction.PaymentRequest -> ScanRoute.Legacy
 }
 
-/** How long a Home scan waits for the Advanced mode setting's first read before using the fallback. */
+/** How long a scan waits for the Advanced mode setting's first read before using the fallback. */
 internal const val ADVANCED_MODE_READ_TIMEOUT_MS = 2_000L
 
 /**
- * The Advanced mode setting for routing a Home scan: the first value [setting] emits, not a
+ * The Advanced mode setting for routing a scan ([scanRoute]): the first value [setting] emits, not a
  * cached state that may still hold its initial `false`.
  *
  * A scan result is delivered as MainActivity resumes. When Android destroyed MainActivity

@@ -326,6 +326,13 @@
             android:theme="@style/LockScreenActivity.Child.Theme" />
 
         <activity
+            android:name="de.schildbach.wallet.ui.payments.send.QuickSendActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/LockScreenActivity.Child.Theme"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
             android:name="de.schildbach.wallet.ui.transactions.TransactionResultActivity"
             android:screenOrientation="portrait"
             android:theme="@style/LockScreenActivity.Child.Theme" />

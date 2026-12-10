@@ -21,6 +21,7 @@ import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.nfc.NdefMessage
@@ -116,6 +117,18 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         }
 
         /** [createIntent] variant passing [args] to the destination as its fragment arguments. */
+        /**
+         * Opens the Connections screen with a scanned DashConnect [uri], the same way a QR
+         * scanner or browser opening it does ([handleIntent]). For a scan made while the wallet
+         * is locked (the quick scan): this activity is not kept unlocked, so the lock screen asks
+         * for the PIN before Connections shows anything.
+         */
+        fun createDashConnectIntent(context: Context, uri: String): Intent {
+            return Intent(Intent.ACTION_VIEW, Uri.parse(uri), context, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+        }
+
         fun createIntent(context: Context, @NavigationRes destination: Int, args: Bundle): Intent {
             return createIntent(context, destination).putExtra(EXTRA_NAVIGATION_ARGS, args)
         }
