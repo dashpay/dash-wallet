@@ -20,6 +20,7 @@ package de.schildbach.wallet.service.platform
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import io.mockk.verifyOrder
 import org.bitcoinj.evolution.SimplifiedMasternodeListManager
 import org.dashj.platform.dapiclient.DapiClient
 import org.dashj.platform.sdk.platform.Platform
@@ -55,6 +56,14 @@ class PlatformServiceLazyClientTest {
 
     private val clients: MutableList<FakeClient> = Collections.synchronizedList(mutableListOf())
 
+    /** The SDK-sourced bridge the default factory hands out, and how often it was built. */
+    private val bridge = mockk<SimplifiedMasternodeListManager>()
+    private val bridgesBuilt = AtomicInteger(0)
+    private val countingBridgeFactory: () -> SimplifiedMasternodeListManager = {
+        bridgesBuilt.incrementAndGet()
+        bridge
+    }
+
     private fun countingFactory(): (org.bitcoinj.core.NetworkParameters) -> Platform = {
         created.incrementAndGet()
         FakeClient().also { clients += it }.platform
@@ -62,13 +71,27 @@ class PlatformServiceLazyClientTest {
 
     private fun service(
         supported: Boolean = true,
-        factory: (org.bitcoinj.core.NetworkParameters) -> Platform = countingFactory()
-    ) = PlatformServiceImplementation(mockk(relaxed = true), mockk(relaxed = true), supported, factory)
+        factory: (org.bitcoinj.core.NetworkParameters) -> Platform = countingFactory(),
+        bridgeFactory: () -> SimplifiedMasternodeListManager = countingBridgeFactory
+    ) = PlatformServiceImplementation(mockk(relaxed = true), mockk(relaxed = true), supported, factory, bridgeFactory)
 
     @Test
     fun constructingTheServiceCreatesNoClient() {
         service()
         assertEquals(0, created.get())
+        assertEquals(0, bridgesBuilt.get())
+    }
+
+    @Test
+    fun aClientCreatedWithNoManagerGetsTheSdkBridgeBeforeItIsReturned() {
+        val svc = service()
+
+        val platform = svc.platform
+
+        verify(exactly = 1) { platform.setMasternodeListManager(bridge) }
+        assertEquals(1, bridgesBuilt.get())
+        svc.platform
+        assertEquals(1, bridgesBuilt.get())
     }
 
     @Test
@@ -82,6 +105,8 @@ class PlatformServiceLazyClientTest {
         val platform = svc.platform
         assertSame(clients.single().platform, platform)
         verify(exactly = 1) { platform.setMasternodeListManager(manager) }
+        verify(exactly = 0) { platform.setMasternodeListManager(bridge) }
+        assertEquals(0, bridgesBuilt.get())
     }
 
     @Test
@@ -92,8 +117,12 @@ class PlatformServiceLazyClientTest {
 
         svc.setMasternodeListManager(manager)
 
-        verify(exactly = 1) { platform.setMasternodeListManager(manager) }
+        verifyOrder {
+            platform.setMasternodeListManager(bridge)
+            platform.setMasternodeListManager(manager)
+        }
         assertEquals(1, created.get())
+        assertEquals(1, bridgesBuilt.get())
     }
 
     @Test
@@ -139,6 +168,7 @@ class PlatformServiceLazyClientTest {
         readers.forEach { it.join(5_000) }
 
         assertEquals(1, created.get())
+        assertEquals(1, bridgesBuilt.get())
         assertEquals(8, seen.size)
         val only = clients.single().platform
         seen.forEach { assertSame(only, it) }
@@ -171,5 +201,26 @@ class PlatformServiceLazyClientTest {
         svc.setMasternodeListManager(mockk())
 
         assertEquals(0, created.get())
+        assertEquals(0, bridgesBuilt.get())
+    }
+
+    @Test
+    fun aFailingBridgeFactoryPublishesNothingAndTheNextCallRetries() {
+        var calls = 0
+        val svc = service(bridgeFactory = {
+            calls++
+            if (calls == 1) throw IllegalStateException("bridge construction failed")
+            bridge
+        })
+
+        assertThrows(IllegalStateException::class.java) { svc.platform }
+        val platform = svc.platform
+
+        assertEquals(2, calls)
+        // the first client was built but never published; the second one is the client
+        assertEquals(2, created.get())
+        assertSame(clients.last().platform, platform)
+        verify(exactly = 1) { platform.setMasternodeListManager(bridge) }
+        assertSame(platform, svc.platform)
     }
 }
