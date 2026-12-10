@@ -92,7 +92,7 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
 
                 return@withContext PaymentIntent.fromPaymentUri(paymentUri)
             } catch (ex: PaymentURI.ParseException) {
-                log.info("got invalid bitcoin uri: '$inputStr'", ex)
+                log.info("got invalid bitcoin uri of {} chars: {}", inputStr.length, ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(
@@ -106,7 +106,7 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
                 AddressUtils.verify(params!!, inputStr)
                 return@withContext PaymentIntent.fromAddress(inputStr, null)
             } catch (ex: AddressFormatException) {
-                log.info("got invalid address", ex)
+                log.info("got invalid address: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(
@@ -117,9 +117,10 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
             }
         }
 
-        log.info("cannot classify: '{}'", input)
+        // Never the input: an unrecognised scan or paste can be an invite link or a private key.
+        log.info("cannot classify input ({} chars)", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(
                 R.string.input_parser_cannot_classify,
                 listOf(input)
@@ -164,7 +165,8 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
         return try {
             parsePaymentRequest(byteArray)
         } catch (ex: PkiVerificationException) {
-            log.info("got unverifiable payment request", ex)
+            // Type only: the message can carry the request's payment_url (rule 6.2).
+            log.info("got unverifiable payment request: {}", ex.javaClass.simpleName)
             throw PaymentIntentParserException(
                 ex,
                 ResourceString(
@@ -173,7 +175,7 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
                 )
             )
         } catch (ex: PaymentProtocolException) {
-            log.info("got invalid payment request", ex)
+            log.info("got invalid payment request: {}", ex.javaClass.simpleName)
             throw PaymentIntentParserException(
                 ex,
                 ResourceString(

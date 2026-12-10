@@ -74,6 +74,7 @@ import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.services.analytics.AnalyticsTimer
 import de.schildbach.wallet.transactions.ByAddressCoinSelector
 import org.dash.wallet.common.util.Constants
+import org.dash.wallet.common.util.LogPrivacy
 import org.dash.wallet.common.util.call
 import org.dash.wallet.common.util.ensureSuccessful
 import org.slf4j.LoggerFactory
@@ -1053,6 +1054,12 @@ class SendCoinsTaskRunner @Inject constructor(
     ): TxInfo = sentTxInfo(payWithDashUrlTx(dashUri, serviceName, recovery, session, onTransactionCreated), walletData)
 
     /**
+     * A payment URL for a log line or an exception message, which callers log: in full only on a
+     * test network (rule 6.1).
+     */
+    private fun urlForLog(url: String?): String = LogPrivacy.url(url, LogPrivacy.fullDetail(NETWORK_PARAMETERS.id))
+
+    /**
      * Fetches a BIP70/BIP270 payment request from the given URL.
      * @param basePaymentIntent The base payment intent containing the payment request URL
      * @return The parsed PaymentIntent from the payment request
@@ -1063,7 +1070,7 @@ class SendCoinsTaskRunner @Inject constructor(
         val requestUrl = basePaymentIntent.paymentRequestUrl
             ?: throw IllegalArgumentException("Payment intent must have a payment request URL")
 
-        log.info("requesting payment request from {}", requestUrl)
+        log.info("requesting payment request from {}", urlForLog(requestUrl))
         val timer = AnalyticsTimer(analyticsService, log, AnalyticsConstants.Process.PROCESS_BIP7O_GET_PAYMENT_REQUEST)
         val request = buildOkHttpPaymentRequest(requestUrl)
         val response = Constants.HTTP_CLIENT.call(request)
@@ -1077,14 +1084,14 @@ class SendCoinsTaskRunner @Inject constructor(
         val byteStream = response.body?.byteStream()
 
         if (byteStream == null || contentType.isNullOrEmpty()) {
-            throw IOException("Null response for the payment request: $requestUrl")
+            throw IOException("Null response for the payment request: ${urlForLog(requestUrl)}")
         }
 
         val paymentIntent = paymentIntentParser.parse(byteStream, contentType)
 
         if (!basePaymentIntent.isExtendedBy(paymentIntent, true, de.schildbach.wallet.Constants.ADDRESS_NETWORK)) {
             log.info("BIP72 trust check failed")
-            throw IllegalStateException("BIP72 trust check failed: $requestUrl")
+            throw IllegalStateException("BIP72 trust check failed: ${urlForLog(requestUrl)}")
         }
 
         paymentIntent
@@ -1689,7 +1696,7 @@ class SendCoinsTaskRunner @Inject constructor(
         }
 
         try {
-            log.info("trying to send tx {} to {}", payment.txidHex, requestUrl)
+            log.info("trying to send tx {} to {}", payment.txidHex, urlForLog(requestUrl))
             // The last ownership check and the POST in one wipe-barrier hold: a wipe that starts
             // after the check cancels the POST and waits for it before clearing this payment's
             // quarantine and reservation, so the payee never receives it after they are gone.
@@ -1801,7 +1808,7 @@ class SendCoinsTaskRunner @Inject constructor(
         log.info("tx sent via http")
 
         val byteStream = response.body?.byteStream()
-            ?: throw IOException("Null response for the payment request: $requestUrl")
+            ?: throw IOException("Null response for the payment request: ${urlForLog(requestUrl)}")
         val paymentAck = byteStream.use { Protos.PaymentACK.parseFrom(it) }
         val acknowledged = PaymentProtocol.parsePaymentAck(paymentAck).memo != "nack"
         log.info("received {} via http", if (acknowledged) "ack" else "nack")
@@ -1941,7 +1948,7 @@ class SendCoinsTaskRunner @Inject constructor(
             )
             val request = buildOkHttpDirectPayRequest(requestUrl, paymentMessage)
             try {
-                log.info("resubmitting the earlier payment {} to {}", tx.txId, requestUrl)
+                log.info("resubmitting the earlier payment {} to {}", tx.txId, urlForLog(requestUrl))
                 // The last ownership check and the POST in one wipe-barrier hold, as for a first
                 // submission: a wipe starting after the check waits for the POST before clearing.
                 pendingPaymentVerifier.submitWhileOwned(wallet) {
