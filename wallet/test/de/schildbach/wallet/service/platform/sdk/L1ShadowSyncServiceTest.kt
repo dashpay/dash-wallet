@@ -304,20 +304,30 @@ class L1ShadowSyncServiceTest {
             firstSyncReadGate?.await()
             firstSyncRecord
         }
-        coEvery { it.get(DashPayConfig.SDK_RECOVERY_RESCAN_OWED) } answers { recoveryRescanOwed }
         coEvery { it.set(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET, any()) } answers {
             firstSyncRecord = secondArg()
             Unit
         }
         coEvery { it.remove(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET) } answers {
+            if (firstSyncRemoveFails) throw java.io.IOException("datastore")
             firstSyncRecord = null
             mockk(relaxed = true)
         }
+        coEvery { it.getPreservingErrors(DashPayConfig.SDK_RECOVERY_RESCAN_OWED) } answers {
+            if (recoveryRescanOwedReadFails) throw java.io.IOException("datastore")
+            recoveryRescanOwed
+        }
     }
+
+    /** [DashPayConfig.SDK_RECOVERY_RESCAN_OWED] of [config]: a rescan to birth is owed. */
+    @Volatile private var recoveryRescanOwed: Boolean? = null
+
+    @Volatile private var recoveryRescanOwedReadFails = false
+
+    @Volatile private var firstSyncRemoveFails = false
 
     /** The saved first-sync record ([DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET]) of [config]. */
     @Volatile private var firstSyncRecord: String? = null
-    @Volatile private var recoveryRescanOwed: Boolean? = null
 
     /** Completed when the record is first read; a read waits on [firstSyncReadGate] when it is set. */
     private val firstSyncReadStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
@@ -1495,43 +1505,6 @@ class L1ShadowSyncServiceTest {
         assertTrue(evaluateWalletFundingGate(service.progress.value).allowed)
     }
 
-    @Test
-    fun rescan_clearsFirstSync_andWaitsForRewindAndTipBeforeRecordingAgain() = runBlocking {
-        firstSyncRecord = walletIdHex
-        val source = FakeSource(boundWalletId = walletIdHex)
-        source.walletSyncedHeight = 100
-        val service = service(source, cutoverState = "CUT_OVER")
-        assertTrue(service.startIfEnabled())
-        source.progressFlow.value = atTip()
-        withTimeout(5_000) { while (!service.progress.value.firstSyncDone) delay(5) }
-
-        assertTrue(service.forgetFirstSyncDone("blockchain rescan"))
-        recoveryRescanOwed = true
-        source.progressFlow.value = behindTip()
-        withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
-        assertFalse(service.progress.value.firstSyncDone)
-        assertFalse(evaluateWalletFundingGate(service.progress.value).allowed)
-
-        service.stop()
-        assertTrue(service.startIfEnabled())
-        // The first snapshot can still report the old tip before the rewind becomes visible.
-        source.progressFlow.value = behindTip()
-        withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
-        source.progressFlow.value = atTip()
-        withTimeout(5_000) { while (service.progress.value.phase != ShadowSyncPhase.SYNCED) delay(5) }
-        assertNull(firstSyncRecord)
-        assertFalse(service.progress.value.firstSyncDone)
-
-        recoveryRescanOwed = false
-        source.progressFlow.value = behindTip()
-        withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
-        assertFalse(evaluateWalletFundingGate(service.progress.value).allowed)
-        source.progressFlow.value = atTip()
-        withTimeout(5_000) { while (!service.progress.value.firstSyncDone) delay(5) }
-        assertEquals(walletIdHex, firstSyncRecord)
-        assertTrue(evaluateWalletFundingGate(service.progress.value).allowed)
-    }
-
     /**
      * thepastaclaw on #1721. The snapshot that ends the scan can arrive before the wallet cursor
      * catches up, and no further snapshot follows: the cursor event alone must save the record
@@ -1581,6 +1554,101 @@ class L1ShadowSyncServiceTest {
         delay(100)
 
         assertNull("the record stays removed", firstSyncRecord)
+    }
+
+    /**
+     * Settings → Rescan Blockchain: the record goes before the rescan is owed, and the gate is
+     * strict at once for the running scan (a fixed-amount send waits for the tip, not only Max).
+     * The rescan's own session does not save the record while the rescan is owed, even on a
+     * snapshot that still reports the tip; once the rewind is durable (the flag cleared) and the
+     * scan is at the tip, the record is saved and the gate opens again in the same process.
+     */
+    @Test
+    fun firstSync_rescanRequested_blocksAFixedSend_untilTheRescanReachesTheTip() = runBlocking {
+        val source = FakeSource(boundWalletId = walletIdHex)
+        source.walletSyncedHeight = 100
+        val service = service(source, cutoverState = "CUT_OVER")
+        assertTrue(service.startIfEnabled())
+        source.progressFlow.value = atTip()
+        withTimeout(5_000) { while (!service.progress.value.firstSyncDone) delay(5) }
+        assertEquals(walletIdHex, firstSyncRecord)
+
+        var owedWith: String? = "not owed"
+        assertTrue(
+            service.forgetFirstSyncDoneThenOweRescan("blockchain rescan") {
+                owedWith = firstSyncRecord
+                recoveryRescanOwed = true
+                true
+            }
+        )
+        assertNull("the record was gone before the rescan was owed", owedWith)
+        assertNull(firstSyncRecord)
+        assertFalse("published at once", service.progress.value.firstSyncDone)
+
+        // The rewound scan of the running session: a fixed send is refused (the strict gate).
+        source.progressFlow.value = behindTip()
+        withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
+        assertFalse(service.progress.value.firstSyncDone)
+        assertFalse(evaluateWalletFundingGate(service.progress.value).allowed)
+
+        // The reset's teardown, and the next session: a snapshot at the old tip while the rescan
+        // is still owed does not bring the record back.
+        service.stop()
+        assertTrue(service.startIfEnabled())
+        source.progressFlow.value = atTip()
+        withTimeout(5_000) { while (service.progress.value.phase != ShadowSyncPhase.SYNCED) delay(5) }
+        delay(100)
+        assertNull("not saved while the rescan is owed", firstSyncRecord)
+        assertFalse(service.progress.value.firstSyncDone)
+        source.progressFlow.value = behindTip()
+        withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
+        assertFalse(evaluateWalletFundingGate(service.progress.value).allowed)
+
+        // The rewind is durable (the debt settled) and the rescan reaches the tip.
+        recoveryRescanOwed = false
+        source.progressFlow.value = atTip()
+        withTimeout(5_000) { while (!service.progress.value.firstSyncDone) delay(5) }
+        assertEquals(walletIdHex, firstSyncRecord)
+        assertTrue(evaluateWalletFundingGate(service.progress.value).allowed)
+        // …and a later catch-up allows a fixed send again (#1721).
+        source.progressFlow.value = behindTip()
+        withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
+        assertTrue(evaluateWalletFundingGate(service.progress.value).allowed)
+        service.stop()
+    }
+
+    /** The record cannot be removed: the rescan is not owed, and the gate keeps the record. */
+    @Test
+    fun firstSync_recordThatCannotBeRemoved_doesNotArmTheRescan() = runBlocking {
+        val source = FakeSource(boundWalletId = walletIdHex)
+        source.walletSyncedHeight = 100
+        val service = service(source, cutoverState = "CUT_OVER")
+        assertTrue(service.startIfEnabled())
+        source.progressFlow.value = atTip()
+        withTimeout(5_000) { while (!service.progress.value.firstSyncDone) delay(5) }
+
+        firstSyncRemoveFails = true
+        var owed = false
+        assertFalse(service.forgetFirstSyncDoneThenOweRescan("blockchain rescan") { owed = true; true })
+        assertFalse("the rescan is not owed", owed)
+        assertEquals(walletIdHex, firstSyncRecord)
+        service.stop()
+    }
+
+    /** An unreadable owed-rescan flag counts as owed: nothing is saved. */
+    @Test
+    fun firstSync_isNotSaved_whenTheOwedRescanFlagCannotBeRead() = runBlocking {
+        recoveryRescanOwedReadFails = true
+        val source = FakeSource(boundWalletId = walletIdHex)
+        source.walletSyncedHeight = 100
+        val service = service(source, cutoverState = "CUT_OVER")
+        assertTrue(service.startIfEnabled())
+        source.progressFlow.value = atTip()
+        withTimeout(5_000) { while (service.progress.value.phase != ShadowSyncPhase.SYNCED) delay(5) }
+        delay(100)
+        assertNull(firstSyncRecord)
+        assertFalse(service.progress.value.firstSyncDone)
+        service.stop()
     }
 
     @Test

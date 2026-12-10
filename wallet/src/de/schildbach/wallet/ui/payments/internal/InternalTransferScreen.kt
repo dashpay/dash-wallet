@@ -403,14 +403,13 @@ private fun DirectionRow(
 
 /**
  * Under the cards: why the pair cannot be transferred, a refused Confirm, or why the amount
- * blocks Continue ("Insufficient funds" (AC7) or below the pair's minimum, [AmountProblemText]).
+ * blocks Continue (the wallet not synced for a transfer from Core, "Insufficient funds" (AC7) or
+ * below the pair's minimum, [AmountProblemText]).
  */
 @Composable
 private fun PairStatus(uiState: InternalTransferUIState) {
     val colors = LocalDashColors.current
     when {
-        uiState.syncBlocksSend ->
-            StatusText(stringResource(R.string.send_coins_fragment_hint_replaying), colors.red)
         uiState.support != InternalTransferSupport.SUPPORTED && uiState.shieldedEnabled != null ->
             StatusText(stringResource(R.string.internal_transfer_unavailable), colors.textSecondary)
         uiState.confirmRefused ->

@@ -308,6 +308,7 @@ private fun ConfirmNotes(notes: List<ConfirmNote>) {
 internal fun AmountProblemText(problem: AmountEntryProblem?) {
     val text = when (problem) {
         null -> return
+        AmountEntryProblem.NotSynced -> stringResource(R.string.send_coins_fragment_hint_replaying)
         AmountEntryProblem.InsufficientFunds -> stringResource(R.string.send_coins_error_insufficient_money)
         is AmountEntryProblem.BelowMinimum ->
             stringResource(R.string.advanced_send_below_minimum, problem.minimum.toDisplayString())

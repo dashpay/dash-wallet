@@ -661,13 +661,12 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     /**
      * The SDK half of the recovery reset: when the SDK owns L1 its filter
      * watermark must rewind, owed durably to the next bind
-     * ([SdkWalletBinder.oweSpvRescanForReset]). True when nothing is
+     * ([oweSdkRescanAsFirstScan]). True when nothing is
      * owed (pre-cutover, dashj's store wipe is the whole reset) or the debt
      * is recorded. A failed ownership read counts as a failure.
      */
     private suspend fun oweSdkRescanIfCutOver(): Boolean = try {
-        !cutoverCoordinator.sdkOwnsL1Flow().first() ||
-            (l1ShadowSyncService.forgetFirstSyncDone("recovery reset") && sdkWalletBinder.oweSpvRescanForReset())
+        !cutoverCoordinator.sdkOwnsL1Flow().first() || oweSdkRescanAsFirstScan("recovery reset")
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (t: Throwable) {
@@ -3454,7 +3453,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     /**
      * The SDK half of ACTION_RESET_BLOCKCHAIN: when the SDK owns L1
      * (cutover committed + SDK L1 engine enabled), owe the SPV filter
-     * rescan durably ([SdkWalletBinder.oweSpvRescanForReset]) so the
+     * rescan durably, as a first scan ([oweSdkRescanAsFirstScan]), so the
      * user-facing reset replays SDK history even when the engines stop
      * before the in-memory rewind persists: the scan gate holds the next
      * scan until the rewind is armed, and the debt clears only once it is
@@ -3467,10 +3466,26 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     private suspend fun oweSdkRescanForResetIfCutOver(): Boolean =
         BlockchainResetShutdownPolicy.oweSdkRescan(
             sdkOwnsL1 = { cutoverCoordinator.sdkOwnsL1Flow().first() },
-            forgetFirstSync = { l1ShadowSyncService.forgetFirstSyncDone("blockchain rescan") },
-            owe = { sdkWalletBinder.oweSpvRescanForReset() },
+            owe = { oweSdkRescanAsFirstScan("blockchain rescan") },
             onFailure = { t -> log.warn("SDK rescan for blockchain reset could not be owed", t) }
         )
+
+    /**
+     * Owes the SDK rescan to birth ([SdkWalletBinder.oweSpvRescanForReset]) as a FIRST scan:
+     * until it reaches the chain tip every send is blocked, fixed amounts too, as during the
+     * wallet's first scan after the cutover (11.9 blocked every send during a rescan).
+     *
+     * Both callers' replay is marked started on the blockchain-state row
+     * (`WalletApplication.resetBlockchainInProcess`, and Rescan Blockchain again once the
+     * rescan is owed), but the first-sync record made the send screens and the funding gate
+     * ignore it: with the record, a replay only blocks a send of all funds. So the record goes first; if it cannot be removed nothing is owed and false
+     * comes back ([L1ShadowSyncService.forgetFirstSyncDoneThenOweRescan]). Otherwise the
+     * owe's result.
+     */
+    private suspend fun oweSdkRescanAsFirstScan(what: String): Boolean =
+        l1ShadowSyncService.forgetFirstSyncDoneThenOweRescan(what) {
+            sdkWalletBinder.oweSpvRescanForReset()
+        }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Nothing before the foreground promotion below may stop the service:
@@ -3580,6 +3595,8 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                     // shutdown, since nothing would repopulate them.
                     sdkRescanOwedForReset = oweSdkRescanForResetIfCutOver()
                     if (sdkRescanOwedForReset) {
+                        // Again here, not only in resetBlockchainInProcess: an SDK update of the
+                        // scan still at the old tip may have cleared the flag in between.
                         blockchainStateDataProvider.markReplayStartedForSdkTakeover()
                     }
                     if (!sdkRescanOwedForReset) {

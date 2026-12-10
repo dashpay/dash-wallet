@@ -37,6 +37,9 @@ import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
+import de.schildbach.wallet.ui.payments.send.CoreSendSync
+import de.schildbach.wallet.ui.payments.send.observeCoreSendSync
+import de.schildbach.wallet.ui.payments.send.syncBlocksSend
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountEntryProblem
 import de.schildbach.wallet.ui.payments.send.isTopUpMinimumRefusal
@@ -52,7 +55,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.launchIn
@@ -61,9 +63,9 @@ import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.data.WalletUIConfig
-import org.dash.wallet.common.services.BlockchainStateProvider
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
+import org.dash.wallet.common.services.BlockchainStateProvider
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.ui.enter_amount.processAmountKeyInput
 import org.dash.wallet.common.util.toFiat
@@ -118,6 +120,8 @@ data class InternalTransferConfirm(
  *   now ([InternalTransferService.coreTopUpRoute]): a new lock is held to the top-up minimum
  *   ([coreTopUpMinimumAmount]). Null until read (treated as unknown: no minimum, the transfer
  *   decides) and for every other pair.
+ * @property coreSendSync what the wallet's sync lets a Core send do ([syncBlocksSend]); null
+ *   until read, which blocks a transfer from Core.
  * @property lockScreenShown the app's lock screen covers the activity: the outcome is not shown,
  *   nor acknowledged, until the wallet is unlocked, and Back does not close the covered sheets or
  *   outcome (see [InternalTransferViewModel.onLockScreen]).
@@ -136,14 +140,13 @@ data class InternalTransferUIState(
     val rate: Fiat? = null,
     val balance: Dash? = null,
     val maxSendable: Dash? = null,
-    val fixedPaymentBlocked: Boolean = false,
-    val fullScanPending: Boolean = false,
     val picker: InternalTransferPicker? = null,
     val confirm: InternalTransferConfirm? = null,
     val status: ExternalSendStatus = ExternalSendStatus.Idle,
     val sendingHidden: Boolean = false,
     val confirmRefused: Boolean = false,
     val coreTopUpRoute: CoreTopUpRoute? = null,
+    val coreSendSync: CoreSendSync? = null,
     val lockScreenShown: Boolean = false
 ) {
     val pair: InternalTransferPair get() = InternalTransferPair(from, to)
@@ -175,9 +178,6 @@ data class InternalTransferUIState(
     }
 
     val isMax: Boolean get() = maxAmount != null
-
-    val syncBlocksSend: Boolean
-        get() = from == SendBalance.CORE && (fixedPaymentBlocked || (isMax && fullScanPending))
 
     /** The amount in Dash (fiat converted at [rate]); zero when unparseable or no rate. */
     val amount: Dash
@@ -221,7 +221,8 @@ data class InternalTransferUIState(
         get() = minimumSendAmount(from, to) ?: coreTopUpMinimumAmount(from, to, coreTopUpRoute)
 
     /** Why Continue is blocked for the amount entered, shown under the cards ([amountEntryProblem]). */
-    val amountProblem: AmountEntryProblem? get() = amountEntryProblem(amount, insufficientBalance, minimumAmount)
+    val amountProblem: AmountEntryProblem?
+        get() = amountEntryProblem(amount, insufficientBalance, minimumAmount, syncBlocksSend(from, isMax, coreSendSync))
 
     val canContinue: Boolean
         get() = support == InternalTransferSupport.SUPPORTED &&
@@ -230,7 +231,6 @@ data class InternalTransferUIState(
             limit != null &&
             !insufficientBalance &&
             amountProblem == null &&
-            !syncBlocksSend &&
             (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
             formEditable
 }
@@ -290,15 +290,6 @@ class InternalTransferViewModel @Inject constructor(
 
     init {
         restore()
-        blockchainStateProvider.observeState()
-            .filterNotNull()
-            .combine(blockchainStateProvider.observeFirstSyncDone()) { state, firstSyncDone ->
-                state.blocksFixedPayment(firstSyncDone) to (state.replaying || !state.isSynced())
-            }
-            .onEach { (fixedBlocked, fullScanPending) ->
-                _uiState.update { it.copy(fixedPaymentBlocked = fixedBlocked, fullScanPending = fullScanPending) }
-            }
-            .launchIn(viewModelScope)
 
         service.observeShieldedEnabled()
             .onEach { enabled ->
@@ -319,6 +310,10 @@ class InternalTransferViewModel @Inject constructor(
             .onEach { code -> _uiState.update { it.copy(fiatCode = code) } }
             .flatMapLatest(exchangeRates::observeExchangeRate)
             .onEach { rate -> onRateChanged(rate?.fiat) }
+            .launchIn(viewModelScope)
+
+        blockchainStateProvider.observeCoreSendSync()
+            .onEach { sync -> _uiState.update { it.copy(coreSendSync = sync) } }
             .launchIn(viewModelScope)
 
         executor.state
@@ -706,7 +701,9 @@ class InternalTransferViewModel @Inject constructor(
      * captured amount (Max when known, as for Continue). Otherwise the confirm sheet is closed
      * with [InternalTransferUIState.confirmRefused] set. A captured amount below the pair's minimum
      * as known now (a Core top-up route that landed after the sheet opened, [coreTopUpMinimumAmount])
-     * also closes the sheet, without confirmRefused, so the page shows BelowMinimum instead.
+     * also closes the sheet, without confirmRefused, so the page shows BelowMinimum instead; so
+     * does a transfer from Core the wallet's sync blocks now ([syncBlocksSend]: a Rescan
+     * Blockchain started with the sheet up), and the page shows the "not fully synced" message.
      */
     private fun stillValid(request: InternalTransferRequest): Boolean {
         val state = _uiState.value
@@ -715,7 +712,6 @@ class InternalTransferViewModel @Inject constructor(
         val limit = state.limit
         val valid = state.from == request.from &&
             state.to == request.to &&
-            !state.syncBlocksSend &&
             state.support == InternalTransferSupport.SUPPORTED &&
             request.amount.isPositive &&
             state.balance != null &&
@@ -724,7 +720,8 @@ class InternalTransferViewModel @Inject constructor(
             service.currentWalletIdOrNull() == request.expectedWalletIdHex
         val minimum = minimumSendAmount(request.from, request.to)
             ?: coreTopUpMinimumAmount(request.from, request.to, state.coreTopUpRoute)
-        if (valid && minimum != null && request.amount.isLessThan(minimum)) {
+        val belowMinimum = minimum != null && request.amount.isLessThan(minimum)
+        if (valid && (belowMinimum || syncBlocksSend(request.from, request.isMax, state.coreSendSync))) {
             feeJob?.cancel()
             _uiState.update { if (it.confirm?.request == request) it.copy(confirm = null) else it }
             if (_uiState.value.confirm == null) dropRetainedValues()

@@ -78,8 +78,7 @@ internal object BlockchainResetShutdownPolicy {
 
     /**
      * The owe-result mapping of ACTION_RESET_BLOCKCHAIN: true only when the
-     * SDK owns L1, [forgetFirstSync] cleared the first-scan record, and [owe]
-     * durably recorded the replay, so a process or
+     * SDK owns L1 and [owe] durably recorded the replay, so a process or
      * engine stop before the rewind persists cannot lose it. Pre-cutover
      * ([sdkOwnsL1] false, nothing is owed), a false owe, or a failure
      * (reported to [onFailure]) all map to false. Never throws, except that a
@@ -87,11 +86,10 @@ internal object BlockchainResetShutdownPolicy {
      */
     suspend fun oweSdkRescan(
         sdkOwnsL1: suspend () -> Boolean,
-        forgetFirstSync: suspend () -> Boolean,
         owe: suspend () -> Boolean,
         onFailure: (Throwable) -> Unit
     ): Boolean = try {
-        sdkOwnsL1() && forgetFirstSync() && owe()
+        sdkOwnsL1() && owe()
     } catch (e: CancellationException) {
         throw e
     } catch (t: Throwable) {

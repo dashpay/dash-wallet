@@ -35,6 +35,7 @@ import de.schildbach.wallet.service.platform.sdk.useSdkWithdrawalCoreFeeRate
 import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
 import de.schildbach.wallet.ui.payments.send.ConfirmNote
+import de.schildbach.wallet.ui.payments.send.CoreSendSync
 import de.schildbach.wallet.ui.payments.send.ExternalSendInFlightMarker
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.shielded.toKeypadString
@@ -54,11 +55,11 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.dash.wallet.common.data.WalletUIConfig
-import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.data.entity.BlockchainState
+import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.money.Dash
-import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.services.BlockchainStateProvider
+import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -70,13 +71,6 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class InternalTransferViewModelTest {
-
-    private val chainState = MutableStateFlow<BlockchainState?>(BlockchainState().apply { percentageSync = 100 })
-    private val firstSyncDone = MutableStateFlow(true)
-    private val blockchainStateProvider = mockk<BlockchainStateProvider> {
-        every { observeState() } returns chainState
-        every { observeFirstSyncDone() } returns firstSyncDone
-    }
 
     private companion object {
         const val WALLET_A = "wallet-a"
@@ -148,6 +142,19 @@ class InternalTransferViewModelTest {
     private lateinit var executor: InternalTransferExecutor
     private val mainDispatcher = UnconfinedTestDispatcher()
 
+    /** The blockchain-state row the page reads; synced by default. */
+    private val chainState = MutableStateFlow<BlockchainState?>(syncedState())
+
+    /** The scanner's first-scan answer (`BlockchainStateProvider.observeFirstSyncDone`). */
+    private val firstSyncDone = MutableStateFlow(true)
+
+    private fun syncedState() = BlockchainState(
+        null, 1_000, false, java.util.EnumSet.noneOf(BlockchainState.Impediment::class.java), 0, 0, 100
+    )
+
+    /** What `WalletApplication.resetBlockchainInProcess` writes for a Rescan Blockchain. */
+    private fun replayingState() = syncedState().copy(replaying = true, percentageSync = 0)
+
     @Before
     fun setUp() {
         Dispatchers.setMain(mainDispatcher)
@@ -168,7 +175,11 @@ class InternalTransferViewModelTest {
             every { observeExchangeRate(any()) } returns rate
         }
         // The page on show, as the fragment reports when it resumes.
-        return InternalTransferViewModel(service, executor, walletUIConfig, rates, blockchainStateProvider, savedState)
+        val blockchainState = mockk<BlockchainStateProvider> {
+            every { observeState() } returns chainState
+            every { observeFirstSyncDone() } returns firstSyncDone
+        }
+        return InternalTransferViewModel(service, executor, walletUIConfig, rates, blockchainState, savedState)
             .also { it.onPageVisible(true) }
     }
 
@@ -393,60 +404,6 @@ class InternalTransferViewModelTest {
     }
 
     // ── amount ───────────────────────────────────────────────────────────────
-
-    @Test
-    fun `rescan blocks Core fixed and Max before confirm but not Shielded and tip reopens Core`() {
-        service.balances.getValue(CORE).value = twoDash
-        service.max[CORE to SHIELDED] = oneDash
-        service.balances.getValue(SHIELDED).value = twoDash
-        service.max[SHIELDED to CORE] = twoDash
-        service.balances.getValue(PLATFORM).value = twoDash
-        service.max[PLATFORM to CORE] = twoDash
-        service.max[CORE to PLATFORM] = oneDash
-        val viewModel = buildViewModel()
-        viewModel.type("1")
-        assertTrue(viewModel.state.canContinue)
-        viewModel.onContinue()
-        assertTrue(viewModel.state.confirm != null)
-
-        firstSyncDone.value = false
-        chainState.value = BlockchainState(replaying = true).apply { percentageSync = 60 }
-        assertTrue(viewModel.state.syncBlocksSend)
-        assertFalse(viewModel.state.canContinue)
-        assertNull(viewModel.confirmedRequest())
-        assertNull(viewModel.state.confirm)
-        viewModel.onContinue()
-        assertNull(viewModel.state.confirm)
-
-        viewModel.onSwap()
-        assertFalse(viewModel.state.syncBlocksSend)
-        assertTrue(viewModel.state.canContinue)
-
-        viewModel.onShowPicker(InternalTransferPicker.FROM)
-        viewModel.onBalancePicked(PLATFORM)
-        assertEquals(PLATFORM, viewModel.state.from)
-        assertFalse(viewModel.state.syncBlocksSend)
-        assertTrue(viewModel.state.canContinue)
-
-        viewModel.onSwap()
-        viewModel.onMaxClick()
-        assertFalse(viewModel.state.canContinue)
-        chainState.value = BlockchainState().apply { percentageSync = 100 }
-        assertTrue(viewModel.state.canContinue)
-    }
-
-    @Test
-    fun `ordinary catch-up allows Core fixed but blocks Max`() {
-        service.balances.getValue(CORE).value = twoDash
-        service.max[CORE to SHIELDED] = oneDash
-        val viewModel = buildViewModel()
-        viewModel.type("1")
-        chainState.value = BlockchainState(replaying = true).apply { percentageSync = 60 }
-        assertTrue(viewModel.state.canContinue)
-        viewModel.onMaxClick()
-        assertTrue(viewModel.state.syncBlocksSend)
-        assertFalse(viewModel.state.canContinue)
-    }
 
     @Test
     fun `Max is the service's max for the pair`() {
@@ -1067,10 +1024,90 @@ class InternalTransferViewModelTest {
         assertEquals(twoDash, viewModel.state.amount)
     }
 
+    // ── amount entry: the wallet's sync (Rescan Blockchain) ──────────────────
+
+    /** Core → Platform on show, with a 2 DASH Core balance and a 1 DASH Max. */
+    private fun coreToPlatform(): InternalTransferViewModel {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to PLATFORM] = oneDash
+        return buildViewModel().apply {
+            onShowPicker(InternalTransferPicker.TO)
+            onBalancePicked(PLATFORM)
+        }
+    }
+
+    @Test
+    fun `a transfer from Core is blocked during a rescan and opens at the tip`() {
+        val viewModel = coreToPlatform()
+        viewModel.type("0.01")
+        assertTrue(viewModel.state.canContinue)
+
+        // Rescan Blockchain: the row replays from 0 and the first-sync record is gone.
+        chainState.value = replayingState()
+        firstSyncDone.value = false
+        assertEquals(AmountEntryProblem.NotSynced, viewModel.state.amountProblem)
+        assertFalse(viewModel.state.canContinue)
+        viewModel.onContinue()
+        assertNull(viewModel.state.confirm)
+        viewModel.onMaxClick()
+        assertTrue(viewModel.state.isMax)
+        assertEquals(AmountEntryProblem.NotSynced, viewModel.state.amountProblem)
+        assertFalse(viewModel.state.canContinue)
+
+        chainState.value = syncedState()
+        firstSyncDone.value = true
+        assertNull(viewModel.state.amountProblem)
+        assertTrue(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `an ordinary catch-up allows a fixed transfer from Core but not Max`() {
+        chainState.value = syncedState().copy(replaying = true, percentageSync = 97)
+        firstSyncDone.value = true
+        val viewModel = coreToPlatform()
+        viewModel.type("0.01")
+        assertTrue(viewModel.state.canContinue)
+        viewModel.onMaxClick()
+        assertEquals(AmountEntryProblem.NotSynced, viewModel.state.amountProblem)
+        assertFalse(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `only a transfer from Core waits for the sync`() {
+        val blocked = CoreSendSync(fixedBlocked = true, maxBlocked = true)
+        assertEquals(AmountEntryProblem.NotSynced, amountState(CORE, PLATFORM, oneDash, coreSendSync = blocked).amountProblem)
+        assertEquals(AmountEntryProblem.NotSynced, amountState(CORE, SHIELDED, oneDash, coreSendSync = null).amountProblem)
+        assertNull(amountState(PLATFORM, CORE, oneDash, coreSendSync = blocked).amountProblem)
+        assertNull(amountState(SHIELDED, CORE, oneDash, coreSendSync = null).amountProblem)
+    }
+
+    @Test
+    fun `a rescan with the sheet up closes it and the page says why`() {
+        val viewModel = coreToPlatform()
+        viewModel.type("0.01")
+        viewModel.onContinue()
+        val request = requireNotNull(viewModel.state.confirm?.request)
+
+        chainState.value = replayingState()
+        firstSyncDone.value = false
+        assertNull(viewModel.confirmedRequest())
+        assertFalse(viewModel.submit(request))
+        assertNull(viewModel.state.confirm)
+        assertFalse("not a refused confirm", viewModel.state.confirmRefused)
+        assertEquals(AmountEntryProblem.NotSynced, viewModel.state.amountProblem)
+        assertTrue(service.transfers.isEmpty())
+    }
+
     // ── amount entry: insufficient funds and the pair minimums ───────────────
 
     /** The form for [from] → [to] with [amount] entered, a 2 DASH From balance and a 1 DASH Max. */
-    private fun amountState(from: SendBalance, to: SendBalance, amount: Dash, isMax: Boolean = false) =
+    private fun amountState(
+        from: SendBalance,
+        to: SendBalance,
+        amount: Dash,
+        isMax: Boolean = false,
+        coreSendSync: CoreSendSync? = CoreSendSync(fixedBlocked = false, maxBlocked = false)
+    ) =
         InternalTransferUIState(
             from = from,
             to = to,
@@ -1079,7 +1116,8 @@ class InternalTransferViewModelTest {
             amountText = amount.toKeypadString(),
             maxAmount = if (isMax) amount else null,
             balance = twoDash,
-            maxSendable = if (isMax) amount else oneDash
+            maxSendable = if (isMax) amount else oneDash,
+            coreSendSync = coreSendSync
         )
 
     private fun assertBelowMinimum(state: InternalTransferUIState, minimum: Long) {
