@@ -75,7 +75,7 @@ import javax.inject.Inject
  * pages. Basic mode (Advanced mode off) is the same screen without the Advanced-mode balances:
  * its pages hide Platform addresses and the Platform and Identity balances, and it shows the
  * Internal tab only when the shielded feature is on ([paymentsTabIds]).
- * MainActivity's bottom navigation shows on the Receive tab only ([showsBottomNavigation]):
+ * MainActivity's bottom navigation shows on the Receive and Send tabs ([showsBottomNavigation]):
  * the destination has `ShowNavBar`, and this screen hides the bar on the other tabs.
  *
  * Receive is [AdvancedReceiveFragment] (the Compose [ReceivePage]), Send is
@@ -113,9 +113,13 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
         @VisibleForTesting
         fun pageItemId(tabId: Int): Long = PAGE_ITEM_ID_OFFSET + tabId
 
-        /** MainActivity's bottom navigation shows on the Receive tab only. */
+        /**
+         * MainActivity's bottom navigation shows on the Receive and Send tabs (the Send menu:
+         * Send to username / address, Scan QR), not on Internal, whose keypad and Continue take
+         * the bottom of the screen.
+         */
         @VisibleForTesting
-        fun showsBottomNavigation(tabId: Int): Boolean = tabId == ACTIVE_TAB_RECEIVE
+        fun showsBottomNavigation(tabId: Int): Boolean = tabId != ACTIVE_TAB_INTERNAL
     }
 
     private val binding by viewBinding(FragmentAdvancedPaymentsBinding::bind)

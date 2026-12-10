@@ -19,9 +19,10 @@ package org.dash.wallet.common.ui.enter_amount
 
 import android.content.res.Configuration
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -73,8 +74,11 @@ fun localizeAmountForDisplay(amount: String, decimalSeparator: Char): String =
  *
  * The Max and show-balance buttons are shown only when [onMaxClick] / [onBalanceClick] are set.
  *
- * The page fills the space its [modifier] gives it; the flexible gap between the amount and the
- * keypad needs a bounded height (e.g. `Modifier.fillMaxSize()` or `Modifier.weight(1f)`).
+ * The page fills the space its [modifier] gives it, which must be bounded (e.g.
+ * `Modifier.fillMaxSize()` or `Modifier.weight(1f)`). The keypad and [primaryButton] always keep
+ * their full height; the amount part above them takes the height that is left and scrolls when its
+ * content does not fit (a large font scale, a small screen), so the primary button is never
+ * squeezed out of the panel.
  *
  * @param keypadEnabled false dims the keypad and ignores taps (e.g. offline, or while the amount is
  *   being validated). It does not affect [primaryButton], which manages its own enabled state.
@@ -107,9 +111,14 @@ fun AmountEntryPage(
     val decimalSeparator = remember(locale) { decimalSeparatorFor(locale) }
 
     Column(modifier = modifier) {
+        // Weighted, so measured after the keypad: it gets what the keypad and its primary button
+        // leave, and scrolls rather than squeezing them. Top-aligned, the space it does not use
+        // stays between the amount and the keypad.
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -135,9 +144,6 @@ fun AmountEntryPage(
             )
             belowAmount()
         }
-
-        // Empty flexible space between the amount bar and the keypad.
-        Spacer(modifier = Modifier.weight(1f))
 
         NumericKeyboardCompose(
             modifier = Modifier.fillMaxWidth(),

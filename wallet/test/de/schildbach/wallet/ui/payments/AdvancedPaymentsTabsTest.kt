@@ -84,9 +84,9 @@ class AdvancedPaymentsTabsTest {
     }
 
     @Test
-    fun `the bottom navigation shows on the Receive tab only`() {
+    fun `the bottom navigation shows on the Receive and Send tabs, not on Internal`() {
         assertTrue(AdvancedPaymentsFragment.showsBottomNavigation(ACTIVE_TAB_RECEIVE))
+        assertTrue(AdvancedPaymentsFragment.showsBottomNavigation(ACTIVE_TAB_PAY))
         assertFalse(AdvancedPaymentsFragment.showsBottomNavigation(ACTIVE_TAB_INTERNAL))
-        assertFalse(AdvancedPaymentsFragment.showsBottomNavigation(ACTIVE_TAB_PAY))
     }
 }
