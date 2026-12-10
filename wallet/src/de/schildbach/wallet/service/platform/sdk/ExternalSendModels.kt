@@ -234,7 +234,9 @@ private val DASH_NETWORKS = listOf(AddressNetwork.DASH_MAINNET, AddressNetwork.D
  * `ReceiveViewModel.amountRequestPayload`) through [detectNonCoreDashUri]. A URI that
  * carries a BIP70 payment request (`r=`) is [DestinationParse.Invalid] here: the
  * merchant's invoice flow owns it, and paying the fallback address would bypass the
- * invoice.
+ * invoice. So is a Core URI that names a DashPay user (`user=`, what a contact's receive
+ * QR carries): the contact payment flow owns it (it resolves the contact and pays a
+ * contact address), and paying the bare address would bypass it.
  *
  * Pure and total: it never throws, whatever the input (anything unexpected is
  * [DestinationParse.Invalid]).
@@ -368,6 +370,9 @@ private fun detectCoreDashUri(input: String, network: AddressNetwork): Destinati
         return DestinationParse.Invalid
     }
     if (uri.paymentRequestUrl != null) return DestinationParse.Invalid
+    // A DashPay contact's QR: the contact payment flow (SendCoins) owns it, as the invoice
+    // flow owns `r=` above.
+    if (uri.user != null) return DestinationParse.Invalid
     val address = uri.address ?: return DestinationParse.Invalid
     return when (val core = detectCoreAddress(address, network)) {
         is DestinationParse.Valid -> {

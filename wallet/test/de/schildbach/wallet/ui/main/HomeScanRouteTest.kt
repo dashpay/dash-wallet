@@ -65,6 +65,7 @@ class HomeScanRouteTest {
             input in listOf(
                 "dash-key:abc", // DashConnect
                 "dash:$coreAddress?r=https://example.com/invoice", // BIP70
+                "dash:$coreAddress?user=alice", // a DashPay contact's QR: the contact payment flow
                 "pay:?r=https://example.com/invoice", // AnyPay
                 "garbage" // private key / raw tx / unrecognised: StringInputParser decides
             )

@@ -75,6 +75,15 @@ class AdvancedPaymentsTabsTest {
     }
 
     @Test
+    fun `page item ids never reuse the positional ids of earlier releases`() {
+        // Earlier releases keyed the pages by position: 0 Receive, 1 Internal, 2 Send.
+        val positional = threeTabs.indices.map { it.toLong() }
+        val ids = threeTabs.map { AdvancedPaymentsFragment.pageItemId(it) }
+        assertTrue(ids.none { it in positional })
+        assertEquals(ids.size, ids.toSet().size)
+    }
+
+    @Test
     fun `the bottom navigation shows on the Receive tab only`() {
         assertTrue(AdvancedPaymentsFragment.showsBottomNavigation(ACTIVE_TAB_RECEIVE))
         assertFalse(AdvancedPaymentsFragment.showsBottomNavigation(ACTIVE_TAB_INTERNAL))

@@ -457,6 +457,32 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun aRestoredIdentityPick_isNotRestored_whenTheIdentityIsAlreadyKnownAbsent() {
+        // The identity read (no identity) lands before the mode read.
+        val mode = MutableSharedFlow<Boolean>()
+        advancedModeSource = mode
+        service.hasIdentity.value = false
+        val saved = SavedStateHandle(
+            mapOf(
+                ExternalSendViewModel.KEY_SEEDED to true,
+                ExternalSendViewModel.KEY_ADDRESS to coreAddress,
+                ExternalSendViewModel.KEY_STEP to ExternalSendStep.AMOUNT.name,
+                ExternalSendViewModel.KEY_SOURCE to SendBalance.IDENTITY.name,
+                ExternalSendViewModel.KEY_SOURCE_CHOSEN to true
+            )
+        )
+        val viewModel = buildViewModel(saved)
+        assertEquals(false, viewModel.uiState.value.hasIdentity)
+
+        runBlocking { mode.emit(true) }
+        with(viewModel.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendBalance.CORE, source)
+            assertFalse(sourceChosenByUser)
+        }
+    }
+
+    @Test
     fun aRestoredMax_ofASourceThatIsNotRestored_becomesTheNewSourcesMax() {
         // Saved in Advanced mode: Platform paying a Core address, at Platform's 1 DASH Max.
         advancedMode.value = false

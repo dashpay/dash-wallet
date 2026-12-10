@@ -586,9 +586,11 @@ class ExternalSendViewModel internal constructor(
             val pinnedAmount = savedState.get<Long>(KEY_PINNED_DUFFS)?.let(::Dash)
             enterAmountStep(parse.destination, amount = null)
             // A saved source this mode does not offer (Advanced mode switched off) is not
-            // restored. Only the mode decides here: an Identity pick is restored while the
-            // identity is still unknown, and kept until it is known ([autoPickSource]).
-            if (chosen && source != null && _uiState.value.allowsBalance(source)) {
+            // restored, nor an Identity pick for a user already known to have no identity.
+            // While the identity is still unknown the pick is restored, and kept until it is
+            // known ([autoPickSource]).
+            val identityAbsent = source == SendBalance.IDENTITY && _uiState.value.hasIdentity == false
+            if (chosen && source != null && _uiState.value.allowsBalance(source) && !identityAbsent) {
                 selectSource(source, byUser = true)
             }
             // A saved Max is exact only for the source it was read for. When another source is

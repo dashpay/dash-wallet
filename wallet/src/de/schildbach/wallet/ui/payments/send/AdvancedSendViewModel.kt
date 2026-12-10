@@ -45,7 +45,8 @@ sealed class AdvancedScanAction {
 
     /**
      * A payment request the Basic Send tab handles and that is not a plain destination — a
-     * BIP70 `dash:?r=` link, an AnyPay `pay:?r=` link, a serialized `DASH:-` request, or any
+     * BIP70 `dash:?r=` link, an AnyPay `pay:?r=` link, a serialized `DASH:-` request, a
+     * DashPay contact's `dash:<address>?user=` QR (the contact payment flow), or any
      * other `dash:` URI the external flow cannot use: [DashPaymentIntentParser] →
      * `SendCoinsActivity`, exactly as the Basic Send tab.
      */

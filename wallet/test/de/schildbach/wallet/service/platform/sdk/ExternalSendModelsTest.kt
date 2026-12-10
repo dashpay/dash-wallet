@@ -220,6 +220,21 @@ class ExternalSendModelsTest {
     }
 
     @Test
+    fun dashUri_ofADashPayContact_isLeftToTheContactFlow() {
+        // What a contact's Core receive QR carries: the contact payment flow owns it.
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreMainP2pkh?user=alice", main))
+        assertEquals(
+            DestinationParse.Invalid,
+            detectSendDestination("dash:$coreMainP2pkh?amount=1&user=alice", main)
+        )
+        // Other optional parameters stay a plain destination.
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), null),
+            detectSendDestination("dash:$coreMainP2pkh?label=alice", main)
+        )
+    }
+
+    @Test
     fun destinations_toString_isRedacted() {
         for (d in listOf(
             SendDestination.Core(coreMainP2pkh),

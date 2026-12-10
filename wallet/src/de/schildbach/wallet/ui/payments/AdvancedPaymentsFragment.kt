@@ -100,6 +100,19 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
         fun positionOf(tabIds: List<Int>, tabId: Int): Int =
             tabIds.indexOf(tabId).takeIf { it >= 0 } ?: 0
 
+        /**
+         * Added to a logical tab id to make its pager item id. Releases before Basic mode used
+         * this screen keyed pages by position (0, 1, 2 = Receive, Internal, Send), and a restored
+         * adapter state keeps those ids: offset, none of them names a page here, so a saved page
+         * is never reused under another tab (logical Send is 1, positional 1 was Internal).
+         */
+        @VisibleForTesting
+        const val PAGE_ITEM_ID_OFFSET = 100L
+
+        /** The pager item id of [tabId]; see [PAGE_ITEM_ID_OFFSET]. */
+        @VisibleForTesting
+        fun pageItemId(tabId: Int): Long = PAGE_ITEM_ID_OFFSET + tabId
+
         /** MainActivity's bottom navigation shows on the Receive tab only. */
         @VisibleForTesting
         fun showsBottomNavigation(tabId: Int): Boolean = tabId == ACTIVE_TAB_RECEIVE
@@ -286,9 +299,10 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
     }
 
     /**
-     * One page per tab of [tabIds]. Item ids are the logical tab ids, not positions: the tab set
-     * depends on the mode and the shielded flag, so a restored page is matched to its tab, never
-     * to its position (a saved Send page must not come back under the Internal label).
+     * One page per tab of [tabIds]. Item ids follow the logical tab ids ([pageItemId]), not
+     * positions: the tab set depends on the mode and the shielded flag, so a restored page is
+     * matched to its tab, never to its position (a saved Send page must not come back under the
+     * Internal label).
      */
     private class TabsAdapter(
         fragment: Fragment,
@@ -297,9 +311,9 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
     ) : FragmentStateAdapter(fragment) {
         override fun getItemCount(): Int = tabIds.size
 
-        override fun getItemId(position: Int): Long = tabIds[position].toLong()
+        override fun getItemId(position: Int): Long = pageItemId(tabIds[position])
 
-        override fun containsItem(itemId: Long): Boolean = tabIds.any { it.toLong() == itemId }
+        override fun containsItem(itemId: Long): Boolean = tabIds.any { pageItemId(it) == itemId }
 
         override fun createFragment(position: Int): Fragment = when (tabIds[position]) {
             ACTIVE_TAB_RECEIVE -> AdvancedReceiveFragment.newInstance()
