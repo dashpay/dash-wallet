@@ -241,6 +241,14 @@
         <argument
             android:name="ShowNavBar"
             android:defaultValue="false" />
+
+        <!-- A DashConnect code scanned on the address page, as from the Send tab. -->
+        <action
+            android:id="@+id/externalSend_to_connections"
+            app:destination="@id/connectionsFragment"
+            app:enterAnim="@anim/slide_in_right"
+            app:exitAnim="@anim/activity_stay"
+            app:popExitAnim="@anim/slide_out_left" />
     </fragment>
 
     <fragment

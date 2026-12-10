@@ -18,6 +18,7 @@
 package de.schildbach.wallet.ui.payments.send
 
 import android.app.Activity
+import android.content.Context
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -64,8 +65,8 @@ import org.dash.wallet.common.ui.scan.ScanActivity
 
 /**
  * The Send page of [de.schildbach.wallet.ui.payments.AdvancedPaymentsFragment] (Figma
- * 6894:49688): Send to username, Send to Dash address and Scan Dash QR. Basic mode keeps
- * [de.schildbach.wallet.ui.payments.PaymentsPayFragment].
+ * 6894:49688): Send to username, Send to Dash address and Scan Dash QR, in both modes (Basic
+ * mode's External Send offers fewer balances).
  *
  * - Send to username: the contact picker, exactly as the Basic Send tab opens it.
  * - Send to Dash address: [ExternalSendFragment] on its address page.
@@ -164,17 +165,10 @@ class AdvancedSendFragment : Fragment() {
         }
     }
 
-    /** A BIP70 invoice: the same path as the Basic Send tab. */
+    /** A BIP70 invoice: the same path as the Basic Send tab ([openScannedPaymentRequest]). */
     private fun payInvoice(input: String) {
         viewLifecycleOwner.lifecycleScope.launch {
-            try {
-                val paymentIntent = DashPaymentIntentParser(AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id))
-                    .parse(input, true)
-                paymentIntent.source = source
-                SendCoinsActivity.start(requireContext(), paymentIntent)
-            } catch (ex: PaymentIntentParserException) {
-                showError(ex.localizedMessage.format(resources))
-            }
+            openScannedPaymentRequest(requireContext(), input, source)?.let(::showError)
         }
     }
 
@@ -189,6 +183,23 @@ class AdvancedSendFragment : Fragment() {
         ).show(activity)
     }
 }
+
+/**
+ * A scanned payment request that is not a plain destination ([AdvancedScanAction.PaymentRequest]:
+ * a BIP70/AnyPay link, a serialized `DASH:-` request, a DashPay contact's QR, …): the path of
+ * the older Send tab, [DashPaymentIntentParser] → [SendCoinsActivity]. Returns the parse error
+ * to show, or null once the Send screen is opened.
+ */
+internal suspend fun openScannedPaymentRequest(context: Context, input: String, source: String): String? =
+    try {
+        val paymentIntent = DashPaymentIntentParser(AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id))
+            .parse(input, true)
+        paymentIntent.source = source
+        SendCoinsActivity.start(context, paymentIntent)
+        null
+    } catch (ex: PaymentIntentParserException) {
+        ex.localizedMessage.format(context.resources)
+    }
 
 /** Figma 6894:49841: one menu card, 20dp under the tab picker. */
 @Composable

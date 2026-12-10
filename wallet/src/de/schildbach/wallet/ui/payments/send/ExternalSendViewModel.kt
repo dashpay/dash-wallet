@@ -558,7 +558,7 @@ class ExternalSendViewModel internal constructor(
             savedState[KEY_SEEDED] = true
             val prefill = savedState.get<String>(ARG_PREFILL)
             if (!prefill.isNullOrBlank()) {
-                onAddressChanged(prefill)
+                setAddress(prefill)
                 val parse = _uiState.value.addressParse
                 // A destination this mode does not send to stays on the address page, which says why.
                 if (parse is DestinationParse.Valid && _uiState.value.canContinueAddress) {
@@ -569,7 +569,7 @@ class ExternalSendViewModel internal constructor(
         }
         // Process restore: rebuild from what was saved.
         val address = savedState.get<String>(KEY_ADDRESS).orEmpty()
-        onAddressChanged(address)
+        setAddress(address)
         val parse = _uiState.value.addressParse
         if (savedState.get<String>(KEY_STEP) == ExternalSendStep.AMOUNT.name &&
             parse is DestinationParse.Valid &&
@@ -616,7 +616,17 @@ class ExternalSendViewModel internal constructor(
 
     // ── Address step ─────────────────────────────────────────────────────────
 
+    /**
+     * The user typed, pasted, picked or scanned [input]. Ignored until the mode is first read:
+     * the prefill or a process restore is applied then ([restoreOrSeed]), and an edit made
+     * before it would be overwritten, or combined with the restored amount and source.
+     */
     fun onAddressChanged(input: String) {
+        if (_uiState.value.advancedMode == null) return
+        setAddress(input)
+    }
+
+    private fun setAddress(input: String) {
         val parse = detectSendDestination(input, network)
         _uiState.update {
             it.copy(

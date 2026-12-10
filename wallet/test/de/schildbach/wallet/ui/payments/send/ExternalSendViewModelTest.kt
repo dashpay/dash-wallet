@@ -542,6 +542,27 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun anEditBeforeTheModeIsRead_isIgnored_soThePrefillIsNotMixedWithIt() {
+        val mode = MutableSharedFlow<Boolean>()
+        advancedModeSource = mode
+        val viewModel = buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to coreAddress)))
+        viewModel.onAddressChanged(shieldedAddress)
+        viewModel.onClipboardEntrySelected(shieldedAddress)
+        assertEquals("", viewModel.uiState.value.addressInput)
+
+        runBlocking { mode.emit(true) }
+        with(viewModel.uiState.value) {
+            assertEquals(coreAddress, addressInput)
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendDestination.Core(coreAddress), destination)
+        }
+        // Once read, edits apply.
+        viewModel.onBack()
+        viewModel.onAddressChanged(shieldedAddress)
+        assertEquals(shieldedAddress, viewModel.uiState.value.addressInput)
+    }
+
+    @Test
     fun theFlowWaitsForTheModeBeforeUsingThePrefill() {
         val mode = MutableSharedFlow<Boolean>()
         advancedModeSource = mode
@@ -2198,7 +2219,9 @@ class ExternalSendViewModelTest {
             "pay:?r=https://example.com/invoice",
             "DASH:-ABCDEF",
             "dash:?r=https://example.com/invoice",
-            "dash:$shieldedAddress?r=https://example.com/invoice"
+            "dash:$shieldedAddress?r=https://example.com/invoice",
+            // A DashPay contact's QR: the contact payment flow, also from the address page.
+            "dash:$coreAddress?user=alice"
         )) {
             assertEquals(invoice, AdvancedScanAction.PaymentRequest(invoice), AdvancedSendViewModel.scanActionFor(invoice, network, true, connect))
         }

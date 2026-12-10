@@ -36,13 +36,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
+import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.Sha256Hash
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.payments.parsers.AddressNetwork
+import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.services.AuthenticationManager
 import org.dash.wallet.common.services.LockScreenBroadcaster
 import org.dash.wallet.common.ui.LockScreenHost
@@ -78,7 +82,7 @@ class ExternalSendFragment : Fragment() {
     ) { result ->
         val input = result.data?.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT)
         if (result.resultCode == Activity.RESULT_OK && input != null) {
-            viewModel.onAddressChanged(input)
+            handleScan(input)
         }
     }
 
@@ -182,6 +186,40 @@ class ExternalSendFragment : Fragment() {
             null
         }
         viewModel.onClipboardRead(text)
+    }
+
+    /**
+     * A scanned code, classified as the Send tab does ([AdvancedSendViewModel.scanActionFor]):
+     * a DashConnect code opens Connections and a payment request (BIP70/AnyPay, a DashPay
+     * contact's QR, …) its own flow, as the older "Send to address" screen did; a destination,
+     * or anything unusable, goes into the address field, which validates it and says why.
+     */
+    private fun handleScan(input: String) {
+        val action = AdvancedSendViewModel.scanActionFor(
+            input,
+            AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
+            Constants.SUPPORTS_CONNECT,
+            DashConnectUri::isConnectUri
+        )
+        when (action) {
+            is AdvancedScanAction.DashConnect -> {
+                val navController = findNavController()
+                if (navController.currentDestination?.getAction(R.id.externalSend_to_connections) != null) {
+                    navController.navigate(ExternalSendFragmentDirections.externalSendToConnections(action.input))
+                }
+            }
+            is AdvancedScanAction.PaymentRequest -> viewLifecycleOwner.lifecycleScope.launch {
+                val error = openScannedPaymentRequest(requireContext(), action.input, source = "") ?: return@launch
+                val activity = activity ?: return@launch
+                AdaptiveDialog.create(
+                    R.drawable.ic_error,
+                    getString(R.string.error),
+                    error,
+                    getString(R.string.button_dismiss)
+                ).show(activity)
+            }
+            is AdvancedScanAction.ExternalSend, is AdvancedScanAction.Error -> viewModel.onAddressChanged(input)
+        }
     }
 
     /**
