@@ -169,11 +169,17 @@ private fun AddressPage(uiState: ExternalSendUIState, actions: ExternalSendActio
                     .background(colors.backgroundSecondary, RoundedCornerShape(20.dp))
                     .padding(20.dp)
             ) {
-                val errorRes = when (uiState.addressParse) {
-                    de.schildbach.wallet.service.platform.sdk.DestinationParse.WrongNetwork ->
+                val errorRes = when {
+                    uiState.addressParse == de.schildbach.wallet.service.platform.sdk.DestinationParse.WrongNetwork ->
                         R.string.external_send_wrong_network
-                    de.schildbach.wallet.service.platform.sdk.DestinationParse.Invalid ->
-                        R.string.external_send_invalid_address
+                    // Basic mode does not send to identities, so its message names addresses only.
+                    uiState.addressParse == de.schildbach.wallet.service.platform.sdk.DestinationParse.Invalid ->
+                        if (uiState.advancedMode == true) {
+                            R.string.external_send_invalid_address
+                        } else {
+                            R.string.external_send_invalid_address_basic
+                        }
+                    uiState.destinationNeedsAdvancedMode -> R.string.external_send_needs_advanced_mode
                     else -> null
                 }
                 AddressField(

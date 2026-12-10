@@ -72,12 +72,40 @@ fun balanceKindOf(destination: SendDestination): SendBalance = when (destination
 }
 
 /**
- * The balances a source / From / To picker lists, in order: Identity only for a user known to
- * have an identity ([hasIdentity] true; unknown hides it). Shielded is always listed (it shows
- * disabled when the feature is off). Shared by the External Send and the internal transfer.
+ * Whether the payments screens offer [balance] in the given mode. Advanced mode offers every
+ * balance; Basic mode (Advanced mode off, or the setting not read yet) offers Core and
+ * Shielded only: Platform addresses and identities are Advanced-mode features, so Basic mode
+ * neither shows their addresses nor sends from or to them. Shared by Receive, the External
+ * Send and the internal transfer.
  */
-fun pickerBalances(hasIdentity: Boolean?): List<SendBalance> =
-    SendBalance.entries.filter { it != SendBalance.IDENTITY || hasIdentity == true }
+fun balanceAllowedInMode(balance: SendBalance, advancedMode: Boolean): Boolean =
+    advancedMode || balance == SendBalance.CORE || balance == SendBalance.SHIELDED
+
+/**
+ * The balances a source / From / To picker lists, in order: Identity only for a user known to
+ * have an identity ([hasIdentity] true; unknown hides it), and only the balances
+ * [advancedMode] allows ([balanceAllowedInMode]). Shielded is always listed (it shows disabled
+ * when the feature is off). Shared by the External Send and the internal transfer.
+ */
+fun pickerBalances(hasIdentity: Boolean?, advancedMode: Boolean): List<SendBalance> =
+    SendBalance.entries.filter {
+        (it != SendBalance.IDENTITY || hasIdentity == true) && balanceAllowedInMode(it, advancedMode)
+    }
+
+/**
+ * The source the External Send picks until the user picks one: the balance of the
+ * destination's own kind ([destinationKind]: Core pays Core, Shielded pays Shielded, Platform
+ * pays Platform, Identity pays an identity) when [sources] lists it and [isSupported] says it
+ * can pay; otherwise the first supported source in [sources] order; otherwise the first source.
+ */
+fun defaultSendSource(
+    sources: List<SendBalance>,
+    destinationKind: SendBalance,
+    isSupported: (SendBalance) -> Boolean
+): SendBalance =
+    sources.firstOrNull { it == destinationKind && isSupported(it) }
+        ?: sources.firstOrNull(isSupported)
+        ?: sources.first()
 
 /** Whether a send from [source] into a [destinationKind] balance involves a ~30 s shielded proof. */
 fun hasShieldedLeg(source: SendBalance, destinationKind: SendBalance): Boolean =

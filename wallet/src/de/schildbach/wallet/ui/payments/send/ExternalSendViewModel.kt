@@ -34,7 +34,9 @@ import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
+import de.schildbach.wallet.service.platform.sdk.balanceAllowedInMode
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
+import de.schildbach.wallet.service.platform.sdk.defaultSendSource
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
 import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
@@ -191,7 +193,7 @@ data class ExternalSendConfirm(
 }
 
 /**
- * Single UI state of the Advanced-mode external send (MO-1121).
+ * Single UI state of the external send (MO-1121).
  *
  * @property balance the selected [source]'s spendable balance; null = unknown (shown as a
  *   placeholder, never as 0, and it blocks Continue).
@@ -207,8 +209,12 @@ data class ExternalSendConfirm(
  *   ([ExternalSendService.coreTopUpRoute]): a new lock is held to the top-up minimum
  *   ([coreTopUpMinimumAmount]). Null until read (treated as unknown: no minimum, the send decides);
  *   read for the current destination only.
- * @property sourceChosenByUser the user picked [source] in the sheet; until then the first
- *   supported source is chosen automatically as the inputs arrive.
+ * @property sourceChosenByUser the user picked [source] in the sheet; until then the source is
+ *   chosen automatically as the inputs arrive ([defaultSendSource]: the destination's own kind).
+ * @property advancedMode the Settings "Advanced mode" switch; null until first read. Off (or
+ *   unread) is Basic mode: no Platform or Identity source, and no Platform address or identity
+ *   destination ([balanceAllowedInMode]). The flow starts (prefill, process restore) only once
+ *   it is read.
  * @property finished the user acknowledged a terminal outcome other than not-sent: the flow is
  *   over and the form, which still holds the sent amount, stays inert while the screen leaves
  *   (the executor returning to Idle must not re-enable it).
@@ -229,6 +235,7 @@ data class ExternalSendUIState(
     val rate: Fiat? = null,
     val source: SendBalance = SendBalance.CORE,
     val sourceChosenByUser: Boolean = false,
+    val advancedMode: Boolean? = null,
     val hasIdentity: Boolean? = null,
     val destinationIsOwnIdentity: Boolean? = null,
     val identityResolution: IdentityResolution? = null,
@@ -258,16 +265,34 @@ data class ExternalSendUIState(
     val formEditable: Boolean
         get() = status == ExternalSendStatus.Idle && !finished
 
-    /** A non-blank input that is not a destination of this network. */
+    /** Whether this mode sends from or to [balance] ([balanceAllowedInMode]); unread = Basic. */
+    fun allowsBalance(balance: SendBalance): Boolean = balanceAllowedInMode(balance, advancedMode == true)
+
+    /**
+     * A destination of this network that only Advanced mode sends to (a Platform address or an
+     * identity), with Advanced mode read as off: the address page says to turn it on.
+     */
+    val destinationNeedsAdvancedMode: Boolean
+        get() = advancedMode == false &&
+            (addressParse as? DestinationParse.Valid)?.destination?.let { !allowsBalance(balanceKindOf(it)) } == true
+
+    /** A non-blank input that is not a destination this mode sends to. */
     val addressError: Boolean
-        get() = addressParse is DestinationParse.WrongNetwork || addressParse is DestinationParse.Invalid
+        get() = addressParse is DestinationParse.WrongNetwork ||
+            addressParse is DestinationParse.Invalid ||
+            destinationNeedsAdvancedMode
 
     val canContinueAddress: Boolean
-        get() = addressParse is DestinationParse.Valid && !finished
+        get() = advancedMode != null &&
+            (addressParse as? DestinationParse.Valid)?.destination?.let { allowsBalance(balanceKindOf(it)) } == true &&
+            !finished
 
-    /** The sources the sheet lists, in order; Identity only for a user who has one. */
+    /**
+     * The sources the sheet lists, in order; Identity only for a user who has one, and only the
+     * balances this mode offers ([pickerBalances]).
+     */
     val sources: List<SendBalance>
-        get() = pickerBalances(hasIdentity)
+        get() = pickerBalances(hasIdentity, advancedMode == true)
 
     /** Whether [source] can pay [destination]; null before a destination is set. */
     fun supportOf(source: SendBalance): SendSupport? = destination?.let {
@@ -342,6 +367,8 @@ data class ExternalSendUIState(
     val canContinueAmount: Boolean
         get() = step == ExternalSendStep.AMOUNT &&
             destination != null &&
+            source in sources &&
+            allowsBalance(balanceKindOf(destination)) &&
             supportOf(source) == SendSupport.SUPPORTED &&
             amount.isPositive &&
             !maxPending &&
@@ -355,7 +382,8 @@ data class ExternalSendUIState(
 }
 
 /**
- * The Advanced-mode external send flow (MO-1121): address, then amount and source, then
+ * The external send flow (MO-1121) of the payments screen, in both modes (Basic mode offers
+ * fewer balances, see [ExternalSendUIState.advancedMode]): address, then amount and source, then
  * confirm → PIN/biometric (the fragment) → [ExternalSendExecutor]. Nothing optimistic: the send
  * state is mirrored from the executor.
  */
@@ -441,10 +469,16 @@ class ExternalSendViewModel internal constructor(
     private var feeJob: Job? = null
 
     init {
-        restoreOrSeed()
         if (savedState.get<Boolean>(KEY_FINISHED) == true) {
             _uiState.update { it.copy(finished = true) }
         }
+
+        // The prefill and a process restore wait for the first read of the mode, which decides
+        // which destinations and sources this flow offers. A failed read emits false (Basic).
+        walletUIConfig.observeAdvancedMode()
+            .distinctUntilChanged()
+            .onEach(::onAdvancedModeChanged)
+            .launchIn(viewModelScope)
 
         service.observeHasIdentity()
             .onEach { has ->
@@ -489,6 +523,36 @@ class ExternalSendViewModel internal constructor(
             .launchIn(viewModelScope)
     }
 
+    /**
+     * The first read starts the flow ([restoreOrSeed]). A later switch only matters while the
+     * form is editable: a destination the new mode does not send to returns the flow to the
+     * address page (which says why), and a source it does not list is re-picked.
+     */
+    private fun onAdvancedModeChanged(advanced: Boolean) {
+        val firstRead = _uiState.value.advancedMode == null
+        _uiState.update { it.copy(advancedMode = advanced) }
+        if (firstRead) {
+            restoreOrSeed()
+            return
+        }
+        val state = _uiState.value
+        // A running or unacknowledged send keeps what it shows; Continue re-checks the mode.
+        if (!state.formEditable) return
+        val destination = state.destination
+        if (state.step == ExternalSendStep.AMOUNT && destination != null &&
+            !state.allowsBalance(balanceKindOf(destination))
+        ) {
+            feeJob?.cancel()
+            _uiState.update { it.copy(step = ExternalSendStep.ADDRESS, confirm = null, showSourceSheet = false) }
+            savedState[KEY_STEP] = ExternalSendStep.ADDRESS.name
+            return
+        }
+        if (state.source !in state.sources && state.confirm != null) {
+            onDismissConfirm()
+        }
+        autoPickSource()
+    }
+
     private fun restoreOrSeed() {
         if (savedState.get<Boolean>(KEY_SEEDED) != true) {
             savedState[KEY_SEEDED] = true
@@ -496,7 +560,8 @@ class ExternalSendViewModel internal constructor(
             if (!prefill.isNullOrBlank()) {
                 onAddressChanged(prefill)
                 val parse = _uiState.value.addressParse
-                if (parse is DestinationParse.Valid) {
+                // A destination this mode does not send to stays on the address page, which says why.
+                if (parse is DestinationParse.Valid && _uiState.value.canContinueAddress) {
                     enterAmountStep(parse.destination, parse.amount)
                 }
             }
@@ -506,7 +571,10 @@ class ExternalSendViewModel internal constructor(
         val address = savedState.get<String>(KEY_ADDRESS).orEmpty()
         onAddressChanged(address)
         val parse = _uiState.value.addressParse
-        if (savedState.get<String>(KEY_STEP) == ExternalSendStep.AMOUNT.name && parse is DestinationParse.Valid) {
+        if (savedState.get<String>(KEY_STEP) == ExternalSendStep.AMOUNT.name &&
+            parse is DestinationParse.Valid &&
+            _uiState.value.canContinueAddress
+        ) {
             val source = savedState.get<String>(KEY_SOURCE)
                 ?.let { name -> SendBalance.entries.firstOrNull { it.name == name } }
             val chosen = savedState.get<Boolean>(KEY_SOURCE_CHOSEN) == true && source != null
@@ -517,7 +585,8 @@ class ExternalSendViewModel internal constructor(
             val maxPending = maxAmount == null && savedState.get<Boolean>(KEY_MAX_PENDING) == true
             val pinnedAmount = savedState.get<Long>(KEY_PINNED_DUFFS)?.let(::Dash)
             enterAmountStep(parse.destination, amount = null)
-            if (chosen && source != null) {
+            // A saved source this mode does not list (Advanced mode switched off) is not restored.
+            if (chosen && source != null && source in _uiState.value.sources) {
                 selectSource(source, byUser = true)
             }
             // After the source: restoring the source must not turn the saved Max into a pending one.
@@ -564,7 +633,10 @@ class ExternalSendViewModel internal constructor(
             .splitToSequence(WHITESPACE)
             .filter { it.isNotEmpty() }
             .take(MAX_CLIPBOARD_TOKENS)
-            .filter { detectSendDestination(it, network) is DestinationParse.Valid }
+            .filter { token ->
+                val parse = detectSendDestination(token, network)
+                parse is DestinationParse.Valid && _uiState.value.allowsBalance(balanceKindOf(parse.destination))
+            }
             .distinct()
             .take(MAX_CLIPBOARD_ENTRIES)
             .toList()
@@ -585,6 +657,8 @@ class ExternalSendViewModel internal constructor(
     }
 
     private fun enterAmountStep(destination: SendDestination, amount: Dash?) {
+        // Never a destination this mode does not send to (see canContinueAddress).
+        if (!_uiState.value.allowsBalance(balanceKindOf(destination))) return
         val previous = _uiState.value.destination
         val sameDestination = previous == destination
         _uiState.update {
@@ -717,16 +791,18 @@ class ExternalSendViewModel internal constructor(
     }
 
     /**
-     * Until the user picks a source: the first supported one in Core, Shielded, Platform,
-     * Identity order. A user's pick that is no longer listed (identity gone) is dropped.
+     * Until the user picks a source: the destination's own kind if it can pay, otherwise the
+     * first supported one in Core, Shielded, Platform, Identity order ([defaultSendSource]). A
+     * user's pick that is no longer listed (identity gone, Advanced mode off) is dropped.
      * Returns whether the balance observation was restarted.
      */
     private fun autoPickSource(): Boolean {
         val state = _uiState.value
-        if (state.destination == null) return false
+        val destination = state.destination ?: return false
         if (state.sourceChosenByUser && state.source in state.sources) return false
-        val pick = state.sources.firstOrNull { state.supportOf(it) == SendSupport.SUPPORTED }
-            ?: state.sources.first()
+        val pick = defaultSendSource(state.sources, balanceKindOf(destination)) {
+            state.supportOf(it) == SendSupport.SUPPORTED
+        }
         if (state.sourceChosenByUser) {
             _uiState.update { it.copy(sourceChosenByUser = false) }
         }

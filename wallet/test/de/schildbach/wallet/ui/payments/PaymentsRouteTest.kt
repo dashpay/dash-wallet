@@ -24,42 +24,33 @@ import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.data.advancedModeFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 
 class PaymentsRouteTest {
     @Test
-    fun `advanced mode off opens the basic screen with no extra transition`() {
-        val route = paymentsRoute(advancedMode = false)
-        assertEquals(R.id.paymentsFragment, route.destinationId)
-        assertNull(route.enterAnim)
-        assertNull(route.popExitAnim)
-    }
-
-    @Test
-    fun `advanced mode on opens the advanced screen with its transition`() {
-        val route = paymentsRoute(advancedMode = true)
+    fun `every payments entry point opens the payments screen with its transition`() {
+        // Both modes: Basic mode is the same screen with the Advanced-mode balances hidden.
+        val route = paymentsRoute()
         assertEquals(R.id.advancedPaymentsFragment, route.destinationId)
         assertEquals(R.anim.slide_in_bottom, route.enterAnim)
         assertEquals(R.anim.slide_out_bottom, route.popExitAnim)
     }
 
     @Test
-    fun `an unreadable setting routes to the basic screen`() = runBlocking {
-        // What MainViewModel.advancedMode holds while the read fails.
+    fun `an unreadable setting is Basic mode`() = runBlocking {
+        // What the payments pages read while the setting cannot be read.
         val advanced = advancedModeFlow(
             flow { throw IOException("datastore unreadable") },
             retryDelayMs = { 0L }
         ).first()
-        assertEquals(R.id.paymentsFragment, paymentsRoute(advanced).destinationId)
+        assertFalse(advanced)
     }
 
     @Test
-    fun `an unset setting routes to the basic screen`() = runBlocking {
-        val advanced = advancedModeFlow(flow { emit(null) }).first()
-        assertEquals(R.id.paymentsFragment, paymentsRoute(advanced).destinationId)
+    fun `an unset setting is Basic mode`() = runBlocking {
+        assertFalse(advancedModeFlow(flow { emit(null) }).first())
     }
 
     @Test

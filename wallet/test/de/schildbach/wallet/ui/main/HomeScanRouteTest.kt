@@ -35,42 +35,32 @@ class HomeScanRouteTest {
         requireNotNull(Bech32m.encode("dash", byteArrayOf(0x10) + ByteArray(43) { (it * 3 + 7).toByte() }))
     private val connect = { input: String -> input.startsWith("dash-key:") }
 
-    private fun route(input: String, advanced: Boolean) =
-        homeScanRoute(input, advanced, network, supportsConnect = true, isDashConnect = connect)
+    // The route no longer depends on the mode: Basic mode's External Send refuses a Platform
+    // address or identity itself (ExternalSendViewModelTest).
+    private fun route(input: String) =
+        homeScanRoute(input, network, supportsConnect = true, isDashConnect = connect)
 
     @Test
-    fun advancedModeOff_everyScanTakesTheLegacyPath() {
-        for (
-            input in listOf(
-                coreAddress, platformAddress, shieldedAddress, "dash:$shieldedAddress?amount=1",
-                mainnetShieldedAddress, mainnetCoreAddress, "dash-key:abc", "garbage"
-            )
-        ) {
-            assertEquals(input, HomeScanRoute.Legacy, route(input, advanced = false))
-        }
-    }
-
-    @Test
-    fun advancedModeOn_destinationsOpenExternalSend() {
+    fun destinationsOpenExternalSend() {
         for (
             input in listOf(
                 coreAddress, "dash:$coreAddress?amount=1", platformAddress, "dash:$platformAddress?amount=1",
                 shieldedAddress, "dash:$shieldedAddress?amount=1"
             )
         ) {
-            assertEquals(input, HomeScanRoute.ExternalSend(input), route(input, advanced = true))
+            assertEquals(input, HomeScanRoute.ExternalSend(input), route(input))
         }
     }
 
     @Test
-    fun advancedModeOn_wrongNetworkShowsThatError() {
+    fun wrongNetworkShowsThatError() {
         for (input in listOf(mainnetShieldedAddress, mainnetCoreAddress, "dash:$mainnetShieldedAddress?amount=1")) {
-            assertEquals(input, HomeScanRoute.WrongNetwork, route(input, advanced = true))
+            assertEquals(input, HomeScanRoute.WrongNetwork, route(input))
         }
     }
 
     @Test
-    fun advancedModeOn_everythingElseTakesTheLegacyPath() {
+    fun everythingElseTakesTheLegacyPath() {
         for (
             input in listOf(
                 "dash-key:abc", // DashConnect
@@ -79,7 +69,7 @@ class HomeScanRouteTest {
                 "garbage" // private key / raw tx / unrecognised: StringInputParser decides
             )
         ) {
-            assertEquals(input, HomeScanRoute.Legacy, route(input, advanced = true))
+            assertEquals(input, HomeScanRoute.Legacy, route(input))
         }
     }
 }

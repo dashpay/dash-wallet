@@ -45,6 +45,7 @@ import androidx.viewpager2.adapter.FragmentStateAdapter
 import androidx.viewpager2.widget.ViewPager2
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.main.MainActivityExt.setBottomNavigationVisible
 import de.schildbach.wallet.ui.payments.PaymentsFragment.Companion.ACTIVE_TAB_INTERNAL
@@ -56,7 +57,9 @@ import de.schildbach.wallet.ui.payments.send.AdvancedSendFragment
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.FragmentAdvancedPaymentsBinding
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.components.LocalDashColors
 import org.dash.wallet.common.ui.observeOnDestroy
@@ -64,16 +67,20 @@ import org.dash.wallet.common.ui.segmented_picker.SegmentedOption
 import org.dash.wallet.common.ui.segmented_picker.SegmentedPicker
 import org.dash.wallet.common.ui.segmented_picker.SegmentedPickerStyle
 import org.dash.wallet.common.ui.viewBinding
+import javax.inject.Inject
 
 /**
- * The Advanced mode payments screen (MO-1123, Figma 6860:47472 / 7062:49303): a
- * Receive / Internal / Send picker right under the status bar, over the payments pages.
+ * The payments screen (MO-1123, Figma 6860:47472 / 7062:49303), in Advanced and Basic mode
+ * alike: a Receive / Internal / Send picker right under the status bar, over the payments
+ * pages. Basic mode (Advanced mode off) is the same screen without the Advanced-mode balances:
+ * its pages hide Platform addresses and the Platform and Identity balances, and it shows the
+ * Internal tab only when the shielded feature is on ([paymentsTabIds]).
  * MainActivity's bottom navigation shows on the Receive tab only ([showsBottomNavigation]):
  * the destination has `ShowNavBar`, and this screen hides the bar on the other tabs.
  *
  * Receive is [AdvancedReceiveFragment] (the Compose [ReceivePage]), Send is
- * [AdvancedSendFragment] (MO-1121) and Internal is [InternalTransferFragment] (MO-1125), shown
- * whatever the shielded flag (see [advancedPaymentsTabIds]). The enter/exit transitions are on
+ * [AdvancedSendFragment] (MO-1121) and Internal is [InternalTransferFragment] (MO-1125). The tab
+ * set is decided once per view, after the mode (and in Basic mode the shielded flag) is read. The enter/exit transitions are on
  * the NavOptions (see [paymentsRoute]). There is no close control: like the other
  * bottom-nav screens it is left through the bottom navigation or Back.
  *
@@ -88,9 +95,6 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
         private const val PREFS_RECENT_TAB = "advanced_payments_recent_tab"
         private const val STATE_SELECTED_TAB = "selected_tab"
 
-        /** The tabs on show, in display order: fixed for the build ([advancedPaymentsTabIds]). */
-        private val TAB_IDS: List<Int> = advancedPaymentsTabIds(Constants.SUPPORTS_PLATFORM)
-
         /** The pager position of [tabId] in [tabIds]; the first page if it is not shown. */
         @VisibleForTesting
         fun positionOf(tabIds: List<Int>, tabId: Int): Int =
@@ -102,6 +106,12 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
     }
 
     private val binding by viewBinding(FragmentAdvancedPaymentsBinding::bind)
+
+    @Inject lateinit var walletUIConfig: WalletUIConfig
+    @Inject lateinit var dashPayConfig: DashPayConfig
+
+    /** The tabs on show, in display order ([paymentsTabIds]); null until read for this view. */
+    private var tabIds by mutableStateOf<List<Int>?>(null)
 
     /**
      * The logical tab the user is on, and the only selection state: the picker and the pager
@@ -142,34 +152,18 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
             }
         }
 
-        val adapter = TabsAdapter(this, TAB_IDS, source = arguments?.getString(ARG_SOURCE) ?: "")
-        // Only the top picker changes tabs: a sideways drag belongs to the page's own
-        // content (the Receive balance switch scrolls sideways), never to the pager.
-        binding.pager.isUserInputEnabled = false
-        viewLifecycleOwner.observeOnDestroy { binding.pager.adapter = null }
-        binding.pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
-            override fun onPageSelected(position: Int) {
-                val tabId = TAB_IDS.getOrNull(position) ?: return
-                selectedTabId = tabId
-                applyBottomNavigation()
-
-                if (arguments?.containsKey(ARG_ACTIVE_TAB) != true) {
-                    requireActivity().getPreferences(Context.MODE_PRIVATE)
-                        .edit { putInt(PREFS_RECENT_TAB, tabId) }
-                }
+        // Decided before the pager is attached, from the mode and (Basic mode) the shielded flag.
+        // An unreadable mode is Basic (observeAdvancedMode emits false); an unreadable flag hides
+        // Basic mode's Internal tab, as on the Basic screen.
+        viewLifecycleOwner.lifecycleScope.launch {
+            val advancedMode = walletUIConfig.observeAdvancedMode().first()
+            val shieldedFlag = if (!advancedMode && Constants.SUPPORTS_PLATFORM) {
+                dashPayConfig.get(DashPayConfig.USE_KOTLIN_SDK_SHIELDED)
+            } else {
+                null
             }
-        })
-
-        // Decide the tab before attaching: attaching can report a page selection of its own.
-        val position = positionOf(TAB_IDS, selectedTabId)
-        // Attached populated (the tab set is fixed), as PaymentsFragment does: ViewPager2 hands
-        // the adapter its saved pages when it is attached, so after a rotation the retained
-        // Receive child and its ViewModel are reused and the selected balance is kept.
-        binding.pager.adapter = adapter
-        selectedTabId = TAB_IDS[position]
-        binding.pager.setCurrentItem(position, false)
-        // setCurrentItem reports no selection when the position is unchanged.
-        applyBottomNavigation()
+            setupPager(paymentsTabIds(Constants.SUPPORTS_PLATFORM, advancedMode, shieldedFlag))
+        }
 
         // MainActivity's destination listener sets the bottom navigation from `ShowNavBar` (true
         // here) whenever this destination becomes current: on a return from a pushed destination
@@ -186,6 +180,40 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
         }
         navController.addOnDestinationChangedListener(destinationListener)
         viewLifecycleOwner.observeOnDestroy { navController.removeOnDestinationChangedListener(destinationListener) }
+    }
+
+    private fun setupPager(ids: List<Int>) {
+        val binding = this.binding
+        tabIds = ids
+        val adapter = TabsAdapter(this, ids, source = arguments?.getString(ARG_SOURCE) ?: "")
+        // Only the top picker changes tabs: a sideways drag belongs to the page's own
+        // content (the Receive balance switch scrolls sideways), never to the pager.
+        binding.pager.isUserInputEnabled = false
+        viewLifecycleOwner.observeOnDestroy { binding.pager.adapter = null }
+        binding.pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
+            override fun onPageSelected(position: Int) {
+                val tabId = ids.getOrNull(position) ?: return
+                selectedTabId = tabId
+                applyBottomNavigation()
+
+                if (arguments?.containsKey(ARG_ACTIVE_TAB) != true) {
+                    requireActivity().getPreferences(Context.MODE_PRIVATE)
+                        .edit { putInt(PREFS_RECENT_TAB, tabId) }
+                }
+            }
+        })
+
+        // Decide the tab before attaching: attaching can report a page selection of its own.
+        // A tab this view does not show (Basic mode's Internal with the shielded flag off) opens Receive.
+        val position = positionOf(ids, selectedTabId)
+        // Attached populated, as PaymentsFragment does: ViewPager2 hands the adapter its saved
+        // pages when it is attached, so after a rotation the retained Receive child and its
+        // ViewModel are reused and the selected balance is kept.
+        binding.pager.adapter = adapter
+        selectedTabId = ids[position]
+        binding.pager.setCurrentItem(position, false)
+        // setCurrentItem reports no selection when the position is unchanged.
+        applyBottomNavigation()
     }
 
     /**
@@ -217,7 +245,7 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
     @Composable
     private fun Header() {
         val colors = LocalDashColors.current
-        val ids = TAB_IDS
+        val ids = tabIds ?: return
         val selected = selectedTabId
 
         val receiveLabel = stringResource(R.string.payments_tab_receive_label)
@@ -257,13 +285,21 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
         }
     }
 
-    /** One page per tab of the fixed [tabIds] (default positional ids: the set never changes). */
+    /**
+     * One page per tab of [tabIds]. Item ids are the logical tab ids, not positions: the tab set
+     * depends on the mode and the shielded flag, so a restored page is matched to its tab, never
+     * to its position (a saved Send page must not come back under the Internal label).
+     */
     private class TabsAdapter(
         fragment: Fragment,
         private val tabIds: List<Int>,
         private val source: String
     ) : FragmentStateAdapter(fragment) {
         override fun getItemCount(): Int = tabIds.size
+
+        override fun getItemId(position: Int): Long = tabIds[position].toLong()
+
+        override fun containsItem(itemId: Long): Boolean = tabIds.any { it.toLong() == itemId }
 
         override fun createFragment(position: Int): Fragment = when (tabIds[position]) {
             ACTIVE_TAB_RECEIVE -> AdvancedReceiveFragment.newInstance()
@@ -272,6 +308,19 @@ class AdvancedPaymentsFragment : Fragment(R.layout.fragment_advanced_payments) {
         }
     }
 }
+
+/**
+ * The tabs of the payments screen, in display order. Advanced mode: [advancedPaymentsTabIds].
+ * Basic mode ([advancedMode] false, also while unread): the Internal tab only where Platform is
+ * supported and the shielded flag reads true ([basicShowsInternalTab]), since Basic mode's
+ * internal transfer is Core ↔ Shielded only and has nothing to move with the flag off.
+ */
+internal fun paymentsTabIds(supportsPlatform: Boolean, advancedMode: Boolean, shieldedFlag: Boolean?): List<Int> =
+    if (advancedMode) {
+        advancedPaymentsTabIds(supportsPlatform)
+    } else {
+        PaymentsFragment.tabIdsFor(basicShowsInternalTab(supportsPlatform, shieldedFlag))
+    }
 
 /**
  * The tab set for the Advanced payments screen (MO-1125): the "Internal" tab is always shown

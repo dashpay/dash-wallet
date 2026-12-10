@@ -45,6 +45,20 @@ class AdvancedPaymentsTabsTest {
     }
 
     @Test
+    fun `the payments screen's tabs follow the mode`() {
+        // Advanced mode: Internal wherever Platform is supported, whatever the flag.
+        for (flag in listOf(true, false, null)) {
+            assertEquals(threeTabs, paymentsTabIds(supportsPlatform = true, advancedMode = true, shieldedFlag = flag))
+        }
+        assertEquals(twoTabs, paymentsTabIds(supportsPlatform = false, advancedMode = true, shieldedFlag = true))
+        // Basic mode: Internal (Core <-> Shielded) only with the shielded flag read as on.
+        assertEquals(threeTabs, paymentsTabIds(supportsPlatform = true, advancedMode = false, shieldedFlag = true))
+        assertEquals(twoTabs, paymentsTabIds(supportsPlatform = true, advancedMode = false, shieldedFlag = false))
+        assertEquals(twoTabs, paymentsTabIds(supportsPlatform = true, advancedMode = false, shieldedFlag = null))
+        assertEquals(twoTabs, paymentsTabIds(supportsPlatform = false, advancedMode = false, shieldedFlag = true))
+    }
+
+    @Test
     fun `a stored Internal tab opens Receive when Basic mode has two tabs`() {
         val basicTwoTabs = PaymentsFragment.tabIdsFor(showInternalTab = false)
         assertEquals(0, AdvancedPaymentsFragment.positionOf(basicTwoTabs, ACTIVE_TAB_INTERNAL))

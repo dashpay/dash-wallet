@@ -26,28 +26,29 @@ sealed class HomeScanRoute {
     /** The legacy Home handling: DashConnect, then `StringInputParser` (BIP70, sweep, raw tx, Core address). */
     object Legacy : HomeScanRoute()
 
-    /** Advanced mode: a destination of this network (Core, Platform, Shielded, identity), pre-filled. */
+    /**
+     * A destination of this network (Core, Platform, Shielded, identity), pre-filled. In Basic
+     * mode the external send flow refuses a Platform address or identity and says why.
+     */
     data class ExternalSend(val input: String) : HomeScanRoute()
 
-    /** Advanced mode: an address of another Dash network. */
+    /** An address of another Dash network. */
     object WrongNetwork : HomeScanRoute()
 }
 
 /**
- * Routes a Home scan. With [advancedMode] off (also while the setting is unknown) everything
- * keeps the legacy path. With it on, the Advanced Send tab's [AdvancedSendViewModel.scanActionFor]
- * classifies: plain destinations go to the external send flow, a wrong-network address shows
- * that error, and everything else (DashConnect, BIP70/AnyPay requests, private keys, raw
- * transactions, unrecognised input) keeps the legacy path, which reports its own errors.
+ * Routes a Home scan, in both modes, as the payments Send tab does
+ * ([AdvancedSendViewModel.scanActionFor]): plain destinations go to the external send flow, a
+ * wrong-network address shows that error, and everything else (DashConnect, BIP70/AnyPay
+ * requests, private keys, raw transactions, unrecognised input) keeps the legacy path, which
+ * reports its own errors.
  */
 fun homeScanRoute(
     input: String,
-    advancedMode: Boolean,
     network: AddressNetwork,
     supportsConnect: Boolean,
     isDashConnect: (String) -> Boolean
 ): HomeScanRoute {
-    if (!advancedMode) return HomeScanRoute.Legacy
     return when (val action = AdvancedSendViewModel.scanActionFor(input, network, supportsConnect, isDashConnect)) {
         is AdvancedScanAction.ExternalSend -> HomeScanRoute.ExternalSend(action.input)
         is AdvancedScanAction.Error -> if (action.wrongNetwork) HomeScanRoute.WrongNetwork else HomeScanRoute.Legacy

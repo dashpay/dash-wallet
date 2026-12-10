@@ -56,16 +56,48 @@ class InternalTransferModelsTest {
 
     @Test
     fun `identity is listed only for a user known to have one`() {
-        assertEquals(listOf(CORE, SHIELDED, PLATFORM, IDENTITY), pickerBalances(true))
-        assertEquals(listOf(CORE, SHIELDED, PLATFORM), pickerBalances(false))
-        assertEquals(listOf(CORE, SHIELDED, PLATFORM), pickerBalances(null))
+        assertEquals(listOf(CORE, SHIELDED, PLATFORM, IDENTITY), pickerBalances(true, advancedMode = true))
+        assertEquals(listOf(CORE, SHIELDED, PLATFORM), pickerBalances(false, advancedMode = true))
+        assertEquals(listOf(CORE, SHIELDED, PLATFORM), pickerBalances(null, advancedMode = true))
+    }
+
+    @Test
+    fun `Basic mode lists Core and Shielded only, identity or not`() {
+        for (hasIdentity in listOf(true, false, null)) {
+            assertEquals(listOf(CORE, SHIELDED), pickerBalances(hasIdentity, advancedMode = false))
+        }
+    }
+
+    @Test
+    fun `Basic mode allows Core and Shielded, Advanced mode every balance`() {
+        assertEquals(listOf(CORE, SHIELDED), SendBalance.entries.filter { balanceAllowedInMode(it, advancedMode = false) })
+        assertEquals(SendBalance.entries, SendBalance.entries.filter { balanceAllowedInMode(it, advancedMode = true) })
+    }
+
+    @Test
+    fun `the default source is the destination's own kind when it can pay`() {
+        val all = listOf(CORE, SHIELDED, PLATFORM, IDENTITY)
+        for (kind in all) {
+            assertEquals(kind, defaultSendSource(all, kind) { true })
+        }
+    }
+
+    @Test
+    fun `the default source falls back to the first supported, then the first listed`() {
+        val all = listOf(CORE, SHIELDED, PLATFORM, IDENTITY)
+        // Platform cannot pay: the first supported in order.
+        assertEquals(SHIELDED, defaultSendSource(all, PLATFORM) { it == SHIELDED || it == IDENTITY })
+        // Not listed (Basic mode): the first supported.
+        assertEquals(CORE, defaultSendSource(listOf(CORE, SHIELDED), PLATFORM) { true })
+        // Nothing supported: the first listed.
+        assertEquals(CORE, defaultSendSource(all, SHIELDED) { false })
     }
 
     @Test
     fun `swap exchanges From and To (AC3)`() {
         assertEquals(InternalTransferPair(SHIELDED, CORE), InternalTransferPair(CORE, SHIELDED).swapped())
         // The default with no shielded feature and no identity swaps to the one supported pair left.
-        val swapped = defaultInternalTransferPair(false, false).swapped()
+        val swapped = defaultInternalTransferPair(false, false, advancedMode = true).swapped()
         assertEquals(InternalTransferPair(PLATFORM, CORE), swapped)
         assertEquals(InternalTransferSupport.SUPPORTED, internalTransferSupport(swapped.from, swapped.to, false, false))
     }
@@ -88,9 +120,21 @@ class InternalTransferModelsTest {
 
     @Test
     fun `default pair`() {
-        assertEquals(InternalTransferPair(CORE, SHIELDED), defaultInternalTransferPair(true, true))
-        assertEquals(InternalTransferPair(CORE, IDENTITY), defaultInternalTransferPair(false, true))
-        assertEquals(InternalTransferPair(CORE, PLATFORM), defaultInternalTransferPair(false, false))
+        assertEquals(InternalTransferPair(CORE, SHIELDED), defaultInternalTransferPair(true, true, advancedMode = true))
+        assertEquals(InternalTransferPair(CORE, IDENTITY), defaultInternalTransferPair(false, true, advancedMode = true))
+        assertEquals(InternalTransferPair(CORE, PLATFORM), defaultInternalTransferPair(false, false, advancedMode = true))
+    }
+
+    @Test
+    fun `Basic mode's default pair is always Core to Shielded`() {
+        for (shielded in listOf(true, false)) {
+            for (identity in listOf(true, false)) {
+                assertEquals(
+                    InternalTransferPair(CORE, SHIELDED),
+                    defaultInternalTransferPair(shielded, identity, advancedMode = false)
+                )
+            }
+        }
     }
 
     @Test

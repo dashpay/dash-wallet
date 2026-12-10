@@ -26,14 +26,13 @@ import de.schildbach.wallet_test.R
  * Where a "payments" entry point (the bottom-nav payments item, the Home Send
  * and Receive shortcuts) goes, and with which transition. The transition is set
  * on the [NavOptions] rather than in the fragment; null keeps the destination's
- * own behaviour (basic mode animates inside [PaymentsFragment]).
+ * own behaviour.
  */
 enum class PaymentsRoute(
     @IdRes val destinationId: Int,
     @AnimRes val enterAnim: Int?,
     @AnimRes val popExitAnim: Int?
 ) {
-    BASIC(R.id.paymentsFragment, enterAnim = null, popExitAnim = null),
     ADVANCED(R.id.advancedPaymentsFragment, R.anim.slide_in_bottom, R.anim.slide_out_bottom);
 
     /** Adds this route's transition, if any, to [builder]. */
@@ -45,14 +44,14 @@ enum class PaymentsRoute(
 }
 
 /**
- * The single routing decision shared by every payments entry point.
- *
- * [advancedMode] is the value held by MainViewModel.advancedMode: false until
- * the setting has been read, and false while a read is failing, so an unknown
- * setting always opens the basic screen.
+ * The single routing decision shared by every payments entry point: the payments
+ * screen ([AdvancedPaymentsFragment]) in both modes. Basic mode (Advanced mode off)
+ * is that same screen with the Advanced-mode balances hidden, which the screen and
+ * its pages decide from the setting themselves; an unread setting is Basic mode.
+ * The older Basic screen ([PaymentsFragment]) is kept, and is still opened by the
+ * payments deep links.
  */
-fun paymentsRoute(advancedMode: Boolean): PaymentsRoute =
-    if (advancedMode) PaymentsRoute.ADVANCED else PaymentsRoute.BASIC
+fun paymentsRoute(): PaymentsRoute = PaymentsRoute.ADVANCED
 
 /**
  * Whether [destinationId] is one of the payments screens, i.e. whether the

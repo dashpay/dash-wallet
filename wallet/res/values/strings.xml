@@ -554,6 +554,10 @@
     <string name="advanced_send_invalid_qr">This QR code is not a Dash address or payment request.</string>
     <string name="external_send_wrong_network">This address belongs to a different Dash network.</string>
     <string name="external_send_invalid_address">This is not a valid Dash address or identity ID.</string>
+    <!-- Basic mode (Advanced mode off) sends to Dash and Shielded addresses only, never to identities -->
+    <string name="external_send_invalid_address_basic">This is not a valid Dash address.</string>
+    <!-- Basic mode: the user entered a Platform address or an identity ID; "Advanced mode" is the Settings switch -->
+    <string name="external_send_needs_advanced_mode">Sending to Platform addresses and identities requires Advanced mode. Turn it on in Settings.</string>
     <string name="external_send_address_title">Address</string>
     <string name="external_send_address_label">DASH address</string>
     <string name="external_send_address_placeholder">Enter address</string>
