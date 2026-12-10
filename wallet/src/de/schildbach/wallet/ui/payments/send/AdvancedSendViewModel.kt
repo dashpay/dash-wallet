@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
+import de.schildbach.wallet.ui.main.awaitAdvancedMode
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.payments.parsers.DashPaymentIntentParser
@@ -77,7 +78,7 @@ sealed class AdvancedScanAction {
 @HiltViewModel
 class AdvancedSendViewModel @Inject constructor(
     service: ExternalSendService,
-    walletUIConfig: WalletUIConfig,
+    private val walletUIConfig: WalletUIConfig,
     private val analytics: AnalyticsService
 ) : ViewModel() {
 
@@ -136,6 +137,16 @@ class AdvancedSendViewModel @Inject constructor(
             .onEach { advanced -> _uiState.update { it.copy(advancedMode = advanced) } }
             .launchIn(viewModelScope)
     }
+
+    /**
+     * The Advanced mode setting as stored, for routing a scan result ([scanActionFor]). Not
+     * [AdvancedSendUIState.advancedMode]: a scan result is delivered as the activity resumes, and
+     * after Android recreated it behind the camera this view model may not have read the setting
+     * yet, so an identity ID scanned in Advanced mode would take Basic mode's contact payment
+     * flow. As the Home scan does ([awaitAdvancedMode]).
+     */
+    suspend fun readAdvancedMode(): Boolean =
+        awaitAdvancedMode(walletUIConfig.observeAdvancedMode(), fallback = { _uiState.value.advancedMode })
 
     fun logEvent(event: String) {
         analytics.logEvent(event, mapOf())

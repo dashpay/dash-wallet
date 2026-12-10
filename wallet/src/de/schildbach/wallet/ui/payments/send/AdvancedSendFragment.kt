@@ -89,7 +89,11 @@ class AdvancedSendFragment : Fragment() {
     ) { result ->
         val input = result.data?.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT)
         if (result.resultCode == Activity.RESULT_OK && input != null) {
-            handleScan(input)
+            viewLifecycleOwner.lifecycleScope.launch {
+                // The setting as stored ([AdvancedSendViewModel.readAdvancedMode]): this page may
+                // have been recreated behind the camera and not have read it yet.
+                handleScan(input, viewModel.readAdvancedMode())
+            }
         }
     }
 
@@ -144,13 +148,13 @@ class AdvancedSendFragment : Fragment() {
         )
     }
 
-    private fun handleScan(input: String) {
+    private fun handleScan(input: String, advancedMode: Boolean) {
         val action = AdvancedSendViewModel.scanActionFor(
             input,
             AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
             Constants.SUPPORTS_CONNECT,
             DashConnectUri::isConnectUri,
-            viewModel.uiState.value.advancedMode
+            advancedMode
         )
         when (action) {
             is AdvancedScanAction.DashConnect -> {
