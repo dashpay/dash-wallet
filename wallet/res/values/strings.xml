@@ -629,4 +629,10 @@
     <string name="internal_transfer_completes_automatically_message">Your funds left your Core balance and will arrive in your Shielded balance automatically. Do not transfer them again.</string>
     <string name="receive_address_unavailable">This address is not available right now</string>
     <string name="dash_connect_revoke_access">Revoke access</string>
+    <string name="incomplete_install_title">Install Dash Wallet from Google Play</string>
+    <string name="incomplete_install_message">This copy of Dash Wallet is missing files it needs to run on this device. This can happen when the app is copied from another phone or installed from outside Google Play.\n\nInstall or update Dash Wallet from Google Play. Uninstalling the app deletes the wallet on this device, so only uninstall it if you have your recovery phrase.</string>
+    <string name="incomplete_install_open_play">Open Google Play</string>
+    <string name="incomplete_install_play_unavailable">Google Play could not be opened. To install Dash Wallet, go to %s in the Play Store or a browser.</string>
+    <string name="incomplete_install_title_test_build">Install a complete copy of this build</string>
+    <string name="incomplete_install_message_test_build">This copy of Dash Wallet is missing files it needs to run on this device. This can happen when the app is copied from another phone or extracted from an app bundle.\n\nInstall a complete copy of this build from where you got it. Uninstalling the app deletes the wallet on this device, so only uninstall it if you have your recovery phrase.</string>
 </resources>
