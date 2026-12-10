@@ -282,6 +282,10 @@ private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendAction
                 .weight(1f),
             secondaryAmount = uiState.secondaryAmountText,
             showPrimaryChevron = false,
+            // Figma DashPay - Android 40209:28833: both currencies listed, and the amount row hugs
+            // its content (10dp under the top bar; 20dp more to the cards, below).
+            currencyPickerShowsAll = true,
+            amountMinHeight = 0.dp,
             keypadEnabled = uiState.formEditable,
             onCurrencySelected = if (fiatCode != null && uiState.rate != null) {
                 { index -> actions.onCurrencySelected(index == 0) }

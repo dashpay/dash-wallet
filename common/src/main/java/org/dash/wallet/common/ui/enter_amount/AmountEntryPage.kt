@@ -33,11 +33,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.dash.wallet.common.R
 import org.dash.wallet.common.ui.components.DASH_CURRENCY_CODE
 import org.dash.wallet.common.ui.components.DashButton
 import org.dash.wallet.common.ui.components.DashWalletTheme
+import org.dash.wallet.common.ui.components.ENTER_AMOUNT_MIN_HEIGHT
 import org.dash.wallet.common.ui.components.EnterAmount
 import org.dash.wallet.common.ui.components.LocalDashColors
 import org.dash.wallet.common.ui.components.Size
@@ -74,6 +76,8 @@ fun localizeAmountForDisplay(amount: String, decimalSeparator: Char): String =
  *   toggle by tapping the amounts.
  *
  * The Max and show-balance buttons are shown only when [onMaxClick] / [onBalanceClick] are set.
+ * [currencyPickerShowsAll] and [amountMinHeight] go to [EnterAmount] (`currencyPickerShowsAll`,
+ * `minHeight`).
  *
  * The page fills the space its [modifier] gives it, which must be bounded (e.g.
  * `Modifier.fillMaxSize()` or `Modifier.weight(1f)`). The keypad and [primaryButton] always keep
@@ -103,6 +107,8 @@ fun AmountEntryPage(
     helpTextBottom: String? = null,
     keypadEnabled: Boolean = true,
     onCurrencySelected: ((Int) -> Unit)? = null,
+    currencyPickerShowsAll: Boolean = false,
+    amountMinHeight: Dp = ENTER_AMOUNT_MIN_HEIGHT,
     onPrimaryAmountClick: () -> Unit = {},
     onSecondaryAmountClick: () -> Unit = {},
     onMaxClick: (() -> Unit)? = null,
@@ -146,6 +152,8 @@ fun AmountEntryPage(
                     showPrimaryChevron = showPrimaryChevron,
                     showSecondary = secondaryAmount != null,
                     showCurrencyPicker = onCurrencySelected != null,
+                    currencyPickerShowsAll = currencyPickerShowsAll,
+                    minHeight = amountMinHeight,
                     onMaxClick = { onMaxClick?.invoke() },
                     onBalanceClick = { onBalanceClick?.invoke() },
                     onPrimaryAmountClick = onPrimaryAmountClick,
