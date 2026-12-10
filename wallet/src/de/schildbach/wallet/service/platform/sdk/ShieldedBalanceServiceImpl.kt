@@ -3753,7 +3753,8 @@ class ShieldedBalanceServiceImpl internal constructor(
                             } finally {
                                 endSpend()
                             }
-                            kickImmediateShieldedSync()
+                            // Fire-and-forget, as in [runShieldedWrite]: the user is waiting.
+                            requestImmediateShieldedSync()
                             // The new lock is the outPointHex absent from lockedBefore; its txid
                             // part (before ':') is ALREADY display hex (AssetLockEntity keys on
                             // display). It is reported to [onLockTxId] (External Send's result
@@ -4421,9 +4422,13 @@ class ShieldedBalanceServiceImpl internal constructor(
         } finally {
             endLocalSpend(spendStartedAtMs)
         }
+        // The refresh is fire-and-forget for every outcome: syncShieldedNow() blocks for a
+        // whole network-driven pass (14.5 s after a 12.1.0 mainnet send, longer than the proof
+        // and broadcast together), and the caller is the user waiting on the send screen.
+        // Nothing after the write needs the pass: [endLocalSpend] already started the
+        // settlement passes that reconcile the balance.
         when (result) {
-            is SdkWriteResult.Broadcast -> kickImmediateShieldedSync()
-            is SdkWriteResult.Ambiguous -> requestImmediateShieldedSync()
+            is SdkWriteResult.Broadcast, is SdkWriteResult.Ambiguous -> requestImmediateShieldedSync()
             is SdkWriteResult.NotBroadcast -> Unit
         }
         return result
