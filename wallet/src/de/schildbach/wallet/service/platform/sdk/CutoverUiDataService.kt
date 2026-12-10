@@ -6541,7 +6541,9 @@ class CutoverUiDataService internal constructor(
                         grouped += groupedMeanwhile
                         val ungrouped = mixingRecords.filter { it.txidHex !in groupedMeanwhile }
                         if (ungrouped.isEmpty()) return@withLock emptyList()
-                        val existingGroupRows = txDisplayCacheDao.getEntriesByIds(groupIds).associateBy { it.rowId }
+                        val existingGroupRows = groupIds.chunked(500)
+                            .flatMap { txDisplayCacheDao.getEntriesByIds(it) }
+                            .associateBy { it.rowId }
                         val planned = planMixingGroupUpdates(
                             ungrouped,
                             existingGroupRows,
