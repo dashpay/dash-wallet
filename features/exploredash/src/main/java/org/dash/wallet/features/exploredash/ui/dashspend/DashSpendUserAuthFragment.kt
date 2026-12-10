@@ -48,6 +48,7 @@ import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.utils.exploreViewModels
 import org.slf4j.LoggerFactory
 import retrofit2.HttpException
+import kotlin.coroutines.cancellation.CancellationException
 
 @AndroidEntryPoint
 class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_auth) {
@@ -95,7 +96,9 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
 
     // The email or code was accepted and the navigation to the next screen has not run yet: it was
     // dropped while the app was in the background or a dialog was on top. Kept in the saved state
-    // and retried whenever this view resumes or the current destination changes.
+    // and retried whenever this view resumes or the current destination changes. A success that
+    // lands after the state was saved is lost with the process; the code screen then recovers it
+    // from the stored login (recoverAcceptedCode()).
     private var pendingSuccess = false
 
     enum class AuthType(
@@ -198,6 +201,8 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
 
         if (pendingSuccess) {
             showLoading()
+        } else if (authType == AuthType.OTP) {
+            recoverAcceptedCode()
         }
         // Runs a held success navigation once this screen can navigate again: on every resume (back
         // from the background) and on every destination change while resumed (a dialog closed).
@@ -340,6 +345,34 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                 showVerifyError(getString(if (isInvalidCode) R.string.invaild_code else R.string.loading_error))
             }
             hideLoading()
+        }
+    }
+
+    /**
+     * A code accepted after this screen's state was saved is missing from the restored
+     * [pendingSuccess] when the process is killed before the next save, but the login it stored is
+     * not. The form stays busy while that is checked, so the restored code, already used, is not
+     * sent again; a stored login goes on as after a success.
+     */
+    private fun recoverAcceptedCode() {
+        requestInFlight = true
+        showLoading()
+        viewLifecycleOwner.lifecycleScope.launch {
+            val signedIn = try {
+                viewModel.isUserSignedInService(args.service)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("DashSpend: could not check the ${args.service.name} login: ${e::class.simpleName}", e)
+                false
+            }
+            if (signedIn) {
+                log.info("DashSpend: already signed in to {}, leaving the code screen", args.service.name)
+                pendingSuccess = true
+                navigateOnSuccessIfPending()
+            } else {
+                hideLoading()
+            }
         }
     }
 
