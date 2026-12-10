@@ -2314,6 +2314,63 @@ class ShieldedBalanceServiceTest {
         assertEquals(memo, source.lastMemo)
     }
 
+    /**
+     * 12.1.0 mainnet feedback: a Shielded → Shielded send reported Sent only when the
+     * post-broadcast sync pass finished (14.5 s after the broadcast). The pass is requested
+     * in the background; the send result does not wait for it.
+     */
+    @Test
+    fun transfer_broadcast_returnsWithoutWaitingForThePostSendSyncPass() = runBlocking {
+        val source = readySource()
+        val passGate = CompletableDeferred<Unit>()
+        source.onSyncNowSuspend = { passGate.await() }
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = scopedService(source, config(true), sweepScope)
+            assertTrue(service.ensureShieldedReady())
+
+            val result = withTimeout(5_000) {
+                service.transferShieldedExternal(recipientAddress, Dash.COIN, walletIdHex)
+            }
+
+            assertTrue(result is SdkWriteResult.Broadcast)
+            assertEquals(1, source.broadcastCalls)
+            // The refresh still runs, in the background.
+            withTimeout(5_000) { while (source.syncNowCalls.get() == 0) delay(10) }
+            assertFalse("the pass is still blocked", passGate.isCompleted)
+        } finally {
+            passGate.complete(Unit)
+            sweepScope.cancel()
+        }
+    }
+
+    /** As [transfer_broadcast_returnsWithoutWaitingForThePostSendSyncPass], for Core → Shielded. */
+    @Test
+    fun shieldFromWalletToAddress_completed_returnsWithoutWaitingForThePostSendSyncPass() = runBlocking {
+        val source = readySource()
+        val passGate = CompletableDeferred<Unit>()
+        source.onSyncNowSuspend = { passGate.await() }
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = scopedService(source, config(true), sweepScope, progress = { caughtUpProgress() })
+            assertTrue(service.ensureShieldedReady())
+
+            val result = withTimeout(5_000) {
+                service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, walletIdHex)
+            }
+
+            assertEquals(
+                SdkWriteResult.Broadcast(ShieldToAddressOutcome(ShieldFromWalletOutcome.COMPLETED, null)),
+                result
+            )
+            withTimeout(5_000) { while (source.syncNowCalls.get() == 0) delay(10) }
+            assertFalse("the pass is still blocked", passGate.isCompleted)
+        } finally {
+            passGate.complete(Unit)
+            sweepScope.cancel()
+        }
+    }
+
     @Test
     fun transfer_toTheWalletsOwnShieldedAddress_isRefused_anUnreadableOwnAddressRefusesToo() = runBlocking {
         val source = readySource()
@@ -3591,12 +3648,15 @@ class ShieldedBalanceServiceTest {
         source: FakeSource,
         cfg: DashPayConfig,
         sweepScope: CoroutineScope,
-        clock: () -> Long = System::currentTimeMillis
+        clock: () -> Long = System::currentTimeMillis,
+        progress: () -> ShadowSyncProgress = { ShadowSyncProgress.IDLE }
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = cfg,
         shieldedDbPath = { dbPath },
         displayHrp = { hrp },
+        l1Progress = progress,
+        l1ProgressFlow = { flowOf(progress()) },
         sweepScope = sweepScope,
         clock = clock,
         fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
