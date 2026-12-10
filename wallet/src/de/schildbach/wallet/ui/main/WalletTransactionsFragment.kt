@@ -336,9 +336,10 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
             }
         })
 
-        // Re-applies the shared policy from the inputs last seen. Used by the isBuildingCache
-        // observer and by the cache commit, so rows that commit after the observer's initial
-        // delivery clear the loading overlay instead of leaving it over displayed history.
+        // Applies the shared policy — the cache→live swap, then loading and empty visibility — from the
+        // inputs last seen. Used by the loadStateFlow collector, the isBuildingCache observer and the
+        // cache commit, so every caller applies the complete policy and rows that commit after the
+        // observer's initial delivery clear the loading overlay instead of leaving it over history.
         fun applyListPolicy(building: Boolean) {
             val policy = transactionsListPolicy(
                 cacheAdapterAttached = cacheAdapterAttached,
@@ -349,6 +350,20 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
                 liveItemCount = liveAdapter.itemCount,
                 headerIsEmpty = header.isEmpty()
             )
+            if (policy.swapToLive) {
+                // Keeping one ConcatAdapter instance avoids the "cannot find wrapper"
+                // crash from ConcatAdapterController, which two separate ConcatAdapter
+                // instances trigger by calling onViewDetachedFromWindow on each other's
+                // ViewHolders.
+                log.info("STARTUP swapping to live adapter: {} items at {}",
+                    liveAdapter.itemCount, System.currentTimeMillis())
+                val lm = binding.walletTransactionsList.layoutManager as LinearLayoutManager
+                val scrollState = lm.onSaveInstanceState()
+                concatAdapter.removeAdapter(cacheAdapter)
+                concatAdapter.addAdapter(liveAdapter)
+                cacheAdapterAttached = false
+                lm.onRestoreInstanceState(scrollState)
+            }
             binding.loading.isVisible = policy.isLoading
             if (policy.isEmpty) showEmptyView() else showTransactionList()
         }
@@ -368,10 +383,9 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
                 // cacheHasRows = true while the cache adapter still shows zero items.
                 cacheAdapter.submitList(rows) {
                     // The diff commits on the main thread after this view may be gone (or replaced by a
-                    // recreated one): touch neither the flags nor the binding then.
-                    if (view == null || viewLifecycleOwner !== cacheOwner ||
-                        !cacheOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.CREATED)
-                    ) {
+                    // recreated one): touch neither the flags nor the binding then. The first commit on
+                    // a recreated view runs synchronously while the lifecycle is still INITIALIZED.
+                    if (cacheOwner.lifecycle.currentState == Lifecycle.State.DESTROYED) {
                         return@submitList
                     }
                     cacheHasRows = rows.isNotEmpty()
@@ -455,30 +469,7 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
                     lastRefreshState = loadStates.refresh
                     // Swap/loading/empty decision: see transactionsListPolicy's KDoc for why
                     // these particular inputs and this particular gating.
-                    val policy = transactionsListPolicy(
-                        cacheAdapterAttached = cacheAdapterAttached,
-                        cacheHasRows = cacheHasRows,
-                        refreshState = loadStates.refresh,
-                        transactionsLoaded = viewModel.transactionsLoaded.value,
-                        isBuildingCache = viewModel.isBuildingCache.value,
-                        liveItemCount = liveAdapter.itemCount,
-                        headerIsEmpty = header.isEmpty()
-                    )
-
-                    if (policy.swapToLive) {
-                        // Keeping one ConcatAdapter instance avoids the "cannot find wrapper"
-                        // crash from ConcatAdapterController, which two separate ConcatAdapter
-                        // instances trigger by calling onViewDetachedFromWindow on each other's
-                        // ViewHolders.
-                        log.info("STARTUP swapping to live adapter: {} items at {}",
-                            liveAdapter.itemCount, System.currentTimeMillis())
-                        val lm = binding.walletTransactionsList.layoutManager as LinearLayoutManager
-                        val scrollState = lm.onSaveInstanceState()
-                        concatAdapter.removeAdapter(cacheAdapter)
-                        concatAdapter.addAdapter(liveAdapter)
-                        cacheAdapterAttached = false
-                        lm.onRestoreInstanceState(scrollState)
-                    }
+                    applyListPolicy(viewModel.isBuildingCache.value)
 
                     val isRefreshing = loadStates.refresh is LoadState.Loading
                     if (!isRefreshing && liveAdapter.itemCount > 0 && firstPageLoadStartTime > 0L) {
@@ -488,9 +479,6 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
                             liveAdapter.itemCount)
                         firstPageLoadStartTime = -1L // prevent re-logging on subsequent invalidations
                     }
-
-                    binding.loading.isVisible = policy.isLoading
-                    if (policy.isEmpty) showEmptyView() else showTransactionList()
                 }
         }
 
