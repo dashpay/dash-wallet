@@ -1295,6 +1295,19 @@ class RecoveredWalletPersistenceTest {
         coVerify(exactly = 1) { walletUIConfig.remove(org.dash.wallet.common.data.WalletUIConfig.LAST_TOTAL_BALANCE) }
     }
 
+    /** A create or restore refused by the wipe guard installs nothing, so it keeps the stored balance. */
+    @Test
+    fun `an install refused by the wipe guard keeps the stored balance`() {
+        ReflectionHelpers.setField(app, "wallet", null)
+        ReflectionHelpers.setField(app, "committedWallet", null)
+        val setupApp = setupCapableApp()
+        val walletUIConfig = getField("walletUIConfig") as org.dash.wallet.common.data.WalletUIConfig
+        assertTrue(WalletWipeState.begin(directory.root, noBackupDir))
+
+        assertEquals(WalletApplication.WalletInstallResult.REFUSED, setupApp.installWallet(replacementWallet(), false))
+        coVerify(exactly = 0) { walletUIConfig.remove(any<androidx.datastore.preferences.core.Preferences.Key<Long>>()) }
+    }
+
     /**
      * PR #1700 review: the check and the install are one step against the
      * save that commits a wallet. An install that arrives while another

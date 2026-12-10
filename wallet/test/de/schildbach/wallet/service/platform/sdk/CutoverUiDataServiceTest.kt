@@ -2188,7 +2188,8 @@ class CutoverUiDataServiceTest {
         appInForeground: kotlinx.coroutines.flow.StateFlow<Boolean> = MutableStateFlow(true),
         assetLockKind: suspend (String) -> AssetLockKind? = { null },
         assetLockStatus: (suspend (String) -> Int?)? = null,
-        shieldRecipient: (suspend (String) -> String?)? = null
+        shieldRecipient: (suspend (String) -> String?)? = null,
+        onLastKnownBalanceSaved: () -> Unit = {}
     ) = CutoverUiDataService(
         source = source,
         dashPayConfig = dashPayConfig,
@@ -2219,6 +2220,7 @@ class CutoverUiDataServiceTest {
         walletBindConfirmations = walletBindConfirmations,
         nowMs = { now },
         appInForeground = appInForeground,
+        onLastKnownBalanceSaved = onLastKnownBalanceSaved,
         receiveRefreshDispatcher = receiveRefreshDispatcher,
         resolveAssetLockKind = assetLockKind,
         resolveAssetLockStatus = assetLockStatus,
@@ -2422,6 +2424,28 @@ class CutoverUiDataServiceTest {
         synced.value = false
         runCurrent()
         assertEquals(Coin.valueOf(900_000), service.overlayTotalBalance(flowOf(Coin.valueOf(999))).first())
+    }
+
+    /** A saved balance is the installed wallet's: a mark left by a failed removal on install is cleared. */
+    @Test
+    fun postCutover_savedBalance_reportsTheSave_aFailedOneDoesNot() = runTest {
+        val source = FakeSource(balanceDuffs = MutableStateFlow(900_000L))
+        val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
+        coEvery { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, 781L) } throws
+            java.io.IOException("disk full")
+        var saves = 0
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            walletUIConfig = walletUIConfig, onLastKnownBalanceSaved = { saves++ }
+        )
+        service.start()
+        runCurrent()
+        assertTrue("the saved 900_000 is reported", saves > 0)
+
+        saves = 0
+        source.balanceDuffs.value = 781L
+        runCurrent()
+        assertEquals("the failed 781 is not reported", 0, saves)
     }
 
     @Test

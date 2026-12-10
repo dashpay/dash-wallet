@@ -3184,6 +3184,12 @@ class CutoverUiDataService internal constructor(
      * The live read ([sdkReceiveAddressLiveOrNull]) keeps its own IO hop: it
      * blocks waiting for the binding and must never run on the caller's thread.
      */
+    /**
+     * Called after a balance is saved as the last-known one: it is the installed wallet's, so
+     * a mark left by a failed removal on install ([Configuration.markStoredBalanceUntrusted])
+     * is cleared. Default no-op for the snapshot tests.
+     */
+    private val onLastKnownBalanceSaved: () -> Unit = {},
     private val receiveRefreshDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO
 ) {
     @Inject
@@ -3290,6 +3296,7 @@ class CutoverUiDataService internal constructor(
             txids.chunked(500).flatMapTo(mutableSetOf()) { instantSendLockDao.getLockedTxIds(it) }
         },
         resolveString = { resId -> context.getString(resId) },
+        onLastKnownBalanceSaved = { configuration.clearStoredBalanceUntrusted() },
         notifyCoinsReceived = { duffs ->
             notificationService.showNotification(
                 "sdk_coins_received",
@@ -5547,6 +5554,7 @@ class CutoverUiDataService internal constructor(
             log.warn("failed to persist LAST_TOTAL_BALANCE", t)
             return
         }
+        onLastKnownBalanceSaved()
         // The figure just saved as the last-known balance is also what the
         // header must fall back to for the rest of THIS process; see
         // [_lastKnownTotalBalance]. Only after the write succeeded, so the

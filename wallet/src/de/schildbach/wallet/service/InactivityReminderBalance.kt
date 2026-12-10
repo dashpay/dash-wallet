@@ -20,6 +20,7 @@ import androidx.annotation.WorkerThread
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Coin
+import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.data.WalletUIConfig
 import org.slf4j.LoggerFactory
 
@@ -45,36 +46,47 @@ object InactivityReminderBalance {
     /**
      * [decide] for the stored balance and Autohide, from one read of the store: a Reset
      * Wallet clearing it cannot pair the old balance with the cleared (absent, so off)
-     * setting. An unreadable store means no reminder.
+     * setting. An unreadable store means no reminder, and so does a stored balance that could
+     * not be removed when another wallet was installed ([forgetStoredBalance]).
      */
     @WorkerThread
     @JvmStatic
-    fun read(walletUIConfig: WalletUIConfig): Reminder? = try {
-        val stored = runBlocking { walletUIConfig.snapshotPreservingErrors() }
-        decide(stored[WalletUIConfig.LAST_TOTAL_BALANCE], stored[WalletUIConfig.AUTO_HIDE_BALANCE])
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        log.warn("cannot read the stored balance, not showing the inactivity reminder", e)
-        null
+    fun read(walletUIConfig: WalletUIConfig, config: Configuration): Reminder? {
+        if (config.isStoredBalanceUntrusted) {
+            log.info("the stored balance may be the previous wallet's, not showing the inactivity reminder")
+            return null
+        }
+        return try {
+            val stored = runBlocking { walletUIConfig.snapshotPreservingErrors() }
+            decide(stored[WalletUIConfig.LAST_TOTAL_BALANCE], stored[WalletUIConfig.AUTO_HIDE_BALANCE])
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("cannot read the stored balance, not showing the inactivity reminder", e)
+            null
+        }
     }
 
     /**
      * Removes the stored balance before a created or restored wallet is installed: it is the
      * previous wallet's, and the new wallet stores its own once it syncs. Blocks, so the caller
-     * publishes the new wallet only after the removal. A failure is logged and the install goes
-     * on: a store that cannot be written is unlikely to be read, and an unreadable one shows no
-     * reminder.
+     * publishes the new wallet only after the removal. The install goes on if the removal fails:
+     * the old value is then marked untrusted in [Configuration] (another file), which keeps the
+     * reminder off until the SDK stores the new wallet's balance and clears the mark.
      */
     @WorkerThread
     @JvmStatic
-    fun forgetStoredBalance(walletUIConfig: WalletUIConfig) {
+    fun forgetStoredBalance(walletUIConfig: WalletUIConfig, config: Configuration) {
         try {
             runBlocking { walletUIConfig.remove(WalletUIConfig.LAST_TOTAL_BALANCE) }
+            config.clearStoredBalanceUntrusted()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn("could not remove the previous wallet's stored balance", e)
+            log.warn("could not remove the previous wallet's stored balance; marking it untrusted", e)
+            if (!config.markStoredBalanceUntrusted()) {
+                log.error("could not mark the previous wallet's stored balance untrusted either")
+            }
         }
     }
 }

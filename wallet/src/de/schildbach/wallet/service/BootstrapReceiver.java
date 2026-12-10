@@ -141,7 +141,7 @@ public class BootstrapReceiver extends BroadcastReceiver {
         }
         // The stored last-known balance, as on the home header: the dashj wallet's own
         // balance is frozen after the cutover to the SDK.
-        final InactivityReminderBalance.Reminder reminder = InactivityReminderBalance.read(walletUIConfig);
+        final InactivityReminderBalance.Reminder reminder = InactivityReminderBalance.read(walletUIConfig, config);
         if (reminder == null)
             return;
 

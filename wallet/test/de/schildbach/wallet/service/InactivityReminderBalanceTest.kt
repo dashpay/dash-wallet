@@ -22,7 +22,10 @@ import de.schildbach.wallet.service.InactivityReminderBalance.Reminder
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import io.mockk.every
+import io.mockk.verify
 import org.bitcoinj.core.Coin
+import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.data.WalletUIConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -32,6 +35,7 @@ import java.io.IOException
 class InactivityReminderBalanceTest {
     private val balance = Coin.valueOf(150_000_000L)
     private val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
+    private val config = mockk<Configuration>(relaxed = true)
 
     @Test
     fun `reminds about the stored balance, with the amount while autohide is off`() {
@@ -57,7 +61,7 @@ class InactivityReminderBalanceTest {
             WalletUIConfig.AUTO_HIDE_BALANCE to true
         )
 
-        assertEquals(Reminder(balance, hideAmount = true), InactivityReminderBalance.read(walletUIConfig))
+        assertEquals(Reminder(balance, hideAmount = true), InactivityReminderBalance.read(walletUIConfig, config))
         coVerify(exactly = 1) { walletUIConfig.snapshotPreservingErrors() }
     }
 
@@ -66,27 +70,44 @@ class InactivityReminderBalanceTest {
     fun `a cleared store means no reminder`() {
         coEvery { walletUIConfig.snapshotPreservingErrors() } returns emptyPreferences()
 
-        assertNull(InactivityReminderBalance.read(walletUIConfig))
+        assertNull(InactivityReminderBalance.read(walletUIConfig, config))
     }
 
     @Test
     fun `an unreadable store means no reminder`() {
         coEvery { walletUIConfig.snapshotPreservingErrors() } throws IOException("unreadable")
 
-        assertNull(InactivityReminderBalance.read(walletUIConfig))
+        assertNull(InactivityReminderBalance.read(walletUIConfig, config))
+    }
+
+    /** A balance that could not be removed on install may be the previous wallet's. */
+    @Test
+    fun `an untrusted stored balance means no reminder`() {
+        every { config.isStoredBalanceUntrusted } returns true
+        coEvery { walletUIConfig.snapshotPreservingErrors() } returns preferencesOf(
+            WalletUIConfig.LAST_TOTAL_BALANCE to balance.value
+        )
+
+        assertNull(InactivityReminderBalance.read(walletUIConfig, config))
     }
 
     @Test
     fun `installing a wallet removes the previous wallet's stored balance before returning`() {
-        InactivityReminderBalance.forgetStoredBalance(walletUIConfig)
+        InactivityReminderBalance.forgetStoredBalance(walletUIConfig, config)
 
         coVerify(exactly = 1) { walletUIConfig.remove(WalletUIConfig.LAST_TOTAL_BALANCE) }
+        verify { config.clearStoredBalanceUntrusted() }
+        verify(exactly = 0) { config.markStoredBalanceUntrusted() }
     }
 
     @Test
-    fun `a failed removal does not stop the install`() {
+    fun `a failed removal marks the old balance untrusted and does not stop the install`() {
         coEvery { walletUIConfig.remove(WalletUIConfig.LAST_TOTAL_BALANCE) } throws IOException("unwritable")
+        every { config.markStoredBalanceUntrusted() } returns true
 
-        InactivityReminderBalance.forgetStoredBalance(walletUIConfig)
+        InactivityReminderBalance.forgetStoredBalance(walletUIConfig, config)
+
+        verify(exactly = 1) { config.markStoredBalanceUntrusted() }
+        verify(exactly = 0) { config.clearStoredBalanceUntrusted() }
     }
 }
