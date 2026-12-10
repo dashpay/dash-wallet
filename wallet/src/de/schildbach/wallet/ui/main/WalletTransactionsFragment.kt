@@ -358,6 +358,7 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
         // Note: we collect ALL emissions (including emptyList) so that when the cache is
         // cleared on a blockchain reset, cacheAdapter is also cleared and cacheHasItems
         // becomes false — allowing showEmptyView() to fire correctly.
+        val cacheOwner = viewLifecycleOwner
         viewLifecycleOwner.lifecycleScope.launch {
             viewModel.cachedRows.collect { rows ->
                 // cacheHasRows is read by other collectors (loadStateFlow, isBuildingCache) to
@@ -366,6 +367,13 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
                 // (rather than in the commit callback) could let one of those collectors see
                 // cacheHasRows = true while the cache adapter still shows zero items.
                 cacheAdapter.submitList(rows) {
+                    // The diff commits on the main thread after this view may be gone (or replaced by a
+                    // recreated one): touch neither the flags nor the binding then.
+                    if (view == null || viewLifecycleOwner !== cacheOwner ||
+                        !cacheOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.CREATED)
+                    ) {
+                        return@submitList
+                    }
                     cacheHasRows = rows.isNotEmpty()
                     if (cacheAdapterAttached) applyListPolicy(viewModel.isBuildingCache.value)
                 }
