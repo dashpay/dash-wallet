@@ -1468,6 +1468,7 @@ internal class DashSdkShieldedSource(
                 ShieldedFeeKind.UNSHIELD -> ShieldedProver.FeeKind.Unshield
                 ShieldedFeeKind.WITHDRAWAL -> ShieldedProver.FeeKind.Withdrawal
                 ShieldedFeeKind.IDENTITY_TOP_UP -> ShieldedProver.FeeKind.IdentityTopUpFromPool
+                ShieldedFeeKind.SHIELD_FROM_IDENTITY -> ShieldedProver.FeeKind.ShieldFromIdentity
             },
             SHIELD_NUM_ACTIONS
         )

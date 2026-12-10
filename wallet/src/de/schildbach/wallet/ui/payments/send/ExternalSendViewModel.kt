@@ -131,6 +131,71 @@ internal fun amountEntryProblem(amount: Dash, insufficient: Boolean, minimum: Da
     else -> null
 }
 
+/**
+ * Whether a send from [source] to a Core address is a withdrawal (Platform, Identity or Shielded
+ * → Core): its confirm step must record the Core fee rule it was computed under
+ * ([ExternalSendRequest.withdrawalCoreFee]), and the send refuses unless that is the live one.
+ */
+internal fun withdrawsToCore(source: SendBalance, toCore: Boolean): Boolean = toCore && source != SendBalance.CORE
+
+/**
+ * The Core fee a withdrawal to Core is confirmed under. Whenever the sheet's estimate carries one
+ * ([FeeEstimate.withdrawalCoreFee] of [fee]: Shielded, Platform and Identity → Core estimates
+ * include it in the fee they show), that value, so the figure shown and the fee the send checks
+ * are one value. Without it, a Platform / Identity → Core sheet (whose estimate can be missing,
+ * e.g. the withdrawal preflight is unreadable, while the send can still go through) falls back to
+ * [readLive], the live version's rule ([ExternalSendService.withdrawalCoreFee]); a Shielded →
+ * Core sheet does not, because its recipient and fee figures come from that estimate. Null for
+ * every other pair, or while unknown.
+ */
+internal suspend fun confirmedWithdrawalCoreFee(
+    source: SendBalance,
+    toCore: Boolean,
+    fee: FeeEstimate?,
+    readLive: suspend () -> Dash?
+): Dash? = when {
+    !withdrawsToCore(source, toCore) -> null
+    fee?.withdrawalCoreFee != null -> fee.withdrawalCoreFee
+    source == SendBalance.SHIELDED -> null
+    else -> readLive()
+}
+
+/**
+ * Whether an unknown Max of a [source] → [destinationKind] pair is re-read on the balance poll
+ * cadence while the [balance] stays unchanged (the balance feed is distinct, so nothing else
+ * re-reads it): a pair whose Max is its bound ([maxBoundsAmount]), and Core → Core, whose fee
+ * reserve can be briefly unreadable ([coreToCoreMaxCanExist]). A Shielded → Core Max does not
+ * depend on the protocol version being readable (`shieldedToCoreMaxDuffs` uses the larger
+ * minimum then), so its null is a real "no Max" and is not polled. Shared by the External Send
+ * and Internal Transfer amount pages.
+ */
+internal fun retriesUnknownMax(source: SendBalance, destinationKind: SendBalance, balance: Dash): Boolean =
+    maxBoundsAmount(source, destinationKind) ||
+        (isCoreToCore(source, destinationKind) && coreToCoreMaxCanExist(balance))
+
+/**
+ * Whether a withdrawal to Core ([withdrawsToCore]) was confirmed under protocol 13, i.e. with a
+ * Core fee of zero ([confirmedCoreFee]): Drive converts a queued withdrawal (for example one held
+ * by the daily withdrawal limit) under the protocol in force at conversion time, so if 14
+ * activates first, DPP carves the asset unlock's Core fee out and the recipient receives up to
+ * that fee less. The confirm sheets then mark the recipient amount approximate and say why.
+ */
+internal fun payoutMayDropAtUpgrade(source: SendBalance, toCore: Boolean, confirmedCoreFee: Dash?): Boolean =
+    withdrawsToCore(source, toCore) && confirmedCoreFee?.duffs == 0L
+
+/**
+ * Whether an unknown Max of a [source] → [destinationKind] pair may only be waiting for the
+ * protocol version: a Shielded → Core Max is unknown while the version (or the SDK's Core fee
+ * rate) cannot be read ([readWithdrawalCoreFee], [ExternalSendService.withdrawalCoreFee] null).
+ * True only then, so a null Max for a known version (a balance too small to withdraw) is never
+ * polled. Shared by the External Send and Internal Transfer amount pages.
+ */
+internal suspend fun maxAwaitsProtocolVersion(
+    source: SendBalance,
+    destinationKind: SendBalance,
+    readWithdrawalCoreFee: suspend () -> Dash?
+): Boolean = source == SendBalance.SHIELDED && destinationKind == SendBalance.CORE && readWithdrawalCoreFee() == null
+
 /** A Core → Core pair. */
 internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
     source == SendBalance.CORE && destinationKind == SendBalance.CORE
@@ -163,11 +228,19 @@ data class ExternalSendConfirm(
         get() = request.isMax && request.source == SendBalance.CORE && request.destination is SendDestination.Core
 
     /**
+     * A withdrawal to Core confirmed under protocol 13: the recipient amount is approximate
+     * ([payoutMayDropAtUpgrade]).
+     */
+    val payoutMayDropAtUpgrade: Boolean
+        get() = payoutMayDropAtUpgrade(request.source, request.destination is SendDestination.Core, request.withdrawalCoreFee)
+
+    /**
      * What the recipient receives: the amount; for a Core → Core Max the amount minus the fee
      * (null while the fee is loading or unknown: the gross amount would overstate it). Every
      * withdrawal to Core, a Shielded → Core Max included, withdraws the asset unlock's Core fee
-     * on top of the amount (`ExternalSendServiceImpl.sendFromShielded`), so its recipient
-     * receives the amount and the fee carries the Core fee.
+     * (of the confirmed protocol version) on top of the amount
+     * (`ExternalSendServiceImpl.sendFromShielded`), so its recipient receives the amount and the
+     * fee carries the Core fee.
      */
     val recipientAmount: Dash?
         get() = if (feeIncluded) fee?.let { request.amount - it.fee } else request.amount
@@ -183,11 +256,16 @@ data class ExternalSendConfirm(
      * Whether Confirm may capture [request]. A Core → Core Max pays exactly the recipient figure,
      * so it needs its fee ([ExternalSendRequest.coreMaxFee]) and a recipient amount of at least
      * [CORE_PAYMENT_DUST_LIMIT_DUFFS]: without them the send refuses it, and the user would have
-     * authenticated for nothing. Every other request can be confirmed while its fee is unknown.
+     * authenticated for nothing. A withdrawal to Core ([withdrawsToCore]) needs the Core fee rule
+     * it was confirmed under ([ExternalSendRequest.withdrawalCoreFee]), which the send requires.
+     * Every other request can be confirmed while its fee is unknown.
      */
     val canConfirm: Boolean
-        get() = !feeIncluded ||
-            (request.coreMaxFee != null && (recipientAmount?.duffs ?: 0L) >= CORE_PAYMENT_DUST_LIMIT_DUFFS)
+        get() = (
+            !feeIncluded ||
+                (request.coreMaxFee != null && (recipientAmount?.duffs ?: 0L) >= CORE_PAYMENT_DUST_LIMIT_DUFFS)
+            ) &&
+            (!withdrawsToCore(request.source, request.destination is SendDestination.Core) || request.withdrawalCoreFee != null)
 }
 
 /**
@@ -415,6 +493,20 @@ class ExternalSendViewModel internal constructor(
 
         private val WHITESPACE = Regex("\\s+")
 
+        /**
+         * [text] cut to at most [MAX_CLIPBOARD_CHARS], never through a token: when the cut lands
+         * inside a token (the character just past it is not whitespace), that partial last token
+         * is dropped. A prefix of a token is never validated: a `dash:` URI cut before its `r=`
+         * would read as a plain payment instead of an invoice.
+         */
+        internal fun boundedClipboardText(text: String): String {
+            if (text.length <= MAX_CLIPBOARD_CHARS) return text
+            val cut = text.substring(0, MAX_CLIPBOARD_CHARS)
+            if (WHITESPACE.matches(text.substring(MAX_CLIPBOARD_CHARS, MAX_CLIPBOARD_CHARS + 1))) return cut
+            val lastSeparator = WHITESPACE.findAll(cut).lastOrNull() ?: return ""
+            return cut.substring(0, lastSeparator.range.first)
+        }
+
         /** "tdash1z...lrs27eg4" — the first 7 and last 8 characters of a long address or id. */
         fun shorten(value: String, head: Int = 7, tail: Int = 8): String =
             if (value.length <= head + tail + 3) value else "${value.take(head)}...${value.takeLast(tail)}"
@@ -555,12 +647,12 @@ class ExternalSendViewModel internal constructor(
      * The user tapped "Show clipboard": [text] is the clipboard's text, read only on that tap.
      * Only tokens that are destinations of this network are offered. This runs on the main
      * thread, so the text and the number of tokens validated are bounded first
-     * ([MAX_CLIPBOARD_CHARS], [MAX_CLIPBOARD_TOKENS]), and validation stops at the
+     * ([boundedClipboardText], which drops a token the cut would split, and
+     * [MAX_CLIPBOARD_TOKENS]), and validation stops at the
      * [MAX_CLIPBOARD_ENTRIES]th entry.
      */
     fun onClipboardRead(text: String?) {
-        val entries = text.orEmpty()
-            .take(MAX_CLIPBOARD_CHARS)
+        val entries = boundedClipboardText(text.orEmpty())
             .splitToSequence(WHITESPACE)
             .filter { it.isNotEmpty() }
             .take(MAX_CLIPBOARD_TOKENS)
@@ -758,9 +850,12 @@ class ExternalSendViewModel internal constructor(
                 // read is retried on the balance poll cadence until it is known. Core → Core too:
                 // its Max is unknown while the payable-coin count behind its fee reserve cannot
                 // be read, which an unchanged balance would never re-read either; only for a
-                // balance a Max could exist for, so an empty or CoinJoin-only wallet is not polled.
-                val retryCoreMax = isCoreToCore(source, destinationKind) && coreToCoreMaxCanExist(balance)
-                while (max == null && (maxBoundsAmount(source, destinationKind) || retryCoreMax)) {
+                // balance a Max could exist for, so an empty or CoinJoin-only wallet is not polled
+                // ([retriesUnknownMax]). A Shielded → Core Max is unknown while the protocol
+                // version cannot be read: it is re-read while that read itself fails, never while
+                // the version is known and the Max a real "none" ([maxAwaitsProtocolVersion]).
+                val retry = retriesUnknownMax(source, destinationKind, balance)
+                while (max == null && (retry || maxAwaitsProtocolVersion(source, destinationKind) { service.withdrawalCoreFee() })) {
                     delay(maxRetryDelayMs)
                     max = service.maxSendable(source, destinationKind)
                     if (max != null) emit(balance to max)
@@ -916,16 +1011,25 @@ class ExternalSendViewModel internal constructor(
             val feeIncluded = ExternalSendConfirm(request).feeIncluded
             while (true) {
                 val fee = service.estimateFee(request.source, balanceKindOf(request.destination), request.isMax)
+                val withdrawalCoreFee = confirmedWithdrawalCoreFee(
+                    request.source,
+                    request.destination is SendDestination.Core,
+                    fee
+                ) { service.withdrawalCoreFee() }
                 var shown: ExternalSendConfirm? = null
                 _uiState.update { state ->
                     val confirm = state.confirm
                     // Matched against the sheet's request with the fee it carries removed: an
                     // unusable Max fee is re-read below while the same sheet is open.
-                    if (confirm != null && confirm.request.copy(coreMaxFee = null) == request) {
+                    if (confirm != null && confirm.request.copy(coreMaxFee = null, withdrawalCoreFee = null) == request) {
                         // A Core → Core Max pays the recipient the amount minus exactly this fee,
-                        // so the request carries it; a Confirm captured before it arrived no
-                        // longer matches the sheet and is refused ([submit]).
-                        val confirmed = if (feeIncluded) request.copy(coreMaxFee = fee?.fee) else request
+                        // so the request carries it; a withdrawal to Core carries the Core fee
+                        // rule its figures use. A Confirm captured before they arrived no longer
+                        // matches the sheet and is refused ([submit]).
+                        val confirmed = request.copy(
+                            coreMaxFee = if (feeIncluded) fee?.fee else null,
+                            withdrawalCoreFee = withdrawalCoreFee
+                        )
                         val updated = confirm.copy(request = confirmed, fee = fee, feeLoading = false)
                         shown = updated
                         state.copy(confirm = updated)
@@ -937,8 +1041,9 @@ class ExternalSendViewModel internal constructor(
                 // recipient at least the dust limit ([ExternalSendConfirm.canConfirm]). The fee
                 // can be unknown, or briefly too high while the payable-coin count still counts
                 // outputs not yet attributed to an account, and nothing else re-reads it while
-                // the sheet stays open: retry it on the balance poll cadence. Every other fee is
-                // informational.
+                // the sheet stays open: retry it on the balance poll cadence. A withdrawal to Core
+                // likewise waits for its Core fee rule (an unknown protocol version). Every other
+                // fee is informational.
                 if (shown?.canConfirm != false) break
                 delay(maxRetryDelayMs)
             }
@@ -1010,7 +1115,18 @@ class ExternalSendViewModel internal constructor(
      */
     fun onResultAcknowledged() {
         val status = _uiState.value.status as? ExternalSendStatus.Done ?: return
-        if (status.result is ExternalSendResult.NotSent) {
+        val result = status.result
+        if (result is ExternalSendResult.NotSent && result.reason == NotSentReason.MAX_FEE_CHANGED) {
+            // The Max could not be sent at the estimated fee and no lower amount can be priced:
+            // a Max on this form is cleared so the user enters a smaller amount (nothing is put
+            // in its place). A form that is not a Max (a reopened screen on another pair) keeps
+            // its own amount.
+            executor.acknowledge()
+            _uiState.update {
+                if (it.isMax) it.copy(maxAmount = null, maxPending = false, pinnedAmount = null, amountText = "0") else it
+            }
+            saveAmount()
+        } else if (result is ExternalSendResult.NotSent) {
             executor.acknowledge()
             // The send may have built or completed a top-up lock (an earlier one completed
             // instead, say): what the next top-up would do is read again.

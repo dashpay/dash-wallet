@@ -40,6 +40,7 @@ import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.ui.LockScreenActivity
+import de.schildbach.wallet.ui.payments.authenticateThenSubmit
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.launch
@@ -176,13 +177,14 @@ class InternalTransferFragment : Fragment(), LockScreenAware {
     /**
      * Capture what the confirm sheet shows BEFORE authenticating, then transfer exactly that.
      * A failed or cancelled authentication transfers nothing.
+     * Always the PIN ([authenticateThenSubmit]): an Advanced payment has no enforceable upper
+     * bound on the debit, so unlike Basic Send it never accepts biometrics below the limit.
      */
     private fun authenticateAndTransfer() {
         val request = viewModel.confirmedRequest() ?: return
         viewLifecycleOwner.lifecycleScope.launch {
             val activity = activity ?: return@launch
-            if (authManager.authenticate(activity) == null) return@launch
-            viewModel.submit(request)
+            authenticateThenSubmit(authManager, activity) { viewModel.submit(request) }
         }
     }
 }

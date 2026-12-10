@@ -17,11 +17,13 @@
 
 package de.schildbach.wallet.ui.payments.internal
 
+import de.schildbach.wallet.service.platform.sdk.ASSET_UNLOCK_TX_SIZE_BYTES
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.InternalTransferService
 import de.schildbach.wallet.service.platform.sdk.NotSentReason
+import de.schildbach.wallet.service.platform.sdk.SDK_WITHDRAWAL_CORE_FEE_PER_BYTE
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.ui.payments.send.ExternalSendInFlightMarker
 import kotlinx.coroutines.CompletableDeferred
@@ -56,15 +58,18 @@ class InternalTransferExecutorTest {
         override fun currentWalletIdOrNull(): String? = null
         override suspend fun estimateFee(from: SendBalance, to: SendBalance): FeeEstimate? = null
         override suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash? = null
+        var withdrawalFee: Dash? = Dash(ASSET_UNLOCK_TX_SIZE_BYTES * SDK_WITHDRAWAL_CORE_FEE_PER_BYTE)
+        override suspend fun withdrawalCoreFee(): Dash? = withdrawalFee
         override suspend fun coreTopUpRoute(): CoreTopUpRoute = CoreTopUpRoute.UNKNOWN
         override suspend fun transfer(
             from: SendBalance,
             to: SendBalance,
             amount: Dash,
             isMax: Boolean,
-            expectedWalletIdHex: String?
+            expectedWalletIdHex: String?,
+            confirmedWithdrawalCoreFee: Dash?
         ): ExternalSendResult {
-            transfers += InternalTransferRequest(from, to, amount, isMax, expectedWalletIdHex)
+            transfers += InternalTransferRequest(from, to, amount, isMax, expectedWalletIdHex, confirmedWithdrawalCoreFee)
             return gate?.await() ?: result
         }
     }

@@ -34,6 +34,9 @@ import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
+import de.schildbach.wallet.service.platform.sdk.ASSET_UNLOCK_TX_SIZE_BYTES
+import de.schildbach.wallet.service.platform.sdk.SDK_WITHDRAWAL_CORE_FEE_PER_BYTE
+import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import de.schildbach.wallet.service.platform.sdk.useSdkWithdrawalCoreFeeRate
 import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
@@ -142,11 +145,25 @@ class ExternalSendViewModelTest {
             amount: Dash,
             isMax: Boolean,
             expectedWalletIdHex: String?,
-            coreMaxFee: Dash?
+            coreMaxFee: Dash?,
+            confirmedWithdrawalCoreFee: Dash?
         ): ExternalSendResult {
-            sends += ExternalSendRequest(source, destination, amount, isMax, expectedWalletIdHex, coreMaxFee)
+            sends += ExternalSendRequest(
+                source,
+                destination,
+                amount,
+                isMax,
+                expectedWalletIdHex,
+                coreMaxFee,
+                confirmedWithdrawalCoreFee
+            )
             return sendGate?.await() ?: sendResult
         }
+
+        /** The live withdrawal Core fee rule ([ExternalSendService.withdrawalCoreFee]); null = unknown. */
+        // From the test constants, not the SDK read: the fake is built before setUp() installs the rate.
+        var withdrawalFee: Dash? = Dash(ASSET_UNLOCK_TX_SIZE_BYTES * SDK_WITHDRAWAL_CORE_FEE_PER_BYTE)
+        override suspend fun withdrawalCoreFee(): Dash? = withdrawalFee
 
         var platformResumes = 0
         override suspend fun resumePendingPlatformFunding(): Int {
@@ -305,6 +322,47 @@ class ExternalSendViewModelTest {
         val padding = " ".repeat(ExternalSendViewModel.MAX_CLIPBOARD_CHARS)
         viewModel.onClipboardRead("$padding$shieldedAddress")
         assertTrue(viewModel.uiState.value.clipboardEntries.isEmpty())
+    }
+
+    /**
+     * The character bound never validates a prefix of a token: a `dash:` invoice URI cut before
+     * its `r=` would otherwise read as a plain payment of its amount.
+     */
+    @Test
+    fun clipboard_invoiceUriCutBeforeItsR_isNotOffered() {
+        val viewModel = buildViewModel()
+        val prefix = "dash:$coreAddress?amount=0.5"
+        val invoice = "$prefix&r=https://merchant.example/i/1"
+        // Pad so the cut lands right after `amount=0.5`, before `&r=`.
+        val padding = " ".repeat(ExternalSendViewModel.MAX_CLIPBOARD_CHARS - prefix.length)
+        val clipboard = "$padding$invoice"
+        assertTrue(clipboard.length > ExternalSendViewModel.MAX_CLIPBOARD_CHARS)
+        // The cut prefix alone WOULD be a valid destination: the bound must not validate it.
+        assertTrue(detectSendDestination(prefix, network) is DestinationParse.Valid)
+        // The partial token is dropped (with the whitespace run before it).
+        assertEquals("", ExternalSendViewModel.boundedClipboardText(clipboard))
+        assertEquals("a", ExternalSendViewModel.boundedClipboardText("a${clipboard.substring(1)}"))
+
+        viewModel.onClipboardRead(clipboard)
+        assertTrue(viewModel.uiState.value.clipboardEntries.isEmpty())
+    }
+
+    @Test
+    fun clipboard_cutOnWhitespace_keepsTheWholeLastToken() {
+        val viewModel = buildViewModel()
+        val uri = "dash:$coreAddress?amount=0.5"
+        val padding = " ".repeat(ExternalSendViewModel.MAX_CLIPBOARD_CHARS - uri.length)
+        viewModel.onClipboardRead("$padding$uri more")
+        assertEquals(listOf(uri), viewModel.uiState.value.clipboardEntries)
+    }
+
+    @Test
+    fun clipboard_shortUntruncatedUri_isOffered() {
+        val viewModel = buildViewModel()
+        val uri = "dash:$coreAddress?amount=0.5"
+        assertEquals("pay $uri", ExternalSendViewModel.boundedClipboardText("pay $uri"))
+        viewModel.onClipboardRead("pay $uri")
+        assertEquals(listOf(uri), viewModel.uiState.value.clipboardEntries)
     }
 
     /** A token too long to be any destination does not hide a real address next to it. */
@@ -664,6 +722,65 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun shieldedToCore_noMax_isNotPolled_forABalanceTooSmallToWithdraw() {
+        // A shielded balance whose Max is a real "none" (too small after the pool fee): the
+        // version no longer makes the Max unknown, so nothing re-reads it on an unchanged balance.
+        service.balances.getValue(SendBalance.SHIELDED).value = Dash(1_000L)
+        service.max[SendBalance.SHIELDED] = null
+        // The protocol version is known: the null Max is a real "none".
+        service.withdrawalFee = Dash(0L)
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        val reads = service.maxReads
+        mainDispatcher.scheduler.advanceTimeBy(3 * ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(reads, service.maxReads)
+        assertNull(viewModel.uiState.value.maxSendable)
+    }
+
+    @Test
+    fun shieldedToCore_aMaxUnknownWhileTheVersionReadFails_isReReadUntilTheVersionIsKnown() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = null // the service cannot price it: version unknown
+        service.withdrawalFee = null
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        assertNull(viewModel.uiState.value.maxSendable)
+
+        // The version read recovers with the balance unchanged: the poll brings the Max back.
+        service.withdrawalFee = Dash(0L)
+        service.max[SendBalance.SHIELDED] = oneDash
+        mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(oneDash, viewModel.uiState.value.maxSendable)
+        // And it stops once the Max is known.
+        val reads = service.maxReads
+        mainDispatcher.scheduler.advanceTimeBy(3 * ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(reads, service.maxReads)
+    }
+
+    @Test
+    fun maxAwaitsProtocolVersion_onlyForShieldedToCore_whileTheVersionIsUnknown() = runBlocking {
+        assertTrue(maxAwaitsProtocolVersion(SendBalance.SHIELDED, SendBalance.CORE) { null })
+        assertFalse(maxAwaitsProtocolVersion(SendBalance.SHIELDED, SendBalance.CORE) { Dash(0L) })
+        assertFalse(maxAwaitsProtocolVersion(SendBalance.SHIELDED, SendBalance.PLATFORM) { null })
+        assertFalse(maxAwaitsProtocolVersion(SendBalance.PLATFORM, SendBalance.CORE) { null })
+    }
+
+    @Test
+    fun retriesUnknownMax_coversEveryPairWhoseMaxCanBeUnknownWithAnUnchangedBalance() {
+        assertTrue(retriesUnknownMax(SendBalance.PLATFORM, SendBalance.CORE, oneDash))
+        assertTrue(retriesUnknownMax(SendBalance.PLATFORM, SendBalance.IDENTITY, oneDash))
+        assertTrue(retriesUnknownMax(SendBalance.CORE, SendBalance.CORE, oneDash))
+        // A Shielded Max never depends on the protocol version being readable: its null is real.
+        assertFalse(retriesUnknownMax(SendBalance.SHIELDED, SendBalance.CORE, oneDash))
+        assertFalse(retriesUnknownMax(SendBalance.SHIELDED, SendBalance.PLATFORM, oneDash))
+    }
+
+    @Test
     fun platformToCore_aFailedMaxRead_isRetried_whileTheBalanceIsUnchanged() {
         service.balances.getValue(SendBalance.PLATFORM).value = twoDash
         service.max[SendBalance.PLATFORM] = null
@@ -951,6 +1068,60 @@ class ExternalSendViewModelTest {
         assertEquals(R.string.external_send_sent_title, resultContentFor(results[0]).title)
         assertEquals(R.string.external_send_not_sent_insufficient_funds, resultContentFor(results[1]).message)
         assertEquals(R.string.external_send_interrupted_message, resultContentFor(results[3]).message)
+    }
+
+    /**
+     * A Shielded Max short by the fee of more notes is not sent and no lower amount is offered
+     * (the notes a smaller send selects cannot be priced): the Max is cleared, no sheet opens and
+     * nothing is submitted; the user enters a smaller amount.
+     */
+    @Test
+    fun shieldedMax_feeChanged_clearsTheMax_opensNoSheet_andSubmitsNothing() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = oneDash
+        service.fee = FeeEstimate(Dash(2_001L), exact = false)
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED)
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        viewModel.onMaxClick()
+        viewModel.onAmountContinue()
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+        val done = viewModel.uiState.value.status as ExternalSendStatus.Done
+        assertEquals(R.string.external_send_not_sent_max_fee_changed, resultContentFor(done.result).message)
+
+        viewModel.onResultAcknowledged()
+        assertEquals(ExternalSendStatus.Idle, viewModel.uiState.value.status)
+        assertNull(viewModel.uiState.value.confirm)
+        assertFalse(viewModel.uiState.value.isMax)
+        assertEquals(Dash.ZERO, viewModel.uiState.value.amount)
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+        assertEquals(1, service.sends.size)
+    }
+
+    @Test
+    fun shieldedMax_feeChanged_onAFreshFormThatIsNotAMax_keepsItsAmount() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = oneDash
+        service.fee = FeeEstimate(Dash(2_001L), exact = false)
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED)
+        val first = buildViewModel()
+        first.goToAmount(platformAddress)
+        first.onSourceSelected(SendBalance.SHIELDED)
+        first.onMaxClick()
+        first.onAmountContinue()
+        assertTrue(first.submit(requireNotNull(first.confirmedRequest())))
+        // The screen is reopened (a fresh ViewModel, same app-scoped executor) on another pair.
+        val other = buildViewModel()
+        other.goToAmount(shieldedAddress)
+        other.onSourceSelected(SendBalance.SHIELDED)
+        assertTrue(other.uiState.value.status is ExternalSendStatus.Done)
+        val before = other.uiState.value.amount
+        other.onResultAcknowledged()
+        assertNull(other.uiState.value.confirm)
+        assertFalse(other.uiState.value.isMax)
+        assertEquals(before, other.uiState.value.amount)
+        assertEquals(1, service.sends.size)
     }
 
     @Test
@@ -1241,9 +1412,16 @@ class ExternalSendViewModelTest {
         val toCore = SendDestination.Core(coreAddress)
         // Shielded → Core, not Max: the Core fee is withdrawn on top (and is part of the fee).
         val shieldedSend = ExternalSendConfirm(
-            ExternalSendRequest(SendBalance.SHIELDED, toCore, oneDash, false, WALLET_A),
+            ExternalSendRequest(
+                SendBalance.SHIELDED,
+                toCore,
+                oneDash,
+                false,
+                WALLET_A,
+                withdrawalCoreFee = Dash(withdrawalCoreFeeDuffs())
+            ),
             // The 2 001-duff pool fee plus the Core fee (27 360 duffs at 144 duffs/byte).
-            FeeEstimate(Dash(2_001 + withdrawalCoreFeeDuffs()), exact = false),
+            FeeEstimate(Dash(2_001 + withdrawalCoreFeeDuffs()), exact = false, withdrawalCoreFee = Dash(withdrawalCoreFeeDuffs())),
             feeLoading = false
         )
         assertEquals(oneDash, shieldedSend.recipientAmount)
@@ -1257,6 +1435,21 @@ class ExternalSendViewModelTest {
         assertEquals(oneDash + Dash(2_001 + withdrawalCoreFeeDuffs()), shieldedMax.total)
         assertTrue(shieldedMax.canConfirm)
 
+        // Protocol 13: no Core fee is carved out; the recipient receives the whole Max.
+        val shieldedMax13 = shieldedMax.copy(
+            request = shieldedMax.request.copy(withdrawalCoreFee = Dash(0)),
+            fee = FeeEstimate(Dash(2_001), exact = false, withdrawalCoreFee = Dash(0))
+        )
+        assertEquals(oneDash, shieldedMax13.recipientAmount)
+        assertEquals(oneDash + Dash(2_001), shieldedMax13.total)
+        // Unknown version (no estimate): the recipient gets the amount, but no total is claimed.
+        val shieldedMaxUnknown = shieldedMax.copy(request = shieldedMax.request.copy(withdrawalCoreFee = null), fee = null)
+        assertEquals(oneDash, shieldedMaxUnknown.recipientAmount)
+        assertNull(shieldedMaxUnknown.total)
+        // ...and it cannot be confirmed: the send requires the confirmed Core fee rule.
+        assertFalse(shieldedMaxUnknown.canConfirm)
+        assertTrue(shieldedMax.canConfirm)
+
         // Platform / Identity → Core: the recipient gets the confirmed amount.
         for (source in listOf(SendBalance.PLATFORM, SendBalance.IDENTITY)) {
             val confirm = ExternalSendConfirm(
@@ -1265,6 +1458,9 @@ class ExternalSendViewModelTest {
                 feeLoading = false
             )
             assertEquals(oneDash, confirm.recipientAmount)
+            // The fee is unknown, but the Core fee rule must be recorded before Confirm.
+            assertFalse(confirm.canConfirm)
+            assertTrue(confirm.copy(request = confirm.request.copy(withdrawalCoreFee = Dash(0))).canConfirm)
         }
         // Platform / Identity → Core add the fee (unknown → no total).
         assertNull(ExternalSendConfirm(ExternalSendRequest(SendBalance.PLATFORM, toCore, oneDash, false, WALLET_A), null, false).total)
@@ -1300,7 +1496,13 @@ class ExternalSendViewModelTest {
                 assertFalse(pair, requireNotNull(c.fee).exact)
                 assertEquals(pair, oneDash, c.recipientAmount)
                 assertEquals(pair, oneDash + Dash(100_000), c.total)
-                assertTrue(pair, c.canConfirm)
+                // A withdrawal to Core can be confirmed only with its recorded Core fee rule.
+                if (destination == core) {
+                    assertFalse(pair, c.canConfirm)
+                    assertTrue(pair, c.copy(request = c.request.copy(withdrawalCoreFee = Dash(withdrawalCoreFeeDuffs()))).canConfirm)
+                } else {
+                    assertTrue(pair, c.canConfirm)
+                }
                 // No Total while the fee is unknown.
                 assertNull(pair, c.copy(fee = null).total)
             }
@@ -1315,6 +1517,106 @@ class ExternalSendViewModelTest {
         val coreMax = confirm(SendBalance.CORE, core, isMax = true)
         assertTrue(coreMax.feeIncluded)
         assertEquals(oneDash, coreMax.total)
+    }
+
+    /**
+     * A withdrawal to Core confirmed under protocol 13 (Core fee 0) can pay up to the asset unlock's
+     * Core fee less if 14 activates before Drive processes it: the recipient amount is approximate
+     * and the sheet says why. At 14 nothing changes.
+     */
+    @Test
+    fun confirm_withdrawalToCoreAtProtocol13_marksThePayoutApproximate_withTheUpgradeNote() {
+        val toCore = SendDestination.Core(coreAddress)
+        for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+            val at13 = ExternalSendConfirm(
+                ExternalSendRequest(source, toCore, oneDash, false, WALLET_A, withdrawalCoreFee = Dash(0L)),
+                FeeEstimate(Dash(1_000L), exact = false),
+                feeLoading = false
+            )
+            assertTrue("$source", at13.payoutMayDropAtUpgrade)
+            assertEquals(
+                "$source",
+                ConfirmNote.payoutMayDropAtUpgrade(),
+                externalConfirmNotes(source, toCore, at13.payoutMayDropAtUpgrade).last()
+            )
+            val at14 = at13.copy(request = at13.request.copy(withdrawalCoreFee = Dash(withdrawalCoreFeeDuffs())))
+            assertFalse("$source", at14.payoutMayDropAtUpgrade)
+            assertFalse(externalConfirmNotes(source, toCore, at14.payoutMayDropAtUpgrade).contains(ConfirmNote.payoutMayDropAtUpgrade()))
+        }
+        // Not a withdrawal: never.
+        assertFalse(payoutMayDropAtUpgrade(SendBalance.CORE, true, Dash(0L)))
+        assertFalse(payoutMayDropAtUpgrade(SendBalance.SHIELDED, false, Dash(0L)))
+        // Unknown rule: no claim either way (the request cannot be confirmed then).
+        assertFalse(payoutMayDropAtUpgrade(SendBalance.SHIELDED, true, null))
+        // The note's figure is the asset unlock's Core fee at the SDK's rate (27 360 duffs at 144).
+        val note = requireNotNull(ConfirmNote.payoutMayDropAtUpgrade())
+        assertEquals(R.string.external_send_upgrade_may_lower_payout, note.text)
+        assertEquals("0.0002736", note.formatArg)
+    }
+
+    @Test
+    fun confirmedWithdrawalCoreFee_prefersTheEstimatesValue_andFallsBackToTheLiveRuleOnlyWithoutOne() = runBlocking {
+        val live = Dash(999L)
+        val withFee = FeeEstimate(Dash(400_000L), exact = false, withdrawalCoreFee = Dash(0L))
+        for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
+            // The sheet's figure is the recorded one, never a second read.
+            assertEquals("$source", Dash(0L), confirmedWithdrawalCoreFee(source, true, withFee) { live })
+        }
+        // No estimate: Platform / Identity fall back to the live rule; Shielded has none.
+        assertEquals(live, confirmedWithdrawalCoreFee(SendBalance.PLATFORM, true, null) { live })
+        assertEquals(live, confirmedWithdrawalCoreFee(SendBalance.IDENTITY, true, FeeEstimate(Dash(1), false)) { live })
+        assertNull(confirmedWithdrawalCoreFee(SendBalance.SHIELDED, true, null) { live })
+        // Not a withdrawal to Core: nothing recorded.
+        assertNull(confirmedWithdrawalCoreFee(SendBalance.CORE, true, withFee) { live })
+        assertNull(confirmedWithdrawalCoreFee(SendBalance.PLATFORM, false, withFee) { live })
+    }
+
+    @Test
+    fun confirm_platformToCore_recordsTheEstimatesCoreFee_notASecondLiveRead() {
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
+        service.max[SendBalance.PLATFORM] = oneDash
+        // The estimate was computed at 13; a later live read would say 14.
+        service.fee = FeeEstimate(Dash(400_500L), exact = false, withdrawalCoreFee = Dash(0L))
+        service.withdrawalFee = Dash(withdrawalCoreFeeDuffs())
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onSourceSelected(SendBalance.PLATFORM)
+        viewModel.type("0.5")
+        viewModel.onAmountContinue()
+        // The send then refuses if the live rule is no longer the one the sheet showed.
+        assertEquals(Dash(0L), requireNotNull(viewModel.confirmedRequest()).withdrawalCoreFee)
+    }
+
+    /** The request records the Core fee rule it was confirmed under; the send carries it to be checked. */
+    @Test
+    fun confirm_withdrawalToCore_recordsTheConfirmedCoreFeeRule_andTheSendCarriesIt() {
+        // Platform → Core: no fee estimate; the live rule is read for the request.
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
+        service.max[SendBalance.PLATFORM] = oneDash
+        service.withdrawalFee = Dash(0) // protocol 13
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onSourceSelected(SendBalance.PLATFORM)
+        viewModel.type("0.5")
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        assertEquals(Dash(0), request.withdrawalCoreFee)
+        assertTrue(viewModel.submit(request))
+        assertEquals(Dash(0), service.sends.single().withdrawalCoreFee)
+    }
+
+    @Test
+    fun confirm_withdrawalToCore_withAnUnknownRule_cannotBeConfirmed() {
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
+        service.max[SendBalance.PLATFORM] = oneDash
+        service.withdrawalFee = null
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onSourceSelected(SendBalance.PLATFORM)
+        viewModel.type("0.5")
+        viewModel.onAmountContinue()
+        assertNull(viewModel.confirmedRequest())
+        assertTrue(service.sends.isEmpty())
     }
 
     @Test

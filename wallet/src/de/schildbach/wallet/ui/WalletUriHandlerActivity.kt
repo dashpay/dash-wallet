@@ -38,7 +38,6 @@ import de.schildbach.wallet_test.R
 import org.bitcoinj.wallet.Wallet
 import org.dash.wallet.common.data.PaymentIntent
 import org.dash.wallet.common.ui.BaseAlertDialogBuilder
-import org.dash.wallet.common.ui.formatString
 import org.dash.wallet.integrations.coinbase.CoinbaseConstants
 import org.dash.wallet.integrations.uphold.ui.UpholdPortalFragment
 import org.dash.wallet.common.services.ReceiveAddressUnavailableException
@@ -149,13 +148,16 @@ class WalletUriHandlerActivity : AppCompatActivity(), WalletLoadAware {
                         }
 
                         override fun error(x: Exception, messageResId: Int, vararg messageArgs: Any) {
+                            // The handler is transparent: the error must be shown, and the handler
+                            // must end however the dialog goes away (button, Back, outside touch).
                             val baseAlertDialogBuilder = BaseAlertDialogBuilder(this@WalletUriHandlerActivity)
-                            baseAlertDialogBuilder.message =
-                                this@WalletUriHandlerActivity.formatString(messageResId, messageArgs)
+                            baseAlertDialogBuilder.message = getString(messageResId, *messageArgs)
                             baseAlertDialogBuilder.neutralText = getString(R.string.button_dismiss)
-                            baseAlertDialogBuilder.neutralAction = {
+                            baseAlertDialogBuilder.dismissAction = {
+                                setResult(RESULT_CANCELED)
                                 finish()
                             }
+                            baseAlertDialogBuilder.buildAlertDialog().show()
                         }
                     }.parse()
                 }

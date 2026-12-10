@@ -28,6 +28,7 @@ import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.InternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.InternalTransferService
 import de.schildbach.wallet.service.platform.sdk.InternalTransferSupport
+import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
 import de.schildbach.wallet.service.platform.sdk.defaultInternalTransferPair
@@ -39,7 +40,12 @@ import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountEntryProblem
+import de.schildbach.wallet.ui.payments.send.confirmedWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.isTopUpMinimumRefusal
+import de.schildbach.wallet.ui.payments.send.maxAwaitsProtocolVersion
+import de.schildbach.wallet.ui.payments.send.payoutMayDropAtUpgrade
+import de.schildbach.wallet.ui.payments.send.retriesUnknownMax
+import de.schildbach.wallet.ui.payments.send.withdrawsToCore
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -87,10 +93,26 @@ data class InternalTransferConfirm(
         get() = request.amount
 
     /**
+     * A transfer to Core confirmed under protocol 13: the amount the Core balance receives is
+     * approximate ([payoutMayDropAtUpgrade]).
+     */
+    val payoutMayDropAtUpgrade: Boolean
+        get() = payoutMayDropAtUpgrade(request.from, request.to == SendBalance.CORE, request.withdrawalCoreFee)
+
+    /**
      * What leaves the From balance: the amount plus the fee (for a withdrawal to Core the estimate
      * includes the Core fee), null while the fee is unknown.
      */
     val total: Dash? get() = fee?.let { recipientAmount + it.fee }
+
+    /**
+     * Whether Confirm may capture [request]: a transfer to Core from Platform, Identity or
+     * Shielded ([withdrawsToCore]) needs the Core fee rule it was confirmed under
+     * ([InternalTransferRequest.withdrawalCoreFee]), which the transfer requires; anything else
+     * can be confirmed while its fee is unknown.
+     */
+    val canConfirm: Boolean
+        get() = !withdrawsToCore(request.from, request.to == SendBalance.CORE) || request.withdrawalCoreFee != null
 }
 
 /**
@@ -505,8 +527,11 @@ class InternalTransferViewModel @Inject constructor(
                 emit(max)
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and an
                 // unchanged balance never re-reads it (as in the External Send). So a failed
-                // read is retried on the balance poll cadence until it is known.
-                while (max == null && maxBoundsAmount(from, to)) {
+                // read is retried on the balance poll cadence until it is known
+                // ([retriesUnknownMax]); so is a Shielded → Core Max while the protocol version
+                // read itself fails ([maxAwaitsProtocolVersion]), never a real "none".
+                val retry = retriesUnknownMax(from, to, balance)
+                while (max == null && (retry || maxAwaitsProtocolVersion(from, to) { service.withdrawalCoreFee() })) {
                     delay(ExternalSendServiceImpl.BALANCE_POLL_MS)
                     max = service.maxSendable(from, to)
                     if (max != null) emit(max)
@@ -622,14 +647,32 @@ class InternalTransferViewModel @Inject constructor(
         _uiState.update { it.copy(confirm = InternalTransferConfirm(request), picker = null, confirmRefused = false) }
         feeJob?.cancel()
         feeJob = viewModelScope.launch {
-            val fee = service.estimateFee(request.from, request.to)
-            _uiState.update { current ->
-                val confirm = current.confirm
-                if (confirm?.request == request) {
-                    current.copy(confirm = confirm.copy(fee = fee, feeLoading = false))
-                } else {
-                    current
+            while (true) {
+                val fee = service.estimateFee(request.from, request.to)
+                val withdrawalCoreFee = confirmedWithdrawalCoreFee(request.from, request.to == SendBalance.CORE, fee) {
+                    service.withdrawalCoreFee()
                 }
+                var shown: InternalTransferConfirm? = null
+                _uiState.update { current ->
+                    val confirm = current.confirm
+                    // Matched without the Core fee it carries; a Confirm captured before it
+                    // arrived no longer matches the sheet and is refused ([submit]).
+                    if (confirm?.request?.copy(withdrawalCoreFee = null) == request) {
+                        val updated = confirm.copy(
+                            request = request.copy(withdrawalCoreFee = withdrawalCoreFee),
+                            fee = fee,
+                            feeLoading = false
+                        )
+                        shown = updated
+                        current.copy(confirm = updated)
+                    } else {
+                        current
+                    }
+                }
+                // A transfer to Core waits for its Core fee rule (an unknown protocol version)
+                // while the same sheet stays open.
+                if (shown?.canConfirm != false) break
+                delay(ExternalSendServiceImpl.BALANCE_POLL_MS)
             }
         }
     }
@@ -667,13 +710,15 @@ class InternalTransferViewModel @Inject constructor(
      * says why, so Confirm never does nothing silently.
      */
     fun confirmedRequest(): InternalTransferRequest? {
-        val request = _uiState.value.confirm?.request ?: return null
-        return request.takeIf { stillValid(it) }
+        val confirm = _uiState.value.confirm ?: return null
+        if (!confirm.canConfirm) return null
+        return confirm.request.takeIf { stillValid(it) }
     }
 
     /** Authenticated: run [request], unless it is no longer the request on the confirm sheet. */
     fun submit(request: InternalTransferRequest): Boolean {
-        if (_uiState.value.confirm?.request != request) return false
+        val confirm = _uiState.value.confirm
+        if (confirm?.request != request || !confirm.canConfirm) return false
         // The balance may have moved during authentication.
         if (!stillValid(request)) return false
         if (!executor.submit(request)) return false
@@ -726,6 +771,16 @@ class InternalTransferViewModel @Inject constructor(
      */
     fun onResultAcknowledged() {
         val status = _uiState.value.status as? ExternalSendStatus.Done ?: return
+        val result = status.result
+        if (result is ExternalSendResult.NotSent && result.reason == NotSentReason.MAX_FEE_CHANGED) {
+            // The Max could not be sent at the estimated fee and no lower amount can be priced:
+            // a Max on this page is cleared so the user enters a smaller amount (nothing is put in
+            // its place). A page that is not a Max (reopened on another pair) keeps its amount.
+            _uiState.update { if (it.isMax) it.copy(maxAmount = null, pinnedAmount = null, amountText = "0") else it }
+            saveAmount()
+            executor.acknowledge()
+            return
+        }
         if (status.result is ExternalSendResult.NotSent) {
             _uiState.update { it.copy(maxAmount = null, pinnedAmount = if (it.isMax) it.amount else it.pinnedAmount) }
         } else {

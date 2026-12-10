@@ -58,6 +58,8 @@ import androidx.compose.ui.unit.dp
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.NotSentReason
+import de.schildbach.wallet.service.platform.sdk.WithdrawalCoreFeeRate
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.ui.shielded.toDisplayString
 import de.schildbach.wallet.ui.shielded.toFiatAt
 import de.schildbach.wallet_test.R
@@ -133,6 +135,8 @@ internal fun SheetOverlay(onDismiss: () -> Unit, content: @Composable ColumnScop
  * @param notes the System messages under the rows, in order.
  * @param confirmEnabled false while what Confirm would send is not known yet (a Core → Core
  *   Max's fee): Confirm is shown disabled.
+ * @param amountApproximate [amount] may end up lower than shown (a withdrawal to Core confirmed
+ *   before protocol 14, which a later upgrade can make pay less): marked "~", in both currencies.
  */
 @Composable
 internal fun SendConfirmSheet(
@@ -148,7 +152,8 @@ internal fun SendConfirmSheet(
     notes: List<ConfirmNote>,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
-    confirmEnabled: Boolean = true
+    confirmEnabled: Boolean = true,
+    amountApproximate: Boolean = false
 ) {
     val unknown = stringResource(R.string.external_send_value_unknown)
     SheetOverlay(onDismiss = onDismiss) {
@@ -165,7 +170,7 @@ internal fun SendConfirmSheet(
                 .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState())
         ) {
-            ConfirmAmount(amount, rate, fiatCode, unknown)
+            ConfirmAmount(amount, rate, fiatCode, unknown, amountApproximate)
             Spacer(modifier = Modifier.height(20.dp))
             Menu {
                 ListItem1(label = stringResource(R.string.external_send_from), value = fromValue)
@@ -244,15 +249,18 @@ private fun approximate(value: String, estimate: Boolean): String =
 
 /**
  * The confirm sheet's amount block (Figma "amount" 380x97): the same bar as the amount page,
- * read-only. A null [amount] (not known yet) shows [unknown], as the fee and total rows do.
+ * read-only. A null [amount] (not known yet) shows [unknown], as the fee and total rows do; an
+ * [approximate] one is marked "~" in both currencies.
  */
 @Composable
-private fun ConfirmAmount(amount: Dash?, rate: Fiat?, fiatCode: String?, unknown: String) {
+private fun ConfirmAmount(amount: Dash?, rate: Fiat?, fiatCode: String?, unknown: String, approximate: Boolean) {
     val separator = remember { decimalSeparatorFor(Locale.getDefault()) }
     val fiat = amount?.toFiatAt(rate)
     EnterAmount(
-        primaryAmount = amount?.let { localizeAmountForDisplay(it.toDisplayString(), separator) } ?: unknown,
-        secondaryAmount = fiat?.let { localizeAmountForDisplay(it.toPlainString(), separator) } ?: "0",
+        primaryAmount = amount?.let { approximate(localizeAmountForDisplay(it.toDisplayString(), separator), approximate) }
+            ?: unknown,
+        secondaryAmount = fiat?.let { approximate(localizeAmountForDisplay(it.toPlainString(), separator), approximate) }
+            ?: "0",
         currencyCodes = remember(fiatCode) { currencyCodesFor(fiatCode) },
         selectedCurrencyIndex = 0,
         showMaxButton = false,
@@ -268,8 +276,23 @@ private fun ConfirmAmount(amount: Dash?, rate: Fiat?, fiatCode: String?, unknown
  * A confirm-sheet System message (Figma 7107:48594): its text and its leading icon, drawn at the
  * icon's own Figma size.
  */
-internal data class ConfirmNote(@StringRes val text: Int, @DrawableRes val icon: Int) {
+internal data class ConfirmNote(@StringRes val text: Int, @DrawableRes val icon: Int, val formatArg: String? = null) {
     companion object {
+        /**
+         * A withdrawal to Core confirmed before protocol 14: if the upgrade activates before Drive
+         * processes it (it can be queued, e.g. by the daily withdrawal limit), the recipient
+         * receives up to the asset unlock's Core fee less, sized at the SDK's Core fee rate
+         * ([withdrawalCoreFeeDuffs]). Null while that rate is unreadable (no figure is guessed;
+         * the withdrawal itself is refused then).
+         */
+        fun payoutMayDropAtUpgrade(): ConfirmNote? = WithdrawalCoreFeeRate.duffsPerByteOrNull()?.let {
+            ConfirmNote(
+                R.string.external_send_upgrade_may_lower_payout,
+                R.drawable.ic_system_message_info,
+                Dash(withdrawalCoreFeeDuffs()).toDisplayString()
+            )
+        }
+
         /** Something takes time (icon `info-rect-small`). */
         fun notInstant(@StringRes text: Int) = ConfirmNote(text, R.drawable.ic_system_message_info)
 
@@ -290,7 +313,7 @@ private fun ConfirmNotes(notes: List<ConfirmNote>) {
     ) {
         notes.forEach { note ->
             SystemMessage(
-                description = stringResource(note.text),
+                description = note.formatArg?.let { stringResource(note.text, it) } ?: stringResource(note.text),
                 // At the icon's own Figma size, centred in the 30dp leading slot: `iconRes`
                 // would draw every icon at 18dp.
                 icon = { Image(painter = painterResource(note.icon), contentDescription = null) }
@@ -505,6 +528,7 @@ internal fun notSentMessageFor(reason: NotSentReason): Int = when (reason) {
     NotSentReason.PAYMENT_STILL_CONFIRMING -> R.string.external_send_not_sent_still_confirming
     NotSentReason.IN_PROGRESS -> R.string.external_send_not_sent_in_progress
     NotSentReason.BALANCE_CHANGED -> R.string.external_send_not_sent_balance_changed
+    NotSentReason.MAX_FEE_CHANGED -> R.string.external_send_not_sent_max_fee_changed
     NotSentReason.EARLIER_TOP_UP_COMPLETED -> R.string.external_send_not_sent_earlier_top_up_completed
     // The screen of that destination / pair turns it into BelowMinimum ([isTopUpMinimumRefusal]);
     // any other screen that collects it shows it as an ordinary Not sent.

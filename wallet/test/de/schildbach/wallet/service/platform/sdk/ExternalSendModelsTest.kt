@@ -201,6 +201,17 @@ class ExternalSendModelsTest {
         assertEquals(DestinationParse.Valid(SendDestination.Core(coreTestP2pkh), Dash(25_000_000L)), parsed)
     }
 
+    /** `Coin.parseCoin` refuses the magnitude before `movePointRight` could expand it (out of memory). */
+    @Test(timeout = 5_000)
+    fun dashUri_withHugeExponentAmount_isInvalid_notACrash() {
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreTestP2pkh?amount=1e999999999", test))
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreTestP2pkh?amount=1e-999999999", test))
+        assertEquals(
+            DestinationParse.Invalid,
+            detectSendDestination("dash:$coreTestP2pkh?amount=1${"0".repeat(200)}", test)
+        )
+    }
+
     @Test
     fun dashUri_withoutAmount_isCore() {
         assertEquals(
@@ -586,11 +597,11 @@ class ExternalSendModelsTest {
         }
         // The withdrawal minimum is exactly what coreWithdrawalCreditsOrNull accepts: the gross
         // minimum (28 360 duffs) less the Core fee.
-        assertEquals(28_360L, ceilCreditsToDuffs(platformMinWithdrawalCredits()))
+        assertEquals(28_360L, ceilCreditsToDuffs(platformMinWithdrawalCredits(withdrawalCoreFeeCredits(14))))
         for (source in listOf(SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY)) {
             val typed = requireNotNull(minimumSendAmount(source, SendBalance.CORE))
-            assertTrue(coreWithdrawalCreditsOrNull(typed.duffs * CREDITS_PER_DUFF) != null)
-            assertNull(coreWithdrawalCreditsOrNull((typed.duffs - 1) * CREDITS_PER_DUFF))
+            assertTrue(coreWithdrawalCreditsOrNull(typed.duffs * CREDITS_PER_DUFF, withdrawalCoreFeeCredits(14)) != null)
+            assertNull(coreWithdrawalCreditsOrNull((typed.duffs - 1) * CREDITS_PER_DUFF, withdrawalCoreFeeCredits(14)))
         }
     }
 

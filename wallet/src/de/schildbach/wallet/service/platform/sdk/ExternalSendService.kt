@@ -20,8 +20,16 @@ package de.schildbach.wallet.service.platform.sdk
 import kotlinx.coroutines.flow.Flow
 import org.dash.wallet.common.money.Dash
 
-/** A fee for one exact send. [exact] false = an estimate or an upper bound, shown as "~". */
-data class FeeEstimate(val fee: Dash, val exact: Boolean)
+/**
+ * A fee for one exact send. [exact] false = an estimate or an upper bound, shown as "~".
+ *
+ * @property withdrawalCoreFee for a withdrawal to Core (Shielded, Platform or Identity → Core),
+ *   the part of [fee] that is the asset unlock's Core fee DPP takes out of the withdrawn amount
+ *   under the protocol version this estimate read (`withdrawalCoreFeeCredits`: zero before v14),
+ *   withdrawn on top of the amount. The confirm step records it and the send checks it is still
+ *   the live one. Null for every other pair.
+ */
+data class FeeEstimate(val fee: Dash, val exact: Boolean, val withdrawalCoreFee: Dash? = null)
 
 /** [ExternalSendService.resolveIdentity] for the confirm step. Never carries the id. */
 sealed class IdentityResolution {
@@ -79,6 +87,14 @@ enum class NotSentReason {
 
     /** Shielded → Shielded to the wallet's own Shielded address: not a payment, refused. */
     OWN_SHIELDED_ADDRESS,
+
+    /**
+     * A Shielded-source Max: the notes it spends cost more than the single-note fee the confirm
+     * sheet showed, so the confirmed amount cannot be sent; nothing was broadcast. No lower
+     * amount is offered: the wallet cannot price the notes a smaller send would select (nor know
+     * that it fits the transition's action limit), so the user enters a smaller amount.
+     */
+    MAX_FEE_CHANGED,
 
     /** Anything else refused before submission (including the wallet changing under the send). */
     GENERIC
@@ -171,7 +187,8 @@ interface ExternalSendService {
      * The Max amount, or null when unknown: for Core → Core the whole spendable balance,
      * GROSS of the fee (the recipient receives it minus the [estimateFee] reserve); for every
      * other pair the amount the recipient receives (balance minus the fee paid on top; for
-     * Shielded → Core that fee includes the asset unlock's Core fee).
+     * Shielded → Core that fee includes the asset unlock's Core fee DPP carves out under the live
+     * protocol version, [FeeEstimate.withdrawalCoreFee], and the gross is capped at 500 DASH).
      * [destinationKind] is [balanceKindOf] of the destination. For the pairs where
      * [maxBoundsAmount] holds it is also the largest amount the send accepts.
      */
@@ -183,9 +200,10 @@ interface ExternalSendService {
      * confirmed, including [expectedWalletIdHex] ([currentWalletIdOrNull] at confirmation).
      * The implementation refuses unless that wallet is the bound one, and re-checks it
      * right before each native call (a change or null → NotSent, nothing submitted),
-     * enforces [externalSendSupport] itself, and runs one attempt (plus, for a
-     * shielded-funded or Core→Shielded [isMax] send, one fee-adjusted retry after a
-     * provably pre-broadcast shortfall). A Core → Core [isMax] send confirms the gross
+     * enforces [externalSendSupport] itself, and runs exactly one attempt. A Shielded-source
+     * [isMax] send whose notes cost more than the confirmed fee is never retried with less: the
+     * provably pre-broadcast shortfall returns [NotSentReason.MAX_FEE_CHANGED], and no lower
+     * amount is offered. A Core → Core [isMax] send confirms the gross
      * max-sendable [amount] and pays the recipient exactly `amount − coreMaxFee`, the fee the
      * confirm sheet took out of it ([estimateFee]), as an ordinary payment (never a drain, so
      * never more); it runs only while the max-sendable balance still equals [amount]
@@ -203,10 +221,15 @@ interface ExternalSendService {
      * whose resume got Platform's unauthenticated already-consumed answer is kept as
      * completion unconfirmed and no longer blocks it.
      *
-     * Platform / Identity / Shielded → Core: DPP takes the Core fee of the asset unlock out of
-     * the withdrawn amount, so [amount] plus that fee is withdrawn and the recipient receives
-     * exactly [amount], an [isMax] send included (a Shielded → Core Max retry may shrink the
-     * withdrawal by the pool-fee deficit, never below DPP's minimum withdrawal). Platform → Core is a partial withdrawal from
+     * Platform / Identity / Shielded → Core: from protocol 14 DPP takes the Core fee of the
+     * asset unlock out of the withdrawn amount, so [amount] plus that fee
+     * (`withdrawalCoreFeeCredits` of the live version, zero before 14) is withdrawn and the
+     * recipient receives exactly [amount], an [isMax] send included. [confirmedWithdrawalCoreFee] is the
+     * Core fee the user confirmed under ([withdrawalCoreFee] / [FeeEstimate.withdrawalCoreFee]):
+     * a send to Core from Platform, Identity or Shielded is refused before anything is selected
+     * or signed when it is null, when the live protocol version is unknown, or when the live
+     * fee differs from it (the protocol changed since confirmation); the gross withdrawal is
+     * built from that checked fee. Every other send ignores it. Platform → Core is a partial withdrawal from
      * the wallet's Platform addresses (the inputs are selected here, never above an address's
      * balance), the Platform fee out of what the fee-paying address keeps. Outside the
      * withdrawal bounds a Platform / Identity → Core send is refused before anything is signed.
@@ -219,8 +242,18 @@ interface ExternalSendService {
         amount: Dash,
         isMax: Boolean,
         expectedWalletIdHex: String?,
-        coreMaxFee: Dash? = null
+        coreMaxFee: Dash? = null,
+        confirmedWithdrawalCoreFee: Dash? = null
     ): ExternalSendResult
+
+    /**
+     * The asset unlock's Core fee DPP takes out of a withdrawal to Core under the live protocol
+     * version (zero before v14, `withdrawalCoreFeeCredits`), or null when the version is unknown.
+     * The confirm step of a Platform / Identity → Core send records it as
+     * [send]'s `confirmedWithdrawalCoreFee` (a Shielded → Core send records
+     * [FeeEstimate.withdrawalCoreFee], the figure its sheet shows). Never throws.
+     */
+    suspend fun withdrawalCoreFee(): Dash?
 
     /**
      * Finish an interrupted Core → Platform send: when a [PendingPlatformFunding] of the bound

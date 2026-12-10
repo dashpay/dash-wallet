@@ -164,9 +164,11 @@ private fun ConfirmSheet(uiState: InternalTransferUIState, confirm: InternalTran
         feeLoading = confirm.feeLoading,
         total = confirm.total,
         feeIncluded = false,
-        notes = internalConfirmNotes(request.from, request.to),
+        notes = internalConfirmNotes(request.from, request.to, confirm.payoutMayDropAtUpgrade),
         onDismiss = actions.onDismissConfirm,
-        onConfirm = actions.onConfirm
+        onConfirm = actions.onConfirm,
+        confirmEnabled = confirm.canConfirm,
+        amountApproximate = confirm.payoutMayDropAtUpgrade
     )
 }
 
@@ -174,7 +176,11 @@ private fun ConfirmSheet(uiState: InternalTransferUIState, confirm: InternalTran
  * The confirm notes (AC11/AC13, reusing the External Send's): out of Shielded the transfer is not
  * instant and its amount becomes public; Identity → Core is a withdrawal that takes some time.
  */
-internal fun internalConfirmNotes(from: SendBalance, to: SendBalance): List<ConfirmNote> = buildList {
+internal fun internalConfirmNotes(
+    from: SendBalance,
+    to: SendBalance,
+    payoutMayDropAtUpgrade: Boolean = false
+): List<ConfirmNote> = buildList {
     if (from == SendBalance.SHIELDED && to != SendBalance.SHIELDED) {
         add(ConfirmNote.notInstant(R.string.external_send_shielded_not_instant))
         add(
@@ -190,6 +196,8 @@ internal fun internalConfirmNotes(from: SendBalance, to: SendBalance): List<Conf
     if (from == SendBalance.IDENTITY && to == SendBalance.CORE) {
         add(ConfirmNote.notInstant(R.string.internal_transfer_withdrawal_not_instant))
     }
+    // A withdrawal to Core confirmed before protocol 14 ([InternalTransferConfirm.payoutMayDropAtUpgrade]).
+    if (payoutMayDropAtUpgrade) ConfirmNote.payoutMayDropAtUpgrade()?.let(::add)
 }
 
 @Composable
