@@ -48,6 +48,9 @@ class QuickSendActivity : ShortcutComponentActivity() {
         if (finishIfNotInitialized()) {
             return
         }
+        // The quick scan opens no lock screen or main screen, the two that start the service
+        // (and with it the L1 engine) on a cold start; the older Send screen here started it too.
+        walletApplication.startBlockchainService(false)
         setContentView(R.layout.activity_quick_send)
         val navHost = supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as NavHostFragment
         // Set on every creation: a recreated controller restores its back stack from the saved
