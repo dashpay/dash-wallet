@@ -169,19 +169,7 @@ private fun AddressPage(uiState: ExternalSendUIState, actions: ExternalSendActio
                     .background(colors.backgroundSecondary, RoundedCornerShape(20.dp))
                     .padding(20.dp)
             ) {
-                val errorRes = when {
-                    uiState.addressParse == de.schildbach.wallet.service.platform.sdk.DestinationParse.WrongNetwork ->
-                        R.string.external_send_wrong_network
-                    // Basic mode does not send to identities, so its message names addresses only.
-                    uiState.addressParse == de.schildbach.wallet.service.platform.sdk.DestinationParse.Invalid ->
-                        if (uiState.advancedMode == true) {
-                            R.string.external_send_invalid_address
-                        } else {
-                            R.string.external_send_invalid_address_basic
-                        }
-                    uiState.destinationNeedsAdvancedMode -> R.string.external_send_needs_advanced_mode
-                    else -> null
-                }
+                val errorRes = addressErrorMessage(uiState)
                 AddressField(
                     value = uiState.addressInput,
                     onValueChange = actions.onAddressChanged,
@@ -698,3 +686,24 @@ private fun previewActions() = ExternalSendActions(
     onDismissSourceSheet = {}, onSourceSelected = {}, onRetryIdentity = {}, onAmountContinue = {},
     onDismissConfirm = {}, onConfirm = {}, onLeave = {}, onResultClosed = {}
 )
+
+/**
+ * The message under the address field, or null: the wrong network, an input that is no
+ * destination, or a destination only Advanced mode sends to. A payment request the older Send
+ * screen owns ([ExternalSendUIState.addressIsPaymentRequest]: an invoice, a labelled link) is
+ * no error: Continue opens it there. Basic mode does not send to identities, so its invalid
+ * message names addresses only.
+ */
+internal fun addressErrorMessage(uiState: ExternalSendUIState): Int? = when {
+    uiState.addressParse == de.schildbach.wallet.service.platform.sdk.DestinationParse.WrongNetwork ->
+        R.string.external_send_wrong_network
+    uiState.addressParse == de.schildbach.wallet.service.platform.sdk.DestinationParse.Invalid &&
+        !uiState.addressIsPaymentRequest ->
+        if (uiState.advancedMode == true) {
+            R.string.external_send_invalid_address
+        } else {
+            R.string.external_send_invalid_address_basic
+        }
+    uiState.destinationNeedsAdvancedMode -> R.string.external_send_needs_advanced_mode
+    else -> null
+}

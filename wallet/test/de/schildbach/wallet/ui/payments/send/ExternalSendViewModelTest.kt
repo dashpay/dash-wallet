@@ -368,6 +368,8 @@ class ExternalSendViewModelTest {
                 with(viewModel.uiState.value) {
                     assertTrue(link, addressIsPaymentRequest)
                     assertFalse(link, addressError)
+                    // No message under the field: the screen must not call it invalid.
+                    assertNull(link, addressErrorMessage(this))
                     assertTrue(link, canContinueAddress)
                 }
                 // Returned for the screen to open; this flow stays on the address page.
@@ -381,6 +383,10 @@ class ExternalSendViewModelTest {
             viewModel.onBack()
             viewModel.onAddressChanged("garbage")
             assertTrue(viewModel.uiState.value.addressError)
+            assertEquals(
+                if (advanced) R.string.external_send_invalid_address else R.string.external_send_invalid_address_basic,
+                addressErrorMessage(viewModel.uiState.value)
+            )
             assertNull(viewModel.onAddressContinue())
         }
     }
