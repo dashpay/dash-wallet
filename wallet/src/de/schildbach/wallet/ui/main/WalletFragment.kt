@@ -338,9 +338,9 @@ class WalletFragment : Fragment(R.layout.home_content) {
             // The setting as stored, not advancedMode.value: after Android recreated this
             // activity behind the camera, the new view model may not have read it yet.
             val advancedMode = viewModel.readAdvancedMode()
-            val paysContact = contactPayeeLookup.paysContact(input)
+            val takesContactFlow = contactPayeeLookup.takesContactFlow(input)
             if (view == null) return@launch
-            if (paysContact) {
+            if (takesContactFlow) {
                 handleString(input, R.string.button_scan, R.string.input_parser_cannot_classify)
             } else {
                 routeScanResult(input, advancedMode)

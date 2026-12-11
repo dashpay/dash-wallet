@@ -66,9 +66,13 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
             }
         }
 
-        if (inputStr.startsWith(Constants.DASH_SCHEME.uppercase(Locale.getDefault()) + ":-")) {
+        val serializedRequestPrefix = Constants.DASH_SCHEME.uppercase(Locale.ROOT) + ":-"
+        if (inputStr.startsWith(serializedRequestPrefix)) {
             val serializedPaymentRequest = try {
-                Base43.decode(inputStr.substring(9))
+                // The payload starts right after the prefix ("DASH:-" is 6 characters; the
+                // inherited offset of 9 was Bitcoin's "BITCOIN:-" and dropped 3 characters,
+                // and threw on a shorter input).
+                Base43.decode(inputStr.substring(serializedRequestPrefix.length))
             } catch (ex: IllegalArgumentException) {
                 log.info("error while decoding request", ex)
                 throw PaymentIntentParserException(

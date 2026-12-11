@@ -28,7 +28,8 @@ import java.io.IOException
 
 /**
  * A Core `dash:` link naming a user who has sent this wallet a contact request goes to the
- * contact payment flow; every other link, and a failed lookup, is an external send.
+ * contact payment flow, and so does one whose lookup fails (fail-closed: the older screen
+ * resolves the username itself). Only a confirmed non-contact is an external send.
  */
 class ContactPayeeLookupTest {
     private val network = AddressNetwork.DASH_TESTNET
@@ -42,9 +43,9 @@ class ContactPayeeLookupTest {
     @Test
     fun `a Core link naming a contact who wrote to us takes the contact flow`() = runBlocking {
         val contacts = lookup { it == "alice" }
-        assertTrue(contacts.paysContact("dash:$coreAddress?user=alice"))
-        assertTrue(contacts.paysContact("dash:$coreAddress?amount=0.5&user=alice"))
-        assertFalse(contacts.paysContact("dash:$coreAddress?user=bob"))
+        assertTrue(contacts.takesContactFlow("dash:$coreAddress?user=alice"))
+        assertTrue(contacts.takesContactFlow("dash:$coreAddress?amount=0.5&user=alice"))
+        assertFalse(contacts.takesContactFlow("dash:$coreAddress?user=bob"))
         assertEquals(listOf("alice", "alice", "bob"), asked)
     }
 
@@ -55,14 +56,16 @@ class ContactPayeeLookupTest {
             de.schildbach.wallet.service.platform.sdk.Bech32m.encode("tdash", byteArrayOf(0x10) + ByteArray(43))
         )
         for (input in listOf(coreAddress, "dash:$coreAddress", "dash:$shielded?user=alice", "garbage")) {
-            assertFalse(input, contacts.paysContact(input))
+            assertFalse(input, contacts.takesContactFlow(input))
         }
         assertTrue(asked.isEmpty())
     }
 
     @Test
-    fun `a failed lookup is an external send, never a blocked payment`() = runBlocking {
+    fun `a failed lookup leaves the link to the contact flow, never paying its address`() = runBlocking {
         val contacts = lookup { throw IOException("database") }
-        assertFalse(contacts.paysContact("dash:$coreAddress?user=alice"))
+        assertTrue(contacts.takesContactFlow("dash:$coreAddress?user=alice"))
+        // Without a username there is nothing to look up, so nothing can fail.
+        assertFalse(contacts.takesContactFlow("dash:$coreAddress"))
     }
 }

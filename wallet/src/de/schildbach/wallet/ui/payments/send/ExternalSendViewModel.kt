@@ -38,6 +38,7 @@ import de.schildbach.wallet.service.platform.sdk.balanceAllowedInMode
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
 import de.schildbach.wallet.service.platform.sdk.defaultSendSource
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
+import de.schildbach.wallet.service.platform.sdk.coreUriUsername
 import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import de.schildbach.wallet.service.platform.sdk.externalSendSupport
@@ -47,6 +48,7 @@ import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -231,9 +233,21 @@ data class ExternalSendUIState(
     val addressParse: DestinationParse = DestinationParse.Empty,
     /**
      * [addressInput] is a payment request the older Send screen owns ([isLegacyPaymentRequest]:
-     * an invoice link, a contact's or labelled `dash:` URI): Continue opens it there.
+     * an invoice link, a contact's or Bluetooth `dash:` URI): Continue opens it there.
      */
     val addressIsPaymentRequest: Boolean = false,
+    /**
+     * [addressInput] is a DashConnect link (where DashConnect is enabled): Continue opens
+     * Connections, which validates and approves it, as the older Send address screen did.
+     */
+    val addressIsConnectLink: Boolean = false,
+    /**
+     * A prefilled link naming a DashPay user ([coreUriUsername]) waiting on the screen's contact
+     * check (`ContactPayeeLookup`) before it may enter the amount step: whoever opened this
+     * screen with it, it is paid here only once that check says it names no contact who wrote to
+     * us ([ExternalSendViewModel.onContactCheck]). Not saved: a restore re-runs the check.
+     */
+    val contactCheckPending: String? = null,
     val clipboardShown: Boolean = false,
     val clipboardEntries: List<String> = emptyList(),
     val destination: SendDestination? = null,
@@ -299,13 +313,13 @@ data class ExternalSendUIState(
     /** A non-blank input that is not a destination this mode sends to. */
     val addressError: Boolean
         get() = addressParse is DestinationParse.WrongNetwork ||
-            (addressParse is DestinationParse.Invalid && !addressIsPaymentRequest) ||
+            (addressParse is DestinationParse.Invalid && !addressIsPaymentRequest && !addressIsConnectLink) ||
             destinationNeedsAdvancedMode
 
     val canContinueAddress: Boolean
         get() = advancedMode != null &&
             (
-                addressIsPaymentRequest ||
+                addressIsPaymentRequest || addressIsConnectLink ||
                     (addressParse as? DestinationParse.Valid)?.destination?.let { allowsBalance(balanceKindOf(it)) } == true
                 ) &&
             !finished
@@ -419,7 +433,9 @@ class ExternalSendViewModel internal constructor(
     exchangeRates: ExchangeRatesProvider,
     private val savedState: SavedStateHandle,
     private val network: AddressNetwork,
-    private val maxRetryDelayMs: Long = ExternalSendServiceImpl.BALANCE_POLL_MS
+    private val maxRetryDelayMs: Long = ExternalSendServiceImpl.BALANCE_POLL_MS,
+    /** A DashConnect link, where the build supports DashConnect ([ExternalSendUIState.addressIsConnectLink]). */
+    private val isConnectLink: (String) -> Boolean = { false }
 ) : ViewModel() {
 
     @Inject
@@ -435,7 +451,8 @@ class ExternalSendViewModel internal constructor(
         walletUIConfig,
         exchangeRates,
         savedState,
-        AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id)
+        AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
+        isConnectLink = { Constants.SUPPORTS_CONNECT && DashConnectUri.isConnectUri(it) }
     )
 
     companion object {
@@ -615,7 +632,12 @@ class ExternalSendViewModel internal constructor(
                 val parse = _uiState.value.addressParse
                 // A destination this mode does not send to stays on the address page, which says why.
                 if (parse is DestinationParse.Valid && _uiState.value.canContinueAddress) {
-                    enterAmountStep(parse.destination, parse.amount)
+                    if (coreUriUsername(prefill, network) != null) {
+                        // Paid here only after the contact check, wherever the prefill came from.
+                        _uiState.update { it.copy(contactCheckPending = prefill) }
+                    } else {
+                        enterAmountStep(parse.destination, parse.amount)
+                    }
                 }
             }
             return
@@ -679,6 +701,28 @@ class ExternalSendViewModel internal constructor(
         setAddress(input)
     }
 
+    /**
+     * The screen's contact check of [input] ([ExternalSendUIState.contactCheckPending]) answered.
+     * Applied only while that same prefill is still in the field on the address page: a result
+     * for input the user has since replaced is dropped. [takesContactFlow] false (a confirmed
+     * non-contact) continues to the amount step as an unchecked prefill would; true leaves the
+     * page as it is, and the screen opens the contact flow.
+     */
+    fun onContactCheck(input: String, takesContactFlow: Boolean) {
+        val state = _uiState.value
+        if (state.contactCheckPending != input || state.addressInput != input ||
+            state.step != ExternalSendStep.ADDRESS
+        ) {
+            return
+        }
+        _uiState.update { it.copy(contactCheckPending = null) }
+        if (takesContactFlow) return
+        val parse = state.addressParse
+        if (parse is DestinationParse.Valid && _uiState.value.canContinueAddress) {
+            enterAmountStep(parse.destination, parse.amount)
+        }
+    }
+
     private fun setAddress(input: String) {
         val parse = detectSendDestination(input, network)
         _uiState.update {
@@ -686,6 +730,8 @@ class ExternalSendViewModel internal constructor(
                 addressInput = input,
                 addressParse = parse,
                 addressIsPaymentRequest = parse is DestinationParse.Invalid && isLegacyPaymentRequest(input, network),
+                addressIsConnectLink = parse is DestinationParse.Invalid && isConnectLink(input.trim()),
+                contactCheckPending = it.contactCheckPending?.takeIf { pending -> pending == input },
                 clipboardShown = it.clipboardShown && input.isEmpty()
             )
         }
@@ -829,9 +875,14 @@ class ExternalSendViewModel internal constructor(
                 maxAmount = max,
                 maxPending = false,
                 pinnedAmount = null,
-                amountText = displayTextFor(max, it.dashMode, it.rate)
+                amountText = displayTextFor(max, it.dashMode, it.rate),
+                // Max is all of this source: tapping it keeps the source, as picking it would.
+                // A late balance read never moves the payment to another source, and a restore
+                // brings back this source with its exact Max ([restoreOrSeed]).
+                sourceChosenByUser = true
             )
         }
+        savedState[KEY_SOURCE_CHOSEN] = true
         saveAmount()
     }
 
@@ -901,10 +952,15 @@ class ExternalSendViewModel internal constructor(
             state.hasIdentity == null &&
             state.allowsBalance(SendBalance.IDENTITY)
         if (state.sourceChosenByUser && (state.source in state.sources || identityUnknown)) return false
+        // Never under an open confirm sheet: it shows (and Confirm sends) the request built from
+        // the current source. A pick that is no longer listed closes the sheet elsewhere.
+        if (state.confirm != null && state.source in state.sources) return false
         val pick = defaultSendSource(
             state.sources,
             balanceKindOf(destination),
-            ownKindFunded = state.destinationKindBalance?.isPositive == true
+            // The own kind only when it can cover what is asked: a smaller own-kind balance
+            // must not replace a source that pays the request.
+            ownKindFunded = state.destinationKindBalance?.let { it.isPositive && it >= state.amount } == true
         ) {
             state.supportOf(it) == SendSupport.SUPPORTED
         }

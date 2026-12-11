@@ -28,6 +28,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -35,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.os.bundleOf
@@ -95,7 +97,7 @@ class AdvancedSendFragment : Fragment() {
             viewLifecycleOwner.lifecycleScope.launch {
                 // A Core link naming a contact who wrote to us: the contact payment flow
                 // ([ContactPayeeLookup]), which pays their DIP-15 contact address.
-                if (contactPayeeLookup.paysContact(input)) {
+                if (contactPayeeLookup.takesContactFlow(input)) {
                     payInvoice(input)
                     return@launch
                 }
@@ -238,10 +240,14 @@ fun AdvancedSendPage(
     onSendToAddress: () -> Unit,
     onScan: () -> Unit
 ) {
+    // The screen's bottom navigation is drawn over the page (as on Receive), so the scroll ends
+    // a bar's height lower: on a short window the last action scrolls clear of it.
+    val navBarClearance = dimensionResource(R.dimen.bottom_nav_bar_height)
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
+            .padding(bottom = navBarClearance)
     ) {
         Menu {
             if (showSendToUsername) {

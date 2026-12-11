@@ -95,8 +95,9 @@ fun pickerBalances(hasIdentity: Boolean?, advancedMode: Boolean): List<SendBalan
 /**
  * The source the External Send picks until the user picks one: the balance of the
  * destination's own kind ([destinationKind]: Core pays Core, Shielded pays Shielded, Platform
- * pays Platform, Identity pays an identity) when [ownKindFunded] (that balance is known and
- * above zero), [sources] lists it and [isSupported] says the pair is supported; otherwise the
+ * pays Platform, Identity pays an identity) when [ownKindFunded] (that balance is known, above
+ * zero and covers the amount asked), [sources] lists it and [isSupported] says the pair is
+ * supported; otherwise the
  * first supported source in [sources] order; otherwise the first source.
  */
 fun defaultSendSource(
@@ -380,6 +381,8 @@ fun isLegacyPaymentRequest(input: String, network: AddressNetwork): Boolean = tr
     when {
         trimmed.startsWith("$ANYPAY_SCHEME:", ignoreCase = true) -> true
         trimmed.startsWith("${AddressNetwork.DASH_SCHEME.uppercase()}:-") -> true
+        trimmed.startsWith("${AddressNetwork.DASH_SCHEME}:", ignoreCase = true) &&
+            !uriAddressFitsCore(trimmed) -> false
         trimmed.startsWith("${AddressNetwork.DASH_SCHEME}:", ignoreCase = true) -> {
             val uri = PaymentURI(null, trimmed)
             uri.paymentRequestUrl != null ||
@@ -415,6 +418,8 @@ fun coreUriUsername(input: String, network: AddressNetwork): String? = try {
     val trimmed = input.trim()
     if (!trimmed.startsWith("${AddressNetwork.DASH_SCHEME}:", ignoreCase = true)) {
         null
+    } else if (!uriAddressFitsCore(trimmed)) {
+        null
     } else {
         val uri = PaymentURI(null, trimmed)
         val address = uri.address
@@ -431,9 +436,22 @@ fun coreUriUsername(input: String, network: AddressNetwork): String? = try {
 /** `org.dash.wallet.common.util.Bluetooth.MAC_URI_PARAM`, which this pure model cannot reach (Android). */
 private const val BLUETOOTH_MAC_URI_PARAM = "bt"
 
+/**
+ * Whether the address part of a `dash:` URI (in either form [PaymentURI] reads: `dash:<address>?…`
+ * or `dash://<address>?…`) is empty or no longer than a Core address. [PaymentURI] Base58-decodes
+ * that part before anything bounds it, and decoding is quadratic in its length, so an oversized
+ * pasted or prefilled link is refused here, before the parser runs. An addressless invoice
+ * (`dash:?r=…`) and its query, however long, are unaffected.
+ */
+private fun uriAddressFitsCore(uri: String): Boolean {
+    val body = uri.substring(AddressNetwork.DASH_SCHEME.length + 1).removePrefix("//")
+    return body.substringBefore('?').length <= MAX_CORE_ADDRESS_BASE58_LENGTH
+}
+
 private fun detectCoreDashUri(input: String, network: AddressNetwork): DestinationParse {
     // Parsed without a network expectation, so a wrong-network address is reported
     // as such instead of as a generic parse failure.
+    if (!uriAddressFitsCore(input)) return DestinationParse.Invalid
     val uri = try {
         PaymentURI(null, input)
     } catch (e: PaymentURI.ParseException) {

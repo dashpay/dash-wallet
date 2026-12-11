@@ -85,8 +85,11 @@ class AdvancedSendViewModel @Inject constructor(
     companion object {
         /**
          * Route a scanned [input], in order: a DashConnect code ([isDashConnect], only when
-         * [supportsConnect]); in Basic mode ([advancedMode] false) an identity ID → the contact
-         * payment flow ([AdvancedScanAction.PayToUser]); a plain destination of this network,
+         * [supportsConnect]); in Basic mode ([advancedMode] false) a bare identity ID → the contact
+         * payment flow ([AdvancedScanAction.PayToUser]). An identity `dash:` link (Identity →
+         * Specify amount) is not one: it asks to fund that identity with an amount, which the
+         * contact flow would pay to a Core address without the amount, so it takes the external
+         * flow, where Basic mode says it needs Advanced mode. A plain destination of this network,
          * including a `dash:` URI without `r=` ([detectSendDestination] Valid) → the external
          * flow; a wrong-network
          * one → that error; anything else the Basic Send tab's [DashPaymentIntentParser] owns
@@ -104,7 +107,8 @@ class AdvancedSendViewModel @Inject constructor(
             val parse = detectSendDestination(input, network)
             val destination = (parse as? DestinationParse.Valid)?.destination
             return when {
-                !advancedMode && destination is SendDestination.Identity ->
+                !advancedMode && destination is SendDestination.Identity &&
+                    !input.trim().startsWith("${Constants.DASH_SCHEME}:", ignoreCase = true) ->
                     AdvancedScanAction.PayToUser(destination.identityIdBase58)
                 parse is DestinationParse.Valid -> AdvancedScanAction.ExternalSend(input)
                 // Never carries `r=` (an invoice link is Invalid there), so no invoice is lost.

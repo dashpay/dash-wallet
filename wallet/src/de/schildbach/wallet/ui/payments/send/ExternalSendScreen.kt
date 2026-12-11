@@ -41,7 +41,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -299,11 +303,41 @@ private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendAction
     }
 }
 
+/** What the Send screen's header shows for a masked balance (PaymentHeaderView). */
+private const val HIDDEN_BALANCE = "**********"
+
+/** The show / hide balance button, with PaymentHeaderView's icons and descriptions. */
+@Composable
+private fun BalanceRevealToggle(revealed: Boolean, onToggle: () -> Unit) {
+    val description = stringResource(
+        if (revealed) org.dash.wallet.common.R.string.hide_balance else org.dash.wallet.common.R.string.show_balance
+    )
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .clickable(role = Role.Button, onClick = onToggle)
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            painter = painterResource(
+                if (revealed) org.dash.wallet.common.R.drawable.ic_show else org.dash.wallet.common.R.drawable.ic_hide
+            ),
+            contentDescription = null,
+            tint = LocalDashColors.current.textTertiary,
+            modifier = Modifier.size(20.dp)
+        )
+    }
+}
+
 /** Figma 7059:48453: the From card over the To card, a small down-arrow badge between them. */
 @Composable
 private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActions) {
     val colors = LocalDashColors.current
     val destination = uiState.destination ?: return
+    // Masked when External Send opens; a reveal is kept while the screen is (re)created.
+    var balanceRevealed by rememberSaveable { mutableStateOf(false) }
     Box(modifier = Modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             SendCard {
@@ -322,18 +356,29 @@ private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActio
                         .semantics { contentDescription = changeDescription },
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            // Masked until the user reveals it, as the Send screen's header
+                            // does: a payment opened in public (a scan) does not show the
+                            // balance or its fiat value to a bystander.
+                            BalanceRevealToggle(
+                                revealed = balanceRevealed,
+                                onToggle = { balanceRevealed = !balanceRevealed }
+                            )
+                            Spacer(modifier = Modifier.size(8.dp))
                             Column(horizontalAlignment = Alignment.End) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Text(
-                                        text = balance?.toDisplayString()
-                                            ?: stringResource(R.string.external_send_value_unknown),
+                                        text = when {
+                                            !balanceRevealed -> HIDDEN_BALANCE
+                                            else -> balance?.toDisplayString()
+                                                ?: stringResource(R.string.external_send_value_unknown)
+                                        },
                                         style = MyTheme.Typography.SubheadMedium,
                                         color = colors.textPrimary
                                     )
-                                    if (balance != null) {
+                                    if (balanceRevealed && balance != null) {
                                         Icon(
                                             painter = painterResource(org.dash.wallet.common.R.drawable.ic_dash_d_black),
                                             contentDescription = null,
@@ -342,12 +387,14 @@ private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActio
                                         )
                                     }
                                 }
-                                balance?.toFiatAt(uiState.rate)?.let { fiat ->
-                                    Text(
-                                        text = fiat.toDisplay(),
-                                        style = MyTheme.Typography.BodySmall,
-                                        color = colors.textSecondary
-                                    )
+                                if (balanceRevealed) {
+                                    balance?.toFiatAt(uiState.rate)?.let { fiat ->
+                                        Text(
+                                            text = fiat.toDisplay(),
+                                            style = MyTheme.Typography.BodySmall,
+                                            color = colors.textSecondary
+                                        )
+                                    }
                                 }
                             }
                             Spacer(modifier = Modifier.size(10.dp))
@@ -690,15 +737,15 @@ private fun previewActions() = ExternalSendActions(
 /**
  * The message under the address field, or null: the wrong network, an input that is no
  * destination, or a destination only Advanced mode sends to. A payment request the older Send
- * screen owns ([ExternalSendUIState.addressIsPaymentRequest]: an invoice, a labelled link) is
- * no error: Continue opens it there. Basic mode does not send to identities, so its invalid
+ * screen owns ([ExternalSendUIState.addressIsPaymentRequest]: an invoice, a Bluetooth link) or a
+ * DashConnect link ([ExternalSendUIState.addressIsConnectLink]) is no error: Continue opens it. Basic mode does not send to identities, so its invalid
  * message names addresses only.
  */
 internal fun addressErrorMessage(uiState: ExternalSendUIState): Int? = when {
     uiState.addressParse == de.schildbach.wallet.service.platform.sdk.DestinationParse.WrongNetwork ->
         R.string.external_send_wrong_network
     uiState.addressParse == de.schildbach.wallet.service.platform.sdk.DestinationParse.Invalid &&
-        !uiState.addressIsPaymentRequest ->
+        !uiState.addressIsPaymentRequest && !uiState.addressIsConnectLink ->
         if (uiState.advancedMode == true) {
             R.string.external_send_invalid_address
         } else {

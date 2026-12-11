@@ -244,6 +244,22 @@ class ExternalSendModelsTest {
     }
 
     @Test
+    fun anOversizedLinkAddress_isRefused_beforeAnyDecoding() {
+        // Base58 decoding is quadratic in its input: a huge address part must be refused by
+        // length, in both URI forms, quickly (well under the main-thread budget).
+        val huge = "1".repeat(200_000)
+        val started = System.nanoTime()
+        for (link in listOf("dash:$huge", "dash:$huge?amount=1&bt=00", "dash://$huge?user=alice", "DASH:$huge?r=x")) {
+            assertEquals(DestinationParse.Invalid, detectSendDestination(link, main))
+            assertFalse(isLegacyPaymentRequest(link, main))
+            assertNull(coreUriUsername(link, main))
+        }
+        assertTrue(System.nanoTime() - started < 2_000_000_000L)
+        // An addressless invoice keeps its (long) query.
+        assertTrue(isLegacyPaymentRequest("dash:?r=https://example.com/" + "a".repeat(5_000), main))
+    }
+
+    @Test
     fun dashUri_withBluetooth_isLeftToTheOlderSendScreen_aLabelIsNot() {
         // A Bluetooth address: only that flow uses it.
         assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreMainP2pkh?bt=001122334455", main))

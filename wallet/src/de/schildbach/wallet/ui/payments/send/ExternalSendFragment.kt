@@ -41,7 +41,9 @@ import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet_test.R
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.Sha256Hash
 import org.dash.wallet.common.Configuration
@@ -90,8 +92,13 @@ class ExternalSendFragment : Fragment() {
             // input before then.
             viewLifecycleOwner.lifecycleScope.launch {
                 viewModel.uiState.first { it.acceptsInput }
+                // Only the address page takes a scan. A result that comes back after the flow
+                // moved on (a prefill or restore entered the amount step) is dropped: applying
+                // it there would change the address field but not the recipient or the amount
+                // already shown and saved.
+                if (viewModel.uiState.value.step != ExternalSendStep.ADDRESS) return@launch
                 // A Core link naming a contact who wrote to us: the contact payment flow.
-                if (contactPayeeLookup.paysContact(input)) {
+                if (contactPayeeLookup.takesContactFlow(input)) {
                     openPaymentRequest(input)
                 } else {
                     handleScan(input)
@@ -151,6 +158,16 @@ class ExternalSendFragment : Fragment() {
             showTransactionResult(txId)
             true
         }
+        // A prefilled `user=` link is paid here only after the contact check: a contact who
+        // wrote to us, or a check that could not be read, takes the contact flow instead.
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewModel.uiState.map { it.contactCheckPending }.distinctUntilChanged().collect { pending ->
+                if (pending == null) return@collect
+                val takesContactFlow = contactPayeeLookup.takesContactFlow(pending)
+                viewModel.onContactCheck(pending, takesContactFlow)
+                if (takesContactFlow) openPaymentRequest(pending)
+            }
+        }
     }
 
     /**
@@ -183,6 +200,9 @@ class ExternalSendFragment : Fragment() {
     }
 
     private fun scan() {
+        // The scan icon is disabled until then too; this guards a tap that raced the change.
+        val state = viewModel.uiState.value
+        if (!state.acceptsInput || state.step != ExternalSendStep.ADDRESS) return
         scanLauncher.launch(ScanActivity.getIntent(activity))
     }
 
@@ -211,13 +231,31 @@ class ExternalSendFragment : Fragment() {
         val state = viewModel.uiState.value
         if (!state.canContinueAddress) return
         val input = state.addressInput.trim()
+        // A pasted DashConnect link opens Connections, as a scanned one does.
+        if (state.addressIsConnectLink) {
+            openConnections(input)
+            return
+        }
         viewLifecycleOwner.lifecycleScope.launch {
-            if (contactPayeeLookup.paysContact(input)) {
+            val takesContactFlow = contactPayeeLookup.takesContactFlow(input)
+            // The answer is for [input]: if the user replaced the address (or left the page)
+            // while it was read, it says nothing about what is there now.
+            val now = viewModel.uiState.value
+            if (now.addressInput.trim() != input || now.step != ExternalSendStep.ADDRESS) return@launch
+            if (takesContactFlow) {
                 openPaymentRequest(input)
                 return@launch
             }
             val request = viewModel.onAddressContinue() ?: return@launch
             openPaymentRequest(request)
+        }
+    }
+
+    /** Connections validates and approves a DashConnect link. */
+    private fun openConnections(link: String) {
+        val navController = findNavController()
+        if (navController.currentDestination?.getAction(R.id.externalSend_to_connections) != null) {
+            navController.navigate(ExternalSendFragmentDirections.externalSendToConnections(link))
         }
     }
 
@@ -251,12 +289,7 @@ class ExternalSendFragment : Fragment() {
             viewModel.uiState.value.advancedMode == true
         )
         when (action) {
-            is AdvancedScanAction.DashConnect -> {
-                val navController = findNavController()
-                if (navController.currentDestination?.getAction(R.id.externalSend_to_connections) != null) {
-                    navController.navigate(ExternalSendFragmentDirections.externalSendToConnections(action.input))
-                }
-            }
+            is AdvancedScanAction.DashConnect -> openConnections(action.input)
             is AdvancedScanAction.PaymentRequest -> openPaymentRequest(action.input)
             is AdvancedScanAction.PayToUser -> openContactPayment(requireContext(), action.userId, source = "")
             is AdvancedScanAction.ExternalSend, is AdvancedScanAction.Error -> viewModel.onAddressChanged(input)
