@@ -20,6 +20,7 @@ package de.schildbach.wallet.ui.payments.send
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.core.os.bundleOf
 import androidx.navigation.fragment.NavHostFragment
 import dagger.hilt.android.AndroidEntryPoint
@@ -61,5 +62,17 @@ class QuickSendActivity : ShortcutComponentActivity() {
             R.navigation.nav_quick_send,
             bundleOf(ExternalSendViewModel.ARG_PREFILL to intent.getStringExtra(EXTRA_PREFILL))
         )
+    }
+
+    // As the other send screens (SecureActivity): Recents keeps no preview of the destination,
+    // the amount or a revealed balance.
+    override fun onPause() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        super.onPause()
+    }
+
+    override fun onResume() {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        super.onResume()
     }
 }

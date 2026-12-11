@@ -297,6 +297,8 @@ data class ExternalSendUIState(
      * locked, shows nothing of the balances until the user authenticates
      * ([ExternalSendViewModel.onBalanceRevealed]), as the older Send screen did there: the From
      * card's balance is masked, Max asks for the PIN first and "Insufficient funds" is not said.
+     * The fragment also asks for it before closing or opening an outcome (an earlier send's
+     * warning after a restart included). The confirm's authentication counts.
      */
     val balanceHidden: Boolean
         get() = quickSend && !balanceRevealed
