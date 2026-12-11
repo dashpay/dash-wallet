@@ -531,6 +531,8 @@
     <string name="advanced_send_invalid_qr">Ten kod QR nie jest adresem Dash ani żądaniem płatności.</string>
     <string name="external_send_wrong_network">Ten adres należy do innej sieci Dash.</string>
     <string name="external_send_invalid_address">To nie jest prawidłowy adres Dash ani ID tożsamości.</string>
+    <string name="external_send_invalid_address_basic">To nie jest prawidłowy adres Dash.</string>
+    <string name="external_send_needs_advanced_mode">Wysyłanie na adresy Platform i do tożsamości wymaga trybu zaawansowanego. Włącz go w Ustawieniach.</string>
     <string name="external_send_address_title">Adres</string>
     <string name="external_send_address_label">Adres DASH</string>
     <string name="external_send_address_placeholder">Wpisz adres</string>
@@ -582,6 +584,13 @@
     <string name="external_send_not_sent_still_confirming">Wcześniejsza płatność jest nadal potwierdzana. Nic nie zostało wysłane; spróbuj ponownie po jej potwierdzeniu.</string>
     <string name="external_send_not_sent_in_progress">Inna płatność jest nadal wysyłana. Nic nie zostało wysłane; spróbuj ponownie po jej zakończeniu.</string>
     <string name="external_send_not_sent_generic">Nie udało się wysłać płatności. Nic nie zostało wysłane.</string>
+    <string name="external_send_not_sent_contact_address_used">Adres płatności tego kontaktu został już użyty. Nic nie zostało wysłane; potwierdź ponownie, aby zapłacić na następny adres kontaktu.</string>
+    <string name="external_send_contact_checking">Sprawdzanie %s…</string>
+    <string name="external_send_contact_resolving">Wyszukiwanie adresu płatności Twojego kontaktu…</string>
+    <string name="external_send_contact_resolve_failed">Nie udało się znaleźć adresu płatności Twojego kontaktu. Nic nie zostanie wysłane, dopóki nie zostanie znaleziony.</string>
+    <string name="external_send_contact_not_contact">%s nie wysłał Ci prośby o kontakt, więc nie ma adresu kontaktu, na który można zapłacić.</string>
+    <string name="external_send_contact_this_user">Ten użytkownik</string>
+    <string name="external_send_contact_unavailable">Nie udało się sprawdzić, czy %s jest jednym z Twoich kontaktów. Nic nie zostanie wysłane, dopóki nie zostanie to sprawdzone.</string>
     <string name="external_send_not_sent_own_shielded_address">Nie możesz wysłać środków na własny osłonięty adres. Nic nie zostało wysłane.</string>
     <string name="external_send_ambiguous_title">Nieznany status płatności</string>
     <string name="external_send_not_sent_balance_changed">Twoje saldo zmieniło się po potwierdzeniu. Nic nie zostało wysłane; sprawdź kwotę i spróbuj ponownie.</string>
@@ -607,4 +616,10 @@
     <string name="crowdnode_withdrawal_reminder_message">Fundusze te powinny zostać wypłacone z CrowdNode. Możesz przelać te środki na ten portfel lub za pośrednictwem swojego konta online na innym urządzeniu.</string>
     <string name="crowdnode_withdraw_funds">Wypłać środki</string>
     <string name="dash_connect_revoke_access">Cofnij dostęp</string>
+    <string name="incomplete_install_title">Zainstaluj Dash Wallet z Google Play</string>
+    <string name="incomplete_install_message">W tej kopii Dash Wallet brakuje plików potrzebnych do działania na tym urządzeniu. Może się tak zdarzyć, gdy aplikacja została skopiowana z innego telefonu lub zainstalowana spoza Google Play.\n\nZainstaluj lub zaktualizuj Dash Wallet z Google Play. Odinstalowanie aplikacji usuwa portfel z tego urządzenia, więc odinstaluj ją tylko wtedy, gdy masz swoją frazę odzyskiwania.</string>
+    <string name="incomplete_install_open_play">Otwórz Google Play</string>
+    <string name="incomplete_install_play_unavailable">Nie udało się otworzyć Google Play. Aby zainstalować Dash Wallet, przejdź do %s w Sklepie Play lub w przeglądarce.</string>
+    <string name="incomplete_install_title_test_build">Zainstaluj pełną kopię tej kompilacji</string>
+    <string name="incomplete_install_message_test_build">W tej kopii Dash Wallet brakuje plików potrzebnych do działania na tym urządzeniu. Może się tak zdarzyć, gdy aplikacja została skopiowana z innego telefonu lub wyodrębniona z pakietu aplikacji (app bundle).\n\nZainstaluj pełną kopię tej kompilacji ze źródła, z którego ją pobrano. Odinstalowanie aplikacji usuwa portfel z tego urządzenia, więc odinstaluj ją tylko wtedy, gdy masz swoją frazę odzyskiwania.</string>
 </resources>
