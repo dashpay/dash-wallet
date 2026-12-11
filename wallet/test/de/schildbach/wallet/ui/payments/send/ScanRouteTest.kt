@@ -144,4 +144,16 @@ class ScanRouteTest {
         assertTrue(awaitAdvancedMode(stuck, fallback = { true }, timeoutMs = 50))
         assertFalse(awaitAdvancedMode(stuck, fallback = { false }, timeoutMs = 50))
     }
+
+    @Test
+    fun opensInQuickSend_coreAndShieldedOnly() {
+        assertTrue(opensInQuickSend(coreAddress, network))
+        assertTrue(opensInQuickSend("dash:$coreAddress?amount=1", network))
+        assertTrue(opensInQuickSend(shieldedAddress, network))
+        // Advanced mode's destinations open behind the main screen's lock screen.
+        assertFalse(opensInQuickSend(platformAddress, network))
+        assertFalse(opensInQuickSend(identityId, network))
+        // Not a destination of this network: never routed here (scanRoute gives no ExternalSend).
+        assertFalse(opensInQuickSend(mainnetShieldedAddress, network))
+    }
 }

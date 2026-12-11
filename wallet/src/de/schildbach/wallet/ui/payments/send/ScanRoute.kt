@@ -18,6 +18,10 @@
 
 package de.schildbach.wallet.ui.payments.send
 
+import de.schildbach.wallet.service.platform.sdk.DestinationParse
+import de.schildbach.wallet.service.platform.sdk.SendBalance
+import de.schildbach.wallet.service.platform.sdk.balanceKindOf
+import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
@@ -74,6 +78,17 @@ fun scanRoute(
     is AdvancedScanAction.Error -> if (action.wrongNetwork) ScanRoute.WrongNetwork else ScanRoute.Legacy
     is AdvancedScanAction.PaymentRequest -> ScanRoute.Legacy
 }
+
+/**
+ * Whether the quick scan opens [ScanRoute.ExternalSend]'s [input] in the quick send, kept
+ * unlocked with Basic mode's sources and the balances hidden until the PIN: a Core or Shielded
+ * destination. A Platform address or identity (Advanced mode's) opens External Send in the main
+ * screen instead, behind its lock screen, so nothing of Platform or identities shows before the
+ * PIN.
+ */
+fun opensInQuickSend(input: String, network: AddressNetwork): Boolean =
+    (detectSendDestination(input, network) as? DestinationParse.Valid)?.destination
+        ?.let { balanceKindOf(it) } in setOf(SendBalance.CORE, SendBalance.SHIELDED)
 
 /** How long a scan waits for the Advanced mode setting's first read before using the fallback. */
 internal const val ADVANCED_MODE_READ_TIMEOUT_MS = 2_000L

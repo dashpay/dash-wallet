@@ -36,5 +36,12 @@
         <argument
             android:name="ShowNavBar"
             android:defaultValue="false" />
+
+        <!-- ExternalSendViewModel.ARG_QUICK_SEND: Basic mode's sources, balances hidden until
+             the user authenticates. -->
+        <argument
+            android:name="quickSend"
+            android:defaultValue="true"
+            app:argType="boolean" />
     </fragment>
 </navigation>

@@ -27,11 +27,13 @@ import de.schildbach.wallet.ui.ShortcutComponentActivity
 import de.schildbach.wallet_test.R
 
 /**
- * The external send flow ([ExternalSendFragment]) for a destination the quick scan
- * (`SendCoinsQrActivity`: the lock screen's Scan to Send, the launcher shortcut, the widget)
- * read, while the wallet may be locked. Like [de.schildbach.wallet.ui.payments.QuickReceiveActivity]
- * it shows no lock screen: the send asks for the PIN or biometric on confirm. Not exported, so
- * only this app opens it.
+ * The external send flow ([ExternalSendFragment]) for a Core or Shielded destination the quick
+ * scan (`SendCoinsQrActivity`: the lock screen's Scan to Send, the launcher shortcut, the widget)
+ * read, while the wallet may be locked ([opensInQuickSend]). Like
+ * [de.schildbach.wallet.ui.payments.QuickReceiveActivity] it shows no lock screen, so
+ * `nav_quick_send` sets [ExternalSendViewModel.ARG_QUICK_SEND]: Basic mode's sources, the
+ * balances hidden until the user authenticates, and the PIN or biometric asked on confirm. Not
+ * exported, so only this app opens it.
  */
 @AndroidEntryPoint
 class QuickSendActivity : ShortcutComponentActivity() {

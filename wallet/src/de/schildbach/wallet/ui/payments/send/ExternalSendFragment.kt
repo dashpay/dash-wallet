@@ -123,7 +123,8 @@ class ExternalSendFragment : Fragment() {
                             onAddressContinue = ::continueFromAddress,
                             onKeyInput = viewModel::onKeyInput,
                             onCurrencySelected = viewModel::onCurrencySelected,
-                            onMaxClick = viewModel::onMaxClick,
+                            onMaxClick = { withBalanceRevealed(viewModel::onMaxClick) },
+                            onRevealBalance = { withBalanceRevealed {} },
                             onShowSourceSheet = viewModel::onShowSourceSheet,
                             onDismissSourceSheet = viewModel::onDismissSourceSheet,
                             onSourceSelected = viewModel::onSourceSelected,
@@ -335,6 +336,25 @@ class ExternalSendFragment : Fragment() {
         viewModel.onResultAcknowledged()
         logQuickSend(AnalyticsConstants.LockScreen.SCAN_TO_SEND_SUCCESS)
         leaveToHome()
+    }
+
+    /**
+     * Runs [then] once the balances may show: at once, except in the quick send before the user
+     * authenticated ([ExternalSendUIState.balanceHidden]), where the PIN or biometric is asked
+     * first, as the older Send screen asked to reveal its balance or use Max. A failed or
+     * cancelled authentication does nothing.
+     */
+    private fun withBalanceRevealed(then: () -> Unit) {
+        if (!viewModel.uiState.value.balanceHidden) {
+            then()
+            return
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            val activity = activity ?: return@launch
+            if (authManager.authenticate(activity, false) == null) return@launch
+            viewModel.onBalanceRevealed()
+            then()
+        }
     }
 
     /**
