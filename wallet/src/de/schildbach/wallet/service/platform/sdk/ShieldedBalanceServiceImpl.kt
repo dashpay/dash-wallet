@@ -3974,6 +3974,9 @@ class ShieldedBalanceServiceImpl internal constructor(
                     // The direct path kicks this too — without it a shield
                     // completed via RESUME (interrupted stage (b)) sat on the
                     // ~60s tick before the balance appeared (observed live).
+                    // Inline here, unlike the direct path's background request: the
+                    // [walletShieldResumed] announcement below says the shielded balance is
+                    // updated, and an explicit retry re-reads the amount when this sweep returns.
                     kickImmediateShieldedSync()
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t

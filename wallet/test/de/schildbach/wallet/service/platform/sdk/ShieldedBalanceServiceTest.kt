@@ -2335,8 +2335,9 @@ class ShieldedBalanceServiceTest {
 
             assertTrue(result is SdkWriteResult.Broadcast)
             assertEquals(1, source.broadcastCalls)
-            // The refresh still runs, in the background.
-            withTimeout(5_000) { while (source.syncNowCalls.get() == 0) delay(10) }
+            // The refresh still runs, in the background: one pass is the settlement driver
+            // [endLocalSpend] starts (blocked on the gate), the second is the post-send request.
+            withTimeout(5_000) { while (source.syncNowCalls.get() < 2) delay(10) }
             assertFalse("the pass is still blocked", passGate.isCompleted)
         } finally {
             passGate.complete(Unit)
@@ -2363,7 +2364,8 @@ class ShieldedBalanceServiceTest {
                 SdkWriteResult.Broadcast(ShieldToAddressOutcome(ShieldFromWalletOutcome.COMPLETED, null)),
                 result
             )
-            withTimeout(5_000) { while (source.syncNowCalls.get() == 0) delay(10) }
+            // The settlement driver's pass and the post-send request, as above.
+            withTimeout(5_000) { while (source.syncNowCalls.get() < 2) delay(10) }
             assertFalse("the pass is still blocked", passGate.isCompleted)
         } finally {
             passGate.complete(Unit)
