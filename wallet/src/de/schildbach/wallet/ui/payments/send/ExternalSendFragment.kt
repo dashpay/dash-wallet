@@ -51,6 +51,8 @@ import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.services.AuthenticationManager
 import org.dash.wallet.common.services.LockScreenBroadcaster
+import org.dash.wallet.common.services.analytics.AnalyticsConstants
+import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.ui.LockScreenHost
 import org.dash.wallet.common.ui.handleWhenResumed
 import org.dash.wallet.common.ui.components.DashWalletTheme
@@ -79,6 +81,9 @@ class ExternalSendFragment : Fragment() {
 
     @Inject
     lateinit var config: Configuration
+
+    @Inject
+    lateinit var analytics: AnalyticsService
 
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -287,6 +292,7 @@ class ExternalSendFragment : Fragment() {
      */
     private fun authenticateAndSend() {
         val request = viewModel.confirmedRequest() ?: return
+        logQuickSend(AnalyticsConstants.LockScreen.SCAN_TO_SEND_SEND)
         val pinOnly = externalSendRequiresPin(request.amount, config.biometricLimit)
         viewLifecycleOwner.lifecycleScope.launch {
             val activity = activity ?: return@launch
@@ -302,6 +308,7 @@ class ExternalSendFragment : Fragment() {
      */
     private fun onResultClosed(result: ExternalSendResult) {
         viewModel.onResultAcknowledged()
+        if (result is ExternalSendResult.Sent) logQuickSend(AnalyticsConstants.LockScreen.SCAN_TO_SEND_SUCCESS)
         if (result !is ExternalSendResult.NotSent) {
             leaveToHome()
         }
@@ -326,7 +333,16 @@ class ExternalSendFragment : Fragment() {
             )
         )
         viewModel.onResultAcknowledged()
+        logQuickSend(AnalyticsConstants.LockScreen.SCAN_TO_SEND_SUCCESS)
         leaveToHome()
+    }
+
+    /**
+     * The lock screen's Scan to Send events, which the older Send screen logged there
+     * (`SendCoinsViewModel.logSend` / `logSendSuccess`): only in the quick send.
+     */
+    private fun logQuickSend(event: String) {
+        if (activity is QuickSendActivity) analytics.logEvent(event, mapOf())
     }
 
     /**

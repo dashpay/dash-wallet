@@ -165,7 +165,8 @@ class ReceiveViewModel internal constructor(
 
         /**
          * The mode the tabs follow. Quick Receive shows Basic mode's tabs (Core and Shielded)
-         * whatever the setting: no Platform address, identity or username before the PIN.
+         * whatever the setting: no Platform address or identity ID before the PIN. The username
+         * row (and the username in the Core QR) still shows, as on the older Quick Receive.
          */
         @VisibleForTesting
         fun tabModeFor(quickReceive: Boolean, advancedModeSetting: Flow<Boolean>): Flow<Boolean> =

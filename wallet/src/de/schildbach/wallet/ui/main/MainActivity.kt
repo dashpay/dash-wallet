@@ -21,9 +21,9 @@ import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.nfc.NdefMessage
 import android.nfc.NfcAdapter
 import android.os.Build
@@ -33,6 +33,7 @@ import android.view.WindowManager
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.annotation.NavigationRes
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.os.bundleOf
@@ -101,6 +102,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         private const val EXTRA_INVITE = "extra_invite"
         private const val EXTRA_NAVIGATION_DESTINATION = "extra_destination"
         private const val EXTRA_NAVIGATION_ARGS = "extra_destination_args"
+        private const val EXTRA_DASH_CONNECT_SCANNED = "extra_dash_connect_scanned"
 
         fun createIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
@@ -116,19 +118,30 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             }
         }
 
-        /** [createIntent] variant passing [args] to the destination as its fragment arguments. */
         /**
-         * Opens the Connections screen with a scanned DashConnect [uri], the same way a QR
-         * scanner or browser opening it does ([handleIntent]). For a scan made while the wallet
-         * is locked (the quick scan): this activity is not kept unlocked, so the lock screen asks
-         * for the PIN before Connections shows anything.
+         * Opens the Connections screen with a DashConnect [uri] this app scanned (the quick scan,
+         * made while the wallet may be locked). This activity is not kept unlocked, so the lock
+         * screen asks for the PIN before Connections shows anything. Marked as scanned
+         * ([EXTRA_DASH_CONNECT_SCANNED]): like the Home "Scan QR", it offers no callback, which
+         * only a URL an app or browser opened gets.
          */
         fun createDashConnectIntent(context: Context, uri: String): Intent {
             return Intent(Intent.ACTION_VIEW, Uri.parse(uri), context, MainActivity::class.java).apply {
+                putExtra(EXTRA_DASH_CONNECT_SCANNED, true)
                 addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
         }
 
+        /**
+         * Whether a DashConnect VIEW [intent] is a URL an app or browser opened (it may offer the
+         * code's callback) rather than a code this app scanned ([createDashConnectIntent]). The
+         * extra can only turn the callback off, so another app setting it gains nothing.
+         */
+        @VisibleForTesting
+        fun dashConnectOpenedFromUrl(intent: Intent): Boolean =
+            !intent.getBooleanExtra(EXTRA_DASH_CONNECT_SCANNED, false)
+
+        /** [createIntent] variant passing [args] to the destination as its fragment arguments. */
         fun createIntent(context: Context, @NavigationRes destination: Int, args: Bundle): Intent {
             return createIntent(context, destination).putExtra(EXTRA_NAVIGATION_ARGS, args)
         }
@@ -536,16 +549,16 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
      * start the nav host is not ready while handleIntent runs from onCreate, so retry once
      * the view hierarchy is laid out.
      */
-    private fun navigateToConnections(uri: String, isRetry: Boolean = false) {
+    private fun navigateToConnections(uri: String, openedFromUrl: Boolean, isRetry: Boolean = false) {
         try {
             findNavController(R.id.nav_host_fragment).navigate(
                 R.id.connectionsFragment,
                 bundleOf(ConnectionsFragment.ARG_SCANNED_URI to uri,
-                    ConnectionsFragment.ARG_OPENED_FROM_URL to true)
+                    ConnectionsFragment.ARG_OPENED_FROM_URL to openedFromUrl)
             )
         } catch (e: IllegalStateException) {
             if (!isRetry) {
-                window.decorView.post { navigateToConnections(uri, isRetry = true) }
+                window.decorView.post { navigateToConnections(uri, openedFromUrl, isRetry = true) }
             } else {
                 log.warn("could not navigate to connections for DashConnect uri", e)
             }
@@ -566,8 +579,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             // from a scanner or browser, handled by the Connections screen. dashpay://invite is
             // routed to InviteHandlerActivity by the manifest and never gets here.
             val uri = intent.data.toString()
+            val openedFromUrl = dashConnectOpenedFromUrl(intent)
             intent.data = null // consume, so recreation doesn't navigate again
-            navigateToConnections(uri)
+            intent.removeExtra(EXTRA_DASH_CONNECT_SCANNED)
+            navigateToConnections(uri, openedFromUrl)
             return
         }
         if (intent.hasExtra(EXTRA_INVITE)) {
