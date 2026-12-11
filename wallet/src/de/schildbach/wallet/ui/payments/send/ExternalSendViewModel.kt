@@ -63,6 +63,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
@@ -211,7 +212,11 @@ data class ExternalSendConfirm(
  *   ([coreTopUpMinimumAmount]). Null until read (treated as unknown: no minimum, the send decides);
  *   read for the current destination only.
  * @property sourceChosenByUser the user picked [source] in the sheet; until then the source is
- *   chosen automatically as the inputs arrive ([defaultSendSource]: the destination's own kind).
+ *   chosen automatically as the inputs arrive ([defaultSendSource]: the destination's own kind
+ *   once [destinationKindBalance] is known to be funded).
+ * @property destinationKindBalance the last known balance of the destination's own kind (the
+ *   Shielded balance for a Shielded address, …), for the default source; null until read. Kept
+ *   when a read is unknown, so the default does not flip back while a source switch re-reads it.
  * @property advancedMode the Settings "Advanced mode" switch; null until first read. Off (or
  *   unread) is Basic mode: no Platform or Identity source, and no Platform address or identity
  *   destination ([balanceAllowedInMode]). The flow starts (prefill, process restore) only once
@@ -241,6 +246,7 @@ data class ExternalSendUIState(
     val rate: Fiat? = null,
     val source: SendBalance = SendBalance.CORE,
     val sourceChosenByUser: Boolean = false,
+    val destinationKindBalance: Dash? = null,
     val advancedMode: Boolean? = null,
     val hasIdentity: Boolean? = null,
     val destinationIsOwnIdentity: Boolean? = null,
@@ -479,6 +485,12 @@ class ExternalSendViewModel internal constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private var balanceJob: Job? = null
+
+    /**
+     * The destination's own-kind balance to watch for the default source, while another source
+     * is selected (the selected source's own read covers it otherwise); null watches nothing.
+     */
+    private val ownKindToWatch = MutableStateFlow<SendBalance?>(null)
     private var balanceGeneration = 0
     private var identityJob: Job? = null
     private var ownIdentityJob: Job? = null
@@ -509,6 +521,13 @@ class ExternalSendViewModel internal constructor(
             .onEach { code -> _uiState.update { it.copy(fiatCode = code) } }
             .flatMapLatest(exchangeRates::observeExchangeRate)
             .onEach { rate -> _uiState.update { it.copy(rate = rate?.fiat) } }
+            .launchIn(viewModelScope)
+
+        ownKindToWatch
+            .flatMapLatest { kind ->
+                if (kind == null) flowOf(null) else service.observeBalance(kind).map { kind to it }
+            }
+            .onEach { reading -> reading?.let { (kind, balance) -> onDestinationKindBalance(kind, balance) } }
             .launchIn(viewModelScope)
 
         // Finish an interrupted Core → Platform send, if any (background, app-scoped).
@@ -740,6 +759,7 @@ class ExternalSendViewModel internal constructor(
                 step = ExternalSendStep.AMOUNT,
                 destination = destination,
                 destinationIsOwnIdentity = if (sameDestination) it.destinationIsOwnIdentity else null,
+                destinationKindBalance = if (sameDestination) it.destinationKindBalance else null,
                 identityResolution = if (sameDestination) it.identityResolution else null,
                 coreTopUpRoute = if (sameDestination) it.coreTopUpRoute else null,
                 sourceChosenByUser = it.sourceChosenByUser && sameDestination,
@@ -862,6 +882,7 @@ class ExternalSendViewModel internal constructor(
         if (changed || balanceJob == null) {
             restartBalance()
         }
+        watchDestinationKindBalance()
     }
 
     /**
@@ -880,15 +901,45 @@ class ExternalSendViewModel internal constructor(
             state.hasIdentity == null &&
             state.allowsBalance(SendBalance.IDENTITY)
         if (state.sourceChosenByUser && (state.source in state.sources || identityUnknown)) return false
-        val pick = defaultSendSource(state.sources, balanceKindOf(destination)) {
+        val pick = defaultSendSource(
+            state.sources,
+            balanceKindOf(destination),
+            ownKindFunded = state.destinationKindBalance?.isPositive == true
+        ) {
             state.supportOf(it) == SendSupport.SUPPORTED
         }
         if (state.sourceChosenByUser) {
             _uiState.update { it.copy(sourceChosenByUser = false) }
         }
-        if (pick == state.source && balanceJob != null) return false
+        if (pick == state.source && balanceJob != null) {
+            watchDestinationKindBalance()
+            return false
+        }
         selectSource(pick, byUser = false)
         return true
+    }
+
+    /**
+     * Watch the destination's own-kind balance ([ExternalSendUIState.destinationKindBalance])
+     * while another source is selected; the selected source's read ([restartBalance]) covers it
+     * when it is the own kind, so a polled Platform or Identity balance is never read twice.
+     */
+    private fun watchDestinationKindBalance() {
+        val state = _uiState.value
+        val kind = state.destination?.let(::balanceKindOf)
+        ownKindToWatch.value = kind?.takeIf { it != state.source && it in state.sources }
+    }
+
+    /**
+     * A read of the destination's own-kind balance. An unknown read keeps the last known value;
+     * a new value can change the default source ([autoPickSource]) until the user picks one.
+     */
+    private fun onDestinationKindBalance(kind: SendBalance, balance: Dash?) {
+        val state = _uiState.value
+        if (balance == null || state.destination?.let(::balanceKindOf) != kind) return
+        if (balance == state.destinationKindBalance) return
+        _uiState.update { it.copy(destinationKindBalance = balance) }
+        autoPickSource()
     }
 
     /** Observe the selected source's balance and re-read Max on every balance change. */
@@ -900,7 +951,10 @@ class ExternalSendViewModel internal constructor(
         val generation = ++balanceGeneration
         balanceJob = service.observeBalance(source)
             .onEach { balance ->
-                if (generation == balanceGeneration) _uiState.update { it.copy(balance = balance) }
+                if (generation == balanceGeneration) {
+                    _uiState.update { it.copy(balance = balance) }
+                    if (source == destinationKind) onDestinationKindBalance(source, balance)
+                }
             }
             .transformLatest { balance ->
                 if (balance == null) {

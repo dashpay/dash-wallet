@@ -95,15 +95,17 @@ fun pickerBalances(hasIdentity: Boolean?, advancedMode: Boolean): List<SendBalan
 /**
  * The source the External Send picks until the user picks one: the balance of the
  * destination's own kind ([destinationKind]: Core pays Core, Shielded pays Shielded, Platform
- * pays Platform, Identity pays an identity) when [sources] lists it and [isSupported] says it
- * can pay; otherwise the first supported source in [sources] order; otherwise the first source.
+ * pays Platform, Identity pays an identity) when [ownKindFunded] (that balance is known and
+ * above zero), [sources] lists it and [isSupported] says the pair is supported; otherwise the
+ * first supported source in [sources] order; otherwise the first source.
  */
 fun defaultSendSource(
     sources: List<SendBalance>,
     destinationKind: SendBalance,
+    ownKindFunded: Boolean,
     isSupported: (SendBalance) -> Boolean
 ): SendBalance =
-    sources.firstOrNull { it == destinationKind && isSupported(it) }
+    sources.firstOrNull { it == destinationKind && ownKindFunded && isSupported(it) }
         ?: sources.firstOrNull(isSupported)
         ?: sources.first()
 

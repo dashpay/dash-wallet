@@ -397,6 +397,7 @@ class ExternalSendViewModelTest {
 
     @Test
     fun basicMode_listsCoreAndShieldedSourcesOnly() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
         advancedMode.value = false
         service.hasIdentity.value = true
         val viewModel = buildViewModel()
@@ -696,6 +697,8 @@ class ExternalSendViewModelTest {
 
     @Test
     fun initialSource_isTheDestinationsOwnKind() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
         val core = buildViewModel().apply { goToAmount(coreAddress) }
         assertEquals(SendBalance.CORE, core.uiState.value.source)
 
@@ -714,6 +717,34 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun initialSource_isCore_whileTheDestinationsKindIsUnfundedOrUnknown_thenFollowsItsBalance() {
+        val viewModel = buildViewModel()
+        // The Shielded balance is not read yet: Core, which pays a Shielded address.
+        viewModel.goToAmount(shieldedAddress)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        // Read as empty: still Core.
+        service.balances.getValue(SendBalance.SHIELDED).value = Dash.ZERO
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        // Funded: the destination's own kind.
+        service.balances.getValue(SendBalance.SHIELDED).value = oneDash
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+        assertEquals(oneDash, viewModel.uiState.value.balance)
+        // An unknown read on the way does not flip it back.
+        service.balances.getValue(SendBalance.SHIELDED).value = null
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+    }
+
+    @Test
+    fun initialSource_keepsTheUsersPick_whenTheDestinationsKindIsFunded() {
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(shieldedAddress)
+        viewModel.onSourceSelected(SendBalance.CORE)
+        service.balances.getValue(SendBalance.SHIELDED).value = oneDash
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        assertTrue(viewModel.uiState.value.sourceChosenByUser)
+    }
+
+    @Test
     fun initialSource_isTheFirstSupported_whenTheDestinationsKindIsNotListed() {
         // No identity: the Identity balance is not listed, and Core tops up only our own
         // identity, so an identity destination opens on the first supported: Shielded.
@@ -726,6 +757,8 @@ class ExternalSendViewModelTest {
 
     @Test
     fun initialSource_followsTheDestinationsKind_untilTheUserPicks() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
         val viewModel = buildViewModel()
         viewModel.goToAmount(platformAddress)
         assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
@@ -752,6 +785,7 @@ class ExternalSendViewModelTest {
 
     @Test
     fun initialSource_forAnIdentity_isTheIdentity_orCoreWhenItIsOurOwn() {
+        service.balances.getValue(SendBalance.IDENTITY).value = twoDash
         service.hasIdentity.value = true
         service.ownIdentity = false
         val other = buildViewModel().apply { goToAmount(identityId) }
@@ -780,6 +814,7 @@ class ExternalSendViewModelTest {
 
     @Test
     fun sourceSelection_ignoresUnsupportedAndUnlistedSources() {
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
         val viewModel = buildViewModel()
         viewModel.goToAmount(platformP2shAddress)
 

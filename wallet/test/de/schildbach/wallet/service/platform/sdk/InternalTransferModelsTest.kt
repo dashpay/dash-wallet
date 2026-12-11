@@ -75,22 +75,30 @@ class InternalTransferModelsTest {
     }
 
     @Test
-    fun `the default source is the destination's own kind when it can pay`() {
+    fun `the default source is the destination's own kind when it is funded`() {
         val all = listOf(CORE, SHIELDED, PLATFORM, IDENTITY)
         for (kind in all) {
-            assertEquals(kind, defaultSendSource(all, kind) { true })
+            assertEquals(kind, defaultSendSource(all, kind, ownKindFunded = true) { true })
         }
+    }
+
+    @Test
+    fun `an unfunded or unknown own kind falls back to the first supported source`() {
+        val all = listOf(CORE, SHIELDED, PLATFORM, IDENTITY)
+        // A Shielded address with no (or an unread) Shielded balance: Core pays it.
+        assertEquals(CORE, defaultSendSource(all, SHIELDED, ownKindFunded = false) { true })
+        assertEquals(CORE, defaultSendSource(all, PLATFORM, ownKindFunded = false) { true })
     }
 
     @Test
     fun `the default source falls back to the first supported, then the first listed`() {
         val all = listOf(CORE, SHIELDED, PLATFORM, IDENTITY)
         // Platform cannot pay: the first supported in order.
-        assertEquals(SHIELDED, defaultSendSource(all, PLATFORM) { it == SHIELDED || it == IDENTITY })
+        assertEquals(SHIELDED, defaultSendSource(all, PLATFORM, ownKindFunded = true) { it == SHIELDED || it == IDENTITY })
         // Not listed (Basic mode): the first supported.
-        assertEquals(CORE, defaultSendSource(listOf(CORE, SHIELDED), PLATFORM) { true })
+        assertEquals(CORE, defaultSendSource(listOf(CORE, SHIELDED), PLATFORM, ownKindFunded = true) { true })
         // Nothing supported: the first listed.
-        assertEquals(CORE, defaultSendSource(all, SHIELDED) { false })
+        assertEquals(CORE, defaultSendSource(all, SHIELDED, ownKindFunded = true) { false })
     }
 
     @Test
