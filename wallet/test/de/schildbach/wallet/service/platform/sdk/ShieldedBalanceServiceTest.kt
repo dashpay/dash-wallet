@@ -2314,6 +2314,71 @@ class ShieldedBalanceServiceTest {
         assertEquals(memo, source.lastMemo)
     }
 
+    /**
+     * 12.1.0 mainnet feedback: a Shielded → Shielded send reported Sent only when the
+     * post-broadcast sync pass finished (14.5 s after the broadcast). The send returns
+     * without waiting for a pass; the only pass after it is the settlement driver's, which
+     * [endLocalSpend] starts for the runtime that sent (no unbound extra pass that could take
+     * a restarted runtime's scan slot from its settlement passes).
+     */
+    @Test
+    fun transfer_broadcast_returnsWithoutWaitingForThePostSendSyncPass() = runBlocking {
+        val source = readySource()
+        val passGate = CompletableDeferred<Unit>()
+        source.onSyncNowSuspend = { passGate.await() }
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = scopedService(source, config(true), sweepScope)
+            assertTrue(service.ensureShieldedReady())
+
+            val result = withTimeout(5_000) {
+                service.transferShieldedExternal(recipientAddress, Dash.COIN, walletIdHex)
+            }
+
+            assertTrue(result is SdkWriteResult.Broadcast)
+            assertEquals(1, source.broadcastCalls)
+            // The balance still refreshes: the settlement driver's first pass is running
+            // (blocked on the gate), and no other pass was requested beside it.
+            withTimeout(5_000) { while (source.syncNowCalls.get() < 1) delay(10) }
+            delay(200)
+            assertEquals("only the settlement driver's pass", 1, source.syncNowCalls.get())
+            assertFalse("the pass is still blocked", passGate.isCompleted)
+        } finally {
+            passGate.complete(Unit)
+            sweepScope.cancel()
+        }
+    }
+
+    /** As [transfer_broadcast_returnsWithoutWaitingForThePostSendSyncPass], for Core → Shielded. */
+    @Test
+    fun shieldFromWalletToAddress_completed_returnsWithoutWaitingForThePostSendSyncPass() = runBlocking {
+        val source = readySource()
+        val passGate = CompletableDeferred<Unit>()
+        source.onSyncNowSuspend = { passGate.await() }
+        val sweepScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val service = scopedService(source, config(true), sweepScope, progress = { caughtUpProgress() })
+            assertTrue(service.ensureShieldedReady())
+
+            val result = withTimeout(5_000) {
+                service.shieldFromWalletToAddress(recipientAddress, Dash.COIN, walletIdHex)
+            }
+
+            assertEquals(
+                SdkWriteResult.Broadcast(ShieldToAddressOutcome(ShieldFromWalletOutcome.COMPLETED, null)),
+                result
+            )
+            // Only the settlement driver's pass, as above.
+            withTimeout(5_000) { while (source.syncNowCalls.get() < 1) delay(10) }
+            delay(200)
+            assertEquals("only the settlement driver's pass", 1, source.syncNowCalls.get())
+            assertFalse("the pass is still blocked", passGate.isCompleted)
+        } finally {
+            passGate.complete(Unit)
+            sweepScope.cancel()
+        }
+    }
+
     @Test
     fun transfer_toTheWalletsOwnShieldedAddress_isRefused_anUnreadableOwnAddressRefusesToo() = runBlocking {
         val source = readySource()
@@ -3591,12 +3656,15 @@ class ShieldedBalanceServiceTest {
         source: FakeSource,
         cfg: DashPayConfig,
         sweepScope: CoroutineScope,
-        clock: () -> Long = System::currentTimeMillis
+        clock: () -> Long = System::currentTimeMillis,
+        progress: () -> ShadowSyncProgress = { ShadowSyncProgress.IDLE }
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = cfg,
         shieldedDbPath = { dbPath },
         displayHrp = { hrp },
+        l1Progress = progress,
+        l1ProgressFlow = { flowOf(progress()) },
         sweepScope = sweepScope,
         clock = clock,
         fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
