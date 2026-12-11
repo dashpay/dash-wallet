@@ -159,9 +159,7 @@ fun ExternalSendScreen(uiState: ExternalSendUIState, actions: ExternalSendAction
 @Composable
 private fun ContactLookupPage(uiState: ExternalSendUIState, actions: ExternalSendActions) {
     val colors = LocalDashColors.current
-    val name = (uiState.payee as? PayeeLookup.NotContact)?.userData?.dashPayProfile?.let {
-        it.displayName.ifEmpty { it.username }
-    }
+    val name = (uiState.payee as? PayeeLookup.NotContact)?.userData?.dashPayProfile?.username
     Column(modifier = Modifier.fillMaxSize()) {
         TopNavBase(
             leadingIcon = MyImages.MenuChevron,

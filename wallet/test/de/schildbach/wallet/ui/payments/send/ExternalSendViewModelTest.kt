@@ -1685,7 +1685,7 @@ class ExternalSendViewModelTest {
         assertEquals(listOf("alice"), asked)
         with(viewModel.uiState.value) {
             assertEquals("alice", payeeUsername)
-            assertEquals("Alice A.", payeeName)
+            assertEquals("alice", payeeName)
             // Core only: the contact address is claimed around a Core send.
             assertEquals(listOf(SendBalance.CORE), sources)
             assertEquals(SendBalance.CORE, source)
@@ -1831,7 +1831,7 @@ class ExternalSendViewModelTest {
         with(viewModel.uiState.value) {
             assertEquals(ExternalSendStep.AMOUNT, step)
             assertEquals(SendDestination.Core(contactAddress.address.toBase58()), destination)
-            assertEquals("Alice A.", payeeName)
+            assertEquals("alice", payeeName)
             assertEquals(listOf(SendBalance.CORE), sources)
             assertFalse(payeeBlocks)
         }

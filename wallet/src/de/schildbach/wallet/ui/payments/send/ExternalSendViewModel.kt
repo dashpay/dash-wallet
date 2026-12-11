@@ -348,9 +348,9 @@ data class ExternalSendUIState(
     val contactPayee: PayeeLookup.Contact?
         get() = payee as? PayeeLookup.Contact
 
-    /** The name shown for a contact being paid, instead of an address; null otherwise. */
+    /** The username shown for a contact being paid, instead of an address; null otherwise. */
     val payeeName: String?
-        get() = contactPayee?.userData?.dashPayProfile?.let { it.displayName.ifEmpty { it.username } }
+        get() = contactPayee?.userData?.dashPayProfile?.username
 
     /** The payee's profile, for the sheet offered after the payment; null when none was found. */
     val payeeUserData: UsernameSearchResult?
