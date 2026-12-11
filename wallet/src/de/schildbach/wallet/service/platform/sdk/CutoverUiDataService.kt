@@ -3190,6 +3190,12 @@ class CutoverUiDataService internal constructor(
      * is cleared. Default no-op for the snapshot tests.
      */
     private val onLastKnownBalanceSaved: () -> Unit = {},
+    /**
+     * False while the stored last-known balance may be the previous wallet's: it could not be
+     * removed when this wallet was installed ([Configuration.isStoredBalanceUntrusted]). It is
+     * then not read as this wallet's. Default trusted for the snapshot tests.
+     */
+    private val lastKnownBalanceTrusted: () -> Boolean = { true },
     private val receiveRefreshDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO
 ) {
     @Inject
@@ -3297,6 +3303,7 @@ class CutoverUiDataService internal constructor(
         },
         resolveString = { resId -> context.getString(resId) },
         onLastKnownBalanceSaved = { configuration.clearStoredBalanceUntrusted() },
+        lastKnownBalanceTrusted = { !configuration.isStoredBalanceUntrusted },
         notifyCoinsReceived = { duffs ->
             notificationService.showNotification(
                 "sdk_coins_received",
@@ -5138,7 +5145,12 @@ class CutoverUiDataService internal constructor(
         // degrades to the pre-fix behaviour (the live figure) rather than
         // freezing the header on a value we could not read.
         _lastKnownTotalBalance.value = runCatching {
-            walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE)?.let(Coin::valueOf)
+            if (!lastKnownBalanceTrusted()) {
+                log.info("the stored last-known balance may be the previous wallet's; not using it")
+                null
+            } else {
+                walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE)?.let(Coin::valueOf)
+            }
         }.onFailure { log.warn("failed to read LAST_TOTAL_BALANCE", it) }.getOrNull()
 
         // BEFORE the first figure is published: whether the wallet still has

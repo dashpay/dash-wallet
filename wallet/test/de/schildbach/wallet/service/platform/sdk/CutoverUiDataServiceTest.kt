@@ -2189,7 +2189,8 @@ class CutoverUiDataServiceTest {
         assetLockKind: suspend (String) -> AssetLockKind? = { null },
         assetLockStatus: (suspend (String) -> Int?)? = null,
         shieldRecipient: (suspend (String) -> String?)? = null,
-        onLastKnownBalanceSaved: () -> Unit = {}
+        onLastKnownBalanceSaved: () -> Unit = {},
+        lastKnownBalanceTrusted: () -> Boolean = { true }
     ) = CutoverUiDataService(
         source = source,
         dashPayConfig = dashPayConfig,
@@ -2221,6 +2222,7 @@ class CutoverUiDataServiceTest {
         nowMs = { now },
         appInForeground = appInForeground,
         onLastKnownBalanceSaved = onLastKnownBalanceSaved,
+        lastKnownBalanceTrusted = lastKnownBalanceTrusted,
         receiveRefreshDispatcher = receiveRefreshDispatcher,
         resolveAssetLockKind = assetLockKind,
         resolveAssetLockStatus = assetLockStatus,
@@ -2424,6 +2426,27 @@ class CutoverUiDataServiceTest {
         synced.value = false
         runCurrent()
         assertEquals(Coin.valueOf(900_000), service.overlayTotalBalance(flowOf(Coin.valueOf(999))).first())
+    }
+
+    /** A stored balance that could not be removed on install may be the previous wallet's: never held. */
+    @Test
+    fun postCutover_midScan_anUntrustedLastKnownBalanceIsNotHeld() = runTest {
+        val source = FakeSource(balanceDuffs = MutableStateFlow(123_456L))
+        val walletUIConfig = mockk<WalletUIConfig>(relaxed = true)
+        coEvery { walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) } returns 900_000L
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            walletUIConfig = walletUIConfig, l1Synced = flowOf(false), lastKnownBalanceTrusted = { false }
+        )
+        service.start()
+        runCurrent()
+
+        assertEquals(
+            "the live figure, not the previous wallet's",
+            Coin.valueOf(123_456),
+            service.overlayTotalBalance(flowOf(Coin.valueOf(999))).first()
+        )
+        coVerify(exactly = 0) { walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) }
     }
 
     /** A saved balance is the installed wallet's: a mark left by a failed removal on install is cleared. */

@@ -26,6 +26,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.bitcoinj.core.Coin
 import org.bitcoinj.wallet.Wallet
+import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.data.WalletUIConfig
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -46,15 +47,27 @@ class WalletBalanceObserverPersistTest {
     private val walletUIConfig = mockk<WalletUIConfig>(relaxed = true) {
         coEvery { get(WalletUIConfig.LAST_TOTAL_BALANCE) } returns seeded.value
     }
+    private val config = mockk<Configuration>(relaxed = true)
 
     @Test
     fun `a dashj balance is shown but never stored`() {
-        val observer = WalletBalanceObserver(wallet, walletUIConfig)
+        val observer = WalletBalanceObserver(wallet, walletUIConfig, config)
         runBlocking { withTimeout(5_000) { observer.totalBalance.first { it == seeded } } }
         observer.emitBalances()
         runBlocking { withTimeout(5_000) { observer.totalBalance.first { it == balance } } }
 
         assertEquals(balance, observer.totalBalance.value)
         coVerify(exactly = 0) { walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, any<Long>()) }
+    }
+
+    /** A stored balance that could not be removed on install may be the previous wallet's. */
+    @Test
+    fun `an untrusted stored balance does not seed the header`() {
+        every { config.isStoredBalanceUntrusted } returns true
+        val observer = WalletBalanceObserver(wallet, walletUIConfig, config)
+        runBlocking { withTimeout(5_000) { while (!observer.isSeeded) kotlinx.coroutines.delay(10) } }
+
+        assertEquals(Coin.ZERO, observer.totalBalance.value)
+        coVerify(exactly = 0) { walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) }
     }
 }
