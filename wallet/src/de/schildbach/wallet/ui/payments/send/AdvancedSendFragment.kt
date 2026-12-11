@@ -18,6 +18,7 @@
 package de.schildbach.wallet.ui.payments.send
 
 import android.app.Activity
+import android.content.Context
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -27,6 +28,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -34,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.os.bundleOf
@@ -51,6 +54,7 @@ import de.schildbach.wallet.ui.payments.PaymentsFragmentDirections
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.launch
+import org.dash.wallet.common.data.PaymentIntent
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.payments.parsers.DashPaymentIntentParser
 import org.dash.wallet.common.payments.parsers.PaymentIntentParserException
@@ -64,8 +68,8 @@ import org.dash.wallet.common.ui.scan.ScanActivity
 
 /**
  * The Send page of [de.schildbach.wallet.ui.payments.AdvancedPaymentsFragment] (Figma
- * 6894:49688): Send to username, Send to Dash address and Scan Dash QR. Basic mode keeps
- * [de.schildbach.wallet.ui.payments.PaymentsPayFragment].
+ * 6894:49688): Send to username, Send to Dash address and Scan Dash QR, in both modes (Basic
+ * mode's External Send offers fewer balances).
  *
  * - Send to username: the contact picker, exactly as the Basic Send tab opens it.
  * - Send to Dash address: [ExternalSendFragment] on its address page.
@@ -87,7 +91,11 @@ class AdvancedSendFragment : Fragment() {
     ) { result ->
         val input = result.data?.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT)
         if (result.resultCode == Activity.RESULT_OK && input != null) {
-            handleScan(input)
+            viewLifecycleOwner.lifecycleScope.launch {
+                // The setting as stored ([AdvancedSendViewModel.readAdvancedMode]): this page may
+                // have been recreated behind the camera and not have read it yet.
+                handleScan(input, viewModel.readAdvancedMode())
+            }
         }
     }
 
@@ -142,12 +150,13 @@ class AdvancedSendFragment : Fragment() {
         )
     }
 
-    private fun handleScan(input: String) {
+    private fun handleScan(input: String, advancedMode: Boolean) {
         val action = AdvancedSendViewModel.scanActionFor(
             input,
             AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
             Constants.SUPPORTS_CONNECT,
-            DashConnectUri::isConnectUri
+            DashConnectUri::isConnectUri,
+            advancedMode
         )
         when (action) {
             is AdvancedScanAction.DashConnect -> {
@@ -157,6 +166,7 @@ class AdvancedSendFragment : Fragment() {
                 }
             }
             is AdvancedScanAction.PaymentRequest -> payInvoice(action.input)
+            is AdvancedScanAction.PayToUser -> openContactPayment(requireContext(), action.userId, source)
             is AdvancedScanAction.ExternalSend -> openExternalSend(action.input)
             is AdvancedScanAction.Error -> showError(
                 getString(if (action.wrongNetwork) R.string.external_send_wrong_network else R.string.advanced_send_invalid_qr)
@@ -164,17 +174,13 @@ class AdvancedSendFragment : Fragment() {
         }
     }
 
-    /** A BIP70 invoice: the same path as the Basic Send tab. */
+    /**
+     * A payment request the older Send screen owns (a BIP70 invoice, a contact's link): the same
+     * path as the Basic Send tab ([openScannedPaymentRequest]).
+     */
     private fun payInvoice(input: String) {
         viewLifecycleOwner.lifecycleScope.launch {
-            try {
-                val paymentIntent = DashPaymentIntentParser(AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id))
-                    .parse(input, true)
-                paymentIntent.source = source
-                SendCoinsActivity.start(requireContext(), paymentIntent)
-            } catch (ex: PaymentIntentParserException) {
-                showError(ex.localizedMessage.format(resources))
-            }
+            openScannedPaymentRequest(requireContext(), input, source)?.let(::showError)
         }
     }
 
@@ -190,6 +196,33 @@ class AdvancedSendFragment : Fragment() {
     }
 }
 
+/**
+ * A scanned payment request that is not a plain destination ([AdvancedScanAction.PaymentRequest]:
+ * a BIP70/AnyPay link, a serialized `DASH:-` request, a DashPay contact's QR, …): the path of
+ * the older Send tab, [DashPaymentIntentParser] → [SendCoinsActivity]. Returns the parse error
+ * to show, or null once the Send screen is opened.
+ */
+internal suspend fun openScannedPaymentRequest(context: Context, input: String, source: String): String? =
+    try {
+        val paymentIntent = DashPaymentIntentParser(AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id))
+            .parse(input, true)
+        paymentIntent.source = source
+        SendCoinsActivity.start(context, paymentIntent)
+        null
+    } catch (ex: PaymentIntentParserException) {
+        ex.localizedMessage.format(context.resources)
+    }
+
+/**
+ * Basic mode's scan of an identity ID ([AdvancedScanAction.PayToUser]): the contact payment flow,
+ * SendCoins with `PaymentIntent.fromUserId`, as the older Send tab and Home scan opened it.
+ */
+internal fun openContactPayment(context: Context, userId: String, source: String) {
+    val paymentIntent = PaymentIntent.fromUserId(userId)
+    paymentIntent.source = source
+    SendCoinsActivity.start(context, paymentIntent)
+}
+
 /** Figma 6894:49841: one menu card, 20dp under the tab picker. */
 @Composable
 fun AdvancedSendPage(
@@ -198,10 +231,14 @@ fun AdvancedSendPage(
     onSendToAddress: () -> Unit,
     onScan: () -> Unit
 ) {
+    // The screen's bottom navigation is drawn over the page (as on Receive), so the scroll ends
+    // a bar's height lower: on a short window the last action scrolls clear of it.
+    val navBarClearance = dimensionResource(R.dimen.bottom_nav_bar_height)
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
+            .padding(bottom = navBarClearance)
     ) {
         Menu {
             if (showSendToUsername) {

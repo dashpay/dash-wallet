@@ -505,6 +505,7 @@ internal fun notSentMessageFor(reason: NotSentReason): Int = when (reason) {
     NotSentReason.PAYMENT_STILL_CONFIRMING -> R.string.external_send_not_sent_still_confirming
     NotSentReason.IN_PROGRESS -> R.string.external_send_not_sent_in_progress
     NotSentReason.BALANCE_CHANGED -> R.string.external_send_not_sent_balance_changed
+    NotSentReason.CONTACT_ADDRESS_USED -> R.string.external_send_not_sent_contact_address_used
     NotSentReason.EARLIER_TOP_UP_COMPLETED -> R.string.external_send_not_sent_earlier_top_up_completed
     // The screen of that destination / pair turns it into BelowMinimum ([isTopUpMinimumRefusal]);
     // any other screen that collects it shows it as an ordinary Not sent.

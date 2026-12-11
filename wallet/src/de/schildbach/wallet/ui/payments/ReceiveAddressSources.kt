@@ -22,7 +22,9 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import org.dash.wallet.common.data.WalletUIConfig
 import org.bitcoinj.core.Context
 import org.dash.wallet.common.services.ReceiveAddressUnavailableException
 import org.slf4j.LoggerFactory
@@ -96,17 +98,26 @@ sealed interface AmountRequestTarget {
  * balance (a [ReceiveBalanceTab] name), never an address: the address is always read here,
  * from the same wallet sources Advanced Receive shows. Fail closed: an unknown balance, or a
  * source that has no address or fails, yields [AmountRequestTarget.Unavailable], never Core's
- * address for another balance.
+ * address for another balance. So does a balance that Receive does not show in the current mode
+ * ([ReceiveBalanceTab.allowedInMode]): Basic mode never puts a Platform address or an identity
+ * ID in a request, whatever another app asks for.
  */
 class AmountRequestAddressResolver(
     private val sources: ReceiveAddressSources,
-    private val identity: ReceiveAddressSource
+    private val identity: ReceiveAddressSource,
+    private val advancedMode: suspend () -> Boolean
 ) {
     @Inject
-    constructor(sources: ReceiveAddressSources, identityConfig: BlockchainIdentityConfig) : this(
+    constructor(
+        sources: ReceiveAddressSources,
+        identityConfig: BlockchainIdentityConfig,
+        walletUIConfig: WalletUIConfig
+    ) : this(
         sources,
         // As ReceiveViewModel's Identity tab: the identity ID, only once it has a username.
-        ReceiveAddressSource { identityConfig.load()?.takeIf { it.hasUsername }?.userId }
+        ReceiveAddressSource { identityConfig.load()?.takeIf { it.hasUsername }?.userId },
+        // The first value: a failed read emits false (Basic mode).
+        { walletUIConfig.observeAdvancedMode().first() }
     )
 
     private companion object {
@@ -120,6 +131,19 @@ class AmountRequestAddressResolver(
         if (tab == null) {
             // Not logged: the value came from outside and may be anything, an address included.
             log.warn("unknown balance requested for an amount request; showing none")
+            return AmountRequestTarget.Unavailable
+        }
+        if (tab == ReceiveBalanceTab.CORE) return AmountRequestTarget.Core
+        val modeAllows = try {
+            tab.allowedInMode(advancedMode())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("advanced mode read failed; showing no {} request", tab, e)
+            false
+        }
+        if (!modeAllows) {
+            log.info("{} amount request is not shown in Basic mode", tab)
             return AmountRequestTarget.Unavailable
         }
         val source = when (tab) {

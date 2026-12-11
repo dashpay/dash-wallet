@@ -125,9 +125,9 @@ object MainActivityExt {
                 }
                 R.id.paymentsFragment -> {
                     viewModel.logEvent(AnalyticsConstants.Home.SEND_RECEIVE_BUTTON)
-                    // The menu item id stays paymentsFragment; Advanced mode opens
+                    // The menu item id stays paymentsFragment; both modes open
                     // advancedPaymentsFragment instead (see paymentsRoute).
-                    val route = paymentsRoute(viewModel.advancedMode.value)
+                    val route = paymentsRoute()
                     navController.navigate(
                         route.destinationId,
                         null,
