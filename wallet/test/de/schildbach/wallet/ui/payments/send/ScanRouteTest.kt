@@ -149,6 +149,8 @@ class ScanRouteTest {
     fun opensInQuickSend_coreAndShieldedOnly() {
         assertTrue(opensInQuickSend(coreAddress, network))
         assertTrue(opensInQuickSend("dash:$coreAddress?amount=1", network))
+        // A link naming a DashPay user: External Send pays a contact at their contact address.
+        assertTrue(opensInQuickSend("dash:$coreAddress?user=alice", network))
         assertTrue(opensInQuickSend(shieldedAddress, network))
         // Advanced mode's destinations open behind the main screen's lock screen.
         assertFalse(opensInQuickSend(platformAddress, network))
