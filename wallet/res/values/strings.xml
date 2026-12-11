@@ -535,7 +535,7 @@
     <string name="payment_request_resending_earlier_payment">This request was paid before, but that payment was never confirmed. Confirming sends the same payment again, so you cannot be charged twice.</string>
     <!-- Advanced payments, Receive tab (Figma 7062:49303) -->
     <string name="receive_balance_core">Core</string>
-    <string name="receive_balance_shield">Shield</string>
+    <string name="receive_balance_shield">Shielded</string>
     <string name="receive_balance_platform">Platform</string>
     <string name="receive_balance_identity">Identity</string>
     <string name="receive_core_address_label">DASH address</string>
