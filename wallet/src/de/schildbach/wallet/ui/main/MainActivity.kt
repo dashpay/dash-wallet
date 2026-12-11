@@ -23,7 +23,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.nfc.NdefMessage
 import android.nfc.NfcAdapter
 import android.os.Build
@@ -102,7 +101,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         private const val EXTRA_INVITE = "extra_invite"
         private const val EXTRA_NAVIGATION_DESTINATION = "extra_destination"
         private const val EXTRA_NAVIGATION_ARGS = "extra_destination_args"
-        private const val EXTRA_DASH_CONNECT_SCANNED = "extra_dash_connect_scanned"
+        private const val EXTRA_SCANNED_DASH_CONNECT = "extra_scanned_dash_connect"
 
         fun createIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
@@ -121,25 +120,26 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         /**
          * Opens the Connections screen with a DashConnect [uri] this app scanned (the quick scan,
          * made while the wallet may be locked). This activity is not kept unlocked, so the lock
-         * screen asks for the PIN before Connections shows anything. Marked as scanned
-         * ([EXTRA_DASH_CONNECT_SCANNED]): like the Home "Scan QR", it offers no callback, which
-         * only a URL an app or browser opened gets.
+         * screen asks for the PIN before Connections shows anything. Handed over as a scan
+         * ([scannedDashConnect]), as the Home "Scan QR" does: no callback is offered, which only
+         * a URL an app or browser opened gets. In an extra, not the intent's data: the platform
+         * logs an activity start's data URI (Android 10–12), and the code can carry a token.
          */
         fun createDashConnectIntent(context: Context, uri: String): Intent {
-            return Intent(Intent.ACTION_VIEW, Uri.parse(uri), context, MainActivity::class.java).apply {
-                putExtra(EXTRA_DASH_CONNECT_SCANNED, true)
+            return Intent(context, MainActivity::class.java).apply {
+                putExtra(EXTRA_SCANNED_DASH_CONNECT, uri)
                 addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
         }
 
         /**
-         * Whether a DashConnect VIEW [intent] is a URL an app or browser opened (it may offer the
-         * code's callback) rather than a code this app scanned ([createDashConnectIntent]). The
-         * extra can only turn the callback off, so another app setting it gains nothing.
+         * The DashConnect code this app scanned ([createDashConnectIntent]), or null. Only a
+         * DashConnect code counts; it opens Connections as a scan, which offers no callback, so
+         * another app setting the extra gains nothing over a VIEW link.
          */
         @VisibleForTesting
-        fun dashConnectOpenedFromUrl(intent: Intent): Boolean =
-            !intent.getBooleanExtra(EXTRA_DASH_CONNECT_SCANNED, false)
+        fun scannedDashConnect(intent: Intent): String? =
+            intent.getStringExtra(EXTRA_SCANNED_DASH_CONNECT)?.takeIf(DashConnectUri::isConnectUri)
 
         /** [createIntent] variant passing [args] to the destination as its fragment arguments. */
         fun createIntent(context: Context, @NavigationRes destination: Int, args: Bundle): Intent {
@@ -579,10 +579,14 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             // from a scanner or browser, handled by the Connections screen. dashpay://invite is
             // routed to InviteHandlerActivity by the manifest and never gets here.
             val uri = intent.data.toString()
-            val openedFromUrl = dashConnectOpenedFromUrl(intent)
             intent.data = null // consume, so recreation doesn't navigate again
-            intent.removeExtra(EXTRA_DASH_CONNECT_SCANNED)
-            navigateToConnections(uri, openedFromUrl)
+            navigateToConnections(uri, openedFromUrl = true)
+            return
+        }
+        if (intent.hasExtra(EXTRA_SCANNED_DASH_CONNECT)) {
+            val uri = scannedDashConnect(intent)
+            intent.removeExtra(EXTRA_SCANNED_DASH_CONNECT) // consume, as the VIEW path above
+            if (uri != null) navigateToConnections(uri, openedFromUrl = false)
             return
         }
         if (intent.hasExtra(EXTRA_INVITE)) {

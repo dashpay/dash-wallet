@@ -21,8 +21,7 @@ import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -31,7 +30,8 @@ import org.robolectric.annotation.Config
 
 /**
  * A DashConnect code the quick scan read opens Connections as a scan (no callback offered), as
- * the Home "Scan QR" does; only a URL another app or a browser opened may offer the callback.
+ * the Home "Scan QR" does, and is handed over in an extra, never as the intent's data URI (which
+ * the platform logs); only a URL another app or a browser opened takes the VIEW path.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [29])
@@ -40,18 +40,23 @@ class DashConnectIntentTest {
     private val uri = "dash-key:abc?callback=https%3A%2F%2Fexample.com%2Fdone"
 
     @Test
-    fun aQuickScannedCode_isNotOpenedFromUrl() {
+    fun aQuickScannedCode_isAScan_andNotInTheIntentData() {
         val intent = MainActivity.createDashConnectIntent(RuntimeEnvironment.getApplication(), uri)
 
-        assertEquals(Intent.ACTION_VIEW, intent.action)
-        assertEquals(Uri.parse(uri), intent.data)
-        assertFalse(MainActivity.dashConnectOpenedFromUrl(intent))
+        assertNull(intent.data)
+        assertNull(intent.action)
+        assertEquals(uri, MainActivity.scannedDashConnect(intent))
     }
 
     @Test
-    fun aUrlAnotherAppOpened_isOpenedFromUrl() {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+    fun aUrlAnotherAppOpened_isNotAScan() {
+        assertNull(MainActivity.scannedDashConnect(Intent(Intent.ACTION_VIEW, Uri.parse(uri))))
+    }
 
-        assertTrue(MainActivity.dashConnectOpenedFromUrl(intent))
+    @Test
+    fun anythingButADashConnectCode_isNotAScan() {
+        val intent = MainActivity.createDashConnectIntent(RuntimeEnvironment.getApplication(), "https://example.com")
+
+        assertNull(MainActivity.scannedDashConnect(intent))
     }
 }

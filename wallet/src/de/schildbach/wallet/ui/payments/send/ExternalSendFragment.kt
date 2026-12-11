@@ -123,8 +123,8 @@ class ExternalSendFragment : Fragment() {
                             onAddressContinue = ::continueFromAddress,
                             onKeyInput = viewModel::onKeyInput,
                             onCurrencySelected = viewModel::onCurrencySelected,
-                            onMaxClick = { withBalanceRevealed(viewModel::onMaxClick) },
-                            onRevealBalance = { withBalanceRevealed {} },
+                            onMaxClick = { withAuthentication(viewModel::onMaxClick) },
+                            onRevealBalance = { withAuthentication {} },
                             onShowSourceSheet = viewModel::onShowSourceSheet,
                             onDismissSourceSheet = viewModel::onDismissSourceSheet,
                             onSourceSelected = viewModel::onSourceSelected,
@@ -169,7 +169,8 @@ class ExternalSendFragment : Fragment() {
         val state = viewModel.uiState.value
         val txId = state.openTransactionResult
         if (txId != null) {
-            showTransactionResult(txId)
+            // Acknowledges the outcome: in the quick send only once the user authenticated.
+            withAuthentication { if (viewModel.takeTransactionResult(txId)) showTransactionResult(txId) }
             return
         }
         val status = state.status
@@ -298,6 +299,8 @@ class ExternalSendFragment : Fragment() {
         viewLifecycleOwner.lifecycleScope.launch {
             val activity = activity ?: return@launch
             if (authManager.authenticate(activity, pinOnly) == null) return@launch
+            // Authenticated: in the quick send the balances and this send's outcome may show.
+            viewModel.onBalanceRevealed()
             viewModel.submit(request)
         }
     }
@@ -307,7 +310,14 @@ class ExternalSendFragment : Fragment() {
      * process restart) returns Home, the way a completed send does elsewhere. NotSent stays
      * on this screen so the user can try again.
      */
-    private fun onResultClosed(result: ExternalSendResult) {
+    private fun onResultClosed(result: ExternalSendResult) = withAuthentication {
+        // The outcome may have changed while the PIN was asked: acknowledge only this one.
+        if ((viewModel.uiState.value.status as? ExternalSendStatus.Done)?.result == result) {
+            acknowledgeResult(result)
+        }
+    }
+
+    private fun acknowledgeResult(result: ExternalSendResult) {
         viewModel.onResultAcknowledged()
         if (result is ExternalSendResult.Sent) logQuickSend(AnalyticsConstants.LockScreen.SCAN_TO_SEND_SUCCESS)
         if (result !is ExternalSendResult.NotSent) {
@@ -339,12 +349,14 @@ class ExternalSendFragment : Fragment() {
     }
 
     /**
-     * Runs [then] once the balances may show: at once, except in the quick send before the user
-     * authenticated ([ExternalSendUIState.balanceHidden]), where the PIN or biometric is asked
-     * first, as the older Send screen asked to reveal its balance or use Max. A failed or
-     * cancelled authentication does nothing.
+     * Runs [then] once the user may see the wallet's state: at once, except in the quick send
+     * before the user authenticated ([ExternalSendUIState.balanceHidden]), where the PIN or
+     * biometric is asked first. So, as the older Send screen did there, revealing the balance
+     * and Max ask for it; and closing or opening an outcome, which may be an earlier send's
+     * "may have gone through" warning after a restart, cannot clear it from a locked phone. A
+     * failed or cancelled authentication does nothing.
      */
-    private fun withBalanceRevealed(then: () -> Unit) {
+    private fun withAuthentication(then: () -> Unit) {
         if (!viewModel.uiState.value.balanceHidden) {
             then()
             return
