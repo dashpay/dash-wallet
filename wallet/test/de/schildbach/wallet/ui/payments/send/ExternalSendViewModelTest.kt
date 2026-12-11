@@ -360,7 +360,7 @@ class ExternalSendViewModelTest {
             advancedMode.value = advanced
             val viewModel = buildViewModel()
             for (link in listOf(
-                "dash:$coreAddress?amount=0.5&label=Coffee",
+                "dash:$coreAddress?amount=0.5&bt=001122334455",
                 "dash:?r=https://example.com/invoice",
                 "pay:?r=https://example.com/invoice"
             )) {
@@ -395,9 +395,31 @@ class ExternalSendViewModelTest {
     fun theClipboardOffersPaymentLinks() {
         advancedMode.value = false
         val viewModel = buildViewModel()
-        val labelled = "dash:$coreAddress?amount=0.5&label=Coffee"
-        viewModel.onClipboardRead("$labelled $platformAddress")
-        assertEquals(listOf(labelled), viewModel.uiState.value.clipboardEntries)
+        val invoice = "dash:?r=https://example.com/invoice"
+        viewModel.onClipboardRead("$invoice $platformAddress")
+        assertEquals(listOf(invoice), viewModel.uiState.value.clipboardEntries)
+    }
+
+    @Test
+    fun aLabelledCoreLink_isPaidHere_withItsAmount_inBothModes() {
+        // The older Send screen never kept a label as the memo, so the link stays here.
+        for (advanced in listOf(true, false)) {
+            advancedMode.value = advanced
+            val viewModel = buildViewModel()
+            val link = "dash:$coreAddress?amount=0.5&label=Coffee"
+            viewModel.onAddressChanged(link)
+            with(viewModel.uiState.value) {
+                assertFalse(link, addressIsPaymentRequest)
+                assertFalse(link, addressError)
+                assertTrue(link, canContinueAddress)
+            }
+            assertNull(viewModel.onAddressContinue())
+            with(viewModel.uiState.value) {
+                assertEquals(ExternalSendStep.AMOUNT, step)
+                assertEquals(SendDestination.Core(coreAddress), destination)
+                assertEquals(Dash(50_000_000L), amount)
+            }
+        }
     }
 
     @Test
@@ -2366,8 +2388,7 @@ class ExternalSendViewModelTest {
             "DASH:-ABCDEF",
             "dash:?r=https://example.com/invoice",
             "dash:$shieldedAddress?r=https://example.com/invoice",
-            // A label (the transaction's memo) and a Bluetooth address: only that flow keeps them.
-            "dash:$coreAddress?amount=1&label=Alice",
+            // A Bluetooth address: only that flow uses it.
             "dash:$coreAddress?bt=001122334455"
         )) {
             assertEquals(invoice, AdvancedScanAction.PaymentRequest(invoice), AdvancedSendViewModel.scanActionFor(invoice, network, true, connect, advancedMode = true))
@@ -2381,6 +2402,9 @@ class ExternalSendViewModelTest {
         )
         val request = "dash:$shieldedAddress?amount=1"
         assertEquals(AdvancedScanAction.ExternalSend(request), AdvancedSendViewModel.scanActionFor(request, network, true, connect, advancedMode = true))
+        // A label is not kept by the older screen, so a labelled Core link is an external send.
+        val labelled = "dash:$coreAddress?amount=1&label=Alice"
+        assertEquals(AdvancedScanAction.ExternalSend(labelled), AdvancedSendViewModel.scanActionFor(labelled, network, true, connect, advancedMode = true))
         assertEquals(
             AdvancedScanAction.Error(wrongNetwork = true),
             AdvancedSendViewModel.scanActionFor("dash:$mainnetCoreAddress", network, true, connect, advancedMode = true)

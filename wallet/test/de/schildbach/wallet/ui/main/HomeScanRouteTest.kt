@@ -62,7 +62,7 @@ class HomeScanRouteTest {
         for (
             input in listOf(
                 coreAddress, platformAddress, shieldedAddress, "dash:$shieldedAddress?amount=1",
-                mainnetCoreAddress, "dash-key:abc", "dash:$coreAddress?label=Alice", "garbage"
+                mainnetCoreAddress, "dash-key:abc", "dash:$coreAddress?bt=001122334455", "garbage"
             )
         ) {
             assertEquals(input, route(input, advanced = true), route(input, advanced = false))
@@ -76,6 +76,8 @@ class HomeScanRouteTest {
                 coreAddress, "dash:$coreAddress?amount=1", platformAddress, "dash:$platformAddress?amount=1",
                 // A username: an external send unless it is a contact who wrote to us (ContactPayeeLookup).
                 "dash:$coreAddress?user=alice",
+                // A label: the older Send screen never kept it, so the address and amount are paid here.
+                "dash:$coreAddress?amount=1&label=Alice",
                 shieldedAddress, "dash:$shieldedAddress?amount=1"
             )
         ) {
@@ -96,7 +98,7 @@ class HomeScanRouteTest {
             input in listOf(
                 "dash-key:abc", // DashConnect
                 "dash:$coreAddress?r=https://example.com/invoice", // BIP70
-                "dash:$coreAddress?amount=1&label=Alice", // a label: the memo only that flow keeps
+                "dash:$coreAddress?amount=1&bt=001122334455", // a Bluetooth address: only that flow uses it
                 "pay:?r=https://example.com/invoice", // AnyPay
                 "garbage" // private key / raw tx / unrecognised: StringInputParser decides
             )

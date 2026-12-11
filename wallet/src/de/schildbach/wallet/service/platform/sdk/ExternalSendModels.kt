@@ -237,8 +237,10 @@ private val DASH_NETWORKS = listOf(AddressNetwork.DASH_MAINNET, AddressNetwork.D
  * carries a BIP70 payment request (`r=`) is [DestinationParse.Invalid] here: the
  * merchant's invoice flow owns it, and paying the fallback address would bypass the
  * invoice. So is a Core URI that carries what only the older Send screen honours
- * ([legacyFlowOwns]): a `label` (kept there as the transaction's memo) or a Bluetooth address
- * (`bt`). Paying the bare address here would drop them. A DashPay user (`user=`, what this
+ * ([legacyFlowOwns]): a Bluetooth address (`bt`). Paying the bare address here would drop it.
+ * A `label` or `message` is not one: that screen never saved either where the user sees it
+ * (the label reached only the outgoing request, not the transaction's memo), so such a link is
+ * paid here with its address and amount. A DashPay user (`user=`, what this
  * wallet's own Core receive QR carries) is a destination here: the screens route a link naming
  * a user who has sent this wallet a contact request to the contact payment flow first
  * ([coreUriUsername], `ContactPayeeLookup`).
@@ -370,7 +372,7 @@ private fun parseUriAmountDuffs(value: String, network: AddressNetwork): Long? {
  * Whether [input] is a payment request that the older Send screen (DashPaymentIntentParser →
  * SendCoins) owns and [detectSendDestination] therefore refuses: an AnyPay `pay:` link, a
  * serialized `DASH:-` request, a `dash:` URI with a BIP70 `r=`, or a Core `dash:` URI of
- * [network] that [legacyFlowOwns] (a label, a Bluetooth address). Typed,
+ * [network] that [legacyFlowOwns] (a Bluetooth address). Typed,
  * pasted or scanned, it is paid there, as the older "Send to address" screen did. Pure and total.
  */
 fun isLegacyPaymentRequest(input: String, network: AddressNetwork): Boolean = try {
@@ -395,11 +397,12 @@ private const val ANYPAY_SCHEME = "pay"
 
 /**
  * Whether a Core `dash:` URI carries what the older Send screen (`PaymentIntent.fromPaymentUri`
- * → SendCoins) honours and the external send cannot: a `label` (the transaction's memo) or a
- * Bluetooth address (`bt`). A DashPay user (`user`) is not one of them: see [coreUriUsername].
+ * → SendCoins) honours and the external send cannot: a Bluetooth address (`bt`). A `label` is
+ * not one (that screen never kept it as the transaction's memo), nor is a DashPay user (`user`):
+ * see [coreUriUsername].
  */
 private fun legacyFlowOwns(uri: PaymentURI): Boolean =
-    uri.label != null || uri.getParameterByName(BLUETOOTH_MAC_URI_PARAM) != null
+    uri.getParameterByName(BLUETOOTH_MAC_URI_PARAM) != null
 
 /**
  * The DashPay username (`user=`) a `dash:` URI to a Core address of [network] names, or null:

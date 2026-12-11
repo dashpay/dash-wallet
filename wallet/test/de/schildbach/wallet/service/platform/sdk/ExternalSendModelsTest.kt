@@ -244,11 +244,18 @@ class ExternalSendModelsTest {
     }
 
     @Test
-    fun dashUri_withALabelOrBluetooth_isLeftToTheOlderSendScreen() {
-        // A label (the transaction's memo there) and a Bluetooth address: that flow too.
-        assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreMainP2pkh?label=alice", main))
+    fun dashUri_withBluetooth_isLeftToTheOlderSendScreen_aLabelIsNot() {
+        // A Bluetooth address: only that flow uses it.
         assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreMainP2pkh?bt=001122334455", main))
-        // Other optional parameters stay a plain destination.
+        // A label or message stays a plain destination: the older screen never kept either.
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), Dash(50_000_000L)),
+            detectSendDestination("dash:$coreMainP2pkh?amount=0.5&label=Coffee", main)
+        )
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), null),
+            detectSendDestination("DASH:$coreMainP2pkh?label=alice", main)
+        )
         assertEquals(
             DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), null),
             detectSendDestination("dash:$coreMainP2pkh?message=thanks", main)
@@ -258,9 +265,8 @@ class ExternalSendModelsTest {
     @Test
     fun legacyPaymentRequests_areRecognised_plainDestinationsAndGarbageAreNot() {
         for (request in listOf(
-            "dash:$coreMainP2pkh?amount=0.5&label=Coffee",
-            "DASH:$coreMainP2pkh?label=Coffee",
             "dash:$coreMainP2pkh?bt=001122334455",
+            "DASH:$coreMainP2pkh?amount=0.5&bt=001122334455",
             "dash:?r=https%3A%2F%2Fexample.com%2Fi",
             "dash:$coreMainP2pkh?r=https%3A%2F%2Fexample.com%2Fi",
             "pay:?r=https://example.com/i",
@@ -274,9 +280,12 @@ class ExternalSendModelsTest {
             "dash:$coreMainP2pkh?user=alice",
             "dash:$coreMainP2pkh?amount=0.5",
             "dash:$coreMainP2pkh?message=thanks",
-            // Another network's labelled URI is not this wallet's to pay.
-            "dash:$coreTestP2pkh?label=x",
-            "dash:notanaddress?label=x",
+            // A label: paid as an external send (the older screen never kept it).
+            "dash:$coreMainP2pkh?amount=0.5&label=Coffee",
+            "DASH:$coreMainP2pkh?label=Coffee",
+            // Another network's Bluetooth URI is not this wallet's to pay.
+            "dash:$coreTestP2pkh?bt=001122334455",
+            "dash:notanaddress?bt=001122334455",
             "garbage",
             ""
         )) {
