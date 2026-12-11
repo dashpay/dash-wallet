@@ -78,6 +78,9 @@ class ExternalSendFragment : Fragment() {
     @Inject
     lateinit var config: Configuration
 
+    @Inject
+    lateinit var contactPayeeLookup: ContactPayeeLookup
+
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -87,7 +90,12 @@ class ExternalSendFragment : Fragment() {
             // input before then.
             viewLifecycleOwner.lifecycleScope.launch {
                 viewModel.uiState.first { it.acceptsInput }
-                handleScan(input)
+                // A Core link naming a contact who wrote to us: the contact payment flow.
+                if (contactPayeeLookup.paysContact(input)) {
+                    openPaymentRequest(input)
+                } else {
+                    handleScan(input)
+                }
             }
         }
     }
@@ -195,9 +203,22 @@ class ExternalSendFragment : Fragment() {
     }
 
     /** Continue on the address page; a payment request opens the older Send screen. */
+    /**
+     * Continue on the address page. A Core link naming a contact who wrote to us
+     * ([ContactPayeeLookup]) and a payment request the older Send screen owns open it there.
+     */
     private fun continueFromAddress() {
-        val request = viewModel.onAddressContinue() ?: return
-        openPaymentRequest(request)
+        val state = viewModel.uiState.value
+        if (!state.canContinueAddress) return
+        val input = state.addressInput.trim()
+        viewLifecycleOwner.lifecycleScope.launch {
+            if (contactPayeeLookup.paysContact(input)) {
+                openPaymentRequest(input)
+                return@launch
+            }
+            val request = viewModel.onAddressContinue() ?: return@launch
+            openPaymentRequest(request)
+        }
     }
 
     /** A payment request the older Send screen owns: opened there, its parse error shown here. */

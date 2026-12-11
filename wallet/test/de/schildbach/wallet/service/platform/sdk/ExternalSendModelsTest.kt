@@ -220,13 +220,31 @@ class ExternalSendModelsTest {
     }
 
     @Test
-    fun dashUri_ofADashPayContact_isLeftToTheContactFlow() {
-        // What a contact's Core receive QR carries: the contact payment flow owns it.
-        assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreMainP2pkh?user=alice", main))
+    fun dashUri_withAUsername_isACoreDestination_withTheUsernameReadSeparately() {
+        // What a Dash Wallet Core receive QR carries. The screens send a contact who wrote to us
+        // to the contact payment flow (ContactPayeeLookup); otherwise it pays the link's address.
         assertEquals(
-            DestinationParse.Invalid,
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), null),
+            detectSendDestination("dash:$coreMainP2pkh?user=alice", main)
+        )
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), Dash.COIN),
             detectSendDestination("dash:$coreMainP2pkh?amount=1&user=alice", main)
         )
+        assertEquals("alice", coreUriUsername("dash:$coreMainP2pkh?user=alice", main))
+        assertEquals("alice", coreUriUsername("DASH:$coreMainP2pkh?amount=1&user=alice", main))
+        // Only a Core link of this network: never Shielded, Platform or an identity, never another network.
+        assertNull(coreUriUsername("dash:$shieldedMain?user=alice", main))
+        assertNull(coreUriUsername("dash:$platformMainP2pkh?user=alice", main))
+        assertNull(coreUriUsername("dash:$coreTestP2pkh?user=alice", main))
+        assertNull(coreUriUsername("dash:$coreMainP2pkh", main))
+        assertNull(coreUriUsername("dash:$coreMainP2pkh?user=", main))
+        assertNull(coreUriUsername(coreMainP2pkh, main))
+        assertNull(coreUriUsername("garbage", main))
+    }
+
+    @Test
+    fun dashUri_withALabelOrBluetooth_isLeftToTheOlderSendScreen() {
         // A label (the transaction's memo there) and a Bluetooth address: that flow too.
         assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreMainP2pkh?label=alice", main))
         assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreMainP2pkh?bt=001122334455", main))
@@ -240,7 +258,6 @@ class ExternalSendModelsTest {
     @Test
     fun legacyPaymentRequests_areRecognised_plainDestinationsAndGarbageAreNot() {
         for (request in listOf(
-            "dash:$coreMainP2pkh?user=alice",
             "dash:$coreMainP2pkh?amount=0.5&label=Coffee",
             "DASH:$coreMainP2pkh?label=Coffee",
             "dash:$coreMainP2pkh?bt=001122334455",
@@ -253,6 +270,8 @@ class ExternalSendModelsTest {
         }
         for (other in listOf(
             coreMainP2pkh,
+            // A username alone is a destination (a contact is routed by ContactPayeeLookup).
+            "dash:$coreMainP2pkh?user=alice",
             "dash:$coreMainP2pkh?amount=0.5",
             "dash:$coreMainP2pkh?message=thanks",
             // Another network's labelled URI is not this wallet's to pay.

@@ -74,6 +74,8 @@ class HomeScanRouteTest {
         for (
             input in listOf(
                 coreAddress, "dash:$coreAddress?amount=1", platformAddress, "dash:$platformAddress?amount=1",
+                // A username: an external send unless it is a contact who wrote to us (ContactPayeeLookup).
+                "dash:$coreAddress?user=alice",
                 shieldedAddress, "dash:$shieldedAddress?amount=1"
             )
         ) {
@@ -94,7 +96,6 @@ class HomeScanRouteTest {
             input in listOf(
                 "dash-key:abc", // DashConnect
                 "dash:$coreAddress?r=https://example.com/invoice", // BIP70
-                "dash:$coreAddress?user=alice", // a DashPay contact's QR: the contact payment flow
                 "dash:$coreAddress?amount=1&label=Alice", // a label: the memo only that flow keeps
                 "pay:?r=https://example.com/invoice", // AnyPay
                 "garbage" // private key / raw tx / unrecognised: StringInputParser decides

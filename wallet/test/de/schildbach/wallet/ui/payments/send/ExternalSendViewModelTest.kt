@@ -361,7 +361,6 @@ class ExternalSendViewModelTest {
             val viewModel = buildViewModel()
             for (link in listOf(
                 "dash:$coreAddress?amount=0.5&label=Coffee",
-                "dash:$coreAddress?user=alice",
                 "dash:?r=https://example.com/invoice",
                 "pay:?r=https://example.com/invoice"
             )) {
@@ -2361,14 +2360,19 @@ class ExternalSendViewModelTest {
             "DASH:-ABCDEF",
             "dash:?r=https://example.com/invoice",
             "dash:$shieldedAddress?r=https://example.com/invoice",
-            // A DashPay contact's QR: the contact payment flow, also from the address page.
-            "dash:$coreAddress?user=alice",
             // A label (the transaction's memo) and a Bluetooth address: only that flow keeps them.
             "dash:$coreAddress?amount=1&label=Alice",
             "dash:$coreAddress?bt=001122334455"
         )) {
             assertEquals(invoice, AdvancedScanAction.PaymentRequest(invoice), AdvancedSendViewModel.scanActionFor(invoice, network, true, connect, advancedMode = true))
         }
+        // A username alone classifies as a destination; a contact who wrote to us is routed to
+        // the contact payment flow before this (ContactPayeeLookup).
+        val contactLink = "dash:$coreAddress?user=alice"
+        assertEquals(
+            AdvancedScanAction.ExternalSend(contactLink),
+            AdvancedSendViewModel.scanActionFor(contactLink, network, true, connect, advancedMode = true)
+        )
         val request = "dash:$shieldedAddress?amount=1"
         assertEquals(AdvancedScanAction.ExternalSend(request), AdvancedSendViewModel.scanActionFor(request, network, true, connect, advancedMode = true))
         assertEquals(

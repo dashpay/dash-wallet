@@ -63,6 +63,7 @@ import org.dash.wallet.common.ui.components.LocalDashColors
 import org.dash.wallet.common.ui.components.Menu
 import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.ui.scan.ScanActivity
+import javax.inject.Inject
 
 /**
  * The Send page of [de.schildbach.wallet.ui.payments.AdvancedPaymentsFragment] (Figma
@@ -84,12 +85,20 @@ class AdvancedSendFragment : Fragment() {
 
     private val viewModel by viewModels<AdvancedSendViewModel>()
 
+    @Inject lateinit var contactPayeeLookup: ContactPayeeLookup
+
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val input = result.data?.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT)
         if (result.resultCode == Activity.RESULT_OK && input != null) {
             viewLifecycleOwner.lifecycleScope.launch {
+                // A Core link naming a contact who wrote to us: the contact payment flow
+                // ([ContactPayeeLookup]), which pays their DIP-15 contact address.
+                if (contactPayeeLookup.paysContact(input)) {
+                    payInvoice(input)
+                    return@launch
+                }
                 // The setting as stored ([AdvancedSendViewModel.readAdvancedMode]): this page may
                 // have been recreated behind the camera and not have read it yet.
                 handleScan(input, viewModel.readAdvancedMode())
@@ -172,7 +181,10 @@ class AdvancedSendFragment : Fragment() {
         }
     }
 
-    /** A BIP70 invoice: the same path as the Basic Send tab ([openScannedPaymentRequest]). */
+    /**
+     * A payment request the older Send screen owns (a BIP70 invoice, a contact's link): the same
+     * path as the Basic Send tab ([openScannedPaymentRequest]).
+     */
     private fun payInvoice(input: String) {
         viewLifecycleOwner.lifecycleScope.launch {
             openScannedPaymentRequest(requireContext(), input, source)?.let(::showError)
