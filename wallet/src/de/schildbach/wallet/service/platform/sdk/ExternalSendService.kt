@@ -63,6 +63,13 @@ enum class NotSentReason {
     BALANCE_CHANGED,
 
     /**
+     * A contact payment: the contact's payment address turned out paid, or being paid, before
+     * this payment could claim it (`ContactAddressAlreadyPaidException`). Nothing was sent; the
+     * screen resolves the contact's next address and the user confirms again.
+     */
+    CONTACT_ADDRESS_USED,
+
+    /**
      * Core → own identity: an earlier top-up of that identity was left unfinished, and the
      * top-up's resume gate completed IT (its own amount) instead. This request was not
      * executed; sending again tops up the requested amount.

@@ -530,6 +530,18 @@ class PlatformRepo @Inject constructor(
         return loadContactRequestsAndReturn(profile)
     }
 
+    /**
+     * The local contact data of the user whose username normalizes ([Names.normalizeString]) to
+     * [normalizedUsername], or null. A profile keeps the display label (e.g. "Alice"), while a
+     * payment link may carry the normalized one ("a1ice"): the exact match is tried first, then
+     * the stored profiles are compared by their normalized names.
+     */
+    suspend fun localContactByNormalizedUsername(normalizedUsername: String): UsernameSearchResult? {
+        val profile = dashPayProfileDao.loadByUsername(normalizedUsername)
+            ?: dashPayProfileDao.loadAll().firstOrNull { Names.normalizeString(it.username) == normalizedUsername }
+        return loadContactRequestsAndReturn(profile)
+    }
+
     suspend fun getLocalUserDataByUserId(userId: String): UsernameSearchResult? {
         log.info("requesting local user data for $userId")
         val profile = dashPayProfileDao.loadByUserId(userId)

@@ -115,10 +115,17 @@ class TransactionResultActivity : LockScreenActivity() {
          * (`Sha256Hash.wrap` of the display-order hex).
          */
         @JvmStatic
-        fun createIntent(context: Context, txId: Sha256Hash, userAuthorized: Boolean): Intent {
+        @JvmOverloads
+        fun createIntent(
+            context: Context,
+            txId: Sha256Hash,
+            userAuthorized: Boolean,
+            userData: UsernameSearchResult? = null
+        ): Intent {
             return Intent(context, TransactionResultActivity::class.java).apply {
                 putExtra(EXTRA_TX_ID, txId)
                 putExtra(EXTRA_USER_AUTHORIZED, userAuthorized)
+                if (userData != null) putExtra(EXTRA_USER_DATA, userData)
             }
         }
 

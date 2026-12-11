@@ -18,9 +18,18 @@
 package de.schildbach.wallet.ui.main
 
 import de.schildbach.wallet.service.platform.sdk.Bech32m
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.payments.parsers.Base58
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HomeScanRouteTest {
@@ -35,51 +44,94 @@ class HomeScanRouteTest {
         requireNotNull(Bech32m.encode("dash", byteArrayOf(0x10) + ByteArray(43) { (it * 3 + 7).toByte() }))
     private val connect = { input: String -> input.startsWith("dash-key:") }
 
-    private fun route(input: String, advanced: Boolean) =
+    // The route no longer depends on the mode: Basic mode's External Send refuses a Platform
+    // address or identity itself (ExternalSendViewModelTest).
+    private val identityId = Base58.encode(ByteArray(32) { (255 - it).toByte() })
+
+    private fun route(input: String, advanced: Boolean = true) =
         homeScanRoute(input, advanced, network, supportsConnect = true, isDashConnect = connect)
 
     @Test
-    fun advancedModeOff_everyScanTakesTheLegacyPath() {
+    fun basicMode_anIdentityIdOpensTheContactPaymentFlow() {
+        assertEquals(HomeScanRoute.PayToUser(identityId), route(identityId, advanced = false))
+        assertEquals(HomeScanRoute.ExternalSend(identityId), route(identityId, advanced = true))
+    }
+
+    @Test
+    fun basicMode_routesEveryOtherScanAsAdvancedMode() {
         for (
             input in listOf(
                 coreAddress, platformAddress, shieldedAddress, "dash:$shieldedAddress?amount=1",
-                mainnetShieldedAddress, mainnetCoreAddress, "dash-key:abc", "garbage"
+                mainnetCoreAddress, "dash-key:abc", "dash:$coreAddress?bt=001122334455", "garbage"
             )
         ) {
-            assertEquals(input, HomeScanRoute.Legacy, route(input, advanced = false))
+            assertEquals(input, route(input, advanced = true), route(input, advanced = false))
         }
     }
 
     @Test
-    fun advancedModeOn_destinationsOpenExternalSend() {
+    fun destinationsOpenExternalSend() {
         for (
             input in listOf(
                 coreAddress, "dash:$coreAddress?amount=1", platformAddress, "dash:$platformAddress?amount=1",
+                // A username: an external send unless it is a contact who wrote to us (ContactPayeeLookup).
+                "dash:$coreAddress?user=alice",
+                // A label: the older Send screen never kept it, so the address and amount are paid here.
+                "dash:$coreAddress?amount=1&label=Alice",
                 shieldedAddress, "dash:$shieldedAddress?amount=1"
             )
         ) {
-            assertEquals(input, HomeScanRoute.ExternalSend(input), route(input, advanced = true))
+            assertEquals(input, HomeScanRoute.ExternalSend(input), route(input))
         }
     }
 
     @Test
-    fun advancedModeOn_wrongNetworkShowsThatError() {
+    fun wrongNetworkShowsThatError() {
         for (input in listOf(mainnetShieldedAddress, mainnetCoreAddress, "dash:$mainnetShieldedAddress?amount=1")) {
-            assertEquals(input, HomeScanRoute.WrongNetwork, route(input, advanced = true))
+            assertEquals(input, HomeScanRoute.WrongNetwork, route(input))
         }
     }
 
     @Test
-    fun advancedModeOn_everythingElseTakesTheLegacyPath() {
+    fun everythingElseTakesTheLegacyPath() {
         for (
             input in listOf(
                 "dash-key:abc", // DashConnect
                 "dash:$coreAddress?r=https://example.com/invoice", // BIP70
+                "dash:$coreAddress?amount=1&bt=001122334455", // a Bluetooth address: only that flow uses it
                 "pay:?r=https://example.com/invoice", // AnyPay
                 "garbage" // private key / raw tx / unrecognised: StringInputParser decides
             )
         ) {
-            assertEquals(input, HomeScanRoute.Legacy, route(input, advanced = true))
+            assertEquals(input, HomeScanRoute.Legacy, route(input))
         }
+    }
+
+    /**
+     * A recreated MainActivity's view model has not read the setting when the scan result
+     * arrives: the route waits for the stored value, so an identity ID scanned in Advanced
+     * mode still opens External Send, not Basic mode's contact payment flow.
+     */
+    @Test
+    fun awaitAdvancedMode_waitsForTheStoredSetting_notTheCachedInitialValue() = runBlocking {
+        val readLands = CompletableDeferred<Unit>()
+        val slowRead = flow {
+            readLands.await()
+            emit(true)
+        }
+        val advanced = async { awaitAdvancedMode(slowRead, fallback = { false }) }
+        yield()
+        assertFalse("still waiting for the read", advanced.isCompleted)
+        readLands.complete(Unit)
+        assertTrue(advanced.await())
+        assertEquals(HomeScanRoute.ExternalSend(identityId), route(identityId, advanced.await()))
+        assertFalse(awaitAdvancedMode(flowOf(false), fallback = { true }))
+    }
+
+    @Test
+    fun awaitAdvancedMode_aReadThatNeverLands_usesTheFallback() = runBlocking {
+        val stuck = flow<Boolean> { awaitCancellation() }
+        assertTrue(awaitAdvancedMode(stuck, fallback = { true }, timeoutMs = 50))
+        assertFalse(awaitAdvancedMode(stuck, fallback = { false }, timeoutMs = 50))
     }
 }

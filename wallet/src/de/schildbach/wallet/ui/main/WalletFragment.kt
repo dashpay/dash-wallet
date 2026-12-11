@@ -57,6 +57,7 @@ import org.dash.wallet.common.data.PaymentIntent
 import de.schildbach.wallet.ui.*
 import de.schildbach.wallet.ui.payments.PaymentsFragment
 import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
+import de.schildbach.wallet.ui.payments.send.openContactPayment
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import de.schildbach.wallet.ui.payments.paymentsRoute
 import de.schildbach.wallet.ui.payments.SweepWalletActivity
@@ -323,15 +324,28 @@ class WalletFragment : Fragment(R.layout.home_content) {
     }
 
     /**
-     * A Home "Scan QR" result. In Advanced mode the Advanced Send tab's classification picks
-     * Platform/Shielded/Core/identity destinations for the external send flow; everything
-     * else, and every scan with Advanced mode off, takes the legacy [handleString] path.
+     * A Home "Scan QR" result. The payments Send tab's classification picks
+     * Platform/Shielded/Core/identity destinations for the external send flow (which, in Basic
+     * mode, refuses a Platform address and says why; a Core link naming a DashPay user is paid
+     * there too, to the user's contact address when they are a contact); in Basic mode an
+     * identity ID opens the contact payment flow, as it always did; everything else takes the
+     * legacy [handleString] path.
      */
     private fun handleScanResult(input: String) {
+        lifecycleScope.launch {
+            // The setting as stored, not advancedMode.value: after Android recreated this
+            // activity behind the camera, the new view model may not have read it yet.
+            val advancedMode = viewModel.readAdvancedMode()
+            if (view == null) return@launch
+            routeScanResult(input, advancedMode)
+        }
+    }
+
+    private fun routeScanResult(input: String, advancedMode: Boolean) {
         // fully qualified: this file already imports org.dash.wallet.common.util.Constants
         val route = homeScanRoute(
             input,
-            viewModel.advancedMode.value,
+            advancedMode,
             AddressNetwork.fromId(de.schildbach.wallet.Constants.NETWORK_PARAMETERS.id),
             de.schildbach.wallet.Constants.SUPPORTS_CONNECT,
             DashConnectUri::isConnectUri
@@ -344,6 +358,7 @@ class WalletFragment : Fragment(R.layout.home_content) {
                 getString(R.string.external_send_wrong_network),
                 getString(R.string.button_dismiss)
             ).show(requireActivity())
+            is HomeScanRoute.PayToUser -> openContactPayment(requireContext(), route.userId, source = "")
             HomeScanRoute.Legacy -> handleString(input, R.string.button_scan, R.string.input_parser_cannot_classify)
         }
     }
@@ -413,9 +428,9 @@ class WalletFragment : Fragment(R.layout.home_content) {
         )
     }
 
-    /** Opens the payments screen the Advanced mode setting picks, on [activeTab]. */
+    /** Opens the payments screen ([paymentsRoute]) on [activeTab]. */
     private fun navigateToPayments(activeTab: Int) {
-        val route = paymentsRoute(viewModel.advancedMode.value)
+        val route = paymentsRoute()
         findNavController().navigate(
             route.destinationId,
             bundleOf(PaymentsFragment.ARG_ACTIVE_TAB to activeTab),

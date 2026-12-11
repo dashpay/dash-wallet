@@ -18,12 +18,19 @@
 package de.schildbach.wallet.ui.payments.send
 
 import androidx.lifecycle.SavedStateHandle
+import de.schildbach.wallet.data.UsernameSearchResult
+import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.sdk.Bech32m
 import de.schildbach.wallet.service.platform.sdk.CORE_MIN_IDENTITY_TOP_UP_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.ContactAddressAlreadyPaidException
+import de.schildbach.wallet.service.platform.sdk.ContactAddressSource
+import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
+import de.schildbach.wallet.service.platform.sdk.ContactPaymentNotRecordableException
+import de.schildbach.wallet.service.platform.sdk.ContactPaymentTarget
+import de.schildbach.wallet.service.platform.sdk.ContactSendSignals
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
-import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
@@ -34,6 +41,7 @@ import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
+import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.service.platform.sdk.useSdkWithdrawalCoreFeeRate
 import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
@@ -46,12 +54,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import org.bitcoinj.core.Address
+import org.bitcoinj.core.ECKey
+import org.bitcoinj.params.TestNet3Params
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.money.Dash
@@ -198,6 +211,12 @@ class ExternalSendViewModelTest {
     private val marker = FakeMarker()
     private lateinit var executor: ExternalSendExecutor
 
+    /** The Settings "Advanced mode" switch; most tests cover Advanced mode. */
+    private val advancedMode = MutableStateFlow(true)
+
+    /** What the view model reads the mode from: [advancedMode] unless a test holds the read. */
+    private var advancedModeSource: Flow<Boolean> = advancedMode
+
     private val mainDispatcher = UnconfinedTestDispatcher()
 
     @Before
@@ -214,17 +233,39 @@ class ExternalSendViewModelTest {
         Dispatchers.resetMain()
     }
 
+    private var autoHideSource: Flow<Boolean?> = flowOf(false)
+
+    @Test
+    fun autoHideBalance_followsTheSetting_andMasksWhenItCannotBeRead() {
+        autoHideSource = flowOf(true)
+        assertEquals(true, buildViewModel().uiState.value.autoHideBalance)
+        autoHideSource = flowOf(false)
+        assertEquals(false, buildViewModel().uiState.value.autoHideBalance)
+        // Never set: shown, as Home does.
+        autoHideSource = flowOf(null)
+        assertEquals(false, buildViewModel().uiState.value.autoHideBalance)
+        autoHideSource = flow { throw java.io.IOException("datastore") }
+        assertEquals(true, buildViewModel().uiState.value.autoHideBalance)
+    }
+
     private fun buildViewModel(
         savedState: SavedStateHandle = SavedStateHandle(),
-        rate: ExchangeRate? = null
+        rate: ExchangeRate? = null,
+        isConnectLink: (String) -> Boolean = { false },
+        contactPayees: ContactPayeeResolver = ContactPayeeResolver { PayeeLookup.NotContact(null) }
     ): ExternalSendViewModel {
         val walletUIConfig = mockk<WalletUIConfig> {
             every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns flowOf("USD")
+            every { observeAdvancedMode() } returns advancedModeSource
+            every { observePreservingErrors(WalletUIConfig.AUTO_HIDE_BALANCE) } returns autoHideSource
         }
         val rates = mockk<ExchangeRatesProvider> {
             every { observeExchangeRate(any()) } returns flowOf(rate)
         }
-        return ExternalSendViewModel(service, executor, walletUIConfig, rates, savedState, network)
+        return ExternalSendViewModel(
+            service, executor, walletUIConfig, rates, savedState, network,
+            isConnectLink = isConnectLink, contactPayees = contactPayees
+        )
     }
 
     private fun ExternalSendViewModel.goToAmount(address: String) {
@@ -315,36 +356,586 @@ class ExternalSendViewModelTest {
         assertEquals(listOf(shieldedAddress), viewModel.uiState.value.clipboardEntries)
     }
 
-    // ── source choice ────────────────────────────────────────────────────────
+    // ── Basic mode (Advanced mode off) ───────────────────────────────────────
 
     @Test
-    fun initialSource_isTheFirstSupported_inCoreShieldedPlatformIdentityOrder() {
-        val core = buildViewModel().apply { goToAmount(coreAddress) }
-        assertEquals(SendBalance.CORE, core.uiState.value.source)
-
-        // Core pays a P2PKH Platform address (fundFromAssetLockExternal) ...
-        val platform = buildViewModel().apply { goToAmount(platformAddress) }
-        assertEquals(SendBalance.CORE, platform.uiState.value.source)
-
-        // ... but not a P2SH one; Shielded can.
-        val p2sh = buildViewModel().apply { goToAmount(platformP2shAddress) }
-        assertEquals(SendBalance.SHIELDED, p2sh.uiState.value.source)
+    fun basicMode_refusesPlatformAndIdentityDestinations_andSaysWhy() {
+        advancedMode.value = false
+        val viewModel = buildViewModel()
+        for (input in listOf(platformAddress, platformP2shAddress, identityId, "dash:$platformAddress?amount=1")) {
+            viewModel.onAddressChanged(input)
+            with(viewModel.uiState.value) {
+                assertTrue(input, destinationNeedsAdvancedMode)
+                assertTrue(input, addressError)
+                assertFalse(input, canContinueAddress)
+            }
+            viewModel.onAddressContinue()
+            assertEquals(input, ExternalSendStep.ADDRESS, viewModel.uiState.value.step)
+        }
+        // Core and Shielded are Basic-mode destinations.
+        for (input in listOf(coreAddress, shieldedAddress)) {
+            viewModel.onAddressChanged(input)
+            with(viewModel.uiState.value) {
+                assertFalse(input, destinationNeedsAdvancedMode)
+                assertFalse(input, addressError)
+                assertTrue(input, canContinueAddress)
+            }
+        }
+        // An invalid input is invalid, not "needs Advanced mode".
+        viewModel.onAddressChanged("garbage")
+        assertTrue(viewModel.uiState.value.addressError)
+        assertFalse(viewModel.uiState.value.destinationNeedsAdvancedMode)
     }
 
     @Test
-    fun initialSource_forAnIdentity_isCoreOnlyWhenTheIdentityIsOurOwn() {
+    fun aTypedOrPastedPaymentLink_continuesToTheOlderSendScreen_inBothModes() {
+        for (advanced in listOf(true, false)) {
+            advancedMode.value = advanced
+            val viewModel = buildViewModel()
+            for (link in listOf(
+                "dash:$coreAddress?amount=0.5&bt=001122334455",
+                "dash:?r=https://example.com/invoice",
+                "pay:?r=https://example.com/invoice"
+            )) {
+                viewModel.onAddressChanged(link)
+                with(viewModel.uiState.value) {
+                    assertTrue(link, addressIsPaymentRequest)
+                    assertFalse(link, addressError)
+                    // No message under the field: the screen must not call it invalid.
+                    assertNull(link, addressErrorMessage(this))
+                    assertTrue(link, canContinueAddress)
+                }
+                // Returned for the screen to open; this flow stays on the address page.
+                assertEquals(link, link, viewModel.onAddressContinue())
+                assertEquals(link, ExternalSendStep.ADDRESS, viewModel.uiState.value.step)
+            }
+            // A plain destination still continues here, and garbage is still invalid.
+            viewModel.onAddressChanged(coreAddress)
+            assertNull(viewModel.onAddressContinue())
+            assertEquals(ExternalSendStep.AMOUNT, viewModel.uiState.value.step)
+            viewModel.onBack()
+            viewModel.onAddressChanged("garbage")
+            assertTrue(viewModel.uiState.value.addressError)
+            assertEquals(
+                if (advanced) R.string.external_send_invalid_address else R.string.external_send_invalid_address_basic,
+                addressErrorMessage(viewModel.uiState.value)
+            )
+            assertNull(viewModel.onAddressContinue())
+        }
+    }
+
+    @Test
+    fun theClipboardOffersPaymentLinks() {
+        advancedMode.value = false
+        val viewModel = buildViewModel()
+        val invoice = "dash:?r=https://example.com/invoice"
+        viewModel.onClipboardRead("$invoice $platformAddress")
+        assertEquals(listOf(invoice), viewModel.uiState.value.clipboardEntries)
+    }
+
+    @Test
+    fun aPastedDashConnectLink_continues_whereDashConnectIsSupported() {
+        val link = "dash-key:abc"
+        val viewModel = buildViewModel(isConnectLink = { it == link })
+        viewModel.onAddressChanged(" $link ")
+        with(viewModel.uiState.value) {
+            assertTrue(addressIsConnectLink)
+            assertFalse(addressError)
+            assertNull(addressErrorMessage(this))
+            // The fragment opens Connections; the flow itself stays on the address page.
+            assertTrue(canContinueAddress)
+        }
+        assertNull(viewModel.onAddressContinue())
+        assertEquals(ExternalSendStep.ADDRESS, viewModel.uiState.value.step)
+
+        // Without DashConnect the same text is just invalid input.
+        val unsupported = buildViewModel()
+        unsupported.onAddressChanged(link)
+        with(unsupported.uiState.value) {
+            assertFalse(addressIsConnectLink)
+            assertTrue(addressError)
+            assertFalse(canContinueAddress)
+        }
+    }
+
+    @Test
+    fun aLabelledCoreLink_isPaidHere_withItsAmount_inBothModes() {
+        // The older Send screen never kept a label as the memo, so the link stays here.
+        for (advanced in listOf(true, false)) {
+            advancedMode.value = advanced
+            val viewModel = buildViewModel()
+            val link = "dash:$coreAddress?amount=0.5&label=Coffee"
+            viewModel.onAddressChanged(link)
+            with(viewModel.uiState.value) {
+                assertFalse(link, addressIsPaymentRequest)
+                assertFalse(link, addressError)
+                assertTrue(link, canContinueAddress)
+            }
+            assertNull(viewModel.onAddressContinue())
+            with(viewModel.uiState.value) {
+                assertEquals(ExternalSendStep.AMOUNT, step)
+                assertEquals(SendDestination.Core(coreAddress), destination)
+                assertEquals(Dash(50_000_000L), amount)
+            }
+        }
+    }
+
+    @Test
+    fun basicMode_listsCoreAndShieldedSourcesOnly() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        advancedMode.value = false
+        service.hasIdentity.value = true
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        assertEquals(listOf(SendBalance.CORE, SendBalance.SHIELDED), viewModel.uiState.value.sources)
+        viewModel.onSourceSelected(SendBalance.PLATFORM)
+        viewModel.onSourceSelected(SendBalance.IDENTITY)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+
+        // A Shielded destination opens on the Shielded balance, as in Advanced mode.
+        viewModel.onBack()
+        viewModel.goToAmount(shieldedAddress)
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+    }
+
+    @Test
+    fun basicMode_aPrefilledPlatformAddress_staysOnTheAddressPage() {
+        // The Home scan of a Platform address in Basic mode.
+        advancedMode.value = false
+        val viewModel = buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to platformAddress)))
+        with(viewModel.uiState.value) {
+            assertEquals(ExternalSendStep.ADDRESS, step)
+            assertNull(destination)
+            assertTrue(destinationNeedsAdvancedMode)
+        }
+        assertTrue(service.sends.isEmpty())
+    }
+
+    @Test
+    fun basicMode_clipboardOffersCoreAndShieldedAddressesOnly() {
+        advancedMode.value = false
+        val viewModel = buildViewModel()
+        viewModel.onClipboardRead("$platformAddress $identityId $coreAddress $shieldedAddress")
+        assertEquals(listOf(coreAddress, shieldedAddress), viewModel.uiState.value.clipboardEntries)
+    }
+
+    @Test
+    fun basicMode_doesNotRestoreAPlatformDestinationOrSource() {
+        advancedMode.value = false
+        val platformSaved = SavedStateHandle(
+            mapOf(
+                ExternalSendViewModel.KEY_SEEDED to true,
+                ExternalSendViewModel.KEY_ADDRESS to platformAddress,
+                ExternalSendViewModel.KEY_STEP to ExternalSendStep.AMOUNT.name
+            )
+        )
+        with(buildViewModel(platformSaved).uiState.value) {
+            assertEquals(ExternalSendStep.ADDRESS, step)
+            assertNull(destination)
+        }
+
+        val coreSaved = SavedStateHandle(
+            mapOf(
+                ExternalSendViewModel.KEY_SEEDED to true,
+                ExternalSendViewModel.KEY_ADDRESS to coreAddress,
+                ExternalSendViewModel.KEY_STEP to ExternalSendStep.AMOUNT.name,
+                ExternalSendViewModel.KEY_SOURCE to SendBalance.PLATFORM.name,
+                ExternalSendViewModel.KEY_SOURCE_CHOSEN to true
+            )
+        )
+        with(buildViewModel(coreSaved).uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendBalance.CORE, source)
+            assertFalse(sourceChosenByUser)
+        }
+    }
+
+    @Test
+    fun aRestoredIdentityPick_isKeptWhileTheIdentityIsUnknown_andDroppedOnlyWhenAbsent() {
+        // The mode is read before the identity: the restore runs with hasIdentity still unknown.
+        service.hasIdentity.value = null
+        val saved = SavedStateHandle(
+            mapOf(
+                ExternalSendViewModel.KEY_SEEDED to true,
+                ExternalSendViewModel.KEY_ADDRESS to coreAddress,
+                ExternalSendViewModel.KEY_STEP to ExternalSendStep.AMOUNT.name,
+                ExternalSendViewModel.KEY_SOURCE to SendBalance.IDENTITY.name,
+                ExternalSendViewModel.KEY_SOURCE_CHOSEN to true
+            )
+        )
+        val viewModel = buildViewModel(saved)
+        with(viewModel.uiState.value) {
+            assertEquals(SendBalance.IDENTITY, source)
+            assertTrue(sourceChosenByUser)
+            // Not listed while unknown: nothing can be sent from it yet.
+            assertFalse(canContinueAmount)
+        }
+
+        service.hasIdentity.value = true
+        assertEquals(SendBalance.IDENTITY, viewModel.uiState.value.source)
+        assertTrue(viewModel.uiState.value.sourceChosenByUser)
+
+        // A confirmed absence drops it for the destination's own kind.
+        service.hasIdentity.value = false
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        assertFalse(viewModel.uiState.value.sourceChosenByUser)
+    }
+
+    @Test
+    fun aRestoredIdentityPick_isNotRestored_whenTheIdentityIsAlreadyKnownAbsent() {
+        // The identity read (no identity) lands before the mode read.
+        val mode = MutableSharedFlow<Boolean>()
+        advancedModeSource = mode
+        service.hasIdentity.value = false
+        val saved = SavedStateHandle(
+            mapOf(
+                ExternalSendViewModel.KEY_SEEDED to true,
+                ExternalSendViewModel.KEY_ADDRESS to coreAddress,
+                ExternalSendViewModel.KEY_STEP to ExternalSendStep.AMOUNT.name,
+                ExternalSendViewModel.KEY_SOURCE to SendBalance.IDENTITY.name,
+                ExternalSendViewModel.KEY_SOURCE_CHOSEN to true
+            )
+        )
+        val viewModel = buildViewModel(saved)
+        assertEquals(false, viewModel.uiState.value.hasIdentity)
+
+        runBlocking { mode.emit(true) }
+        with(viewModel.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendBalance.CORE, source)
+            assertFalse(sourceChosenByUser)
+        }
+    }
+
+    @Test
+    fun aRestoredMax_ofASourceThatIsNotRestored_becomesTheNewSourcesMax() {
+        // Saved in Advanced mode: Platform paying a Core address, at Platform's 1 DASH Max.
+        advancedMode.value = false
+        val coreMax = Dash(3_064_752)
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = coreMax
+        val saved = SavedStateHandle(
+            mapOf(
+                ExternalSendViewModel.KEY_SEEDED to true,
+                ExternalSendViewModel.KEY_ADDRESS to coreAddress,
+                ExternalSendViewModel.KEY_STEP to ExternalSendStep.AMOUNT.name,
+                ExternalSendViewModel.KEY_SOURCE to SendBalance.PLATFORM.name,
+                ExternalSendViewModel.KEY_SOURCE_CHOSEN to true,
+                ExternalSendViewModel.KEY_AMOUNT to "1",
+                ExternalSendViewModel.KEY_MAX_DUFFS to oneDash.duffs
+            )
+        )
+        with(buildViewModel(saved).uiState.value) {
+            assertEquals(SendBalance.CORE, source)
+            assertFalse(maxPending)
+            assertTrue(isMax)
+            // Core's own Max, never Platform's 1 DASH.
+            assertEquals(coreMax, amount)
+        }
+    }
+
+    @Test
+    fun aRestoredMax_ofTheRestoredSource_staysExact() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = Dash(1_500_000)
+        val saved = SavedStateHandle(
+            mapOf(
+                ExternalSendViewModel.KEY_SEEDED to true,
+                ExternalSendViewModel.KEY_ADDRESS to coreAddress,
+                ExternalSendViewModel.KEY_STEP to ExternalSendStep.AMOUNT.name,
+                ExternalSendViewModel.KEY_SOURCE to SendBalance.SHIELDED.name,
+                ExternalSendViewModel.KEY_SOURCE_CHOSEN to true,
+                ExternalSendViewModel.KEY_MAX_DUFFS to oneDash.duffs
+            )
+        )
+        with(buildViewModel(saved).uiState.value) {
+            assertEquals(SendBalance.SHIELDED, source)
+            assertEquals(oneDash, maxAmount)
+            assertFalse(maxPending)
+        }
+    }
+
+    @Test
+    fun sendsAtOrAboveTheBiometricLimit_needThePin() {
+        assertFalse(externalSendRequiresPin(Dash(49_999_999), 0.5f))
+        assertTrue(externalSendRequiresPin(Dash(50_000_000), 0.5f))
+        assertTrue(externalSendRequiresPin(twoDash, 0.5f))
+        assertFalse(externalSendRequiresPin(twoDash, 5f))
+        // A limit that does not parse fails closed.
+        assertTrue(externalSendRequiresPin(Dash(1), Float.NaN))
+        assertTrue(externalSendRequiresPin(Dash(1), Float.POSITIVE_INFINITY))
+    }
+
+    @Test
+    fun anEditBeforeTheModeIsRead_isIgnored_soThePrefillIsNotMixedWithIt() {
+        val mode = MutableSharedFlow<Boolean>()
+        advancedModeSource = mode
+        val viewModel = buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to coreAddress)))
+        // The screen disables the address page meanwhile; any input that still arrives is ignored.
+        assertFalse(viewModel.uiState.value.acceptsInput)
+        viewModel.onAddressChanged(shieldedAddress)
+        viewModel.onClipboardRead(shieldedAddress)
+        viewModel.onClipboardEntrySelected(shieldedAddress)
+        assertEquals("", viewModel.uiState.value.addressInput)
+        assertFalse(viewModel.uiState.value.clipboardShown)
+
+        runBlocking { mode.emit(true) }
+        with(viewModel.uiState.value) {
+            assertTrue(acceptsInput)
+            assertEquals(coreAddress, addressInput)
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendDestination.Core(coreAddress), destination)
+        }
+        // Once read, edits apply.
+        viewModel.onBack()
+        viewModel.onAddressChanged(shieldedAddress)
+        assertEquals(shieldedAddress, viewModel.uiState.value.addressInput)
+    }
+
+    @Test
+    fun theFlowWaitsForTheModeBeforeUsingThePrefill() {
+        val mode = MutableSharedFlow<Boolean>()
+        advancedModeSource = mode
+        val viewModel = buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to platformAddress)))
+        with(viewModel.uiState.value) {
+            assertNull(advancedMode)
+            assertEquals(ExternalSendStep.ADDRESS, step)
+            assertFalse(canContinueAddress)
+        }
+
+        runBlocking { mode.emit(true) }
+        with(viewModel.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendDestination.Platform(platformAddress), destination)
+        }
+    }
+
+    @Test
+    fun turningAdvancedModeOff_onAPlatformAmountPage_returnsToTheAddressPage() {
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        assertEquals(ExternalSendStep.AMOUNT, viewModel.uiState.value.step)
+
+        advancedMode.value = false
+        with(viewModel.uiState.value) {
+            assertEquals(ExternalSendStep.ADDRESS, step)
+            assertTrue(destinationNeedsAdvancedMode)
+            assertFalse(canContinueAmount)
+        }
+    }
+
+    @Test
+    fun turningAdvancedModeOff_dropsPlatformAndIdentityClipboardSuggestions() {
+        val viewModel = buildViewModel()
+        viewModel.onClipboardRead("$platformAddress $identityId $shieldedAddress")
+        assertEquals(listOf(platformAddress, identityId, shieldedAddress), viewModel.uiState.value.clipboardEntries)
+
+        advancedMode.value = false
+        assertEquals(listOf(shieldedAddress), viewModel.uiState.value.clipboardEntries)
+    }
+
+    @Test
+    fun aModeSwitchDuringASend_isAppliedOnceTheFormIsEditableAgain() {
+        val gate = CompletableDeferred<ExternalSendResult>()
+        service.sendGate = gate
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
+        viewModel.type("1")
+        viewModel.onAmountContinue()
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+
+        // Switched off mid-send: what the send shows is kept.
+        advancedMode.value = false
+        assertEquals(ExternalSendStep.AMOUNT, viewModel.uiState.value.step)
+        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
+
+        // Not sent, acknowledged: back to editing under Basic mode's rules.
+        gate.complete(ExternalSendResult.NotSent(NotSentReason.NOT_SYNCED))
+        viewModel.onResultAcknowledged()
+        with(viewModel.uiState.value) {
+            assertTrue(formEditable)
+            assertEquals(ExternalSendStep.ADDRESS, step)
+            assertTrue(destinationNeedsAdvancedMode)
+        }
+    }
+
+    @Test
+    fun turningAdvancedModeOff_dropsAPlatformSourceForACoreDestination() {
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        viewModel.onSourceSelected(SendBalance.PLATFORM)
+        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
+
+        advancedMode.value = false
+        with(viewModel.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendBalance.CORE, source)
+            assertFalse(sourceChosenByUser)
+        }
+    }
+
+    // ── source choice ────────────────────────────────────────────────────────
+
+    @Test
+    fun initialSource_isTheDestinationsOwnKind() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
+        val core = buildViewModel().apply { goToAmount(coreAddress) }
+        assertEquals(SendBalance.CORE, core.uiState.value.source)
+
+        val shielded = buildViewModel().apply { goToAmount(shieldedAddress) }
+        assertEquals(SendBalance.SHIELDED, shielded.uiState.value.source)
+
+        // Platform pays both kinds of Platform address (Core pays only P2PKH ones).
+        val platform = buildViewModel().apply { goToAmount(platformAddress) }
+        assertEquals(SendBalance.PLATFORM, platform.uiState.value.source)
+        val p2sh = buildViewModel().apply { goToAmount(platformP2shAddress) }
+        assertEquals(SendBalance.PLATFORM, p2sh.uiState.value.source)
+
+        // A URI's destination counts the same.
+        val uri = buildViewModel().apply { goToAmount("dash:$shieldedAddress?amount=0.5") }
+        assertEquals(SendBalance.SHIELDED, uri.uiState.value.source)
+    }
+
+    @Test
+    fun initialSource_isCore_whileTheDestinationsKindIsUnfundedOrUnknown_thenFollowsItsBalance() {
+        val viewModel = buildViewModel()
+        // The Shielded balance is not read yet: Core, which pays a Shielded address.
+        viewModel.goToAmount(shieldedAddress)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        // Read as empty: still Core.
+        service.balances.getValue(SendBalance.SHIELDED).value = Dash.ZERO
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        // Funded: the destination's own kind.
+        service.balances.getValue(SendBalance.SHIELDED).value = oneDash
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+        assertEquals(oneDash, viewModel.uiState.value.balance)
+        // An unknown read on the way does not flip it back.
+        service.balances.getValue(SendBalance.SHIELDED).value = null
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+    }
+
+    @Test
+    fun initialSource_staysOnASourceThatPays_whenTheOwnKindCannotCoverTheAmount() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(shieldedAddress)
+        viewModel.type("1")
+        // 0.1 Shielded cannot pay 1 DASH: Core, which can, stays.
+        service.balances.getValue(SendBalance.SHIELDED).value = Dash(10_000_000)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        // Enough to cover it: the own kind.
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+    }
+
+    @Test
+    fun initialSource_neverChangesUnderAnOpenConfirmSheet() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = twoDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(shieldedAddress)
+        viewModel.type("1")
+        viewModel.onAmountContinue()
+        val confirm = requireNotNull(viewModel.uiState.value.confirm)
+        assertEquals(SendBalance.CORE, confirm.request.source)
+        // A Shielded read that would now be the default does not move the open sheet's source.
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        assertEquals(confirm.request, viewModel.confirmedRequest())
+    }
+
+    @Test
+    fun max_keepsItsSource_throughALateReadAndARestore() {
+        service.balances.getValue(SendBalance.SHIELDED).value = oneDash
+        service.max[SendBalance.SHIELDED] = oneDash
+        val saved = SavedStateHandle()
+        val first = buildViewModel(saved)
+        first.goToAmount(shieldedAddress)
+        // The automatic pick: the funded own kind.
+        assertEquals(SendBalance.SHIELDED, first.uiState.value.source)
+        first.onMaxClick()
+        assertTrue(first.uiState.value.sourceChosenByUser)
+
+        // Process recreation, with the Shielded balance not read yet.
+        service.balances.getValue(SendBalance.SHIELDED).value = null
+        val restored = buildViewModel(saved)
+        with(restored.uiState.value) {
+            assertEquals(SendBalance.SHIELDED, source)
+            assertTrue(isMax)
+            assertEquals(oneDash, amount)
+        }
+    }
+
+    @Test
+    fun initialSource_keepsTheUsersPick_whenTheDestinationsKindIsFunded() {
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(shieldedAddress)
+        viewModel.onSourceSelected(SendBalance.CORE)
+        service.balances.getValue(SendBalance.SHIELDED).value = oneDash
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        assertTrue(viewModel.uiState.value.sourceChosenByUser)
+    }
+
+    @Test
+    fun initialSource_isTheFirstSupported_whenTheDestinationsKindIsNotListed() {
+        // No identity: the Identity balance is not listed, and Core tops up only our own
+        // identity, so an identity destination opens on the first supported: Shielded.
+        service.hasIdentity.value = false
+        service.ownIdentity = false
+        val viewModel = buildViewModel().apply { goToAmount(identityId) }
+        assertFalse(SendBalance.IDENTITY in viewModel.uiState.value.sources)
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+    }
+
+    @Test
+    fun initialSource_followsTheDestinationsKind_untilTheUserPicks() {
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
+
+        // A new destination re-picks for its kind.
+        viewModel.onBack()
+        viewModel.goToAmount(shieldedAddress)
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+
+        // A pick of the user's stays for the same destination ...
+        viewModel.onSourceSelected(SendBalance.CORE)
+        viewModel.onBack()
+        viewModel.goToAmount(shieldedAddress)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+
+        // ... and a new destination re-picks again.
+        viewModel.onBack()
+        viewModel.goToAmount(coreAddress)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        viewModel.onBack()
+        viewModel.goToAmount(platformAddress)
+        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
+    }
+
+    @Test
+    fun initialSource_forAnIdentity_isTheIdentity_orCoreWhenItIsOurOwn() {
+        service.balances.getValue(SendBalance.IDENTITY).value = twoDash
         service.hasIdentity.value = true
         service.ownIdentity = false
         val other = buildViewModel().apply { goToAmount(identityId) }
-        assertEquals(SendBalance.SHIELDED, other.uiState.value.source)
+        assertEquals(SendBalance.IDENTITY, other.uiState.value.source)
         // Core tops up only a managed identity; Platform tops up anyone's (platform#5860).
         assertEquals(SendSupport.NEEDS_OWN_IDENTITY, other.uiState.value.supportOf(SendBalance.CORE))
         assertEquals(SendSupport.SUPPORTED, other.uiState.value.supportOf(SendBalance.PLATFORM))
         other.onSourceSelected(SendBalance.CORE)
-        assertEquals(SendBalance.SHIELDED, other.uiState.value.source)
+        assertEquals(SendBalance.IDENTITY, other.uiState.value.source)
         other.onSourceSelected(SendBalance.PLATFORM)
         assertEquals(SendBalance.PLATFORM, other.uiState.value.source)
 
+        // Our own identity: the Identity balance cannot pay itself, so the first supported, Core.
         service.ownIdentity = true
         val own = buildViewModel().apply { goToAmount(identityId) }
         assertEquals(SendBalance.CORE, own.uiState.value.source)
@@ -360,19 +951,21 @@ class ExternalSendViewModelTest {
 
     @Test
     fun sourceSelection_ignoresUnsupportedAndUnlistedSources() {
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
         val viewModel = buildViewModel()
         viewModel.goToAmount(platformP2shAddress)
 
+        // Core cannot pay a P2SH Platform address.
         viewModel.onSourceSelected(SendBalance.CORE)
-        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
 
         // No identity: the Identity row is not listed and cannot be picked.
         assertFalse(SendBalance.IDENTITY in viewModel.uiState.value.sources)
         viewModel.onSourceSelected(SendBalance.IDENTITY)
-        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
-
-        viewModel.onSourceSelected(SendBalance.PLATFORM)
         assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
+
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
         assertTrue(viewModel.uiState.value.sourceChosenByUser)
 
         service.hasIdentity.value = true
@@ -387,6 +980,7 @@ class ExternalSendViewModelTest {
         service.max[SendBalance.SHIELDED] = oneDash
         val viewModel = buildViewModel()
         viewModel.goToAmount(platformP2shAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
         assertEquals(twoDash, viewModel.uiState.value.balance)
         assertEquals(oneDash, viewModel.uiState.value.maxSendable)
 
@@ -498,6 +1092,7 @@ class ExternalSendViewModelTest {
 
         // The QA amount: under the balance, over the cap.
         val over = ExternalSendUIState(
+            advancedMode = true,
             step = ExternalSendStep.AMOUNT,
             destination = SendDestination.Core(coreAddress),
             source = SendBalance.PLATFORM,
@@ -516,6 +1111,7 @@ class ExternalSendViewModelTest {
     @Test
     fun continue_isBlockedForAnUnsupportedPair() {
         val state = ExternalSendUIState(
+            advancedMode = true,
             step = ExternalSendStep.AMOUNT,
             destination = SendDestination.Platform(platformP2shAddress),
             source = SendBalance.CORE,
@@ -531,6 +1127,7 @@ class ExternalSendViewModelTest {
     @Test
     fun continue_isAllowedForThePairsTheInt37SdkAdded() {
         val state = ExternalSendUIState(
+            advancedMode = true,
             step = ExternalSendStep.AMOUNT,
             destination = SendDestination.Core(coreAddress),
             source = SendBalance.PLATFORM,
@@ -1061,6 +1658,246 @@ class ExternalSendViewModelTest {
         }
     }
 
+    private val contactUserData = UsernameSearchResult(
+        "alice",
+        DashPayProfile("contactId", "alice", displayName = "Alice A."),
+        null,
+        null
+    )
+    private val contactAddress = ContactPaymentAddress(
+        ContactPaymentTarget("ourId", "contactId", 1),
+        Address.fromKey(TestNet3Params.get(), ECKey()),
+        ContactAddressSource.SDK
+    )
+
+    @Test
+    fun aContactLink_paysTheContactAddress_fromCore_andNamesTheContact() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        val asked = mutableListOf<String>()
+        val viewModel = buildViewModel(
+            contactPayees = { username ->
+                asked += username
+                PayeeLookup.Contact(contactUserData, contactAddress)
+            }
+        )
+        viewModel.goToAmount("dash:$coreAddress?user=alice")
+        assertEquals(listOf("alice"), asked)
+        with(viewModel.uiState.value) {
+            assertEquals("alice", payeeUsername)
+            assertEquals("alice", payeeName)
+            // Core only: the contact address is claimed around a Core send.
+            assertEquals(listOf(SendBalance.CORE), sources)
+            assertEquals(SendBalance.CORE, source)
+            assertEquals(contactUserData, payeeUserData)
+        }
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+
+        viewModel.type("1")
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.uiState.value.confirm).request
+        // The contact's address, never the link's.
+        assertEquals(SendDestination.Core(contactAddress.address.toBase58()), request.destination)
+        assertEquals(contactAddress, request.contactPayment)
+        assertEquals(SendBalance.CORE, request.source)
+    }
+
+    @Test
+    fun aContactPayment_isSentInsideTheAddressGuard_whichGivesTheAddressBackOnlyWhenNothingWentOut() {
+        val events = mutableListOf<String>()
+        var guardFails: Exception? = null
+        val guard = ContactPaymentSendGuard { _, send ->
+            guardFails?.let { throw it }
+            events += "claim"
+            var broadcast = "none"
+            val signals = ContactSendSignals { broadcast = it ?: "unknown" }
+            try {
+                send(signals).also { events += "used:$broadcast" }
+            } catch (e: Exception) {
+                events += if (signals.provenNotBroadcast) "given back" else "used"
+                throw e
+            }
+        }
+        val contactExecutor = ExternalSendExecutor(service, marker, CoroutineScope(UnconfinedTestDispatcher()), guard)
+        val request = ExternalSendRequest(
+            SendBalance.CORE,
+            SendDestination.Core(contactAddress.address.toBase58()),
+            oneDash,
+            isMax = false,
+            WALLET_A,
+            contactPayment = contactAddress
+        )
+        fun sendOnce(): ExternalSendResult {
+            assertTrue(contactExecutor.submit(request))
+            val result = (contactExecutor.state.value as ExternalSendExecution.Finished).result
+            contactExecutor.acknowledge()
+            return result
+        }
+
+        service.sendResult = ExternalSendResult.Sent("tx1")
+        assertEquals(ExternalSendResult.Sent("tx1"), sendOnce())
+        assertEquals(listOf("claim", "used:tx1"), events)
+
+        events.clear()
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS)
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS), sendOnce())
+        assertEquals(listOf("claim", "given back"), events)
+
+        events.clear()
+        service.sendResult = ExternalSendResult.MayHaveGoneThrough
+        assertEquals(ExternalSendResult.MayHaveGoneThrough, sendOnce())
+        assertEquals(listOf("claim", "used:unknown"), events)
+
+        // An address already paid (or being paid): nothing is sent, and the screen resolves the next.
+        val sendsBefore = service.sends.size
+        guardFails = ContactAddressAlreadyPaidException(contactAddress)
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.CONTACT_ADDRESS_USED), sendOnce())
+        guardFails = ContactPaymentNotRecordableException(contactAddress)
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.GENERIC), sendOnce())
+        assertEquals(sendsBefore, service.sends.size)
+
+        // A payment that is not to a contact never goes through the guard.
+        events.clear()
+        guardFails = null
+        service.sendResult = ExternalSendResult.Sent("tx2")
+        assertTrue(contactExecutor.submit(request.copy(destination = SendDestination.Core(coreAddress), contactPayment = null)))
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun aNonContactLink_paysTheLinksAddress_andKeepsTheProfileForAfterwards() {
+        val viewModel = buildViewModel(contactPayees = { PayeeLookup.NotContact(contactUserData) })
+        viewModel.goToAmount("dash:$coreAddress?user=alice")
+        with(viewModel.uiState.value) {
+            assertNull(payeeName)
+            assertEquals(contactUserData, payeeUserData)
+            assertFalse(payeeBlocks)
+        }
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        viewModel.type("1")
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.uiState.value.confirm).request
+        assertEquals(SendDestination.Core(coreAddress), request.destination)
+        assertNull(request.contactPayment)
+    }
+
+    @Test
+    fun aPayeeLookup_blocksConfirm_untilItAnswers_andAnUnreadableOneOffersARetry() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val answers = ArrayDeque(listOf(CompletableDeferred<PayeeLookup>(), CompletableDeferred()))
+        val viewModel = buildViewModel(contactPayees = { answers.first().await().also { answers.removeFirst() } })
+        viewModel.goToAmount("dash:$coreAddress?user=alice")
+        viewModel.type("1")
+        with(viewModel.uiState.value) {
+            assertNull(payee)
+            assertTrue(payeeBlocks)
+            assertFalse(canContinueAmount)
+        }
+        answers.first().complete(PayeeLookup.Unavailable)
+        with(viewModel.uiState.value) {
+            assertEquals(PayeeLookup.Unavailable, payee)
+            assertTrue(payeeBlocks)
+            assertFalse(canContinueAmount)
+        }
+        viewModel.onRetryPayee()
+        assertNull(viewModel.uiState.value.payee)
+        answers.first().complete(PayeeLookup.NotContact(null))
+        with(viewModel.uiState.value) {
+            assertFalse(payeeBlocks)
+            assertTrue(canContinueAmount)
+        }
+    }
+
+    private fun contactResolver(byId: suspend (String) -> PayeeLookup) = object : ContactPayeeResolver {
+        override suspend fun lookup(username: String): PayeeLookup = PayeeLookup.NotContact(null)
+        override suspend fun lookupUserId(userId: String): PayeeLookup = byId(userId)
+    }
+
+    @Test
+    fun aChosenContact_opensOnTheAmount_atTheirContactAddress_fromCore() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val gate = CompletableDeferred<PayeeLookup>()
+        val viewModel = buildViewModel(
+            SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId")),
+            contactPayees = contactResolver { gate.await() }
+        )
+        with(viewModel.uiState.value) {
+            assertEquals("contactId", contactUserId)
+            assertEquals(ExternalSendStep.ADDRESS, step)
+            assertTrue(payeeBlocks)
+        }
+        gate.complete(PayeeLookup.Contact(contactUserData, contactAddress))
+        with(viewModel.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendDestination.Core(contactAddress.address.toBase58()), destination)
+            assertEquals("alice", payeeName)
+            assertEquals(listOf(SendBalance.CORE), sources)
+            assertFalse(payeeBlocks)
+        }
+        viewModel.type("1")
+        viewModel.onAmountContinue()
+        assertEquals(contactAddress, requireNotNull(viewModel.uiState.value.confirm).request.contactPayment)
+        // Opened on the amount: Back leaves, to the profile it came from.
+        viewModel.onDismissConfirm()
+        assertFalse(viewModel.onBack())
+    }
+
+    @Test
+    fun aChosenContact_thatCannotBeResolved_staysBlocked_andOffersARetry() {
+        val answers = ArrayDeque<PayeeLookup>(listOf(PayeeLookup.Unavailable, PayeeLookup.NotContact(null)))
+        val viewModel = buildViewModel(
+            SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId")),
+            contactPayees = contactResolver { answers.removeFirst() }
+        )
+        assertEquals(PayeeLookup.Unavailable, viewModel.uiState.value.payee)
+        assertEquals(ExternalSendStep.ADDRESS, viewModel.uiState.value.step)
+        viewModel.onRetryPayee()
+        // No longer a contact: nothing to pay, still on the lookup page.
+        assertEquals(PayeeLookup.NotContact(null), viewModel.uiState.value.payee)
+        assertEquals(ExternalSendStep.ADDRESS, viewModel.uiState.value.step)
+        assertTrue(viewModel.uiState.value.payeeBlocks)
+    }
+
+    @Test
+    fun linksWithoutACoreUsername_lookNothingUp() {
+        val asked = mutableListOf<String>()
+        val viewModel = buildViewModel(contactPayees = { asked += it; PayeeLookup.Unavailable })
+        for (input in listOf(coreAddress, "dash:$coreAddress?amount=1", "dash:$shieldedAddress?user=alice")) {
+            viewModel.goToAmount(input)
+            assertNull(input, viewModel.uiState.value.payeeUsername)
+            assertFalse(input, viewModel.uiState.value.payeeBlocks)
+            viewModel.onBack()
+        }
+        assertTrue(asked.isEmpty())
+    }
+
+    @Test
+    fun back_fromAPrefilledAmountStep_leavesTheFlow_butReturnsToATypedAddress() {
+        // Opened on a scanned destination (Send tab or Home): Back leaves, to that screen.
+        val saved = SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to "dash:$coreAddress?amount=0.5"))
+        val scanned = buildViewModel(saved)
+        assertEquals(ExternalSendStep.AMOUNT, scanned.uiState.value.step)
+        assertFalse(scanned.onBack())
+        assertEquals(ExternalSendStep.AMOUNT, scanned.uiState.value.step)
+        // Still so after a process restore.
+        assertFalse(buildViewModel(saved).onBack())
+
+        // A prefilled `user=` link opens on the amount step too.
+        val link = "dash:$coreAddress?user=alice"
+        val named = buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to link)))
+        assertEquals(ExternalSendStep.AMOUNT, named.uiState.value.step)
+        assertFalse(named.onBack())
+
+        // Typed, pasted or chosen from the clipboard on the address page: Back returns to it.
+        val typed = buildViewModel()
+        typed.goToAmount(coreAddress)
+        assertTrue(typed.onBack())
+        assertEquals(ExternalSendStep.ADDRESS, typed.uiState.value.step)
+        // From the address page, Back leaves.
+        assertFalse(typed.onBack())
+    }
+
     @Test
     fun savedState_restoresAddressAmountAndSource() {
         val saved = SavedStateHandle()
@@ -1122,26 +1959,26 @@ class ExternalSendViewModelTest {
         val connect = { input: String -> input.startsWith("dash-key:") }
         assertEquals(
             AdvancedScanAction.DashConnect("dash-key:abc"),
-            AdvancedSendViewModel.scanActionFor("dash-key:abc", network, supportsConnect = true, isDashConnect = connect)
+            AdvancedSendViewModel.scanActionFor("dash-key:abc", network, supportsConnect = true, isDashConnect = connect, advancedMode = true)
         )
         assertEquals(
             AdvancedScanAction.Error(wrongNetwork = false),
-            AdvancedSendViewModel.scanActionFor("dash-key:abc", network, supportsConnect = false, isDashConnect = connect)
+            AdvancedSendViewModel.scanActionFor("dash-key:abc", network, supportsConnect = false, isDashConnect = connect, advancedMode = true)
         )
         val bip70 = "dash:$coreAddress?r=https://example.com/invoice"
         assertEquals(
             AdvancedScanAction.PaymentRequest(bip70),
-            AdvancedSendViewModel.scanActionFor(bip70, network, true, connect)
+            AdvancedSendViewModel.scanActionFor(bip70, network, true, connect, advancedMode = true)
         )
         val uri = "dash:$coreAddress?amount=1"
-        assertEquals(AdvancedScanAction.ExternalSend(uri), AdvancedSendViewModel.scanActionFor(uri, network, true, connect))
+        assertEquals(AdvancedScanAction.ExternalSend(uri), AdvancedSendViewModel.scanActionFor(uri, network, true, connect, advancedMode = true))
         assertEquals(
             AdvancedScanAction.ExternalSend(identityId),
-            AdvancedSendViewModel.scanActionFor(identityId, network, true, connect)
+            AdvancedSendViewModel.scanActionFor(identityId, network, true, connect, advancedMode = true)
         )
         assertEquals(
             AdvancedScanAction.Error(wrongNetwork = true),
-            AdvancedSendViewModel.scanActionFor(mainnetCoreAddress, network, true, connect)
+            AdvancedSendViewModel.scanActionFor(mainnetCoreAddress, network, true, connect, advancedMode = true)
         )
     }
 
@@ -1154,7 +1991,7 @@ class ExternalSendViewModelTest {
                 assertEquals(
                     input,
                     AdvancedScanAction.ExternalSend(input),
-                    AdvancedSendViewModel.scanActionFor(input, network, true, connect)
+                    AdvancedSendViewModel.scanActionFor(input, network, true, connect, advancedMode = true)
                 )
             }
         }
@@ -1164,7 +2001,7 @@ class ExternalSendViewModelTest {
                 assertEquals(
                     input,
                     AdvancedScanAction.Error(wrongNetwork = true),
-                    AdvancedSendViewModel.scanActionFor(input, network, true, connect)
+                    AdvancedSendViewModel.scanActionFor(input, network, true, connect, advancedMode = true)
                 )
             }
         }
@@ -1176,12 +2013,12 @@ class ExternalSendViewModelTest {
         for (input in listOf("dash-key:abc", "dash-st:abc", "dashpay://connect?x=1")) {
             assertEquals(
                 AdvancedScanAction.DashConnect(input),
-                AdvancedSendViewModel.scanActionFor(input, network, true, DashConnectUri::isConnectUri)
+                AdvancedSendViewModel.scanActionFor(input, network, true, DashConnectUri::isConnectUri, advancedMode = true)
             )
         }
         assertEquals(
             AdvancedScanAction.ExternalSend(identityId),
-            AdvancedSendViewModel.scanActionFor(identityId, network, true, DashConnectUri::isConnectUri)
+            AdvancedSendViewModel.scanActionFor(identityId, network, true, DashConnectUri::isConnectUri, advancedMode = true)
         )
     }
 
@@ -1216,6 +2053,7 @@ class ExternalSendViewModelTest {
         // D-60S4-01: the Shielded → Core Max is already what the recipient receives (the Core
         // fee is withdrawn on top of it as of a typed amount), so it bounds both.
         val typed = ExternalSendUIState(
+            advancedMode = true,
             step = ExternalSendStep.AMOUNT,
             destination = SendDestination.Core(coreAddress),
             source = SendBalance.SHIELDED,
@@ -1646,6 +2484,7 @@ class ExternalSendViewModelTest {
         service.max[SendBalance.PLATFORM] = oneDash
         val viewModel = buildViewModel(rate = usd100)
         viewModel.goToAmount(platformP2shAddress)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
         viewModel.onMaxClick()
         viewModel.onCurrencySelected(dashMode = false)
         assertEquals(shieldedMax, viewModel.uiState.value.amount)
@@ -1663,7 +2502,10 @@ class ExternalSendViewModelTest {
     private val coreMax = Dash(3_064_752)
     private val shieldedMax = Dash(1_500_000)
 
-    /** Core and Shielded funded, each with its own Max; [platformAddress] opens on Core. */
+    /**
+     * Core and Shielded funded, each with its own Max; [platformAddress] paid from Core, which
+     * the user picks (the destination's own kind, Platform, is the default).
+     */
     private fun maxOnCore(saved: SavedStateHandle = SavedStateHandle()): ExternalSendViewModel {
         service.balances.getValue(SendBalance.CORE).value = twoDash
         service.balances.getValue(SendBalance.SHIELDED).value = twoDash
@@ -1671,6 +2513,7 @@ class ExternalSendViewModelTest {
         service.max[SendBalance.SHIELDED] = shieldedMax
         val viewModel = buildViewModel(saved)
         viewModel.goToAmount(platformAddress)
+        viewModel.onSourceSelected(SendBalance.CORE)
         assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
         viewModel.onMaxClick()
         assertEquals(coreMax, viewModel.uiState.value.amount)
@@ -1837,13 +2680,13 @@ class ExternalSendViewModelTest {
         service.max[SendBalance.CORE] = coreMax
         service.max[SendBalance.IDENTITY] = oneDash
         val viewModel = buildViewModel()
-        viewModel.goToAmount(platformAddress)
+        viewModel.goToAmount(coreAddress)
         viewModel.onSourceSelected(SendBalance.IDENTITY)
         assertEquals(SendBalance.IDENTITY, viewModel.uiState.value.source)
         viewModel.onMaxClick()
         assertEquals(oneDash, viewModel.uiState.value.amount)
 
-        // The identity goes away: the source falls back to Core, and so does Max.
+        // The identity goes away: the source falls back to Core (the destination's kind), and so does Max.
         service.hasIdentity.value = false
         with(viewModel.uiState.value) {
             assertEquals(SendBalance.CORE, source)
@@ -1865,29 +2708,74 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun scanAction_inBasicMode_paysAnIdentityThroughTheContactFlow() {
+        val connect = { _: String -> false }
+        assertEquals(
+            AdvancedScanAction.PayToUser(identityId),
+            AdvancedSendViewModel.scanActionFor(identityId, network, true, connect, advancedMode = false)
+        )
+        // Advanced mode keeps the external send (an identity top-up).
+        assertEquals(
+            AdvancedScanAction.ExternalSend(identityId),
+            AdvancedSendViewModel.scanActionFor(identityId, network, true, connect, advancedMode = true)
+        )
+        // An identity funding link (Identity → Specify amount) is not a bare ID: the contact
+        // flow would pay a Core address without the amount, so it takes External Send, which
+        // says in Basic mode that it needs Advanced mode.
+        for (link in listOf("dash:$identityId?amount=1", "DASH:$identityId", " dash:$identityId ")) {
+            assertEquals(
+                link,
+                AdvancedScanAction.ExternalSend(link),
+                AdvancedSendViewModel.scanActionFor(link, network, true, connect, advancedMode = false)
+            )
+        }
+        // Every other destination routes the same in both modes; Basic mode's External Send
+        // refuses a Platform address itself.
+        for (input in listOf(coreAddress, shieldedAddress, platformAddress)) {
+            assertEquals(
+                input,
+                AdvancedScanAction.ExternalSend(input),
+                AdvancedSendViewModel.scanActionFor(input, network, true, connect, advancedMode = false)
+            )
+        }
+    }
+
+    @Test
     fun scanAction_keepsEveryInvoiceFormatOnTheBasicPath() {
         val connect = { _: String -> false }
         for (invoice in listOf(
             "pay:?r=https://example.com/invoice",
             "DASH:-ABCDEF",
             "dash:?r=https://example.com/invoice",
-            "dash:$shieldedAddress?r=https://example.com/invoice"
+            "dash:$shieldedAddress?r=https://example.com/invoice",
+            // A Bluetooth address: only that flow uses it.
+            "dash:$coreAddress?bt=001122334455"
         )) {
-            assertEquals(invoice, AdvancedScanAction.PaymentRequest(invoice), AdvancedSendViewModel.scanActionFor(invoice, network, true, connect))
+            assertEquals(invoice, AdvancedScanAction.PaymentRequest(invoice), AdvancedSendViewModel.scanActionFor(invoice, network, true, connect, advancedMode = true))
         }
+        // A username alone classifies as a destination; a contact who wrote to us is routed to
+        // the contact payment flow before this (ContactPayeeLookup).
+        val contactLink = "dash:$coreAddress?user=alice"
+        assertEquals(
+            AdvancedScanAction.ExternalSend(contactLink),
+            AdvancedSendViewModel.scanActionFor(contactLink, network, true, connect, advancedMode = true)
+        )
         val request = "dash:$shieldedAddress?amount=1"
-        assertEquals(AdvancedScanAction.ExternalSend(request), AdvancedSendViewModel.scanActionFor(request, network, true, connect))
+        assertEquals(AdvancedScanAction.ExternalSend(request), AdvancedSendViewModel.scanActionFor(request, network, true, connect, advancedMode = true))
+        // A label is not kept by the older screen, so a labelled Core link is an external send.
+        val labelled = "dash:$coreAddress?amount=1&label=Alice"
+        assertEquals(AdvancedScanAction.ExternalSend(labelled), AdvancedSendViewModel.scanActionFor(labelled, network, true, connect, advancedMode = true))
         assertEquals(
             AdvancedScanAction.Error(wrongNetwork = true),
-            AdvancedSendViewModel.scanActionFor("dash:$mainnetCoreAddress", network, true, connect)
+            AdvancedSendViewModel.scanActionFor("dash:$mainnetCoreAddress", network, true, connect, advancedMode = true)
         )
         assertEquals(
             AdvancedScanAction.Error(wrongNetwork = false),
-            AdvancedSendViewModel.scanActionFor("bitcoin:abc", network, true, connect)
+            AdvancedSendViewModel.scanActionFor("bitcoin:abc", network, true, connect, advancedMode = true)
         )
         assertEquals(
             AdvancedScanAction.Error(wrongNetwork = false),
-            AdvancedSendViewModel.scanActionFor("3QJmnh", network, true, connect)
+            AdvancedSendViewModel.scanActionFor("3QJmnh", network, true, connect, advancedMode = true)
         )
     }
 
@@ -1910,6 +2798,7 @@ class ExternalSendViewModelTest {
         amount: Dash,
         isMax: Boolean = false
     ) = ExternalSendUIState(
+        advancedMode = true,
         step = ExternalSendStep.AMOUNT,
         destination = destination,
         source = source,
@@ -2015,6 +2904,7 @@ class ExternalSendViewModelTest {
         service.balances.getValue(SendBalance.CORE).value = oneDash
         val viewModel = buildViewModel()
         viewModel.goToAmount(platformAddress)
+        viewModel.onSourceSelected(SendBalance.CORE)
         assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
         viewModel.type("0.000004")
         assertEquals(AmountEntryProblem.BelowMinimum(Dash(500)), viewModel.uiState.value.amountProblem)
@@ -2229,6 +3119,7 @@ class ExternalSendViewModelTest {
         service.balances.getValue(SendBalance.CORE).value = oneDash
         val viewModel = buildViewModel()
         viewModel.goToAmount(platformAddress)
+        viewModel.onSourceSelected(SendBalance.CORE)
         viewModel.type("0.001")
         viewModel.onAmountContinue()
         assertNotNull(viewModel.uiState.value.confirm)

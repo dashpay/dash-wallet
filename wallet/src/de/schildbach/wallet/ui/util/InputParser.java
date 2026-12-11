@@ -58,6 +58,7 @@ import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -95,9 +96,14 @@ public abstract class InputParser {
 
         @Override
         public void parse() {
-            if (input.startsWith(DASH_SCHEME.toUpperCase() + ":-")) {
+            final String serializedRequestPrefix = DASH_SCHEME.toUpperCase(Locale.ROOT) + ":-";
+            if (input.startsWith(serializedRequestPrefix)) {
                 try {
-                    final byte[] serializedPaymentRequest = Base43.decode(input.substring(9));
+                    // The payload starts right after the prefix ("DASH:-" is 6 characters; the
+                    // inherited offset of 9 was Bitcoin's "BITCOIN:-" and dropped 3 characters,
+                    // and threw on a shorter input).
+                    final byte[] serializedPaymentRequest =
+                            Base43.decode(input.substring(serializedRequestPrefix.length()));
 
                     parseAndHandlePaymentRequest(serializedPaymentRequest);
                 } catch (final IllegalArgumentException x) {
@@ -113,7 +119,8 @@ public abstract class InputParser {
 
                     error(x, R.string.input_parser_invalid_paymentrequest, x.getMessage());
                 }
-            } else if (input.startsWith(DASH_SCHEME + ":")) {
+            } else if (input.regionMatches(true, 0, DASH_SCHEME + ":", 0, DASH_SCHEME.length() + 1)) {
+                // URI schemes are case-insensitive (RFC 3986), as PaymentURI reads them.
                 try {
                     final PaymentURI bitcoinUri = new PaymentURI(null, input);
                     final String address = AddressUtil.getCorrectAddress(bitcoinUri, Constants.ADDRESS_NETWORK);

@@ -24,6 +24,8 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.BlockchainIdentityData
+import de.schildbach.wallet.service.platform.sdk.SendBalance
+import de.schildbach.wallet.service.platform.sdk.balanceAllowedInMode
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
@@ -41,6 +43,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.money.Coin
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.payments.parsers.PaymentURI
@@ -51,11 +54,14 @@ import org.slf4j.LoggerFactory
 import javax.inject.Inject
 
 /** A balance the Advanced Receive page can receive into, in display order. */
-enum class ReceiveBalanceTab {
-    CORE,
-    SHIELD,
-    PLATFORM,
-    IDENTITY
+enum class ReceiveBalanceTab(val balance: SendBalance) {
+    CORE(SendBalance.CORE),
+    SHIELD(SendBalance.SHIELDED),
+    PLATFORM(SendBalance.PLATFORM),
+    IDENTITY(SendBalance.IDENTITY);
+
+    /** Whether Receive shows this tab in the given mode: Basic mode has no Platform or Identity ([balanceAllowedInMode]). */
+    fun allowedInMode(advancedMode: Boolean): Boolean = balanceAllowedInMode(balance, advancedMode)
 }
 
 /**
@@ -107,7 +113,8 @@ data class ReceiveUIState(
 }
 
 /**
- * The Receive tab of the Advanced payments screen (Figma 7062:49303).
+ * The Receive tab of the payments screen (Figma 7062:49303), in both modes: Basic mode shows
+ * only the Core and Shielded balances ([tabsFor]).
  *
  * Each balance tab reads its own [ReceiveAddressSource]; Core uses exactly the live read
  * of [PaymentsViewModel.requestReceiveAddress], fail-closed: a failed read shows no QR, never
@@ -123,6 +130,7 @@ class ReceiveViewModel internal constructor(
     dashPayConfig: DashPayConfig,
     private val analytics: AnalyticsService,
     private val supportsPlatform: Boolean,
+    advancedMode: Flow<Boolean>,
     retryDelayMs: (Long) -> Long = ::readRetryDelayMs
 ) : ViewModel() {
 
@@ -132,8 +140,17 @@ class ReceiveViewModel internal constructor(
         platformRepo: PlatformRepo,
         identityConfig: BlockchainIdentityConfig,
         dashPayConfig: DashPayConfig,
-        analytics: AnalyticsService
-    ) : this(sources, platformRepo, identityConfig, dashPayConfig, analytics, Constants.SUPPORTS_PLATFORM)
+        analytics: AnalyticsService,
+        walletUIConfig: WalletUIConfig
+    ) : this(
+        sources,
+        platformRepo,
+        identityConfig,
+        dashPayConfig,
+        analytics,
+        Constants.SUPPORTS_PLATFORM,
+        walletUIConfig.observeAdvancedMode()
+    )
 
     companion object {
         private val log = LoggerFactory.getLogger(ReceiveViewModel::class.java)
@@ -156,9 +173,18 @@ class ReceiveViewModel internal constructor(
             // repeated failures each emit null: one is enough
             .distinctUntilChanged()
 
-        /** The balance tabs to show, in display order. */
+        /**
+         * The balance tabs to show, in display order. Basic mode ([advancedMode] false, also
+         * while the setting is unread) shows no Platform or Identity tab: their addresses are
+         * Advanced-mode features ([ReceiveBalanceTab.allowedInMode]).
+         */
         @VisibleForTesting
-        fun tabsFor(supportsPlatform: Boolean, shieldedEnabled: Boolean, hasUsername: Boolean): List<ReceiveBalanceTab> =
+        fun tabsFor(
+            supportsPlatform: Boolean,
+            shieldedEnabled: Boolean,
+            hasUsername: Boolean,
+            advancedMode: Boolean
+        ): List<ReceiveBalanceTab> =
             buildList {
                 add(ReceiveBalanceTab.CORE)
                 if (supportsPlatform && shieldedEnabled) {
@@ -168,7 +194,7 @@ class ReceiveViewModel internal constructor(
                 if (hasUsername) {
                     add(ReceiveBalanceTab.IDENTITY)
                 }
-            }
+            }.filter { it.allowedInMode(advancedMode) }
 
         /**
          * The QR content for [address] on [tab]. Core keeps today's `dash:` URI (with the
@@ -220,6 +246,9 @@ class ReceiveViewModel internal constructor(
     val uiState: StateFlow<ReceiveUIState> = _uiState.asStateFlow()
 
     private var shieldedEnabled = false
+
+    /** False (Basic mode) until the setting is read, and while a read fails. */
+    private var advancedModeOn = false
     private var identity: BlockchainIdentityData? = null
     private var profileUsername: String? = null
 
@@ -229,6 +258,15 @@ class ReceiveViewModel internal constructor(
     private var loadGeneration = 0
 
     init {
+        // observeAdvancedMode emits false (Basic mode) on a failed read and keeps retrying.
+        advancedMode
+            .distinctUntilChanged()
+            .onEach {
+                advancedModeOn = it
+                applyTabs()
+            }
+            .launchIn(viewModelScope)
+
         // A failed read hides the Shield and Platform tabs and is retried, like the Internal tab.
         shieldedEnabledFlow(
             shieldedFlag = dashPayConfig.observePreservingErrors(DashPayConfig.USE_KOTLIN_SDK_SHIELDED),
@@ -291,8 +329,8 @@ class ReceiveViewModel internal constructor(
     }
 
     private fun applyTabs() {
-        val tabs = tabsFor(supportsPlatform, shieldedEnabled, hasUsername())
-        // The selected balance went away (flag off, username gone): back to Core.
+        val tabs = tabsFor(supportsPlatform, shieldedEnabled, hasUsername(), advancedModeOn)
+        // The selected balance went away (flag off, username gone, Advanced mode off): back to Core.
         val lostSelection = _uiState.value.selectedTab !in tabs
         _uiState.update {
             if (lostSelection) {
