@@ -294,14 +294,17 @@ class ExternalSendFragment : Fragment() {
      */
     private fun authenticateAndSend() {
         val request = viewModel.confirmedRequest() ?: return
-        logQuickSend(AnalyticsConstants.LockScreen.SCAN_TO_SEND_SEND)
+        // The amount was entered with the balances hidden: its funds are checked only now.
+        val fundsUnchecked = viewModel.uiState.value.balanceHidden
         val pinOnly = externalSendRequiresPin(request.amount, config.biometricLimit)
         viewLifecycleOwner.lifecycleScope.launch {
             val activity = activity ?: return@launch
             if (authManager.authenticate(activity, pinOnly) == null) return@launch
             // Authenticated: in the quick send the balances and this send's outcome may show.
             viewModel.onBalanceRevealed()
-            viewModel.submit(request)
+            if (fundsUnchecked && !viewModel.coversConfirmedAmount()) return@launch
+            // Counted when the send is accepted, as the older Send screen's handleGo does.
+            if (viewModel.submit(request)) logQuickSend(AnalyticsConstants.LockScreen.SCAN_TO_SEND_SEND)
         }
     }
 
