@@ -26,12 +26,12 @@ import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.WalletApplication
+import de.schildbach.wallet.service.platform.sdk.coreUriUsername
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.ShortcutComponentActivity
 import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.payments.SweepWalletActivity
-import de.schildbach.wallet.ui.payments.send.ContactPayeeLookup
 import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
 import de.schildbach.wallet.ui.payments.send.QuickSendActivity
 import de.schildbach.wallet.ui.payments.send.ScanRoute
@@ -64,8 +64,9 @@ import javax.inject.Inject
  * - a DashConnect code opens Connections in [MainActivity], which is not kept unlocked, so the
  *   lock screen asks for the PIN first;
  * - in Basic mode an identity ID opens the contact payment flow, which asks for the PIN first;
- * - a `dash:` link naming a contact who wrote to us ([ContactPayeeLookup]) takes the legacy
- *   handling, the contact payment flow, as on Home;
+ * - a `dash:` link naming a DashPay user ([coreUriUsername]) keeps the legacy handling, as
+ *   before this scanner opened the external send: whether the user is a contact is decided
+ *   there, so the screen that opens says nothing about the wallet's contacts before the PIN;
  * - everything else keeps the legacy handling ([StringInputParser]).
  */
 @AndroidEntryPoint
@@ -73,9 +74,6 @@ class SendCoinsQrActivity : ShortcutComponentActivity() {
 
     @Inject
     lateinit var walletUIConfig: WalletUIConfig
-
-    @Inject
-    lateinit var contactPayeeLookup: ContactPayeeLookup
 
     companion object {
         private const val EXTRA_QUICK_SCAN = "extra_quick_scan"
@@ -124,11 +122,12 @@ class SendCoinsQrActivity : ShortcutComponentActivity() {
             // mode (observeAdvancedMode emits false on a failed read), and so is one that has
             // not landed within awaitAdvancedMode's timeout.
             val advancedMode = awaitAdvancedMode(walletUIConfig.observeAdvancedMode(), fallback = { false })
-            // As the Home scan: a contact's `dash:` link takes the contact payment flow (the
-            // older Send screen, which hides the balance until the PIN here too).
-            val paysContact = contactPayeeLookup.paysContact(input)
             if (!isFinishing && !isDestroyed) {
-                if (paysContact) parseLegacy(input) else route(input, advancedMode)
+                // A link naming a user goes to the older Send screen (which hides the balance
+                // until the PIN here too) on the link alone, not on a contact lookup: which
+                // screen opens must not tell a locked user whether that user is a contact.
+                val network = AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id)
+                if (coreUriUsername(input, network) != null) parseLegacy(input) else route(input, advancedMode)
             }
         }
     }
