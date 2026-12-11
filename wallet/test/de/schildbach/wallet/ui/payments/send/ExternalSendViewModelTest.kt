@@ -18,12 +18,19 @@
 package de.schildbach.wallet.ui.payments.send
 
 import androidx.lifecycle.SavedStateHandle
+import de.schildbach.wallet.data.UsernameSearchResult
+import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.sdk.Bech32m
 import de.schildbach.wallet.service.platform.sdk.CORE_MIN_IDENTITY_TOP_UP_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_LEAST_FEE_DUFFS
+import de.schildbach.wallet.service.platform.sdk.ContactAddressAlreadyPaidException
+import de.schildbach.wallet.service.platform.sdk.ContactAddressSource
+import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
+import de.schildbach.wallet.service.platform.sdk.ContactPaymentNotRecordableException
+import de.schildbach.wallet.service.platform.sdk.ContactPaymentTarget
+import de.schildbach.wallet.service.platform.sdk.ContactSendSignals
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
-import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
@@ -34,6 +41,7 @@ import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
+import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.service.platform.sdk.useSdkWithdrawalCoreFeeRate
 import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
@@ -53,6 +61,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import org.bitcoinj.core.Address
+import org.bitcoinj.core.ECKey
+import org.bitcoinj.params.TestNet3Params
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.money.Dash
@@ -224,7 +235,8 @@ class ExternalSendViewModelTest {
     private fun buildViewModel(
         savedState: SavedStateHandle = SavedStateHandle(),
         rate: ExchangeRate? = null,
-        isConnectLink: (String) -> Boolean = { false }
+        isConnectLink: (String) -> Boolean = { false },
+        contactPayees: ContactPayeeResolver = ContactPayeeResolver { PayeeLookup.NotContact(null) }
     ): ExternalSendViewModel {
         val walletUIConfig = mockk<WalletUIConfig> {
             every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns flowOf("USD")
@@ -234,7 +246,8 @@ class ExternalSendViewModelTest {
             every { observeExchangeRate(any()) } returns flowOf(rate)
         }
         return ExternalSendViewModel(
-            service, executor, walletUIConfig, rates, savedState, network, isConnectLink = isConnectLink
+            service, executor, walletUIConfig, rates, savedState, network,
+            isConnectLink = isConnectLink, contactPayees = contactPayees
         )
     }
 
@@ -1628,38 +1641,168 @@ class ExternalSendViewModelTest {
         }
     }
 
+    private val contactUserData = UsernameSearchResult(
+        "alice",
+        DashPayProfile("contactId", "alice", displayName = "Alice A."),
+        null,
+        null
+    )
+    private val contactAddress = ContactPaymentAddress(
+        ContactPaymentTarget("ourId", "contactId", 1),
+        Address.fromKey(TestNet3Params.get(), ECKey()),
+        ContactAddressSource.SDK
+    )
+
     @Test
-    fun aPrefilledUsernameLink_waitsForTheContactCheck_beforeTheAmountStep() {
-        val link = "dash:$coreAddress?amount=0.5&user=alice"
-        // A confirmed non-contact continues as an unchecked prefill would.
-        val external = buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to link)))
-        with(external.uiState.value) {
-            assertEquals(ExternalSendStep.ADDRESS, step)
-            assertEquals(link, contactCheckPending)
+    fun aContactLink_paysTheContactAddress_fromCore_andNamesTheContact() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        val asked = mutableListOf<String>()
+        val viewModel = buildViewModel(
+            contactPayees = { username ->
+                asked += username
+                PayeeLookup.Contact(contactUserData, contactAddress)
+            }
+        )
+        viewModel.goToAmount("dash:$coreAddress?user=alice")
+        assertEquals(listOf("alice"), asked)
+        with(viewModel.uiState.value) {
+            assertEquals("alice", payeeUsername)
+            assertEquals("Alice A.", payeeName)
+            // Core only: the contact address is claimed around a Core send.
+            assertEquals(listOf(SendBalance.CORE), sources)
+            assertEquals(SendBalance.CORE, source)
+            assertEquals(contactUserData, payeeUserData)
         }
-        external.onContactCheck(link, takesContactFlow = false)
-        with(external.uiState.value) {
-            assertEquals(ExternalSendStep.AMOUNT, step)
-            assertEquals(SendDestination.Core(coreAddress), destination)
-            assertEquals(Dash(50_000_000), amount)
-            assertNull(contactCheckPending)
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+
+        viewModel.type("1")
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.uiState.value.confirm).request
+        // The contact's address, never the link's.
+        assertEquals(SendDestination.Core(contactAddress.address.toBase58()), request.destination)
+        assertEquals(contactAddress, request.contactPayment)
+        assertEquals(SendBalance.CORE, request.source)
+    }
+
+    @Test
+    fun aContactPayment_isSentInsideTheAddressGuard_whichGivesTheAddressBackOnlyWhenNothingWentOut() {
+        val events = mutableListOf<String>()
+        var guardFails: Exception? = null
+        val guard = ContactPaymentSendGuard { _, send ->
+            guardFails?.let { throw it }
+            events += "claim"
+            var broadcast = "none"
+            val signals = ContactSendSignals { broadcast = it ?: "unknown" }
+            try {
+                send(signals).also { events += "used:$broadcast" }
+            } catch (e: Exception) {
+                events += if (signals.provenNotBroadcast) "given back" else "used"
+                throw e
+            }
+        }
+        val contactExecutor = ExternalSendExecutor(service, marker, CoroutineScope(UnconfinedTestDispatcher()), guard)
+        val request = ExternalSendRequest(
+            SendBalance.CORE,
+            SendDestination.Core(contactAddress.address.toBase58()),
+            oneDash,
+            isMax = false,
+            WALLET_A,
+            contactPayment = contactAddress
+        )
+        fun sendOnce(): ExternalSendResult {
+            assertTrue(contactExecutor.submit(request))
+            val result = (contactExecutor.state.value as ExternalSendExecution.Finished).result
+            contactExecutor.acknowledge()
+            return result
         }
 
-        // A contact (or an unreadable check) stays on the address page: the screen opens the
-        // contact flow.
-        val contact = buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to link)))
-        contact.onContactCheck(link, takesContactFlow = true)
-        with(contact.uiState.value) {
-            assertEquals(ExternalSendStep.ADDRESS, step)
-            assertNull(contactCheckPending)
-        }
+        service.sendResult = ExternalSendResult.Sent("tx1")
+        assertEquals(ExternalSendResult.Sent("tx1"), sendOnce())
+        assertEquals(listOf("claim", "used:tx1"), events)
 
-        // A result for a link the user has since replaced is dropped.
-        val edited = buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to link)))
-        edited.onAddressChanged(coreAddress)
-        assertNull(edited.uiState.value.contactCheckPending)
-        edited.onContactCheck(link, takesContactFlow = false)
-        assertEquals(ExternalSendStep.ADDRESS, edited.uiState.value.step)
+        events.clear()
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS)
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS), sendOnce())
+        assertEquals(listOf("claim", "given back"), events)
+
+        events.clear()
+        service.sendResult = ExternalSendResult.MayHaveGoneThrough
+        assertEquals(ExternalSendResult.MayHaveGoneThrough, sendOnce())
+        assertEquals(listOf("claim", "used:unknown"), events)
+
+        // An address already paid (or being paid): nothing is sent, and the screen resolves the next.
+        val sendsBefore = service.sends.size
+        guardFails = ContactAddressAlreadyPaidException(contactAddress)
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.CONTACT_ADDRESS_USED), sendOnce())
+        guardFails = ContactPaymentNotRecordableException(contactAddress)
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.GENERIC), sendOnce())
+        assertEquals(sendsBefore, service.sends.size)
+
+        // A payment that is not to a contact never goes through the guard.
+        events.clear()
+        guardFails = null
+        service.sendResult = ExternalSendResult.Sent("tx2")
+        assertTrue(contactExecutor.submit(request.copy(destination = SendDestination.Core(coreAddress), contactPayment = null)))
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun aNonContactLink_paysTheLinksAddress_andKeepsTheProfileForAfterwards() {
+        val viewModel = buildViewModel(contactPayees = { PayeeLookup.NotContact(contactUserData) })
+        viewModel.goToAmount("dash:$coreAddress?user=alice")
+        with(viewModel.uiState.value) {
+            assertNull(payeeName)
+            assertEquals(contactUserData, payeeUserData)
+            assertFalse(payeeBlocks)
+        }
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        viewModel.type("1")
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.uiState.value.confirm).request
+        assertEquals(SendDestination.Core(coreAddress), request.destination)
+        assertNull(request.contactPayment)
+    }
+
+    @Test
+    fun aPayeeLookup_blocksConfirm_untilItAnswers_andAnUnreadableOneOffersARetry() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val answers = ArrayDeque(listOf(CompletableDeferred<PayeeLookup>(), CompletableDeferred()))
+        val viewModel = buildViewModel(contactPayees = { answers.first().await().also { answers.removeFirst() } })
+        viewModel.goToAmount("dash:$coreAddress?user=alice")
+        viewModel.type("1")
+        with(viewModel.uiState.value) {
+            assertNull(payee)
+            assertTrue(payeeBlocks)
+            assertFalse(canContinueAmount)
+        }
+        answers.first().complete(PayeeLookup.Unavailable)
+        with(viewModel.uiState.value) {
+            assertEquals(PayeeLookup.Unavailable, payee)
+            assertTrue(payeeBlocks)
+            assertFalse(canContinueAmount)
+        }
+        viewModel.onRetryPayee()
+        assertNull(viewModel.uiState.value.payee)
+        answers.first().complete(PayeeLookup.NotContact(null))
+        with(viewModel.uiState.value) {
+            assertFalse(payeeBlocks)
+            assertTrue(canContinueAmount)
+        }
+    }
+
+    @Test
+    fun linksWithoutACoreUsername_lookNothingUp() {
+        val asked = mutableListOf<String>()
+        val viewModel = buildViewModel(contactPayees = { asked += it; PayeeLookup.Unavailable })
+        for (input in listOf(coreAddress, "dash:$coreAddress?amount=1", "dash:$shieldedAddress?user=alice")) {
+            viewModel.goToAmount(input)
+            assertNull(input, viewModel.uiState.value.payeeUsername)
+            assertFalse(input, viewModel.uiState.value.payeeBlocks)
+            viewModel.onBack()
+        }
+        assertTrue(asked.isEmpty())
     }
 
     @Test
@@ -1673,12 +1816,11 @@ class ExternalSendViewModelTest {
         // Still so after a process restore.
         assertFalse(buildViewModel(saved).onBack())
 
-        // A prefilled `user=` link opens on the amount step once its contact check passes.
+        // A prefilled `user=` link opens on the amount step too.
         val link = "dash:$coreAddress?user=alice"
-        val checked = buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to link)))
-        checked.onContactCheck(link, takesContactFlow = false)
-        assertEquals(ExternalSendStep.AMOUNT, checked.uiState.value.step)
-        assertFalse(checked.onBack())
+        val named = buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to link)))
+        assertEquals(ExternalSendStep.AMOUNT, named.uiState.value.step)
+        assertFalse(named.onBack())
 
         // Typed, pasted or chosen from the clipboard on the address page: Back returns to it.
         val typed = buildViewModel()

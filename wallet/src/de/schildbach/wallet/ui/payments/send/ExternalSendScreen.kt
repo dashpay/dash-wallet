@@ -101,6 +101,7 @@ class ExternalSendActions(
     val onDismissSourceSheet: () -> Unit,
     val onSourceSelected: (SendBalance) -> Unit,
     val onRetryIdentity: () -> Unit,
+    val onRetryPayee: () -> Unit,
     val onAmountContinue: () -> Unit,
     val onDismissConfirm: () -> Unit,
     val onConfirm: () -> Unit,
@@ -291,6 +292,7 @@ private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendAction
                 FromToCards(uiState, actions)
                 AmountProblemText(uiState.amountProblem)
                 IdentityStatus(uiState, actions.onRetryIdentity)
+                PayeeStatus(uiState, actions.onRetryPayee)
             },
             primaryButton = {
                 AmountEntryPrimaryButton(
@@ -415,7 +417,9 @@ private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActio
                     title = stringResource(titleFor(destination)),
                     trailing = {
                         Text(
-                            text = ExternalSendViewModel.shorten(destination.display),
+                            // A contact is named, never shown by an address: they are paid at
+                            // their contact address, not the one in the link.
+                            text = uiState.payeeName ?: ExternalSendViewModel.shorten(destination.display),
                             style = MyTheme.Typography.BodyMedium,
                             color = colors.textPrimary,
                             maxLines = 1,
@@ -492,6 +496,30 @@ private fun DirectionRow(
             Text(text = title, style = MyTheme.Typography.SubheadMedium, color = colors.textPrimary)
         }
         trailing()
+    }
+}
+
+/** The lookup of a link's DashPay user under the cards: checking, or a retry when it could not be read. */
+@Composable
+private fun PayeeStatus(uiState: ExternalSendUIState, onRetry: () -> Unit) {
+    val username = uiState.payeeUsername ?: return
+    val colors = LocalDashColors.current
+    when (uiState.payee) {
+        null -> StatusText(stringResource(R.string.external_send_contact_checking, username), colors.textSecondary)
+        PayeeLookup.Unavailable -> Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            StatusText(stringResource(R.string.external_send_contact_unavailable, username), colors.red)
+            DashButton(
+                text = stringResource(R.string.button_retry),
+                style = Style.TintedBlue,
+                size = Size.Small,
+                stretch = false,
+                onClick = onRetry
+            )
+        }
+        else -> {}
     }
 }
 
@@ -585,6 +613,9 @@ private fun ConfirmSheet(uiState: ExternalSendUIState, confirm: ExternalSendConf
     val request = confirm.request
     val destination = request.destination
     val toValue = when (destination) {
+        // A contact payment's destination is their contact address: the contact is named instead.
+        is SendDestination.Core -> request.contactPayment?.let { uiState.payeeName }
+            ?: ExternalSendViewModel.shorten(destination.display)
         is SendDestination.Identity ->
             (uiState.identityResolution as? IdentityResolution.Found)?.username
                 ?: ExternalSendViewModel.shorten(destination.display)
@@ -730,7 +761,7 @@ private fun ConfirmPreview(destination: SendDestination) {
 private fun previewActions() = ExternalSendActions(
     onBack = {}, onAddressChanged = {}, onScanClick = {}, onShowClipboard = {}, onClipboardEntrySelected = {},
     onAddressContinue = {}, onKeyInput = {}, onCurrencySelected = {}, onMaxClick = {}, onShowSourceSheet = {},
-    onDismissSourceSheet = {}, onSourceSelected = {}, onRetryIdentity = {}, onAmountContinue = {},
+    onDismissSourceSheet = {}, onSourceSelected = {}, onRetryIdentity = {}, onRetryPayee = {}, onAmountContinue = {},
     onDismissConfirm = {}, onConfirm = {}, onLeave = {}, onResultClosed = {}
 )
 

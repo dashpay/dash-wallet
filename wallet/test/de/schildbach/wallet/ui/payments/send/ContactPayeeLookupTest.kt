@@ -17,55 +17,117 @@
 
 package de.schildbach.wallet.ui.payments.send
 
+import de.schildbach.wallet.data.UsernameSearchResult
+import de.schildbach.wallet.database.dao.DashPayContactRequestDao
+import de.schildbach.wallet.database.entity.DashPayContactRequest
+import de.schildbach.wallet.database.entity.DashPayProfile
+import de.schildbach.wallet.service.platform.sdk.ContactAddressSource
+import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
+import de.schildbach.wallet.service.platform.sdk.ContactPaymentTarget
+import io.mockk.coEvery
+import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
-import org.dash.wallet.common.payments.parsers.AddressNetwork
-import org.dash.wallet.common.payments.parsers.Base58
+import org.bitcoinj.core.Address
+import org.bitcoinj.core.ECKey
+import org.bitcoinj.params.TestNet3Params
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 
 /**
- * A Core `dash:` link naming a user who has sent this wallet a contact request goes to the
- * contact payment flow, and so does one whose lookup fails (fail-closed: the older screen
- * resolves the username itself). Only a confirmed non-contact is an external send.
+ * A payment link's DashPay username: a contact who wrote to us is paid at their contact address,
+ * anyone else at the link's address (with their profile when found), and an unreadable lookup
+ * pays nothing ([PayeeLookup.Unavailable]).
  */
 class ContactPayeeLookupTest {
-    private val network = AddressNetwork.DASH_TESTNET
-    private val hash20 = ByteArray(20) { (it + 1).toByte() }
-    private val coreAddress = Base58.encodeChecked(network.addressHeader, hash20)
-    private val asked = mutableListOf<String>()
+    private fun request(from: String, to: String, accountReference: Int, timestamp: Long) =
+        DashPayContactRequest(from, to, accountReference, ByteArray(0), 0, 0, timestamp, null, null)
 
-    private fun lookup(answer: suspend (String) -> Boolean) =
-        ContactPayeeLookup({ username -> asked += username; answer(username) }, network)
+    private val ourId = "ourId"
+    private val aliceProfile = DashPayProfile("aliceId", "Alice")
+    private val aliceContact = UsernameSearchResult("Alice", aliceProfile, null, request("aliceId", ourId, 1, 10))
+    private val aliceStranger = UsernameSearchResult("Alice", aliceProfile, null, null)
+    private val address = Address.fromKey(TestNet3Params.get(), ECKey())
+
+    private val askedLocal = mutableListOf<String>()
+    private val askedTargets = mutableListOf<ContactPaymentTarget>()
+
+    private fun lookup(
+        hasIdentity: Boolean = true,
+        ownUsername: String? = "me",
+        local: suspend (String) -> UsernameSearchResult? = { null },
+        network: suspend (String) -> UsernameSearchResult? = { null },
+        nextAddress: suspend (ContactPaymentTarget) -> Address? = { address }
+    ) = ContactPayeeLookup(
+        hasIdentity = { hasIdentity },
+        ownUsername = { ownUsername },
+        localUser = { askedLocal += it; local(it) },
+        networkUser = network,
+        contactTarget = { ContactPaymentTarget(ourId, it.dashPayProfile.userId, 1) },
+        nextAddress = { target ->
+            askedTargets += target
+            nextAddress(target)?.let { ContactPaymentAddress(target, it, ContactAddressSource.SDK) }
+        },
+        // DPNS-like: case-insensitive, with the lookalike substitutions.
+        normalize = { it.lowercase().replace('l', '1').replace('i', '1').replace('o', '0') }
+    )
 
     @Test
-    fun `a Core link naming a contact who wrote to us takes the contact flow`() = runBlocking {
-        val contacts = lookup { it == "alice" }
-        assertTrue(contacts.takesContactFlow("dash:$coreAddress?user=alice"))
-        assertTrue(contacts.takesContactFlow("dash:$coreAddress?amount=0.5&user=alice"))
-        assertFalse(contacts.takesContactFlow("dash:$coreAddress?user=bob"))
-        assertEquals(listOf("alice", "alice", "bob"), asked)
+    fun `a contact who wrote to us is paid at their contact address`() = runBlocking {
+        val result = lookup(local = { aliceContact }).lookup("alice")
+        assertTrue(result is PayeeLookup.Contact)
+        result as PayeeLookup.Contact
+        assertEquals(aliceContact, result.userData)
+        assertEquals(address, result.address.address)
+        assertEquals(listOf(ContactPaymentTarget(ourId, "aliceId", 1)), askedTargets)
     }
 
     @Test
-    fun `links without a Core username never look anything up`() = runBlocking {
-        val contacts = lookup { true }
-        val shielded = requireNotNull(
-            de.schildbach.wallet.service.platform.sdk.Bech32m.encode("tdash", byteArrayOf(0x10) + ByteArray(43))
+    fun `usernames are compared as DPNS normalizes them`() = runBlocking {
+        lookup(local = { if (it == "a11ce") aliceContact else null }).lookup("ALICE")
+        assertEquals(listOf("a11ce"), askedLocal)
+        // Our own username, in another case, looks nothing up.
+        assertEquals(PayeeLookup.NotContact(null), lookup(ownUsername = "Me").lookup("me"))
+        assertEquals(listOf("a11ce"), askedLocal)
+    }
+
+    @Test
+    fun `anyone else is paid at the link's address, with their profile when found`() = runBlocking {
+        assertEquals(PayeeLookup.NotContact(aliceStranger), lookup(local = { aliceStranger }).lookup("alice"))
+        assertEquals(PayeeLookup.NotContact(aliceStranger), lookup(network = { aliceStranger }).lookup("alice"))
+        assertEquals(PayeeLookup.NotContact(null), lookup().lookup("alice"))
+        // A failed profile search only loses the profile: the local data says "not a contact".
+        assertEquals(PayeeLookup.NotContact(null), lookup(network = { throw IOException("offline") }).lookup("alice"))
+        // Without an identity of ours nothing is looked up.
+        assertEquals(PayeeLookup.NotContact(null), lookup(hasIdentity = false, local = { aliceContact }).lookup("alice"))
+        assertTrue(askedTargets.isEmpty())
+    }
+
+    @Test
+    fun `an unreadable lookup pays nothing`() = runBlocking {
+        assertEquals(PayeeLookup.Unavailable, lookup(local = { throw IOException("database") }).lookup("alice"))
+        // A contact whose address cannot be resolved is not paid at the link's address either.
+        assertEquals(PayeeLookup.Unavailable, lookup(local = { aliceContact }, nextAddress = { null }).lookup("alice"))
+        assertEquals(
+            PayeeLookup.Unavailable,
+            lookup(local = { aliceContact }, nextAddress = { throw IOException("sdk") }).lookup("alice")
         )
-        for (input in listOf(coreAddress, "dash:$coreAddress", "dash:$shielded?user=alice", "garbage")) {
-            assertFalse(input, contacts.takesContactFlow(input))
-        }
-        assertTrue(asked.isEmpty())
     }
 
     @Test
-    fun `a failed lookup leaves the link to the contact flow, never paying its address`() = runBlocking {
-        val contacts = lookup { throw IOException("database") }
-        assertTrue(contacts.takesContactFlow("dash:$coreAddress?user=alice"))
-        // Without a username there is nothing to look up, so nothing can fail.
-        assertFalse(contacts.takesContactFlow("dash:$coreAddress"))
+    fun `the contact's channel is the newest request they addressed to us`() = runBlocking {
+        val dao = mockk<DashPayContactRequestDao> {
+            coEvery { loadToOthers("aliceId") } returns listOf(
+                request("aliceId", ourId, 1, 10),
+                request("aliceId", ourId, 3, 30),
+                // To someone else: never our channel, however new.
+                request("aliceId", "otherId", 9, 90)
+            )
+        }
+        assertEquals(
+            ContactPaymentTarget(ourId, "aliceId", 3),
+            ContactPayeeLookup.contactTargetOf(aliceContact, dao)
+        )
     }
 }

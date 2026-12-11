@@ -57,7 +57,6 @@ import org.dash.wallet.common.data.PaymentIntent
 import de.schildbach.wallet.ui.*
 import de.schildbach.wallet.ui.payments.PaymentsFragment
 import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
-import de.schildbach.wallet.ui.payments.send.ContactPayeeLookup
 import de.schildbach.wallet.ui.payments.send.openContactPayment
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import de.schildbach.wallet.ui.payments.paymentsRoute
@@ -108,7 +107,6 @@ class WalletFragment : Fragment(R.layout.home_content) {
     private val binding by viewBinding(HomeContentBinding::bind)
     @Inject lateinit var configuration: Configuration
     @Inject lateinit var authManager: AuthenticationManager
-    @Inject lateinit var contactPayeeLookup: ContactPayeeLookup
 
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -328,23 +326,18 @@ class WalletFragment : Fragment(R.layout.home_content) {
     /**
      * A Home "Scan QR" result. The payments Send tab's classification picks
      * Platform/Shielded/Core/identity destinations for the external send flow (which, in Basic
-     * mode, refuses a Platform address and says why); in Basic mode an identity ID opens the
-     * contact payment flow, as it always did; so does a Core `dash:` link naming a user who has
-     * sent this wallet a contact request ([ContactPayeeLookup]); everything else takes the legacy
-     * [handleString] path.
+     * mode, refuses a Platform address and says why; a Core link naming a DashPay user is paid
+     * there too, to the user's contact address when they are a contact); in Basic mode an
+     * identity ID opens the contact payment flow, as it always did; everything else takes the
+     * legacy [handleString] path.
      */
     private fun handleScanResult(input: String) {
         lifecycleScope.launch {
             // The setting as stored, not advancedMode.value: after Android recreated this
             // activity behind the camera, the new view model may not have read it yet.
             val advancedMode = viewModel.readAdvancedMode()
-            val takesContactFlow = contactPayeeLookup.takesContactFlow(input)
             if (view == null) return@launch
-            if (takesContactFlow) {
-                handleString(input, R.string.button_scan, R.string.input_parser_cannot_classify)
-            } else {
-                routeScanResult(input, advancedMode)
-            }
+            routeScanResult(input, advancedMode)
         }
     }
 

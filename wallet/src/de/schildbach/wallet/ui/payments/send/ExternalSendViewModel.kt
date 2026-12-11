@@ -22,6 +22,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.service.platform.sdk.CORE_PAYMENT_DUST_LIMIT_DUFFS
 import de.schildbach.wallet.service.platform.sdk.CoreTopUpRoute
 import de.schildbach.wallet.service.platform.sdk.DestinationParse
@@ -242,12 +243,12 @@ data class ExternalSendUIState(
      */
     val addressIsConnectLink: Boolean = false,
     /**
-     * A prefilled link naming a DashPay user ([coreUriUsername]) waiting on the screen's contact
-     * check (`ContactPayeeLookup`) before it may enter the amount step: whoever opened this
-     * screen with it, it is paid here only once that check says it names no contact who wrote to
-     * us ([ExternalSendViewModel.onContactCheck]). Not saved: a restore re-runs the check.
+     * The DashPay username the Core link being paid names ([coreUriUsername]), or null. While
+     * it is set, [payee] says who is paid: until it is known nothing can be confirmed.
      */
-    val contactCheckPending: String? = null,
+    val payeeUsername: String? = null,
+    /** What [payeeUsername] resolved to ([ContactPayeeResolver]); null while it is looked up. */
+    val payee: PayeeLookup? = null,
     val clipboardShown: Boolean = false,
     val clipboardEntries: List<String> = emptyList(),
     val destination: SendDestination? = null,
@@ -329,7 +330,31 @@ data class ExternalSendUIState(
      * balances this mode offers ([pickerBalances]).
      */
     val sources: List<SendBalance>
-        get() = pickerBalances(hasIdentity, advancedMode == true)
+        get() = pickerBalances(hasIdentity, advancedMode == true).filter {
+            // A contact is paid from Core only, as the older Send screen paid them: their
+            // contact address is claimed and marked used around a Core send.
+            payee !is PayeeLookup.Contact || it == SendBalance.CORE
+        }
+
+    /** The contact being paid, at their contact address ([PayeeLookup.Contact]); null otherwise. */
+    val contactPayee: PayeeLookup.Contact?
+        get() = payee as? PayeeLookup.Contact
+
+    /** The name shown for a contact being paid, instead of an address; null otherwise. */
+    val payeeName: String?
+        get() = contactPayee?.userData?.dashPayProfile?.let { it.displayName.ifEmpty { it.username } }
+
+    /** The payee's profile, for the sheet offered after the payment; null when none was found. */
+    val payeeUserData: UsernameSearchResult?
+        get() = when (val payee = payee) {
+            is PayeeLookup.Contact -> payee.userData
+            is PayeeLookup.NotContact -> payee.userData
+            else -> null
+        }
+
+    /** The link names a user who is not resolved yet, or whose lookup failed: nothing can be confirmed. */
+    val payeeBlocks: Boolean
+        get() = payeeUsername != null && (payee == null || payee is PayeeLookup.Unavailable)
 
     /** Whether [source] can pay [destination]; null before a destination is set. */
     fun supportOf(source: SendBalance): SendSupport? = destination?.let {
@@ -415,6 +440,7 @@ data class ExternalSendUIState(
             amountProblem == null &&
             (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
             !identityBlocks &&
+            !payeeBlocks &&
             formEditable
 }
 
@@ -435,7 +461,9 @@ class ExternalSendViewModel internal constructor(
     private val network: AddressNetwork,
     private val maxRetryDelayMs: Long = ExternalSendServiceImpl.BALANCE_POLL_MS,
     /** A DashConnect link, where the build supports DashConnect ([ExternalSendUIState.addressIsConnectLink]). */
-    private val isConnectLink: (String) -> Boolean = { false }
+    private val isConnectLink: (String) -> Boolean = { false },
+    /** Who a link's DashPay username names ([ExternalSendUIState.payee]). */
+    private val contactPayees: ContactPayeeResolver = ContactPayeeResolver { PayeeLookup.NotContact(null) }
 ) : ViewModel() {
 
     @Inject
@@ -444,7 +472,8 @@ class ExternalSendViewModel internal constructor(
         executor: ExternalSendExecutor,
         walletUIConfig: WalletUIConfig,
         exchangeRates: ExchangeRatesProvider,
-        savedState: SavedStateHandle
+        savedState: SavedStateHandle,
+        contactPayees: ContactPayeeLookup
     ) : this(
         service,
         executor,
@@ -452,7 +481,8 @@ class ExternalSendViewModel internal constructor(
         exchangeRates,
         savedState,
         AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
-        isConnectLink = { Constants.SUPPORTS_CONNECT && DashConnectUri.isConnectUri(it) }
+        isConnectLink = { Constants.SUPPORTS_CONNECT && DashConnectUri.isConnectUri(it) },
+        contactPayees = contactPayees
     )
 
     companion object {
@@ -514,6 +544,7 @@ class ExternalSendViewModel internal constructor(
     private var ownIdentityJob: Job? = null
     private var topUpRouteJob: Job? = null
     private var feeJob: Job? = null
+    private var payeeJob: Job? = null
 
     init {
         if (savedState.get<Boolean>(KEY_FINISHED) == true) {
@@ -633,12 +664,7 @@ class ExternalSendViewModel internal constructor(
                 val parse = _uiState.value.addressParse
                 // A destination this mode does not send to stays on the address page, which says why.
                 if (parse is DestinationParse.Valid && _uiState.value.canContinueAddress) {
-                    if (coreUriUsername(prefill, network) != null) {
-                        // Paid here only after the contact check, wherever the prefill came from.
-                        _uiState.update { it.copy(contactCheckPending = prefill) }
-                    } else {
-                        openOnAmountStep(parse.destination, parse.amount)
-                    }
+                    openOnAmountStep(parse.destination, parse.amount)
                 }
             }
             return
@@ -703,28 +729,6 @@ class ExternalSendViewModel internal constructor(
     }
 
     /**
-     * The screen's contact check of [input] ([ExternalSendUIState.contactCheckPending]) answered.
-     * Applied only while that same prefill is still in the field on the address page: a result
-     * for input the user has since replaced is dropped. [takesContactFlow] false (a confirmed
-     * non-contact) continues to the amount step as an unchecked prefill would; true leaves the
-     * page as it is, and the screen opens the contact flow.
-     */
-    fun onContactCheck(input: String, takesContactFlow: Boolean) {
-        val state = _uiState.value
-        if (state.contactCheckPending != input || state.addressInput != input ||
-            state.step != ExternalSendStep.ADDRESS
-        ) {
-            return
-        }
-        _uiState.update { it.copy(contactCheckPending = null) }
-        if (takesContactFlow) return
-        val parse = state.addressParse
-        if (parse is DestinationParse.Valid && _uiState.value.canContinueAddress) {
-            openOnAmountStep(parse.destination, parse.amount)
-        }
-    }
-
-    /**
      * A prefilled destination (a scan on the Send tab or Home, a payment link) opens straight on
      * the amount step: the user never saw the address page, so Back from the amount step leaves
      * the flow, back to the screen that opened it ([onBack]). Saved for a process restore.
@@ -742,7 +746,6 @@ class ExternalSendViewModel internal constructor(
                 addressParse = parse,
                 addressIsPaymentRequest = parse is DestinationParse.Invalid && isLegacyPaymentRequest(input, network),
                 addressIsConnectLink = parse is DestinationParse.Invalid && isConnectLink(input.trim()),
-                contactCheckPending = it.contactCheckPending?.takeIf { pending -> pending == input },
                 clipboardShown = it.clipboardShown && input.isEmpty()
             )
         }
@@ -838,9 +841,46 @@ class ExternalSendViewModel internal constructor(
         }
         // Re-read on every entry: a lock may have been built or completed since.
         checkCoreTopUpRoute(destination)
+        resolvePayee(
+            username = if (destination is SendDestination.Core) coreUriUsername(_uiState.value.addressInput, network) else null,
+            destination = destination,
+            force = false
+        )
         if (!autoPickSource()) {
             restartBalance()
         }
+    }
+
+    /**
+     * Who the link's DashPay [username] names ([ContactPayeeResolver]): a contact is paid at their
+     * contact address from Core ([ExternalSendUIState.sources]), and nothing can be confirmed
+     * until the answer is in ([ExternalSendUIState.payeeBlocks]). A known answer for the same
+     * username is kept unless [force] (a retry, or a contact address that turned out paid).
+     */
+    private fun resolvePayee(username: String?, destination: SendDestination, force: Boolean) {
+        val state = _uiState.value
+        val known = state.payee != null && state.payee !is PayeeLookup.Unavailable
+        if (!force && username == state.payeeUsername && (username == null || known)) return
+        payeeJob?.cancel()
+        _uiState.update { it.copy(payeeUsername = username, payee = null, confirm = null) }
+        if (username == null) return
+        payeeJob = viewModelScope.launch {
+            val result = contactPayees.lookup(username)
+            val current = _uiState.value
+            // An answer for a link the user has since left is dropped.
+            if (current.payeeUsername != username || current.destination != destination) return@launch
+            _uiState.update { it.copy(payee = result) }
+            // A contact is paid from Core only: a source the list no longer offers is replaced.
+            autoPickSource()
+        }
+    }
+
+    /** Retry a payee lookup that could not be read ([PayeeLookup.Unavailable]). */
+    fun onRetryPayee() {
+        val state = _uiState.value
+        val destination = state.destination ?: return
+        if (state.payee !is PayeeLookup.Unavailable) return
+        resolvePayee(state.payeeUsername, destination, force = true)
     }
 
     // ── Amount step ──────────────────────────────────────────────────────────
@@ -1180,12 +1220,15 @@ class ExternalSendViewModel internal constructor(
     private fun openConfirm(state: ExternalSendUIState, destination: SendDestination) {
         // The SDK wallet is captured here, without suspending: the send is refused unless the
         // same wallet is still bound when it runs.
+        // A contact is paid at their contact address, never the link's ([PayeeLookup.Contact]).
+        val contact = state.contactPayee
         val request = ExternalSendRequest(
             state.source,
-            destination,
+            contact?.let { SendDestination.Core(it.address.address.toBase58()) } ?: destination,
             state.amount,
             state.isMax,
-            service.currentWalletIdOrNull()
+            service.currentWalletIdOrNull(),
+            contactPayment = contact?.address
         )
         _uiState.update { it.copy(confirm = ExternalSendConfirm(request)) }
         feeJob?.cancel()
@@ -1292,6 +1335,11 @@ class ExternalSendViewModel internal constructor(
             // The send may have built or completed a top-up lock (an earlier one completed
             // instead, say): what the next top-up would do is read again.
             _uiState.value.destination?.let(::checkCoreTopUpRoute)
+            // The contact's address turned out paid (or claimed) meanwhile: resolve their next one.
+            if (status.result.reason == NotSentReason.CONTACT_ADDRESS_USED) {
+                val state = _uiState.value
+                state.destination?.let { resolvePayee(state.payeeUsername, it, force = true) }
+            }
             // Max is chosen again deliberately; the amount it was stays exact.
             _uiState.update {
                 it.copy(

@@ -41,9 +41,7 @@ import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet_test.R
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.Sha256Hash
 import org.dash.wallet.common.Configuration
@@ -80,9 +78,6 @@ class ExternalSendFragment : Fragment() {
     @Inject
     lateinit var config: Configuration
 
-    @Inject
-    lateinit var contactPayeeLookup: ContactPayeeLookup
-
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -97,12 +92,7 @@ class ExternalSendFragment : Fragment() {
                 // it there would change the address field but not the recipient or the amount
                 // already shown and saved.
                 if (viewModel.uiState.value.step != ExternalSendStep.ADDRESS) return@launch
-                // A Core link naming a contact who wrote to us: the contact payment flow.
-                if (contactPayeeLookup.takesContactFlow(input)) {
-                    openPaymentRequest(input)
-                } else {
-                    handleScan(input)
-                }
+                handleScan(input)
             }
         }
     }
@@ -131,6 +121,7 @@ class ExternalSendFragment : Fragment() {
                             onDismissSourceSheet = viewModel::onDismissSourceSheet,
                             onSourceSelected = viewModel::onSourceSelected,
                             onRetryIdentity = viewModel::onRetryIdentity,
+                            onRetryPayee = viewModel::onRetryPayee,
                             onAmountContinue = viewModel::onAmountContinue,
                             onDismissConfirm = viewModel::onDismissConfirm,
                             onConfirm = ::authenticateAndSend,
@@ -157,16 +148,6 @@ class ExternalSendFragment : Fragment() {
         ) { txId ->
             showTransactionResult(txId)
             true
-        }
-        // A prefilled `user=` link is paid here only after the contact check: a contact who
-        // wrote to us, or a check that could not be read, takes the contact flow instead.
-        viewLifecycleOwner.lifecycleScope.launch {
-            viewModel.uiState.map { it.contactCheckPending }.distinctUntilChanged().collect { pending ->
-                if (pending == null) return@collect
-                val takesContactFlow = contactPayeeLookup.takesContactFlow(pending)
-                viewModel.onContactCheck(pending, takesContactFlow)
-                if (takesContactFlow) openPaymentRequest(pending)
-            }
         }
     }
 
@@ -222,10 +203,9 @@ class ExternalSendFragment : Fragment() {
         viewModel.onClipboardRead(text)
     }
 
-    /** Continue on the address page; a payment request opens the older Send screen. */
     /**
-     * Continue on the address page. A Core link naming a contact who wrote to us
-     * ([ContactPayeeLookup]) and a payment request the older Send screen owns open it there.
+     * Continue on the address page: a destination (a Core link naming a DashPay user included,
+     * see [PayeeLookup]) continues here; a payment request the older Send screen owns opens it.
      */
     private fun continueFromAddress() {
         val state = viewModel.uiState.value
@@ -236,19 +216,8 @@ class ExternalSendFragment : Fragment() {
             openConnections(input)
             return
         }
-        viewLifecycleOwner.lifecycleScope.launch {
-            val takesContactFlow = contactPayeeLookup.takesContactFlow(input)
-            // The answer is for [input]: if the user replaced the address (or left the page)
-            // while it was read, it says nothing about what is there now.
-            val now = viewModel.uiState.value
-            if (now.addressInput.trim() != input || now.step != ExternalSendStep.ADDRESS) return@launch
-            if (takesContactFlow) {
-                openPaymentRequest(input)
-                return@launch
-            }
-            val request = viewModel.onAddressContinue() ?: return@launch
-            openPaymentRequest(request)
-        }
+        val request = viewModel.onAddressContinue() ?: return
+        openPaymentRequest(request)
     }
 
     /** Connections validates and approves a DashConnect link. */
@@ -332,7 +301,16 @@ class ExternalSendFragment : Fragment() {
      */
     private fun showTransactionResult(txId: String) {
         if (!isAdded) return
-        startActivity(TransactionResultActivity.createIntent(requireActivity(), Sha256Hash.wrap(txId), false))
+        // A payment to a DashPay user offers their profile when the result is closed, as the
+        // older Send screen does (TransactionResultActivity → DashPayUserBottomSheet).
+        startActivity(
+            TransactionResultActivity.createIntent(
+                requireActivity(),
+                Sha256Hash.wrap(txId),
+                false,
+                viewModel.uiState.value.payeeUserData
+            )
+        )
         viewModel.onResultAcknowledged()
         leaveToHome()
     }

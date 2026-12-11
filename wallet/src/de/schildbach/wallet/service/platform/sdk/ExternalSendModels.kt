@@ -242,9 +242,8 @@ private val DASH_NETWORKS = listOf(AddressNetwork.DASH_MAINNET, AddressNetwork.D
  * A `label` or `message` is not one: that screen never saved either where the user sees it
  * (the label reached only the outgoing request, not the transaction's memo), so such a link is
  * paid here with its address and amount. A DashPay user (`user=`, what this
- * wallet's own Core receive QR carries) is a destination here: the screens route a link naming
- * a user who has sent this wallet a contact request to the contact payment flow first
- * ([coreUriUsername], `ContactPayeeLookup`).
+ * wallet's own Core receive QR carries) is a destination here: External Send resolves the user
+ * ([coreUriUsername], `ContactPayeeLookup`) and pays a contact at their contact address.
  *
  * Pure and total: it never throws, whatever the input (anything unexpected is
  * [DestinationParse.Invalid]).
@@ -410,9 +409,9 @@ private fun legacyFlowOwns(uri: PaymentURI): Boolean =
 /**
  * The DashPay username (`user=`) a `dash:` URI to a Core address of [network] names, or null:
  * for any other input, including a Shielded, Platform or identity link (their `user=` is never
- * read). A Core link naming a user who has sent this wallet a contact request is paid through
- * the contact payment flow, which pays that contact's DIP-15 contact address
- * (`ContactPayeeLookup`); any other is an external send to the link's address. Pure and total.
+ * read). External Send pays a Core link naming a user who has sent this wallet a contact
+ * request at that contact's DIP-15 contact address (`ContactPayeeLookup`), and any other at the
+ * link's address. Pure and total.
  */
 fun coreUriUsername(input: String, network: AddressNetwork): String? = try {
     val trimmed = input.trim()
