@@ -2316,8 +2316,10 @@ class ShieldedBalanceServiceTest {
 
     /**
      * 12.1.0 mainnet feedback: a Shielded → Shielded send reported Sent only when the
-     * post-broadcast sync pass finished (14.5 s after the broadcast). The pass is requested
-     * in the background; the send result does not wait for it.
+     * post-broadcast sync pass finished (14.5 s after the broadcast). The send returns
+     * without waiting for a pass; the only pass after it is the settlement driver's, which
+     * [endLocalSpend] starts for the runtime that sent (no unbound extra pass that could take
+     * a restarted runtime's scan slot from its settlement passes).
      */
     @Test
     fun transfer_broadcast_returnsWithoutWaitingForThePostSendSyncPass() = runBlocking {
@@ -2335,9 +2337,11 @@ class ShieldedBalanceServiceTest {
 
             assertTrue(result is SdkWriteResult.Broadcast)
             assertEquals(1, source.broadcastCalls)
-            // The refresh still runs, in the background: one pass is the settlement driver
-            // [endLocalSpend] starts (blocked on the gate), the second is the post-send request.
-            withTimeout(5_000) { while (source.syncNowCalls.get() < 2) delay(10) }
+            // The balance still refreshes: the settlement driver's first pass is running
+            // (blocked on the gate), and no other pass was requested beside it.
+            withTimeout(5_000) { while (source.syncNowCalls.get() < 1) delay(10) }
+            delay(200)
+            assertEquals("only the settlement driver's pass", 1, source.syncNowCalls.get())
             assertFalse("the pass is still blocked", passGate.isCompleted)
         } finally {
             passGate.complete(Unit)
@@ -2364,8 +2368,10 @@ class ShieldedBalanceServiceTest {
                 SdkWriteResult.Broadcast(ShieldToAddressOutcome(ShieldFromWalletOutcome.COMPLETED, null)),
                 result
             )
-            // The settlement driver's pass and the post-send request, as above.
-            withTimeout(5_000) { while (source.syncNowCalls.get() < 2) delay(10) }
+            // Only the settlement driver's pass, as above.
+            withTimeout(5_000) { while (source.syncNowCalls.get() < 1) delay(10) }
+            delay(200)
+            assertEquals("only the settlement driver's pass", 1, source.syncNowCalls.get())
             assertFalse("the pass is still blocked", passGate.isCompleted)
         } finally {
             passGate.complete(Unit)
