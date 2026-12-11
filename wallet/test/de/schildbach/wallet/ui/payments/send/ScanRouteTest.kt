@@ -15,7 +15,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-package de.schildbach.wallet.ui.main
+package de.schildbach.wallet.ui.payments.send
 
 import de.schildbach.wallet.service.platform.sdk.Bech32m
 import kotlinx.coroutines.CompletableDeferred
@@ -32,7 +32,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class HomeScanRouteTest {
+class ScanRouteTest {
     private val network = AddressNetwork.DASH_TESTNET
     private val hash20 = ByteArray(20) { (it + 1).toByte() }
     private val coreAddress = Base58.encodeChecked(network.addressHeader, hash20)
@@ -44,17 +44,17 @@ class HomeScanRouteTest {
         requireNotNull(Bech32m.encode("dash", byteArrayOf(0x10) + ByteArray(43) { (it * 3 + 7).toByte() }))
     private val connect = { input: String -> input.startsWith("dash-key:") }
 
-    // The route no longer depends on the mode: Basic mode's External Send refuses a Platform
-    // address or identity itself (ExternalSendViewModelTest).
+    // Only an identity ID depends on the mode: Basic mode's External Send refuses a Platform
+    // address itself (ExternalSendViewModelTest).
     private val identityId = Base58.encode(ByteArray(32) { (255 - it).toByte() })
 
-    private fun route(input: String, advanced: Boolean = true) =
-        homeScanRoute(input, advanced, network, supportsConnect = true, isDashConnect = connect)
+    private fun route(input: String, advanced: Boolean = true, supportsConnect: Boolean = true) =
+        scanRoute(input, advanced, network, supportsConnect = supportsConnect, isDashConnect = connect)
 
     @Test
     fun basicMode_anIdentityIdOpensTheContactPaymentFlow() {
-        assertEquals(HomeScanRoute.PayToUser(identityId), route(identityId, advanced = false))
-        assertEquals(HomeScanRoute.ExternalSend(identityId), route(identityId, advanced = true))
+        assertEquals(ScanRoute.PayToUser(identityId), route(identityId, advanced = false))
+        assertEquals(ScanRoute.ExternalSend(identityId), route(identityId, advanced = true))
     }
 
     @Test
@@ -81,14 +81,14 @@ class HomeScanRouteTest {
                 shieldedAddress, "dash:$shieldedAddress?amount=1"
             )
         ) {
-            assertEquals(input, HomeScanRoute.ExternalSend(input), route(input))
+            assertEquals(input, ScanRoute.ExternalSend(input), route(input))
         }
     }
 
     @Test
     fun wrongNetworkShowsThatError() {
         for (input in listOf(mainnetShieldedAddress, mainnetCoreAddress, "dash:$mainnetShieldedAddress?amount=1")) {
-            assertEquals(input, HomeScanRoute.WrongNetwork, route(input))
+            assertEquals(input, ScanRoute.WrongNetwork, route(input))
         }
     }
 
@@ -96,15 +96,25 @@ class HomeScanRouteTest {
     fun everythingElseTakesTheLegacyPath() {
         for (
             input in listOf(
-                "dash-key:abc", // DashConnect
                 "dash:$coreAddress?r=https://example.com/invoice", // BIP70
                 "dash:$coreAddress?amount=1&bt=001122334455", // a Bluetooth address: only that flow uses it
                 "pay:?r=https://example.com/invoice", // AnyPay
                 "garbage" // private key / raw tx / unrecognised: StringInputParser decides
             )
         ) {
-            assertEquals(input, HomeScanRoute.Legacy, route(input))
+            assertEquals(input, ScanRoute.Legacy, route(input))
         }
+    }
+
+    @Test
+    fun dashConnectOpensConnections() {
+        assertEquals(ScanRoute.DashConnect("dash-key:abc"), route("dash-key:abc"))
+    }
+
+    /** Where DashConnect is off, its codes fall through to the legacy unrecognised-QR error. */
+    @Test
+    fun dashConnectOff_takesTheLegacyPath() {
+        assertEquals(ScanRoute.Legacy, route("dash-key:abc", supportsConnect = false))
     }
 
     /**
@@ -124,7 +134,7 @@ class HomeScanRouteTest {
         assertFalse("still waiting for the read", advanced.isCompleted)
         readLands.complete(Unit)
         assertTrue(advanced.await())
-        assertEquals(HomeScanRoute.ExternalSend(identityId), route(identityId, advanced.await()))
+        assertEquals(ScanRoute.ExternalSend(identityId), route(identityId, advanced.await()))
         assertFalse(awaitAdvancedMode(flowOf(false), fallback = { true }))
     }
 
@@ -133,5 +143,19 @@ class HomeScanRouteTest {
         val stuck = flow<Boolean> { awaitCancellation() }
         assertTrue(awaitAdvancedMode(stuck, fallback = { true }, timeoutMs = 50))
         assertFalse(awaitAdvancedMode(stuck, fallback = { false }, timeoutMs = 50))
+    }
+
+    @Test
+    fun opensInQuickSend_coreAndShieldedOnly() {
+        assertTrue(opensInQuickSend(coreAddress, network))
+        assertTrue(opensInQuickSend("dash:$coreAddress?amount=1", network))
+        // A link naming a DashPay user: External Send pays a contact at their contact address.
+        assertTrue(opensInQuickSend("dash:$coreAddress?user=alice", network))
+        assertTrue(opensInQuickSend(shieldedAddress, network))
+        // Advanced mode's destinations open behind the main screen's lock screen.
+        assertFalse(opensInQuickSend(platformAddress, network))
+        assertFalse(opensInQuickSend(identityId, network))
+        // Not a destination of this network: never routed here (scanRoute gives no ExternalSend).
+        assertFalse(opensInQuickSend(mainnetShieldedAddress, network))
     }
 }

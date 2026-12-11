@@ -109,7 +109,8 @@ class ReceiveViewModelTest {
 
     private fun buildViewModel(
         supportsPlatform: Boolean = true,
-        receiveSources: ReceiveAddressSources = sources
+        receiveSources: ReceiveAddressSources = sources,
+        mode: Flow<Boolean> = advancedMode
     ): ReceiveViewModel {
         val platformRepo = mockk<PlatformRepo> {
             every { observeProfileByUserId(any()) } returns flowOf(null)
@@ -127,7 +128,7 @@ class ReceiveViewModelTest {
             dashPayConfig,
             mockk<AnalyticsService>(relaxed = true),
             supportsPlatform,
-            advancedMode
+            mode
         )
     }
 
@@ -172,6 +173,26 @@ class ReceiveViewModelTest {
         assertEquals(CORE_ADDRESS, viewModel.uiState.value.address)
         assertTrue(PLATFORM !in reads)
         assertTrue(IDENTITY !in reads)
+    }
+
+    /**
+     * Quick Receive opens while the wallet may be locked: Core and Shield only, even in Advanced
+     * mode, so no Platform address or identity shows before the PIN.
+     */
+    @Test
+    fun `Quick Receive shows Core and Shield only, whatever the mode`() {
+        shieldedFlag.value = true
+        identity.value = identityData(hasUsername = true)
+        val quick = buildViewModel(mode = ReceiveViewModel.tabModeFor(quickReceive = true, advancedMode))
+        assertEquals(listOf(CORE, SHIELD), quick.uiState.value.tabs)
+        quick.selectTab(PLATFORM)
+        quick.selectTab(IDENTITY)
+        assertEquals(CORE, quick.uiState.value.selectedTab)
+        assertTrue(PLATFORM !in reads)
+
+        // The payments screen's page follows the setting.
+        val page = buildViewModel(mode = ReceiveViewModel.tabModeFor(quickReceive = false, advancedMode))
+        assertEquals(listOf(CORE, SHIELD, PLATFORM, IDENTITY), page.uiState.value.tabs)
     }
 
     @Test
