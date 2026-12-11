@@ -31,6 +31,7 @@ import de.schildbach.wallet.ui.ShortcutComponentActivity
 import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.payments.SweepWalletActivity
+import de.schildbach.wallet.ui.payments.send.ContactPayeeLookup
 import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
 import de.schildbach.wallet.ui.payments.send.QuickSendActivity
 import de.schildbach.wallet.ui.payments.send.ScanRoute
@@ -63,6 +64,8 @@ import javax.inject.Inject
  * - a DashConnect code opens Connections in [MainActivity], which is not kept unlocked, so the
  *   lock screen asks for the PIN first;
  * - in Basic mode an identity ID opens the contact payment flow, which asks for the PIN first;
+ * - a `dash:` link naming a contact who wrote to us ([ContactPayeeLookup]) takes the legacy
+ *   handling, the contact payment flow, as on Home;
  * - everything else keeps the legacy handling ([StringInputParser]).
  */
 @AndroidEntryPoint
@@ -70,6 +73,9 @@ class SendCoinsQrActivity : ShortcutComponentActivity() {
 
     @Inject
     lateinit var walletUIConfig: WalletUIConfig
+
+    @Inject
+    lateinit var contactPayeeLookup: ContactPayeeLookup
 
     companion object {
         private const val EXTRA_QUICK_SCAN = "extra_quick_scan"
@@ -118,8 +124,11 @@ class SendCoinsQrActivity : ShortcutComponentActivity() {
             // mode (observeAdvancedMode emits false on a failed read), and so is one that has
             // not landed within awaitAdvancedMode's timeout.
             val advancedMode = awaitAdvancedMode(walletUIConfig.observeAdvancedMode(), fallback = { false })
+            // As the Home scan: a contact's `dash:` link takes the contact payment flow (the
+            // older Send screen, which hides the balance until the PIN here too).
+            val paysContact = contactPayeeLookup.paysContact(input)
             if (!isFinishing && !isDestroyed) {
-                route(input, advancedMode)
+                if (paysContact) parseLegacy(input) else route(input, advancedMode)
             }
         }
     }
