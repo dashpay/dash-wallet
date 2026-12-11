@@ -469,6 +469,7 @@ class ExternalSendViewModel internal constructor(
         internal const val KEY_PINNED_DUFFS = "external_send_pinned_duffs"
         internal const val KEY_SOURCE = "external_send_source"
         internal const val KEY_SOURCE_CHOSEN = "external_send_source_chosen"
+        internal const val KEY_OPENED_ON_AMOUNT = "external_send_opened_on_amount"
         internal const val KEY_FINISHED = "external_send_finished"
 
         private const val DASH_DECIMALS = 8
@@ -636,7 +637,7 @@ class ExternalSendViewModel internal constructor(
                         // Paid here only after the contact check, wherever the prefill came from.
                         _uiState.update { it.copy(contactCheckPending = prefill) }
                     } else {
-                        enterAmountStep(parse.destination, parse.amount)
+                        openOnAmountStep(parse.destination, parse.amount)
                     }
                 }
             }
@@ -719,8 +720,18 @@ class ExternalSendViewModel internal constructor(
         if (takesContactFlow) return
         val parse = state.addressParse
         if (parse is DestinationParse.Valid && _uiState.value.canContinueAddress) {
-            enterAmountStep(parse.destination, parse.amount)
+            openOnAmountStep(parse.destination, parse.amount)
         }
+    }
+
+    /**
+     * A prefilled destination (a scan on the Send tab or Home, a payment link) opens straight on
+     * the amount step: the user never saw the address page, so Back from the amount step leaves
+     * the flow, back to the screen that opened it ([onBack]). Saved for a process restore.
+     */
+    private fun openOnAmountStep(destination: SendDestination, amount: Dash?) {
+        savedState[KEY_OPENED_ON_AMOUNT] = true
+        enterAmountStep(destination, amount)
     }
 
     private fun setAddress(input: String) {
@@ -1299,8 +1310,10 @@ class ExternalSendViewModel internal constructor(
     }
 
     /**
-     * Back inside the flow: closes a sheet, or returns from the amount to the address page.
-     * Returns false when the screen itself should be left (the send, if any, continues).
+     * Back inside the flow: closes a sheet, or returns from the amount to the address page when
+     * the user came from it. A flow opened on a prefilled destination leaves from the amount
+     * step instead ([openOnAmountStep]). Returns false when the screen itself should be left
+     * (the send, if any, continues).
      */
     fun onBack(): Boolean {
         val state = _uiState.value
@@ -1316,6 +1329,9 @@ class ExternalSendViewModel internal constructor(
                 onDismissSourceSheet()
                 true
             }
+            // Opened on a prefilled destination: back to the screen that opened the flow.
+            state.step == ExternalSendStep.AMOUNT && savedState.get<Boolean>(KEY_OPENED_ON_AMOUNT) == true -> false
+            // Typed, pasted, picked from the clipboard or scanned on the address page: back to it.
             state.step == ExternalSendStep.AMOUNT -> {
                 _uiState.update { it.copy(step = ExternalSendStep.ADDRESS) }
                 savedState[KEY_STEP] = ExternalSendStep.ADDRESS.name

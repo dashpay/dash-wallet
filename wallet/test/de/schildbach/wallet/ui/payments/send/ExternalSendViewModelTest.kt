@@ -1663,6 +1663,33 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun back_fromAPrefilledAmountStep_leavesTheFlow_butReturnsToATypedAddress() {
+        // Opened on a scanned destination (Send tab or Home): Back leaves, to that screen.
+        val saved = SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to "dash:$coreAddress?amount=0.5"))
+        val scanned = buildViewModel(saved)
+        assertEquals(ExternalSendStep.AMOUNT, scanned.uiState.value.step)
+        assertFalse(scanned.onBack())
+        assertEquals(ExternalSendStep.AMOUNT, scanned.uiState.value.step)
+        // Still so after a process restore.
+        assertFalse(buildViewModel(saved).onBack())
+
+        // A prefilled `user=` link opens on the amount step once its contact check passes.
+        val link = "dash:$coreAddress?user=alice"
+        val checked = buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_PREFILL to link)))
+        checked.onContactCheck(link, takesContactFlow = false)
+        assertEquals(ExternalSendStep.AMOUNT, checked.uiState.value.step)
+        assertFalse(checked.onBack())
+
+        // Typed, pasted or chosen from the clipboard on the address page: Back returns to it.
+        val typed = buildViewModel()
+        typed.goToAmount(coreAddress)
+        assertTrue(typed.onBack())
+        assertEquals(ExternalSendStep.ADDRESS, typed.uiState.value.step)
+        // From the address page, Back leaves.
+        assertFalse(typed.onBack())
+    }
+
+    @Test
     fun savedState_restoresAddressAmountAndSource() {
         val saved = SavedStateHandle()
         val first = buildViewModel(saved)
