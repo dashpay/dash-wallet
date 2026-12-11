@@ -63,6 +63,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
@@ -251,6 +252,11 @@ data class ExternalSendUIState(
     val payee: PayeeLookup? = null,
     /** A contact chosen to be paid ([ExternalSendViewModel.ARG_CONTACT_USER_ID]), or null. */
     val contactUserId: String? = null,
+    /**
+     * The Autohide Balance setting ([WalletUIConfig.AUTO_HIDE_BALANCE]): whether the From card
+     * opens with the balance masked. Null until read, and true when it cannot be read: masked.
+     */
+    val autoHideBalance: Boolean? = null,
     val clipboardShown: Boolean = false,
     val clipboardEntries: List<String> = emptyList(),
     val destination: SendDestination? = null,
@@ -579,6 +585,13 @@ class ExternalSendViewModel internal constructor(
                 _uiState.update { it.copy(hasIdentity = has) }
                 autoPickSource()
             }
+            .launchIn(viewModelScope)
+
+        walletUIConfig.observePreservingErrors(WalletUIConfig.AUTO_HIDE_BALANCE)
+            .map { it ?: false }
+            // An unreadable setting masks the balance: the safe side for a payment opened in public.
+            .catch { emit(true) }
+            .onEach { hide -> _uiState.update { it.copy(autoHideBalance = hide) } }
             .launchIn(viewModelScope)
 
         walletUIConfig.observe(WalletUIConfig.SELECTED_CURRENCY)

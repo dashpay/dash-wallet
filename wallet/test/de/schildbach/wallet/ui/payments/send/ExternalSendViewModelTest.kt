@@ -56,6 +56,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -232,6 +233,21 @@ class ExternalSendViewModelTest {
         Dispatchers.resetMain()
     }
 
+    private var autoHideSource: Flow<Boolean?> = flowOf(false)
+
+    @Test
+    fun autoHideBalance_followsTheSetting_andMasksWhenItCannotBeRead() {
+        autoHideSource = flowOf(true)
+        assertEquals(true, buildViewModel().uiState.value.autoHideBalance)
+        autoHideSource = flowOf(false)
+        assertEquals(false, buildViewModel().uiState.value.autoHideBalance)
+        // Never set: shown, as Home does.
+        autoHideSource = flowOf(null)
+        assertEquals(false, buildViewModel().uiState.value.autoHideBalance)
+        autoHideSource = flow { throw java.io.IOException("datastore") }
+        assertEquals(true, buildViewModel().uiState.value.autoHideBalance)
+    }
+
     private fun buildViewModel(
         savedState: SavedStateHandle = SavedStateHandle(),
         rate: ExchangeRate? = null,
@@ -241,6 +257,7 @@ class ExternalSendViewModelTest {
         val walletUIConfig = mockk<WalletUIConfig> {
             every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns flowOf("USD")
             every { observeAdvancedMode() } returns advancedModeSource
+            every { observePreservingErrors(WalletUIConfig.AUTO_HIDE_BALANCE) } returns autoHideSource
         }
         val rates = mockk<ExchangeRatesProvider> {
             every { observeExchangeRate(any()) } returns flowOf(rate)

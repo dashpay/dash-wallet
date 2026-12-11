@@ -391,8 +391,10 @@ private fun BalanceRevealToggle(revealed: Boolean, onToggle: () -> Unit) {
 private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActions) {
     val colors = LocalDashColors.current
     val destination = uiState.destination ?: return
-    // Masked when External Send opens; a reveal is kept while the screen is (re)created.
-    var balanceRevealed by rememberSaveable { mutableStateOf(false) }
+    // Opens as the Autohide Balance setting says (masked until it is read, and when it cannot
+    // be); the user's own show / hide then wins, kept while the screen is (re)created.
+    var balanceToggled by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    val balanceRevealed = balanceToggled ?: (uiState.autoHideBalance == false)
     Box(modifier = Modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             SendCard {
@@ -416,7 +418,7 @@ private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActio
                             // balance or its fiat value to a bystander.
                             BalanceRevealToggle(
                                 revealed = balanceRevealed,
-                                onToggle = { balanceRevealed = !balanceRevealed }
+                                onToggle = { balanceToggled = !balanceRevealed }
                             )
                             Spacer(modifier = Modifier.size(8.dp))
                             Column(horizontalAlignment = Alignment.End) {
