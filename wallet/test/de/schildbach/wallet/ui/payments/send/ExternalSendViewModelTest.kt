@@ -1792,6 +1792,56 @@ class ExternalSendViewModelTest {
         }
     }
 
+    private fun contactResolver(byId: suspend (String) -> PayeeLookup) = object : ContactPayeeResolver {
+        override suspend fun lookup(username: String): PayeeLookup = PayeeLookup.NotContact(null)
+        override suspend fun lookupUserId(userId: String): PayeeLookup = byId(userId)
+    }
+
+    @Test
+    fun aChosenContact_opensOnTheAmount_atTheirContactAddress_fromCore() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val gate = CompletableDeferred<PayeeLookup>()
+        val viewModel = buildViewModel(
+            SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId")),
+            contactPayees = contactResolver { gate.await() }
+        )
+        with(viewModel.uiState.value) {
+            assertEquals("contactId", contactUserId)
+            assertEquals(ExternalSendStep.ADDRESS, step)
+            assertTrue(payeeBlocks)
+        }
+        gate.complete(PayeeLookup.Contact(contactUserData, contactAddress))
+        with(viewModel.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendDestination.Core(contactAddress.address.toBase58()), destination)
+            assertEquals("Alice A.", payeeName)
+            assertEquals(listOf(SendBalance.CORE), sources)
+            assertFalse(payeeBlocks)
+        }
+        viewModel.type("1")
+        viewModel.onAmountContinue()
+        assertEquals(contactAddress, requireNotNull(viewModel.uiState.value.confirm).request.contactPayment)
+        // Opened on the amount: Back leaves, to the profile it came from.
+        viewModel.onDismissConfirm()
+        assertFalse(viewModel.onBack())
+    }
+
+    @Test
+    fun aChosenContact_thatCannotBeResolved_staysBlocked_andOffersARetry() {
+        val answers = ArrayDeque<PayeeLookup>(listOf(PayeeLookup.Unavailable, PayeeLookup.NotContact(null)))
+        val viewModel = buildViewModel(
+            SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId")),
+            contactPayees = contactResolver { answers.removeFirst() }
+        )
+        assertEquals(PayeeLookup.Unavailable, viewModel.uiState.value.payee)
+        assertEquals(ExternalSendStep.ADDRESS, viewModel.uiState.value.step)
+        viewModel.onRetryPayee()
+        // No longer a contact: nothing to pay, still on the lookup page.
+        assertEquals(PayeeLookup.NotContact(null), viewModel.uiState.value.payee)
+        assertEquals(ExternalSendStep.ADDRESS, viewModel.uiState.value.step)
+        assertTrue(viewModel.uiState.value.payeeBlocks)
+    }
+
     @Test
     fun linksWithoutACoreUsername_lookNothingUp() {
         val asked = mutableListOf<String>()

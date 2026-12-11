@@ -81,16 +81,14 @@ import de.schildbach.wallet.livedata.Resource
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.ui.compose_views.ProfileAvatar
 import de.schildbach.wallet.ui.dashpay.widget.ContactRequestPaneCompose
+import de.schildbach.wallet.ui.main.MainActivity
+import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet.ui.transactions.TransactionDetailsDialogFragment
-import de.schildbach.wallet.ui.util.InputParser
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.Coin
-import org.bitcoinj.core.PrefixedChecksummedBytes
 import org.bitcoinj.core.Transaction
-import org.bitcoinj.core.VerificationException
-import org.dash.wallet.common.data.PaymentIntent
 import org.dash.wallet.common.ui.components.DashButton
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.components.LocalDashColors
@@ -291,39 +289,19 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
         }
     }
 
+    /**
+     * Pay this contact in External Send (from Core, at their contact address), wherever the
+     * sheet is shown: MainActivity hosts that screen, and brings it up over its current page.
+     */
     private fun startPayActivity(userData: UsernameSearchResult) {
         val activity = requireActivity()
-        object : InputParser.StringInputParser(userData.dashPayProfile.userId, true) {
-            override fun handlePaymentIntent(paymentIntent: PaymentIntent) {
-                SendCoinsActivity.start(activity, null, paymentIntent, true)
-            }
-
-            override fun error(ex: Exception?, messageResId: Int, vararg messageArgs: Any) {
-                val message = if (messageArgs.isNotEmpty()) {
-                    getString(messageResId, messageArgs)
-                } else {
-                    getString(messageResId)
-                }
-                val dialog = AdaptiveDialog.create(
-                    R.drawable.ic_error,
-                    getString(R.string.scan_to_pay_username_dialog_message),
-                    message,
-                    getString(R.string.button_close),
-                    null
-                )
-                dialog.isMessageSelectable = true
-                dialog.show(activity)
-            }
-
-            override fun handlePrivateKey(key: PrefixedChecksummedBytes) {
-                // ignore
-            }
-
-            @Throws(VerificationException::class)
-            override fun handleDirectTransaction(tx: Transaction) {
-                // ignore
-            }
-        }.parse()
+        startActivity(
+            MainActivity.createIntent(
+                activity,
+                R.id.externalSendFragment,
+                bundleOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to userData.dashPayProfile.userId)
+            )
+        )
         dismiss()
     }
 }

@@ -55,9 +55,16 @@ sealed class PayeeLookup {
     }
 }
 
-/** Resolves a payment link's DashPay username for External Send ([PayeeLookup]). */
+/** Resolves who a payment goes to for External Send ([PayeeLookup]). */
 fun interface ContactPayeeResolver {
+    /** A payment link's DashPay username (`user=`). */
     suspend fun lookup(username: String): PayeeLookup
+
+    /**
+     * A contact chosen by their identity id (the profile sheet's Pay): a [PayeeLookup.Contact]
+     * when they have sent us a contact request, otherwise there is no address to pay.
+     */
+    suspend fun lookupUserId(userId: String): PayeeLookup = PayeeLookup.Unavailable
 }
 
 /**
@@ -79,6 +86,7 @@ class ContactPayeeLookup internal constructor(
     private val hasIdentity: suspend () -> Boolean,
     private val ownUsername: suspend () -> String?,
     private val localUser: suspend (normalizedUsername: String) -> UsernameSearchResult?,
+    private val localUserById: suspend (userId: String) -> UsernameSearchResult?,
     private val networkUser: suspend (username: String) -> UsernameSearchResult?,
     private val contactTarget: suspend (contact: UsernameSearchResult) -> ContactPaymentTarget,
     private val nextAddress: suspend (target: ContactPaymentTarget) -> ContactPaymentAddress?,
@@ -94,6 +102,7 @@ class ContactPayeeLookup internal constructor(
         hasIdentity = identityRepository::hasIdentity,
         ownUsername = { if (identityRepository.hasUsername()) identityRepository.getUsername() else null },
         localUser = platformRepo::localContactByNormalizedUsername,
+        localUserById = platformRepo::getLocalUserDataByUserId,
         networkUser = { username ->
             identityRepository.searchUsernames(username, onlyExactUsername = true)
                 .firstOrNull { Names.normalizeString(it.username) == Names.normalizeString(username) }
@@ -141,18 +150,39 @@ class ContactPayeeLookup internal constructor(
             log.warn("contact lookup for a payment link failed; nothing is paid until it is read", e)
             return PayeeLookup.Unavailable
         }
-        if (local?.requestReceived == true) {
-            val address = try {
-                nextAddress(contactTarget(local))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                log.warn("a contact's payment address could not be resolved; nothing is paid", e)
-                null
-            }
-            return address?.let { PayeeLookup.Contact(local, it) } ?: PayeeLookup.Unavailable
+        if (local?.requestReceived == true) return contactOf(local)
+        return local?.let { PayeeLookup.NotContact(it) } ?: notContactFromNetwork(username)
+    }
+
+    override suspend fun lookupUserId(userId: String): PayeeLookup {
+        val local = try {
+            if (!hasIdentity()) return PayeeLookup.NotContact(null)
+            localUserById(userId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("contact lookup by id failed; nothing is paid until it is read", e)
+            return PayeeLookup.Unavailable
         }
-        val profile = local ?: try {
+        if (local?.requestReceived == true) return contactOf(local)
+        // Not (or no longer) a contact who wrote to us: there is no contact address to pay.
+        return PayeeLookup.NotContact(local)
+    }
+
+    private suspend fun contactOf(contact: UsernameSearchResult): PayeeLookup {
+        val address = try {
+            nextAddress(contactTarget(contact))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("a contact's payment address could not be resolved; nothing is paid", e)
+            null
+        }
+        return address?.let { PayeeLookup.Contact(contact, it) } ?: PayeeLookup.Unavailable
+    }
+
+    private suspend fun notContactFromNetwork(username: String): PayeeLookup {
+        val profile = try {
             networkUser(username)
         } catch (e: CancellationException) {
             throw e

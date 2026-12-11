@@ -124,7 +124,12 @@ fun ExternalSendScreen(uiState: ExternalSendUIState, actions: ExternalSendAction
             .background(colors.backgroundPrimary)
     ) {
         when (uiState.step) {
-            ExternalSendStep.ADDRESS -> AddressPage(uiState, actions)
+            // A chosen contact has no address page: it opens on the amount once resolved.
+            ExternalSendStep.ADDRESS -> if (uiState.contactUserId != null) {
+                ContactLookupPage(uiState, actions)
+            } else {
+                AddressPage(uiState, actions)
+            }
             ExternalSendStep.AMOUNT -> AmountPage(uiState, actions)
         }
 
@@ -144,6 +149,54 @@ fun ExternalSendScreen(uiState: ExternalSendUIState, actions: ExternalSendAction
                 ResultOverlay(status.result, status.afterRestart) { actions.onResultClosed(status.result) }
             }
             ExternalSendStatus.Idle, ExternalSendStatus.Restoring -> {}
+        }
+    }
+}
+
+// ── Contact lookup (the profile sheet's Pay) ─────────────────────────────────
+
+/** While a chosen contact's address is resolved: checking, a retry, or why they cannot be paid. */
+@Composable
+private fun ContactLookupPage(uiState: ExternalSendUIState, actions: ExternalSendActions) {
+    val colors = LocalDashColors.current
+    val name = (uiState.payee as? PayeeLookup.NotContact)?.userData?.dashPayProfile?.let {
+        it.displayName.ifEmpty { it.username }
+    }
+    Column(modifier = Modifier.fillMaxSize()) {
+        TopNavBase(
+            leadingIcon = MyImages.MenuChevron,
+            leadingContentDescription = stringResource(R.string.external_send_back),
+            onLeadingClick = actions.onBack,
+            trailingPart = false,
+            title = stringResource(R.string.external_send_address_title)
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            when (uiState.payee) {
+                null -> StatusText(stringResource(R.string.external_send_contact_resolving), colors.textSecondary)
+                PayeeLookup.Unavailable -> {
+                    StatusText(stringResource(R.string.external_send_contact_resolve_failed), colors.red)
+                    DashButton(
+                        text = stringResource(R.string.button_retry),
+                        style = Style.TintedBlue,
+                        size = Size.Small,
+                        stretch = false,
+                        onClick = actions.onRetryPayee
+                    )
+                }
+                is PayeeLookup.NotContact -> StatusText(
+                    stringResource(
+                        R.string.external_send_contact_not_contact,
+                        name ?: stringResource(R.string.external_send_contact_this_user)
+                    ),
+                    colors.red
+                )
+                is PayeeLookup.Contact -> {}
+            }
         }
     }
 }

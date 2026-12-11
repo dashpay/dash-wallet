@@ -238,6 +238,13 @@
             app:argType="string"
             app:nullable="true" />
 
+        <!-- A DashPay contact to pay, by identity id (the profile sheet's Pay). -->
+        <argument
+            android:name="contactUserId"
+            android:defaultValue="@null"
+            app:argType="string"
+            app:nullable="true" />
+
         <argument
             android:name="ShowNavBar"
             android:defaultValue="false" />

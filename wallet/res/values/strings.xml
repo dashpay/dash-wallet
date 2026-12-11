@@ -614,6 +614,10 @@
     <string name="external_send_not_sent_generic">The payment could not be sent. Nothing was sent.</string>
     <string name="external_send_not_sent_contact_address_used">This contact\'s payment address was already used. Nothing was sent; confirm again to pay their next address.</string>
     <string name="external_send_contact_checking">Checking %s…</string>
+    <string name="external_send_contact_resolving">Finding your contact\'s payment address…</string>
+    <string name="external_send_contact_resolve_failed">Couldn\'t find your contact\'s payment address. Nothing will be sent until it is found.</string>
+    <string name="external_send_contact_not_contact">%s hasn\'t sent you a contact request, so there is no contact address to pay.</string>
+    <string name="external_send_contact_this_user">This user</string>
     <string name="external_send_contact_unavailable">Couldn\'t check whether %s is one of your contacts. Nothing will be sent until this is checked.</string>
     <string name="external_send_not_sent_own_shielded_address">You can\'t send to your own Shielded address. Nothing was sent.</string>
     <string name="external_send_ambiguous_title">Payment status unknown</string>

@@ -247,8 +247,10 @@ data class ExternalSendUIState(
      * it is set, [payee] says who is paid: until it is known nothing can be confirmed.
      */
     val payeeUsername: String? = null,
-    /** What [payeeUsername] resolved to ([ContactPayeeResolver]); null while it is looked up. */
+    /** What [payeeUsername] (or [contactUserId]) resolved to ([ContactPayeeResolver]); null while it is looked up. */
     val payee: PayeeLookup? = null,
+    /** A contact chosen to be paid ([ExternalSendViewModel.ARG_CONTACT_USER_ID]), or null. */
+    val contactUserId: String? = null,
     val clipboardShown: Boolean = false,
     val clipboardEntries: List<String> = emptyList(),
     val destination: SendDestination? = null,
@@ -352,9 +354,16 @@ data class ExternalSendUIState(
             else -> null
         }
 
-    /** The link names a user who is not resolved yet, or whose lookup failed: nothing can be confirmed. */
+    /**
+     * Nothing can be confirmed: the link names a user who is not resolved yet, or whose lookup
+     * failed; or a chosen contact ([contactUserId]) is not resolved to a contact address.
+     */
     val payeeBlocks: Boolean
-        get() = payeeUsername != null && (payee == null || payee is PayeeLookup.Unavailable)
+        get() = when {
+            contactUserId != null -> payee !is PayeeLookup.Contact
+            payeeUsername != null -> payee == null || payee is PayeeLookup.Unavailable
+            else -> false
+        }
 
     /** Whether [source] can pay [destination]; null before a destination is set. */
     fun supportOf(source: SendBalance): SendSupport? = destination?.let {
@@ -488,6 +497,13 @@ class ExternalSendViewModel internal constructor(
     companion object {
         /** Nav argument: a scanned/typed destination (address, identity id or `dash:` URI). */
         const val ARG_PREFILL = "prefill"
+
+        /**
+         * Nav argument: a contact to pay, by identity id (the profile sheet's Pay). The flow
+         * resolves their contact address ([ContactPayeeResolver.lookupUserId]) and opens on the
+         * amount step; no address page.
+         */
+        const val ARG_CONTACT_USER_ID = "contactUserId"
 
         internal const val KEY_SEEDED = "external_send_seeded"
         internal const val KEY_ADDRESS = "external_send_address"
@@ -656,6 +672,14 @@ class ExternalSendViewModel internal constructor(
     }
 
     private fun restoreOrSeed() {
+        // A chosen contact: their address is resolved again on a restore (it may have been
+        // paid meanwhile), with the amount the user had typed.
+        savedState.get<String>(ARG_CONTACT_USER_ID)?.takeIf { it.isNotBlank() }?.let { userId ->
+            val restoring = savedState.get<Boolean>(KEY_SEEDED) == true
+            savedState[KEY_SEEDED] = true
+            seedContact(userId, restoreAmount = restoring)
+            return
+        }
         if (savedState.get<Boolean>(KEY_SEEDED) != true) {
             savedState[KEY_SEEDED] = true
             val prefill = savedState.get<String>(ARG_PREFILL)
@@ -841,11 +865,18 @@ class ExternalSendViewModel internal constructor(
         }
         // Re-read on every entry: a lock may have been built or completed since.
         checkCoreTopUpRoute(destination)
-        resolvePayee(
-            username = if (destination is SendDestination.Core) coreUriUsername(_uiState.value.addressInput, network) else null,
-            destination = destination,
-            force = false
-        )
+        // A chosen contact is already resolved ([seedContact]); a link's user is looked up here.
+        if (_uiState.value.contactUserId == null) {
+            resolvePayee(
+                username = if (destination is SendDestination.Core) {
+                    coreUriUsername(_uiState.value.addressInput, network)
+                } else {
+                    null
+                },
+                destination = destination,
+                force = false
+            )
+        }
         if (!autoPickSource()) {
             restartBalance()
         }
@@ -875,11 +906,49 @@ class ExternalSendViewModel internal constructor(
         }
     }
 
+    /**
+     * The contact [userId] (the profile sheet's Pay): resolved to their contact address, then
+     * the amount step opens on it, Core only ([ExternalSendUIState.sources]). Until then the
+     * screen says it is checking, and a failed lookup offers a retry ([onRetryPayee]).
+     * [restoreAmount]: a process restore, which brings back the amount the user had typed.
+     */
+    private fun seedContact(userId: String, restoreAmount: Boolean) {
+        payeeJob?.cancel()
+        _uiState.update { it.copy(contactUserId = userId, payee = null, confirm = null) }
+        payeeJob = viewModelScope.launch {
+            val result = contactPayees.lookupUserId(userId)
+            if (_uiState.value.contactUserId != userId) return@launch
+            val contact = result as? PayeeLookup.Contact
+            if (contact == null) {
+                _uiState.update { it.copy(payee = result) }
+                return@launch
+            }
+            val destination = SendDestination.Core(contact.address.address.toBase58())
+            if (_uiState.value.step == ExternalSendStep.AMOUNT) {
+                // A re-resolve (the last address turned out paid): the next address, same form.
+                _uiState.update { it.copy(payee = contact, destination = destination) }
+                return@launch
+            }
+            val amountText = savedState.get<String>(KEY_AMOUNT)
+            val dashMode = savedState.get<Boolean>(KEY_DASH_MODE)
+            _uiState.update { it.copy(payee = contact) }
+            openOnAmountStep(destination, amount = null)
+            if (restoreAmount && amountText != null) {
+                _uiState.update { it.copy(amountText = amountText, dashMode = dashMode ?: it.dashMode) }
+                saveAmount()
+            }
+        }
+    }
+
     /** Retry a payee lookup that could not be read ([PayeeLookup.Unavailable]). */
     fun onRetryPayee() {
         val state = _uiState.value
-        val destination = state.destination ?: return
         if (state.payee !is PayeeLookup.Unavailable) return
+        state.contactUserId?.let {
+            seedContact(it, restoreAmount = false)
+            return
+        }
+        val destination = state.destination ?: return
         resolvePayee(state.payeeUsername, destination, force = true)
     }
 
@@ -1338,7 +1407,12 @@ class ExternalSendViewModel internal constructor(
             // The contact's address turned out paid (or claimed) meanwhile: resolve their next one.
             if (status.result.reason == NotSentReason.CONTACT_ADDRESS_USED) {
                 val state = _uiState.value
-                state.destination?.let { resolvePayee(state.payeeUsername, it, force = true) }
+                val userId = state.contactUserId
+                if (userId != null) {
+                    seedContact(userId, restoreAmount = false)
+                } else {
+                    state.destination?.let { resolvePayee(state.payeeUsername, it, force = true) }
+                }
             }
             // Max is chosen again deliberately; the amount it was stays exact.
             _uiState.update {

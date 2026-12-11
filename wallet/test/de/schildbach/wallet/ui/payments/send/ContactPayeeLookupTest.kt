@@ -57,12 +57,14 @@ class ContactPayeeLookupTest {
         hasIdentity: Boolean = true,
         ownUsername: String? = "me",
         local: suspend (String) -> UsernameSearchResult? = { null },
+        localById: suspend (String) -> UsernameSearchResult? = { null },
         network: suspend (String) -> UsernameSearchResult? = { null },
         nextAddress: suspend (ContactPaymentTarget) -> Address? = { address }
     ) = ContactPayeeLookup(
         hasIdentity = { hasIdentity },
         ownUsername = { ownUsername },
         localUser = { askedLocal += it; local(it) },
+        localUserById = localById,
         networkUser = network,
         contactTarget = { ContactPaymentTarget(ourId, it.dashPayProfile.userId, 1) },
         nextAddress = { target ->
@@ -112,6 +114,19 @@ class ContactPayeeLookupTest {
         assertEquals(
             PayeeLookup.Unavailable,
             lookup(local = { aliceContact }, nextAddress = { throw IOException("sdk") }).lookup("alice")
+        )
+    }
+
+    @Test
+    fun `a contact chosen by id is paid at their contact address, anyone else not at all`() = runBlocking {
+        val contact = lookup(localById = { if (it == "aliceId") aliceContact else null }).lookupUserId("aliceId")
+        assertTrue(contact is PayeeLookup.Contact)
+        assertEquals(PayeeLookup.NotContact(aliceStranger), lookup(localById = { aliceStranger }).lookupUserId("aliceId"))
+        assertEquals(PayeeLookup.NotContact(null), lookup().lookupUserId("aliceId"))
+        assertEquals(PayeeLookup.Unavailable, lookup(localById = { throw IOException("database") }).lookupUserId("aliceId"))
+        assertEquals(
+            PayeeLookup.Unavailable,
+            lookup(localById = { aliceContact }, nextAddress = { null }).lookupUserId("aliceId")
         )
     }
 
