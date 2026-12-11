@@ -252,6 +252,28 @@ class InternalTransferViewModelTest {
     }
 
     @Test
+    fun `a mode switch during a transfer keeps its pair, and applies once the form is editable`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to PLATFORM] = oneDash
+        val gate = CompletableDeferred<ExternalSendResult>()
+        service.gate = gate
+        val viewModel = buildViewModel()
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(PLATFORM)
+        viewModel.onMaxClick()
+        viewModel.onContinue()
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+
+        advancedMode.value = false
+        assertEquals(CORE to PLATFORM, viewModel.state.from to viewModel.state.to)
+
+        gate.complete(ExternalSendResult.NotSent(NotSentReason.GENERIC))
+        viewModel.onResultAcknowledged()
+        assertTrue(viewModel.state.formEditable)
+        assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
+    }
+
+    @Test
     fun `a confirm sheet the mode still offers stays open`() {
         service.balances.getValue(CORE).value = twoDash
         service.max[CORE to SHIELDED] = oneDash

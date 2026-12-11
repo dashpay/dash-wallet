@@ -364,6 +364,33 @@ private fun parseUriAmountDuffs(value: String, network: AddressNetwork): Long? {
 }
 
 /**
+ * Whether [input] is a payment request that the older Send screen (DashPaymentIntentParser →
+ * SendCoins) owns and [detectSendDestination] therefore refuses: an AnyPay `pay:` link, a
+ * serialized `DASH:-` request, a `dash:` URI with a BIP70 `r=`, or a Core `dash:` URI of
+ * [network] that [legacyFlowOwns] (a DashPay user, a label, a Bluetooth address). Typed,
+ * pasted or scanned, it is paid there, as the older "Send to address" screen did. Pure and total.
+ */
+fun isLegacyPaymentRequest(input: String, network: AddressNetwork): Boolean = try {
+    val trimmed = input.trim()
+    when {
+        trimmed.startsWith("$ANYPAY_SCHEME:", ignoreCase = true) -> true
+        trimmed.startsWith("${AddressNetwork.DASH_SCHEME.uppercase()}:-") -> true
+        trimmed.startsWith("${AddressNetwork.DASH_SCHEME}:", ignoreCase = true) -> {
+            val uri = PaymentURI(null, trimmed)
+            uri.paymentRequestUrl != null ||
+                (uri.address?.let { detectCoreAddress(it, network) } is DestinationParse.Valid && legacyFlowOwns(uri))
+        }
+        else -> false
+    }
+} catch (e: Exception) {
+    // Unparseable: not a request, and the address page says it is invalid.
+    false
+}
+
+/** `org.dash.wallet.common.util.Constants.ANYPAY_SCHEME`, kept here so this model stays pure. */
+private const val ANYPAY_SCHEME = "pay"
+
+/**
  * Whether a Core `dash:` URI carries what the older Send screen (`PaymentIntent.fromPaymentUri`
  * → SendCoins) honours and the external send cannot: a DashPay user (`user`: the contact
  * payment flow), a `label` (the transaction's memo) or a Bluetooth address (`bt`).

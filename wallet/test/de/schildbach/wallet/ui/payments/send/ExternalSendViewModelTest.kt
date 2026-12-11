@@ -355,6 +355,47 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun aTypedOrPastedPaymentLink_continuesToTheOlderSendScreen_inBothModes() {
+        for (advanced in listOf(true, false)) {
+            advancedMode.value = advanced
+            val viewModel = buildViewModel()
+            for (link in listOf(
+                "dash:$coreAddress?amount=0.5&label=Coffee",
+                "dash:$coreAddress?user=alice",
+                "dash:?r=https://example.com/invoice",
+                "pay:?r=https://example.com/invoice"
+            )) {
+                viewModel.onAddressChanged(link)
+                with(viewModel.uiState.value) {
+                    assertTrue(link, addressIsPaymentRequest)
+                    assertFalse(link, addressError)
+                    assertTrue(link, canContinueAddress)
+                }
+                // Returned for the screen to open; this flow stays on the address page.
+                assertEquals(link, link, viewModel.onAddressContinue())
+                assertEquals(link, ExternalSendStep.ADDRESS, viewModel.uiState.value.step)
+            }
+            // A plain destination still continues here, and garbage is still invalid.
+            viewModel.onAddressChanged(coreAddress)
+            assertNull(viewModel.onAddressContinue())
+            assertEquals(ExternalSendStep.AMOUNT, viewModel.uiState.value.step)
+            viewModel.onBack()
+            viewModel.onAddressChanged("garbage")
+            assertTrue(viewModel.uiState.value.addressError)
+            assertNull(viewModel.onAddressContinue())
+        }
+    }
+
+    @Test
+    fun theClipboardOffersPaymentLinks() {
+        advancedMode.value = false
+        val viewModel = buildViewModel()
+        val labelled = "dash:$coreAddress?amount=0.5&label=Coffee"
+        viewModel.onClipboardRead("$labelled $platformAddress")
+        assertEquals(listOf(labelled), viewModel.uiState.value.clipboardEntries)
+    }
+
+    @Test
     fun basicMode_listsCoreAndShieldedSourcesOnly() {
         advancedMode.value = false
         service.hasIdentity.value = true

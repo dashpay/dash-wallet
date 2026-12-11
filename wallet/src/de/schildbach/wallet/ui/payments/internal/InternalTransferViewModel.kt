@@ -312,8 +312,9 @@ class InternalTransferViewModel @Inject constructor(
             .distinctUntilChanged()
             .onEach { advanced ->
                 _uiState.update { it.copy(advancedMode = advanced) }
-                reconcilePair()
-                dismissConfirmNotInMode()
+                // A running or unacknowledged transfer keeps the pair it shows; the mode is
+                // applied once the form is editable again (executor status collector below).
+                if (_uiState.value.formEditable) applyModeToForm()
             }
             .launchIn(viewModelScope)
 
@@ -342,11 +343,16 @@ class InternalTransferViewModel @Inject constructor(
                         ExternalSendStatus.Done(execution.result)
                     }
                 }
+                val wasEditable = _uiState.value.formEditable
                 _uiState.update {
                     it.copy(status = status, sendingHidden = it.sendingHidden && status is ExternalSendStatus.Sending)
                 }
                 if (execution is InternalTransferExecution.Finished && returnsToAmount(execution)) {
                     onTopUpMinimumRefused()
+                }
+                // Back to editing: a mode switch made while the transfer ran applies now.
+                if (!wasEditable && _uiState.value.formEditable && _uiState.value.advancedMode != null) {
+                    applyModeToForm()
                 }
             }
             .launchIn(viewModelScope)
@@ -401,6 +407,12 @@ class InternalTransferViewModel @Inject constructor(
                 pinnedAmount = savedState.get<Long>(KEY_PINNED_DUFFS)?.let(::Dash)
             )
         }
+    }
+
+    /** The mode's rules on the editable form: the pair ([reconcilePair]) and an open sheet. */
+    private fun applyModeToForm() {
+        reconcilePair()
+        dismissConfirmNotInMode()
     }
 
     /**

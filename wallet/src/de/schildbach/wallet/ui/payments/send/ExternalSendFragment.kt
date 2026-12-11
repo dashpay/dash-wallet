@@ -108,7 +108,7 @@ class ExternalSendFragment : Fragment() {
                             onScanClick = ::scan,
                             onShowClipboard = ::showClipboard,
                             onClipboardEntrySelected = viewModel::onClipboardEntrySelected,
-                            onAddressContinue = viewModel::onAddressContinue,
+                            onAddressContinue = ::continueFromAddress,
                             onKeyInput = viewModel::onKeyInput,
                             onCurrencySelected = viewModel::onCurrencySelected,
                             onMaxClick = viewModel::onMaxClick,
@@ -194,6 +194,26 @@ class ExternalSendFragment : Fragment() {
         viewModel.onClipboardRead(text)
     }
 
+    /** Continue on the address page; a payment request opens the older Send screen. */
+    private fun continueFromAddress() {
+        val request = viewModel.onAddressContinue() ?: return
+        openPaymentRequest(request)
+    }
+
+    /** A payment request the older Send screen owns: opened there, its parse error shown here. */
+    private fun openPaymentRequest(input: String) {
+        viewLifecycleOwner.lifecycleScope.launch {
+            val error = openScannedPaymentRequest(requireContext(), input, source = "") ?: return@launch
+            val activity = activity ?: return@launch
+            AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.error),
+                error,
+                getString(R.string.button_dismiss)
+            ).show(activity)
+        }
+    }
+
     /**
      * A scanned code, classified as the Send tab does ([AdvancedSendViewModel.scanActionFor]):
      * a DashConnect code opens Connections, a payment request (BIP70/AnyPay, a DashPay
@@ -216,16 +236,7 @@ class ExternalSendFragment : Fragment() {
                     navController.navigate(ExternalSendFragmentDirections.externalSendToConnections(action.input))
                 }
             }
-            is AdvancedScanAction.PaymentRequest -> viewLifecycleOwner.lifecycleScope.launch {
-                val error = openScannedPaymentRequest(requireContext(), action.input, source = "") ?: return@launch
-                val activity = activity ?: return@launch
-                AdaptiveDialog.create(
-                    R.drawable.ic_error,
-                    getString(R.string.error),
-                    error,
-                    getString(R.string.button_dismiss)
-                ).show(activity)
-            }
+            is AdvancedScanAction.PaymentRequest -> openPaymentRequest(action.input)
             is AdvancedScanAction.PayToUser -> openContactPayment(requireContext(), action.userId, source = "")
             is AdvancedScanAction.ExternalSend, is AdvancedScanAction.Error -> viewModel.onAddressChanged(input)
         }

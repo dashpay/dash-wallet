@@ -42,6 +42,7 @@ import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
 import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import de.schildbach.wallet.service.platform.sdk.externalSendSupport
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
+import de.schildbach.wallet.service.platform.sdk.isLegacyPaymentRequest
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
@@ -223,6 +224,11 @@ data class ExternalSendUIState(
     val step: ExternalSendStep = ExternalSendStep.ADDRESS,
     val addressInput: String = "",
     val addressParse: DestinationParse = DestinationParse.Empty,
+    /**
+     * [addressInput] is a payment request the older Send screen owns ([isLegacyPaymentRequest]:
+     * an invoice link, a contact's or labelled `dash:` URI): Continue opens it there.
+     */
+    val addressIsPaymentRequest: Boolean = false,
     val clipboardShown: Boolean = false,
     val clipboardEntries: List<String> = emptyList(),
     val destination: SendDestination? = null,
@@ -287,12 +293,15 @@ data class ExternalSendUIState(
     /** A non-blank input that is not a destination this mode sends to. */
     val addressError: Boolean
         get() = addressParse is DestinationParse.WrongNetwork ||
-            addressParse is DestinationParse.Invalid ||
+            (addressParse is DestinationParse.Invalid && !addressIsPaymentRequest) ||
             destinationNeedsAdvancedMode
 
     val canContinueAddress: Boolean
         get() = advancedMode != null &&
-            (addressParse as? DestinationParse.Valid)?.destination?.let { allowsBalance(balanceKindOf(it)) } == true &&
+            (
+                addressIsPaymentRequest ||
+                    (addressParse as? DestinationParse.Valid)?.destination?.let { allowsBalance(balanceKindOf(it)) } == true
+                ) &&
             !finished
 
     /**
@@ -558,10 +567,7 @@ class ExternalSendViewModel internal constructor(
     private fun applyModeToForm() {
         _uiState.update { state ->
             state.copy(
-                clipboardEntries = state.clipboardEntries.filter { entry ->
-                    val parse = detectSendDestination(entry, network)
-                    parse is DestinationParse.Valid && state.allowsBalance(balanceKindOf(parse.destination))
-                }
+                clipboardEntries = state.clipboardEntries.filter { entry -> offersInClipboard(entry, state) }
             )
         }
         val state = _uiState.value
@@ -660,6 +666,7 @@ class ExternalSendViewModel internal constructor(
             it.copy(
                 addressInput = input,
                 addressParse = parse,
+                addressIsPaymentRequest = parse is DestinationParse.Invalid && isLegacyPaymentRequest(input, network),
                 clipboardShown = it.clipboardShown && input.isEmpty()
             )
         }
@@ -681,14 +688,24 @@ class ExternalSendViewModel internal constructor(
             .splitToSequence(WHITESPACE)
             .filter { it.isNotEmpty() }
             .take(MAX_CLIPBOARD_TOKENS)
-            .filter { token ->
-                val parse = detectSendDestination(token, network)
-                parse is DestinationParse.Valid && _uiState.value.allowsBalance(balanceKindOf(parse.destination))
-            }
+            .filter { token -> offersInClipboard(token, _uiState.value) }
             .distinct()
             .take(MAX_CLIPBOARD_ENTRIES)
             .toList()
         _uiState.update { it.copy(clipboardShown = true, clipboardEntries = entries) }
+    }
+
+    /**
+     * Whether the clipboard offers [token]: a destination [state]'s mode sends to, or a payment
+     * request the older Send screen owns ([isLegacyPaymentRequest]).
+     */
+    private fun offersInClipboard(token: String, state: ExternalSendUIState): Boolean {
+        val parse = detectSendDestination(token, network)
+        return if (parse is DestinationParse.Valid) {
+            state.allowsBalance(balanceKindOf(parse.destination))
+        } else {
+            parse is DestinationParse.Invalid && isLegacyPaymentRequest(token, network)
+        }
     }
 
     fun onClipboardEntrySelected(entry: String) {
@@ -697,12 +714,20 @@ class ExternalSendViewModel internal constructor(
         _uiState.update { it.copy(clipboardShown = false, clipboardEntries = emptyList()) }
     }
 
-    fun onAddressContinue() {
-        if (!_uiState.value.canContinueAddress) return
-        val parse = _uiState.value.addressParse
+    /**
+     * Continue on the address page: a destination opens the amount page; a payment request the
+     * older Send screen owns ([ExternalSendUIState.addressIsPaymentRequest]) is returned for the
+     * screen to open there (as the address page's scanner does), and this flow stays as it is.
+     */
+    fun onAddressContinue(): String? {
+        val state = _uiState.value
+        if (!state.canContinueAddress) return null
+        if (state.addressIsPaymentRequest) return state.addressInput.trim()
+        val parse = state.addressParse
         if (parse is DestinationParse.Valid) {
             enterAmountStep(parse.destination, parse.amount)
         }
+        return null
     }
 
     private fun enterAmountStep(destination: SendDestination, amount: Dash?) {

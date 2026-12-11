@@ -238,6 +238,34 @@ class ExternalSendModelsTest {
     }
 
     @Test
+    fun legacyPaymentRequests_areRecognised_plainDestinationsAndGarbageAreNot() {
+        for (request in listOf(
+            "dash:$coreMainP2pkh?user=alice",
+            "dash:$coreMainP2pkh?amount=0.5&label=Coffee",
+            "DASH:$coreMainP2pkh?label=Coffee",
+            "dash:$coreMainP2pkh?bt=001122334455",
+            "dash:?r=https%3A%2F%2Fexample.com%2Fi",
+            "dash:$coreMainP2pkh?r=https%3A%2F%2Fexample.com%2Fi",
+            "pay:?r=https://example.com/i",
+            "DASH:-ABCDEF"
+        )) {
+            assertTrue(request, isLegacyPaymentRequest(request, main))
+        }
+        for (other in listOf(
+            coreMainP2pkh,
+            "dash:$coreMainP2pkh?amount=0.5",
+            "dash:$coreMainP2pkh?message=thanks",
+            // Another network's labelled URI is not this wallet's to pay.
+            "dash:$coreTestP2pkh?label=x",
+            "dash:notanaddress?label=x",
+            "garbage",
+            ""
+        )) {
+            assertFalse(other, isLegacyPaymentRequest(other, main))
+        }
+    }
+
+    @Test
     fun destinations_toString_isRedacted() {
         for (d in listOf(
             SendDestination.Core(coreMainP2pkh),
