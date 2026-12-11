@@ -989,6 +989,63 @@ class ExternalSendViewModelTest {
         assertNull(viewModel.uiState.value.maxSendable)
     }
 
+    // ── Quick send (lock screen, kept unlocked) ─────────────────────────────
+
+    private fun quickSendViewModel() =
+        buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_QUICK_SEND to true)))
+
+    @Test
+    fun quickSend_followsBasicMode_whateverTheSetting() {
+        advancedMode.value = true
+        service.hasIdentity.value = true
+        val viewModel = quickSendViewModel()
+        viewModel.goToAmount(coreAddress)
+
+        assertEquals(false, viewModel.uiState.value.advancedMode)
+        assertEquals(listOf(SendBalance.CORE, SendBalance.SHIELDED), viewModel.uiState.value.sources)
+        viewModel.onSourceSelected(SendBalance.IDENTITY)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+    }
+
+    @Test
+    fun quickSend_hidesTheBalance_maxAndInsufficientFunds_untilTheUserAuthenticates() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = Dash(199_990_000)
+        val viewModel = quickSendViewModel()
+        viewModel.goToAmount(coreAddress)
+        assertTrue(viewModel.uiState.value.balanceHidden)
+
+        // Max says the balance: ignored until the fragment has authenticated.
+        viewModel.onMaxClick()
+        assertFalse(viewModel.uiState.value.isMax)
+
+        // More than the balance: blocked, but not said.
+        viewModel.onKeyInput("5")
+        assertEquals(AmountEntryProblem.InsufficientFunds, viewModel.uiState.value.amountProblem)
+        assertNull(viewModel.uiState.value.shownAmountProblem)
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+
+        viewModel.onBalanceRevealed()
+        assertFalse(viewModel.uiState.value.balanceHidden)
+        assertEquals(AmountEntryProblem.InsufficientFunds, viewModel.uiState.value.shownAmountProblem)
+        viewModel.onMaxClick()
+        assertTrue(viewModel.uiState.value.isMax)
+        assertEquals(Dash(199_990_000), viewModel.uiState.value.amount)
+    }
+
+    @Test
+    fun outsideTheQuickSend_theBalanceShows_andTheSettingDecidesTheMode() {
+        advancedMode.value = true
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+
+        assertFalse(viewModel.uiState.value.balanceHidden)
+        assertEquals(true, viewModel.uiState.value.advancedMode)
+        viewModel.onKeyInput("5")
+        assertEquals(AmountEntryProblem.InsufficientFunds, viewModel.uiState.value.shownAmountProblem)
+    }
+
     // ── Max ──────────────────────────────────────────────────────────────────
 
     @Test

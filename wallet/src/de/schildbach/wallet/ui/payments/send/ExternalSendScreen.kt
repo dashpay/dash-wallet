@@ -97,6 +97,8 @@ class ExternalSendActions(
     val onKeyInput: (String) -> Unit,
     val onCurrencySelected: (dashMode: Boolean) -> Unit,
     val onMaxClick: () -> Unit,
+    /** The quick send's "Show balance": authenticate, then show the balances. */
+    val onRevealBalance: () -> Unit,
     val onShowSourceSheet: () -> Unit,
     val onDismissSourceSheet: () -> Unit,
     val onSourceSelected: (SendBalance) -> Unit,
@@ -341,7 +343,7 @@ private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendAction
             belowAmount = {
                 Spacer(modifier = Modifier.height(20.dp))
                 FromToCards(uiState, actions)
-                AmountProblemText(uiState.amountProblem)
+                AmountProblemText(uiState.shownAmountProblem)
                 IdentityStatus(uiState, actions.onRetryIdentity)
                 PayeeStatus(uiState, actions.onRetryPayee)
             },
@@ -390,9 +392,11 @@ private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActio
     val colors = LocalDashColors.current
     val destination = uiState.destination ?: return
     // Opens as the Autohide Balance setting says (masked until it is read, and when it cannot
-    // be); the user's own show / hide then wins, kept while the screen is (re)created.
+    // be); the user's own show / hide then wins, kept while the screen is (re)created. The
+    // quick send shows it only after the PIN ([ExternalSendUIState.balanceHidden]).
     var balanceToggled by rememberSaveable { mutableStateOf<Boolean?>(null) }
     val balanceRevealed = balanceToggled ?: (uiState.autoHideBalance == false)
+    val balanceShown = balanceRevealed && !uiState.balanceHidden
     Box(modifier = Modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             SendCard {
@@ -413,10 +417,18 @@ private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActio
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             // Masked until the user reveals it, as the Send screen's header
                             // does: a payment opened in public (a scan) does not show the
-                            // balance or its fiat value to a bystander.
+                            // balance or its fiat value to a bystander. The quick send
+                            // ([ExternalSendUIState.balanceHidden]) reveals it only after the PIN.
                             BalanceRevealToggle(
-                                revealed = balanceRevealed,
-                                onToggle = { balanceToggled = !balanceRevealed }
+                                revealed = balanceShown,
+                                onToggle = {
+                                    if (uiState.balanceHidden) {
+                                        balanceToggled = true
+                                        actions.onRevealBalance()
+                                    } else {
+                                        balanceToggled = !balanceRevealed
+                                    }
+                                }
                             )
                             Spacer(modifier = Modifier.size(8.dp))
                             Column(horizontalAlignment = Alignment.End) {
@@ -426,14 +438,14 @@ private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActio
                                 ) {
                                     Text(
                                         text = when {
-                                            !balanceRevealed -> HIDDEN_BALANCE
+                                            !balanceShown -> HIDDEN_BALANCE
                                             else -> balance?.toDisplayString()
                                                 ?: stringResource(R.string.external_send_value_unknown)
                                         },
                                         style = MyTheme.Typography.SubheadMedium,
                                         color = colors.textPrimary
                                     )
-                                    if (balanceRevealed && balance != null) {
+                                    if (balanceShown && balance != null) {
                                         Icon(
                                             painter = painterResource(org.dash.wallet.common.R.drawable.ic_dash_d_black),
                                             contentDescription = null,
@@ -442,7 +454,7 @@ private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActio
                                         )
                                     }
                                 }
-                                if (balanceRevealed) {
+                                if (balanceShown) {
                                     balance?.toFiatAt(uiState.rate)?.let { fiat ->
                                         Text(
                                             text = fiat.toDisplay(),
@@ -813,8 +825,9 @@ private fun ConfirmPreview(destination: SendDestination) {
 
 private fun previewActions() = ExternalSendActions(
     onBack = {}, onAddressChanged = {}, onScanClick = {}, onShowClipboard = {}, onClipboardEntrySelected = {},
-    onAddressContinue = {}, onKeyInput = {}, onCurrencySelected = {}, onMaxClick = {}, onShowSourceSheet = {},
-    onDismissSourceSheet = {}, onSourceSelected = {}, onRetryIdentity = {}, onRetryPayee = {}, onAmountContinue = {},
+    onAddressContinue = {}, onKeyInput = {}, onCurrencySelected = {}, onMaxClick = {}, onRevealBalance = {},
+    onShowSourceSheet = {}, onDismissSourceSheet = {}, onSourceSelected = {}, onRetryIdentity = {}, onRetryPayee = {},
+    onAmountContinue = {},
     onDismissConfirm = {}, onConfirm = {}, onLeave = {}, onResultClosed = {}
 )
 

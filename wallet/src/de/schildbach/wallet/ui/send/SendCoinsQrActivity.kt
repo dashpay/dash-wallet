@@ -21,6 +21,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import androidx.core.os.bundleOf
 import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.Constants
@@ -30,9 +31,11 @@ import de.schildbach.wallet.ui.ShortcutComponentActivity
 import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.payments.SweepWalletActivity
+import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
 import de.schildbach.wallet.ui.payments.send.QuickSendActivity
 import de.schildbach.wallet.ui.payments.send.ScanRoute
 import de.schildbach.wallet.ui.payments.send.openContactPayment
+import de.schildbach.wallet.ui.payments.send.opensInQuickSend
 import de.schildbach.wallet.ui.payments.send.awaitAdvancedMode
 import de.schildbach.wallet.ui.payments.send.scanRoute
 import de.schildbach.wallet.ui.util.InputParser.StringInputParser
@@ -52,8 +55,11 @@ import javax.inject.Inject
  * The quick scan: the lock screen's Scan to Send, the launcher shortcut and the home-screen
  * widget. It opens the scanner straight away and routes the result as the Home "Scan QR" does
  * ([scanRoute]), while the wallet may still be locked:
- * - a destination opens the external send flow in [QuickSendActivity], kept unlocked: the
- *   PIN or biometric is asked on confirm, as the older Send screen did here;
+ * - a Core or Shielded destination opens the external send flow in [QuickSendActivity], kept
+ *   unlocked as the older Send screen was here: Basic mode's sources, the balances hidden until
+ *   the user authenticates, and the PIN or biometric asked on confirm;
+ * - a Platform address or identity (Advanced mode) opens the external send flow in
+ *   [MainActivity], which is not kept unlocked, so the lock screen asks for the PIN first;
  * - a DashConnect code opens Connections in [MainActivity], which is not kept unlocked, so the
  *   lock screen asks for the PIN first;
  * - in Basic mode an identity ID opens the contact payment flow, which asks for the PIN first;
@@ -119,16 +125,22 @@ class SendCoinsQrActivity : ShortcutComponentActivity() {
     }
 
     private fun route(input: String, advancedMode: Boolean) {
-        val route = scanRoute(
-            input,
-            advancedMode,
-            AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
-            Constants.SUPPORTS_CONNECT,
-            DashConnectUri::isConnectUri
-        )
+        val network = AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id)
+        val route = scanRoute(input, advancedMode, network, Constants.SUPPORTS_CONNECT, DashConnectUri::isConnectUri)
         when (route) {
             is ScanRoute.ExternalSend -> {
-                startActivity(QuickSendActivity.createIntent(this, route.input))
+                startActivity(
+                    if (opensInQuickSend(route.input, network)) {
+                        QuickSendActivity.createIntent(this, route.input)
+                    } else {
+                        // Not kept unlocked: the lock screen asks for the PIN first.
+                        MainActivity.createIntent(
+                            this,
+                            R.id.externalSendFragment,
+                            bundleOf(ExternalSendViewModel.ARG_PREFILL to route.input)
+                        )
+                    }
+                )
                 finishIfQuickScan()
             }
             is ScanRoute.DashConnect -> {
