@@ -316,8 +316,8 @@ android {
         minSdkVersion 29
         targetSdkVersion 36
         // version code: MMmmppbb; MM = Major Version, mm = minor version, pp == patch version, bb = build
-        versionCode project.hasProperty('versionCode') ? project.property('versionCode') as int : 12010004
-        versionName project.hasProperty('versionName') ? project.property('versionName') : "12.1.0"
+        versionCode project.hasProperty('versionCode') ? project.property('versionCode') as int : 12010100
+        versionName project.hasProperty('versionName') ? project.property('versionName') : "12.1.1"
         multiDexEnabled true
         generatedDensities = ['hdpi', 'xhdpi']
         vectorDrawables.useSupportLibrary = true
