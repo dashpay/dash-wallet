@@ -38,6 +38,7 @@ import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
+import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet_test.R
@@ -50,6 +51,8 @@ import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.services.AuthenticationManager
 import org.dash.wallet.common.services.LockScreenBroadcaster
+import org.dash.wallet.common.services.analytics.AnalyticsConstants
+import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.ui.LockScreenHost
 import org.dash.wallet.common.ui.handleWhenResumed
 import org.dash.wallet.common.ui.components.DashWalletTheme
@@ -59,7 +62,8 @@ import javax.inject.Inject
 /**
  * The Advanced-mode external send flow (MO-1121), a `nav_home` destination without the bottom
  * navigation. Its argument [ExternalSendViewModel.ARG_PREFILL] is an already-validated scanned
- * destination; without it the flow starts on the empty address page.
+ * destination; without it the flow starts on the empty address page. The quick scan opens it
+ * on its own in [QuickSendActivity] (`nav_quick_send`), where it is the only screen.
  *
  * Confirm captures the exact request, then asks for PIN/biometric, then hands it to the
  * app-scoped [ExternalSendExecutor]: leaving the screen does not cancel the send.
@@ -77,6 +81,9 @@ class ExternalSendFragment : Fragment() {
 
     @Inject
     lateinit var config: Configuration
+
+    @Inject
+    lateinit var analytics: AnalyticsService
 
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -116,7 +123,8 @@ class ExternalSendFragment : Fragment() {
                             onAddressContinue = ::continueFromAddress,
                             onKeyInput = viewModel::onKeyInput,
                             onCurrencySelected = viewModel::onCurrencySelected,
-                            onMaxClick = viewModel::onMaxClick,
+                            onMaxClick = { withAuthentication(viewModel::onMaxClick) },
+                            onRevealBalance = { withAuthentication {} },
                             onShowSourceSheet = viewModel::onShowSourceSheet,
                             onDismissSourceSheet = viewModel::onDismissSourceSheet,
                             onSourceSelected = viewModel::onSourceSelected,
@@ -161,7 +169,8 @@ class ExternalSendFragment : Fragment() {
         val state = viewModel.uiState.value
         val txId = state.openTransactionResult
         if (txId != null) {
-            showTransactionResult(txId)
+            // Acknowledges the outcome: in the quick send only once the user authenticated.
+            withAuthentication { if (viewModel.takeTransactionResult(txId)) showTransactionResult(txId) }
             return
         }
         val status = state.status
@@ -172,11 +181,19 @@ class ExternalSendFragment : Fragment() {
         if (!viewModel.onBack()) leave()
     }
 
+    /**
+     * Back out of this screen. In the quick send ([QuickSendActivity]) it is the only screen,
+     * so its activity finishes instead: a pop would leave an empty screen.
+     */
     private fun leave() {
         val navController = findNavController()
         // A second tap while the pop runs would pop the payments screen too.
         if (navController.currentDestination?.id == R.id.externalSendFragment) {
-            navController.popBackStack()
+            if (navController.previousBackStackEntry == null) {
+                activity?.finish()
+            } else {
+                navController.popBackStack()
+            }
         }
     }
 
@@ -225,6 +242,10 @@ class ExternalSendFragment : Fragment() {
         val navController = findNavController()
         if (navController.currentDestination?.getAction(R.id.externalSend_to_connections) != null) {
             navController.navigate(ExternalSendFragmentDirections.externalSendToConnections(link))
+        } else {
+            // The quick send (QuickSendActivity) has no Connections screen: open it in
+            // the main screen, whose lock screen asks for the PIN first.
+            startActivity(MainActivity.createDashConnectIntent(requireContext(), link))
         }
     }
 
@@ -273,11 +294,17 @@ class ExternalSendFragment : Fragment() {
      */
     private fun authenticateAndSend() {
         val request = viewModel.confirmedRequest() ?: return
+        // The amount was entered with the balances hidden: its funds are checked only now.
+        val fundsUnchecked = viewModel.uiState.value.balanceHidden
         val pinOnly = externalSendRequiresPin(request.amount, config.biometricLimit)
         viewLifecycleOwner.lifecycleScope.launch {
             val activity = activity ?: return@launch
             if (authManager.authenticate(activity, pinOnly) == null) return@launch
-            viewModel.submit(request)
+            // Authenticated: in the quick send the balances and this send's outcome may show.
+            viewModel.onBalanceRevealed()
+            if (fundsUnchecked && !viewModel.coversConfirmedAmount()) return@launch
+            // Counted when the send is accepted, as the older Send screen's handleGo does.
+            if (viewModel.submit(request)) logQuickSend(AnalyticsConstants.LockScreen.SCAN_TO_SEND_SEND)
         }
     }
 
@@ -286,8 +313,16 @@ class ExternalSendFragment : Fragment() {
      * process restart) returns Home, the way a completed send does elsewhere. NotSent stays
      * on this screen so the user can try again.
      */
-    private fun onResultClosed(result: ExternalSendResult) {
+    private fun onResultClosed(result: ExternalSendResult) = withAuthentication {
+        // The outcome may have changed while the PIN was asked: acknowledge only this one.
+        if ((viewModel.uiState.value.status as? ExternalSendStatus.Done)?.result == result) {
+            acknowledgeResult(result)
+        }
+    }
+
+    private fun acknowledgeResult(result: ExternalSendResult) {
         viewModel.onResultAcknowledged()
+        if (result is ExternalSendResult.Sent) logQuickSend(AnalyticsConstants.LockScreen.SCAN_TO_SEND_SUCCESS)
         if (result !is ExternalSendResult.NotSent) {
             leaveToHome()
         }
@@ -312,19 +347,50 @@ class ExternalSendFragment : Fragment() {
             )
         )
         viewModel.onResultAcknowledged()
+        logQuickSend(AnalyticsConstants.LockScreen.SCAN_TO_SEND_SUCCESS)
         leaveToHome()
     }
 
     /**
+     * Runs [then] once the user may see the wallet's state: at once, except in the quick send
+     * before the user authenticated ([ExternalSendUIState.balanceHidden]), where the PIN or
+     * biometric is asked first. So, as the older Send screen did there, revealing the balance
+     * and Max ask for it; and closing or opening an outcome, which may be an earlier send's
+     * "may have gone through" warning after a restart, cannot clear it from a locked phone. A
+     * failed or cancelled authentication does nothing.
+     */
+    private fun withAuthentication(then: () -> Unit) {
+        if (!viewModel.uiState.value.balanceHidden) {
+            then()
+            return
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            val activity = activity ?: return@launch
+            if (authManager.authenticate(activity, false) == null) return@launch
+            viewModel.onBalanceRevealed()
+            then()
+        }
+    }
+
+    /**
+     * The lock screen's Scan to Send events, which the older Send screen logged there
+     * (`SendCoinsViewModel.logSend` / `logSendSuccess`): only in the quick send.
+     */
+    private fun logQuickSend(event: String) {
+        if (activity is QuickSendActivity) analytics.logEvent(event, mapOf())
+    }
+
+    /**
      * Pops back to Home (the bottom navigation follows the destination change). Falls back
-     * to [leave] when Home is not on the back stack so the user is never stranded here.
+     * to [leave] when Home is not on the back stack (the quick send has none), so the user is
+     * never stranded here.
      */
     private fun leaveToHome() {
         val navController = findNavController()
         // A second tap while the pop runs would act on the screen below.
         if (navController.currentDestination?.id == R.id.externalSendFragment) {
             if (!navController.popBackStack(R.id.walletFragment, false)) {
-                navController.popBackStack()
+                leave()
             }
         }
     }

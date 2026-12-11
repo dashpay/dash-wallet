@@ -18,6 +18,7 @@
 package de.schildbach.wallet.ui.payments
 
 import androidx.annotation.VisibleForTesting
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -141,7 +142,8 @@ class ReceiveViewModel internal constructor(
         identityConfig: BlockchainIdentityConfig,
         dashPayConfig: DashPayConfig,
         analytics: AnalyticsService,
-        walletUIConfig: WalletUIConfig
+        walletUIConfig: WalletUIConfig,
+        savedState: SavedStateHandle
     ) : this(
         sources,
         platformRepo,
@@ -149,11 +151,26 @@ class ReceiveViewModel internal constructor(
         dashPayConfig,
         analytics,
         Constants.SUPPORTS_PLATFORM,
-        walletUIConfig.observeAdvancedMode()
+        tabModeFor(savedState.get<Boolean>(ARG_QUICK_RECEIVE) == true, walletUIConfig.observeAdvancedMode())
     )
 
     companion object {
         private val log = LoggerFactory.getLogger(ReceiveViewModel::class.java)
+
+        /**
+         * The fragment argument set by Quick Receive (`nav_quick_receive`): the lock screen's,
+         * launcher's and widget's receive, opened while the wallet may be locked.
+         */
+        const val ARG_QUICK_RECEIVE = "quickReceive"
+
+        /**
+         * The mode the tabs follow. Quick Receive shows Basic mode's tabs (Core and Shielded)
+         * whatever the setting: no Platform address or identity ID before the PIN. The username
+         * row (and the username in the Core QR) still shows, as on the older Quick Receive.
+         */
+        @VisibleForTesting
+        fun tabModeFor(quickReceive: Boolean, advancedModeSetting: Flow<Boolean>): Flow<Boolean> =
+            if (quickReceive) flowOf(false) else advancedModeSetting
 
         /**
          * The identity, or null while it cannot be read: [BlockchainIdentityConfig.observe]
