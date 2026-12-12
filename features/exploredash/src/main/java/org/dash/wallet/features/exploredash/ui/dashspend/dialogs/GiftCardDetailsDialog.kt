@@ -303,7 +303,12 @@ internal fun GiftCardDetailsView(
                 onCopyNumber = onCopyNumber,
                 onCopyPin = onCopyPin,
                 onCopyOrder = onCopyOrder,
-                onRefresh = onRefresh
+                onRefresh = onRefresh,
+                // a card a partly refunded order did not issue: it will never arrive, so no waiting
+                isNotIssued = uiState.notice != null &&
+                    uiState.status == GiftCardStatus.FULFILLED &&
+                    uiState.giftCard?.number.isNullOrEmpty() &&
+                    uiState.giftCard?.merchantUrl.isNullOrEmpty()
             )
 
             uiState.notice?.let { notice ->
@@ -418,7 +423,8 @@ private fun GiftCardItemCard(
     onCopyNumber: (String) -> Unit,
     onCopyPin: (String) -> Unit,
     onCopyOrder: (String) -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    isNotIssued: Boolean = false
 ) {
     val colors = LocalDashColors.current
     val currencyFormat = remember {
@@ -432,14 +438,19 @@ private fun GiftCardItemCard(
     val hasMerchantUrl = !giftCard?.merchantUrl.isNullOrEmpty()
     val hasRedeemUrlChallenge = !giftCard?.redeemUrlChallenge.isNullOrEmpty()
     val isLoading = giftCard != null &&
+        !isNotIssued &&
         !hasNumber &&
         !hasMerchantUrl &&
         barcode == null &&
         !shouldShowError
 
     DashList {
+        if (isNotIssued) {
+            ListItem(title = stringResource(R.string.gift_card_not_issued))
+        }
+
         // Barcode area
-        if (!shouldShowError && !hasMerchantUrl) {
+        if (!shouldShowError && !hasMerchantUrl && !isNotIssued) {
             BarcodeSection(
                 barcode = barcode,
                 onMaxBrightness = onMaxBrightness

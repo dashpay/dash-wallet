@@ -265,6 +265,7 @@
     <string name="gift_card_partial_refund_pending">%1$d of the cards in this order could not be issued. Their value is being refunded to your wallet.</string>
     <string name="gift_card_partial_refunded">%1$d of the cards in this order could not be issued. Their value was refunded to your wallet.</string>
     <string name="gift_card_barcode_value">Barcode</string>
+    <string name="gift_card_not_issued">This card could not be issued.</string>
     <string name="gift_card_rejected_order">This order was rejected. Please contact %1$s Support with order id %2$s and transaction id %3$s.</string>
     <string name="gift_card_rejected">The payment has been rejected.  Please contact %s Support with gift card id %s and payment id %s and transaction id %s.</string>
     <string name="gift_card_redeem_url_not_supported">The payment has was made for merchant that supplies a redeem URL, but that is not currently supported.  Please contact %s Support with gift card id %s and payment id %s and transaction id %s.</string>
