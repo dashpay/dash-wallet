@@ -30,8 +30,7 @@ object CardsRelayConstants {
     /** Same header and value as CTX ([CTXSpendConstants.CLIENT_ID]); matched exactly by the server. */
     const val CLIENT_ID = "dcg_android"
 
-    // TODO: CardsRelay has not published terms for wallet users yet
-    const val TERMS_URL = "https://cardsrelay.com/"
+    const val TERMS_URL = "https://cardsrelay.com/terms"
     const val REPORT_EMAIL = "support@dash.org"
 
     /** One card and one denomination per order, 1 to 3 units. */
