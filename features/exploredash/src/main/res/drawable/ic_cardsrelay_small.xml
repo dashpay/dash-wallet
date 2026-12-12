@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- CardsRelay icon (logo pack, icon-transparent.svg), chevrons only -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="12dp"
+    android:viewportWidth="374"
+    android:viewportHeight="187">
+    <group android:translateX="-48.5" android:translateY="-56.5">
+        <group android:translateX="0.0" android:translateY="0">
+            <path
+                android:pathData="M48.5 68.5 L66.5 56.5 L128.5 150 L66.5 243.5 L48.5 231.5 L102.5 150 Z"
+                android:fillColor="#156131" />
+        </group>
+        <group android:translateX="60.5" android:translateY="0">
+            <path
+                android:pathData="M48.5 68.5 L66.5 56.5 L128.5 150 L66.5 243.5 L48.5 231.5 L102.5 150 Z"
+                android:fillColor="#1C974A" />
+        </group>
+        <group android:translateX="121.0" android:translateY="0">
+            <path
+                android:pathData="M48.5 68.5 L66.5 56.5 L128.5 150 L66.5 243.5 L48.5 231.5 L102.5 150 Z"
+                android:fillColor="#22C55E" />
+        </group>
+    </group>
+</vector>

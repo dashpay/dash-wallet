@@ -475,7 +475,7 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
     private fun openPurchaseGiftCardFragment() {
         when (selectedProvider) {
             GiftCardProviderType.CTX -> safeNavigate(SearchFragmentDirections.searchToPurchaseGiftCardFragment())
-            GiftCardProviderType.PiggyCards -> safeNavigate(
+            GiftCardProviderType.PiggyCards, GiftCardProviderType.CardsRelay -> safeNavigate(
                 SearchFragmentDirections.searchToPurchaseGiftCardFragmentV2()
             )
         }

@@ -75,6 +75,7 @@ import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepositoryFactory
 import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
+import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.dash.wallet.features.exploredash.utils.CTXSpendConstants
 import org.dash.wallet.features.exploredash.utils.PiggyCardsConstants
 import org.dash.wallet.features.exploredash.utils.PiggyCardsConstants.SUPPORT_PIGGY_CARDS_TEST_MERCHANT
@@ -199,11 +200,13 @@ class DashSpendViewModel @Inject constructor(
     private val providers: Map<GiftCardProviderType, DashSpendRepository> by lazy {
         mapOf(
             GiftCardProviderType.CTX to repositoryFactory.create(GiftCardProviderType.CTX),
-            GiftCardProviderType.PiggyCards to repositoryFactory.create(GiftCardProviderType.PiggyCards)
+            GiftCardProviderType.PiggyCards to repositoryFactory.create(GiftCardProviderType.PiggyCards),
+            GiftCardProviderType.CardsRelay to repositoryFactory.create(GiftCardProviderType.CardsRelay)
         )
     }
     private val ctxSpendRepository = providers[GiftCardProviderType.CTX]!!
     private val piggyCardsRepository = providers[GiftCardProviderType.PiggyCards]!!
+    private val cardsRelayRepository = providers[GiftCardProviderType.CardsRelay]!!
 
     val dashFormat: MoneyFormat
         get() = configuration.moneyFormat
@@ -297,8 +300,15 @@ class DashSpendViewModel @Inject constructor(
      * ([getGiftCardDiscount]), not the merchant's best. The one price the confirmation shows and
      * checkout checks against the ceiling, so the two never differ by a cent.
      */
-    fun cartPrice(): BigDecimal =
-        giftCardOrderInfo.value.entries.sumOf { (denomination, quantity) ->
+    fun cartPrice(): BigDecimal = priceOf(giftCardOrderInfo.value)
+
+    /**
+     * What [cards] (denomination to quantity) cost in USD at the selected provider's discount for
+     * each denomination. Rounded up to the cent, except for CardsRelay, which quotes to the
+     * nearest cent: rounding up there shows a cent more than the order will ask for.
+     */
+    fun priceOf(cards: Map<Double, Int>): BigDecimal =
+        cards.entries.sumOf { (denomination, quantity) ->
             denomination.toBigDecimal()
                 .multiply(quantity.toBigDecimal())
                 // In decimal: 1.0 - 0.0247 is 0.9753000000000001 as a double, which rounds a
@@ -310,7 +320,10 @@ class DashSpendViewModel @Inject constructor(
                         getGiftCardDiscount(denomination).toBigDecimal().setScale(DISCOUNT_SCALE, RoundingMode.HALF_UP)
                     )
                 )
-        }.setScale(2, RoundingMode.UP)
+        }.setScale(
+            2,
+            if (selectedProvider == GiftCardProviderType.CardsRelay) RoundingMode.HALF_UP else RoundingMode.UP
+        )
 
     /**
      * Reads the fee reserve again and republishes the balance, so a screen that opens after a
@@ -518,6 +531,28 @@ class DashSpendViewModel @Inject constructor(
                         throw CTXSpendException(
                             "purchaseGiftCard error: ${e.message}",
                             ServiceName.PiggyCards,
+                            null,
+                            null,
+                            e
+                        )
+                    }
+                }
+                GiftCardProviderType.CardsRelay -> {
+                    try {
+                        cardsRelayRepository.orderGiftcard(
+                            cryptoCurrency = Constants.DASH_CURRENCY,
+                            merchantId = provider!!.sourceId,
+                            order = giftCardOrderShoppingCart,
+                            fiatCurrency = Constants.USD_CURRENCY
+                        )
+                    } catch (e: CTXSpendException) {
+                        log.error("purchaseGiftCard error: CTXSpendException", e)
+                        throw e
+                    } catch (e: Exception) {
+                        log.error("purchaseGiftCard error: {}", e::class.java.simpleName, e)
+                        throw CTXSpendException(
+                            "purchaseGiftCard error: ${e.message}",
+                            ServiceName.CardsRelay,
                             null,
                             null,
                             e
@@ -921,6 +956,14 @@ class DashSpendViewModel @Inject constructor(
                     }
                 }
 
+                // the catalogue needs no sign-in
+                GiftCardProviderType.CardsRelay.name -> try {
+                    cardsRelayRepository.getMerchant(provider.sourceId)
+                } catch (e: Exception) {
+                    log.warn("could not refresh CardsRelay merchant {}", provider.sourceId, e)
+                    null
+                }
+
                 else -> null
             }
 
@@ -1086,6 +1129,7 @@ class DashSpendViewModel @Inject constructor(
             PiggyCardsConstants.REPORT_EMAIL,
             "support@dash.org"
         )
+        sendToService && serviceName == ServiceName.CardsRelay -> arrayOf(CardsRelayConstants.REPORT_EMAIL)
         else -> arrayOf("support@dash.org")
     }
 
@@ -1185,6 +1229,7 @@ class DashSpendViewModel @Inject constructor(
             when (selectedProvider) {
                 GiftCardProviderType.CTX -> ctxSpendRepository.getGiftCardDiscount(merchantId, denomination)
                 GiftCardProviderType.PiggyCards -> piggyCardsRepository.getGiftCardDiscount(merchantId, denomination)
+                GiftCardProviderType.CardsRelay -> cardsRelayRepository.getGiftCardDiscount(merchantId, denomination)
                 else -> 0.0
             }
         } ?: 0.0

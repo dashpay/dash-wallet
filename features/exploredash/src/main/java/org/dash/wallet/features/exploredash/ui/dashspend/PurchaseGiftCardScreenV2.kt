@@ -88,7 +88,9 @@ data class PurchaseGiftCardV2UiState(
     val canContinue: Boolean = false,
     val errorText: String = "",
     val discountHintText: String = "",
-    val allowedQuantities: Map<Double, Int>
+    val allowedQuantities: Map<Double, Int>,
+    /** False where the provider takes one flexible-amount card per order (CardsRelay). */
+    val showMultipleTab: Boolean = true
 )
 
 @Composable
@@ -303,21 +305,23 @@ private fun FlexibleSingleContent(
 ) {
     val colors = LocalDashColors.current
     Column {
-        val tabOptions = listOf(
-            SegmentedOption(stringResource(R.string.gift_card_tab_single)),
-            SegmentedOption(stringResource(R.string.gift_card_tab_multiple))
-        )
-        SegmentedPicker(
-            options = tabOptions,
-            selectedIndex = 0,
-            onOptionSelected = { _, index -> onTabChanged(index == 1) },
-            style = SegmentedPickerStyle(
-                cornerRadius = 20f
-            ),
-            modifier = Modifier.fillMaxWidth().height(40.dp)
-        )
+        if (uiState.showMultipleTab) {
+            val tabOptions = listOf(
+                SegmentedOption(stringResource(R.string.gift_card_tab_single)),
+                SegmentedOption(stringResource(R.string.gift_card_tab_multiple))
+            )
+            SegmentedPicker(
+                options = tabOptions,
+                selectedIndex = 0,
+                onOptionSelected = { _, index -> onTabChanged(index == 1) },
+                style = SegmentedPickerStyle(
+                    cornerRadius = 20f
+                ),
+                modifier = Modifier.fillMaxWidth().height(40.dp)
+            )
 
-        Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(20.dp))
+        }
 
         EnterAmount(
             primaryAmount = uiState.amountText,
@@ -476,7 +480,8 @@ private fun DenominationList(
                 DenominationRow(
                     label = currencyFormat.format(denomination),
                     quantity = quantity,
-                    increaseEnabled = !isFixedSelectionBlocked,
+                    // a denomination with no stock is listed but cannot be ordered
+                    increaseEnabled = !isFixedSelectionBlocked && maxQty != 0,
                     onDecrease = {
                         if (quantity > 0) onQuantityChanged(denomination, quantity - 1)
                     },

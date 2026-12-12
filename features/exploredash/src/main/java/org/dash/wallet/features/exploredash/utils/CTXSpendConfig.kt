@@ -28,12 +28,24 @@ import org.dash.wallet.common.util.security.EncryptionProvider
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/**
+ * Token and account state for a CTX-style DashSpend API. Open so another service with the same
+ * login, token and order endpoints (CardsRelay) keeps its own state in its own preferences file
+ * under the same keys.
+ */
 @Singleton
-class CTXSpendConfig @Inject constructor(
+open class CTXSpendConfig protected constructor(
     context: Context,
     walletDataProvider: WalletDataProvider,
-    encryptionProvider: EncryptionProvider
-) : BaseConfig(context, PREFERENCES_NAME, walletDataProvider, encryptionProvider) {
+    encryptionProvider: EncryptionProvider,
+    preferencesName: String
+) : BaseConfig(context, preferencesName, walletDataProvider, encryptionProvider) {
+    @Inject constructor(
+        context: Context,
+        walletDataProvider: WalletDataProvider,
+        encryptionProvider: EncryptionProvider
+    ) : this(context, walletDataProvider, encryptionProvider, PREFERENCES_NAME)
+
     companion object {
         const val PREFERENCES_NAME = "ctxspend"
 

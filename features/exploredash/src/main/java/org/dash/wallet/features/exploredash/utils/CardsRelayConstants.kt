@@ -1,0 +1,55 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package org.dash.wallet.features.exploredash.utils
+
+import org.dash.wallet.common.money.DashNetworks
+
+/**
+ * CardsRelay client API v1 (guide of 1 Dec 2026). Only a staging server on Dash testnet exists,
+ * so every network uses it until a production URL is published.
+ */
+object CardsRelayConstants {
+    const val BASE_URL = "https://api-staging1.cardsrelay.com/"
+    const val DEV_BASE_URL = "https://api-staging1.cardsrelay.com/"
+
+    /** Same header and value as CTX ([CTXSpendConstants.CLIENT_ID]); matched exactly by the server. */
+    const val CLIENT_ID = "dcg_android"
+
+    const val TERMS_URL = "https://cardsrelay.com/terms"
+    const val REPORT_EMAIL = "support@dash.org"
+
+    /** One card and one denomination per order, 1 to 3 units. */
+    const val MAX_QUANTITY = 3
+
+    const val MODE_FIXED = "fixed"
+    const val MODE_RANGE = "range"
+
+    /** Rejection reasons that mean the payment is being, or has been, returned. */
+    const val REASON_REFUND_PENDING = "REFUND_PENDING"
+    const val REASON_REFUNDED = "REFUNDED"
+
+    /** A payment that reached an order after its window closed, or after CardsRelay cancelled it. */
+    const val REASON_QUOTE_EXPIRED = "QUOTE_EXPIRED"
+    const val REASON_CANCELLED = "CANCELLED"
+
+    /** Rejected orders whose state still moves on (to paid or to REFUNDED): keep polling them. */
+    val REFUND_TO_COME = setOf(REASON_REFUND_PENDING, REASON_QUOTE_EXPIRED, REASON_CANCELLED)
+
+    /** CardsRelay merchants are published only in the testnet explore v5 dataset for now. */
+    fun isAvailable(networkId: String) = networkId != DashNetworks.MAINNET
+}

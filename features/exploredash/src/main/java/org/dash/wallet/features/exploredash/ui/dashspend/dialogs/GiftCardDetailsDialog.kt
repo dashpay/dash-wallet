@@ -303,8 +303,19 @@ internal fun GiftCardDetailsView(
                 onCopyNumber = onCopyNumber,
                 onCopyPin = onCopyPin,
                 onCopyOrder = onCopyOrder,
-                onRefresh = onRefresh
+                onRefresh = onRefresh,
+                // a card a partly refunded order did not issue: it will never arrive, so no waiting
+                isNotIssued = uiState.notice != null &&
+                    uiState.status == GiftCardStatus.FULFILLED &&
+                    uiState.giftCard?.number.isNullOrEmpty() &&
+                    uiState.giftCard?.merchantUrl.isNullOrEmpty()
             )
+
+            uiState.notice?.let { notice ->
+                DashList {
+                    ListItem(title = stringResource(notice.resourceId, *notice.args.toTypedArray()))
+                }
+            }
 
             DashList {
                 NavigationRow(
@@ -313,10 +324,11 @@ internal fun GiftCardDetailsView(
                 )
             }
 
-            if (shouldShowError) {
+            if (shouldShowError && (uiState.error as? CTXSpendException)?.isRefund != true) {
                 val supportLabel = when ((uiState.error as? CTXSpendException)?.serviceName) {
                     ServiceName.CTXSpend -> stringResource(R.string.gift_card_contact_ctx)
                     ServiceName.PiggyCards -> stringResource(R.string.gift_card_contact_piggycards)
+                    ServiceName.CardsRelay -> stringResource(R.string.gift_card_contact_support)
                     else -> stringResource(R.string.gift_card_contact_support)
                 }
                 DashList {
@@ -350,10 +362,10 @@ internal fun GiftCardDetailsView(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                val poweredByRes = if (uiState.serviceName == ServiceName.CTXSpend) {
-                    R.drawable.ic_ctx_logo_blue
-                } else {
-                    R.drawable.ic_piggycards_logo
+                val poweredByRes = when (uiState.serviceName) {
+                    ServiceName.CTXSpend -> R.drawable.ic_ctx_logo_blue
+                    ServiceName.CardsRelay -> R.drawable.ic_cardsrelay_logo
+                    else -> R.drawable.ic_piggycards_logo
                 }
                 Image(
                     painter = painterResource(poweredByRes),
@@ -411,7 +423,8 @@ private fun GiftCardItemCard(
     onCopyNumber: (String) -> Unit,
     onCopyPin: (String) -> Unit,
     onCopyOrder: (String) -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    isNotIssued: Boolean = false
 ) {
     val colors = LocalDashColors.current
     val currencyFormat = remember {
@@ -425,14 +438,19 @@ private fun GiftCardItemCard(
     val hasMerchantUrl = !giftCard?.merchantUrl.isNullOrEmpty()
     val hasRedeemUrlChallenge = !giftCard?.redeemUrlChallenge.isNullOrEmpty()
     val isLoading = giftCard != null &&
+        !isNotIssued &&
         !hasNumber &&
         !hasMerchantUrl &&
         barcode == null &&
         !shouldShowError
 
     DashList {
+        if (isNotIssued) {
+            ListItem(title = stringResource(R.string.gift_card_not_issued))
+        }
+
         // Barcode area
-        if (!shouldShowError && !hasMerchantUrl) {
+        if (!shouldShowError && !hasMerchantUrl && !isNotIssued) {
             BarcodeSection(
                 barcode = barcode,
                 onMaxBrightness = onMaxBrightness
@@ -500,6 +518,24 @@ private fun GiftCardItemCard(
                         modifier = Modifier
                             .size(14.dp)
                             .clickable { onCopyNumber(giftCard.number!!) }
+                    )
+                }
+            )
+        }
+
+        // A barcode value in a format the wallet cannot draw is shown as text
+        val barcodeText = giftCard?.barcodeValue?.takeIf { giftCard.barcodeFormat == null }
+        if (barcodeText != null && !shouldShowError) {
+            ListItem(
+                label = stringResource(R.string.gift_card_barcode_value),
+                trailingText = barcodeText,
+                trailingTrailingIcon = {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_copy),
+                        contentDescription = null,
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clickable { onCopyNumber(barcodeText) }
                     )
                 }
             )

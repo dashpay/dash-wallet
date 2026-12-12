@@ -29,7 +29,15 @@ data class GiftCardInfo(
     val redeemUrlChallenge: String? = "",
     val fiatAmount: String? = "",
     val fiatCurrency: String? = "",
-    val paymentUrls: Map<String, String>? = buildMap { }
+    val paymentUrls: Map<String, String>? = buildMap { },
+    /** Why a rejected order was rejected, where the service says (CardsRelay: REFUND_PENDING, REFUNDED, ...). */
+    val rejectionReason: String? = null,
+    /** The refund transaction, once the service has sent one. */
+    val refundTxId: String? = null,
+    /** Cards of a multi-card order that could not be issued and are refunded, if any. */
+    val partialRefundCards: Int? = null,
+    /** REFUND_PENDING or REFUNDED for [partialRefundCards]. */
+    val partialRefundStatus: String? = null
 ) {
     override fun toString(): String {
         return "GiftCardInfo(id='$id', merchantName='$merchantName', status=$status, " +

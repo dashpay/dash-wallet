@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- CardsRelay wordmark (logo pack, wordmark-inter-dark.svg): reads on light and dark backgrounds -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="91.0dp"
+    android:height="24dp"
+    android:viewportWidth="212.3"
+    android:viewportHeight="56.0">
+    <path
+        android:pathData="M6.0,0H206.3A6.0,6.0 0,0 1,212.3,6.0V50.0A6.0,6.0 0,0 1,206.3,56.0H6.0A6.0,6.0 0,0 1,0,50.0V6.0A6.0,6.0 0,0 1,6.0,0Z"
+        android:fillColor="#0A0F0D" />
+    <group android:translateX="14" android:translateY="6" android:scaleX="0.6875" android:scaleY="0.6875">
+        <path
+            android:pathData="M10 18 L22 32 L10 46"
+            android:strokeColor="#156131"
+            android:strokeWidth="5"
+            android:strokeLineCap="square" />
+        <path
+            android:pathData="M24 18 L36 32 L24 46"
+            android:strokeColor="#1C974A"
+            android:strokeWidth="5"
+            android:strokeLineCap="square" />
+        <path
+            android:pathData="M38 18 L50 32 L38 46"
+            android:strokeColor="#22C55E"
+            android:strokeWidth="5"
+            android:strokeLineCap="square" />
+    </group>
+    <group android:translateX="62.00000" android:translateY="36" android:scaleX="0.01269531" android:scaleY="-0.01269531">
+        <path
+            android:pathData="M640 -20C950 -20 1148 146 1175 412L806 466C789 345 734 280 646 280C540 280 472 375 472 558C472 742 540 832 646 832C735 832 787 769 806 652L1175 707C1149 966 948 1132 640 1132C276 1132 62 899 62 556C62 212 276 -20 640 -20Z"
+            android:fillColor="#E9EFE9" />
+    </group>
+    <group android:translateX="76.63871" android:translateY="36" android:scaleX="0.01269531" android:scaleY="-0.01269531">
+        <path
+            android:pathData="M414 -18C559 -18 668 32 736 158H744V0H1120V766C1120 972 916 1132 598 1132C284 1132 113 979 82 792L444 756C457 824 516 856 592 856C669 856 718 823 718 766V762C718 697 647 677 460 664C229 647 50 553 50 308C50 86 199 -18 414 -18ZM544 236C476 236 428 269 428 332C428 389 468 433 562 448C625 458 679 471 722 488V396C722 294 635 236 544 236Z"
+            android:fillColor="#E9EFE9" />
+    </group>
+    <group android:translateX="91.11238" android:translateY="36" android:scaleX="0.01269531" android:scaleY="-0.01269531">
+        <path
+            android:pathData="M102 0H504V582C504 710 591 794 710 794C751 794 818 788 858 774V1116C826 1126 791 1132 756 1132C637 1132 544 1062 504 904H492V1118H102Z"
+            android:fillColor="#E9EFE9" />
+    </group>
+    <group android:translateX="101.34582" android:translateY="36" android:scaleX="0.01269531" android:scaleY="-0.01269531">
+        <path
+            android:pathData="M502 -14C659 -14 766 70 812 184H822V0H1220V1490H818V922H812C769 1036 664 1132 498 1132C277 1132 62 963 62 558C62 172 263 -14 502 -14ZM650 294C539 294 476 393 476 558C476 724 539 824 650 824C760 824 828 724 828 558C828 396 760 294 650 294Z"
+            android:fillColor="#E9EFE9" />
+    </group>
+    <group android:translateX="117.08902" android:translateY="36" android:scaleX="0.01269531" android:scaleY="-0.01269531">
+        <path
+            android:pathData="M601 -20C920 -20 1152 130 1152 370C1152 535 1040 632 812 672L584 712C500 727 478 759 478 792C478 838 533 864 602 864C680 864 744 831 762 758L1116 809C1081 1012 890 1132 594 1132C274 1132 78 1001 78 768C78 592 191 481 418 440L616 404C704 388 744 365 744 322C744 276 698 252 619 252C505 252 450 301 424 389L52 335C90 115 297 -20 601 -20Z"
+            android:fillColor="#E9EFE9" />
+    </group>
+    <group android:translateX="131.33418" android:translateY="36" android:scaleX="0.01269531" android:scaleY="-0.01269531">
+        <path
+            android:pathData="M102 0H504V582C504 710 591 794 710 794C751 794 818 788 858 774V1116C826 1126 791 1132 756 1132C637 1132 544 1062 504 904H492V1118H102Z"
+            android:fillColor="#22C55E" />
+    </group>
+    <group android:translateX="141.56762" android:translateY="36" android:scaleX="0.01269531" android:scaleY="-0.01269531">
+        <path
+            android:pathData="M638 -20C923 -20 1111 106 1168 307L814 359C790 297 728 262 646 262C535 262 461 328 456 466H1184V558C1184 914 966 1132 628 1132C282 1132 62 902 62 556C62 194 279 -20 638 -20ZM459 686C471 792 530 850 632 850C734 850 793 792 805 686Z"
+            android:fillColor="#22C55E" />
+    </group>
+    <group android:translateX="156.29520" android:translateY="36" android:scaleX="0.01269531" android:scaleY="-0.01269531">
+        <path
+            android:pathData="M504 1490H102V0H504Z"
+            android:fillColor="#22C55E" />
+    </group>
+    <group android:translateX="162.94855" android:translateY="36" android:scaleX="0.01269531" android:scaleY="-0.01269531">
+        <path
+            android:pathData="M414 -18C559 -18 668 32 736 158H744V0H1120V766C1120 972 916 1132 598 1132C284 1132 113 979 82 792L444 756C457 824 516 856 592 856C669 856 718 823 718 766V762C718 697 647 677 460 664C229 647 50 553 50 308C50 86 199 -18 414 -18ZM544 236C476 236 428 269 428 332C428 389 468 433 562 448C625 458 679 471 722 488V396C722 294 635 236 544 236Z"
+            android:fillColor="#22C55E" />
+    </group>
+    <group android:translateX="177.42223" android:translateY="36" android:scaleX="0.01269531" android:scaleY="-0.01269531">
+        <path
+            android:pathData="M103 -388C166 -412 261 -426 353 -426C634 -426 760 -285 829 -102L1290 1118H874L714 608C685 514 661 420 638 318C622 420 606 513 579 608L434 1118H12L426 -1L437 -33C461 -103 374 -151 243 -116L191 -102Z"
+            android:fillColor="#22C55E" />
+    </group>
+</vector>

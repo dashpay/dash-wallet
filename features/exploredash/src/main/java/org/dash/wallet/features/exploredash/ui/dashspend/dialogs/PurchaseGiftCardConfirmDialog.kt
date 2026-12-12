@@ -360,10 +360,10 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                     getString(R.string.gift_card_purchase_failed),
                                     getString(R.string.gift_card_limit_error),
                                     getString(R.string.button_close),
-                                    if (ex.serviceName == ServiceName.CTXSpend) {
-                                        getString(R.string.gift_card_contact_ctx)
-                                    } else {
-                                        getString(R.string.gift_card_contact_piggycards)
+                                    when (ex.serviceName) {
+                                        ServiceName.CTXSpend -> getString(R.string.gift_card_contact_ctx)
+                                        ServiceName.CardsRelay -> getString(R.string.gift_card_contact_support)
+                                        else -> getString(R.string.gift_card_contact_piggycards)
                                     }
                                 ).show(requireActivity()) { result ->
                                     if (result == true) {
@@ -408,7 +408,11 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                             }
                         }
                         ex.errorCode == 500 -> {
-                            val serviceName = if (ex.serviceName == ServiceName.CTXSpend) "CTX" else "PiggyCards"
+                            val serviceName = when (ex.serviceName) {
+                                ServiceName.CTXSpend -> "CTX"
+                                ServiceName.CardsRelay -> "CardsRelay"
+                                else -> "PiggyCards"
+                            }
                             viewModel.logError(ex, "${ex.serviceName} returned error: Error 500")
                             if (isAdded) {
                                 AdaptiveDialog.create(
@@ -416,10 +420,10 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                     getString(R.string.gift_card_purchase_failed),
                                     getString(R.string.gift_card_server_error, serviceName),
                                     getString(R.string.button_close),
-                                    if (ex.serviceName == ServiceName.CTXSpend) {
-                                        getString(R.string.gift_card_contact_ctx)
-                                    } else {
-                                        getString(R.string.gift_card_contact_piggycards)
+                                    when (ex.serviceName) {
+                                        ServiceName.CTXSpend -> getString(R.string.gift_card_contact_ctx)
+                                        ServiceName.CardsRelay -> getString(R.string.gift_card_contact_support)
+                                        else -> getString(R.string.gift_card_contact_piggycards)
                                     }
                                 ).show(requireActivity()) { result ->
                                     if (result == true) {
