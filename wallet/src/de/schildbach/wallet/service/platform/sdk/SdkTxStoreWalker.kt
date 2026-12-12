@@ -148,7 +148,9 @@ internal fun firstUnmirroredKnownOutput(
  *    persist a multi-account spend with the net of only ONE account's slice
  *    (dashpay/platform#4387; S22 field wallet: a 15-input sweep stored as
  *    −0.005 instead of −2.61920199). The recompute below yields the
- *    whole-wallet net; an already-correct row round-trips unchanged;
+ *    whole-wallet net; an already-correct row round-trips unchanged. The
+ *    caller applies it only when the payload facts let the completeness
+ *    guard run, so a missing change row cannot stamp −(every input);
  *  - Standard `direction == INTERNAL` with a net >= 0 — IMPOSSIBLE (an
  *    internal move pays a fee): a replayed block re-recorded it with its
  *    change alone (D-SDK-06), or an earlier recompute saw only some of its
@@ -1144,6 +1146,28 @@ internal class SdkTxStoreWalker(
                         } else {
                             "no payload facts to verify the TXO mirror is complete"
                         }
+                    )
+                }
+                continue
+            }
+            if (row.typeKind == TX_TYPE_KIND_STANDARD &&
+                row.record.direction == L1TxUiDirection.OUTGOING &&
+                hex in needsFactsHexes &&
+                fact == null
+            ) {
+                // A Standard OUTGOING row is already sign-correct, so a
+                // pending correction only moves its net, and a corrected row
+                // whose net matches the mirror is never fetched again.
+                // Without payload facts the completeness guard cannot run: a
+                // change row the mirror dropped or has not written yet would
+                // turn a small payment into −(every input it spent), served
+                // and stored for good. Serve the stored record and retry
+                // next pass, once the payload is there to verify the mirror.
+                if (reattributionDeferredLogged.add(hex)) {
+                    log.info(
+                        "OUTGOING net recompute of {} deferred: no payload facts to verify the TXO " +
+                            "mirror is complete; serving the stored record",
+                        hex
                     )
                 }
                 continue

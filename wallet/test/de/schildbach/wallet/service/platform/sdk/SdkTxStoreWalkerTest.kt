@@ -353,10 +353,10 @@ class SdkTxStoreWalkerTest {
         // Fresh reads — no caching layer to go stale.
         assertEquals(displayHexOf(spender), w.spenderOf(displayHex(3), 0))
         // The spender is wallet-relevant purely through spendingTxid. Its
-        // stored −500 is a per-account slice of the real spend — the #4387
-        // heal recomputes the whole-wallet net from the mirror (it spent the
-        // 1000-duff output and funded nothing back).
-        assertEquals(-1000L, requireNotNull(w.recordFor(displayHexOf(spender))).netAmountDuffs)
+        // payload is empty, so the #4387 heal cannot verify that the mirror
+        // holds its change, and the stored OUTGOING net is served as is (see
+        // reattribution_outgoingWithoutPayloadFacts_missingChangeRow_keepsTheStoredNet).
+        assertEquals(-500L, requireNotNull(w.recordFor(displayHexOf(spender))).netAmountDuffs)
     }
 
     @Test
@@ -1561,6 +1561,98 @@ class SdkTxStoreWalkerTest {
         assertEquals(L1TxUiDirection.INTERNAL, healed.direction)
         assertEquals(-226L, healed.netAmountDuffs)
         assertEquals(Triple(2, -226L, 226L), storedShape(sweep))
+    }
+
+    @Test
+    fun reattribution_outgoingWithoutPayloadFacts_missingChangeRow_keepsTheStoredNet() = runBlocking {
+        insertAccount(bip44Account, 0)
+        insertCoreAddress("bip44_k0", bip44Account)
+        insertCoreAddress("chg_k", bip44Account)
+
+        val receive = txid(67)
+        insertTx(receive, direction = 0, netAmount = 100_000_000, payload = ByteArray(0), firstSeen = 1_700_000_001)
+        insertTxo(receive, 0, 100_000_000, "bip44_k0")
+
+        // A small external payment (0.05 + 226 fee) funded from a 1.0 coin,
+        // stored correctly by the engine as OUTGOING −0.05000226. Its change
+        // row (0.94999774 to chg_k) has not been mirrored yet, and its
+        // payload does not parse, so the completeness guard cannot run.
+        val send = txid(68)
+        insertTx(send, direction = 1, netAmount = -5_000_226, payload = byteArrayOf(36), firstSeen = 1_700_000_002)
+        exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid = ?", send, receive)
+
+        queryLog.clear()
+        val byHex = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = { null }).walkAll { page -> page.forEach { byHex[it.txidHex] = it } }
+
+        // The mirror alone says −1.0 (the whole input): neither served nor stored.
+        val served = requireNotNull(byHex[displayHexOf(send)])
+        assertEquals(L1TxUiDirection.OUTGOING, served.direction)
+        assertEquals(-5_000_226L, served.netAmountDuffs)
+        assertEquals(Triple(1, -5_000_226L, null), storedShape(send))
+        assertTrue(queryLog.none { it.startsWith("UPDATE transactions SET direction") })
+
+        // Once the change row lands and the payload parses, the stored net
+        // matches the mirror and the fee is recovered.
+        insertTxo(send, 1, 94_999_774, "chg_k")
+        val facts: (ByteArray) -> TxPayloadFacts? = { payload ->
+            if (payload.firstOrNull()?.toInt() == 36) {
+                TxPayloadFacts(
+                    outputsTotalDuffs = 99_999_774,
+                    outputCount = 2,
+                    inputCount = 1,
+                    outputAddresses = listOf("yTheirExternalAddress", "chg_k")
+                )
+            } else {
+                null
+            }
+        }
+        val byHex2 = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = facts).walkAll { page -> page.forEach { byHex2[it.txidHex] = it } }
+        val healed = requireNotNull(byHex2[displayHexOf(send)])
+        assertEquals(-5_000_226L, healed.netAmountDuffs)
+        assertEquals(226L, healed.feeDuffs)
+        assertEquals(Triple(1, -5_000_226L, 226L), storedShape(send))
+    }
+
+    @Test
+    fun reattribution_outgoingWithPayloadFacts_stillHealsAnAccountSlice() = runBlocking {
+        // The #4387 heal is unchanged when the guard can run: a two-input
+        // send stored with one account's slice is recomputed to the
+        // whole-wallet net once the payload proves the mirror is complete.
+        insertAccount(bip44Account, 0)
+        insertCoreAddress("bip44_m0", bip44Account)
+        insertCoreAddress("bip44_m1", bip44Account)
+
+        val receiveA = txid(69)
+        insertTx(receiveA, direction = 0, netAmount = 30_000_000, payload = ByteArray(0), firstSeen = 1_700_000_001)
+        insertTxo(receiveA, 0, 30_000_000, "bip44_m0")
+        val receiveB = txid(70)
+        insertTx(receiveB, direction = 0, netAmount = 20_000_000, payload = ByteArray(0), firstSeen = 1_700_000_002)
+        insertTxo(receiveB, 0, 20_000_000, "bip44_m1")
+
+        val send = txid(71)
+        insertTx(send, direction = 1, netAmount = -20_000_000, payload = byteArrayOf(37), firstSeen = 1_700_000_003)
+        exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid IN (?, ?)", send, receiveA, receiveB)
+
+        val facts: (ByteArray) -> TxPayloadFacts? = { payload ->
+            if (payload.firstOrNull()?.toInt() == 37) {
+                TxPayloadFacts(
+                    outputsTotalDuffs = 49_999_774,
+                    outputCount = 1,
+                    inputCount = 2,
+                    outputAddresses = listOf("yTheirExternalAddress")
+                )
+            } else {
+                null
+            }
+        }
+        val byHex = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = facts).walkAll { page -> page.forEach { byHex[it.txidHex] = it } }
+        val healed = requireNotNull(byHex[displayHexOf(send)])
+        assertEquals(L1TxUiDirection.OUTGOING, healed.direction)
+        assertEquals(-50_000_000L, healed.netAmountDuffs)
+        assertEquals(-50_000_000L, storedShape(send).second)
     }
 
     @Test
