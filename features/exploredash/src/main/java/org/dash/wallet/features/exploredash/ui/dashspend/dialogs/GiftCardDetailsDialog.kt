@@ -364,7 +364,7 @@ internal fun GiftCardDetailsView(
 
                 val poweredByRes = when (uiState.serviceName) {
                     ServiceName.CTXSpend -> R.drawable.ic_ctx_logo_blue
-                    ServiceName.CardsRelay -> R.drawable.ic_dashspend_logo
+                    ServiceName.CardsRelay -> R.drawable.ic_cardsrelay_logo
                     else -> R.drawable.ic_piggycards_logo
                 }
                 Image(

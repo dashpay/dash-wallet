@@ -35,7 +35,7 @@ sealed class GiftCardProviderType(
     /** Testnet only for now: its merchants are published only in the explore v5 dataset. */
     data object CardsRelay : GiftCardProviderType(
         "CardsRelay",
-        R.drawable.ic_dashspend_logo,
+        R.drawable.ic_cardsrelay_logo,
         R.string.log_in_to_cardsrelay_account_desc,
         CardsRelayConstants.TERMS_URL,
         ServiceName.CardsRelay
