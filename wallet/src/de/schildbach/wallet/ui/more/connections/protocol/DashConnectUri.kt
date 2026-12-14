@@ -210,7 +210,23 @@ object DashConnectUri {
      */
     fun isDashPayVerbUri(uri: String): Boolean = dashPayVerb(uri)?.let { it.isNotEmpty() && it != INVITE_VERB } == true
 
-    fun isConnectUri(uri: String): Boolean = isKeyUri(uri) || isStUri(uri) || isDashPayVerbUri(uri)
+    /**
+     * True for a `dash-key:` or `dash-st:` code, by its scheme alone and ignoring ASCII case, as iOS
+     * does (`isLegacyUri`, ADR-0080). The wallet answers neither: the Connections screen refuses both
+     * before reading anything else.
+     */
+    fun isLegacyUri(uri: String): Boolean = LEGACY_SCHEMES.any { scheme ->
+        // ASCII-only fold: lowercase() would also map look-alikes such as U+212A (Kelvin) to 'k'
+        uri.length >= scheme.length && scheme.indices.all { i ->
+            val c = uri[i]
+            (if (c in 'A'..'Z') c + ('a' - 'A') else c) == scheme[i]
+        }
+    }
+
+    private val LEGACY_SCHEMES = listOf(KEY_SCHEME, ST_SCHEME)
+
+    /** Any code the Connections screen handles: `dashpay://<verb>` (not invite), or a legacy code it refuses. */
+    fun isConnectUri(uri: String): Boolean = isLegacyUri(uri) || isDashPayVerbUri(uri)
 
     /** The lowercased verb (host) of a `dashpay://` URI, or null when [uri] is not one. */
     private fun dashPayVerb(uri: String): String? {

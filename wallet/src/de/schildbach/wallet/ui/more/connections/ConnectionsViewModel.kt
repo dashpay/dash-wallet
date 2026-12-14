@@ -23,6 +23,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.hasInitializedIdentityScope
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.more.connections.protocol.DashKeyRequest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -123,6 +124,9 @@ class ConnectionsViewModel @Inject constructor(
         object ConnectionRequested : ScanOutcome()
 
         data class Error(val message: String?) : ScanOutcome()
+
+        /** A `dash-key:` or `dash-st:` code: refused by its scheme alone, for a scan and a link alike. */
+        object LegacyCodeRefused : ScanOutcome()
     }
 
     private val _uiState = MutableStateFlow(ConnectionsUIState())
@@ -294,6 +298,11 @@ class ConnectionsViewModel @Inject constructor(
     fun onUrlOpened(uri: String) = prepareRequest(uri, openedFromUrl = true)
 
     private fun prepareRequest(qrContent: String, openedFromUrl: Boolean) {
+        // Before any parse, username or busy check: these codes are never answered (iOS ADR-0080).
+        if (DashConnectUri.isLegacyUri(qrContent.trim())) {
+            _scanOutcome.value = ScanOutcome.LegacyCodeRefused
+            return
+        }
         if (operationInProgress || pendingLoginRequest != null || _uiState.value.pendingPurchase != null) return
         operationInProgress = true
         _uiState.update { it.copy(isLoading = true, error = null) }

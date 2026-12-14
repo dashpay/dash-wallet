@@ -350,7 +350,7 @@ class WalletFragment : Fragment(R.layout.home_content) {
             input,
             advancedMode,
             AddressNetwork.fromId(de.schildbach.wallet.Constants.NETWORK_PARAMETERS.id),
-            de.schildbach.wallet.Constants.SUPPORTS_CONNECT,
+            de.schildbach.wallet.ui.more.connections.ConnectAvailability.isEnabled,
             DashConnectUri::isConnectUri
         )
         when (route) {
