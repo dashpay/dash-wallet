@@ -138,7 +138,7 @@ interface IdentityRepository {
     /**
      * The current identity's credit balance, read through the Kotlin SDK; null when there is no
      * identity, when the read fails for any reason (the SDK runtime cannot start or its native
-     * library cannot load, the network, the 6 s read budget, no balance reported), never a
+     * library cannot load, the network, the 45 s read budget, no balance reported), never a
      * fabricated value. Cancellation propagates.
      */
     suspend fun getIdentityBalance(): CreditBalanceInfo?
