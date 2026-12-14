@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.ui.main
 
+import android.widget.Toast
 import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -55,6 +56,7 @@ import de.schildbach.wallet.ui.dashpay.*
 import de.schildbach.wallet.ui.invite.InviteHandler
 import de.schildbach.wallet.ui.invite.InviteSendContactRequestDialog
 import de.schildbach.wallet.ui.more.connections.ConnectionsFragment
+import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.main.MainActivityExt.checkLowStorageAlert
 import de.schildbach.wallet.ui.cutover.CutoverSyncNoticeDialogFragment
@@ -587,6 +589,20 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     }
 
     /**
+     * Cutover gate (temporary): before the cutover a DashConnect link or scan opens the wallet and
+     * says it is not supported yet. One that cold-starts the app waits briefly for the state.
+     */
+    private fun openConnectionsWhenEnabled(intent: Intent, uri: String, openedFromUrl: Boolean) {
+        lifecycleScope.launch {
+            if (ConnectAvailability.awaitEnabled()) {
+                navigateToConnections(intent, uri, openedFromUrl)
+            } else {
+                Toast.makeText(this@MainActivity, R.string.dash_connect_link_not_supported_yet, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    /**
      * Navigates to the Connections screen with a scanned/opened DashConnect URI, which [intent]
      * carried. On a cold start the nav host is not ready while handleIntent runs from onCreate,
      * so retry once the view hierarchy is laid out, unless a newer intent replaced [intent] by
@@ -676,21 +692,20 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             return
         }
         if (Intent.ACTION_VIEW == intent.action &&
-            (intent.data?.scheme in setOf("dash-key", "dash-st") ||
-                intent.data?.toString()?.let { DashConnectUri.isDashPayVerbUri(it) } == true)
+            intent.data?.toString()?.let { DashConnectUri.isConnectUri(it) } == true
         ) {
-            // DashConnect login or operation URI (dash-key:, dash-st: or dashpay://connect) opened
-            // from a scanner or browser, handled by the Connections screen. dashpay://invite is
-            // routed to InviteHandlerActivity by the manifest and never gets here.
+            // DashConnect URI (dashpay://connect, or a dash-key:/dash-st: code the Connections screen
+            // refuses) opened from a scanner or browser. dashpay://invite is routed to
+            // InviteHandlerActivity by the manifest and never gets here.
             val uri = intent.data.toString()
             intent.data = null // consume, so recreation doesn't navigate again
-            navigateToConnections(intent, uri, openedFromUrl = true)
+            openConnectionsWhenEnabled(intent, uri, openedFromUrl = true)
             return
         }
         if (intent.hasExtra(EXTRA_SCANNED_DASH_CONNECT)) {
             val uri = scannedDashConnect(intent)
             intent.removeExtra(EXTRA_SCANNED_DASH_CONNECT) // consume, as the VIEW path above
-            if (uri != null) navigateToConnections(intent, uri, openedFromUrl = false)
+            if (uri != null) openConnectionsWhenEnabled(intent, uri, openedFromUrl = false)
             return
         }
         if (intent.hasExtra(EXTRA_INVITE)) {

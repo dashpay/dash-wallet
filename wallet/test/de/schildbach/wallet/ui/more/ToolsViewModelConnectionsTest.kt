@@ -45,6 +45,7 @@ class ToolsViewModelConnectionsTest {
         // Platform support depends on the device ABI, which a plain JVM test does not report.
         Constants.SUPPORTS_PLATFORM = true
         ConnectAvailability.resetForTest()
+        ConnectAvailability.setCutoverForTest(true)
     }
 
     @After
@@ -108,7 +109,7 @@ class ToolsViewModelConnectionsTest {
         assumeTrue(ConnectAvailability.isSupported)
         coEvery { platformRepo.readProtocolVersion() } returns ConnectAvailability.MIN_PROTOCOL_VERSION
         // A later visit: the version is already known, so Connections shows while the username loads.
-        runBlocking { ConnectAvailability.isAvailable(platformRepo) }
+        runBlocking { ConnectAvailability.isAvailable(platformRepo::readProtocolVersion) }
         val usernameRead = CompletableDeferred<String?>()
         val identityConfig = mockk<BlockchainIdentityConfig>(relaxed = true)
         coEvery { identityConfig.get(BlockchainIdentityConfig.IDENTITY_ID) } coAnswers { usernameRead.await() }
@@ -116,5 +117,16 @@ class ToolsViewModelConnectionsTest {
         assertTrue(viewModel.uiState.value.connectionsAvailable)
         usernameRead.complete(null)
         assertTrue(viewModel.uiState.value.connectionsAvailable)
+    }
+
+    @Test
+    fun beforeTheCutover_keepsConnectionsHiddenOnAProtocol14Network() {
+        assumeTrue(ConnectAvailability.isSupported)
+        ConnectAvailability.setCutoverForTest(false)
+        every { identityRepository.blockchainIdentity } returns null
+        coEvery { platformRepo.readProtocolVersion() } returns ConnectAvailability.MIN_PROTOCOL_VERSION
+        val viewModel = viewModel()
+        viewModel.refreshConnectionsAvailability()
+        assertFalse(viewModel.uiState.value.connectionsAvailable)
     }
 }

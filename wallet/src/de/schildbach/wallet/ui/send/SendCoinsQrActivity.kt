@@ -29,6 +29,7 @@ import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.ShortcutComponentActivity
 import de.schildbach.wallet.ui.main.MainActivity
+import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.payments.SweepWalletActivity
 import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
@@ -120,13 +121,16 @@ class SendCoinsQrActivity : ShortcutComponentActivity() {
             // mode (observeAdvancedMode emits false on a failed read), and so is one that has
             // not landed within awaitAdvancedMode's timeout.
             val advancedMode = awaitAdvancedMode(walletUIConfig.observeAdvancedMode(), fallback = { false })
-            if (!isFinishing && !isDestroyed) route(input, advancedMode)
+            // Cutover gate (temporary): a quick scan can cold-start the app before the cutover
+            // state is read, so a DashConnect code waits briefly for it; other codes do not wait.
+            val connectEnabled = DashConnectUri.isConnectUri(input) && ConnectAvailability.awaitEnabled()
+            if (!isFinishing && !isDestroyed) route(input, advancedMode, connectEnabled)
         }
     }
 
-    private fun route(input: String, advancedMode: Boolean) {
+    private fun route(input: String, advancedMode: Boolean, connectEnabled: Boolean) {
         val network = AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id)
-        val route = scanRoute(input, advancedMode, network, Constants.SUPPORTS_CONNECT, DashConnectUri::isConnectUri)
+        val route = scanRoute(input, advancedMode, network, connectEnabled, DashConnectUri::isConnectUri)
         when (route) {
             is ScanRoute.ExternalSend -> {
                 startActivity(

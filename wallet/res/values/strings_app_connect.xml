@@ -94,4 +94,13 @@
     <string name="dash_connect_shared_profile_revoke">Revoke</string>
     <string name="dash_connect_was_able_to_do">See what %1$s was able to do</string>
     <string name="dash_connect_was_not_access">See what %1$s did NOT have access to</string>
+    <!-- TODO(figma): copy not designed yet. Shown when a DashConnect link is opened before the
+         wallet has moved to the Dash Platform SDK (the cutover). English only until Figma has it. -->
+    <string name="dash_connect_link_not_supported_yet">This wallet does not support DashConnect links yet.</string>
+    <!-- TODO(figma): copy not designed yet. The refusal for a dash-key: or dash-st: code, scanned or
+         opened, after the cutover (iOS ADR-0080). English only until Figma has it. -->
+    <string name="dash_connect_legacy_code_refused">This app uses an older kind of DashConnect code that this wallet no longer accepts. Ask the app for a DashPay connect link or QR code.</string>
+    <!-- TODO(figma): copy not designed yet. The approve sheet's warning for a key bound to a contract
+         group that has admins besides its owner. English only until Figma has it. -->
+    <string name="dash_connect_group_administered_warning">Other people can add contracts to this app\'s contract group without asking you. The key you approve will also act in contracts they add.</string>
 </resources>

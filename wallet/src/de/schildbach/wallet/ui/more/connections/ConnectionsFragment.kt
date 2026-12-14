@@ -142,6 +142,10 @@ class ConnectionsFragment : Fragment() {
                             ).show()
                             viewModel.resetScanOutcome()
                         }
+                        is ConnectionsViewModel.ScanOutcome.LegacyCodeRefused -> {
+                            Toast.makeText(requireContext(), R.string.dash_connect_legacy_code_refused, Toast.LENGTH_LONG).show()
+                            viewModel.resetScanOutcome()
+                        }
                         is ConnectionsViewModel.ScanOutcome.IdentityMismatch,
                         is ConnectionsViewModel.ScanOutcome.Idle -> Unit
                     }
