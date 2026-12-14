@@ -338,8 +338,7 @@ private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendAction
             } else {
                 null
             },
-            // Max is offered only when the service knows the max sendable.
-            onMaxClick = if (uiState.maxSendable != null) actions.onMaxClick else null,
+            onMaxClick = if (uiState.offersMax) actions.onMaxClick else null,
             belowAmount = {
                 Spacer(modifier = Modifier.height(20.dp))
                 FromToCards(uiState, actions)

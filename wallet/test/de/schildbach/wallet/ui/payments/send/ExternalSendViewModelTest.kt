@@ -252,7 +252,8 @@ class ExternalSendViewModelTest {
         savedState: SavedStateHandle = SavedStateHandle(),
         rate: ExchangeRate? = null,
         isConnectLink: (String) -> Boolean = { false },
-        contactPayees: ContactPayeeResolver = ContactPayeeResolver { PayeeLookup.NotContact(null) }
+        contactPayees: ContactPayeeResolver = ContactPayeeResolver { PayeeLookup.NotContact(null) },
+        rates: Flow<ExchangeRate?> = flowOf(rate)
     ): ExternalSendViewModel {
         val walletUIConfig = mockk<WalletUIConfig> {
             every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns flowOf("USD")
@@ -260,7 +261,7 @@ class ExternalSendViewModelTest {
             every { observePreservingErrors(WalletUIConfig.AUTO_HIDE_BALANCE) } returns autoHideSource
         }
         val rates = mockk<ExchangeRatesProvider> {
-            every { observeExchangeRate(any()) } returns flowOf(rate)
+            every { observeExchangeRate(any()) } returns rates
         }
         return ExternalSendViewModel(
             service, executor, walletUIConfig, rates, savedState, network,
@@ -991,8 +992,8 @@ class ExternalSendViewModelTest {
 
     // ── Quick send (lock screen, kept unlocked) ─────────────────────────────
 
-    private fun quickSendViewModel() =
-        buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_QUICK_SEND to true)))
+    private fun quickSendViewModel(rates: Flow<ExchangeRate?> = flowOf(null)) =
+        buildViewModel(SavedStateHandle(mapOf(ExternalSendViewModel.ARG_QUICK_SEND to true)), rates = rates)
 
     @Test
     fun quickSend_followsBasicMode_whateverTheSetting() {
@@ -1062,14 +1063,68 @@ class ExternalSendViewModelTest {
         viewModel.goToAmount(coreAddress)
         viewModel.type("5")
         viewModel.onAmountContinue()
-        assertNotNull(viewModel.confirmedRequest())
+        val request = requireNotNull(viewModel.confirmedRequest())
 
         // The fragment's authentication reveals the balances; 5 DASH is more than they hold.
         viewModel.onBalanceRevealed()
-        assertFalse(viewModel.coversConfirmedAmount())
+        assertFalse(viewModel.coversConfirmedAmount(request))
         assertNull(viewModel.uiState.value.confirm)
         assertEquals(AmountEntryProblem.InsufficientFunds, viewModel.uiState.value.shownAmountProblem)
         assertFalse(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun quickSend_offersMax_whateverTheFunds_untilTheUserAuthenticates() {
+        // Core holds too little for a Max: none is read.
+        service.balances.getValue(SendBalance.CORE).value = Dash(1_000)
+        val viewModel = quickSendViewModel()
+        viewModel.goToAmount(coreAddress)
+        assertNull(viewModel.uiState.value.maxSendable)
+        assertTrue(viewModel.uiState.value.offersMax)
+
+        // Authenticated: Max did nothing, and is no longer offered.
+        viewModel.onBalanceRevealed(keepSource = true)
+        viewModel.onMaxClick()
+        assertFalse(viewModel.uiState.value.isMax)
+        assertFalse(viewModel.uiState.value.offersMax)
+    }
+
+    @Test
+    fun quickSend_maxKeepsTheSourceItWasTappedOn() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.balances.getValue(SendBalance.SHIELDED).value = Dash(10_000_000)
+        service.max[SendBalance.SHIELDED] = Dash(9_000_000)
+        val viewModel = quickSendViewModel()
+        viewModel.goToAmount(shieldedAddress)
+        viewModel.type("1")
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+
+        // Max on Shielded: revealing the balances for it does not pick Core, which pays 1 DASH.
+        viewModel.onBalanceRevealed(keepSource = true)
+        viewModel.onMaxClick()
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+        assertTrue(viewModel.uiState.value.isMax)
+        assertEquals(Dash(9_000_000), viewModel.uiState.value.amount)
+    }
+
+    @Test
+    fun quickSend_checksTheConfirmedAmount_notOneTheRateMovedDuringThePin() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = twoDash
+        val rates = MutableStateFlow<ExchangeRate?>(usd100)
+        val viewModel = quickSendViewModel(rates)
+        viewModel.goToAmount(coreAddress)
+        viewModel.onCurrencySelected(dashMode = false)
+        viewModel.type("150")
+        viewModel.onAmountContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        assertEquals(Dash(150_000_000), request.amount)
+
+        // The rate halves during the PIN: the page's $150 is now 3 DASH; the confirmed 1.5 still fits.
+        rates.value = ExchangeRate("USD", "50")
+        viewModel.onBalanceRevealed()
+        assertTrue(viewModel.coversConfirmedAmount(request))
+        assertEquals(request, viewModel.uiState.value.confirm?.request)
     }
 
     @Test
@@ -1083,7 +1138,7 @@ class ExternalSendViewModelTest {
         val request = requireNotNull(viewModel.confirmedRequest())
 
         viewModel.onBalanceRevealed()
-        assertTrue(viewModel.coversConfirmedAmount())
+        assertTrue(viewModel.coversConfirmedAmount(request))
         assertEquals(request, viewModel.uiState.value.confirm?.request)
     }
 
