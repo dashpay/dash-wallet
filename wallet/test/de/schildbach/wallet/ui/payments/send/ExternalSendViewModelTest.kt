@@ -826,10 +826,42 @@ class ExternalSendViewModelTest {
         viewModel.goToAmount(shieldedAddress)
         viewModel.type("1")
         // 0.1 Shielded cannot pay 1 DASH: Core, which can, stays.
+        service.max[SendBalance.SHIELDED] = Dash(9_000_000)
         service.balances.getValue(SendBalance.SHIELDED).value = Dash(10_000_000)
         assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
-        // Enough to cover it: the own kind.
+        // Enough to cover it after its fee: the own kind.
+        service.max[SendBalance.SHIELDED] = Dash(199_000_000)
         service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+    }
+
+    @Test
+    fun initialSource_aLateOwnKindBalance_thatOnlyEqualsTheAmount_doesNotReplaceASourceThatPays() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(shieldedAddress)
+        viewModel.type("1")
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+        // 1 DASH Shielded holds the amount but cannot also pay the fee: Core, which pays, stays.
+        service.max[SendBalance.SHIELDED] = Dash(99_000_000)
+        service.balances.getValue(SendBalance.SHIELDED).value = oneDash
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun initialSource_anOwnKindWhoseFeeIsNotReadYet_doesNotReplaceASourceThatPays() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val gate = CompletableDeferred<Unit>()
+        service.maxGates[SendBalance.SHIELDED] = gate
+        service.max[SendBalance.SHIELDED] = Dash(199_000_000)
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(shieldedAddress)
+        viewModel.type("1")
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        // Its gross balance alone does not move a payment Core already pays.
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        gate.complete(Unit)
         assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
     }
 
@@ -1857,6 +1889,89 @@ class ExternalSendViewModelTest {
         assertEquals(PayeeLookup.NotContact(null), viewModel.uiState.value.payee)
         assertEquals(ExternalSendStep.ADDRESS, viewModel.uiState.value.step)
         assertTrue(viewModel.uiState.value.payeeBlocks)
+    }
+
+    @Test
+    fun aRefusedContactAddress_isLookedUpAgain_onTheAmountPage_withARetry_andTheAmountKept() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val next = ContactPaymentAddress(
+            ContactPaymentTarget("ourId", "contactId", 1),
+            Address.fromKey(TestNet3Params.get(), ECKey()),
+            ContactAddressSource.SDK
+        )
+        val answers = ArrayDeque<PayeeLookup>(
+            listOf(PayeeLookup.Contact(contactUserData, contactAddress), PayeeLookup.Unavailable, PayeeLookup.Contact(contactUserData, next))
+        )
+        val viewModel = buildViewModel(
+            SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId")),
+            contactPayees = contactResolver { answers.removeFirst() }
+        )
+        viewModel.type("1")
+        viewModel.onAmountContinue()
+        service.sendResult = ExternalSendResult.NotSent(NotSentReason.CONTACT_ADDRESS_USED)
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+        viewModel.onResultAcknowledged()
+        // The next address could not be read: still on the amount page, which says so and
+        // offers a retry (the screen's status covers a chosen contact there too).
+        with(viewModel.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals("contactId", contactUserId)
+            assertEquals(PayeeLookup.Unavailable, payee)
+            assertTrue(payeeBlocks)
+            assertFalse(canContinueAmount)
+        }
+        viewModel.onRetryPayee()
+        with(viewModel.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendDestination.Core(next.address.toBase58()), destination)
+            assertEquals(oneDash, amount)
+            assertTrue(canContinueAmount)
+        }
+    }
+
+    @Test
+    fun aRestoredChosenContact_keepsAnExactMax() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = oneDash
+        val saved = SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId"))
+        val resolver = contactResolver { PayeeLookup.Contact(contactUserData, contactAddress) }
+        val first = buildViewModel(saved, contactPayees = resolver)
+        first.onMaxClick()
+        assertTrue(first.uiState.value.isMax)
+
+        // Process recreation: Max comes back exact, on the same (Core) source.
+        val restored = buildViewModel(saved, contactPayees = resolver)
+        with(restored.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendBalance.CORE, source)
+            assertTrue(isMax)
+            assertEquals(oneDash, amount)
+        }
+    }
+
+    @Test
+    fun theReceipt_offersTheProfileOfThePaymentItShows_notTheOpenForms() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val gate = CompletableDeferred<ExternalSendResult>()
+        service.sendGate = gate
+        // A link naming alice, sent; the user leaves while it runs.
+        val first = buildViewModel(contactPayees = { PayeeLookup.NotContact(contactUserData) })
+        first.goToAmount("dash:$coreAddress?user=alice")
+        first.type("1")
+        first.onAmountContinue()
+        assertTrue(first.submit(requireNotNull(first.confirmedRequest())))
+
+        // Another user's Pay screen opens meanwhile.
+        val bob = UsernameSearchResult("bob", DashPayProfile("bobId", "bob"), null, null)
+        val second = buildViewModel(
+            SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "bobId")),
+            contactPayees = contactResolver { PayeeLookup.Contact(bob, contactAddress) }
+        )
+        assertEquals(bob, second.uiState.value.payeeUserData)
+        gate.complete(ExternalSendResult.Sent(lockTxId))
+        assertEquals(lockTxId, second.openTransactionResult.value)
+        // The receipt is alice's payment: her profile, never bob's.
+        assertEquals(contactUserData, second.uiState.value.resultPayee)
     }
 
     @Test

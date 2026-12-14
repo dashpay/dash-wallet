@@ -221,7 +221,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         }
         config.touchLastUsed()
 
-        handleIntent(intent)
+        handleIntent(intent, restoring = savedInstanceState != null)
 
         // Prevent showing dialog twice or more when activity is recreated (e.g: rotating device, etc)
         if (savedInstanceState == null) {
@@ -539,7 +539,13 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         }
     }
 
-    private fun handleIntent(intent: Intent) {
+    /**
+     * [restoring]: this screen is recreated with its saved state (a configuration change, or
+     * a restart after the process was stopped). Its navigation stack is restored with it, so
+     * a destination the launching intent asked for was already opened and is not opened
+     * again: the system can hand back the intent as it was first delivered, extras included.
+     */
+    private fun handleIntent(intent: Intent, restoring: Boolean = false) {
         if (intent.hasExtra(EXTRA_RESET_BLOCKCHAIN)) {
             goBack(true)
             recreate()
@@ -567,11 +573,16 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             intent.removeExtra(EXTRA_INVITE)
             handleInvite(invite)
         }
-        if (intent.hasExtra(EXTRA_NAVIGATION_DESTINATION)) {
+        if (intent.hasExtra(EXTRA_NAVIGATION_DESTINATION) && !restoring) {
             try {
                 val destination = intent.extras!!.getInt(EXTRA_NAVIGATION_DESTINATION)
                 val navController = findNavController(R.id.nav_host_fragment)
                 navController.navigate(destination, intent.getBundleExtra(EXTRA_NAVIGATION_ARGS))
+                // One-shot, as the invite above: a destination such as a contact's payment
+                // (DashPayUserBottomSheet's Pay) must not open again when this screen is
+                // recreated, over the restored stack or after the user left it.
+                intent.removeExtra(EXTRA_NAVIGATION_DESTINATION)
+                intent.removeExtra(EXTRA_NAVIGATION_ARGS)
             } catch (e: IllegalStateException) {
                 // swallow for now, this happens when the MainActivity is first created?
             }

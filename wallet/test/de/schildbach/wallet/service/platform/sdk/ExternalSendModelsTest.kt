@@ -279,6 +279,29 @@ class ExternalSendModelsTest {
     }
 
     @Test
+    fun aDoubleSlashCoreLink_isADestination_withItsLabelAndUser() {
+        // PaymentURI reads `dash://<address>`: so does the classifier, label or not.
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), Dash(50_000_000L)),
+            detectSendDestination("dash://$coreMainP2pkh?amount=0.5&label=Coffee", main)
+        )
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), null),
+            detectSendDestination("dash://$coreMainP2pkh", main)
+        )
+        assertEquals("alice", coreUriUsername("dash://$coreMainP2pkh?label=x&user=alice", main))
+        assertFalse(isLegacyPaymentRequest("dash://$coreMainP2pkh?label=Coffee", main))
+        // Still the older screen's: a Bluetooth address; another network's address is reported.
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash://$coreMainP2pkh?bt=001122334455", main))
+        assertTrue(isLegacyPaymentRequest("dash://$coreMainP2pkh?bt=001122334455", main))
+        assertEquals(
+            detectSendDestination("dash:$coreTestP2pkh", main),
+            detectSendDestination("dash://$coreTestP2pkh", main)
+        )
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash://", main))
+    }
+
+    @Test
     fun legacyPaymentRequests_areRecognised_plainDestinationsAndGarbageAreNot() {
         for (request in listOf(
             "dash:$coreMainP2pkh?bt=001122334455",
