@@ -9,7 +9,8 @@ bindings are written and all are in int05 (`5.2.0-int05-20261214.014846-1`, on
 PR-2 is dashpay/platform#6902 (merged), PR-3 #6904 (merged), PR-6 #6906 (draft), PR-7 #6905 (open) and PR-8 #6910
 (draft). A testnet probe passed all of them, including phase 0 check 3 (the delegating signer) and the response-document
 round trip. Still open in phase 0: a key registered on the legacy path. New findings are in the results and in
-[Open questions](#open-questions).
+[Open questions](#open-questions). Phases 2–5 were then built as a test on a local branch and run against a real
+DashConnect client on testnet (see [Port test results](#port-test-results-2026-12-13)).
 
 Updated 2026-12-09 with the phase 0 results (see [Phase 0 results](#phase-0-results-2026-12-09)). PR-4 and PR-5 are
 not needed; PR-6 is confirmed. The SDK derives the same app keys as the wallet, and `KeystoreSigner` signs with the
@@ -474,10 +475,13 @@ publish a new `dash-sdk-android` build from the 5.2 line (int04 is cut from v5.2
 `gradle/verification-metadata.xml`.
 
 Status 2026-12-13: all five have PRs (#6902 and #6904 merged, #6905 open, #6906 and #6910 draft) and in
-5.2.0-int05; #1834 bumps the wallet to it. Left: PR-6 and PR-7 merging (and PR-8 if wanted), and an int build with
-them from v5.2-dev.
+5.2.0-int05; #1834 bumps the wallet to it. Left: PR-6 and PR-7 merging, and an int build with them from v5.2-dev.
+The port test did not use PR-8 (see [Port test results](#port-test-results-2026-12-13)).
 
 ### Phase 2: one SDK implementation and the cutover gate
+
+Status 2026-12-13: implemented as a test on the local branch `test/dashconnect-sdk-port` (not pushed, not
+merged), commit `01294d313`. See [Port test results](#port-test-results-2026-12-13).
 
 DashConnect does not run before the cutover ([Decisions](#decisions-2026-11-17)), so there is
 no two-implementation seam and no `LegacyConnectPlatform`. `AppConnectSession` calls the SDK
@@ -525,6 +529,9 @@ case-sensitive (`DashConnectUri.kt:200-202`).
 
 ### Phase 3: signer
 
+Status 2026-12-13: implemented as a test on the local branch `test/dashconnect-sdk-port` (not pushed, not
+merged), commit `f00adb290`. See [Port test results](#port-test-results-2026-12-13).
+
 Add `ConnectSigner : NativeSignerBridge` for what `KeystoreSigner` cannot sign: the
 DashConnect app keys (DIP-13 sub-features 6 and 7), including the new key's own signature
 during login. Identity keys are signed by `KeystoreSigner`. There is no fallback to the dashj
@@ -552,6 +559,9 @@ key is not on the identity, capped at that purpose's key count, then try the leg
 
 ### Phase 4: move reads, then writes
 
+Status 2026-12-13: implemented as a test on the local branch `test/dashconnect-sdk-port` (not pushed, not
+merged), commit `f00adb290`. See [Port test results](#port-test-results-2026-12-13).
+
 1. Reads: identity, contracts, protocol version, documents, DPNS name, key budget, contract key ID. (The `dash-st:` decoder: dropped 2026-12-08, ADR-0080.)
 2. PR-2 and PR-3 reads: contract-group owner and `adminIds` (#5421), Platform time (the `blockTimeMs` of the keys read, as iOS does). Contract bounds come from the SDK's persisted key rows, not the proved keys read.
 3. Contract-group consent (wallet work from the consent decision): `AppConnectGroupConsent`, the `VerifiedContractGroup` usage in `AppConnectSession` and `AppConnectPlan` (including `requireGroupScopes` and the approve sheet's `consentText`), and the stored group scopes move from listing members to the owner and admins plus a warning. A group with admins, or whose admins can't be read, is treated as administered, and the sheet warns that others can add contracts the key will act in, as iOS does. The sheet change needs a design or copy decision against the Figma first (iOS's wording is `DashConnectPermissionText.swift:88` and :123); see [Open questions](#open-questions).
@@ -574,6 +584,9 @@ wallet knows. It needs protocol version 15 (testnet, not mainnet at 14 yet). An 
 check; the plan stays the iOS design.
 
 ### Phase 5: remove the legacy path
+
+Status 2026-12-13: implemented as a test on the local branch `test/dashconnect-sdk-port` (not pushed, not
+merged), commit `f00adb290`. See [Port test results](#port-test-results-2026-12-13).
 
 This ships with phase 4, not later: DashConnect does not run before the cutover, so there is
 nothing to keep. The change that moves DashConnect onto the SDK also removes the
@@ -625,6 +638,45 @@ The cutover gate from phase 2 is deleted when the cutover itself is removed or s
 and the pre-cutover toast and its string go with it. The refusal and the `dash-key:`/`dash-st:`
 intent filter stay.
 
+### Port test results (2026-12-13)
+
+On 2026-12-13 phases 2–5 were implemented as a test on the local branch `test/dashconnect-sdk-port` (not pushed), in a
+worktree based on #1834 (SDK 5.2.0-int05) with #1716 merged in. Commits:
+
+| Commit | What |
+|---|---|
+| `01294d313` | Phase 2: cutover gate, `dash-key:`/`dash-st:` refusal |
+| `f00adb290` | Phases 3–5: SDK port, legacy removal |
+| `923d1eabf` | Revoke logging, shorter refusal toast |
+
+96 files changed in the port. Unit tests: 5,856, 0 failures, 1 skipped. No `org.dashj.platform` imports are left in
+the connections package. The copy for the three new strings (pre-cutover link toast, legacy-code refusal,
+group-administered warning) is temporary English marked `TODO(figma)`.
+
+Run on testnet (protocol version 15), on a Pixel_9 emulator, with the wallet past the cutover, identity
+int05-resume-4 (`68VHegj…`), and a real DashConnect client (Yappr, app/contract id `8mjmcXmf…`) sending a
+`dashpay://connect` request.
+
+| Step | Result | Verdict |
+|---|---|---|
+| Login (approve sheet, then identity update) | The approve sheet showed Yappr, the username and identity, the "never connected" warning, funding limit 0.51 DASH and expiry Mar 13, 2027. No group warning: Yappr's request did not need one. The identity update added keys 8 and 9 (ECDSA_HASH160) and 10 (ECDSA_SECP256K1) inside `PlatformWalletManager.withAdditionalSigningKeys` (#6905). Yappr signed in. | Pass |
+| Response document | Created and read back: "exact response confirmed" on attempt 1 (#6906 create path, read back by `appEphemeralPubKeyHash`). | Pass |
+| Revoke (Connections, Disconnect) | Yappr moved to the Disconnected tab with Reconnect. The wallet settles a grant only after it reads the identity back with the app keys disabled and the response deleted (`deleteByValues`, #6906). A first attempt left Yappr Active with no log. Whether the dialog's confirm was actually tapped could not be established, because the revoke path logged nothing. So `923d1eabf` added revoke logging: start, keys to disable, each identity update, each response delete, settlement, failure and cancellation (ids and counts only). That logging is unit-tested but not yet seen on device. | Pass |
+| `dash-key:` and `dash-st:` links | Both refused with the refusal toast before any parse, even while the Connections list was loading. The first toast text was cut at two lines (the Android 12+ toast limit); `923d1eabf` shortened it to "Old DashConnect code. Ask the app for a new connect link.", checked on device. An upper-case `DASH-ST:` link never reaches the wallet: Android matches intent-filter schemes case-sensitively, so the case-insensitive check matters only for scanned codes. | Pass |
+| App keys in the SDK's store | Keys 8–10 were stored watch-only (the persister breadcrumb mismatch, the same as dashpay/platform#5501 / #6912). It did not block login or revoke: the wallet does not sign with app session keys, and revoke signs with MASTER. | No impact here |
+
+Platform PRs after the port test:
+
+| PR | Exercised by | Verdict |
+|---|---|---|
+| #6902 PR-2 `Groups.contractGroupInfo` | Probe row A. The port calls it only for a group-bound request; the Yappr request was not shown to be one. | Proven by the probe; not exercised end to end. |
+| #6904 PR-3 `Identities.fetchPublicKeysWithBlockTime` | Probe row B and the port (identity keys and block time at login and revoke). | Works. |
+| #6905 PR-7 `withAdditionalSigningKeys` | Probe row D and the port login. | Works. |
+| #6906 PR-6 `DocumentTransactions.deleteByValues` | Probe row E and the port revoke. | Works. The KDoc point about the create-returned id stays (review comment on #6906). |
+| #6910 PR-8 `SystemQueries.currentEpoch` | Probe row C. The port reads `DashSdkService.currentProtocolVersion()` instead. | Works, but not needed. |
+
+No PR-side issue was found. The only defect seen is the Rust breadcrumb issue (#5501/#6912).
+
 ## Testing
 
 - Unit: the existing DashConnect suites against a fake `ConnectPlatform`; a `ConnectSigner`
@@ -641,6 +693,12 @@ intent filter stay.
   gets the unrecognised-QR error, and that an opened DashConnect link lands on the home screen and shows the not-supported toast.
   After the cutover, check that a scanned and an opened `dash-key:` and `dash-st:` code each
   show the refusal and change nothing.
+- Device, new path, 2026-12-13 (test branch, testnet PV15; see
+  [Port test results](#port-test-results-2026-12-13)). Passed after the cutover: login, the Connections list, revoke,
+  and the refusal of an opened `dash-key:` and `dash-st:` link. Still to do: reconnect; Reset Wallet and same-seed
+  restore; the pre-cutover checks (hidden row, unrecognised-QR error, not-supported toast); a scanned (QR)
+  `dash-key:`/`dash-st:` code; a group-bound request; and seeing the new revoke logging on device. Still open from
+  phase 0: a key registered on the legacy path.
 - Token purchase on a live network: dropped 2026-12-08 (ADR-0080).
 
 ## Open questions
@@ -654,7 +712,9 @@ answered the same day, decision 5):
   Figma. iOS's wording is `DashConnectPermissionText.swift:88` and :123; do not port it without
   that decision.
 - The `dash-key:`/`dash-st:` refusal (decision 5) needs its copy from Figma, as the pre-cutover toast does. iOS's
-  wording is `AppConnectLogin.swift:55-57`; do not port it without that copy.
+  wording is `AppConnectLogin.swift:55-57`; do not port it without that copy. The port test branch has temporary
+  English, marked `TODO(figma)`, for the refusal, the pre-cutover toast and the group-administered warning; all three
+  still need Figma copy.
 - Add PR-8, or accept the SDK's refresh behaviour? DashConnect's gate today (`AppConnectSession.requireProtocolVersion`
   :104, `ConnectAvailability`) reads the legacy client's version after a proved query and keeps the highest in memory.
   On the SDK it can use `DashSdkService.currentProtocolVersion`, which probes before it refreshes, so a failed read is
@@ -663,7 +723,9 @@ answered the same day, decision 5):
   DashConnect's minimum. Protocol activation is one-way, so that is safe for DashConnect's gate, and PR-8 is not
   needed if the gate uses it. It differs from iOS, which refuses when the read fails; the write that follows fails
   on its own if Platform can't be reached. (int05 has #6910's `SystemQueries.currentEpoch`; on testnet it agreed with
-  `currentProtocolVersion()` and the refresh, 2026-12-13.)
+  `currentProtocolVersion()` and the refresh, 2026-12-13.) The port test took this route: its gate reads
+  `DashSdkService.currentProtocolVersion()`, so PR-8 is not needed for it
+  ([Port test results](#port-test-results-2026-12-13)).
 
 From the int05 probe (2026-12-13; see [Phase 0 results, int05](#phase-0-results-int05-2026-12-13)):
 
@@ -681,6 +743,6 @@ From the int05 probe (2026-12-13; see [Phase 0 results, int05](#phase-0-results-
   and records a pending repair. Tracked upstream as dashpay/platform#5501 and #6912. No signing or funds impact, and
   the wallet does not read `pendingIdentityKeys` today. Wallet side: after the keys were disabled, the wallet's heal
   reported them watch-only and `SdkWalletBinder` logged a stale "fall back to dashj" warning; the heal settled and
-  writes were not blocked.
+  writes were not blocked. The port test saw the same for keys 8–10, without blocking login or revoke.
 - #6906's refusals are still untyped (`DashSdkError`, "may have been sent"), so DashConnect reads state before any
   retry, as the iOS outcome handling in [Phase 4](#phase-4-move-reads-then-writes) already does.
