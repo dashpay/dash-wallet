@@ -93,7 +93,7 @@ class ConnectIdentityAvailabilityTest {
         legacy.audits.upsertConnection(StoredConnection("app", "Old", "", "approved", 1))
         assertEquals(ConnectIdentityStatus.AVAILABLE, legacy.status())
         val purchase = Fixture()
-        purchase.audits.savePurchase(JSONObject().put("id", "uncertain-purchase").put("scope", ownScope))
+        purchase.audits.saveLegacyPurchaseReceiptForTest(JSONObject().put("id", "uncertain-purchase").put("scope", ownScope))
         assertEquals(ConnectIdentityStatus.AVAILABLE, purchase.status())
     }
 
@@ -101,7 +101,7 @@ class ConnectIdentityAvailabilityTest {
         val fixture = Fixture()
         val wipedScope = ownScope
         fixture.audits.saveGrant(JSONObject().put("id", "$wipedScope:grant").put("scope", wipedScope))
-        fixture.audits.savePurchase(JSONObject().put("id", "$wipedScope:purchase").put("scope", wipedScope))
+        fixture.audits.saveLegacyPurchaseReceiptForTest(JSONObject().put("id", "$wipedScope:purchase").put("scope", wipedScope))
         // A new seed after the wipe: the records are kept for a restore, but are not this wallet's.
         watchingKey = ByteArray(33) { 2 }
         assertEquals(ConnectIdentityStatus.NO_IDENTITY, fixture.status())
@@ -129,7 +129,7 @@ class ConnectIdentityAvailabilityTest {
         grant.audits.saveGrant(JSONObject().put("id", "unscoped"))
         assertEquals(ConnectIdentityStatus.UNAVAILABLE, grant.status())
         val purchase = Fixture()
-        purchase.audits.savePurchase(JSONObject().put("id", "unscoped"))
+        purchase.audits.saveLegacyPurchaseReceiptForTest(JSONObject().put("id", "unscoped"))
         assertEquals(ConnectIdentityStatus.UNAVAILABLE, purchase.status())
     }
 

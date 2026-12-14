@@ -46,12 +46,10 @@ class DashPayConnectUriTest {
         assertTrue(dipUri.contains("r=$r&cb="))
     }
 
-    @Test fun `both carriers decode the same request`() {
-        val viaKey = DashConnectUri.parseKeyRequest(fixture["uri"].asString)
+    @Test fun `the dashpay carrier decodes the request and the dash-key carrier is refused`() {
         val viaDashPay = DashConnectUri.parseConnectRequest(dipUri)
-        assertEquals(viaKey, viaDashPay)
-        assertEquals(viaKey, DashConnectUri.parseRequest(fixture["uri"].asString))
-        assertEquals(viaKey, DashConnectUri.parseRequest(dipUri))
+        assertEquals(viaDashPay, DashConnectUri.parseRequest(dipUri))
+        assertThrows(DashConnectUriException::class.java) { DashConnectUri.parseRequest(fixture["uri"].asString) }
     }
 
     @Test fun `scheme and host are case insensitive`() {
@@ -181,7 +179,7 @@ class DashPayConnectUriTest {
         rejects("dashpay://connect.evil.test?$q", DashConnectUri.NEEDS_NEWER_WALLET_ERROR)
     }
 
-    @Test fun `callback keeps the dash-key rules`() {
+    @Test fun `callback rules`() {
         rejects(uri(query = "v=2&n=d&r=$r&cb=http%3A%2F%2Fyap.pr"))
         rejects(uri(query = "v=2&n=d&r=$r&cb=https%3A%2F%2Fuser%40yap.pr"))
         rejects(uri(query = "v=2&n=d&r=$r&cb=javascript%3Aalert(1)"))
@@ -194,9 +192,10 @@ class DashPayConnectUriTest {
         val token = "callback-secret-token"
         val badCallback = java.net.URLEncoder.encode("https://yap.pr/connect?t=$token bad", "UTF-8")
         val keyUri = fixture["uri"].asString.substringBefore("&cb=") + "&cb=$badCallback"
-        for (link in listOf(uri(query = "v=2&n=d&r=$r&cb=$badCallback"), keyUri)) {
+        for ((link, message) in listOf(uri(query = "v=2&n=d&r=$r&cb=$badCallback") to "Invalid connection request",
+                keyUri to "Not a DashConnect QR code")) {
             val error = assertThrows(DashConnectUriException::class.java) { DashConnectUri.parseRequest(link) }
-            assertEquals("Invalid connection request", error.message)
+            assertEquals(message, error.message)
             assertNull(error.cause)
             val logged = java.io.StringWriter().also { error.printStackTrace(java.io.PrintWriter(it)) }.toString()
             assertFalse(logged, logged.contains(token))
@@ -243,12 +242,10 @@ class DashPayConnectUriTest {
         assertThrows(DashConnectUriException::class.java) { DashConnectUri.parseRequest("https://example.org") }
     }
 
-    @Test fun `existing carriers still route and dash-key ignores r`() {
+    @Test fun `legacy codes still route to the Connections screen, in any case, to be refused there`() {
         assertTrue(DashConnectUri.isConnectUri(fixture["uri"].asString))
         assertTrue(DashConnectUri.isConnectUri("dash-st:2?n=d&v=1"))
-        assertFalse(DashConnectUri.isConnectUri("DASH-KEY:abc?n=d&v=2"))
-        // r is not a known dash-key parameter, so repeating it there is still ignored
-        assertNotNull(DashConnectUri.parseKeyRequest(fixture["uri"].asString + "&r=1&r=2"))
+        assertTrue(DashConnectUri.isConnectUri("DASH-KEY:abc?n=d&v=2"))
     }
 
     @Test fun `base64url decoder is strict and round trips`() {

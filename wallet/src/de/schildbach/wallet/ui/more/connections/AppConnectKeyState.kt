@@ -1,33 +1,29 @@
 /* Copyright 2026 Dash Core Group. SPDX-License-Identifier: GPL-3.0-or-later */
 package de.schildbach.wallet.ui.more.connections
 
-import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.dpp.identity.IdentityPublicKey
-import org.dashj.platform.dpp.identity.SingleContractBounds
-import org.dashj.platform.sdk.Purpose
-import org.dashj.platform.sdk.KeyType
-import org.dashj.platform.sdk.SecurityLevel
-import java.nio.ByteBuffer
+import org.dashfoundation.dashsdk.identity.KeyPurpose
+import org.dashfoundation.dashsdk.identity.KeyType
+import org.dashfoundation.dashsdk.identity.SecurityLevel
 
 internal object AppConnectKeyState {
     enum class Presence { MISSING, CONFLICTING, LIVE, EXPIRED, DISABLED }
     data class KeyState(val id: Int, val authentication: Boolean, val presence: Presence)
 
-    fun live(key: IdentityPublicKey, time: Long) =
-        key.disabledAt == null && (key.expiresAt == null || key.expiresAt!! > time)
+    fun live(key: ConnectKey, time: Long) =
+        key.disabledAt == null && (key.expiresAt?.let { it > time } ?: true)
 
     // Limits may change through IdentityKeyLimitsUpdate without changing key ownership.
-    fun sameKeyIdentity(a: IdentityPublicKey, b: IdentityPublicKey, compareId: Boolean = true) =
+    fun sameKeyIdentity(a: ConnectKey, b: ConnectKey, compareId: Boolean = true) =
         (!compareId || a.id == b.id) && a.type == b.type && a.purpose == b.purpose &&
-            a.securityLevel == b.securityLevel && a.data.contentEquals(b.data) && a.readOnly == b.readOnly &&
-            a.contractBounds?.toJSON() == b.contractBounds?.toJSON()
+            a.securityLevel == b.securityLevel && a.dataEquals(b.data) && a.readOnly == b.readOnly &&
+            a.bounds == b.bounds
 
-    fun sameKey(a: IdentityPublicKey, b: IdentityPublicKey, compareId: Boolean = true) =
+    fun sameKey(a: ConnectKey, b: ConnectKey, compareId: Boolean = true) =
         sameKeyIdentity(a, b, compareId) && a.totalBudget == b.totalBudget && a.expiresAt == b.expiresAt
 
-    fun inspect(expected: List<IdentityPublicKey>, actual: List<IdentityPublicKey>, time: Long) = expected.map { key ->
+    fun inspect(expected: List<ConnectKey>, actual: List<ConnectKey>, time: Long) = expected.map { key ->
         val current = actual.firstOrNull { it.id == key.id }
-        KeyState(key.id, key.purpose == Purpose.AUTHENTICATION, when {
+        KeyState(key.id, key.purpose == KeyPurpose.AUTHENTICATION, when {
             current == null -> Presence.MISSING
             !sameKeyIdentity(current, key) -> Presence.CONFLICTING
             current.disabledAt != null -> Presence.DISABLED
@@ -50,69 +46,21 @@ internal object AppConnectKeyState {
     fun fenceId(keys: List<KeyState>): Int? = if (unresolved(keys))
         keys.firstOrNull { it.authentication && it.presence == Presence.MISSING }?.id else null
 
-    fun currentEncryptionKey(indexedId: Int?, candidates: List<IdentityPublicKey>, data: ByteArray, time: Long) =
-        candidates.firstOrNull { it.id == indexedId && live(it, time) && it.data.contentEquals(data) &&
-            it.type == KeyType.ECDSA_SECP256K1 && it.securityLevel == SecurityLevel.MEDIUM &&
-            it.totalBudget == null && it.expiresAt == null }
+    /**
+     * The identity's current key for an app encryption binding, when it is one this wallet derives:
+     * [indexedId] is Platform's current key for the contract and purpose, [candidates] the identity's
+     * keys bound to that contract with that purpose, and [derived] every public key this wallet
+     * derives for the binding (all rotations found, and on testnet and devnet the pre-rotation path).
+     */
+    fun currentEncryptionKey(indexedId: Int?, candidates: List<ConnectKey>, derived: List<ByteArray>, time: Long) =
+        candidates.firstOrNull { key -> key.id == indexedId && live(key, time) && derived.any { key.dataEquals(it) } &&
+            key.type == KeyType.ECDSA_SECP256K1 && key.securityLevel == SecurityLevel.MEDIUM &&
+            key.totalBudget == null && key.expiresAt == null }
 
-    class DerivedEncryptionKey(val secret: ByteArray, val publicKey: ByteArray)
-
-    // Rotation 0', later rotations while on the identity, then (testnet/devnet) the pre-rotation path older wallets registered.
-    fun derivableEncryptionKeys(
-        purpose: Purpose,
-        identityKeys: List<IdentityPublicKey>,
-        includeLegacy: Boolean,
-        publicKey: (ByteArray) -> ByteArray,
-        rotation: (Long) -> ByteArray,
-        legacy: () -> ByteArray
-    ): List<DerivedEncryptionKey> {
-        val sameKind = identityKeys.filter { it.purpose == purpose }
-        val onIdentity = sameKind.mapTo(HashSet()) { ByteBuffer.wrap(it.data) }
-        val maxRotations = maxOf(1, sameKind.size)
-        val keys = mutableListOf<DerivedEncryptionKey>()
-        fun derive(secret: ByteArray) = try {
-            DerivedEncryptionKey(secret, publicKey(secret))
-        } catch (e: Throwable) {
-            secret.fill(0)
-            throw e
-        }
-        try {
-            keys.add(derive(rotation(0)))
-            while (keys.size < maxRotations && ByteBuffer.wrap(keys.last().publicKey) in onIdentity) {
-                val next = derive(rotation(keys.size.toLong()))
-                if (ByteBuffer.wrap(next.publicKey) !in onIdentity) {
-                    next.secret.fill(0)
-                    break
-                }
-                keys.add(next)
-            }
-            if (includeLegacy) keys.add(derive(legacy()))
-            return keys
-        } catch (e: Throwable) {
-            keys.forEach { it.secret.fill(0) }
-            throw e
-        }
-    }
-
-    fun currentDerivedEncryptionKey(
-        indexedId: Int?, candidates: List<IdentityPublicKey>, derived: List<DerivedEncryptionKey>, time: Long
-    ): IndexedValue<IdentityPublicKey>? = derived.withIndex().firstNotNullOfOrNull { (index, key) ->
-        currentEncryptionKey(indexedId, candidates, key.publicKey, time)?.let { IndexedValue(index, it) }
-    }
-
-    // The proved index can still name a key that was disabled after the grant was confirmed.
-    fun stillCurrentEncryptionKey(indexedId: Int?, key: IdentityPublicKey, identityKeys: List<IdentityPublicKey>, time: Long) =
-        indexedId == key.id && identityKeys.any { sameKeyIdentity(it, key) && live(it, time) }
-
-    // A retried approval keeps the encryption slots its saved response was prepared with.
-    fun recordsEncryptionBinding(recorded: List<IdentityPublicKey>?, contractId: Identifier, purpose: Purpose) =
-        recorded == null || recorded.any {
-            it.purpose == purpose && (it.contractBounds as? SingleContractBounds)?.identifier == contractId
-        }
-
-    fun unrecordedKeys(actual: List<IdentityPublicKey>, recorded: List<IdentityPublicKey>,
-                       belongsToApp: (IdentityPublicKey) -> Boolean): List<Int> = actual.filter { key ->
-        key.purpose == Purpose.AUTHENTICATION && key.contractBounds != null && key.disabledAt == null &&
-            recorded.none { sameKeyIdentity(key, it) } && belongsToApp(key)
-    }.map { it.id }
+    /** Enabled bound authentication keys no record holds that [belongsToApp] attributes to the app. */
+    suspend fun unrecordedKeys(actual: List<ConnectKey>, recorded: List<ConnectKey>,
+                               belongsToApp: suspend (ConnectKey) -> Boolean): List<Int> = actual.filter { key ->
+        key.purpose == KeyPurpose.AUTHENTICATION && key.bounds != null && key.disabledAt == null &&
+            recorded.none { sameKeyIdentity(key, it) }
+    }.filter { belongsToApp(it) }.map { it.id }
 }

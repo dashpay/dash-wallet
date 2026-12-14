@@ -4,7 +4,8 @@ package de.schildbach.wallet.ui.more.connections
 import de.schildbach.wallet.ui.more.connections.protocol.AuthBinding
 import de.schildbach.wallet.ui.more.connections.protocol.DashKeyRequest
 import java.math.BigInteger
-import org.dashj.platform.dpp.contract.VerifiedContractGroup
+import org.dashfoundation.dashsdk.identity.KeyPurpose
+import org.dashfoundation.dashsdk.identity.SecurityLevel
 
 internal fun formatDash(credits: BigInteger): String = credits.toBigDecimal()
     .movePointLeft(11).stripTrailingZeros().toPlainString()
@@ -47,8 +48,9 @@ data class AppConnectPlan(
     val fundingTotal: BigInteger? = null,
     /** The one expiry shared by all of the app's keys; null until set. */
     val expiry: Long? = null,
-    val groupScopes: Map<String, VerifiedContractGroup> = emptyMap(),
-    val previousGroupScopes: Map<String, VerifiedContractGroup>? = null,
+    /** The selected groups' owner and admins as read for this approval (iOS consent model, no members). */
+    val groupScopes: Map<String, ConnectGroup> = emptyMap(),
+    val previousGroupScopes: Map<String, ConnectGroup>? = null,
     val groupScopeChangeApproved: Boolean = false,
     /** When the app created the QR request, millis since epoch. */
     val requestedAt: Long = 0
@@ -58,7 +60,7 @@ internal class GroupScopeChangedException : IllegalStateException(
     "Contract group configuration changed. Review the refreshed scope and approve again."
 )
 
-internal fun AppConnectPlan.requireGroupScopes(current: Map<String, VerifiedContractGroup>) {
+internal fun AppConnectPlan.requireGroupScopes(current: Map<String, ConnectGroup>) {
     val selected = selectedAuth.map { grants[it] }.filter { it.kind == 2 }
         .map { org.bitcoinj.core.Base58.encode(it.id) }.toSet()
     if (selected.any { groupScopes[it] == null || groupScopes[it].authorizationScope() != current[it].authorizationScope() }) {
@@ -69,32 +71,21 @@ internal fun AppConnectPlan.requireGroupScopes(current: Map<String, VerifiedCont
 internal fun AppConnectPlan.groupScopesJson(): org.json.JSONObject = org.json.JSONObject().also { result ->
     val ids = selectedAuth.map { grants[it] }.filter { it.kind == 2 }.map { org.bitcoinj.core.Base58.encode(it.id) }.toSet()
     groupScopes.filterKeys { it in ids }.forEach { (id, group) ->
-        result.put(id, org.json.JSONObject().put("ownerId", group.ownerId.toString())
-            .put("adminIds", org.json.JSONArray(group.adminIds.map { it.toString() }.sorted()))
-            .put("contracts", org.json.JSONArray(group.contracts.map { it.toString() }.sorted()))
-            .put("documentTypes", org.json.JSONArray(group.documentTypes.map {
-                org.json.JSONObject().put("contractId", it.contractId.toString()).put("documentType", it.documentType)
-            }))
-            .put("tokens", org.json.JSONArray(group.tokens.map {
-                org.json.JSONObject().put("contractId", it.contractId.toString()).put("tokenPosition", it.tokenPosition)
-            })))
+        val scope = checkNotNull(group.authorizationScope())
+        result.put(id, org.json.JSONObject().put("ownerId", scope.ownerId)
+            .put("adminIds", org.json.JSONArray(scope.adminIds))
+            // Members are no longer read (iOS consent model). The empty lists keep the record readable by
+            // an older wallet, which then sees a changed scope and asks for consent again.
+            .put("contracts", org.json.JSONArray())
+            .put("documentTypes", org.json.JSONArray())
+            .put("tokens", org.json.JSONArray()))
     }
 }
 
-private fun VerifiedContractGroup.consentText(): String = buildString {
-    append("\nVerified group owner: $ownerId")
-    append("\nAdmins who can add members: ${adminIds.map { it.toString() }.sorted().joinToString().ifEmpty { "None; owner only" }}")
-    append("\nCurrent members:")
-    contracts.map { it.toString() }.sorted().forEach { append("\nContract: $it (all document types and tokens)") }
-    documentTypes.sortedWith(compareBy({ it.contractId.toString() }, { it.documentType })).forEach {
-        val safeType = it.documentType.replace(Regex("[\\p{Cc}\\p{Cf}]"), "")
-        append("\nDocument: ${it.contractId} / $safeType")
-    }
-    tokens.sortedWith(compareBy({ it.contractId.toString() }, { it.tokenPosition })).forEach {
-        append("\nToken: ${it.contractId} / position ${it.tokenPosition}")
-    }
-    if (contracts.isEmpty() && documentTypes.isEmpty() && tokens.isEmpty()) append("\nNone")
-    append("\nThis grant covers current AND future group members. The owner or any admin can add members without another wallet approval. Whole-contract membership also covers future document types and tokens in that contract.")
+private fun ConnectGroup.consentText(): String = buildString {
+    append("\nVerified group owner: ${org.bitcoinj.core.Base58.encode(ownerId)}")
+    append("\nAdmins who can add contracts: ${adminIds.map { org.bitcoinj.core.Base58.encode(it) }.sorted().joinToString().ifEmpty { "None; owner only" }}")
+    append("\nThis grant covers every contract in the group, including contracts added later.")
 }
 
 /** The identity funding limits (0.1, 0.5, 2 and 5 DASH, in credits) and expiration periods the sheet offers. */
@@ -197,25 +188,25 @@ data class KeyFunding(
     val remaining: BigInteger?
 )
 
-internal fun capabilityKind(key: org.dashj.platform.dpp.identity.IdentityPublicKey): AppCapabilityKind {
-    val bounds = key.contractBounds
-    val documentType = (bounds as? org.dashj.platform.dpp.identity.SingleContractDocumentType)?.documentType
+internal fun capabilityKind(key: ConnectKey): AppCapabilityKind {
+    val bounds = key.bounds
+    val documentType = (bounds as? ConnectBounds.DocumentType)?.documentType
     return when {
-        documentType == "profile" && bounds?.identifier?.toString() == DASHPAY_CONTRACT -> AppCapabilityKind.EDIT_DASHPAY_PROFILE
+        documentType == "profile" && bounds?.idString == DASHPAY_CONTRACT -> AppCapabilityKind.EDIT_DASHPAY_PROFILE
         documentType != null -> AppCapabilityKind.EDIT_DOCUMENTS
         else -> AppCapabilityKind.ACT_IN_APP
     }
 }
 
-internal fun recordedTerms(keys: List<org.dashj.platform.dpp.identity.IdentityPublicKey>): ConnectionTerms {
-    val authentication = keys.filter { it.purpose == org.dashj.platform.sdk.Purpose.AUTHENTICATION }
+internal fun recordedTerms(keys: List<ConnectKey>): ConnectionTerms {
+    val authentication = keys.filter { it.purpose == KeyPurpose.AUTHENTICATION }
     val capabilities = authentication.map { key ->
-        val documentType = (key.contractBounds as? org.dashj.platform.dpp.identity.SingleContractDocumentType)?.documentType
+        val documentType = (key.bounds as? ConnectBounds.DocumentType)?.documentType
         val kind = capabilityKind(key)
         AppCapability(kind, tokens = kind == AppCapabilityKind.ACT_IN_APP &&
-            key.securityLevel == org.dashj.platform.sdk.SecurityLevel.CRITICAL,
+            key.securityLevel == SecurityLevel.CRITICAL,
             documentType = documentType, budget = key.totalBudget, expiresAt = key.expiresAt)
-    }.distinct() + if (keys.any { it.purpose != org.dashj.platform.sdk.Purpose.AUTHENTICATION }) {
+    }.distinct() + if (keys.any { it.purpose != KeyPurpose.AUTHENTICATION }) {
         listOf(AppCapability(AppCapabilityKind.RECEIVE_ENCRYPTED))
     } else emptyList()
     val budgets = authentication.map { it.totalBudget }

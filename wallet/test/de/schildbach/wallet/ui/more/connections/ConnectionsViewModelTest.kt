@@ -46,13 +46,12 @@ class ConnectionsViewModelTest {
     private lateinit var model: ConnectionsViewModel
     private var originalSupportsPlatform = false
     private val vector = JsonParser.parseReader(javaClass.getResourceAsStream("/app-connect-vectors.json")!!.reader()).asJsonObject
-    private val decoded = DashConnectUri.parseKeyRequest(vector.getAsJsonObject("request")["uri"].asString)
-    private val request = decoded.copy(appConnect = decoded.appConnect!!.copy(callback = java.net.URI("https://example.org/return")))
-    private val groupId = org.dashj.platform.dpp.identifier.Identifier.from(request.appConnect!!.auth.first().id)
-    private val group = org.dashj.platform.dpp.contract.VerifiedContractGroup(groupId, groupId, emptySet(), null, null,
-        emptySet(), emptySet(), emptySet())
+    private val decoded: de.schildbach.wallet.ui.more.connections.protocol.DashKeyRequest = ConnectVectors.request()
+    private val request: de.schildbach.wallet.ui.more.connections.protocol.DashKeyRequest = decoded.copy(appConnect = decoded.appConnect!!.copy(callback = java.net.URI("https://example.org/return")))
+    private val groupId = request.appConnect!!.auth.first().id
+    private val group = ConnectGroup(groupId, groupId, emptyList())
     private val plan = AppConnectPlan("hash", "scope", "identity", request.appConnect!!.auth, "Consent",
-        groupScopes = mapOf(groupId.toString() to group))
+        groupScopes = mapOf(org.bitcoinj.core.Base58.encode(groupId) to group))
 
     @Before fun setup() {
         Dispatchers.setMain(dispatcher)
@@ -127,7 +126,7 @@ class ConnectionsViewModelTest {
         assertTrue(model.uiState.value.featureUnavailable)
     }
 
-    private fun assertUnsupportedRequestRejected(openedFromUrl: Boolean, purchase: Boolean) {
+    private fun assertUnsupportedRequestRejected(openedFromUrl: Boolean) {
         model.viewModelScope.cancel()
         Constants.SUPPORTS_PLATFORM = false
         every { identities.initializationResult } returns MutableStateFlow<Result<Unit>?>(null)
@@ -135,7 +134,7 @@ class ConnectionsViewModelTest {
         model = ConnectionsViewModel(repository, identities, applicationScope, availability())
         model.bindWalletUnlockCheck { true }
         model.onForegroundChanged(true)
-        val uri = if (purchase) "dash-st:2?n=d&v=1" else vector.getAsJsonObject("request")["uri"].asString
+        val uri = ConnectVectors.requestUri
         repeat(2) {
             model.resetScanOutcome()
             if (openedFromUrl) model.onUrlOpened(uri) else model.onQrScanned(uri)
@@ -143,27 +142,19 @@ class ConnectionsViewModelTest {
             assertTrue(model.uiState.value.featureUnavailable)
             assertFalse(model.uiState.value.isLoading)
             assertNull(model.uiState.value.pendingRequest)
-            assertNull(model.uiState.value.pendingPurchase)
             assertEquals("App Connect is unavailable on this device",
                 (model.scanOutcome.value as ConnectionsViewModel.ScanOutcome.Error).message)
         }
         verify(exactly = 0) { identities.initializationResult }
         coVerify(exactly = 0) { repository.parseQr(any()) }
         coVerify(exactly = 0) { repository.prepareLogin(any()) }
-        coVerify(exactly = 0) { repository.prepareTokenPurchase(any()) }
     }
 
     @Test fun `unsupported device rejects scanned login without waiting for initialization`() =
-        assertUnsupportedRequestRejected(openedFromUrl = false, purchase = false)
+        assertUnsupportedRequestRejected(openedFromUrl = false)
 
     @Test fun `unsupported device rejects login URL without waiting for initialization`() =
-        assertUnsupportedRequestRejected(openedFromUrl = true, purchase = false)
-
-    @Test fun `unsupported device rejects scanned purchase without waiting for initialization`() =
-        assertUnsupportedRequestRejected(openedFromUrl = false, purchase = true)
-
-    @Test fun `unsupported device rejects purchase URL without waiting for initialization`() =
-        assertUnsupportedRequestRejected(openedFromUrl = true, purchase = true)
+        assertUnsupportedRequestRejected(openedFromUrl = true)
 
     @Test fun `resume refresh replaces observer and reprojects unchanged stored records`() {
         model.viewModelScope.cancel()
@@ -202,23 +193,18 @@ class ConnectionsViewModelTest {
     }
 
     private fun assertLegacyLoginRejected(openedFromUrl: Boolean) {
-        coEvery { repository.parseQr(any()) } coAnswers {
-            DashConnectQr(DashConnectUri.parseKeyRequest(firstArg()))
-        }
         val bytes = request.requireAppConnect().bytes.copyOf().also { it[0] = 1 }
         val uri = "dash-key:${org.bitcoinj.core.Base58.encode(bytes)}?n=d&v=1"
         if (openedFromUrl) model.onUrlOpened(uri) else model.onQrScanned(uri)
         dispatcher.scheduler.advanceUntilIdle()
-        assertEquals(DashConnectUri.LEGACY_KEY_REQUEST_ERROR,
-            (model.scanOutcome.value as ConnectionsViewModel.ScanOutcome.Error).message)
+        assertEquals(ConnectionsViewModel.ScanOutcome.LegacyCodeRefused, model.scanOutcome.value)
         assertNull(model.uiState.value.pendingRequest)
-        assertNull(model.uiState.value.pendingPurchase)
         assertNull(model.callbackOffer.value)
         model.approvePendingRequest()
         dispatcher.scheduler.advanceUntilIdle()
+        coVerify(exactly = 0) { repository.parseQr(any()) }
         coVerify(exactly = 0) { repository.prepareLogin(any()) }
         coVerify(exactly = 0) { repository.approvePreparedLogin(any(), any()) }
-        coVerify(exactly = 0) { repository.prepareTokenPurchase(any()) }
     }
 
     @Test fun `legacy scanner login is rejected without preparing or approving a grant`() = assertLegacyLoginRejected(false)
@@ -252,7 +238,7 @@ class ConnectionsViewModelTest {
     @Test fun `uncertain publication still requires acknowledgement of actual group changes`() {
         scan()
         val changed = plan.copy(recovering = true, previousGroupScopes = plan.groupScopes,
-            groupScopes = mapOf(groupId.toString() to group.copy(adminIds = setOf(groupId))))
+            groupScopes = mapOf(org.bitcoinj.core.Base58.encode(groupId) to ConnectGroup(groupId, groupId, listOf(groupId))))
         coEvery { repository.prepareLogin(any()) } returns changed
         model.approvePendingRequest()
         dispatcher.scheduler.advanceUntilIdle()
@@ -283,7 +269,7 @@ class ConnectionsViewModelTest {
     @Test fun `changed group refreshes consent without automatically approving or opening callback`() {
         scan(openedFromUrl = true)
         val refreshed = plan.copy(permissionText = "Updated verified scope",
-            groupScopes = mapOf(groupId.toString() to group.copy(adminIds = setOf(groupId))))
+            groupScopes = mapOf(org.bitcoinj.core.Base58.encode(groupId) to ConnectGroup(groupId, groupId, listOf(groupId))))
         coEvery { repository.approvePreparedLogin(any(), any()) } throws GroupScopeChangedException()
         coEvery { repository.prepareLogin(any()) } returns refreshed
         model.approvePendingRequest()
@@ -341,8 +327,8 @@ class ConnectionsViewModelTest {
     }
 
     @Test fun `changed recovered scope needs a new acknowledgement and still permits revoke`() {
-        val changed = plan.copy(recovering = true, previousGroupScopes = mapOf(groupId.toString() to group),
-            groupScopes = mapOf(groupId.toString() to group.copy(adminIds = setOf(groupId))))
+        val changed = plan.copy(recovering = true, previousGroupScopes = mapOf(org.bitcoinj.core.Base58.encode(groupId) to group),
+            groupScopes = mapOf(org.bitcoinj.core.Base58.encode(groupId) to ConnectGroup(groupId, groupId, listOf(groupId))))
         coEvery { repository.prepareLogin(any()) } returns changed
         scan()
         assertTrue(model.uiState.value.pendingRequest!!.requiresGroupReapproval)
@@ -425,13 +411,12 @@ class ConnectionsViewModelTest {
         assertEquals(ConnectionRecordsStatus.UNAVAILABLE, model.uiState.value.recordsStatus)
         for (url in listOf(false, true)) {
             model.resetScanOutcome()
-            if (url) model.onUrlOpened("dash-key:2?n=d&v=2") else model.onQrScanned("dash-st:2?n=d&v=1")
+            if (url) model.onUrlOpened(ConnectVectors.requestUri) else model.onQrScanned(ConnectVectors.requestUri)
             dispatcher.scheduler.runCurrent()
             assertTrue(model.scanOutcome.value is ConnectionsViewModel.ScanOutcome.Error)
             assertFalse(model.uiState.value.isLoading)
         }
         coVerify(exactly = 0) { repository.parseQr(any()) }
-        coVerify(exactly = 0) { repository.prepareTokenPurchase(any()) }
         every { repository.observeConnections() } returns MutableStateFlow(emptyList())
         model.refreshConnections()
         assertEquals(ConnectionRecordsStatus.LOADING, model.uiState.value.recordsStatus)
@@ -524,7 +509,7 @@ class ConnectionsViewModelTest {
         assertFalse(model.canUseConnections)
         assertTrue(model.uiState.value.connections.isEmpty())
         for (url in listOf(false, true)) {
-            if (url) model.onUrlOpened("dash-key:test") else model.onQrScanned("dash-key:test")
+            if (url) model.onUrlOpened("dashpay://connect?v=2&n=t&r=AA") else model.onQrScanned("dashpay://connect?v=2&n=t&r=AA")
             dispatcher.scheduler.runCurrent()
             assertEquals(ConnectionsViewModel.ScanOutcome.Idle, model.scanOutcome.value)
             assertNull(model.uiState.value.error)
@@ -682,7 +667,7 @@ class ConnectionsViewModelTest {
         val partial = mockk<org.dashj.platform.dashpay.BlockchainIdentity>(relaxed = true)
         every { partial.uniqueIdentifier } throws UninitializedPropertyAccessException("uniqueId")
         val healthy = mockk<org.dashj.platform.dashpay.BlockchainIdentity>(relaxed = true)
-        every { healthy.uniqueIdentifier } returns groupId
+        every { healthy.uniqueIdentifier } returns org.dashj.platform.dpp.identifier.Identifier.from(groupId)
         val data = mockk<de.schildbach.wallet.database.entity.BlockchainIdentityData>(relaxed = true)
         val reread = CompletableDeferred<Unit>()
         var reads = 0
@@ -698,7 +683,7 @@ class ConnectionsViewModelTest {
         assertSame(partial, owner.blockchainIdentity)
         val connection = DAppConnection("saved", "App", "", ConnectionStatus.ACTIVE, 1)
         every { repository.observeConnections() } returns kotlinx.coroutines.flow.flow {
-            check(owner.blockchainIdentity!!.uniqueIdentifier == groupId)
+            check(owner.blockchainIdentity!!.uniqueIdentifier == org.dashj.platform.dpp.identifier.Identifier.from(groupId))
             emit(listOf(connection))
         }
         model = ConnectionsViewModel(repository, owner, applicationScope, availability(owner))
@@ -801,19 +786,20 @@ class ConnectionsViewModelTest {
 
     @Test fun `real repository preserves scope availability through cold start failure recovery and identity loss`() {
         model.viewModelScope.cancel()
+        ConnectAvailability.resetForTest()
+        ConnectAvailability.setCutoverForTest(true)
         val identity = mockk<org.dashj.platform.dashpay.BlockchainIdentity>(relaxed = true)
-        every { identity.uniqueIdentifier } returns org.dashj.platform.dpp.identifier.Identifier.from(ByteArray(32) { 7 })
+        every { identity.uniqueIdString } returns org.bitcoinj.core.Base58.encode(id32(7))
         val identityFlow = MutableStateFlow<org.dashj.platform.dashpay.BlockchainIdentity?>(identity)
         val initialized = MutableStateFlow<Result<Unit>?>(null)
         every { identities.blockchainIdentity } answers { identityFlow.value }
         every { identities.blockchainIdentityFlow } returns identityFlow
         every { identities.initializationResult } returns initialized
-        val platform = mockk<de.schildbach.wallet.service.platform.PlatformService>(relaxed = true)
-        val wallet = mockk<de.schildbach.wallet.ui.dashpay.PlatformRepo>(relaxed = true)
-        every { wallet.walletApplication.wallet!!.watchingKey.pubKey } returns ByteArray(33) { 1 }
-        coEvery { wallet.readProtocolVersion() } returns ConnectAvailability.MIN_PROTOCOL_VERSION
+        val platform = FakeConnectPlatform(identityId = id32(7))
+        val wallet = mockk<de.schildbach.wallet.data.WalletData>(relaxed = true)
+        every { wallet.wallet!!.watchingKey.pubKey } returns ByteArray(33) { 1 }
         val config = mockk<DashConnectConfig>()
-        val scope = AppConnectSession(platform, wallet, identities, config).scope()
+        val scope = AppConnectSession(platform, { wallet.wallet }, { identities.blockchainIdentity?.uniqueIdString }, config).scope()
         val record = org.json.JSONObject().put("scope", scope).put("app", "app").put("state", "active")
             .put("keys", org.json.JSONArray().put(org.json.JSONObject().put("purpose", 0)
                 .put("expiresAt", System.currentTimeMillis() + 60_000)))
@@ -849,49 +835,7 @@ class ConnectionsViewModelTest {
         coVerify(exactly = 0) { identities.init() }
     }
 
-    @Test fun `signing key setup requires its own action and never purchases tokens`() {
-        val needsKey = purchase().copy(requiresSigningKey = true)
-        coEvery { repository.prepareTokenPurchase(any()) } returnsMany listOf(needsKey, purchase())
-        model.onQrScanned("dash-st:2?n=d&v=1")
-        dispatcher.scheduler.advanceUntilIdle()
-        model.approveTokenPurchase()
-        dispatcher.scheduler.advanceUntilIdle()
-        coVerify(exactly = 0) { repository.setupPurchaseSigningKey(any()) }
-        coVerify(exactly = 0) { repository.approveTokenPurchase(any()) }
-        val setup = CompletableDeferred<Unit>()
-        coEvery { repository.setupPurchaseSigningKey(any()) } coAnswers { setup.await() }
-        model.setupPurchaseSigningKey()
-        dispatcher.scheduler.runCurrent()
-        assertEquals(TokenPurchaseStatus.SETTING_UP_KEY, model.uiState.value.purchaseStatus)
-        model.setupPurchaseSigningKey()
-        model.approveTokenPurchase()
-        model.dismissTokenPurchase()
-        setup.complete(Unit)
-        dispatcher.scheduler.advanceUntilIdle()
-        assertEquals(TokenPurchaseStatus.READY, model.uiState.value.purchaseStatus)
-        assertFalse(model.uiState.value.pendingPurchase!!.requiresSigningKey)
-        coVerify(exactly = 1) { repository.setupPurchaseSigningKey(needsKey) }
-        coVerify(exactly = 0) { repository.approveTokenPurchase(any()) }
-        coEvery { repository.approveTokenPurchase(any()) } returns Unit
-        model.approveTokenPurchase()
-        dispatcher.scheduler.advanceUntilIdle()
-        coVerify(exactly = 1) { repository.approveTokenPurchase(any()) }
-    }
-
-    @Test fun `lock prevents queued signing key setup`() {
-        var unlocked = true
-        model.bindWalletUnlockCheck { unlocked }
-        coEvery { repository.prepareTokenPurchase(any()) } returns purchase().copy(requiresSigningKey = true)
-        model.onQrScanned("dash-st:2?n=d&v=1")
-        dispatcher.scheduler.advanceUntilIdle()
-        model.setupPurchaseSigningKey()
-        unlocked = false
-        dispatcher.scheduler.advanceUntilIdle()
-        coVerify(exactly = 0) { repository.setupPurchaseSigningKey(any()) }
-        coVerify(exactly = 0) { repository.approveTokenPurchase(any()) }
-    }
-
-    private fun assertLockCancelsCapturedOperation(kind: String, background: Boolean = false, nativeStarted: Boolean = false) {
+    private fun assertLockCancelsCapturedOperation(kind: String, background: Boolean = false) {
         val locked = MutableStateFlow(false)
         model.bindWalletUnlockCheck { !locked.value }
         model.bindWalletLockState(locked)
@@ -909,21 +853,6 @@ class ConnectionsViewModelTest {
                 coEvery { repository.approvePreparedLogin(any(), any()) } coAnswers { capture(); mockk(relaxed = true) }
                 scan(openedFromUrl = true)
                 model.approvePendingRequest()
-            }
-            "setup" -> {
-                coEvery { repository.prepareTokenPurchase(any()) } returns purchase().copy(requiresSigningKey = true)
-                coEvery { repository.setupPurchaseSigningKey(any()) } coAnswers { capture() }
-                model.onQrScanned("dash-st:2?n=d&v=1")
-                dispatcher.scheduler.runCurrent()
-                model.setupPurchaseSigningKey()
-            }
-            "purchase" -> {
-                scanPurchase()
-                coEvery { repository.approveTokenPurchase(any()) } coAnswers {
-                    if (nativeStarted) kotlin.coroutines.coroutineContext[TokenPurchaseSubmission]!!.markStarted()
-                    capture()
-                }
-                model.approveTokenPurchase()
             }
             else -> {
                 coEvery { repository.disconnect(any(), any()) } coAnswers { capture() }
@@ -948,25 +877,13 @@ class ConnectionsViewModelTest {
             assertTrue(model.uiState.value.requiresRevocation)
             assertTrue(model.approveResult.value is ConnectionsViewModel.ApproveResult.Error)
             coVerify(exactly = 0) { repository.revokePreparedLogin(any(), any()) }
-        } else if (kind == "setup" || kind == "purchase") {
-            assertNotNull(model.uiState.value.pendingPurchase)
-            assertEquals(if (kind == "purchase" && nativeStarted) TokenPurchaseStatus.OUTCOME_UNKNOWN else TokenPurchaseStatus.FAILED,
-                model.uiState.value.purchaseStatus)
         }
     }
 
     @Test fun `lock cancels in flight login and retains recovery without callback`() = assertLockCancelsCapturedOperation("login")
-    @Test fun `lock cancels in flight key setup and requires another explicit action`() = assertLockCancelsCapturedOperation("setup")
-    @Test fun `lock cancels purchase preflight without claiming an uncertain debit`() = assertLockCancelsCapturedOperation("purchase")
-    @Test fun `lock after purchase handoff retains uncertain debit state`() =
-        assertLockCancelsCapturedOperation("purchase", nativeStarted = true)
     @Test fun `lock cancels in flight disconnect and invalidates captured signer`() = assertLockCancelsCapturedOperation("disconnect")
 
     @Test fun `background cancels login with auto logout unchanged`() = assertLockCancelsCapturedOperation("login", true)
-    @Test fun `background cancels purchase key setup`() = assertLockCancelsCapturedOperation("setup", true)
-    @Test fun `background cancels purchase preflight without claiming an uncertain debit`() = assertLockCancelsCapturedOperation("purchase", true)
-    @Test fun `background after purchase handoff retains unknown outcome`() =
-        assertLockCancelsCapturedOperation("purchase", background = true, nativeStarted = true)
     @Test fun `background cancels revocation without claiming completion`() = assertLockCancelsCapturedOperation("disconnect", true)
 
     @Test fun `rapid pause resume invalidates captured authorization before dispatch`() {
@@ -1037,18 +954,6 @@ class ConnectionsViewModelTest {
         assertTrue(model.approveResult.value is ConnectionsViewModel.ApproveResult.Success)
     }
 
-    private fun purchase() = TokenPurchaseApproval(
-        de.schildbach.wallet.ui.more.connections.protocol.DashStRequest(byteArrayOf(1),
-            de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork.DEVNET),
-        "scope", "purchase", "identity", "contract", "token", java.math.BigInteger("100"),
-        java.math.BigInteger("50000000000"), "Token", 2, byteArrayOf(1))
-
-    private fun scanPurchase() {
-        coEvery { repository.prepareTokenPurchase(any()) } returns purchase()
-        model.onQrScanned("dash-st:2?n=d&v=1")
-        dispatcher.scheduler.advanceUntilIdle()
-    }
-
     @Test fun `approval fails closed without a bound unlocked wallet`() {
         model.viewModelScope.cancel()
         model = ConnectionsViewModel(repository, identities, applicationScope, availability())
@@ -1109,35 +1014,6 @@ class ConnectionsViewModelTest {
         coVerify(exactly = 0) { repository.approvePreparedLogin(any(), any()) }
     }
 
-    @Test fun `locked purchase cannot submit or clear pending approval`() {
-        scanPurchase()
-        var unlocked = false
-        model.bindWalletUnlockCheck { unlocked }
-        model.approveTokenPurchase()
-        model.dismissTokenPurchase()
-        dispatcher.scheduler.advanceUntilIdle()
-        assertNotNull(model.uiState.value.pendingPurchase)
-        assertEquals(TokenPurchaseStatus.READY, model.uiState.value.purchaseStatus)
-        coVerify(exactly = 0) { repository.approveTokenPurchase(any()) }
-        unlocked = true
-        coEvery { repository.approveTokenPurchase(any()) } returns Unit
-        model.approveTokenPurchase()
-        dispatcher.scheduler.advanceUntilIdle()
-        assertEquals(TokenPurchaseStatus.SUBMITTED, model.uiState.value.purchaseStatus)
-    }
-
-    @Test fun `lock before queued purchase submission prevents debit`() {
-        var unlocked = true
-        model.bindWalletUnlockCheck { unlocked }
-        scanPurchase()
-        model.approveTokenPurchase()
-        unlocked = false
-        dispatcher.scheduler.advanceUntilIdle()
-        assertNotNull(model.uiState.value.pendingPurchase)
-        assertEquals(TokenPurchaseStatus.READY, model.uiState.value.purchaseStatus)
-        coVerify(exactly = 0) { repository.approveTokenPurchase(any()) }
-    }
-
     @Test fun `locking preserves uncertain grant recovery and does not revoke`() {
         failApproval()
         val pending = model.uiState.value.pendingRequest
@@ -1153,16 +1029,14 @@ class ConnectionsViewModelTest {
     }
 
     @Test fun `auto lock dismisses both nested approval sheets without clearing pending operations`() {
-        verifyLockDismissal(purchase = false, restoredWhileLocked = false)
-        verifyLockDismissal(purchase = true, restoredWhileLocked = false)
+        verifyLockDismissal(restoredWhileLocked = false)
     }
 
     @Test fun `restored approval sheets cannot appear over the PIN screen`() {
-        verifyLockDismissal(purchase = false, restoredWhileLocked = true)
-        verifyLockDismissal(purchase = true, restoredWhileLocked = true)
+        verifyLockDismissal(restoredWhileLocked = true)
     }
 
-    private fun verifyLockDismissal(purchase: Boolean, restoredWhileLocked: Boolean) {
+    private fun verifyLockDismissal(restoredWhileLocked: Boolean) {
         ShadowChoreographer.setPaused(true)
         // Use a fresh model so the two pending request kinds cannot block each other.
         model.viewModelScope.cancel()
@@ -1170,14 +1044,13 @@ class ConnectionsViewModelTest {
         var unlocked = !restoredWhileLocked
         model.onForegroundChanged(true)
         model.bindWalletUnlockCheck { unlocked }
-        if (purchase) scanPurchase() else scan(openedFromUrl = true)
+        scan(openedFromUrl = true)
         ApprovalTestParent.model = model
         val controller = Robolectric.buildActivity(ApprovalTestActivity::class.java).setup()
         val activity = controller.get()
         val parent = ApprovalTestParent()
         activity.supportFragmentManager.beginTransaction().add(parent, "parent").commitNow()
-        val sheet = if (purchase) de.schildbach.wallet.ui.compose_views.ApproveTokenPurchaseDialog()
-            else ApproveConnectionDialog()
+        val sheet = ApproveConnectionDialog()
         try {
             sheet.showNow(parent.childFragmentManager, "approval")
             if (!restoredWhileLocked) {
@@ -1189,94 +1062,14 @@ class ConnectionsViewModelTest {
             }
             parent.childFragmentManager.executePendingTransactions()
             assertFalse(sheet.dialog?.isShowing == true)
-            assertNotNull(if (purchase) model.uiState.value.pendingPurchase else model.uiState.value.pendingRequest)
+            assertNotNull(model.uiState.value.pendingRequest)
             assertNull(model.callbackOffer.value)
             coVerify(exactly = 0) { repository.revokePreparedLogin(any(), any()) }
-            coVerify(exactly = 0) { repository.approveTokenPurchase(any()) }
             coVerify(exactly = 0) { repository.approvePreparedLogin(any(), any()) }
             unlocked = true
-            val reopened = if (purchase) de.schildbach.wallet.ui.compose_views.ApproveTokenPurchaseDialog()
-                else ApproveConnectionDialog()
+            val reopened = ApproveConnectionDialog()
             reopened.showNow(parent.childFragmentManager, "approval")
             assertTrue(reopened.requireDialog().isShowing)
-        } finally { controller.pause().stop().destroy() }
-    }
-
-    @Test fun `operation link only prepares approval and cancel never signs`() {
-        scanPurchase()
-        assertNotNull(model.uiState.value.pendingPurchase)
-        coVerify(exactly = 0) { repository.approveTokenPurchase(any()) }
-        model.dismissTokenPurchase()
-        assertNull(model.uiState.value.pendingPurchase)
-        coVerify(exactly = 0) { repository.approveTokenPurchase(any()) }
-        coVerify(exactly = 0) { repository.prepareLogin(any()) }
-    }
-
-    @Test fun `purchase is single flight and an uncertain submission cannot be retried`() {
-        scanPurchase()
-        val submitted = CompletableDeferred<Unit>()
-        coEvery { repository.approveTokenPurchase(any()) } coAnswers { submitted.await() }
-        model.approveTokenPurchase()
-        dispatcher.scheduler.runCurrent()
-        model.approveTokenPurchase()
-        model.dismissTokenPurchase()
-        assertNotNull(model.uiState.value.pendingPurchase)
-        coVerify(exactly = 1) { repository.approveTokenPurchase(any()) }
-        submitted.completeExceptionally(TokenPurchaseOutcomeUnknown(IllegalStateException("Timeout")))
-        dispatcher.scheduler.advanceUntilIdle()
-        assertEquals(TokenPurchaseStatus.OUTCOME_UNKNOWN, model.uiState.value.purchaseStatus)
-        model.approveTokenPurchase()
-        dispatcher.scheduler.advanceUntilIdle()
-        coVerify(exactly = 1) { repository.approveTokenPurchase(any()) }
-        model.dismissTokenPurchase()
-        assertNull(model.uiState.value.pendingPurchase)
-    }
-
-    @Test fun `failure before submission may retry but successful submission may not`() {
-        scanPurchase()
-        coEvery { repository.approveTokenPurchase(any()) } throws IllegalStateException("Wallet locked")
-        model.approveTokenPurchase()
-        dispatcher.scheduler.advanceUntilIdle()
-        assertEquals(TokenPurchaseStatus.FAILED, model.uiState.value.purchaseStatus)
-        coEvery { repository.approveTokenPurchase(any()) } returns Unit
-        model.approveTokenPurchase()
-        dispatcher.scheduler.advanceUntilIdle()
-        assertEquals(TokenPurchaseStatus.SUBMITTED, model.uiState.value.purchaseStatus)
-        model.approveTokenPurchase()
-        dispatcher.scheduler.advanceUntilIdle()
-        coVerify(exactly = 2) { repository.approveTokenPurchase(any()) }
-        assertNull(model.callbackOffer.value)
-    }
-
-    @Test fun `purchase sheet restores while submitting without cancelling or duplicating the debit`() {
-        ShadowChoreographer.setPaused(true)
-        scanPurchase()
-        val submitted = CompletableDeferred<Unit>()
-        coEvery { repository.approveTokenPurchase(any()) } coAnswers { submitted.await() }
-        ApprovalTestParent.model = model
-        var controller = Robolectric.buildActivity(ApprovalTestActivity::class.java)
-        val activity = controller.setup().get()
-        val parent = ApprovalTestParent()
-        activity.supportFragmentManager.beginTransaction().add(parent, "parent").commitNow()
-        de.schildbach.wallet.ui.compose_views.ApproveTokenPurchaseDialog().showNow(parent.childFragmentManager, "purchase")
-        model.approveTokenPurchase()
-        dispatcher.scheduler.runCurrent()
-        try {
-            val saved = android.os.Bundle()
-            ReflectionHelpers.setField(activity, "mChangingConfigurations", true)
-            controller.pause().stop().saveInstanceState(saved).destroy()
-            controller = Robolectric.buildActivity(ApprovalTestActivity::class.java).setup(saved)
-            val restoredParent = controller.get().supportFragmentManager.findFragmentByTag("parent")!!
-            val restored = restoredParent.childFragmentManager.findFragmentByTag("purchase") as
-                de.schildbach.wallet.ui.compose_views.ApproveTokenPurchaseDialog
-            assertTrue(restored.requireDialog().isShowing)
-            assertFalse(restored.isCancelable)
-            assertEquals(TokenPurchaseStatus.SUBMITTING, model.uiState.value.purchaseStatus)
-            submitted.completeExceptionally(TokenPurchaseOutcomeUnknown(IllegalStateException("Timeout")))
-            dispatcher.scheduler.advanceUntilIdle()
-            assertTrue(restored.requireDialog().isShowing)
-            assertEquals(TokenPurchaseStatus.OUTCOME_UNKNOWN, model.uiState.value.purchaseStatus)
-            coVerify(exactly = 1) { repository.approveTokenPurchase(any()) }
         } finally { controller.pause().stop().destroy() }
     }
 
