@@ -566,6 +566,34 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     }
 
     /**
+     * Opens the destination [intent] asks for ([EXTRA_NAVIGATION_DESTINATION], with
+     * [EXTRA_NAVIGATION_ARGS]). One-shot, as the invite: its extras are removed once it opened,
+     * so a destination such as a contact's payment (DashPayUserBottomSheet's Pay) does not open
+     * again when this screen is recreated. On a cold start the nav host is not ready while
+     * handleIntent runs from onCreate, so it is retried once the view hierarchy is laid out, as
+     * [navigateToConnections] is.
+     */
+    private fun navigateToDestination(intent: Intent, isRetry: Boolean = false) {
+        try {
+            val destination = intent.getIntExtra(EXTRA_NAVIGATION_DESTINATION, 0)
+            val navController = findNavController(R.id.nav_host_fragment)
+            // A retried cold start already showing it (Home, the start destination, which
+            // createIntent asks for on every launch) does not stack a second copy.
+            if (!isRetry || navController.currentDestination?.id != destination) {
+                navController.navigate(destination, intent.getBundleExtra(EXTRA_NAVIGATION_ARGS))
+            }
+            intent.removeExtra(EXTRA_NAVIGATION_DESTINATION)
+            intent.removeExtra(EXTRA_NAVIGATION_ARGS)
+        } catch (e: IllegalStateException) {
+            if (!isRetry) {
+                window.decorView.post { navigateToDestination(intent, isRetry = true) }
+            } else {
+                log.warn("could not navigate to the requested destination", e)
+            }
+        }
+    }
+
+    /**
      * [restoring]: this screen is recreated with its saved state (a configuration change, or
      * a restart after the process was stopped). Its navigation stack is restored with it, so
      * a destination the launching intent asked for was already opened and is not opened
@@ -606,18 +634,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             handleInvite(invite)
         }
         if (intent.hasExtra(EXTRA_NAVIGATION_DESTINATION) && !restoring) {
-            try {
-                val destination = intent.extras!!.getInt(EXTRA_NAVIGATION_DESTINATION)
-                val navController = findNavController(R.id.nav_host_fragment)
-                navController.navigate(destination, intent.getBundleExtra(EXTRA_NAVIGATION_ARGS))
-                // One-shot, as the invite above: a destination such as a contact's payment
-                // (DashPayUserBottomSheet's Pay) must not open again when this screen is
-                // recreated, over the restored stack or after the user left it.
-                intent.removeExtra(EXTRA_NAVIGATION_DESTINATION)
-                intent.removeExtra(EXTRA_NAVIGATION_ARGS)
-            } catch (e: IllegalStateException) {
-                // swallow for now, this happens when the MainActivity is first created?
-            }
+            navigateToDestination(intent)
         }
         val action = intent.action
         val extras = intent.extras
