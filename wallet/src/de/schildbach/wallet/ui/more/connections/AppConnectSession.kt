@@ -153,11 +153,13 @@ internal class AppConnectSession(
         grants.forEach { grant ->
             if (grant.kind == 2) {
                 val id = Base58.encode(grant.id)
-                // A group that cannot be read fails the approval (fail closed).
-                val group = groups[id] ?: platform.contractGroup(grant.id) ?: error("Requested contract group not found")
-                check(group.id.contentEquals(grant.id) && group.ownerId.contentEquals(app.ownerId)) {
-                    "Requested group is not owned by the app"
-                }
+                // A group read here must be the app owner's. One that cannot be read is not refused: like
+                // iOS it is shown as administered (owner and admins unknown) and the user decides.
+                val group = groups[id] ?: readGroupForConsent(grant.id)?.also { group ->
+                    check(group.id.contentEquals(grant.id) && group.ownerId.contentEquals(app.ownerId)) {
+                        "Requested group is not owned by the app"
+                    }
+                } ?: ConnectGroup.unreadable(grant.id)
                 groups[id] = group
             } else {
                 val owner = platform.contract(grant.id)?.ownerId
@@ -172,6 +174,24 @@ internal class AppConnectSession(
             }
         }
         return groups
+    }
+
+    /**
+     * The group for the consent decision, or null when it cannot be read: not found, timed out or
+     * failed. Cancellation is never swallowed.
+     */
+    private suspend fun readGroupForConsent(groupId: ByteArray): ConnectGroup? {
+        val id = Base58.encode(groupId)
+        val group = try {
+            platform.contractGroup(groupId)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("DashConnect contract group {} unreadable, treating it as administered: {}", id, e.toString())
+            return null
+        }
+        if (group == null) log.warn("DashConnect contract group {} not found, treating it as administered", id)
+        return group
     }
 
     /** A derived pair whose public key is the one its private key gives: a mismatch registers nothing. */
@@ -674,6 +694,8 @@ internal class AppConnectSession(
             val bounds = checkNotNull(key.bounds)
             val target = bounds.id
             when (bounds) {
+                // Unlike approval, a group that cannot be read fails closed: revocation must not be
+                // reported complete while a key of the app may survive.
                 is ConnectBounds.ContractGroup -> checkNotNull(platform.contractGroup(target)) {
                     "Contract group ownership could not be established. Complete revocation is not confirmed."
                 }.ownerId.contentEquals(owner())

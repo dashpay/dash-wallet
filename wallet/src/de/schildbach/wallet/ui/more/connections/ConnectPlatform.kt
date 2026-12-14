@@ -46,14 +46,28 @@ internal class ConnectContract(
 /**
  * A contract group as the iOS consent model reads it: its owner and admins, never its members
  * (decision 2 of docs/dashconnect-kotlin-sdk-migration.md).
+ *
+ * A group whose lookup failed is [unreadable]: like iOS, it carries a sentinel owner that no identity
+ * has and no admins, and counts as administered, so the approve sheet warns instead of refusing. The
+ * sentinel is stored in the grant record as-is, so the consent it was shown with reads back the same.
  */
 class ConnectGroup(id: ByteArray, ownerId: ByteArray, adminIds: List<ByteArray>) {
     val id: ByteArray = id.copyOf()
     val ownerId: ByteArray = ownerId.copyOf()
     val adminIds: List<ByteArray> = adminIds.map { it.copyOf() }
 
-    /** Admins can add contracts to the group without the key holder's approval. */
-    val administered: Boolean get() = adminIds.isNotEmpty()
+    /** False when the owner and admins could not be read ([unreadable]). */
+    val readable: Boolean get() = !ownerId.contentEquals(UNKNOWN_OWNER)
+
+    /** Admins can add contracts to the group without the key holder's approval, or nobody knows who can. */
+    val administered: Boolean get() = !readable || adminIds.isNotEmpty()
+
+    companion object {
+        private val UNKNOWN_OWNER = ByteArray(32) { 0xFF.toByte() }
+
+        /** A group whose owner and admins could not be read; treated as administered. */
+        fun unreadable(id: ByteArray) = ConnectGroup(id, UNKNOWN_OWNER, emptyList())
+    }
 }
 
 /** A `loginKeyResponse` document as stored: its real `$id` and its byte fields. */
@@ -120,7 +134,10 @@ internal interface ConnectPlatform {
 
     suspend fun contract(contractId: ByteArray): ConnectContract?
 
-    /** The group's owner and admins; null when Platform proves no such group. Throws when unreadable. */
+    /**
+     * The group's owner and admins; null when Platform proves no such group. Throws when unreadable.
+     * Approval treats both as an unreadable, administered group; revocation fails closed on both.
+     */
     suspend fun contractGroup(groupId: ByteArray): ConnectGroup?
 
     /** Platform's current key of [purpose] for the identity and contract (possibly disabled), or null. */
