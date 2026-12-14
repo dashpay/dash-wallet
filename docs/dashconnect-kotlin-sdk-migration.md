@@ -648,6 +648,7 @@ worktree based on #1834 (SDK 5.2.0-int05) with #1716 merged in. Commits:
 | `01294d313` | Phase 2: cutover gate, `dash-key:`/`dash-st:` refusal |
 | `f00adb290` | Phases 3–5: SDK port, legacy removal |
 | `923d1eabf` | Revoke logging, shorter refusal toast |
+| `73e673953` | Unreadable contract group warns instead of refusing, like iOS |
 
 96 files changed in the port. Unit tests: 5,856, 0 failures, 1 skipped. No `org.dashj.platform` imports are left in
 the connections package. The copy for the three new strings (pre-cutover link toast, legacy-code refusal,
@@ -674,6 +675,22 @@ Platform PRs after the port test:
 | #6905 PR-7 `withAdditionalSigningKeys` | Probe row D and the port login. | Works. |
 | #6906 PR-6 `DocumentTransactions.deleteByValues` | Probe row E and the port revoke. | Works. The KDoc point about the create-returned id stays (review comment on #6906). |
 | #6910 PR-8 `SystemQueries.currentEpoch` | Probe row C. The port reads `DashSdkService.currentProtocolVersion()` instead. | Works, but not needed. |
+
+A failed `Groups.contractGroupInfo` lookup now matches iOS (`73e673953`). Before, approval refused the login when the
+lookup failed (not found, timed out, network or proof failure), which was stricter than iOS. Now:
+
+- Approval treats the group as administered with an unknown owner (a sentinel owner no identity has; iOS also uses one,
+  V2L:52) and shows the group-administered warning. The user may approve. The consent text says the group's owner and
+  admins could not be read.
+- Still refused: a group that is read but whose owner is not the app contract's owner.
+- Still fail-closed: revocation's check of app keys the wallet has no record of (`unrecordedAppKeys`). An unreadable
+  group there means "complete revocation is not confirmed".
+- A plan approved with an unreadable group accepts a later app-owned read of it before each write. A group shown as
+  readable that later becomes unreadable is a scope change and is refused.
+- A malformed group id can't occur: the request parser takes a fixed 32-byte slice, so any odd id reaches the lookup
+  and gets the warning.
+
+349 connections unit tests pass. Not tested on device: it needs a group-bound request from the test client.
 
 No PR-side issue was found. The only defect seen is the Rust breadcrumb issue (#5501/#6912).
 
