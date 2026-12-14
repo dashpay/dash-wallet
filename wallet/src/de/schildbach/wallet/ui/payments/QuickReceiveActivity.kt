@@ -51,7 +51,7 @@ class QuickReceiveActivity : ShortcutComponentActivity() {
         binding.closeButton.setOnClickListener { finish() }
         val navController = (supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as NavHostFragment).navController
         navController.addOnDestinationChangedListener { _, dest, _ ->
-            binding.closeButton.isVisible = dest.id == R.id.paymentsReceiveFragment
+            binding.closeButton.isVisible = dest.id == R.id.quickReceiveFragment
         }
     }
 }

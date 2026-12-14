@@ -57,7 +57,9 @@ import org.dash.wallet.common.data.PaymentIntent
 import de.schildbach.wallet.ui.*
 import de.schildbach.wallet.ui.payments.PaymentsFragment
 import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
+import de.schildbach.wallet.ui.payments.send.ScanRoute
 import de.schildbach.wallet.ui.payments.send.openContactPayment
+import de.schildbach.wallet.ui.payments.send.scanRoute
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import de.schildbach.wallet.ui.payments.paymentsRoute
 import de.schildbach.wallet.ui.payments.SweepWalletActivity
@@ -324,8 +326,9 @@ class WalletFragment : Fragment(R.layout.home_content) {
     }
 
     /**
-     * A Home "Scan QR" result. The payments Send tab's classification picks
-     * Platform/Shielded/Core/identity destinations for the external send flow (which, in Basic
+     * A Home "Scan QR" result, routed as every scan outside the Send tab is ([scanRoute]): a
+     * DashConnect code opens Connections, which also says when the network is too old for it;
+     * Platform/Shielded/Core/identity destinations open the external send flow (which, in Basic
      * mode, refuses a Platform address and says why; a Core link naming a DashPay user is paid
      * there too, to the user's contact address when they are a contact); in Basic mode an
      * identity ID opens the contact payment flow, as it always did; everything else takes the
@@ -343,7 +346,7 @@ class WalletFragment : Fragment(R.layout.home_content) {
 
     private fun routeScanResult(input: String, advancedMode: Boolean) {
         // fully qualified: this file already imports org.dash.wallet.common.util.Constants
-        val route = homeScanRoute(
+        val route = scanRoute(
             input,
             advancedMode,
             AddressNetwork.fromId(de.schildbach.wallet.Constants.NETWORK_PARAMETERS.id),
@@ -351,15 +354,16 @@ class WalletFragment : Fragment(R.layout.home_content) {
             DashConnectUri::isConnectUri
         )
         when (route) {
-            is HomeScanRoute.ExternalSend -> openExternalSend(route.input)
-            HomeScanRoute.WrongNetwork -> AdaptiveDialog.create(
+            is ScanRoute.DashConnect -> safeNavigate(WalletFragmentDirections.homeToConnections(route.input))
+            is ScanRoute.ExternalSend -> openExternalSend(route.input)
+            ScanRoute.WrongNetwork -> AdaptiveDialog.create(
                 R.drawable.ic_error,
                 getString(R.string.error),
                 getString(R.string.external_send_wrong_network),
                 getString(R.string.button_dismiss)
             ).show(requireActivity())
-            is HomeScanRoute.PayToUser -> openContactPayment(requireContext(), route.userId, source = "")
-            HomeScanRoute.Legacy -> handleString(input, R.string.button_scan, R.string.input_parser_cannot_classify)
+            is ScanRoute.PayToUser -> openContactPayment(requireContext(), route.userId, source = "")
+            ScanRoute.Legacy -> handleString(input, R.string.button_scan, R.string.input_parser_cannot_classify)
         }
     }
 
@@ -371,15 +375,6 @@ class WalletFragment : Fragment(R.layout.home_content) {
     }
 
     private fun handleString(input: String, errorDialogTitleResId: Int, cannotClassifyCustomMessageResId: Int) {
-        // fully qualified: this file already imports org.dash.wallet.common.util.Constants
-        if (de.schildbach.wallet.Constants.SUPPORTS_CONNECT &&
-            DashConnectUri.isConnectUri(input)
-        ) {
-            // DashConnect QR, handled by the Connections screen, which also says when the network is
-            // too old for it. Where the feature is off these URIs fall through to the unrecognised-QR error.
-            safeNavigate(WalletFragmentDirections.homeToConnections(input))
-            return
-        }
         object : StringInputParser(input, true) {
             override fun handlePaymentIntent(paymentIntent: PaymentIntent) {
                 SendCoinsActivity.start(requireActivity(), paymentIntent)

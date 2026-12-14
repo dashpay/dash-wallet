@@ -59,6 +59,7 @@ import de.schildbach.wallet.ui.shielded.toKeypadStringTwoDecimals
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -138,6 +139,13 @@ internal fun amountEntryProblem(amount: Dash, insufficient: Boolean, minimum: Da
     minimum != null && amount.isLessThan(minimum) -> AmountEntryProblem.BelowMinimum(minimum)
     else -> null
 }
+
+/**
+ * The mode External Send follows: Basic for the quick send ([ExternalSendViewModel.ARG_QUICK_SEND]),
+ * as Quick Receive's tabs are (`ReceiveViewModel.tabModeFor`), else the [setting].
+ */
+internal fun quickSendMode(quickSend: Boolean, setting: Flow<Boolean>): Flow<Boolean> =
+    if (quickSend) flowOf(false) else setting
 
 /** A Core → Core pair. */
 internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Boolean =
@@ -280,8 +288,30 @@ data class ExternalSendUIState(
     val showSourceSheet: Boolean = false,
     val confirm: ExternalSendConfirm? = null,
     val status: ExternalSendStatus = ExternalSendStatus.Idle,
-    val finished: Boolean = false
+    val finished: Boolean = false,
+    val quickSend: Boolean = false,
+    val balanceRevealed: Boolean = false
 ) {
+    /**
+     * The quick send ([ExternalSendViewModel.ARG_QUICK_SEND]), opened while the wallet may be
+     * locked, shows nothing of the balances until the user authenticates
+     * ([ExternalSendViewModel.onBalanceRevealed]), as the older Send screen did there: the From
+     * card's balance is masked, Max asks for the PIN first and "Insufficient funds" is not said.
+     * Nothing else on the amount page depends on the funds either: Continue does not check
+     * them ([canContinueAmount]), the default source is the destination's own kind whatever
+     * it holds ([ExternalSendViewModel.autoPickSource]) and a process restore brings back no
+     * amount. The funds are checked after the confirm's authentication
+     * ([ExternalSendViewModel.coversConfirmedAmount]), which counts as the reveal. The
+     * fragment also asks for the PIN before closing or opening an outcome (an earlier send's
+     * warning after a restart included).
+     */
+    val balanceHidden: Boolean
+        get() = quickSend && !balanceRevealed
+
+    /** [amountProblem] as shown: while [balanceHidden], only what does not depend on the funds. */
+    val shownAmountProblem: AmountEntryProblem?
+        get() = if (balanceHidden) amountEntryProblem(amount, insufficient = false, minimumAmount) else amountProblem
+
     /**
      * The txid of a sent outcome that is shown by the transaction result screen (the fragment
      * opens it once, then acknowledges) instead of the in-screen result. Null for every other
@@ -450,9 +480,9 @@ data class ExternalSendUIState(
             amount.isPositive &&
             !maxPending &&
             balance != null &&
-            limit != null &&
-            !exceedsBalance &&
-            amountProblem == null &&
+            // While [balanceHidden] the funds are checked after the confirm's authentication.
+            (balanceHidden || (limit != null && !exceedsBalance)) &&
+            shownAmountProblem == null &&
             (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
             !identityBlocks &&
             !payeeBlocks &&
@@ -510,6 +540,14 @@ class ExternalSendViewModel internal constructor(
          * amount step; no address page.
          */
         const val ARG_CONTACT_USER_ID = "contactUserId"
+
+        /**
+         * Nav argument (`nav_quick_send`): the quick send, opened while the wallet may be
+         * locked. Basic mode's sources whatever the setting (no Platform or identity balance,
+         * nor whether an identity exists), and the balances hidden until the user authenticates
+         * ([ExternalSendUIState.balanceHidden]).
+         */
+        const val ARG_QUICK_SEND = "quickSend"
 
         internal const val KEY_SEEDED = "external_send_seeded"
         internal const val KEY_ADDRESS = "external_send_address"
@@ -572,10 +610,13 @@ class ExternalSendViewModel internal constructor(
         if (savedState.get<Boolean>(KEY_FINISHED) == true) {
             _uiState.update { it.copy(finished = true) }
         }
+        // Not saved: a recreated quick send hides the balances again.
+        val quickSend = savedState.get<Boolean>(ARG_QUICK_SEND) == true
+        _uiState.update { it.copy(quickSend = quickSend) }
 
         // The prefill and a process restore wait for the first read of the mode, which decides
         // which destinations and sources this flow offers. A failed read emits false (Basic).
-        walletUIConfig.observeAdvancedMode()
+        quickSendMode(quickSend, walletUIConfig.observeAdvancedMode())
             .distinctUntilChanged()
             .onEach(::onAdvancedModeChanged)
             .launchIn(viewModelScope)
@@ -737,13 +778,16 @@ class ExternalSendViewModel internal constructor(
             // ([selectSource]). Otherwise restoring the source must not turn the saved Max into
             // a pending one.
             val maxFollows = maxAmount != null && source != _uiState.value.source
+            // The quick send restores no amount: it opens with the balances hidden again, and
+            // an amount entered after the PIN (an exact Max above all) would show them.
+            val dropAmount = maxFollows || _uiState.value.quickSend
             _uiState.update {
                 it.copy(
-                    amountText = if (maxFollows) "0" else amountText,
+                    amountText = if (dropAmount) "0" else amountText,
                     dashMode = dashMode,
-                    maxAmount = if (maxFollows) null else maxAmount,
-                    maxPending = maxPending || maxFollows,
-                    pinnedAmount = if (maxFollows) null else pinnedAmount
+                    maxAmount = if (dropAmount) null else maxAmount,
+                    maxPending = !it.quickSend && (maxPending || maxFollows),
+                    pinnedAmount = if (dropAmount) null else pinnedAmount
                 )
             }
             saveAmount()
@@ -1001,6 +1045,8 @@ class ExternalSendViewModel internal constructor(
 
     fun onMaxClick() {
         val state = _uiState.value
+        // The fragment authenticates first ([onBalanceRevealed]): Max tells the balance.
+        if (state.balanceHidden) return
         val max = state.maxSendable ?: return
         if (!state.formEditable) return
         _uiState.update {
@@ -1017,6 +1063,31 @@ class ExternalSendViewModel internal constructor(
         }
         savedState[KEY_SOURCE_CHOSEN] = true
         saveAmount()
+    }
+
+    /**
+     * The user authenticated in the quick send: the balances show
+     * ([ExternalSendUIState.balanceHidden]), and the default source follows them again.
+     */
+    fun onBalanceRevealed() {
+        if (!_uiState.value.balanceHidden) return
+        _uiState.update { it.copy(balanceRevealed = true) }
+        autoPickSource()
+    }
+
+    /**
+     * After the confirm's authentication of an amount entered while the balances were hidden
+     * ([ExternalSendUIState.balanceHidden]): whether the source covers it, now that the funds
+     * may be read. If not, the confirm sheet closes back to the amount page, which now says
+     * "Insufficient funds" (or shows the default source that covers it); nothing is sent, and
+     * a new Confirm asks for the PIN again.
+     */
+    fun coversConfirmedAmount(): Boolean {
+        val state = _uiState.value
+        if (state.limit != null && !state.exceedsBalance) return true
+        onDismissConfirm()
+        autoPickSource()
+        return false
     }
 
     fun onShowSourceSheet() {
@@ -1092,8 +1163,11 @@ class ExternalSendViewModel internal constructor(
             state.sources,
             balanceKindOf(destination),
             // The own kind only when it can cover what is asked: a smaller own-kind balance
-            // must not replace a source that pays the request.
-            ownKindFunded = state.destinationKindBalance?.let { it.isPositive && it >= state.amount } == true
+            // must not replace a source that pays the request. While the quick send hides the
+            // balances the own kind whatever it holds: a pick that follows the amount would
+            // tell whether that balance covers it.
+            ownKindFunded = state.balanceHidden ||
+                state.destinationKindBalance?.let { it.isPositive && it >= state.amount } == true
         ) {
             state.supportOf(it) == SendSupport.SUPPORTED
         }

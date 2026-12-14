@@ -19,7 +19,30 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/nav_quick_receive"
-    app:startDestination="@id/paymentsReceiveFragment">
+    app:startDestination="@id/quickReceiveFragment">
+
+    <!-- Quick Receive (lock screen, launcher shortcut, widget), shown while the wallet may be
+         locked: the payments screen's Receive page with Basic mode's tabs only (Core and
+         Shielded), whatever the Advanced mode setting. -->
+    <fragment
+        android:id="@+id/quickReceiveFragment"
+        android:name="de.schildbach.wallet.ui.payments.AdvancedReceiveFragment"
+        android:label="QuickReceiveFragment">
+
+        <argument
+            android:name="quickReceive"
+            android:defaultValue="true"
+            app:argType="boolean" />
+
+        <action
+            android:id="@+id/payments_to_receive"
+            app:destination="@id/receiveFragment"
+            app:enterAnim="@anim/slide_in_bottom"
+            app:popExitAnim="@anim/fade_out" />
+    </fragment>
+
+    <!-- The older Core-only Receive page, no longer the start destination; kept for its
+         generated arguments (PaymentsReceiveFragment reads fromQuickReceive). -->
 
     <fragment
         android:id="@+id/paymentsReceiveFragment"

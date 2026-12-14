@@ -21,9 +21,12 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.dp
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
@@ -41,7 +44,9 @@ import org.dash.wallet.common.util.shareText
 import javax.inject.Inject
 
 /**
- * The Receive page of [AdvancedPaymentsFragment]: hosts [ReceivePage] in its ViewPager2.
+ * The Receive page of [AdvancedPaymentsFragment]: hosts [ReceivePage] in its ViewPager2. Quick
+ * Receive (`nav_quick_receive`) shows it on its own, with Basic mode's tabs only
+ * ([ReceiveViewModel.tabModeFor]).
  * The basic payments screen keeps [PaymentsReceiveFragment].
  *
  * ViewPager2 lifts only the selected page to RESUMED, so the address is (re)read when the
@@ -55,6 +60,10 @@ class AdvancedReceiveFragment : Fragment() {
     }
 
     private val viewModel by viewModels<ReceiveViewModel>()
+
+    /** Opened by Quick Receive (`nav_quick_receive`) rather than as a payments-screen page. */
+    private val isQuickReceive: Boolean
+        get() = arguments?.getBoolean(ReceiveViewModel.ARG_QUICK_RECEIVE) == true
 
     @Inject
     lateinit var systemActions: SystemActionsService
@@ -82,7 +91,9 @@ class AdvancedReceiveFragment : Fragment() {
                                 getString(org.dash.wallet.common.R.string.request_coins_share_dialog_title)
                             )
                         },
-                        onSpecifyAmount = ::specifyAmount
+                        onSpecifyAmount = ::specifyAmount,
+                        // On its own (Quick Receive) no payments-screen header sits above the card.
+                        modifier = if (isQuickReceive) Modifier.padding(top = 20.dp) else Modifier
                     )
                 }
             }
@@ -107,8 +118,9 @@ class AdvancedReceiveFragment : Fragment() {
      */
     private fun specifyAmount(tab: ReceiveBalanceTab, address: String?) {
         val navController = findNavController()
-        // A second tap while the transition runs would find the action missing.
-        if (navController.currentDestination?.id != R.id.advancedPaymentsFragment) return
+        // The payments screen and Quick Receive both have this action. A second tap while the
+        // transition runs would find it missing.
+        if (navController.currentDestination?.getAction(R.id.payments_to_receive) == null) return
         val directions = if (tab == ReceiveBalanceTab.CORE) {
             PaymentsFragmentDirections.paymentsToReceive()
         } else {
@@ -116,7 +128,13 @@ class AdvancedReceiveFragment : Fragment() {
             if (address == null) return
             PaymentsFragmentDirections.paymentsToReceive(requestBalance = tab.name)
         }
-        viewModel.logEvent(AnalyticsConstants.SendReceive.SPECIFY_AMOUNT)
+        viewModel.logEvent(
+            if (isQuickReceive) {
+                AnalyticsConstants.LockScreen.QUICK_RECEIVE_AMOUNT
+            } else {
+                AnalyticsConstants.SendReceive.SPECIFY_AMOUNT
+            }
+        )
         navController.navigate(directions)
     }
 }
