@@ -20,11 +20,12 @@ package org.dash.wallet.features.exploredash.utils
 import org.dash.wallet.common.money.DashNetworks
 
 /**
- * CardsRelay client API v1 (guide of 1 Dec 2026). Only a staging server on Dash testnet exists,
- * so every network uses it until a production URL is published.
+ * CardsRelay client API v1. Mainnet uses the production server ([BASE_URL]); testnet and devnets
+ * use staging ([DEV_BASE_URL]), which takes testnet DASH. `CardsRelayRemoteDataSource` picks one
+ * by network, as `RemoteDataSource` does for CTX.
  */
 object CardsRelayConstants {
-    const val BASE_URL = "https://api-staging1.cardsrelay.com/"
+    const val BASE_URL = "https://api.cardsrelay.com/"
     const val DEV_BASE_URL = "https://api-staging1.cardsrelay.com/"
 
     /** Same header and value as CTX ([CTXSpendConstants.CLIENT_ID]); matched exactly by the server. */

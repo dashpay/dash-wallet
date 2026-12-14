@@ -24,8 +24,8 @@ import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayCard
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayMerchantResponse
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderRequest
-import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayPartialRefund
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderResponse
+import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayPartialRefund
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayRefund
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelaySavingsBand
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.DenominationType
@@ -78,7 +78,10 @@ class CardsRelayRepositoryTest {
         val requests = mutableListOf<Pair<String, CardsRelayOrderRequest>>()
         override suspend fun login(loginRequest: LoginRequest): Response<Unit> = Response.success(Unit)
         override suspend fun verifyEmail(verifyEmailRequest: VerifyEmailRequest): RefreshTokenResponse? = null
-        override suspend fun createOrder(idempotencyKey: String, request: CardsRelayOrderRequest): CardsRelayOrderResponse {
+        override suspend fun createOrder(
+            idempotencyKey: String,
+            request: CardsRelayOrderRequest
+        ): CardsRelayOrderResponse {
             requests.add(idempotencyKey to request)
             return order
         }
@@ -104,7 +107,12 @@ class CardsRelayRepositoryTest {
         val walletData = mockk<WalletDataProvider> {
             every { currentReceiveAddressStringLive() } returns refundAddress
         }
-        return CardsRelayRepository(api, mockk<CardsRelayConfig>(relaxed = true), mockk<TokenAuthenticator>(), walletData)
+        return CardsRelayRepository(
+            api,
+            mockk<CardsRelayConfig>(relaxed = true),
+            mockk<TokenAuthenticator>(),
+            walletData
+        )
     }
 
     @Test
@@ -183,7 +191,12 @@ class CardsRelayRepositoryTest {
                     barcodeValue = "1234567890123456",
                     barcodeFormat = "code128"
                 ),
-                CardsRelayCard(redeemType = "number", number = "TEST-2", barcodeValue = "9876", barcodeFormat = "aztec"),
+                CardsRelayCard(
+                    redeemType = "number",
+                    number = "TEST-2",
+                    barcodeValue = "9876",
+                    barcodeFormat = "aztec"
+                ),
                 CardsRelayCard(redeemType = "number", number = "TEST-3")
             )
         )

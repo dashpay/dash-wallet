@@ -251,6 +251,9 @@
     <string name="gift_card_error">For some reason we were not able to buy a gift card. Please, try again.</string>
     <string name="gift_card_out_of_stock_error">This gift card is out of stock. Please, try again.</string>
     <string name="gift_card_details_error">For some reason we were not able to buy a gift card. Please contact support.</string>
+    <string name="gift_card_unpaid_orders_block">New gift card orders are paused for 24 hours because earlier orders were not paid. Contact support to lift this sooner.</string>
+    <string name="gift_card_daily_limit_error">You have reached the daily spending limit for gift cards. Please try again tomorrow, or contact support.</string>
+    <string name="gift_card_try_again_shortly">Too many orders were placed in a short time. Please try again in a few minutes.</string>
     <string name="gift_card_limit_error">The purchase limits for this merchant have changed.  Please contact CTX Support for more information.</string>
     <string name="gift_card_server_error">For some reason we were not able to buy a gift card. Please contact %s Support to report the problem.</string>
     <string name="gift_card_server_region_error">Purchases of this gift card cannot be made from your region.</string>

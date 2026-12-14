@@ -84,6 +84,7 @@ import org.dash.wallet.common.util.Constants
 import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
+import org.dash.wallet.features.exploredash.repository.CardsRelayOrderError
 import org.dash.wallet.features.exploredash.ui.dashspend.DashSpendViewModel
 import org.dash.wallet.features.exploredash.ui.dashspend.DuplicateGiftCardSubmissionException
 import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardPurchaseMode
@@ -327,7 +328,9 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                     viewModel.purchaseGiftCard()
                 } catch (ex: CTXSpendException) {
                     hideLoading()
+                    val cardsRelayError = CardsRelayOrderError.of(ex)
                     when {
+                        cardsRelayError != null -> showCardsRelayOrderError(ex, cardsRelayError)
                         ex.isNetworkError -> {
                             if (isAdded) {
                                 AdaptiveDialog.create(
@@ -517,6 +520,49 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                 }
             } finally {
                 viewModel.releaseUnusedSubmission()
+            }
+        }
+    }
+
+    /** A CardsRelay refusal with its own message; no order was created. */
+    private fun showCardsRelayOrderError(ex: CTXSpendException, error: CardsRelayOrderError) {
+        viewModel.logError(ex, "CardsRelay refused the order: ${ex.apiErrorCode}")
+        if (!isAdded) {
+            return
+        }
+        when (error) {
+            CardsRelayOrderError.TRY_AGAIN_SHORTLY -> AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.gift_card_purchase_failed),
+                getString(R.string.gift_card_try_again_shortly),
+                getString(R.string.button_close)
+            ).show(requireActivity())
+            CardsRelayOrderError.UNPAID_ORDERS_BLOCK, CardsRelayOrderError.DAILY_LIMIT -> {
+                val unpaid = error == CardsRelayOrderError.UNPAID_ORDERS_BLOCK
+                val message = getString(
+                    if (unpaid) R.string.gift_card_unpaid_orders_block else R.string.gift_card_daily_limit_error
+                )
+                val subject = if (unpaid) {
+                    "CardsRelay Issue: Orders Paused, Unpaid Orders"
+                } else {
+                    "CardsRelay Issue: Spending Limit Problem"
+                }
+                AdaptiveDialog.create(
+                    R.drawable.ic_error,
+                    getString(R.string.gift_card_purchase_failed),
+                    message,
+                    getString(R.string.button_close),
+                    getString(R.string.gift_card_contact_support)
+                ).show(requireActivity()) { result ->
+                    if (result == true) {
+                        val intent = viewModel.createEmailIntent(subject, sendToService = true, ex)
+                        val chooser = Intent.createChooser(
+                            intent,
+                            getString(R.string.report_issue_dialog_mail_intent_chooser)
+                        )
+                        launcher.launch(chooser)
+                    }
+                }
             }
         }
     }

@@ -76,6 +76,10 @@ class CTXSpendException(
         }
     }
 
+    /** The provider's error code from a JSON error body (CardsRelay: `code`, UPPER_SNAKE), if there is one. */
+    val apiErrorCode: String?
+        get() = errorMap["code"] as? String
+
     val isLimitError: Boolean
         get() {
             val fiatAmount = ((errorMap["fields"] as? Map<*, *>)?.get("fiatAmount") as? List<*>)?.firstOrNull()
