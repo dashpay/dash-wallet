@@ -36,11 +36,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
+import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet_test.R
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.Sha256Hash
+import org.dash.wallet.common.Configuration
+import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.payments.parsers.AddressNetwork
+import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.services.AuthenticationManager
 import org.dash.wallet.common.services.LockScreenBroadcaster
 import org.dash.wallet.common.ui.LockScreenHost
@@ -68,12 +75,25 @@ class ExternalSendFragment : Fragment() {
     @Inject
     lateinit var lockScreenBroadcaster: LockScreenBroadcaster
 
+    @Inject
+    lateinit var config: Configuration
+
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val input = result.data?.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT)
         if (result.resultCode == Activity.RESULT_OK && input != null) {
-            viewModel.onAddressChanged(input)
+            // Held until the mode is read: it decides the scan's route, and the flow takes no
+            // input before then.
+            viewLifecycleOwner.lifecycleScope.launch {
+                viewModel.uiState.first { it.acceptsInput }
+                // Only the address page takes a scan. A result that comes back after the flow
+                // moved on (a prefill or restore entered the amount step) is dropped: applying
+                // it there would change the address field but not the recipient or the amount
+                // already shown and saved.
+                if (viewModel.uiState.value.step != ExternalSendStep.ADDRESS) return@launch
+                handleScan(input)
+            }
         }
     }
 
@@ -93,7 +113,7 @@ class ExternalSendFragment : Fragment() {
                             onScanClick = ::scan,
                             onShowClipboard = ::showClipboard,
                             onClipboardEntrySelected = viewModel::onClipboardEntrySelected,
-                            onAddressContinue = viewModel::onAddressContinue,
+                            onAddressContinue = ::continueFromAddress,
                             onKeyInput = viewModel::onKeyInput,
                             onCurrencySelected = viewModel::onCurrencySelected,
                             onMaxClick = viewModel::onMaxClick,
@@ -101,6 +121,7 @@ class ExternalSendFragment : Fragment() {
                             onDismissSourceSheet = viewModel::onDismissSourceSheet,
                             onSourceSelected = viewModel::onSourceSelected,
                             onRetryIdentity = viewModel::onRetryIdentity,
+                            onRetryPayee = viewModel::onRetryPayee,
                             onAmountContinue = viewModel::onAmountContinue,
                             onDismissConfirm = viewModel::onDismissConfirm,
                             onConfirm = ::authenticateAndSend,
@@ -160,6 +181,9 @@ class ExternalSendFragment : Fragment() {
     }
 
     private fun scan() {
+        // The scan icon is disabled until then too; this guards a tap that raced the change.
+        val state = viewModel.uiState.value
+        if (!state.acceptsInput || state.step != ExternalSendStep.ADDRESS) return
         scanLauncher.launch(ScanActivity.getIntent(activity))
     }
 
@@ -180,15 +204,79 @@ class ExternalSendFragment : Fragment() {
     }
 
     /**
+     * Continue on the address page: a destination (a Core link naming a DashPay user included,
+     * see [PayeeLookup]) continues here; a payment request the older Send screen owns opens it.
+     */
+    private fun continueFromAddress() {
+        val state = viewModel.uiState.value
+        if (!state.canContinueAddress) return
+        val input = state.addressInput.trim()
+        // A pasted DashConnect link opens Connections, as a scanned one does.
+        if (state.addressIsConnectLink) {
+            openConnections(input)
+            return
+        }
+        val request = viewModel.onAddressContinue() ?: return
+        openPaymentRequest(request)
+    }
+
+    /** Connections validates and approves a DashConnect link. */
+    private fun openConnections(link: String) {
+        val navController = findNavController()
+        if (navController.currentDestination?.getAction(R.id.externalSend_to_connections) != null) {
+            navController.navigate(ExternalSendFragmentDirections.externalSendToConnections(link))
+        }
+    }
+
+    /** A payment request the older Send screen owns: opened there, its parse error shown here. */
+    private fun openPaymentRequest(input: String) {
+        viewLifecycleOwner.lifecycleScope.launch {
+            val error = openScannedPaymentRequest(requireContext(), input, source = "") ?: return@launch
+            val activity = activity ?: return@launch
+            AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.error),
+                error,
+                getString(R.string.button_dismiss)
+            ).show(activity)
+        }
+    }
+
+    /**
+     * A scanned code, classified as the Send tab does ([AdvancedSendViewModel.scanActionFor]):
+     * a DashConnect code opens Connections, a payment request (BIP70/AnyPay, a DashPay
+     * contact's QR, …) its own flow, as the older "Send to address" screen did, and in Basic
+     * mode an identity ID the contact payment flow; a destination, or anything unusable, goes
+     * into the address field, which validates it and says why.
+     */
+    private fun handleScan(input: String) {
+        val action = AdvancedSendViewModel.scanActionFor(
+            input,
+            AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
+            Constants.SUPPORTS_CONNECT,
+            DashConnectUri::isConnectUri,
+            viewModel.uiState.value.advancedMode == true
+        )
+        when (action) {
+            is AdvancedScanAction.DashConnect -> openConnections(action.input)
+            is AdvancedScanAction.PaymentRequest -> openPaymentRequest(action.input)
+            is AdvancedScanAction.PayToUser -> openContactPayment(requireContext(), action.userId, source = "")
+            is AdvancedScanAction.ExternalSend, is AdvancedScanAction.Error -> viewModel.onAddressChanged(input)
+        }
+    }
+
+    /**
      * Capture what the confirm sheet shows BEFORE authenticating (the
      * `captureAuthenticateAndSubmit` contract of the shielded flows), then send exactly that.
-     * A failed or cancelled authentication sends nothing.
+     * A failed or cancelled authentication sends nothing. At or above the Settings biometric
+     * limit only the PIN authenticates ([externalSendRequiresPin]), as on the Send screen.
      */
     private fun authenticateAndSend() {
         val request = viewModel.confirmedRequest() ?: return
+        val pinOnly = externalSendRequiresPin(request.amount, config.biometricLimit)
         viewLifecycleOwner.lifecycleScope.launch {
             val activity = activity ?: return@launch
-            if (authManager.authenticate(activity) == null) return@launch
+            if (authManager.authenticate(activity, pinOnly) == null) return@launch
             viewModel.submit(request)
         }
     }
@@ -213,7 +301,16 @@ class ExternalSendFragment : Fragment() {
      */
     private fun showTransactionResult(txId: String) {
         if (!isAdded) return
-        startActivity(TransactionResultActivity.createIntent(requireActivity(), Sha256Hash.wrap(txId), false))
+        // A payment to a DashPay user offers their profile when the result is closed, as the
+        // older Send screen does (TransactionResultActivity → DashPayUserBottomSheet).
+        startActivity(
+            TransactionResultActivity.createIntent(
+                requireActivity(),
+                Sha256Hash.wrap(txId),
+                false,
+                viewModel.uiState.value.payeeUserData
+            )
+        )
         viewModel.onResultAcknowledged()
         leaveToHome()
     }
@@ -231,4 +328,21 @@ class ExternalSendFragment : Fragment() {
             }
         }
     }
+}
+
+/**
+ * Whether authenticating an external send of [amount] must use the PIN: at or above the
+ * Settings biometric limit ([biometricLimit], in DASH as [Configuration.getBiometricLimit]
+ * stores it), as the Send screen (`SendCoinsViewModel.allowBiometric`) and the payment-request
+ * screen require. A limit that does not parse requires the PIN.
+ */
+internal fun externalSendRequiresPin(amount: Dash, biometricLimit: Float): Boolean {
+    val limit = try {
+        Dash.parse(biometricLimit.toString())
+    } catch (e: IllegalArgumentException) {
+        return true
+    } catch (e: ArithmeticException) {
+        return true
+    }
+    return !amount.isLessThan(limit)
 }

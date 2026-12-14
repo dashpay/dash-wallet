@@ -19,9 +19,11 @@ package org.dash.wallet.common.ui.enter_amount
 
 import android.content.res.Configuration
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -31,11 +33,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.dash.wallet.common.R
 import org.dash.wallet.common.ui.components.DASH_CURRENCY_CODE
 import org.dash.wallet.common.ui.components.DashButton
 import org.dash.wallet.common.ui.components.DashWalletTheme
+import org.dash.wallet.common.ui.components.ENTER_AMOUNT_MIN_HEIGHT
 import org.dash.wallet.common.ui.components.EnterAmount
 import org.dash.wallet.common.ui.components.LocalDashColors
 import org.dash.wallet.common.ui.components.Size
@@ -72,9 +76,16 @@ fun localizeAmountForDisplay(amount: String, decimalSeparator: Char): String =
  *   toggle by tapping the amounts.
  *
  * The Max and show-balance buttons are shown only when [onMaxClick] / [onBalanceClick] are set.
+ * [currencyPickerShowsAll] and [amountMinHeight] go to [EnterAmount] (`currencyPickerShowsAll`,
+ * `minHeight`).
  *
- * The page fills the space its [modifier] gives it; the flexible gap between the amount and the
- * keypad needs a bounded height (e.g. `Modifier.fillMaxSize()` or `Modifier.weight(1f)`).
+ * The page fills the space its [modifier] gives it, which must be bounded (e.g.
+ * `Modifier.fillMaxSize()` or `Modifier.weight(1f)`). The keypad and [primaryButton] always keep
+ * their full height; the amount part above them takes the height that is left and scrolls when its
+ * content does not fit (a large font scale, a small screen), so the primary button is never
+ * squeezed out of the panel. The keys are sized from the height the page gets
+ * ([numericKeyHeightFor]): Figma's 50 dp where the page has room, down to 40 dp on a short page
+ * (a small phone, a 3-button navigation bar, a screen header above the page).
  *
  * @param keypadEnabled false dims the keypad and ignores taps (e.g. offline, or while the amount is
  *   being validated). It does not affect [primaryButton], which manages its own enabled state.
@@ -96,6 +107,8 @@ fun AmountEntryPage(
     helpTextBottom: String? = null,
     keypadEnabled: Boolean = true,
     onCurrencySelected: ((Int) -> Unit)? = null,
+    currencyPickerShowsAll: Boolean = false,
+    amountMinHeight: Dp = ENTER_AMOUNT_MIN_HEIGHT,
     onPrimaryAmountClick: () -> Unit = {},
     onSecondaryAmountClick: () -> Unit = {},
     onMaxClick: (() -> Unit)? = null,
@@ -106,48 +119,64 @@ fun AmountEntryPage(
 ) {
     val decimalSeparator = remember(locale) { decimalSeparatorFor(locale) }
 
-    Column(modifier = modifier) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            header()
-            EnterAmount(
-                primaryAmount = localizeAmountForDisplay(amount, decimalSeparator),
-                secondaryAmount = secondaryAmount?.let { localizeAmountForDisplay(it, decimalSeparator) } ?: "0",
-                currencyCodes = currencyCodes,
-                selectedCurrencyIndex = selectedCurrencyIndex,
-                locale = locale,
-                helpTextTop = helpTextTop,
-                helpTextBottom = helpTextBottom,
-                showMaxButton = onMaxClick != null,
-                showBalanceButton = onBalanceClick != null,
-                showPrimaryChevron = showPrimaryChevron,
-                showSecondary = secondaryAmount != null,
-                showCurrencyPicker = onCurrencySelected != null,
-                onMaxClick = { onMaxClick?.invoke() },
-                onBalanceClick = { onBalanceClick?.invoke() },
-                onPrimaryAmountClick = onPrimaryAmountClick,
-                onSecondaryAmountClick = onSecondaryAmountClick,
-                onCurrencyPickerSelect = { _, index -> onCurrencySelected?.invoke(index) }
+    BoxWithConstraints(modifier = modifier) {
+        val keyHeight = numericKeyHeightFor(
+            pageHeight = maxHeight,
+            otherContentHeight = numericKeypadChromeHeight(
+                bottomSlotHeight = if (primaryButton != null) PRIMARY_BUTTON_TOP_GAP + Size.Large.minHeight else 0.dp
             )
-            belowAmount()
-        }
-
-        // Empty flexible space between the amount bar and the keypad.
-        Spacer(modifier = Modifier.weight(1f))
-
-        NumericKeyboardCompose(
-            modifier = Modifier.fillMaxWidth(),
-            enabled = keypadEnabled,
-            decimalSeparator = decimalSeparator,
-            onKeyInput = onKeyInput,
-            bottomSlot = primaryButton
         )
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Weighted, so measured after the keypad: it gets what the keypad and its primary button
+            // leave, and scrolls rather than squeezing them. Top-aligned, the space it does not use
+            // stays between the amount and the keypad.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                header()
+                EnterAmount(
+                    primaryAmount = localizeAmountForDisplay(amount, decimalSeparator),
+                    secondaryAmount = secondaryAmount?.let { localizeAmountForDisplay(it, decimalSeparator) } ?: "0",
+                    currencyCodes = currencyCodes,
+                    selectedCurrencyIndex = selectedCurrencyIndex,
+                    locale = locale,
+                    helpTextTop = helpTextTop,
+                    helpTextBottom = helpTextBottom,
+                    showMaxButton = onMaxClick != null,
+                    showBalanceButton = onBalanceClick != null,
+                    showPrimaryChevron = showPrimaryChevron,
+                    showSecondary = secondaryAmount != null,
+                    showCurrencyPicker = onCurrencySelected != null,
+                    currencyPickerShowsAll = currencyPickerShowsAll,
+                    minHeight = amountMinHeight,
+                    onMaxClick = { onMaxClick?.invoke() },
+                    onBalanceClick = { onBalanceClick?.invoke() },
+                    onPrimaryAmountClick = onPrimaryAmountClick,
+                    onSecondaryAmountClick = onSecondaryAmountClick,
+                    onCurrencyPickerSelect = { _, index -> onCurrencySelected?.invoke(index) }
+                )
+                belowAmount()
+            }
+
+            NumericKeyboardCompose(
+                modifier = Modifier.fillMaxWidth(),
+                enabled = keypadEnabled,
+                decimalSeparator = decimalSeparator,
+                keyHeight = keyHeight,
+                onKeyInput = onKeyInput,
+                bottomSlot = primaryButton
+            )
+        }
     }
 }
+
+/** Figma 7639:286: the gap between the last key row and the primary button. */
+private val PRIMARY_BUTTON_TOP_GAP = 20.dp
 
 /**
  * The standard primary action for [AmountEntryPage]'s `primaryButton` slot: a full-width large
@@ -167,7 +196,7 @@ fun ColumnScope.AmountEntryPrimaryButton(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 20.dp, start = 20.dp, end = 20.dp)
+            .padding(top = PRIMARY_BUTTON_TOP_GAP, start = 20.dp, end = 20.dp)
     )
 }
 

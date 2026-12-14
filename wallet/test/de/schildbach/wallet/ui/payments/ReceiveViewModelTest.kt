@@ -72,6 +72,9 @@ class ReceiveViewModelTest {
     private val shieldedFlag = MutableStateFlow<Boolean?>(false)
     private val identity = MutableStateFlow(identityData(hasUsername = false))
 
+    /** The Settings "Advanced mode" switch; most tests cover Advanced mode's tabs. */
+    private val advancedMode = MutableStateFlow(true)
+
     /** What the view model's identity read collects; [identity] unless a test fails it. */
     private var identitySource: Flow<BlockchainIdentityData> = identity
     private val mainDispatcher = UnconfinedTestDispatcher()
@@ -123,7 +126,8 @@ class ReceiveViewModelTest {
             identityConfig,
             dashPayConfig,
             mockk<AnalyticsService>(relaxed = true),
-            supportsPlatform
+            supportsPlatform,
+            advancedMode
         )
     }
 
@@ -131,12 +135,60 @@ class ReceiveViewModelTest {
 
     @Test
     fun `tabsFor shows Shield and Platform only with platform support and the flag, Identity only with a username`() {
-        assertEquals(listOf(CORE), ReceiveViewModel.tabsFor(false, false, false))
-        assertEquals(listOf(CORE), ReceiveViewModel.tabsFor(true, false, false))
-        assertEquals(listOf(CORE), ReceiveViewModel.tabsFor(false, true, false))
-        assertEquals(listOf(CORE, SHIELD, PLATFORM), ReceiveViewModel.tabsFor(true, true, false))
-        assertEquals(listOf(CORE, IDENTITY), ReceiveViewModel.tabsFor(false, false, true))
-        assertEquals(listOf(CORE, SHIELD, PLATFORM, IDENTITY), ReceiveViewModel.tabsFor(true, true, true))
+        assertEquals(listOf(CORE), ReceiveViewModel.tabsFor(false, false, false, advancedMode = true))
+        assertEquals(listOf(CORE), ReceiveViewModel.tabsFor(true, false, false, advancedMode = true))
+        assertEquals(listOf(CORE), ReceiveViewModel.tabsFor(false, true, false, advancedMode = true))
+        assertEquals(listOf(CORE, SHIELD, PLATFORM), ReceiveViewModel.tabsFor(true, true, false, advancedMode = true))
+        assertEquals(listOf(CORE, IDENTITY), ReceiveViewModel.tabsFor(false, false, true, advancedMode = true))
+        assertEquals(
+            listOf(CORE, SHIELD, PLATFORM, IDENTITY),
+            ReceiveViewModel.tabsFor(true, true, true, advancedMode = true)
+        )
+    }
+
+    @Test
+    fun `tabsFor in Basic mode never shows Platform or Identity`() {
+        assertEquals(listOf(CORE), ReceiveViewModel.tabsFor(false, false, false, advancedMode = false))
+        assertEquals(listOf(CORE), ReceiveViewModel.tabsFor(true, false, true, advancedMode = false))
+        assertEquals(listOf(CORE, SHIELD), ReceiveViewModel.tabsFor(true, true, false, advancedMode = false))
+        assertEquals(listOf(CORE, SHIELD), ReceiveViewModel.tabsFor(true, true, true, advancedMode = false))
+    }
+
+    @Test
+    fun `Basic mode shows Core and Shield, never reading Platform or the identity ID`() {
+        advancedMode.value = false
+        shieldedFlag.value = true
+        identity.value = identityData(hasUsername = true)
+        val viewModel = buildViewModel()
+        viewModel.refresh()
+        assertEquals(listOf(CORE, SHIELD), viewModel.uiState.value.tabs)
+        // The username row stays: it is a DashPay feature, not the Identity balance.
+        assertEquals("johndoe", viewModel.uiState.value.username)
+
+        // Tabs Basic mode does not show cannot be selected.
+        viewModel.selectTab(PLATFORM)
+        viewModel.selectTab(IDENTITY)
+        assertEquals(CORE, viewModel.uiState.value.selectedTab)
+        assertEquals(CORE_ADDRESS, viewModel.uiState.value.address)
+        assertTrue(PLATFORM !in reads)
+        assertTrue(IDENTITY !in reads)
+    }
+
+    @Test
+    fun `turning Advanced mode off while Platform is selected falls back to Core`() {
+        shieldedFlag.value = true
+        val viewModel = buildViewModel()
+        viewModel.selectTab(PLATFORM)
+        assertEquals(PLATFORM_ADDRESS, viewModel.uiState.value.address)
+
+        advancedMode.value = false
+        val state = viewModel.uiState.value
+        assertEquals(listOf(CORE, SHIELD), state.tabs)
+        assertEquals(CORE, state.selectedTab)
+        assertEquals(CORE_ADDRESS, state.address)
+
+        advancedMode.value = true
+        assertEquals(listOf(CORE, SHIELD, PLATFORM), viewModel.uiState.value.tabs)
     }
 
     @Test

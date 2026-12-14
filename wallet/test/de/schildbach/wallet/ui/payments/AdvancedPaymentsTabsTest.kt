@@ -45,6 +45,20 @@ class AdvancedPaymentsTabsTest {
     }
 
     @Test
+    fun `the payments screen's tabs follow the mode`() {
+        // Advanced mode: Internal wherever Platform is supported, whatever the flag.
+        for (flag in listOf(true, false, null)) {
+            assertEquals(threeTabs, paymentsTabIds(supportsPlatform = true, advancedMode = true, shieldedFlag = flag))
+        }
+        assertEquals(twoTabs, paymentsTabIds(supportsPlatform = false, advancedMode = true, shieldedFlag = true))
+        // Basic mode: Internal (Core <-> Shielded) only with the shielded flag read as on.
+        assertEquals(threeTabs, paymentsTabIds(supportsPlatform = true, advancedMode = false, shieldedFlag = true))
+        assertEquals(twoTabs, paymentsTabIds(supportsPlatform = true, advancedMode = false, shieldedFlag = false))
+        assertEquals(twoTabs, paymentsTabIds(supportsPlatform = true, advancedMode = false, shieldedFlag = null))
+        assertEquals(twoTabs, paymentsTabIds(supportsPlatform = false, advancedMode = false, shieldedFlag = true))
+    }
+
+    @Test
     fun `a stored Internal tab opens Receive when Basic mode has two tabs`() {
         val basicTwoTabs = PaymentsFragment.tabIdsFor(showInternalTab = false)
         assertEquals(0, AdvancedPaymentsFragment.positionOf(basicTwoTabs, ACTIVE_TAB_INTERNAL))
@@ -61,9 +75,18 @@ class AdvancedPaymentsTabsTest {
     }
 
     @Test
-    fun `the bottom navigation shows on the Receive tab only`() {
+    fun `page item ids never reuse the positional ids of earlier releases`() {
+        // Earlier releases keyed the pages by position: 0 Receive, 1 Internal, 2 Send.
+        val positional = threeTabs.indices.map { it.toLong() }
+        val ids = threeTabs.map { AdvancedPaymentsFragment.pageItemId(it) }
+        assertTrue(ids.none { it in positional })
+        assertEquals(ids.size, ids.toSet().size)
+    }
+
+    @Test
+    fun `the bottom navigation shows on the Receive and Send tabs, not on Internal`() {
         assertTrue(AdvancedPaymentsFragment.showsBottomNavigation(ACTIVE_TAB_RECEIVE))
+        assertTrue(AdvancedPaymentsFragment.showsBottomNavigation(ACTIVE_TAB_PAY))
         assertFalse(AdvancedPaymentsFragment.showsBottomNavigation(ACTIVE_TAB_INTERNAL))
-        assertFalse(AdvancedPaymentsFragment.showsBottomNavigation(ACTIVE_TAB_PAY))
     }
 }

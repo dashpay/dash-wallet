@@ -19,6 +19,11 @@ package de.schildbach.wallet.ui.payments.send
 
 import androidx.datastore.preferences.core.Preferences
 import de.schildbach.wallet.data.WalletData
+import de.schildbach.wallet.service.platform.sdk.ContactAddressAlreadyPaidException
+import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
+import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddressProvider
+import de.schildbach.wallet.service.platform.sdk.ContactPaymentNotRecordableException
+import de.schildbach.wallet.service.platform.sdk.ContactSendSignals
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
 import de.schildbach.wallet.service.platform.sdk.NotSentReason
@@ -50,7 +55,9 @@ import javax.inject.Singleton
  * when the confirm sheet opened ([ExternalSendService.currentWalletIdOrNull]); the send is
  * refused unless it is still the bound one. [coreMaxFee]: for a Core → Core Max only, the fee
  * the confirm sheet took out of [amount] (set when that fee arrives), so the recipient is paid
- * exactly the `amount − fee` it showed; null otherwise. [toString] is redacted.
+ * exactly the `amount − fee` it showed; null otherwise. [contactPayment]: a contact payment's
+ * DIP-15 contact address (Core → Core only; [destination] is that address), claimed and marked
+ * used around the send ([ContactPaymentSendGuard]). [toString] is redacted.
  */
 data class ExternalSendRequest(
     val source: SendBalance,
@@ -58,9 +65,28 @@ data class ExternalSendRequest(
     val amount: Dash,
     val isMax: Boolean,
     val expectedWalletIdHex: String?,
-    val coreMaxFee: Dash? = null
+    val coreMaxFee: Dash? = null,
+    val contactPayment: ContactPaymentAddress? = null
 ) {
     override fun toString(): String = "ExternalSendRequest($source → $destination, <redacted>, isMax=$isMax)"
+}
+
+/**
+ * Runs a contact payment's send around its contact address, as the older Send screen does
+ * ([ContactPaymentAddressProvider.sendThenMarkUsed]): the address is claimed before the send,
+ * marked used once the payment may have gone out, and given back only when the send provably
+ * broadcast nothing.
+ */
+fun interface ContactPaymentSendGuard {
+    suspend fun send(
+        payment: ContactPaymentAddress,
+        send: suspend (signals: ContactSendSignals) -> ExternalSendResult
+    ): ExternalSendResult
+
+    companion object {
+        /** No claim or marking: for tests that send no contact payments. */
+        internal val NONE = ContactPaymentSendGuard { _, send -> send(ContactSendSignals { }) }
+    }
 }
 
 /** The one external send the app runs at a time, as [ExternalSendExecutor] reports it. */
@@ -140,15 +166,22 @@ internal class DashPayConfigInFlightMarker(
 class ExternalSendExecutor internal constructor(
     private val service: ExternalSendService,
     private val marker: ExternalSendInFlightMarker,
-    private val applicationScope: CoroutineScope
+    private val applicationScope: CoroutineScope,
+    private val contactGuard: ContactPaymentSendGuard = ContactPaymentSendGuard.NONE
 ) {
     @Inject
     constructor(
         service: ExternalSendService,
         dashPayConfig: DashPayConfig,
         walletData: WalletData,
-        applicationScope: CoroutineScope
-    ) : this(service, DashPayConfigInFlightMarker(dashPayConfig), applicationScope) {
+        applicationScope: CoroutineScope,
+        contactAddresses: ContactPaymentAddressProvider
+    ) : this(
+        service,
+        DashPayConfigInFlightMarker(dashPayConfig),
+        applicationScope,
+        ContactPaymentSendGuard { payment, send -> contactAddresses.sendThenMarkUsed(payment) { send(it) } }
+    ) {
         walletData.attachOnWalletWipedListener { forgetWalletState() }
     }
 
@@ -271,14 +304,7 @@ class ExternalSendExecutor internal constructor(
                     result = ExternalSendResult.NotSent(NotSentReason.GENERIC)
                 }
                 if (marked) {
-                    result = service.send(
-                        request.source,
-                        request.destination,
-                        request.amount,
-                        request.isMax,
-                        request.expectedWalletIdHex,
-                        request.coreMaxFee
-                    )
+                    result = sendRequest(request)
                 }
             } catch (e: CancellationException) {
                 // The application scope is never cancelled in practice; if it is, the outcome
@@ -361,6 +387,58 @@ class ExternalSendExecutor internal constructor(
             // Left set: the next process warns once more (conservative).
             log.warn("external send: could not clear the in-flight marker ({})", safeErrorSummary(e))
         }
+    }
+
+    private suspend fun serviceSend(request: ExternalSendRequest): ExternalSendResult = service.send(
+        request.source,
+        request.destination,
+        request.amount,
+        request.isMax,
+        request.expectedWalletIdHex,
+        request.coreMaxFee
+    )
+
+    /**
+     * The send of [request]. A contact payment runs inside [contactGuard], which claims its
+     * address first: a Not sent (provably nothing broadcast) gives the address back for the
+     * retry; any other outcome marks it used. An address the guard finds paid or being paid
+     * already sends nothing ([NotSentReason.CONTACT_ADDRESS_USED]: the screen resolves the
+     * contact's next one); one it cannot record durably sends nothing either.
+     */
+    private suspend fun sendRequest(request: ExternalSendRequest): ExternalSendResult {
+        val payment = request.contactPayment ?: return serviceSend(request)
+        return try {
+            contactGuard.send(payment) { signals ->
+                when (val result = serviceSend(request)) {
+                    is ExternalSendResult.NotSent -> {
+                        signals.notBroadcast()
+                        throw NotSentToContact(result)
+                    }
+                    is ExternalSendResult.Sent -> {
+                        signals.broadcast(result.txIdOrNull)
+                        result
+                    }
+                    else -> {
+                        // May have gone out: the address is spent either way.
+                        signals.broadcast(null)
+                        result
+                    }
+                }
+            }
+        } catch (e: NotSentToContact) {
+            e.result
+        } catch (e: ContactAddressAlreadyPaidException) {
+            log.info("external send: the contact's address was already paid or claimed; not sent")
+            ExternalSendResult.NotSent(NotSentReason.CONTACT_ADDRESS_USED)
+        } catch (e: ContactPaymentNotRecordableException) {
+            log.warn("external send: the contact's address could not be claimed durably; not sent")
+            ExternalSendResult.NotSent(NotSentReason.GENERIC)
+        }
+    }
+
+    /** A contact payment's Not sent, carried out of [contactGuard] so its address is given back. */
+    private class NotSentToContact(val result: ExternalSendResult.NotSent) : Exception() {
+        override fun fillInStackTrace(): Throwable = this
     }
 
     private fun kindOf(destination: SendDestination): String = destination::class.java.simpleName
