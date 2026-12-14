@@ -118,10 +118,6 @@ class ExternalSendActions(
 @Composable
 fun ExternalSendScreen(uiState: ExternalSendUIState, actions: ExternalSendActions) {
     val colors = LocalDashColors.current
-    // The user's own show / hide of the balance (null: as the Autohide Balance setting says),
-    // held here so it lasts the whole payment: the amount page is left for the address page
-    // when the recipient is edited, and comes back with the balance as the user left it.
-    var balanceToggled by rememberSaveable { mutableStateOf<Boolean?>(null) }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -134,7 +130,7 @@ fun ExternalSendScreen(uiState: ExternalSendUIState, actions: ExternalSendAction
             } else {
                 AddressPage(uiState, actions)
             }
-            ExternalSendStep.AMOUNT -> AmountPage(uiState, actions, balanceToggled) { balanceToggled = it }
+            ExternalSendStep.AMOUNT -> AmountPage(uiState, actions)
         }
 
         if (uiState.showSourceSheet && uiState.step == ExternalSendStep.AMOUNT) {
@@ -162,6 +158,8 @@ fun ExternalSendScreen(uiState: ExternalSendUIState, actions: ExternalSendAction
 /** While a chosen contact's address is resolved: checking, a retry, or why they cannot be paid. */
 @Composable
 private fun ContactLookupPage(uiState: ExternalSendUIState, actions: ExternalSendActions) {
+    val colors = LocalDashColors.current
+    val name = (uiState.payee as? PayeeLookup.NotContact)?.userData?.dashPayProfile?.username
     Column(modifier = Modifier.fillMaxSize()) {
         TopNavBase(
             leadingIcon = MyImages.MenuChevron,
@@ -176,43 +174,28 @@ private fun ContactLookupPage(uiState: ExternalSendUIState, actions: ExternalSen
                 .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            ContactStatus(uiState, actions.onRetryPayee)
+            when (uiState.payee) {
+                null -> StatusText(stringResource(R.string.external_send_contact_resolving), colors.textSecondary)
+                PayeeLookup.Unavailable -> {
+                    StatusText(stringResource(R.string.external_send_contact_resolve_failed), colors.red)
+                    DashButton(
+                        text = stringResource(R.string.button_retry),
+                        style = Style.TintedBlue,
+                        size = Size.Small,
+                        stretch = false,
+                        onClick = actions.onRetryPayee
+                    )
+                }
+                is PayeeLookup.NotContact -> StatusText(
+                    stringResource(
+                        R.string.external_send_contact_not_contact,
+                        name ?: stringResource(R.string.external_send_contact_this_user)
+                    ),
+                    colors.red
+                )
+                is PayeeLookup.Contact -> {}
+            }
         }
-    }
-}
-
-/**
- * A chosen contact's ([ExternalSendUIState.contactUserId]) address lookup: checking, a retry
- * when it could not be read, or why they cannot be paid; nothing once resolved. Shown on the
- * lookup page, and on the amount page when a contact address turned out paid and the next one
- * is looked up there ([ExternalSendViewModel.onResultAcknowledged]).
- */
-@Composable
-private fun ContactStatus(uiState: ExternalSendUIState, onRetry: () -> Unit) {
-    val colors = LocalDashColors.current
-    when (val payee = uiState.payee) {
-        null -> StatusText(stringResource(R.string.external_send_contact_resolving), colors.textSecondary)
-        PayeeLookup.Unavailable -> Column(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            StatusText(stringResource(R.string.external_send_contact_resolve_failed), colors.red)
-            DashButton(
-                text = stringResource(R.string.button_retry),
-                style = Style.TintedBlue,
-                size = Size.Small,
-                stretch = false,
-                onClick = onRetry
-            )
-        }
-        is PayeeLookup.NotContact -> StatusText(
-            stringResource(
-                R.string.external_send_contact_not_contact,
-                payee.userData?.dashPayProfile?.username ?: stringResource(R.string.external_send_contact_this_user)
-            ),
-            colors.red
-        )
-        is PayeeLookup.Contact -> {}
     }
 }
 
@@ -321,12 +304,7 @@ private fun ClipboardEntries(entries: List<String>, onSelected: (String) -> Unit
 // ── Amount page ─────────────────────────────────────────────────────────────
 
 @Composable
-private fun AmountPage(
-    uiState: ExternalSendUIState,
-    actions: ExternalSendActions,
-    balanceToggled: Boolean?,
-    onBalanceToggled: (Boolean) -> Unit
-) {
+private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendActions) {
     val fiatCode = uiState.fiatCode
     val codes = remember(fiatCode) { currencyCodesFor(fiatCode) }
     Column(modifier = Modifier.fillMaxSize()) {
@@ -362,7 +340,7 @@ private fun AmountPage(
             onMaxClick = if (uiState.maxSendable != null) actions.onMaxClick else null,
             belowAmount = {
                 Spacer(modifier = Modifier.height(20.dp))
-                FromToCards(uiState, actions, balanceToggled, onBalanceToggled)
+                FromToCards(uiState, actions)
                 AmountProblemText(uiState.amountProblem)
                 IdentityStatus(uiState, actions.onRetryIdentity)
                 PayeeStatus(uiState, actions.onRetryPayee)
@@ -408,16 +386,12 @@ private fun BalanceRevealToggle(revealed: Boolean, onToggle: () -> Unit) {
 
 /** Figma 7059:48453: the From card over the To card, a small down-arrow badge between them. */
 @Composable
-private fun FromToCards(
-    uiState: ExternalSendUIState,
-    actions: ExternalSendActions,
-    balanceToggled: Boolean?,
-    onBalanceToggled: (Boolean) -> Unit
-) {
+private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActions) {
     val colors = LocalDashColors.current
     val destination = uiState.destination ?: return
     // Opens as the Autohide Balance setting says (masked until it is read, and when it cannot
-    // be); the user's own show / hide ([balanceToggled]) then wins for the rest of the payment.
+    // be); the user's own show / hide then wins, kept while the screen is (re)created.
+    var balanceToggled by rememberSaveable { mutableStateOf<Boolean?>(null) }
     val balanceRevealed = balanceToggled ?: (uiState.autoHideBalance == false)
     Box(modifier = Modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -442,7 +416,7 @@ private fun FromToCards(
                             // balance or its fiat value to a bystander.
                             BalanceRevealToggle(
                                 revealed = balanceRevealed,
-                                onToggle = { onBalanceToggled(!balanceRevealed) }
+                                onToggle = { balanceToggled = !balanceRevealed }
                             )
                             Spacer(modifier = Modifier.size(8.dp))
                             Column(horizontalAlignment = Alignment.End) {
@@ -578,16 +552,9 @@ private fun DirectionRow(
     }
 }
 
-/**
- * The payee lookup under the cards: a chosen contact's ([ContactStatus]), or a link's DashPay
- * user: checking, or a retry when it could not be read.
- */
+/** The lookup of a link's DashPay user under the cards: checking, or a retry when it could not be read. */
 @Composable
 private fun PayeeStatus(uiState: ExternalSendUIState, onRetry: () -> Unit) {
-    if (uiState.contactUserId != null) {
-        ContactStatus(uiState, onRetry)
-        return
-    }
     val username = uiState.payeeUsername ?: return
     val colors = LocalDashColors.current
     when (uiState.payee) {

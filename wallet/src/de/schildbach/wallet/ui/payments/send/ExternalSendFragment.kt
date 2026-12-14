@@ -308,7 +308,7 @@ class ExternalSendFragment : Fragment() {
                 requireActivity(),
                 Sha256Hash.wrap(txId),
                 false,
-                viewModel.uiState.value.resultPayee
+                viewModel.uiState.value.payeeUserData
             )
         )
         viewModel.onResultAcknowledged()

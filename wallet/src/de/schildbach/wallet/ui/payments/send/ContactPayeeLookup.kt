@@ -19,7 +19,6 @@ package de.schildbach.wallet.ui.payments.send
 
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.dao.DashPayContactRequestDao
-import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddressProvider
@@ -77,11 +76,10 @@ fun interface ContactPayeeResolver {
  *    unused address of the channel they opened to us
  *    ([ContactPaymentAddressProvider.nextAddress]);
  *  - anyone else is a [PayeeLookup.NotContact], with their profile from the local data or, failing
- *    that, the network (a failed or empty search only loses the profile sheet). A user the
- *    network search finds to have sent us a request is a contact all the same.
+ *    that, the network (a failed or empty search only loses the profile sheet).
  *
  * Usernames are compared as DPNS compares them ([Names.normalizeString]). Fail-closed: when the
- * local data (our identity included) cannot be read, or a contact's address cannot be resolved, the answer is
+ * local data cannot be read, or a contact's address cannot be resolved, the answer is
  * [PayeeLookup.Unavailable] and nothing is paid, never the link's address instead.
  */
 class ContactPayeeLookup internal constructor(
@@ -98,16 +96,10 @@ class ContactPayeeLookup internal constructor(
     constructor(
         platformRepo: PlatformRepo,
         identityRepository: IdentityRepository,
-        identityConfig: BlockchainIdentityConfig,
         contactRequestDao: DashPayContactRequestDao,
         addressProvider: ContactPaymentAddressProvider
     ) : this(
-        // IdentityRepository.hasIdentity reads the stored id as absent when the store cannot be
-        // read, which would pay the link's address: read it again, throwing on that failure.
-        hasIdentity = {
-            identityRepository.hasIdentity() ||
-                identityConfig.getPreservingErrors(BlockchainIdentityConfig.IDENTITY_ID) != null
-        },
+        hasIdentity = identityRepository::hasIdentity,
         ownUsername = { if (identityRepository.hasUsername()) identityRepository.getUsername() else null },
         localUser = platformRepo::localContactByNormalizedUsername,
         localUserById = platformRepo::getLocalUserDataByUserId,
@@ -159,7 +151,7 @@ class ContactPayeeLookup internal constructor(
             return PayeeLookup.Unavailable
         }
         if (local?.requestReceived == true) return contactOf(local)
-        return local?.let { PayeeLookup.NotContact(it) } ?: fromNetwork(username)
+        return local?.let { PayeeLookup.NotContact(it) } ?: notContactFromNetwork(username)
     }
 
     override suspend fun lookupUserId(userId: String): PayeeLookup {
@@ -189,23 +181,16 @@ class ContactPayeeLookup internal constructor(
         return address?.let { PayeeLookup.Contact(contact, it) } ?: PayeeLookup.Unavailable
     }
 
-    /**
-     * The user as the network search finds them, when the local profiles did not. The search
-     * attaches the contact requests this wallet holds, so a contact whose profile is not stored
-     * yet is still found to be one ([UsernameSearchResult.requestReceived]) and paid at their
-     * contact address, as the older Send screen does (SendCoinsViewModel.loadUserDataByUsername).
-     */
-    private suspend fun fromNetwork(username: String): PayeeLookup {
+    private suspend fun notContactFromNetwork(username: String): PayeeLookup {
         val profile = try {
             networkUser(username)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Not a contact as far as the local data says; only the profile sheet is lost.
+            // Not a contact either way (the local data says so); only the profile sheet is lost.
             log.info("profile search for a payment link's user failed", e)
             null
         }
-        if (profile?.requestReceived == true) return contactOf(profile)
         return PayeeLookup.NotContact(profile)
     }
 }

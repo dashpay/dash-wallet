@@ -18,7 +18,6 @@
 package de.schildbach.wallet.ui.payments.send
 
 import androidx.datastore.preferences.core.Preferences
-import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.data.WalletData
 import de.schildbach.wallet.service.platform.sdk.ContactAddressAlreadyPaidException
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
@@ -58,9 +57,7 @@ import javax.inject.Singleton
  * the confirm sheet took out of [amount] (set when that fee arrives), so the recipient is paid
  * exactly the `amount − fee` it showed; null otherwise. [contactPayment]: a contact payment's
  * DIP-15 contact address (Core → Core only; [destination] is that address), claimed and marked
- * used around the send ([ContactPaymentSendGuard]). [payee]: the DashPay user this request
- * pays, when it is known (a contact, or a link naming a user), whose profile is offered when
- * this request's outcome is closed; it plays no part in the send. [toString] is redacted.
+ * used around the send ([ContactPaymentSendGuard]). [toString] is redacted.
  */
 data class ExternalSendRequest(
     val source: SendBalance,
@@ -69,8 +66,7 @@ data class ExternalSendRequest(
     val isMax: Boolean,
     val expectedWalletIdHex: String?,
     val coreMaxFee: Dash? = null,
-    val contactPayment: ContactPaymentAddress? = null,
-    val payee: UsernameSearchResult? = null
+    val contactPayment: ContactPaymentAddress? = null
 ) {
     override fun toString(): String = "ExternalSendRequest($source → $destination, <redacted>, isMax=$isMax)"
 }
