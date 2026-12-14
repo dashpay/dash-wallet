@@ -149,6 +149,22 @@ internal const val REASON_PRE_BROADCAST_ASSET_LOCK_SIGNING =
 
 /**
  * [classifyBroadcastFailure] reason for
+ * [DashSdkError.PlatformWallet.IdentityFundingBelowMinimum], and the reason the
+ * identity registration paths give when their own check against Rust's
+ * `fundingMinimumCredits` (SDK 5.2.0-int05 `NewIdentityKeySet`) refuses first:
+ * the funding is below what the new identity's keys need at the network's
+ * protocol version. Nothing new was sent: a fresh registration built no asset
+ * lock, and a resume withheld its relay (the lock stays tracked). Retrying as
+ * it is cannot help.
+ */
+internal const val REASON_IDENTITY_FUNDING_BELOW_MINIMUM =
+    "pre-broadcast: the identity funding is below what the new identity's keys need"
+
+/** True for [REASON_IDENTITY_FUNDING_BELOW_MINIMUM]. */
+fun isIdentityFundingBelowMinimumReason(reason: String?): Boolean = reason == REASON_IDENTITY_FUNDING_BELOW_MINIMUM
+
+/**
+ * [classifyBroadcastFailure] reason for
  * [DashSdkError.PlatformWallet.ShieldedIdentityDebitPending]: an EARLIER identity-funded
  * shield (Type 21) is still unresolved, so the SDK neither built nor broadcast this one.
  * Nothing was submitted; the same request works once shielded sync has reconciled the
@@ -237,6 +253,12 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
     // message embeds an arbitrary diagnostic ("Insufficient funds", "no private key stored",
     // …) that must never turn it into NotBroadcast.
     isSubmissionOutcomeUnconfirmed(t) -> SdkWriteResult.Ambiguous(t)
+    // SDK 5.2.0-int05 (native code 100): refused before any asset lock was built
+    // (registerWithWalletFunding), or a resume that withheld its relay with the lock still
+    // tracked (resumeWithExistingAssetLock). Either way this call sent nothing, and Rust
+    // classes it not retryable as it is.
+    t is DashSdkError.PlatformWallet.IdentityFundingBelowMinimum ->
+        SdkWriteResult.NotBroadcast(REASON_IDENTITY_FUNDING_BELOW_MINIMUM, t)
     // Raised by the Platform → Shielded shield while fetching the input nonces, before
     // building (rs-platform-wallet `map_shield_input_fetch_error`): nothing was built or
     // broadcast. Checked through the cause chain, but only after the unconfirmed arm above.

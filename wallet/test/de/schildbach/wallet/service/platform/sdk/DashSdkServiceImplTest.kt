@@ -27,6 +27,7 @@ import org.bitcoinj.params.OuzoDevNetParams
 import org.bitcoinj.params.RegTestParams
 import org.bitcoinj.params.TestNet3Params
 import org.dashfoundation.dashsdk.Network
+import org.dashfoundation.dashsdk.identity.KeyType
 import org.dashfoundation.dashsdk.wallet.CoreTransactionBuilder.AccountType
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -436,7 +437,7 @@ class DashSdkServiceImplTest {
         val report = healIdentityKeys(
             candidates = listOf(key(0), key(1)),
             hasPrivateKey = { true },
-            deriveKeyPair = { derives++; error("must not derive") },
+            deriveKeyPair = { _, _ -> derives++; error("must not derive") },
             storePrivateKey = { _, _ -> error("must not store") }
         )
 
@@ -459,8 +460,9 @@ class DashSdkServiceImplTest {
         val report = healIdentityKeys(
             candidates = listOf(candidate),
             hasPrivateKey = { false },
-            deriveKeyPair = { keyIndex ->
+            deriveKeyPair = { keyIndex, keyType ->
                 assertEquals(2, keyIndex) // slot = the on-chain key id
+                assertEquals(KeyType.ECDSA_SECP256K1, keyType) // the row's own type
                 scalar to candidate.publicKeyData.copyOf()
             },
             storePrivateKey = { hex, priv ->
@@ -489,7 +491,7 @@ class DashSdkServiceImplTest {
             candidates = listOf(key(0)),
             hasPrivateKey = { false },
             // Derived public key differs from the on-chain key: foreign key.
-            deriveKeyPair = { scalar to ByteArray(33) { 0x7F } },
+            deriveKeyPair = { _, _ -> scalar to ByteArray(33) { 0x7F } },
             storePrivateKey = { _, _ -> stored = true }
         )
 
@@ -511,7 +513,7 @@ class DashSdkServiceImplTest {
                 key(1).copy(disabled = true)
             ),
             hasPrivateKey = { false },
-            deriveKeyPair = { error("must not derive") },
+            deriveKeyPair = { _, _ -> error("must not derive") },
             storePrivateKey = { _, _ -> error("must not store") }
         )
 
@@ -530,7 +532,7 @@ class DashSdkServiceImplTest {
         val report = healIdentityKeys(
             candidates = listOf(key(0), key(1), key(2)),
             hasPrivateKey = { false },
-            deriveKeyPair = { keyIndex -> ByteArray(32) to ByteArray(33) { keyIndex.toByte() } },
+            deriveKeyPair = { keyIndex, _ -> ByteArray(32) to ByteArray(33) { keyIndex.toByte() } },
             storePrivateKey = { hex, _ ->
                 if (hex == key(1).publicKeyHex) throw RuntimeException("UserNotAuthenticated")
             }
@@ -545,11 +547,45 @@ class DashSdkServiceImplTest {
     }
 
     @Test
+    fun healIdentityKeys_derivesEachRowInItsOwnKeyType() = runBlocking {
+        // An int05 identity: ML-DSA-65 own keys beside an ECDSA DashPay key.
+        val mlDsa = IdentityKeyCandidate(keyId = 0, publicKeyData = ByteArray(32) { 1 }, keyType = KeyType.ML_DSA_65)
+        val ecdsa = IdentityKeyCandidate(keyId = 1, publicKeyData = ByteArray(33) { 2 })
+        val derived = mutableListOf<Pair<Int, KeyType>>()
+
+        val report = healIdentityKeys(
+            candidates = listOf(mlDsa, ecdsa),
+            hasPrivateKey = { false },
+            deriveKeyPair = { keyIndex, keyType ->
+                derived += keyIndex to keyType
+                val data = if (keyIndex == 0) mlDsa.publicKeyData else ecdsa.publicKeyData
+                ByteArray(32) to data.copyOf()
+            },
+            storePrivateKey = { _, _ -> }
+        )
+
+        assertEquals(listOf(0 to KeyType.ML_DSA_65, 1 to KeyType.ECDSA_SECP256K1), derived)
+        assertEquals(IdentityKeyHealReport(2, healthy = 0, repaired = 2, watchOnly = 0, failed = 0), report)
+    }
+
+    @Test
+    fun healIdentityKeys_unknownKeyType_watchOnly_neverDerived() = runBlocking {
+        val report = healIdentityKeys(
+            candidates = listOf(key(0).copy(keyType = null)),
+            hasPrivateKey = { false },
+            deriveKeyPair = { _, _ -> error("must not derive") },
+            storePrivateKey = { _, _ -> error("must not store") }
+        )
+
+        assertEquals(IdentityKeyHealReport(1, healthy = 0, repaired = 0, watchOnly = 1, failed = 0), report)
+    }
+
+    @Test
     fun healIdentityKeys_emptyCandidateList_isNotSettled() = runBlocking {
         val report = healIdentityKeys(
             candidates = emptyList(),
             hasPrivateKey = { false },
-            deriveKeyPair = { error("must not derive") },
+            deriveKeyPair = { _, _ -> error("must not derive") },
             storePrivateKey = { _, _ -> error("must not store") }
         )
 

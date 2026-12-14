@@ -33,9 +33,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.core.Utils
 import kotlinx.coroutines.flow.first
-import org.dashfoundation.dashsdk.identity.IdentityKeyPreview
+import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashfoundation.dashsdk.identity.RegistrationKeySet
-import org.dashfoundation.dashsdk.identity.RegistrationKeys
 import org.dashj.platform.dpp.identifier.Identifier
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -97,13 +96,31 @@ interface L1InviteSource {
     suspend fun managedIdentityCount(walletIdHex: String): Int
 
     /**
-     * Derive the full canonical registration key SET for [identityIndex].
-     * Same contract as [TransparentUsernameSource.previewRegistrationKeySet],
-     * with the DashPay choice fixed: this seam serves only [claimInvitation],
-     * which registers a BRAND-NEW identity (see its KDoc), so the set always
-     * includes the DashPay ENCRYPTION/DECRYPTION pair.
+     * The keys the invitee's new identity at [identityIndex] registers:
+     * `IdentityRegistration.newIdentityKeys` plus the DashPay
+     * ENCRYPTION/DECRYPTION pair, every private key passed to [store] before
+     * this returns ([deriveNewRegistrationKeys]). The pair is always
+     * included: this seam serves only [claimInvitation], which registers a
+     * BRAND-NEW identity (see its KDoc). Nothing is sent.
      */
-    suspend fun previewRegistrationKeySet(walletIdHex: String, identityIndex: Int): List<IdentityKeyPreview>
+    suspend fun newRegistrationKeys(
+        walletIdHex: String,
+        identityIndex: Int,
+        store: IdentityKeyStore
+    ): PreparedRegistrationKeys
+
+    /**
+     * Re-derives each of [rows]' private keys by its own key type, checked
+     * against the row's data, and passes it to [store]
+     * ([rederiveRegistrationKeys]): a retried claim re-stores the keys of the
+     * rows it already prepared rather than asking Rust for a set again.
+     */
+    suspend fun restoreRegistrationKeys(
+        walletIdHex: String,
+        identityIndex: Int,
+        rows: List<IdentityPubkey>,
+        store: IdentityKeyStore
+    )
 
     /**
      * Persist ONE registration key's private scalar into the SDK's
@@ -122,14 +139,14 @@ interface L1InviteSource {
      * This is a FIRST commit, not a resume: the inviter's `createInvitation`
      * registers no identity at all (it only funds the voucher), and the voucher
      * is single-use, so the claim is the only transition that ever commits this
-     * identity's key set. [keys] is therefore the SIX-key set including the
-     * DashPay ENCRYPTION/DECRYPTION pair.
+     * identity's key set. [rows] are therefore [PreparedRegistrationKeys.rows]:
+     * the new identity's own keys plus the DashPay ENCRYPTION/DECRYPTION pair.
      */
     suspend fun claimInvitation(
         walletIdHex: String,
         uri: String,
         identityIndex: Int,
-        keys: List<IdentityKeyPreview>,
+        rows: List<IdentityPubkey>,
         nowUnix: Long
     ): ByteArray
 }
@@ -233,21 +250,20 @@ internal class DashSdkL1InviteSource(
     override suspend fun managedIdentityCount(walletIdHex: String): Int =
         wallet(walletIdHex).inMemoryIdentityIds().size
 
-    override suspend fun previewRegistrationKeySet(
+    override suspend fun newRegistrationKeys(
         walletIdHex: String,
-        identityIndex: Int
-    ): List<IdentityKeyPreview> {
-        val manager = manager()
-        return manager.identityRegistration.previewRegistrationKeySet(
-            walletHandle = wallet(walletIdHex).handle,
-            mnemonicResolverHandle = manager.mnemonicResolverHandle,
-            identityIndex = identityIndex,
-            // The claim is a fresh key-set commit, so derive the DashPay
-            // ENCRYPTION/DECRYPTION pair too — the SDK default (-1) would give
-            // only the base four and leave the claimed identity unable to send
-            // contact requests through the SDK.
-            count = RegistrationKeys.keyCount(includeDashPayKeys = true)
-        )
+        identityIndex: Int,
+        store: IdentityKeyStore
+    ): PreparedRegistrationKeys =
+        deriveNewRegistrationKeys(manager(), wallet(walletIdHex).handle, identityIndex, includeDashPayKeys = true, store)
+
+    override suspend fun restoreRegistrationKeys(
+        walletIdHex: String,
+        identityIndex: Int,
+        rows: List<IdentityPubkey>,
+        store: IdentityKeyStore
+    ) {
+        rederiveRegistrationKeys(manager(), walletId(walletIdHex), identityIndex, rows, store)
     }
 
     override suspend fun storeIdentityPrivateKey(
@@ -262,7 +278,7 @@ internal class DashSdkL1InviteSource(
         walletIdHex: String,
         uri: String,
         identityIndex: Int,
-        keys: List<IdentityKeyPreview>,
+        rows: List<IdentityPubkey>,
         nowUnix: Long
     ): ByteArray {
         val manager = manager()
@@ -273,7 +289,7 @@ internal class DashSdkL1InviteSource(
             // claimInvitation now takes a RegistrationKeySet (identityIndex +
             // rows) rather than a bare row list — mirror the transparent
             // username path's wrapping (SdkTransparentUsernameCreation).
-            keys = RegistrationKeySet(identityIndex, registrationRowsFor(keys)),
+            keys = RegistrationKeySet(identityIndex, rows),
             // No Core resolver: the asset-lock's outer signature comes from the
             // voucher key. The identity-key SignerHandle signs the identity
             // create transition.
@@ -623,35 +639,28 @@ class SdkL1InviteCreation internal constructor(
             return notBroadcast("SDK bootstrap/bind lookup failed", t)
         }
 
-        // Identity slot + canonical key set for the invitee's new identity.
-        val identityIndex: Int
-        val keys: List<IdentityKeyPreview>
-        try {
-            identityIndex = source.managedIdentityCount(walletId)
-            keys = source.previewRegistrationKeySet(walletId, identityIndex)
-            check(keys.isNotEmpty()) { "empty registration key set" }
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            return notBroadcast("registration key derivation failed", t)
-        }
-
-        // MANDATORY KEY PERSIST — each registration row's OWN private key into
-        // the SDK's Keystore-backed WalletStorage BEFORE the claim call (the
-        // signer resolves identity keys by LOOKUP, not derivation — same as the
-        // transparent register path). Nothing is spent yet, so a persist
-        // failure is provably pre-broadcast and retry-safe.
+        // Identity slot + the invitee's new identity's keys. MANDATORY KEY
+        // PERSIST — each registration row's OWN private key into the SDK's
+        // Keystore-backed WalletStorage BEFORE the claim call (the signer
+        // resolves identity keys by LOOKUP, not derivation — same as the
+        // transparent register path). newRegistrationKeys hands every private
+        // key to the store while it holds it. Nothing is spent yet, so a
+        // failure is provably pre-broadcast and retry-safe. The voucher's
+        // amount is the inviter's and the wallet does not know it before the
+        // claim, so the funding check against Rust's minimum is the SDK's.
         if (secretWriteFence.isRaised) {
-            keys.forEach { it.privateKey.fill(0) }
             return SdkWriteResult.NotBroadcast(REASON_WALLET_WIPE_IN_PROGRESS)
         }
+        val identityIndex: Int
+        val rows: List<IdentityPubkey>
         try {
-            keys.forEach { key ->
-                source.storeIdentityPrivateKey(walletId, key.publicKeyHex, key.privateKey)
-                key.privateKey.fill(0)
-            }
+            identityIndex = source.managedIdentityCount(walletId)
+            rows = source.newRegistrationKeys(walletId, identityIndex) { pubkeyHex, privateKey ->
+                source.storeIdentityPrivateKey(walletId, pubkeyHex, privateKey)
+            }.rows
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            return notBroadcast("registration key persist failed", t)
+            return notBroadcast("registration key derivation/persist failed", t)
         }
 
         // THE claim spend (imports + spends the voucher) — one attempt, plus
@@ -661,11 +670,11 @@ class SdkL1InviteCreation internal constructor(
             return SdkWriteResult.NotBroadcast(REASON_WALLET_WIPE_IN_PROGRESS)
         }
         val identityId = try {
-            source.claimInvitation(walletId, uri, identityIndex, keys, nowUnixSeconds())
+            source.claimInvitation(walletId, uri, identityIndex, rows, nowUnixSeconds())
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             val retried = if (isKeystoreFalseLockedRefusal(t)) {
-                retryFalseLockedClaim(walletId, uri, identityIndex, t)
+                retryFalseLockedClaim(walletId, uri, identityIndex, rows, t)
             } else {
                 null
             }
@@ -730,6 +739,7 @@ class SdkL1InviteCreation internal constructor(
         walletId: String,
         uri: String,
         identityIndex: Int,
+        rows: List<IdentityPubkey>,
         failure: Throwable
     ): SdkWriteResult<ByteArray>? {
         log.warn(
@@ -758,23 +768,21 @@ class SdkL1InviteCreation internal constructor(
                 identityIndex,
                 delayMs
             )
-            // Fresh preview: the previous attempt zeroed its scalars. Same
-            // DIP-9 index → the same six keys, now stored under whichever
-            // alias the SDK's defect record selects.
-            val keys = try {
-                source.previewRegistrationKeySet(walletId, identityIndex)
-                    .also { check(it.isNotEmpty()) { "empty registration key set" } }
-                    .onEach { key ->
-                        source.storeIdentityPrivateKey(walletId, key.publicKeyHex, key.privateKey)
-                        key.privateKey.fill(0)
-                    }
+            // Re-derive the SAME rows' private keys (the previous attempt's
+            // copies were zeroed), now stored under whichever alias the SDK's
+            // defect record selects. The rows stay the first attempt's: no set
+            // is asked of Rust again.
+            try {
+                source.restoreRegistrationKeys(walletId, identityIndex, rows) { pubkeyHex, privateKey ->
+                    source.storeIdentityPrivateKey(walletId, pubkeyHex, privateKey)
+                }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 log.warn("L1 invite claim retry {}: key re-persist failed; stopping", n, t)
                 return notBroadcast("registration key re-persist failed", t)
             }
             try {
-                val identityId = source.claimInvitation(walletId, uri, identityIndex, keys, nowUnixSeconds())
+                val identityId = source.claimInvitation(walletId, uri, identityIndex, rows, nowUnixSeconds())
                 log.info("L1 invite claim retry {}/{} succeeded", n, CLAIM_RETRY_DELAYS_MS.size)
                 return SdkWriteResult.Broadcast(identityId)
             } catch (t: Throwable) {

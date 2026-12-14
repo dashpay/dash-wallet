@@ -76,6 +76,7 @@ class UsernameSubmitStatusDialogs(
     private var errorDialogShown = false
     private var poolSyncingDialogShown = false
     private var stillConfirmingDialogShown = false
+    private var fundingBelowMinimumDialogShown = false
     private var ambiguousDialogShown = false
     private var navigatedHome = false
 
@@ -121,6 +122,14 @@ class UsernameSubmitStatusDialogs(
                 showPaymentStillConfirmingDialog()
             } else if (!state.usernameSubmittedPaymentStillConfirming) {
                 stillConfirmingDialogShown = false
+            }
+            // The funding is below what Platform needs for the new identity's keys: nothing new
+            // was sent and the same request would be refused again, so no "Try again".
+            if (state.usernameSubmittedFundingBelowMinimum && !fundingBelowMinimumDialogShown) {
+                fundingBelowMinimumDialogShown = true
+                showFundingBelowMinimumDialog()
+            } else if (!state.usernameSubmittedFundingBelowMinimum) {
+                fundingBelowMinimumDialogShown = false
             }
             if (state.usernameSubmittedAmbiguous && !ambiguousDialogShown) {
                 ambiguousDialogShown = true
@@ -170,6 +179,16 @@ class UsernameSubmitStatusDialogs(
             R.drawable.ic_hourglass,
             fragment.getString(R.string.something_wrong_title),
             fragment.getString(R.string.payment_still_confirming),
+            fragment.getString(R.string.button_ok),
+            null
+        ).show(fragment.requireActivity()) { }
+    }
+
+    private fun showFundingBelowMinimumDialog() {
+        AdaptiveDialog.create(
+            R.drawable.ic_error,
+            fragment.getString(R.string.something_wrong_title),
+            fragment.getString(R.string.username_funding_below_minimum),
             fragment.getString(R.string.button_ok),
             null
         ).show(fragment.requireActivity()) { }

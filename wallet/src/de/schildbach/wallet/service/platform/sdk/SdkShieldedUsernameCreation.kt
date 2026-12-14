@@ -37,8 +37,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.dash.wallet.common.money.Dash
 import org.dashfoundation.dashsdk.errors.DashSdkError
-import org.dashfoundation.dashsdk.identity.IdentityKeyPreview
-import org.dashfoundation.dashsdk.identity.RegistrationKeys
+import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
@@ -350,10 +349,11 @@ interface ShieldedUsernameSource {
     suspend fun managedIdentityCount(walletIdHex: String): Int
 
     /**
-     * Derive the full canonical registration key SET (keyId 0 MASTER/AUTH,
-     * 1 CRITICAL/AUTH, 2 HIGH/AUTH, 3 TRANSFER/CRITICAL, 4 ENCRYPTION and
-     * 5 DECRYPTION bound to DashPay's `contactRequest`) for [identityIndex].
-     * Pure compute — no Platform RPCs, nothing persisted.
+     * The keys the new identity at [identityIndex] registers:
+     * `IdentityRegistration.newIdentityKeys` (Rust's own keys for the
+     * network's protocol version) plus the DashPay ENCRYPTION/DECRYPTION pair
+     * at the next free key id, every private key passed to [store] before
+     * this returns ([deriveNewRegistrationKeys]). Nothing is sent.
      *
      * The DashPay pair is always included: BOTH consumers
      * ([createIdentityFromPool] and [createIdentityFromOneTimeKey]) put a
@@ -362,7 +362,11 @@ interface ShieldedUsernameSource {
      * chance to commit the ENCRYPTION key `select_own_encryption_key`
      * requires for SDK-routed contact requests.
      */
-    suspend fun previewRegistrationKeySet(walletIdHex: String, identityIndex: Int): List<IdentityKeyPreview>
+    suspend fun newRegistrationKeys(
+        walletIdHex: String,
+        identityIndex: Int,
+        store: IdentityKeyStore
+    ): PreparedRegistrationKeys
 
     /**
      * Persist the private [privateKey] scalar of ONE registration key
@@ -405,7 +409,7 @@ interface ShieldedUsernameSource {
     suspend fun createIdentityFromPool(
         walletIdHex: String,
         identityIndex: Int,
-        keys: List<IdentityKeyPreview>,
+        rows: List<IdentityPubkey>,
         denominationCredits: Long,
         fallbackAddress21: ByteArray
     ): ByteArray
@@ -428,7 +432,7 @@ interface ShieldedUsernameSource {
         oneTimeSk: ByteArray,
         changeAddressRaw43: ByteArray,
         identityIndex: Int,
-        keys: List<IdentityKeyPreview>,
+        rows: List<IdentityPubkey>,
         denominationCredits: Long,
         fallbackAddress21: ByteArray,
         fundingBirthHeight: Int?
@@ -471,22 +475,12 @@ internal class DashSdkShieldedUsernameSource(
     override suspend fun managedIdentityCount(walletIdHex: String): Int =
         wallet(walletIdHex).inMemoryIdentityIds().size
 
-    override suspend fun previewRegistrationKeySet(
+    override suspend fun newRegistrationKeys(
         walletIdHex: String,
-        identityIndex: Int
-    ): List<IdentityKeyPreview> {
-        val manager = manager()
-        return manager.identityRegistration.previewRegistrationKeySet(
-            walletHandle = wallet(walletIdHex).handle,
-            mnemonicResolverHandle = manager.mnemonicResolverHandle,
-            identityIndex = identityIndex,
-            // Both Type-20 creates commit a fresh key set, so derive the
-            // DashPay ENCRYPTION/DECRYPTION pair too — the SDK default (-1)
-            // would give only the base four and leave the new identity unable
-            // to send contact requests through the SDK.
-            count = RegistrationKeys.keyCount(includeDashPayKeys = true)
-        )
-    }
+        identityIndex: Int,
+        store: IdentityKeyStore
+    ): PreparedRegistrationKeys =
+        deriveNewRegistrationKeys(manager(), wallet(walletIdHex).handle, identityIndex, includeDashPayKeys = true, store)
 
     override suspend fun storeIdentityPrivateKey(
         walletIdHex: String,
@@ -521,13 +515,13 @@ internal class DashSdkShieldedUsernameSource(
     override suspend fun createIdentityFromPool(
         walletIdHex: String,
         identityIndex: Int,
-        keys: List<IdentityKeyPreview>,
+        rows: List<IdentityPubkey>,
         denominationCredits: Long,
         fallbackAddress21: ByteArray
     ): ByteArray = manager().shieldedIdentityCreateFromPool(
         walletId = walletId(walletIdHex),
         identityIndex = identityIndex,
-        keys = registrationRowsFor(keys),
+        keys = rows,
         denomination = denominationCredits,
         fallbackAddress = fallbackAddress21
     )
@@ -537,7 +531,7 @@ internal class DashSdkShieldedUsernameSource(
         oneTimeSk: ByteArray,
         changeAddressRaw43: ByteArray,
         identityIndex: Int,
-        keys: List<IdentityKeyPreview>,
+        rows: List<IdentityPubkey>,
         denominationCredits: Long,
         fallbackAddress21: ByteArray,
         fundingBirthHeight: Int?
@@ -546,7 +540,7 @@ internal class DashSdkShieldedUsernameSource(
         oneTimeSk = oneTimeSk,
         changeAddressRaw43 = changeAddressRaw43,
         identityIndex = identityIndex,
-        keys = registrationRowsFor(keys),
+        keys = rows,
         denomination = denominationCredits,
         fallbackAddress = fallbackAddress21,
         fundingBirthHeight = fundingBirthHeight
@@ -996,39 +990,37 @@ class SdkShieldedUsernameCreation internal constructor(
             return notBroadcast("SDK bootstrap/bind lookup failed", t)
         }
 
-        // Identity slot + canonical key set. previewRegistrationKeySet returns
-        // the private scalars in hand (IdentityKeyPreview.privateKey) so the
-        // caller can store them for the signer — see the persist step below.
-        val identityIndex: Int
-        val keys: List<IdentityKeyPreview>
-        try {
-            identityIndex = source.managedIdentityCount(walletId)
-            keys = source.previewRegistrationKeySet(walletId, identityIndex)
-            check(keys.isNotEmpty()) { "empty registration key set" }
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            return notBroadcast("registration key derivation failed", t)
-        }
-
-        // MANDATORY KEY PERSIST before the Type-20 create — the FFI signer
-        // resolves each registration key's private half by LOOKUP
-        // (retrievePrivateKey by pubkey hex), never by derivation, so an
-        // unstored key throws SigningKeyUnavailable (the same on-device
-        // key-persist crash the transparent path hit). Store each preview
-        // row's own scalar, then zero the in-memory copy (storePrivateKey has
-        // encrypted it into the keystore the signer reads).
+        // Identity slot + the new identity's keys. MANDATORY KEY PERSIST before
+        // the Type-20 create — the FFI signer resolves each registration key's
+        // private half by LOOKUP (retrievePrivateKey by the hex of the key's
+        // data), never by derivation, so an unstored key throws
+        // SigningKeyUnavailable. newRegistrationKeys hands every private key to
+        // the store while it holds it (Rust's set inside its use {}, which
+        // zeroes it); each store runs under the wipe fence's permit
+        // (DashSdkService.storeIdentityPrivateKey).
         if (secretWriteFence.isRaised) {
-            keys.forEach { it.privateKey.fill(0) }
             return SdkWriteResult.NotBroadcast(REASON_WALLET_WIPE_IN_PROGRESS)
         }
+        val identityIndex: Int
+        val keys: PreparedRegistrationKeys
         try {
-            keys.forEach { key ->
-                source.storeIdentityPrivateKey(walletId, key.publicKeyHex, key.privateKey)
-                key.privateKey.fill(0)
+            identityIndex = source.managedIdentityCount(walletId)
+            keys = source.newRegistrationKeys(walletId, identityIndex) { pubkeyHex, privateKey ->
+                source.storeIdentityPrivateKey(walletId, pubkeyHex, privateKey)
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            return notBroadcast("registration key persist failed", t)
+            return notBroadcast("registration key derivation/persist failed", t)
+        }
+        // Fail closed below Rust's estimate for the new identity's own keys.
+        if (denominationCredits < keys.fundingMinimumCredits) {
+            log.warn(
+                "shielded identity denomination of {} credits is below the {} credits Rust needs for the " +
+                    "new identity's keys; nothing spent",
+                denominationCredits,
+                keys.fundingMinimumCredits
+            )
+            return SdkWriteResult.NotBroadcast(REASON_IDENTITY_FUNDING_BELOW_MINIMUM)
         }
 
         // REQUIRED creation-failure fallback: the wallet's own DIP-17
@@ -1064,7 +1056,7 @@ class SdkShieldedUsernameCreation internal constructor(
             return notBroadcast("could not record the pending shielded spend", null)
         }
         val identityId = try {
-            source.createIdentityFromPool(walletId, identityIndex, keys, denominationCredits, fallbackRaw21)
+            source.createIdentityFromPool(walletId, identityIndex, keys.rows, denominationCredits, fallbackRaw21)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             return when (val classified = classifyBroadcastFailure(t)) {
@@ -1304,37 +1296,33 @@ class SdkShieldedUsernameCreation internal constructor(
         }
 
         // Same key derivation + persist rule as createUsernameFromShielded (and
-        // the transparent path): previewRegistrationKeySet returns the private
-        // scalars, which must be stored for the FFI signer BEFORE the claim
-        // create — the invitation-claim FFI (createIdentityFromOneTimeKey) signs
-        // with the KeystoreSigner, which resolves identity keys by lookup, not
-        // derivation, so an unstored key throws SigningKeyUnavailable.
-        val identityIndex: Int
-        val keys: List<IdentityKeyPreview>
-        try {
-            identityIndex = source.managedIdentityCount(walletId)
-            keys = source.previewRegistrationKeySet(walletId, identityIndex)
-            check(keys.isNotEmpty()) { "empty registration key set" }
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            return notBroadcast("registration key derivation failed", t)
-        }
-
-        // MANDATORY KEY PERSIST before the claim create (see
-        // createUsernameFromShielded). Store each preview row's own scalar,
-        // then zero the in-memory copy.
+        // the transparent path): every private key is stored for the FFI signer
+        // BEFORE the claim create — the invitation-claim FFI
+        // (createIdentityFromOneTimeKey) signs with the KeystoreSigner, which
+        // resolves identity keys by lookup, not derivation.
         if (secretWriteFence.isRaised) {
-            keys.forEach { it.privateKey.fill(0) }
             return SdkWriteResult.NotBroadcast(REASON_WALLET_WIPE_IN_PROGRESS)
         }
+        val identityIndex: Int
+        val keys: PreparedRegistrationKeys
         try {
-            keys.forEach { key ->
-                source.storeIdentityPrivateKey(walletId, key.publicKeyHex, key.privateKey)
-                key.privateKey.fill(0)
+            identityIndex = source.managedIdentityCount(walletId)
+            keys = source.newRegistrationKeys(walletId, identityIndex) { pubkeyHex, privateKey ->
+                source.storeIdentityPrivateKey(walletId, pubkeyHex, privateKey)
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            return notBroadcast("registration key persist failed", t)
+            return notBroadcast("registration key derivation/persist failed", t)
+        }
+        // Fail closed below Rust's estimate for the new identity's own keys: only
+        // the denominations that cover it are attempted.
+        var ladder = denominationLadder.filter { it >= keys.fundingMinimumCredits }
+        if (ladder.isEmpty()) {
+            log.warn(
+                "no shielded invite denomination covers the {} credits Rust needs for the new identity's keys",
+                keys.fundingMinimumCredits
+            )
+            return SdkWriteResult.NotBroadcast(REASON_IDENTITY_FUNDING_BELOW_MINIMUM)
         }
 
         val fallbackAddress = try {
@@ -1367,7 +1355,6 @@ class SdkShieldedUsernameCreation internal constructor(
         // idempotence handling).
         var claimedIdentityId: ByteArray? = null
         var spentDenominationCredits = 0L
-        var ladder = denominationLadder
         var attempt = 0
         // The SDK's exit-denomination set is mirrored, not queried, so a protocol
         // revision of it can only be observed from the refusal itself. Re-derive
@@ -1394,7 +1381,7 @@ class SdkShieldedUsernameCreation internal constructor(
                         oneTimeSk = oneTimeSk,
                         changeAddressRaw43 = changeAddressRaw43,
                         identityIndex = identityIndex,
-                        keys = keys,
+                        rows = keys.rows,
                         denominationCredits = denominationCredits,
                         fallbackAddress21 = fallbackRaw21,
                         fundingBirthHeight = fundingHeight
@@ -1427,7 +1414,7 @@ class SdkShieldedUsernameCreation internal constructor(
                         val correctedMinimum = chooseShieldedIdentityDenominationCredits(fee, sdkAllowed)
                         val corrected = correctedMinimum?.let {
                             inviteClaimDenominationLadder(it, fundingCredits, sdkAllowed)
-                        }.orEmpty()
+                        }.orEmpty().filter { it >= keys.fundingMinimumCredits }
                         if (corrected.isNotEmpty()) {
                             ladder = corrected
                             attempt = 0
