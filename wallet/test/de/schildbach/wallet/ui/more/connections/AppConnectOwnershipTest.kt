@@ -189,13 +189,71 @@ class AppConnectOwnershipTest {
         assertTrue(fixture.saved.isEmpty())
     }
 
-    @Test fun `missing foreign or unreadable groups fail closed`() {
-        platform.groups.clear()
-        assertThrows(IllegalStateException::class.java) { runBlocking { session.prepare(groupRequest) } }
+    @Test fun `a group read with another owner is still refused`() {
         platform.groups[Base58.encode(groupId)] = group(owner = admin)
+        val error = assertThrows(IllegalStateException::class.java) { runBlocking { session.prepare(groupRequest) } }
+        assertEquals("Requested group is not owned by the app", error.message)
+        platform.groups[Base58.encode(groupId)] = group(owner = admin, admins = emptyList())
         assertThrows(IllegalStateException::class.java) { runBlocking { session.prepare(groupRequest) } }
+        assertTrue(fixture.saved.isEmpty())
+    }
+
+    /** The plan for a group whose lookup fails as [fail] sets up: warned about, not refused (iOS model). */
+    private fun assertUnreadableGroupWarns(fail: () -> Unit) = runBlocking {
+        fail()
+        val plan = session.prepare(groupRequest)
+        val id = Base58.encode(groupId)
+        val group = checkNotNull(plan.groupScopes[id])
+        assertFalse(group.readable)
+        assertTrue(group.administered)
+        assertTrue(plan.administeredGroupSelected)
+        assertTrue(plan.choices().first().description.contains("could not be read"))
+        // The consent round-trips through the record, so a recovery compares like with like.
+        val stored = checkNotNull(readApprovedGroupScopes(JSONObject().put("groupScopes", plan.groupScopesJson()))?.get(id))
+        assertFalse(stored.readable)
+        assertEquals(group.authorizationScope(), stored.authorizationScope())
+        plan.requireGroupScopes(mapOf(id to ConnectGroup.unreadable(groupId)))
+        // Consent to unknown admins covers an app-owned group read later, admins or not.
+        plan.requireGroupScopes(mapOf(id to group()))
+        plan.requireGroupScopes(mapOf(id to group(admins = emptyList())))
+        assertThrows(GroupScopeChangedException::class.java) { plan.requireGroupScopes(emptyMap()) }
+        assertTrue(fixture.saved.isEmpty())
+    }
+
+    @Test fun `a group that is not found is shown as administered and can be approved`() {
+        assertUnreadableGroupWarns { platform.groups.clear() }
+        val connection = runBlocking(ConnectionAuthorization { true }) {
+            session.approve(groupRequest, session.prepare(groupRequest))
+        }
+        assertEquals(ConnectionStatus.ACTIVE, connection.status)
+        val bounds = platform.updates.single().add.first().bounds
+        assertTrue((bounds as ConnectBounds.ContractGroup).id.contentEquals(groupId))
+    }
+
+    @Test fun `a group whose read fails is shown as administered`() =
+        assertUnreadableGroupWarns { platform.groupError = IllegalStateException("Invalid proof") }
+
+    @Test fun `a group whose read times out is shown as administered`() =
+        assertUnreadableGroupWarns { platform.groupError = ConnectReadTimeoutException("contract group") }
+
+    @Test fun `cancellation of a group read is not treated as an unreadable group`() {
+        platform.groupError = kotlinx.coroutines.CancellationException("cancelled")
+        assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+            runBlocking { session.prepare(groupRequest) }
+        }
+    }
+
+    @Test fun `a group shown as readable must not become unreadable before approval`() = runBlocking {
+        val plan = session.prepare(groupRequest)
+        val id = Base58.encode(groupId)
+        assertThrows(GroupScopeChangedException::class.java) {
+            plan.requireGroupScopes(mapOf(id to ConnectGroup.unreadable(groupId)))
+        }
         platform.groupError = IllegalStateException("Invalid proof")
-        assertThrows(IllegalStateException::class.java) { runBlocking { session.prepare(groupRequest) } }
+        assertThrows(GroupScopeChangedException::class.java) {
+            runBlocking(ConnectionAuthorization { true }) { session.approve(groupRequest, plan) }
+        }
+        assertTrue(platform.handedOut.isEmpty())
         assertTrue(fixture.saved.isEmpty())
     }
 

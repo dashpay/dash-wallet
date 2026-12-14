@@ -60,10 +60,19 @@ internal class GroupScopeChangedException : IllegalStateException(
     "Contract group configuration changed. Review the refreshed scope and approve again."
 )
 
+/**
+ * The groups read again before a write must be the ones consented to. A group shown as unreadable was
+ * consented to as administered by unknown parties, so any state read since (an app-owned group, which
+ * [current] guarantees, or still unreadable) is within that consent.
+ */
 internal fun AppConnectPlan.requireGroupScopes(current: Map<String, ConnectGroup>) {
     val selected = selectedAuth.map { grants[it] }.filter { it.kind == 2 }
         .map { org.bitcoinj.core.Base58.encode(it.id) }.toSet()
-    if (selected.any { groupScopes[it] == null || groupScopes[it].authorizationScope() != current[it].authorizationScope() }) {
+    if (selected.any { id ->
+            val consented = groupScopes[id]
+            consented == null || current[id] == null ||
+                (consented.readable && consented.authorizationScope() != current[id].authorizationScope())
+        }) {
         throw GroupScopeChangedException()
     }
 }
@@ -83,8 +92,14 @@ internal fun AppConnectPlan.groupScopesJson(): org.json.JSONObject = org.json.JS
 }
 
 private fun ConnectGroup.consentText(): String = buildString {
-    append("\nVerified group owner: ${org.bitcoinj.core.Base58.encode(ownerId)}")
-    append("\nAdmins who can add contracts: ${adminIds.map { org.bitcoinj.core.Base58.encode(it) }.sorted().joinToString().ifEmpty { "None; owner only" }}")
+    if (readable) {
+        append("\nVerified group owner: ${org.bitcoinj.core.Base58.encode(ownerId)}")
+        val admins = adminIds.map { org.bitcoinj.core.Base58.encode(it) }.sorted().joinToString()
+        append("\nAdmins who can add contracts: ${admins.ifEmpty { "None; owner only" }}")
+    } else {
+        append("\nThe group's owner and admins could not be read.")
+        append(" Others may be able to add contracts this key acts in.")
+    }
     append("\nThis grant covers every contract in the group, including contracts added later.")
 }
 
