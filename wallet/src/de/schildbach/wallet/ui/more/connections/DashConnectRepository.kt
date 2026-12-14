@@ -59,7 +59,7 @@ data class DAppConnection(
 )
 
 /**
- * A pending connection request derived from a scanned `dash-key:` login QR (QR #1).
+ * A pending connection request derived from a scanned or opened `dashpay://connect` request.
  *
  * Note: [appLabel] is UNAUTHENTICATED — it is a claim carried in the QR by the app and is
  * spoofable. The [walletUsername] / [walletIdentityId] shown to the user are the wallet's OWN
@@ -86,6 +86,11 @@ data class ConnectionRequest(
     /** Platform time the limits are measured from; the latest custom expiry is a year after it. */
     val blockTime: Long = 0,
     val requiresGroupReapproval: Boolean = false,
+    /**
+     * A selected key is bound to a contract group whose admins can add contracts to it without
+     * asking (iOS consent model): the sheet warns.
+     */
+    val administeredGroup: Boolean = false,
     val groupScopeChangeApproved: Boolean = false,
     /** Plain-language lines for the approved grants; empty for a legacy login. */
     val capabilities: List<AppCapability> = emptyList(),
@@ -135,17 +140,6 @@ interface DashConnectRepository {
 
     /** Decodes and validates a scanned QR into a login request. */
     suspend fun parseQr(qrContent: String): DashConnectQr
-
-    suspend fun prepareTokenPurchase(request: de.schildbach.wallet.ui.more.connections.protocol.DashStRequest): TokenPurchaseApproval =
-        error("Token purchase requests are unavailable")
-
-    suspend fun approveTokenPurchase(approval: TokenPurchaseApproval) {
-        error("Token purchase requests are unavailable")
-    }
-
-    suspend fun setupPurchaseSigningKey(approval: TokenPurchaseApproval) {
-        error("Purchase signing-key setup is unavailable")
-    }
 
     /** Legacy/mock entry point. The real repository requires explicit prepared consent. */
     suspend fun approveLogin(request: DashKeyRequest): DAppConnection

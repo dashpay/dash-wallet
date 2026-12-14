@@ -5,10 +5,13 @@
 package de.schildbach.wallet.ui.more.connections
 
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet.data.WalletData
 import de.schildbach.wallet.service.platform.IdentityRepository
-import de.schildbach.wallet.service.platform.PlatformService
-import de.schildbach.wallet.ui.dashpay.PlatformRepo
-import de.schildbach.wallet.ui.more.connections.protocol.*
+import de.schildbach.wallet.service.platform.sdk.DashSdkService
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUriException
+import de.schildbach.wallet.ui.more.connections.protocol.DashKeyRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -17,23 +20,36 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.withContext
 import org.bitcoinj.core.NetworkParameters
-import org.dashj.platform.sdk.platform.DomainDocument
+import org.bitcoinj.core.Base58
 import org.json.JSONObject
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/**
+ * DashConnect on the Dash Platform Kotlin SDK ([SdkConnectPlatform]). There is no legacy path: it
+ * runs only after the cutover ([ConnectAvailability]).
+ */
 @Singleton
-class PlatformDashConnectRepository @Inject constructor(
-    private val platform: PlatformService,
-    private val platformRepo: PlatformRepo,
+class PlatformDashConnectRepository internal constructor(
+    private val platform: ConnectPlatform,
+    private val walletData: WalletData,
     private val identityRepository: IdentityRepository,
     private val config: DashConnectConfig
 ) : DashConnectRepository {
+    @Inject
+    constructor(
+        sdkService: DashSdkService,
+        walletData: WalletData,
+        identityRepository: IdentityRepository,
+        config: DashConnectConfig
+    ) : this(SdkConnectPlatform(sdkService), walletData, identityRepository, config)
+
     companion object { const val KEY_EXCHANGE_CONTRACT_ID = AppConnectSession.RESPONSE_CONTRACT }
-    private val session = AppConnectSession(platform, platformRepo, identityRepository, config)
+    private val session = AppConnectSession(platform, { walletData.wallet },
+        { identityRepository.blockchainIdentity?.uniqueIdString }, config)
 
     override suspend fun isAvailable(): Boolean? =
-        ConnectAvailability.isAvailable(platformRepo::readProtocolVersion)
+        ConnectAvailability.isAvailable { platform.protocolVersion() }
 
     override fun observeConnections(): Flow<List<DAppConnection>> = observeConnections(System::currentTimeMillis)
 
@@ -114,7 +130,7 @@ class PlatformDashConnectRepository @Inject constructor(
 
     override suspend fun parseQr(qrContent: String): DashConnectQr {
         checkNetwork()
-        // Either carrier (dash-key: or dashpay://connect) carries the same request body.
+        // dashpay://connect only; dash-key: and dash-st: are refused before this (ADR-0080).
         val request = DashConnectUri.parseRequest(qrContent.trim())
         if (request.network != walletNetwork()) throw DashConnectUriException("QR network does not match wallet network")
         request.appConnect?.requireFresh(System.currentTimeMillis())
@@ -124,22 +140,6 @@ class PlatformDashConnectRepository @Inject constructor(
     override suspend fun prepareLogin(request: DashKeyRequest): AppConnectPlan {
         checkNetwork()
         return session.prepare(request)
-    }
-
-    override suspend fun prepareTokenPurchase(request: de.schildbach.wallet.ui.more.connections.protocol.DashStRequest): TokenPurchaseApproval {
-        checkNetwork()
-        check(request.network == walletNetwork()) { "QR network does not match wallet network" }
-        return session.prepareTokenPurchase(request)
-    }
-
-    override suspend fun approveTokenPurchase(approval: TokenPurchaseApproval) {
-        checkNetwork()
-        session.submitTokenPurchase(approval)
-    }
-
-    override suspend fun setupPurchaseSigningKey(approval: TokenPurchaseApproval) {
-        checkNetwork()
-        session.setupPurchaseSigningKey(approval)
     }
 
     override suspend fun approveLogin(request: DashKeyRequest): DAppConnection =
@@ -184,9 +184,7 @@ class PlatformDashConnectRepository @Inject constructor(
 
     override suspend fun resolveWalletUsername(): String? = withContext(Dispatchers.IO) {
         try {
-            identityRepository.blockchainIdentity?.uniqueIdentifier?.let { id ->
-                platform.names.getByOwnerId(id).firstOrNull()?.let { DomainDocument(it).label }
-            }
+            identityRepository.blockchainIdentity?.uniqueIdString?.let { id -> platform.username(Base58.decode(id)) }
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             null
