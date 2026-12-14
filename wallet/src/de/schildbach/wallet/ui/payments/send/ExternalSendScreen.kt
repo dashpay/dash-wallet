@@ -272,7 +272,11 @@ private fun AddressPage(uiState: ExternalSendUIState, actions: ExternalSendActio
 
                 if (uiState.clipboardShown) {
                     Spacer(modifier = Modifier.height(20.dp))
-                    ClipboardEntries(uiState.clipboardEntries, actions.onClipboardEntrySelected)
+                    ClipboardEntries(
+                        uiState.clipboardEntries,
+                        uiState.clipboardNeedsAdvancedMode,
+                        actions.onClipboardEntrySelected
+                    )
                 }
             }
         }
@@ -290,17 +294,25 @@ private fun AddressPage(uiState: ExternalSendUIState, actions: ExternalSendActio
     }
 }
 
-/** Figma 7062:48946: a hint, then each clipboard address as a tappable blue line. */
+/**
+ * Figma 7062:48946: a hint, then each clipboard address as a tappable blue line. With none, why:
+ * [needsAdvancedMode] (only Platform addresses or identities, which Basic mode does not send to)
+ * says to turn Advanced mode on, as the address page does for a typed one; otherwise, empty.
+ */
 @Composable
-private fun ClipboardEntries(entries: List<String>, onSelected: (String) -> Unit) {
+private fun ClipboardEntries(entries: List<String>, needsAdvancedMode: Boolean, onSelected: (String) -> Unit) {
     val colors = LocalDashColors.current
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = stringResource(
-                if (entries.isEmpty()) R.string.external_send_clipboard_empty else R.string.external_send_clipboard_hint
+                when {
+                    entries.isNotEmpty() -> R.string.external_send_clipboard_hint
+                    needsAdvancedMode -> R.string.external_send_needs_advanced_mode
+                    else -> R.string.external_send_clipboard_empty
+                }
             ),
             style = MyTheme.Typography.BodySmall,
-            color = colors.textPrimary
+            color = if (entries.isEmpty() && needsAdvancedMode) colors.red else colors.textPrimary
         )
         if (entries.isNotEmpty()) {
             Spacer(modifier = Modifier.height(4.dp))

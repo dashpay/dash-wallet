@@ -728,6 +728,31 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun basicMode_aClipboardOfOnlyPlatformAndIdentityDestinations_saysAdvancedModeIsNeeded() {
+        advancedMode.value = false
+        val viewModel = buildViewModel()
+        viewModel.onClipboardRead("$platformAddress $identityId")
+        with(viewModel.uiState.value) {
+            assertTrue(clipboardShown)
+            assertTrue(clipboardEntries.isEmpty())
+            assertTrue(clipboardNeedsAdvancedMode)
+        }
+        // A destination Basic mode sends to is offered instead: no message.
+        viewModel.onClipboardRead("$platformAddress $coreAddress")
+        assertEquals(listOf(coreAddress), viewModel.uiState.value.clipboardEntries)
+        assertFalse(viewModel.uiState.value.clipboardNeedsAdvancedMode)
+        // Nothing of this network: only "no address".
+        viewModel.onClipboardRead("hello $mainnetCoreAddress")
+        assertFalse(viewModel.uiState.value.clipboardNeedsAdvancedMode)
+
+        // Turning Advanced mode on offers them.
+        viewModel.onClipboardRead("$platformAddress $identityId")
+        advancedMode.value = true
+        assertEquals(listOf(platformAddress, identityId), viewModel.uiState.value.clipboardEntries)
+        assertFalse(viewModel.uiState.value.clipboardNeedsAdvancedMode)
+    }
+
+    @Test
     fun turningAdvancedModeOff_dropsPlatformAndIdentityClipboardSuggestions() {
         val viewModel = buildViewModel()
         viewModel.onClipboardRead("$platformAddress $identityId $shieldedAddress")
@@ -735,6 +760,7 @@ class ExternalSendViewModelTest {
 
         advancedMode.value = false
         assertEquals(listOf(shieldedAddress), viewModel.uiState.value.clipboardEntries)
+        assertFalse(viewModel.uiState.value.clipboardNeedsAdvancedMode)
     }
 
     @Test
