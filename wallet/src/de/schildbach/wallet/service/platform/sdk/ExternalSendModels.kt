@@ -320,8 +320,10 @@ private fun detectBech32mAddress(input: String, network: AddressNetwork): Destin
 private fun detectDashUri(input: String, network: AddressNetwork): DestinationParse {
     val body = input.substring(AddressNetwork.DASH_SCHEME.length + 1)
     val path = body.substringBefore('?')
-    // A Core address (or no address at all) keeps the shared PaymentURI parser, unchanged.
-    if (path.isEmpty() || detectCoreAddress(path, network) != null) {
+    // A Core address (or no address at all) keeps the shared PaymentURI parser, unchanged; it
+    // reads `dash://<address>` too, so the optional `//` is not part of the Core address.
+    val corePath = path.removePrefix("//")
+    if (corePath.isEmpty() || detectCoreAddress(corePath, network) != null) {
         return detectCoreDashUri(input, network)
     }
     val query = if ('?' in body) body.substringAfter('?') else ""

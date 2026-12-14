@@ -229,6 +229,9 @@ data class ExternalSendConfirm(
  * @property destinationKindBalance the last known balance of the destination's own kind (the
  *   Shielded balance for a Shielded address, …), for the default source; null until read. Kept
  *   when a read is unknown, so the default does not flip back while a source switch re-reads it.
+ * @property destinationKindSendable what the destination's own kind can send to it
+ *   ([ExternalSendService.maxSendable]: its balance less the fee), read with
+ *   [destinationKindBalance] while another source is selected; null until read.
  * @property advancedMode the Settings "Advanced mode" switch; null until first read. Off (or
  *   unread) is Basic mode: no Platform or Identity source, and no Platform address or identity
  *   destination ([balanceAllowedInMode]). The flow starts (prefill, process restore) only once
@@ -278,6 +281,7 @@ data class ExternalSendUIState(
     val source: SendBalance = SendBalance.CORE,
     val sourceChosenByUser: Boolean = false,
     val destinationKindBalance: Dash? = null,
+    val destinationKindSendable: Dash? = null,
     val advancedMode: Boolean? = null,
     val hasIdentity: Boolean? = null,
     val destinationIsOwnIdentity: Boolean? = null,
@@ -288,6 +292,7 @@ data class ExternalSendUIState(
     val showSourceSheet: Boolean = false,
     val confirm: ExternalSendConfirm? = null,
     val status: ExternalSendStatus = ExternalSendStatus.Idle,
+    val resultPayee: UsernameSearchResult? = null,
     val finished: Boolean = false,
     val quickSend: Boolean = false,
     val balanceRevealed: Boolean = false
@@ -650,11 +655,21 @@ class ExternalSendViewModel internal constructor(
             .onEach { rate -> _uiState.update { it.copy(rate = rate?.fiat) } }
             .launchIn(viewModelScope)
 
+        // The own kind's balance at once, then what it can send after the fee, which may wait.
         ownKindToWatch
-            .flatMapLatest { kind ->
-                if (kind == null) flowOf(null) else service.observeBalance(kind).map { kind to it }
+            .flatMapLatest<SendBalance?, Triple<SendBalance, Dash?, Dash?>?> { kind ->
+                if (kind == null) {
+                    flowOf(null)
+                } else {
+                    service.observeBalance(kind).transformLatest { balance ->
+                        emit(Triple(kind, balance, null))
+                        if (balance != null) emit(Triple(kind, balance, service.maxSendable(kind, kind)))
+                    }
+                }
             }
-            .onEach { reading -> reading?.let { (kind, balance) -> onDestinationKindBalance(kind, balance) } }
+            .onEach { reading ->
+                reading?.let { (kind, balance, sendable) -> onDestinationKindBalance(kind, balance, sendable) }
+            }
             .launchIn(viewModelScope)
 
         // Finish an interrupted Core → Platform send, if any (background, app-scoped).
@@ -679,7 +694,10 @@ class ExternalSendViewModel internal constructor(
                     }
                 }
                 val wasEditable = _uiState.value.formEditable
-                _uiState.update { it.copy(status = status) }
+                // The outcome's payee is the one its own request was confirmed for: this form
+                // may show a send confirmed elsewhere (an earlier screen whose send still ran).
+                val resultPayee = (execution as? ExternalSendExecution.Finished)?.request?.payee
+                _uiState.update { it.copy(status = status, resultPayee = resultPayee) }
                 if (execution is ExternalSendExecution.Finished && returnsToAmount(execution)) {
                     onTopUpMinimumRefused()
                 }
@@ -909,6 +927,7 @@ class ExternalSendViewModel internal constructor(
                 destination = destination,
                 destinationIsOwnIdentity = if (sameDestination) it.destinationIsOwnIdentity else null,
                 destinationKindBalance = if (sameDestination) it.destinationKindBalance else null,
+                destinationKindSendable = if (sameDestination) it.destinationKindSendable else null,
                 identityResolution = if (sameDestination) it.identityResolution else null,
                 coreTopUpRoute = if (sameDestination) it.coreTopUpRoute else null,
                 sourceChosenByUser = it.sourceChosenByUser && sameDestination,
@@ -994,13 +1013,30 @@ class ExternalSendViewModel internal constructor(
                 _uiState.update { it.copy(payee = contact, destination = destination) }
                 return@launch
             }
+            // Read before openOnAmountStep, which saves its own (reset) amount.
             val amountText = savedState.get<String>(KEY_AMOUNT)
             val dashMode = savedState.get<Boolean>(KEY_DASH_MODE)
+            val maxAmount = savedState.get<Long>(KEY_MAX_DUFFS)?.let(::Dash)
+            val maxPending = maxAmount == null && savedState.get<Boolean>(KEY_MAX_PENDING) == true
+            val pinnedAmount = savedState.get<Long>(KEY_PINNED_DUFFS)?.let(::Dash)
             _uiState.update { it.copy(payee = contact) }
             openOnAmountStep(destination, amount = null)
             if (restoreAmount && amountText != null) {
-                _uiState.update { it.copy(amountText = amountText, dashMode = dashMode ?: it.dashMode) }
+                // A contact is paid from Core only, the source a saved Max was read for, so an
+                // exact Max (or exact Dash amount shown in fiat) comes back exact, as the
+                // address restore does ([restoreOrSeed]).
+                _uiState.update {
+                    it.copy(
+                        amountText = amountText,
+                        dashMode = dashMode ?: it.dashMode,
+                        maxAmount = maxAmount,
+                        maxPending = maxPending,
+                        pinnedAmount = pinnedAmount
+                    )
+                }
                 saveAmount()
+                // The Max may already have been read before the pending Max was restored.
+                if (_uiState.value.maxPending) restartBalance()
             }
         }
     }
@@ -1179,12 +1215,9 @@ class ExternalSendViewModel internal constructor(
         val pick = defaultSendSource(
             state.sources,
             balanceKindOf(destination),
-            // The own kind only when it can cover what is asked: a smaller own-kind balance
-            // must not replace a source that pays the request. While the quick send hides the
-            // balances the own kind whatever it holds: a pick that follows the amount would
-            // tell whether that balance covers it.
-            ownKindFunded = state.balanceHidden ||
-                state.destinationKindBalance?.let { it.isPositive && it >= state.amount } == true
+            // While the quick send hides the balances the own kind whatever it holds: a pick
+            // that follows the amount would tell whether that balance covers it.
+            ownKindFunded = state.balanceHidden || ownKindCovers(state, destination)
         ) {
             state.supportOf(it) == SendSupport.SUPPORTED
         }
@@ -1200,6 +1233,30 @@ class ExternalSendViewModel internal constructor(
     }
 
     /**
+     * Whether the destination's own kind can cover what is asked, for [autoPickSource]: a smaller
+     * own-kind balance must not replace a source that pays the request. Another source's own
+     * kind is measured by what it can send after its fee ([ExternalSendUIState.destinationKindSendable]),
+     * so a balance that only equals the amount does not win; until that is read, its gross
+     * balance counts only when the selected source cannot pay the amount either.
+     */
+    private fun ownKindCovers(state: ExternalSendUIState, destination: SendDestination): Boolean {
+        val ownKind = balanceKindOf(destination)
+        val balance = state.destinationKindBalance ?: return false
+        if (!balance.isPositive) return false
+        val ceiling = if (state.source == ownKind) {
+            balance
+        } else {
+            val selectedPays = state.amount.isPositive &&
+                state.source in state.sources &&
+                state.supportOf(state.source) == SendSupport.SUPPORTED &&
+                state.limit != null &&
+                !state.exceedsBalance
+            state.destinationKindSendable ?: balance.takeUnless { selectedPays }
+        }
+        return ceiling != null && ceiling >= state.amount
+    }
+
+    /**
      * Watch the destination's own-kind balance ([ExternalSendUIState.destinationKindBalance])
      * while another source is selected; the selected source's read ([restartBalance]) covers it
      * when it is the own kind, so a polled Platform or Identity balance is never read twice.
@@ -1211,14 +1268,18 @@ class ExternalSendViewModel internal constructor(
     }
 
     /**
-     * A read of the destination's own-kind balance. An unknown read keeps the last known value;
-     * a new value can change the default source ([autoPickSource]) until the user picks one.
+     * A read of the destination's own-kind balance, and of what it can send ([sendable], null
+     * while it is read). An unknown read keeps the last known value, and so does a re-read of
+     * the same balance while its sendable amount is read again; a new value can change the
+     * default source ([autoPickSource]) until the user picks one.
      */
-    private fun onDestinationKindBalance(kind: SendBalance, balance: Dash?) {
+    private fun onDestinationKindBalance(kind: SendBalance, balance: Dash?, sendable: Dash? = null) {
         val state = _uiState.value
         if (balance == null || state.destination?.let(::balanceKindOf) != kind) return
-        if (balance == state.destinationKindBalance) return
-        _uiState.update { it.copy(destinationKindBalance = balance) }
+        val sameBalance = balance == state.destinationKindBalance
+        val newSendable = if (sameBalance && sendable == null) state.destinationKindSendable else sendable
+        if (sameBalance && newSendable == state.destinationKindSendable) return
+        _uiState.update { it.copy(destinationKindBalance = balance, destinationKindSendable = newSendable) }
         autoPickSource()
     }
 
@@ -1401,7 +1462,8 @@ class ExternalSendViewModel internal constructor(
             state.amount,
             state.isMax,
             service.currentWalletIdOrNull(),
-            contactPayment = contact?.address
+            contactPayment = contact?.address,
+            payee = state.payeeUserData
         )
         _uiState.update { it.copy(confirm = ExternalSendConfirm(request)) }
         feeJob?.cancel()
