@@ -484,9 +484,16 @@ internal class AppConnectSession(
         })
     }
 
-    private suspend fun deleteResponse(identity: ConnectIdentity, record: JSONObject, scope: String, authorize: () -> Unit) {
+    /** Deletes the record's response documents and returns how many there were (0 when already absent). */
+    private suspend fun deleteResponse(
+        identity: ConnectIdentity,
+        record: JSONObject,
+        scope: String,
+        authorize: () -> Unit
+    ): Int {
         // Read before every delete: a delete's refusal says only that it "may have been sent".
-        find(identity, record).forEach { doc ->
+        val docs = find(identity, record)
+        docs.forEach { doc ->
             check(exact(doc, record)) { "Stored response differs from Platform; refusing to delete" }
             checkScope(scope)
             val outcome = platform.deleteResponse(identity.id, doc) {
@@ -495,6 +502,7 @@ internal class AppConnectSession(
             }
             requireNotRefused(outcome, "response deletion")
         }
+        return docs.size
     }
 
     suspend fun disconnect(app: String, expectedScope: String) = withContext(Dispatchers.IO) {
@@ -519,6 +527,29 @@ internal class AppConnectSession(
     }
 
     private suspend fun revokeRecords(records: List<JSONObject>, scope: String, completeApp: String? = null) {
+        // Ids, counts and key ids only: never keys, payloads or anything secret.
+        val apps = completeApp?.let { listOf(it) } ?: records.map { it.optString("app") }.distinct()
+        log.info(
+            "DashConnect revoke started for app {}: {} grant record(s), complete={}",
+            apps, records.size, completeApp != null
+        )
+        try {
+            revokeRecordsLogged(records, scope, completeApp, apps)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            log.info("DashConnect revoke for app {} cancelled: {}", apps, cancelled.message)
+            throw cancelled
+        } catch (error: Exception) {
+            log.warn("DashConnect revoke for app {} failed", apps, error)
+            throw error
+        }
+    }
+
+    private suspend fun revokeRecordsLogged(
+        records: List<JSONObject>,
+        scope: String,
+        completeApp: String?,
+        apps: List<String>
+    ) {
         val authorize = kotlin.coroutines.coroutineContext.connectionAuthorization()
         checkScope(scope)
         var identity = readIdentity()
@@ -541,15 +572,28 @@ internal class AppConnectSession(
                     fences += ConnectKey(id, KeyType.ECDSA_SECP256K1, KeyPurpose.AUTHENTICATION, SecurityLevel.HIGH, null, pair.publicKey)
                 }
             }
+            log.info("DashConnect revoke for app {}: {} key id(s) to disable {}, {} fence key(s) {}",
+                apps, disable.size, disable, fences.size, fences.map { it.id })
             if (disable.isNotEmpty() || fences.isNotEmpty()) {
                 identity = updateIdentityInBatches(fences, disable, read = { checkScope(scope); readIdentity() }) { current, add, ids ->
                     submitIdentityUpdate(current, add, ids, signingKeysFor(add, fenceKeys), scope, authorize)
+                    log.info(
+                        "DashConnect revoke for app {}: identity update landed, disabled key ids {}, added key ids {}",
+                        apps, ids, add.map { it.id }
+                    )
                 }
             }
         } finally {
             fenceKeys.forEach { it.close() }
         }
-        records.forEach { deleteResponse(identity, it, scope, authorize) }
+        records.forEach { record ->
+            val deleted = deleteResponse(identity, record, scope, authorize)
+            log.info(
+                "DashConnect revoke for app {}: response of grant {} {}",
+                apps, record.optString("id").substringAfterLast(':'),
+                if (deleted > 0) "deleted ($deleted)" else "already absent"
+            )
+        }
         checkScope(scope)
         val confirmedTime = identity.blockTime
         val unresolved = records.filter { needsRegistrationRecovery(it) &&
@@ -559,6 +603,8 @@ internal class AppConnectSession(
         records.filter { it !in unresolved }.forEach {
             config.saveGrant(settleConfirmedRevocation(it, unknown))
         }
+        log.info("DashConnect revoke for app {}: {} grant(s) settled, {} unresolved, {} unrecorded app key id(s) {}",
+            apps, records.size - unresolved.size, unresolved.size, unknown?.size ?: 0, unknown.orEmpty())
         check(unresolved.isEmpty()) {
             "Confirmed keys were revoked, but a registration outcome is still unknown. Retry to finish revocation; pending records have been retained."
         }

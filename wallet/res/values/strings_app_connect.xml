@@ -85,7 +85,7 @@
     <string name="dash_connect_link_not_supported_yet">This wallet does not support DashConnect links yet.</string>
     <!-- TODO(figma): copy not designed yet. The refusal for a dash-key: or dash-st: code, scanned or
          opened, after the cutover (iOS ADR-0080). English only until Figma has it. -->
-    <string name="dash_connect_legacy_code_refused">This app uses an older kind of DashConnect code that this wallet no longer accepts. Ask the app for a DashPay connect link or QR code.</string>
+    <string name="dash_connect_legacy_code_refused">Old DashConnect code. Ask the app for a new connect link.</string>
     <!-- TODO(figma): copy not designed yet. The approve sheet's warning for a key bound to a contract
          group that has admins besides its owner. English only until Figma has it. -->
     <string name="dash_connect_group_administered_warning">Other people can add contracts to this app\'s contract group without asking you. The key you approve will also act in contracts they add.</string>

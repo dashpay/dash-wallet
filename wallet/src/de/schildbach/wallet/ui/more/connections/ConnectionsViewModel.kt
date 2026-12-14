@@ -631,9 +631,20 @@ class ConnectionsViewModel @Inject constructor(
 
     fun disconnect(connection: DAppConnection) {
         launchAuthorizedOperation {
-            try { if (isWalletUnlocked) { requireConnectionRecords(); repository.disconnect(connection.id, connection.scope) } }
-            catch (e: Exception) {
-                if (e is CancellationException) throw e
+            try {
+                if (isWalletUnlocked) {
+                    requireConnectionRecords()
+                    repository.disconnect(connection.id, connection.scope)
+                } else {
+                    log.info("DashConnect disconnect of app {} skipped: wallet locked", connection.id)
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) {
+                    // launchAuthorizedOperation reports a cancellation only to a pending approval.
+                    log.info("DashConnect disconnect of app {} cancelled: {}", connection.id, e.message)
+                    throw e
+                }
+                log.warn("DashConnect disconnect of app {} failed", connection.id, e)
                 _scanOutcome.value = ScanOutcome.Error(e.message)
             }
         }
@@ -642,9 +653,20 @@ class ConnectionsViewModel @Inject constructor(
     /** Cancels a pending login or removes an old connection so the user can start over. */
     fun removeConnection(connection: DAppConnection) {
         launchAuthorizedOperation {
-            try { if (isWalletUnlocked) { requireConnectionRecords(); repository.removeConnection(connection.id, connection.scope) } }
-            catch (e: Exception) {
-                if (e is CancellationException) throw e
+            try {
+                if (isWalletUnlocked) {
+                    requireConnectionRecords()
+                    repository.removeConnection(connection.id, connection.scope)
+                } else {
+                    log.info("DashConnect remove of app {} skipped: wallet locked", connection.id)
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) {
+                    // launchAuthorizedOperation reports a cancellation only to a pending approval.
+                    log.info("DashConnect remove of app {} cancelled: {}", connection.id, e.message)
+                    throw e
+                }
+                log.warn("DashConnect remove of app {} failed", connection.id, e)
                 _scanOutcome.value = ScanOutcome.Error(e.message)
             }
         }
