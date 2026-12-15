@@ -34,6 +34,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
@@ -55,6 +56,7 @@ import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedActivityEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntity
+import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -73,6 +75,9 @@ import org.junit.Test
  * mapping with fixture data. No native calls; the SDK shielded surface is
  * faked via [ShieldedSource].
  */
+/** The shielded account of the wallet's first identity (Rust's `SHIELDED_IDENTITY_ACCOUNT_BASE` + 0). */
+private const val IDENTITY_ACCOUNT = 0x4000_0000
+
 class ShieldedBalanceServiceTest {
     @Before
     fun installSdkWithdrawalCoreFeeRate() {
@@ -269,6 +274,31 @@ class ShieldedBalanceServiceTest {
         val passResults = MutableSharedFlow<ShieldedPassResult>(extraBufferCapacity = 64)
 
         override fun shieldedSyncResults(): Flow<ShieldedPassResult> = passResults
+
+        /** Identity accounts proved so far (`prepareShieldedIdentityAddress`). */
+        val prepareCalls = java.util.concurrent.atomic.AtomicInteger()
+
+        /** When set, proving the identity account throws it. */
+        @Volatile
+        var prepareFailure: Throwable? = null
+
+        /** The SDK's identity balance read; [prepared] says whether the account was proved. */
+        @Volatile
+        var identityBalance: (prepared: Boolean) -> ShieldedIdentityBalance = { prepared ->
+            if (prepared) ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 0L) else ShieldedIdentityBalance.Unverified
+        }
+
+        /** Every proof attempt, failed ones included. */
+        val prepareAttempts = java.util.concurrent.atomic.AtomicInteger()
+
+        override suspend fun prepareIdentityAccount(walletId: ByteArray, identityId: ByteArray) {
+            prepareAttempts.incrementAndGet()
+            prepareFailure?.let { throw it }
+            prepareCalls.incrementAndGet()
+        }
+
+        override suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
+            identityBalance(prepareCalls.get() > 0)
 
         /** Suspending hook inside the prover warm-up — the last suspend before ready (review 2026-09-27). */
         var onWarmUpSuspend: suspend () -> Unit = {}
@@ -596,7 +626,8 @@ class ShieldedBalanceServiceTest {
         fundingStore: PlatformFundingStore = FundingStore(),
         coreScriptToAddress: (ByteArray) -> String? = {
             decodeCoreScriptAddress(it, org.bitcoinj.params.TestNet3Params.get())
-        }
+        },
+        ownUsernameIdentityId: () -> Flow<String?> = { flowOf(null) }
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = config(enabled, l1ShadowEnabled, lastBalanceDuffs, consumed),
@@ -614,7 +645,10 @@ class ShieldedBalanceServiceTest {
         freshFundingBlocked = freshFundingBlocked,
         fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock(),
         platformFundingStore = fundingStore,
-        coreScriptToAddress = coreScriptToAddress
+        coreScriptToAddress = coreScriptToAddress,
+        ownUsernameIdentityId = ownUsernameIdentityId,
+        identityBalanceBusyRetryMs = 10L,
+        identityBalanceRetryDelayMs = { 10L }
     )
 
     /** In-memory [PlatformFundingStore]: a pending record, a completion-unconfirmed set, or a read failure. */
@@ -1698,6 +1732,240 @@ class ShieldedBalanceServiceTest {
 
         // 150_000_001_999 credits / 1000 = 150_000_001 duffs.
         assertEquals(Dash(150_000_001L), service.observeShieldedBalance().first())
+    }
+
+    /**
+     * A bind also binds and scans the account of every identity the wallet holds; its notes are
+     * the Identity Shielded balance, not the wallet's (an ordinary send cannot spend them).
+     */
+    @Test
+    fun balanceFlow_leavesOutIdentityAccountNotes() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        source.notesFlow.value = listOf(
+            note(value = 150_000_000_000L),
+            note(value = 70_000_000_000L, nullifierSeed = 9, accountIndex = IDENTITY_ACCOUNT)
+        )
+        assertTrue(service.ensureShieldedReady())
+
+        assertEquals(Dash(150_000_000L), service.observeShieldedBalance().first())
+    }
+
+    /** The funding-note gate counts the wallet's own notes only, as a spend from it can. */
+    @Test
+    fun fundingNoteGate_leavesOutIdentityAccountNotes() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        source.anchoredNotes = listOf(
+            note(value = 10_000_000_000L, accountIndex = IDENTITY_ACCOUNT),
+            note(value = 5_000_000_000L, nullifierSeed = 9)
+        )
+        assertTrue(service.ensureShieldedReady())
+
+        assertFalse(service.isFundingNoteAnchoredForDenomination(Dash.parse("0.1")))
+        assertTrue(service.isFundingNoteAnchoredForDenomination(Dash.parse("0.05")))
+    }
+
+    // ── Identity Shielded balance (MO-1242) ───────────────────────────────
+
+    private val ownIdentityBase58: String = org.bitcoinj.core.Base58.encode(ByteArray(32) { 3 })
+
+    /** Collect [flow] until [predicate] holds for the last value; returns every value seen. */
+    private suspend fun <T> collectUntil(flow: Flow<T>, predicate: (List<T>) -> Boolean): List<T> {
+        val values = java.util.Collections.synchronizedList(mutableListOf<T>())
+        coroutineScope {
+            val job = launch(Dispatchers.Default) { flow.collect { values += it } }
+            withTimeout(5_000) { while (!predicate(values.toList())) delay(5) }
+            job.cancel()
+        }
+        return values.toList()
+    }
+
+    @Test
+    fun identityBalance_noIdentityWithAUsername_isNone() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+
+        assertEquals(IdentityShieldedBalance.None, service.observeIdentityShieldedBalance().first())
+        assertEquals(0, source.prepareCalls.get())
+    }
+
+    @Test
+    fun identityBalance_runtimeNotReady_isUnknown_andProvesNothing() = runBlocking {
+        val source = readySource()
+        val service = service(source, ownUsernameIdentityId = { flowOf(ownIdentityBase58) })
+
+        assertEquals(IdentityShieldedBalance.Unknown, service.observeIdentityShieldedBalance().first())
+        assertEquals(0, source.prepareCalls.get())
+    }
+
+    @Test
+    fun identityBalance_unverified_provesTheAccountOnce_thenShowsTheAmount() = runBlocking {
+        val source = readySource()
+        source.identityBalance = { prepared ->
+            if (prepared) {
+                ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 250_000_001_999L)
+            } else {
+                ShieldedIdentityBalance.Unverified
+            }
+        }
+        val service = service(source, ownUsernameIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        val values = collectUntil(service.observeIdentityShieldedBalance()) { it.lastOrNull() is IdentityShieldedBalance.Known }
+
+        assertEquals(IdentityShieldedBalance.Unknown, values.first())
+        assertEquals(IdentityShieldedBalance.Known(Dash(250_000_001L)), values.last())
+        assertEquals(1, source.prepareCalls.get())
+    }
+
+    @Test
+    fun identityBalance_unavailableLedger_isUnknown_notZero() = runBlocking {
+        val source = readySource()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        source.identityBalance = {
+            reads.incrementAndGet()
+            ShieldedIdentityBalance.Unavailable(IDENTITY_ACCOUNT)
+        }
+        val service = service(source, ownUsernameIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        // A pass re-reads; the value never leaves Unknown.
+        val values = collectUntil(service.observeIdentityShieldedBalance()) {
+            source.passResults.tryEmit(passOk(walletId = walletIdBytes))
+            reads.get() >= 2
+        }
+        assertTrue(values.all { it == IdentityShieldedBalance.Unknown })
+    }
+
+    @Test
+    fun identityBalance_stillUnverifiedAfterProving_staysUnknown_andIsNotProvedAgain() = runBlocking {
+        val source = readySource()
+        source.identityBalance = { ShieldedIdentityBalance.Unverified }
+        val service = service(source, ownUsernameIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        var passes = 0
+        val values = collectUntil(service.observeIdentityShieldedBalance()) {
+            if (passes < 3 && source.passResults.tryEmit(passOk(walletId = walletIdBytes))) passes++
+            passes >= 3 && source.prepareCalls.get() > 0
+        }
+        assertTrue(values.all { it == IdentityShieldedBalance.Unknown })
+        assertEquals(1, source.prepareCalls.get())
+    }
+
+    @Test
+    fun identityBalance_busyRead_keepsTheLastValue_andRereads() = runBlocking {
+        val source = readySource()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        source.prepareCalls.set(1)
+        source.identityBalance = {
+            when (reads.incrementAndGet()) {
+                1 -> ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 1_000_000L)
+                2 -> throw DashSdkError.PlatformWallet.ShieldedBalanceBusy("busy")
+                else -> ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 2_000_000L)
+            }
+        }
+        val service = service(source, ownUsernameIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        val values = collectUntil(service.observeIdentityShieldedBalance()) {
+            // A pass re-reads: the next read is busy, and the one after it lands.
+            if (it.lastOrNull() == IdentityShieldedBalance.Known(Dash(1_000L))) {
+                source.passResults.tryEmit(passOk(walletId = walletIdBytes))
+            }
+            it.lastOrNull() == IdentityShieldedBalance.Known(Dash(2_000L))
+        }
+        assertEquals(
+            listOf(
+                IdentityShieldedBalance.Unknown,
+                IdentityShieldedBalance.Known(Dash(1_000L)),
+                IdentityShieldedBalance.Known(Dash(2_000L))
+            ),
+            values
+        )
+    }
+
+    @Test
+    fun identityBalance_aFailedRead_isUnknown_andRecovers() = runBlocking {
+        val source = readySource()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        source.prepareCalls.set(1)
+        source.identityBalance = {
+            if (reads.incrementAndGet() == 1) throw DashSdkError.PlatformWallet.WalletOperation("store gone")
+            ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 3_000L)
+        }
+        val service = service(source, ownUsernameIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        val values = collectUntil(service.observeIdentityShieldedBalance()) { it.lastOrNull() is IdentityShieldedBalance.Known }
+        assertEquals(IdentityShieldedBalance.Known(Dash(3L)), values.last())
+        assertTrue(values.dropLast(1).all { it == IdentityShieldedBalance.Unknown })
+    }
+
+    @Test
+    fun identityBalance_aFailedProof_isUnknown_notZero() = runBlocking {
+        val source = readySource()
+        source.prepareFailure = DashSdkError.PlatformWallet.WalletOperation("seed does not derive the key")
+        val service = service(source, ownUsernameIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        // The failure is retried, and the value stays Unknown meanwhile.
+        val values = collectUntil(service.observeIdentityShieldedBalance()) { source.prepareAttempts.get() >= 2 }
+        assertTrue(values.all { it == IdentityShieldedBalance.Unknown })
+        assertEquals(0, source.prepareCalls.get())
+    }
+
+    @Test
+    fun identityBalance_anUnreadableIdentityRecord_isUnknown_notNone() = runBlocking {
+        val source = readySource()
+        val service = service(
+            source,
+            ownUsernameIdentityId = { flow { throw java.io.IOException("datastore unreadable") } }
+        )
+        assertTrue(service.ensureShieldedReady())
+
+        assertEquals(IdentityShieldedBalance.Unknown, service.observeIdentityShieldedBalance().first())
+    }
+
+    @Test
+    fun identityBalance_aMalformedStoredIdentityId_isUnknown() = runBlocking {
+        val source = readySource()
+        val service = service(source, ownUsernameIdentityId = { flowOf("not-an-identity-id") })
+        assertTrue(service.ensureShieldedReady())
+
+        assertEquals(IdentityShieldedBalance.Unknown, service.observeIdentityShieldedBalance().first())
+        assertEquals(0, source.prepareCalls.get())
+    }
+
+    @Test
+    fun identityShieldedBalanceOf_onlyAvailableIsAnAmount() {
+        assertEquals(IdentityShieldedBalance.Unknown, identityShieldedBalanceOf(ShieldedIdentityBalance.Unverified))
+        assertEquals(
+            IdentityShieldedBalance.Unknown,
+            identityShieldedBalanceOf(ShieldedIdentityBalance.Unavailable(IDENTITY_ACCOUNT))
+        )
+        assertEquals(
+            IdentityShieldedBalance.Known(Dash.ZERO),
+            identityShieldedBalanceOf(ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 999L))
+        )
+        // A u64 above Long.MAX_VALUE reads negative: unknown, never an amount.
+        assertEquals(
+            IdentityShieldedBalance.Unknown,
+            identityShieldedBalanceOf(ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, -1L))
+        )
+    }
+
+    @Test
+    fun ownUsernameIdentity_needsARegisteredIdentityAndAUsername() {
+        val registered = de.schildbach.wallet.database.entity.IdentityCreationState.DONE.name
+        val registering = de.schildbach.wallet.database.entity.IdentityCreationState.IDENTITY_REGISTERING.name
+        assertEquals("id", ownUsernameIdentity("id", registered, "alice"))
+        assertNull(ownUsernameIdentity("id", registered, null))
+        assertNull(ownUsernameIdentity("id", registered, " "))
+        assertNull(ownUsernameIdentity("id", registering, "alice"))
+        assertNull(ownUsernameIdentity(null, registered, "alice"))
     }
 
     private fun ownershipEntry(kindTag: Int, counterparty: ByteArray = ByteArray(0), identityId: ByteArray = ByteArray(0)) =
@@ -5973,10 +6241,15 @@ class ShieldedBalanceServiceTest {
 
     // ── Fixtures ──────────────────────────────────────────────────────────
 
-    private fun note(value: Long, isSpent: Boolean = false, nullifierSeed: Int = value.toInt()) = ShieldedNoteEntity(
+    private fun note(
+        value: Long,
+        isSpent: Boolean = false,
+        nullifierSeed: Int = value.toInt(),
+        accountIndex: Int = 0
+    ) = ShieldedNoteEntity(
         nullifier = ByteArray(32) { nullifierSeed.toByte() },
         walletId = walletIdBytes,
-        accountIndex = 0,
+        accountIndex = accountIndex,
         position = 0L,
         cmx = ByteArray(32) { (nullifierSeed + 100).toByte() },
         blockHeight = 1L,
