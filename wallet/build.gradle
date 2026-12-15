@@ -214,6 +214,8 @@ dependencies {
     // Instrumental tests
     androidTestImplementation "org.jetbrains.kotlinx:kotlinx-coroutines-test:$coroutinesVersion"
     androidTestImplementation "androidx.room:room-testing:$roomVersion"
+    // Exercise the published int05 C derivation API from the device parity test.
+    androidTestImplementation 'net.java.dev.jna:jna:5.17.0@aar'
     androidTestImplementation "androidx.test.ext:junit:$junitExtVersion"
     androidTestImplementation('androidx.test:runner:1.3.0') {
         exclude group: 'com.android.support', module: 'support-annotations'

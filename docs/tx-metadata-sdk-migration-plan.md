@@ -108,6 +108,28 @@ adb -s "$SERIAL" shell am instrument -w \
 
 For a new fixture, run the same class with only `-e txMetadataPreflight true` to check the wallet binding, encryption and testnet balance. Then pass only `-e txMetadataWriteOwner "$OWNER_ID"` to spend testnet identity credits and submit one new document. The `TxMetadataRoundTrip` log reports the confirmed ID before the independent legacy read.
 
+## Int05 metadata key derivation, 2026-12-15
+
+Int05 native code and legacy Android 5.1.0 derived identical 32-byte AES keys for testnet document `HfNSs3JmrqZwna9QDoa2EbhmL7jtC7aybsRx8xaLEJ6s`. The test fetched the document by ID using int05, checked its owner and read `keyIndex = 4` and `encryptionKeyIndex = 1189635531` from its properties. For identity index 0 the full path was `m/9'/1'/5'/0'/0'/0'/4'/32769'/1189635531'`. Every component is hardened. [Device parity test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataKeyDerivationTest.kt)
+
+| Check | Result |
+| --- | --- |
+| Public Kotlin `deriveIdentityKeyPair` | Its private key matched int05 native derivation at the identity slot ending in `4'`. It differed from the legacy metadata key. The Kotlin method takes the identity and key indices and returns private and public key data. |
+| Full-path int05 native derivation | `platform_wallet_derive_ext_priv_key_from_mnemonic` matched `BlockchainIdentity.privateKeyAtPath` byte for byte after the two additional hardened children. |
+| Live decryption | Using the native-derived bytes as the AES-256-CBC key, the test parsed the version-1 protobuf and recovered the exact memo and all 32 transaction ID bytes recorded above. |
+| Synthetic seed | All eight comparisons passed. Mainnet (coin type 5) and testnet (coin type 1) each matched the legacy authentication keychain at index pairs `(0, 0)`, `(4, 7)`, `(4, 8)` and `(1, 7)`. |
+
+The binding gap is in Kotlin. The published AAR exports the native full-path function. The device test called that export with JNA using the bound test wallet's mnemonic from SDK storage, and cleared its temporary buffers. For production, expose a wallet-scoped call taking the identity index and both document key indices through the SDK mnemonic resolver. The existing Rust derivation and generic document read/write APIs cover the tested wire format. [Published int05 sources, `PlatformWalletManager.kt` lines 894–924](https://central.sonatype.com/repository/maven-snapshots/org/dashj/dash-sdk-android/5.2.0-int05-SNAPSHOT/dash-sdk-android-5.2.0-int05-20261214.014846-1-sources.jar) · [Platform native derivation](https://github.com/dashpay/platform/blob/f10e5b9e35b75229e1062174bee3b151e0407fbe/packages/rs-platform-wallet-ffi/src/derivation.rs#L58-L102)
+
+With the focused instrumentation APK and the same testnet debug wallet installed, run the read-only tests together. The synthetic comparison also runs by itself with the method selector `#syntheticSeedMatchesLegacyOnBothNetworks`.
+
+```sh
+adb -s "$SERIAL" shell am instrument -w \
+  -e class de.schildbach.wallet.service.platform.TxMetadataKeyDerivationTest \
+  -e txMetadataKeyParity true \
+  hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+```
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
@@ -122,13 +144,13 @@ For a new fixture, run the same class with only `-e txMetadataPreflight true` to
 - [x] Create a testnet `txMetadata` document through generic `DocumentTransactions.create` using a legacy-compatible encrypted fixture. Confirm the owner, ciphertext and decrypted fields through the legacy client. [Testnet result](#int05-testnet-write-and-legacy-readback-2026-12-15)
 - [x] Exercise the published AAR’s numeric `startAt`, timestamp ranges, ID range, and page limit. Compare a 101+ document history with an independent cursor and reproduce a timestamp boundary loss on a full page. See the pagination results above.
 - [x] Exercise the restore pager on a controlled 101-document fixture with one `$updatedAt`. Verify two requests, the exclusive ID cursor, and every decrypted memo in order.
-- [ ] Test existing wallet/mnemonic APIs against the legacy metadata-key vectors on both networks and multiple indices. The public `deriveIdentityKeyPair(walletId, identityIndex, keyIndex)` stops at an identity key slot; determine experimentally whether another existing route supplies the required hardened descendants.
-- [ ] Write a short gap report: which generic read/create/derivation operations passed, which failed, and whether complete restore is possible without changing the SDK. Proceed with the existing SDK if all acceptance cases pass.
+- [x] Compare the published int05 identity-slot API and native full-path derivation with the legacy keychain on both networks. Decrypt the confirmed testnet document with the native-derived key. [Key comparison results](#int05-metadata-key-derivation-2026-12-15)
+- [x] Record the SDK gap. Generic search, create and native key derivation passed. The current complete restore uses the legacy decryptor. Removing that dependency through a public Kotlin wallet API requires the binding described above.
 
 ### 3. Request only SDK changes demonstrated by those tests
 
 - [x] Expose an exclusive document-ID cursor for Kotlin generic search. [Platform #6779](https://github.com/dashpay/platform/pull/6779) merged and shipped in the tested int05 AAR.
-- [ ] **If key derivation fails:** request a narrow wallet-scoped metadata-key derivation API through Rust/JNI/Kotlin. Keep seed and private-key handling in the SDK's resolver/security boundary; clear transient key material and do not log it. Require parity with the captured mainnet/testnet vectors.
+- [ ] Request the wallet-scoped Kotlin/JNI metadata-key binding demonstrated above. Resolve the seed inside the SDK, limit derivation to the metadata subtree, and verify the same vectors and live document against the published binding.
 - [ ] **If generic create or document JSON fails:** request the smallest signing, field-conversion, or byte-array fix shown by the test. A dedicated encrypted-document SDK API needs separate evidence that the wallet-owned codec cannot meet compatibility or security requirements.
 - [ ] If a generic cursor change is made, test Swift `documentList` against that same native FFI and fix its numeric string-to-`UInt32` conversion where it prevents real document-ID pagination. Cover queries with and without a `whereClause`; no Swift app change is assumed here.
 
