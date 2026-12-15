@@ -253,9 +253,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
         handleIntent(
             intent,
+            hasSavedState = savedInstanceState != null,
             // An intent delivered while this screen waited for the wallet load came after its
             // saved state, so it was never handled: handled as on a fresh start.
-            restoring = savedInstanceState != null && !intentDeliveredWhileWaiting,
+            deliveredWhileWaiting = intentDeliveredWhileWaiting,
             destinationPending = savedInstanceState?.getBoolean(STATE_DESTINATION_PENDING) == true
         )
 
@@ -597,12 +598,9 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             val destination = intent.getIntExtra(EXTRA_NAVIGATION_DESTINATION, 0)
             val args = intent.getBundleExtra(EXTRA_NAVIGATION_ARGS)
             val navController = findNavController(R.id.nav_host_fragment)
-            // Already showing it does not stack a second copy: Home (the start destination,
-            // which createIntent asks for on every launch, warm or cold). A destination with
-            // arguments (a contact's payment) always opens, a retry's included: the one on show
-            // may be for someone else (a restored screen, then a new intent while it waited).
-            val shown = navController.currentDestination?.id == destination && args == null
-            if (!shown) {
+            // A retry's included: the destination on show may be for someone else (a restored
+            // screen, then a new intent while it waited).
+            if (!requestedDestinationShown(navController.currentDestination?.id, destination, args != null)) {
                 navController.navigate(destination, args)
             }
             intent.removeExtra(EXTRA_NAVIGATION_DESTINATION)
@@ -626,14 +624,19 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     }
 
     /**
-     * [restoring]: this screen is recreated with its saved state (a configuration change, or
+     * [hasSavedState]: this screen is recreated with its saved state (a configuration change, or
      * a restart after the process was stopped). Its navigation stack is restored with it, so
      * a destination the launching intent asked for was already opened and is not opened
      * again: the system can hand back the intent as it was first delivered, extras included.
-     * Except [destinationPending]: the screen was recreated before its cold-start retry
-     * ([navigateToDestination]) opened it, so the restored stack does not have it.
+     * [opensRequestedDestination] has the exceptions ([deliveredWhileWaiting],
+     * [destinationPending]).
      */
-    private fun handleIntent(intent: Intent, restoring: Boolean = false, destinationPending: Boolean = false) {
+    private fun handleIntent(
+        intent: Intent,
+        hasSavedState: Boolean = false,
+        deliveredWhileWaiting: Boolean = false,
+        destinationPending: Boolean = false
+    ) {
         if (intent.hasExtra(EXTRA_RESET_BLOCKCHAIN)) {
             goBack(true)
             recreate()
@@ -667,7 +670,13 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             intent.removeExtra(EXTRA_INVITE)
             handleInvite(invite)
         }
-        if (intent.hasExtra(EXTRA_NAVIGATION_DESTINATION) && (!restoring || destinationPending)) {
+        if (opensRequestedDestination(
+                hasDestination = intent.hasExtra(EXTRA_NAVIGATION_DESTINATION),
+                hasSavedState = hasSavedState,
+                deliveredWhileWaiting = deliveredWhileWaiting,
+                destinationPending = destinationPending
+            )
+        ) {
             navigateToDestination(intent)
         }
         val action = intent.action
