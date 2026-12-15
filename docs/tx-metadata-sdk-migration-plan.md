@@ -4,12 +4,12 @@
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
-**Status:** The published int05 AAR selected by [wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834) passed the mainnet document retrieval checks, including a full page ending inside a timestamp tie. The next wallet step is to adopt that pin with phase 2 and page by document ID. Decryption, import, and restart safety still need verification.
+**Status:** The migration branch includes wallet PR #1834 at `61f0a6f2724c`. Production restore uses int05 generic search and passes the last document ID to `startAfter` on each full page. It then calls the existing wallet decryptor and Room importer. The controlled Android fixture recovered every memo from 101 documents sharing one timestamp. [Wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834)
 
 ## Current state and decisions
 
-- `feat/kotlin-sdk-phase-2` at `d0193cb315f46affd6683cb320affa3abe7a3778` pins `org.dashj:dash-sdk-android:5.2.0-int04-20261207.013613-1`. Its production metadata fetch and publish still call legacy `BlockchainIdentity.getTxMetaData` and `publishTxMetaData` in `PlatformSyncService`. The existing `SdkTxMetadataSource` supplies local default transaction rows; it does **not** fetch Platform metadata. The debug decrypt probe's production source throws `UnsupportedOperationException` because its earlier encrypted-document API never merged.
-- The int04 pin on this branch exposes numeric `startAt` only. Int05 adds an exclusive `startAfter` document-ID cursor. The 100-document limit is **per query**. The current production wallet still uses the legacy single-page metadata helper.
+- Restore fetches all matching `wallet-utils.txMetadata` documents before importing any of them. A failed page propagates to the caller, so that attempt cannot advance the stored timestamp. A later incremental sweep keeps the existing inclusive lower bound and recent-update overlap. Fresh restores start at zero.
+- Legacy `BlockchainIdentity.decryptTxMetadata` still derives the keys and decodes the payloads. Publishing still uses the legacy SDK. The separate `SdkTxMetadataSource` supplies local transaction rows for the importer. [Restore reader](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueries.kt)
 - Contact requests use a dedicated Rust query that pages with `Start::StartAfter(document_id)`. Kotlin generic search now exposes that cursor in int05. The merged Kotlin PR leaves Swift’s generic `documentList` binding to separate work.
 - **Test the pinned SDK's generic document read and create route first.** Record an end-to-end failure before requesting any SDK change. If complete restore cannot be built with that route, request only the missing query capability; if legacy key derivation cannot be reproduced with the current wallet APIs, request only the missing derivation capability. Keep the txMetadata codec and sync orchestration in the Android wallet. The earlier encrypted-document work in [Platform #4277](https://github.com/dashpay/platform/pull/4277) was reverted by [#4279](https://github.com/dashpay/platform/pull/4279); [#4243](https://github.com/dashpay/platform/pull/4243) did not merge. Do not assume those APIs exist in the pinned AAR.
 
@@ -27,7 +27,7 @@ An isolated arm64 Android app queried existing mainnet documents with the publis
 
 Start with `startAfter = null`. On each full page pass the last returned document’s base58 `$id` as `startAfter`, keeping the owner filter, timestamp bounds, order, and limit fixed. Stop on a short or empty page. The merged binding maps the ID to Rust’s exclusive cursor. [Kotlin search](https://github.com/dashpay/platform/blob/c8698098838296c0258d744b0d4150b5001d86ea/packages/kotlin-sdk/sdk/src/main/kotlin/org/dashfoundation/dashsdk/queries/PlatformQueries.kt#L1084-L1097) · [Rust cursor](https://github.com/dashpay/platform/blob/c8698098838296c0258d744b0d4150b5001d86ea/packages/rs-sdk-ffi/src/document/queries/search.rs#L231-L240)
 
-The largest observed tie in this run had nine documents. The controlled 101-at-one-timestamp case remains open.
+The largest observed mainnet tie had nine documents. For the controlled 101-document case, the Android test created 101 distinct IDs and encrypted 101 version-1 protobuf memos with a test wallet at one timestamp. Its in-memory search fixture served the production reader pages of 100 and 1. The second request used the 100th ID. The wallet decryptor recovered all 101 memos exactly once in order. The live mainnet comparison exercises the SDK transport separately. [Controlled restore test](../wallet/androidTest/de/schildbach/wallet/service/platform/sdk/TxMetadataTiedRestoreTest.kt)
 
 ## Phase 2 testnet results, 2026-12-08
 
@@ -71,7 +71,9 @@ EOF
   -Pandroid.testInstrumentationRunnerArguments.txMetadataTestnet=true
 ```
 
-To rerun the [pagination comparison and tie check](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataPaginationTest.kt), pass a mainnet identity with more than 100 documents and a mainnet owner/timestamp pair with at least two documents at the same millisecond. The comparison reports any difference from the legacy cursor, including an actual timestamp boundary loss.
+To run the controlled 101-document fixture, use the same Gradle invocation with `-Pandroid.testInstrumentationRunnerArguments.class=de.schildbach.wallet.service.platform.sdk.TxMetadataTiedRestoreTest`. It needs no mainnet identity or funds.
+
+To rerun the [pagination comparison and tie check](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataPaginationTest.kt), pass a mainnet identity with more than 100 documents and a mainnet owner/timestamp pair with at least two documents at the same millisecond. The comparison checks every ID and timestamp in order against the legacy cursor. The optional `txMetadataMainnetSince` argument selects an inclusive lower bound for a window that splits a tie between results 100 and 101.
 
 ```sh
 ./gradlew -I build/txmetadata-tests.init.gradle :wallet:connected_testNet3DebugAndroidTest \
@@ -94,7 +96,7 @@ To rerun the [pagination comparison and tie check](../wallet/androidTest/de/schi
 - [x] Use the pinned AAR on testnet to fetch legacy-readable `wallet-utils.txMetadata` documents through `Documents.search`. Verify contract lookup, `$ownerId` filtering, `$updatedAt ASC` order, document IDs, key indices, `encryptedMetadata` bytes, and the actual FFI JSON shape. Compare IDs and payloads with the legacy client.
 - [ ] Create a testnet `txMetadata` document through generic `DocumentTransactions.create` using a legacy-compatible encrypted fixture. Confirm it is owned by the expected identity and can be fetched and decrypted by the legacy client. Record any signing, schema, serialization, or payload-size failure.
 - [x] Exercise the published AAR’s numeric `startAt`, timestamp ranges, ID range, and page limit. Compare a 101+ document history with an independent cursor and reproduce a timestamp boundary loss on a full page. See the pagination results above.
-- [ ] Exercise the replacement cursor on a controlled fixture with more than 100 documents sharing one `$updatedAt`. Require every ID exactly once.
+- [x] Exercise the restore pager on a controlled 101-document fixture with one `$updatedAt`. Verify two requests, the exclusive ID cursor, and every decrypted memo in order.
 - [ ] Test existing wallet/mnemonic APIs against the legacy metadata-key vectors on both networks and multiple indices. The public `deriveIdentityKeyPair(walletId, identityIndex, keyIndex)` stops at an identity key slot; determine experimentally whether another existing route supplies the required hardened descendants.
 - [ ] Write a short gap report: which generic read/create/derivation operations passed, which failed, and whether complete restore is possible without changing the SDK. Proceed with the existing SDK if all acceptance cases pass.
 
@@ -108,7 +110,7 @@ To rerun the [pagination comparison and tie check](../wallet/androidTest/de/schi
 ### 4. Publish and pin an SDK build only if a change is required
 
 - [x] Verify the published int05 cursor across multiple full pages and within a timestamp tie. See the December 14 mainnet results.
-- [ ] Bring the fix branch onto phase 2’s int05 pin once wallet PR #1834 lands, including its registration API adaptations.
+- [x] Base the fix branch on wallet PR #1834, including its int05 pin and registration API adaptations.
 - [ ] Verify the **published AAR**, not only Platform source, against each previously failing generic read/create, complete-restore, or key-vector test.
 - [ ] If Swift changes, verify its package/build uses the matching native FFI before claiming Swift pagination is fixed.
 
@@ -121,7 +123,7 @@ To rerun the [pagination comparison and tie check](../wallet/androidTest/de/schi
 
 ### 6. Replace metadata restore and incremental sync in the wallet
 
-- [ ] Query the identity's `txMetadata` documents in `$updatedAt ASC` order and exhaust every result page using the continuation proven in section 2 or added in section 3. Use the timestamp only as a **between-sweep high-water mark**. Never advance it from an incomplete page or rely on a timestamp boundary that can skip tied documents.
+- [x] Query the identity's `txMetadata` documents in `$updatedAt ASC` order and exhaust every result page using the continuation proven in section 2 or added in section 3. Use the timestamp only as a **between-sweep high-water mark**. Never advance it from an incomplete page or rely on a timestamp boundary that can skip tied documents.
 - [ ] Reuse the existing document-ID deduplication, Room document records, local-change conflict handling, batched SDK-only transaction-row lookup, and metadata import path. Make page application and checkpointing restart-safe, including a full page of documents sharing one timestamp.
 - [ ] Preserve the current overlap/recheck behavior for recent updates, but prove it cannot hide unprocessed documents. Add visible fetch totals and failure state so a partial restore is not reported as complete.
 - [ ] Route the existing settings, worker, ticker, and on-demand refresh calls through the new source. Continue to honor wallet reset/cancellation and identity availability gates.

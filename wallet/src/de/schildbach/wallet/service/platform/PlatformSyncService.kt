@@ -60,6 +60,7 @@ import de.schildbach.wallet.service.platform.sdk.PlatformAddressSyncService
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
+import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
 import de.schildbach.wallet.service.platform.work.RestoreIdentityOperation
@@ -257,6 +258,7 @@ class PlatformSynchronizationService @Inject constructor(
     private val walletDataProvider: WalletData,
     private val walletSeam: org.dash.wallet.common.WalletDataProvider,
     private val sdkProfileQueries: SdkProfileQueries,
+    private val sdkTxMetadataQueries: SdkTxMetadataQueries,
     private val sdkUsernameQueries: SdkUsernameQueries,
     private val sdkIdentityVerifyQueries: SdkIdentityVerifyQueries,
     private val sdkWalletBinder: SdkWalletBinder,
@@ -1972,15 +1974,12 @@ class PlatformSynchronizationService @Inject constructor(
 
         log.info("fetching TxMetadataDocuments from {}", lastTxMetadataRequestTime)
 
-        val items = identityRepository.blockchainIdentity!!
-            .getTxMetaData(lastTxMetadataRequestTime, myEncryptionKey)
+        val identity = checkNotNull(identityRepository.blockchainIdentity)
+        val items = sdkTxMetadataQueries.fetch(identity, lastTxMetadataRequestTime, myEncryptionKey)
 
         if (items.isEmpty()) {
-            // Distinguish "the network has nothing newer" from "the fetch did
-            // not happen": previously both looked identical (silence) in a
-            // support log, which is exactly the ambiguity this diagnoses.
             log.info(
-                "TxMetadata fetch: 0 documents newer than {} — nothing to apply " +
+                "TxMetadata fetch: 0 decryptable documents at or after {} " +
                     "(stored locally: {} documents)",
                 lastTxMetadataRequestTime,
                 transactionMetadataDocumentDao.countAllRequests()
@@ -1991,12 +1990,6 @@ class PlatformSynchronizationService @Inject constructor(
             "TxMetadata fetch: {} document(s) returned for watermark {}",
             items.size, lastTxMetadataRequestTime
         )
-
-        // val lastItem = items.keys.last()
-        // lastItem.createdAt?.let {
-        //    configuration.txMetadataUpdateTime = it
-        // }
-        log.info("processing TxMetadataDocuments: {}", items.toString())
 
         var docsNew = 0
         var docsAlreadyHeld = 0
@@ -2170,7 +2163,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.originalPrice = price
                                 log.info("processing TxMetadata: gift card price change")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.createdAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > (doc.createdAt ?: timestamp) &&
                                             it.originalPrice != null && it.originalPrice != price
                                     } == null
                                 ) {
