@@ -32,11 +32,13 @@ import de.schildbach.wallet.service.platform.sdk.ExternalSendServiceImpl
 import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.IdentityResolution
 import de.schildbach.wallet.service.platform.sdk.NotSentReason
+import de.schildbach.wallet.service.platform.sdk.PLATFORM_TO_PLATFORM_FEE_ESTIMATE_CREDITS
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.balanceAllowedInMode
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
+import de.schildbach.wallet.service.platform.sdk.ceilCreditsToDuffs
 import de.schildbach.wallet.service.platform.sdk.defaultSendSource
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
 import de.schildbach.wallet.service.platform.sdk.coreUriUsername
@@ -152,12 +154,30 @@ internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Bo
     source == SendBalance.CORE && destinationKind == SendBalance.CORE
 
 /**
+ * What a Platform → Platform or Identity → Identity payment can send out of [balance]: these
+ * pairs have no pre-send Max ([ExternalSendService.maxSendable] is null) yet charge their fee on
+ * top of the amount, so a balance that only equals the amount cannot pay it. The reserve is
+ * [PLATFORM_TO_PLATFORM_FEE_ESTIMATE_CREDITS] (0.001 DASH), the conservative maximum of an
+ * address-to-address transfer and far above DPP's `credit_transfer` minimum (100 000 credits);
+ * Rust meters the real fee at execution. Null for any other pair or an unknown balance; never
+ * below zero. Pure.
+ */
+internal fun afterOwnKindFeeReserve(source: SendBalance, destinationKind: SendBalance, balance: Dash?): Dash? {
+    if (balance == null || source != destinationKind) return null
+    if (source != SendBalance.PLATFORM && source != SendBalance.IDENTITY) return null
+    val reserve = ceilCreditsToDuffs(PLATFORM_TO_PLATFORM_FEE_ESTIMATE_CREDITS)
+    return Dash((balance.duffs - reserve).coerceAtLeast(0))
+}
+
+/**
  * Whether the destination's own kind ([ownKind], paying its own kind) can cover [amount], judged
  * after its fee and never by its gross [balance] alone (see `ExternalSendViewModel.ownKindCovers`):
  * selected ([ownKindSelected]), by [selectedLimit]; Core, by the fixed-amount ceiling
  * ([coreToCoreAmountCeilingDuffs]), since its Max is gross of the fee; otherwise by [sendable],
  * or while that is unknown by [balance] only when the selected source cannot pay
- * ([selectedPays]) either. An unknown or empty balance covers nothing. Pure.
+ * ([selectedPays]) either. Platform and Identity, which have no Max of their own kind, pass
+ * their balance less the fee reserve ([afterOwnKindFeeReserve]) as [sendable]. An unknown or
+ * empty balance covers nothing. Pure.
  */
 internal fun ownKindCoversAmount(
     ownKind: SendBalance,
@@ -500,7 +520,10 @@ data class ExternalSendUIState(
             if (source == SendBalance.CORE && destination is SendDestination.Core && !isMax) {
                 return coreToCoreAmountCeilingDuffs(balance?.duffs)?.let(::Dash)
             }
-            return if (maxIsTheBound) maxSendable else maxSendable ?: balance
+            if (maxIsTheBound) return maxSendable
+            return maxSendable
+                ?: destination?.let { afterOwnKindFeeReserve(source, balanceKindOf(it), balance) }
+                ?: balance
         }
 
     private val maxIsTheBound: Boolean
@@ -1299,6 +1322,8 @@ class ExternalSendViewModel internal constructor(
      *    as its limit is: its Max is gross of the fee;
      *  - otherwise by [ExternalSendUIState.destinationKindSendable]; until that is read, its
      *    gross balance counts only when the selected source cannot pay the amount either.
+     *    Platform and Identity have none: their balance less the fee reserve
+     *    ([afterOwnKindFeeReserve]), as their [ExternalSendUIState.limit] when selected.
      */
     private fun ownKindCovers(state: ExternalSendUIState, destination: SendDestination): Boolean {
         val ownKind = balanceKindOf(destination)
@@ -1312,7 +1337,10 @@ class ExternalSendViewModel internal constructor(
             ownKindSelected = state.source == ownKind,
             selectedLimit = state.limit,
             balance = state.destinationKindBalance,
-            sendable = state.destinationKindSendable,
+            // Platform and Identity have no Max of their own kind: their balance less the
+            // fee reserve, which no pending read replaces.
+            sendable = state.destinationKindSendable
+                ?: afterOwnKindFeeReserve(ownKind, ownKind, state.destinationKindBalance),
             selectedPays = selectedPays,
             amount = state.amount
         )

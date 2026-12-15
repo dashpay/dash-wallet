@@ -102,6 +102,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         private const val EXTRA_NAVIGATION_DESTINATION = "extra_destination"
         private const val EXTRA_NAVIGATION_ARGS = "extra_destination_args"
         private const val EXTRA_SCANNED_DASH_CONNECT = "extra_scanned_dash_connect"
+        private const val STATE_DESTINATION_PENDING = "destination_pending"
 
         fun createIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
@@ -199,6 +200,9 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
     private var timeChangeReceiverRegistered = false
 
+    /** A cold-start destination waits for its retry ([navigateToDestination]); saved with the state. */
+    private var destinationPending = false
+
     private val timeChangeReceiver = object: BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_TIME_CHANGED) {
@@ -247,7 +251,11 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         }
         config.touchLastUsed()
 
-        handleIntent(intent, restoring = savedInstanceState != null)
+        handleIntent(
+            intent,
+            restoring = savedInstanceState != null,
+            destinationPending = savedInstanceState?.getBoolean(STATE_DESTINATION_PENDING) == true
+        )
 
         // Prevent showing dialog twice or more when activity is recreated (e.g: rotating device, etc)
         if (savedInstanceState == null) {
@@ -475,6 +483,11 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     // handled by the screen created again (LockScreenActivity).
     override val handlesNewIntents: Boolean = true
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_DESTINATION_PENDING, destinationPending)
+    }
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         intent ?: return
@@ -576,16 +589,24 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     private fun navigateToDestination(intent: Intent, isRetry: Boolean = false) {
         try {
             val destination = intent.getIntExtra(EXTRA_NAVIGATION_DESTINATION, 0)
+            val args = intent.getBundleExtra(EXTRA_NAVIGATION_ARGS)
             val navController = findNavController(R.id.nav_host_fragment)
-            // A retried cold start already showing it (Home, the start destination, which
-            // createIntent asks for on every launch) does not stack a second copy.
-            if (!isRetry || navController.currentDestination?.id != destination) {
-                navController.navigate(destination, intent.getBundleExtra(EXTRA_NAVIGATION_ARGS))
+            // Already showing it does not stack a second copy: Home (the start destination,
+            // which createIntent asks for on every launch, warm or cold), or a retried cold
+            // start. A destination with arguments (a contact's payment) still opens on a warm
+            // launch: the one on show may be for someone else.
+            val shown = navController.currentDestination?.id == destination && (isRetry || args == null)
+            if (!shown) {
+                navController.navigate(destination, args)
             }
             intent.removeExtra(EXTRA_NAVIGATION_DESTINATION)
             intent.removeExtra(EXTRA_NAVIGATION_ARGS)
+            destinationPending = false
         } catch (e: IllegalStateException) {
             if (!isRetry) {
+                // Saved with this screen's state: if it is recreated before the retry opens the
+                // destination, the recreated screen opens it ([handleIntent]).
+                destinationPending = true
                 window.decorView.post { navigateToDestination(intent, isRetry = true) }
             } else {
                 log.warn("could not navigate to the requested destination", e)
@@ -598,8 +619,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
      * a restart after the process was stopped). Its navigation stack is restored with it, so
      * a destination the launching intent asked for was already opened and is not opened
      * again: the system can hand back the intent as it was first delivered, extras included.
+     * Except [destinationPending]: the screen was recreated before its cold-start retry
+     * ([navigateToDestination]) opened it, so the restored stack does not have it.
      */
-    private fun handleIntent(intent: Intent, restoring: Boolean = false) {
+    private fun handleIntent(intent: Intent, restoring: Boolean = false, destinationPending: Boolean = false) {
         if (intent.hasExtra(EXTRA_RESET_BLOCKCHAIN)) {
             goBack(true)
             recreate()
@@ -633,7 +656,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             intent.removeExtra(EXTRA_INVITE)
             handleInvite(invite)
         }
-        if (intent.hasExtra(EXTRA_NAVIGATION_DESTINATION) && !restoring) {
+        if (intent.hasExtra(EXTRA_NAVIGATION_DESTINATION) && (!restoring || destinationPending)) {
             navigateToDestination(intent)
         }
         val action = intent.action

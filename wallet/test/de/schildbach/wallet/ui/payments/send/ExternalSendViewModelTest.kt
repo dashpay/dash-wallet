@@ -922,6 +922,50 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun afterOwnKindFeeReserve_keepsTheFeeOfAPlatformOrIdentityPaymentOfItsOwnKind() {
+        val reserve = 100_000L // 0.001 DASH
+        assertEquals(Dash(oneDash.duffs - reserve), afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.PLATFORM, oneDash))
+        assertEquals(Dash(oneDash.duffs - reserve), afterOwnKindFeeReserve(SendBalance.IDENTITY, SendBalance.IDENTITY, oneDash))
+        assertEquals(Dash.ZERO, afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.PLATFORM, Dash(reserve - 1)))
+        // Other pairs have their own figure (or none); an unknown balance has nothing.
+        assertNull(afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.CORE, oneDash))
+        assertNull(afterOwnKindFeeReserve(SendBalance.SHIELDED, SendBalance.SHIELDED, oneDash))
+        assertNull(afterOwnKindFeeReserve(SendBalance.CORE, SendBalance.CORE, oneDash))
+        assertNull(afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.PLATFORM, null))
+    }
+
+    @Test
+    fun platformOwnKind_isJudgedAfterItsFeeReserve() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        viewModel.type("1")
+        // 1 DASH on Platform holds the amount but not its fee as well: Core, which pays, stays.
+        service.balances.getValue(SendBalance.PLATFORM).value = oneDash
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        // Enough for the amount and the fee: the destination's own kind, though it has no Max.
+        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
+        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
+        assertTrue(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun aSelectedPlatformBalance_thatOnlyEqualsTheAmount_isInsufficient() {
+        service.balances.getValue(SendBalance.PLATFORM).value = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        viewModel.onSourceSelected(SendBalance.PLATFORM)
+        viewModel.type("1")
+        with(viewModel.uiState.value) {
+            assertEquals(SendBalance.PLATFORM, source)
+            assertEquals(Dash(oneDash.duffs - 100_000), limit)
+            assertEquals(AmountEntryProblem.InsufficientFunds, amountProblem)
+            assertFalse(canContinueAmount)
+        }
+    }
+
+    @Test
     fun initialSource_anOwnKindWhoseFeeIsNotReadYet_doesNotReplaceASourceThatPays() {
         service.balances.getValue(SendBalance.CORE).value = twoDash
         val gate = CompletableDeferred<Unit>()
@@ -1156,6 +1200,29 @@ class ExternalSendViewModelTest {
         // Authenticated: the usual rule, Core, which pays 1 DASH.
         viewModel.onBalanceRevealed()
         assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+    }
+
+    @Test
+    fun quickSend_maxAfterThePin_keepsTheSourceOnShow_andAppliesItsMax() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = Dash(199_000_000)
+        val viewModel = quickSendViewModel()
+        viewModel.goToAmount(shieldedAddress)
+        // The gross Shielded balance: more than Shielded can send after its fee.
+        viewModel.type("2")
+        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+
+        // Max asked the PIN (ExternalSendFragment.withAuthentication): Shielded, the source on
+        // show, stays rather than giving way to Core, and its Max applies.
+        viewModel.onBalanceRevealed(keepSource = true)
+        viewModel.onMaxClick()
+        with(viewModel.uiState.value) {
+            assertEquals(SendBalance.SHIELDED, source)
+            assertTrue(isMax)
+            assertEquals(Dash(199_000_000), amount)
+            assertTrue(sourceChosenByUser)
+        }
     }
 
     @Test
