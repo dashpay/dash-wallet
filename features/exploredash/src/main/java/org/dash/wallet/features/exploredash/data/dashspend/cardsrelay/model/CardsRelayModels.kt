@@ -49,7 +49,15 @@ data class CardsRelayCard(
     @SerializedName("barcodeFormat") val barcodeFormat: String? = null,
     @SerializedName("redeemUrl") val redeemUrl: String? = null,
     @SerializedName("redeemUrlChallenge") val redeemUrlChallenge: String? = null
-)
+) {
+    /** Says which fields are present, never their values: a card's number, pin and links redeem it. */
+    override fun toString(): String =
+        "CardsRelayCard(redeemType=$redeemType, number=${number.redacted()}, pin=${pin.redacted()}, " +
+            "barcodeValue=${barcodeValue.redacted()}, barcodeFormat=$barcodeFormat, " +
+            "redeemUrl=${redeemUrl.redacted()}, redeemUrlChallenge=${redeemUrlChallenge.redacted()})"
+}
+
+private fun String?.redacted(): String? = this?.let { "[REDACTED]" }
 
 /**
  * Set on a multi-card order that ended fulfilled with only some of its cards issued: [cardsRefunded]
@@ -71,11 +79,15 @@ data class CardsRelayRefund(
     @SerializedName("sentAt") val sentAt: String? = null
 )
 
-/** The body of POST /gift-cards, GET /gift-cards/{id} and GET /gift-cards?txid=. */
+/**
+ * The body of POST /gift-cards, GET /gift-cards/{id} and GET /gift-cards?txid=. Every field is
+ * nullable because Gson fills them without Kotlin's null checks; `CardsRelayRepository` refuses a
+ * body without [id] and reads a missing [status] as an unknown one (paid).
+ */
 data class CardsRelayOrderResponse(
-    @SerializedName("id") val id: String,
+    @SerializedName("id") val id: String? = null,
     /** unpaid, paid, fulfilled or rejected; an unknown status is to be read as paid. */
-    @SerializedName("status") val status: String,
+    @SerializedName("status") val status: String? = null,
     /** Set when rejected: QUOTE_EXPIRED, UNDERPAID, CANCELLED, REFUND_PENDING or REFUNDED. */
     @SerializedName("reason") val reason: String? = null,
     @SerializedName("paymentCryptoAmount") val paymentCryptoAmount: String? = null,
@@ -92,21 +104,29 @@ data class CardsRelayOrderResponse(
     @SerializedName("cards") val cards: List<CardsRelayCard>? = null,
     @SerializedName("refund") val refund: CardsRelayRefund? = null,
     @SerializedName("partialRefund") val partialRefund: CardsRelayPartialRefund? = null
-)
+) {
+    /** Leaves out the cards, payment link and addresses; enough to tell orders apart in a log. */
+    override fun toString(): String =
+        "CardsRelayOrderResponse(id=$id, status=$status, reason=$reason, cards=${cards?.size}, " +
+            "refund=${refund != null}, partialRefund=${partialRefund?.status})"
+}
 
 data class CardsRelaySavingsBand(
-    @SerializedName("min") val min: String,
-    @SerializedName("max") val max: String,
-    @SerializedName("bps") val bps: Int
+    @SerializedName("min") val min: String? = null,
+    @SerializedName("max") val max: String? = null,
+    @SerializedName("bps") val bps: Int? = null
 )
 
-/** GET /merchants/{id}: live detail for one catalogue entry ({productId}-fixed or -range). */
+/**
+ * GET /merchants/{id}: live detail for one catalogue entry ({productId}-fixed or -range). Nullable
+ * throughout for the same reason as [CardsRelayOrderResponse]; a missing [enabled] reads as disabled.
+ */
 data class CardsRelayMerchantResponse(
-    @SerializedName("id") val id: String,
+    @SerializedName("id") val id: String? = null,
     @SerializedName("enabled") val enabled: Boolean = false,
     /** fixed or range; a range has [denominations] = [min, max]. */
-    @SerializedName("denominationsType") val denominationsType: String,
-    @SerializedName("denominations") val denominations: List<String> = listOf(),
+    @SerializedName("denominationsType") val denominationsType: String? = null,
+    @SerializedName("denominations") val denominations: List<String?>? = null,
     /** Lowest saving across the card, signed basis points net of fees. */
     @SerializedName("savingsPercentage") val savingsPercentage: Int? = null,
     @SerializedName("savingsByDenomination") val savingsByDenomination: Map<String, Int>? = null,

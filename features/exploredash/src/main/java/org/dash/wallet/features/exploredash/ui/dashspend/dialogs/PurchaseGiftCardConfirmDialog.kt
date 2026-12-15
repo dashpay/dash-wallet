@@ -82,6 +82,7 @@ import org.dash.wallet.common.ui.dialogs.ComposeBottomSheet
 import org.dash.wallet.common.ui.enter_amount.EnterAmountViewModel
 import org.dash.wallet.common.util.Constants
 import org.dash.wallet.features.exploredash.R
+import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CardsRelayOrderError
@@ -525,12 +526,28 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
     }
 
     /** A CardsRelay refusal with its own message; no order was created. */
-    private fun showCardsRelayOrderError(ex: CTXSpendException, error: CardsRelayOrderError) {
-        viewModel.logError(ex, "CardsRelay refused the order: ${ex.apiErrorCode}")
+    private suspend fun showCardsRelayOrderError(ex: CTXSpendException, error: CardsRelayOrderError) {
+        viewModel.logError(ex, "CardsRelay refused the order: ${ex.errorCode} ${ex.apiErrorCode}")
+        if (error == CardsRelayOrderError.SIGN_IN_AGAIN) {
+            // the refresh could not renew the session: drop it, so the next Buy opens the sign-in
+            viewModel.logout(GiftCardProviderType.CardsRelay)
+        }
         if (!isAdded) {
             return
         }
         when (error) {
+            CardsRelayOrderError.SIGN_IN_AGAIN -> AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.token_expired_title),
+                getString(R.string.gift_card_sign_in_again, GiftCardProviderType.CardsRelay.name),
+                getString(R.string.button_close)
+            ).show(requireActivity())
+            CardsRelayOrderError.TEMPORARILY_UNAVAILABLE -> AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.gift_card_purchase_failed),
+                getString(R.string.gift_card_provider_unavailable, GiftCardProviderType.CardsRelay.name),
+                getString(R.string.button_close)
+            ).show(requireActivity())
             CardsRelayOrderError.TRY_AGAIN_SHORTLY -> AdaptiveDialog.create(
                 R.drawable.ic_error,
                 getString(R.string.gift_card_purchase_failed),

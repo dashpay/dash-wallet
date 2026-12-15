@@ -172,7 +172,7 @@ class CardsRelayRepositoryTest {
             status = "fulfilled",
             cards = listOf(CardsRelayCard("pin", "MOCK-1", "4821"), CardsRelayCard("pin", "MOCK-2", "9034"))
         )
-        val cards = repository(FakeApi(emptyMap(), order)).getGiftCard(order.id)
+        val cards = repository(FakeApi(emptyMap(), order)).getGiftCard(checkNotNull(order.id))
         assertEquals(listOf("MOCK-1", "MOCK-2"), cards.map { it.cardNumber })
         assertEquals(listOf("4821", "9034"), cards.map { it.cardPin })
         assertTrue(cards.all { it.status == GiftCardStatus.FULFILLED })
@@ -200,7 +200,7 @@ class CardsRelayRepositoryTest {
                 CardsRelayCard(redeemType = "number", number = "TEST-3")
             )
         )
-        val cards = repository(FakeApi(emptyMap(), order)).getGiftCard(order.id)
+        val cards = repository(FakeApi(emptyMap(), order)).getGiftCard(checkNotNull(order.id))
         assertNull(cards[0].barcodeUrl)
         assertEquals("1234567890123456", cards[0].barcodeContent)
         assertEquals(BarcodeFormat.CODE_128, cards[0].barcodeFormat)

@@ -17,13 +17,11 @@
 
 package org.dash.wallet.features.exploredash.repository
 
-import org.dash.wallet.common.data.ServiceName
-
 /**
- * CardsRelay refusals of `POST /gift-cards` that get their own message. Branches on the body's
- * `code`, never on its `message` or on the HTTP status alone, as the CardsRelay guide asks.
- * Every other refusal keeps the generic "purchase failed" dialog. None of these sign the user out:
- * only 401 is an auth failure.
+ * CardsRelay refusals of `POST /gift-cards` that get their own message, read from the parsed
+ * [CardsRelayApiError]. Branches on the body's `code` (or 401 / 503), never on its `message`, as the
+ * CardsRelay guide asks. Every other refusal keeps the generic "purchase failed" dialog. Only
+ * [SIGN_IN_AGAIN] signs the user out.
  */
 enum class CardsRelayOrderError {
     /** 403: orders left unpaid paused new orders for 24 hours. Lifts by itself; support can lift it sooner. */
@@ -33,23 +31,29 @@ enum class CardsRelayOrderError {
     DAILY_LIMIT,
 
     /** Orders came too fast (too soon after the last one, or too many in a short window): wait, then retry. */
-    TRY_AGAIN_SHORTLY;
+    TRY_AGAIN_SHORTLY,
+
+    /** 401 AUTH_INVALID that survived the token refresh: the session is over, sign in again. */
+    SIGN_IN_AGAIN,
+
+    /** 503: checkout is paused or a CardsRelay service is down. Retry later; the user stays signed in. */
+    TEMPORARILY_UNAVAILABLE;
 
     companion object {
         const val CODE_UNPAID_ORDERS_BLOCK = "UNPAID_ORDERS_BLOCK"
         const val CODE_DAILY_LIMIT_REACHED = "DAILY_LIMIT_REACHED"
-        const val CODE_RATE_LIMITED = "RATE_LIMITED"
+        const val CODE_RATE_LIMITED = CardsRelayApiError.RATE_LIMITED
 
         private val TRY_AGAIN_SHORTLY_CODES = setOf(CODE_RATE_LIMITED)
 
         fun of(ex: CTXSpendException): CardsRelayOrderError? {
-            if (ex.serviceName != ServiceName.CardsRelay) {
-                return null
-            }
-            return when (ex.apiErrorCode) {
-                CODE_UNPAID_ORDERS_BLOCK -> UNPAID_ORDERS_BLOCK
-                CODE_DAILY_LIMIT_REACHED -> DAILY_LIMIT
-                in TRY_AGAIN_SHORTLY_CODES -> TRY_AGAIN_SHORTLY
+            val error = CardsRelayApiError.of(ex) ?: return null
+            return when {
+                error.isAuthInvalid -> SIGN_IN_AGAIN
+                error.code == CODE_UNPAID_ORDERS_BLOCK -> UNPAID_ORDERS_BLOCK
+                error.code == CODE_DAILY_LIMIT_REACHED -> DAILY_LIMIT
+                error.code in TRY_AGAIN_SHORTLY_CODES -> TRY_AGAIN_SHORTLY
+                error.isTemporary -> TEMPORARILY_UNAVAILABLE
                 else -> null
             }
         }

@@ -17,6 +17,7 @@
 package org.dash.wallet.features.exploredash.network.authenticator
 
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -28,16 +29,38 @@ import okhttp3.Route
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.RefreshTokenRequest
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.RefreshTokenResponse
 import org.dash.wallet.features.exploredash.network.service.ctxspend.CTXSpendTokenApi
+import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
+import org.slf4j.LoggerFactory
 import retrofit2.HttpException
+import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.UnknownHostException
 import javax.inject.Inject
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
-class TokenAuthenticator @Inject constructor(
+/**
+ * Renews the access token on a 401 and retries the request once.
+ *
+ * [retryUnconfirmedRefresh] is for CardsRelay, whose refresh tokens are single use: a refresh that
+ * ends in a timeout, a dropped connection or a 5xx may or may not have spent the token, and CardsRelay
+ * honours one retry with the same token within 60 seconds of the call that spent it. Any later reuse
+ * revokes the whole token family. So such a failure is retried once, at once (after [retryDelay]).
+ * A connection that was never made sent nothing, and a 4xx was answered, so neither is retried.
+ */
+class TokenAuthenticator(
     private val tokenApi: CTXSpendTokenApi,
-    private val config: CTXSpendConfig
+    private val config: CTXSpendConfig,
+    private val retryUnconfirmedRefresh: Boolean = false,
+    private val retryDelay: Duration = 1.seconds
 ) : Authenticator {
+    @Inject constructor(tokenApi: CTXSpendTokenApi, config: CTXSpendConfig) : this(tokenApi, config, false)
 
     companion object {
+        private val log = LoggerFactory.getLogger(TokenAuthenticator::class.java)
+
         // Shared across every TokenAuthenticator instance (the OkHttp retry path plus the
         // DI/factory-built instances) so concurrent refreshes are serialized against the
         // single shared token store. Without this, a refresh that loses the race could
@@ -66,7 +89,8 @@ class TokenAuthenticator @Inject constructor(
      *   If another caller already rotated the token, the freshly stored token is returned
      *   without a network call. Pass null to force a refresh.
      * @return the valid access token, or null when the refresh token was rejected (state is
-     *   cleared) or the refresh failed transiently (state is preserved).
+     *   cleared) or the refresh failed transiently (state is preserved). With
+     *   [retryUnconfirmedRefresh], a failure that may have spent the token is retried once first.
      */
     suspend fun refreshAccessToken(staleAccessToken: String? = null): String? = tokenMutex.withLock {
         val currentAccessToken = config.getSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN)
@@ -77,7 +101,17 @@ class TokenAuthenticator @Inject constructor(
 
         try {
             withContext(NonCancellable) {
-                val tokenResponse = getUpdatedToken()
+                val tokenResponse = try {
+                    getUpdatedToken()
+                } catch (e: Exception) {
+                    if (!retryUnconfirmedRefresh || !e.mayHaveSpentToken()) {
+                        throw e
+                    }
+                    // the one retry CardsRelay honours, well inside its 60 second window
+                    log.warn("token refresh outcome unknown ({}); retrying once", e::class.java.simpleName)
+                    delay(retryDelay)
+                    getUpdatedToken()
+                }
                 val accessToken = tokenResponse?.accessToken?.takeIf { it.isNotBlank() }
                     ?: return@withContext null
 
@@ -125,4 +159,17 @@ class TokenAuthenticator @Inject constructor(
 
     private fun Exception.isRefreshTokenRejected(): Boolean =
         this is HttpException && code() == 401
+
+    /**
+     * True when the refresh may have reached the server and spent the token without the wallet seeing
+     * the new one: a 5xx, a timeout or a dropped connection. False for a 4xx (answered) and for a
+     * connection that was never made (nothing sent).
+     */
+    private fun Exception.mayHaveSpentToken(): Boolean = when (this) {
+        is CTXSpendException -> errorCode?.let { it in 500..599 } ?: false
+        is HttpException -> code() in 500..599
+        is UnknownHostException, is ConnectException, is NoRouteToHostException -> false
+        is IOException -> true
+        else -> false
+    }
 }
