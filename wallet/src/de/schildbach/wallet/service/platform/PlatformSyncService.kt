@@ -60,6 +60,7 @@ import de.schildbach.wallet.service.platform.sdk.PlatformAddressSyncService
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
+import de.schildbach.wallet.service.platform.sdk.TxMetadataAwaitingConfirmation
 import de.schildbach.wallet.service.platform.sdk.TxMetadataCreateRetry
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataPublisher
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataQueries
@@ -87,6 +88,7 @@ import org.bitcoinj.crypto.KeyCrypterException
 import org.bitcoinj.evolution.EvolutionContact
 import org.bouncycastle.crypto.params.KeyParameter
 import de.schildbach.wallet.data.WalletData
+import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.TransactionMetadata
@@ -2531,9 +2533,17 @@ class PlatformSynchronizationService @Inject constructor(
         )
         val journal = TxMetadataPublishJournal(dashPayConfig, identity.uniqueIdentifier)
         val reconciled = journal.reconcile(transactionMetadataChangeCacheDao) { hash ->
-            sdkTxMetadataPublisher.hasPublished(identity.uniqueIdentifier, hash)
+            try {
+                sdkTxMetadataPublisher.hasPublished(identity.uniqueIdentifier, hash)
+            } catch (e: DashSdkError) {
+                if (e.isRetryable) throw TxMetadataAwaitingConfirmation(e)
+                throw e
+            }
         }
-        check(reconciled) { "Previous txMetadata submission is awaiting Platform confirmation" }
+        if (!reconciled) {
+            log.info("Pending txMetadata ciphertext is absent from owner history")
+            throw TxMetadataAwaitingConfirmation()
+        }
         val changedItems = transactionMetadataChangeCacheDao.getCachedItemsBefore(before)
 
         if (changedItems.isEmpty()) {
@@ -2635,6 +2645,8 @@ class PlatformSynchronizationService @Inject constructor(
             itemsSaved = changedItems.size
 
             updateTransactionMetadata()
+        } catch (e: TxMetadataAwaitingConfirmation) {
+            throw e
         } catch (e: TxMetadataCreateRetry) {
             throw e
         } catch (_: TxMetadataPublishStoppedException) {

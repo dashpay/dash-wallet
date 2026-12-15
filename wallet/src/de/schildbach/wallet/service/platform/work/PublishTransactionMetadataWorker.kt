@@ -23,6 +23,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
+import de.schildbach.wallet.service.platform.sdk.TxMetadataAwaitingConfirmation
 import de.schildbach.wallet.service.platform.sdk.TxMetadataCreateRetry
 import de.schildbach.wallet.service.platform.PlatformSynchronizationService
 import de.schildbach.wallet.service.platform.TxMetadataSaveInfo
@@ -118,6 +119,9 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
                     )
                 )
             }
+        } catch (ex: TxMetadataAwaitingConfirmation) {
+            log.info("txMetadata awaiting confirmation, retrying journal lookup")
+            Result.retry()
         } catch (ex: TxMetadataCreateRetry) {
             log.info("txMetadata create failed before broadcast; retaining queued changes for retry")
             Result.retry()

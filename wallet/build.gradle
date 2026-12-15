@@ -350,6 +350,7 @@ android {
             buildConfigField("String", "SUPPORT_EMAIL", "\"${System.getenv("SUPPORT_EMAIL")}\"")
         }
         buildConfigField("String", "DASHJ_VERSION", "\"$dashjVersion\"")
+        buildConfigField("boolean", "TX_METADATA_BROADCAST_TEST", "false")
         buildConfigField("String", "DASH_SDK_VERSION", "\"$dashSdkVersion\"")
         buildConfigField("int", "COMMIT_YEAR", "$commitYear")
         buildConfigField("String", "GIT_COMMIT", "\"$gitCommit\"")
@@ -383,6 +384,7 @@ android {
             }
         }
         debug {
+            buildConfigField("boolean", "TX_METADATA_BROADCAST_TEST", project.hasProperty("txMetadataBroadcastTest").toString())
             multiDexEnabled true
             minifyEnabled false
             debuggable true

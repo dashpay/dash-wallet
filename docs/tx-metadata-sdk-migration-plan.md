@@ -203,6 +203,30 @@ To repeat, use the same disposable funded testnet setup as the process-death tes
 python3 scripts/test-tx-metadata-queue.py --serial "$SERIAL" --owner "$TESTNET_OWNER" --offline
 ```
 
+## Disconnect during the signed broadcast, 2026-12-15
+
+The test relay intercepts the complete signed `broadcastStateTransition` gRPC request from the production WorkManager publisher. In the accepted case it forwards the bytes to a testnet DAPI node over TLS and closes the wallet connection before returning a response. In the missing case it cuts the wallet connection before forwarding those bytes. It restores the wallet’s DAPI connection only after int05 reports `MAYBE_SENT` and the test observes the original journal and four pending Room rows.
+
+On the fixed build, the node acknowledged the first signed request with HTTP 200 and gRPC status 0. Its response never reached the wallet. After reconnect the original WorkManager request `966cdedf-bd35-42aa-9d58-5ea1381a5701` reached `SUCCEEDED`. A fresh process found an empty queue and journal, and exactly two additional owner documents. The first ciphertext matched the durable journal hash. Both decrypted protobufs matched their queued changes, each occurring once.
+
+| Accepted run, batch | Testnet document ID |
+| --- | --- |
+| First, response lost | `ARy3dANbMM6RcBoQqGPSpHv5S3QnEqrKNfAXuWfj7aCj` |
+| Second, published after reconciliation | `Ho6DNbbBRBhHH64Nqi2Yq5q6CWnqBsbqMhJzqHnJhFJj` |
+
+In the missing run, int05 returned the same `MAYBE_SENT` verdict. After reconnect, request `2287f55e-8c9f-464f-8ec2-707fc9437954` completed an owner-history lookup and scheduled another check. The test independently fetched the same set of owner document IDs as before submission. All four Room rows and the original journal were intact. The relay counted zero broadcasts forwarded in this run. The queue remains pending if the document never appears.
+
+An initial accepted run exposed a second failure. The first read after reconnect returned `NetworkError: no available addresses to use` while the SDK still excluded the disconnected peer. WorkManager marked the request failed. The wallet now retries the journal lookup on retryable SDK read errors and after a successful lookup that finds no matching ciphertext. Only a positive match acknowledges the journaled rows.
+
+**Platform change for automatic retry.** The Kotlin wallet-managed `DocumentTransactions.create` accepts no entropy or replay handle. Rust passes `None` to the put and generates new document identity on each create. A negative search cannot rule out delayed inclusion. Expose optional caller-supplied 32-byte entropy on the existing generic create, preserving the current default. The wallet would persist that entropy, encrypted document properties and row snapshot before dispatch, then retry the same logical document and verify its on-chain contents. Existing hash-only journals can still use positive confirmation. The int05 Android arm64 binary already exports `dash_sdk_document_put_to_platform_and_wait`, which accepts entropy. Swift passes the entropy from document creation into that same put. This requires no wallet-utils contract or consensus change. [Kotlin create](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/kotlin-sdk/sdk/src/main/kotlin/org/dashfoundation/dashsdk/documents/DocumentTransactions.kt#L121) · [Native create](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-platform-wallet/src/wallet/identity/network/document.rs#L260) · [Native put](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-sdk-ffi/src/document/put.rs#L186) · [Swift caller](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/swift-sdk/Sources/SwiftDashSDK/FFI/StateTransitionExtensions.swift#L586)
+
+To reproduce, build the testnet debug wallet and focused instrumentation APKs with `-PtxMetadataBroadcastTest`, then install both on a disposable funded testnet emulator with automatic publishing off and an empty queue. This opt-in build routes SDK DAPI calls through localhost port 18443. The driver requires Node.js, Python 3 and adb. Run the accepted case first because the missing case retains its pending changes.
+
+```sh
+python3 scripts/test-tx-metadata-broadcast.py --serial "$serial" --owner "$owner" --upstream "$testnet_https_dapi" --cut accepted
+python3 scripts/test-tx-metadata-broadcast.py --serial "$serial" --owner "$owner" --upstream "$testnet_https_dapi" --cut missing
+```
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
@@ -255,7 +279,8 @@ python3 scripts/test-tx-metadata-queue.py --serial "$SERIAL" --owner "$TESTNET_O
 - [x] Acknowledge eligible queue rows per confirmed document, retain later batches after a failure, and reconcile ambiguous submissions by ciphertext hash.
 - [x] Force-stop the full testnet publish queue after submission and before local acknowledgement. Verify restart recovery, all fields and exactly one document per batch. [Device results](#full-queue-recovery-after-process-death-2026-12-15)
 - [x] Disconnect during create, prove the int05 contract fetch failed before broadcast, reconnect, and verify automatic recovery of all four queue rows with no duplicate documents. [Testnet results](#offline-submission-and-reconnect-2026-12-15)
-- [ ] Verify recovery when the broadcast itself has an unknown outcome and the document never appears. Int05 chooses new entropy for each create, so replaying an ambiguous put could create a duplicate.
+- [x] Drop the connection during a signed broadcast, reconnect and verify both outcomes on int05. Positive confirmation drains the queue with one copy of each batch. A confirmed owner-history read with no match retains the queue and journal. [Testnet results](#disconnect-during-the-signed-broadcast-2026-12-15)
+- [ ] For automatic completion when the first broadcast never arrived, expose stable entropy on generic wallet-managed create, persist the replay inputs in Android and repeat both disconnect cases against the published SDK. Verify the owner gains exactly one document per batch even if both attempts reach a node.
 - [ ] On the next SDK upgrade, check whether Rust reports a retryable `NOT_SENT` for a transport failure during the initial document-create contract fetch. Remove the wallet’s version-specific match when the published AAR provides this signal.
 - [ ] After read/write parity is proven, remove the legacy metadata calls and related `org.dashj.platform` types from these paths. Then complete the wider #1540/#1541 dependency-removal checks; txMetadata alone is one blocker, not the whole cutover.
 

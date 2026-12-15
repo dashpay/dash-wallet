@@ -65,6 +65,9 @@ internal fun txMetadataBatches(items: List<TxMetadataItem>): List<TxMetadataBatc
     if (size > 0) add(batch.build())
 }
 
+internal class TxMetadataAwaitingConfirmation(cause: Throwable? = null) :
+    Exception("Previous txMetadata submission is awaiting Platform confirmation", cause)
+
 internal class TxMetadataCreateRetry(cause: DashSdkError) : Exception("txMetadata create was not sent", cause)
 
 // In this binary Rust loads the contract before building, signing or putting the document.
@@ -156,6 +159,7 @@ class SdkTxMetadataPublisher @Inject constructor(
                             onNotSent()
                             throw TxMetadataCreateRetry(e)
                         }
+                        if (e.delivery == PaymentDelivery.MAYBE_SENT) throw TxMetadataAwaitingConfirmation(e)
                         if (e.delivery == PaymentDelivery.NOT_SENT) onNotSent()
                         throw e
                     }
