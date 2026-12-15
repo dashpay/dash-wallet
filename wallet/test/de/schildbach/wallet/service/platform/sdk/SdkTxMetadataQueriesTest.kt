@@ -82,6 +82,20 @@ class SdkTxMetadataQueriesTest {
     }
 
     @Test
+    fun unreadableLastRowStillSuppliesTheNextCursor() = runBlocking {
+        val first = (1..100).map { document(it, ByteArray(33)) }
+        first[98].addProperty("keyIndex", 1L shl 32)
+        first.last().addProperty("encryptedMetadata", "!invalid base64!")
+        val cursors = mutableListOf<String?>()
+        val result = readTxMetadataPages(owner, TIME) { _, _, _, cursor ->
+            cursors.add(cursor)
+            if (cursor == null) page(first) else page(listOf(document(101, ByteArray(33))))
+        }
+        assertEquals(listOf(null, id(100).toString()), cursors)
+        assertEquals(((1..98) + 101).map { id(it).toString() }, result.map { it.id })
+    }
+
+    @Test
     fun failedSecondPageDoesNotReturnAPartialSweep() = runBlocking {
         val first = (1..100).map { document(it, ByteArray(32)) }
         coEvery { sdk.documents.search(contract, "txMetadata", where, order, 100, startAfter = null) } returns page(first)

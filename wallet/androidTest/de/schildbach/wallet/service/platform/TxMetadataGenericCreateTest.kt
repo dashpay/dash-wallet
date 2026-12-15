@@ -5,6 +5,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dagger.hilt.android.EntryPointAccessors
 import de.schildbach.wallet.service.platform.sdk.SdkSourcedMasternodeListManager
+import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataQueries
 import de.schildbach.wallet.service.platform.sdk.parseQuorumThresholdKeys
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -31,8 +32,9 @@ class TxMetadataGenericCreateTest {
     fun legacyWalletReadsInt05Document() = runBlocking {
         val args = InstrumentationRegistry.getArguments()
         val ownerArg = args.getString("txMetadataWriteOwner")
+        val confirmedId = args.getString("txMetadataDocumentId")
         val preflight = args.getString("txMetadataPreflight") == "true"
-        assumeTrue(preflight || !ownerArg.isNullOrBlank())
+        assumeTrue(preflight || !confirmedId.isNullOrBlank() || !ownerArg.isNullOrBlank())
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val app = EntryPointAccessors.fromApplication(context, TxMetadataTestEntryPoint::class.java)
         val repo = app.platformRepo()
@@ -62,7 +64,7 @@ class TxMetadataGenericCreateTest {
         var submitted: TxMetadataDocument? = null
 
         // Supplying a confirmed ID repeats only the legacy read, including after an interrupted run.
-        val id = args.getString("txMetadataDocumentId")?.let { Identifier.from(it) } ?: run {
+        val id = confirmedId?.let { Identifier.from(it) } ?: run {
             val wallet = manager.wallets.value.values.singleOrNull() ?: error("No single SDK wallet is bound")
             check(wallet.dashpay.syncState(owner.toBuffer()) != null) { "Identity is not managed by this SDK wallet" }
             val draft = TxMetadataDocument(identity.createTxMetadata(
@@ -105,7 +107,11 @@ class TxMetadataGenericCreateTest {
         val item = identity.decryptTxMetadata(fetched, encryptionKey).single()
         assertArrayEquals(txId, item.txId)
         assertEquals(memo, item.memo)
-        Log.i(TAG, "Legacy wallet fetched and decrypted document=$id owner=$owner")
+        val restored = SdkTxMetadataQueries(service, SystemContractIds(params))
+            .fetch(owner, identity.index, checkNotNull(fetched.updatedAt))
+            .entries.single { it.key.id == fetched.id }
+        assertEquals(item.toProtobuf(), restored.value.single().toProtobuf())
+        Log.i(TAG, "SDK restore and legacy wallet decoded the same fields for document=$id")
     }
 
     private companion object {

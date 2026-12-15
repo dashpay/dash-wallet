@@ -18,11 +18,15 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import dagger.hilt.android.EntryPointAccessors
 import de.schildbach.wallet.service.platform.SystemContractIds
+import de.schildbach.wallet.service.platform.TxMetadataTestEntryPoint
 import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Context
+import org.bitcoinj.core.Utils
 import org.bitcoinj.crypto.KeyCrypterAESCBC
 import org.bitcoinj.params.TestNet3Params
 import org.bitcoinj.script.Script
@@ -30,14 +34,19 @@ import org.bitcoinj.wallet.AuthenticationKeyChain
 import org.bitcoinj.wallet.DeterministicSeed
 import org.bitcoinj.wallet.WalletEx
 import org.bitcoinj.wallet.authentication.AuthenticationGroupExtension
+import org.dashfoundation.dashsdk.Network
+import org.dashfoundation.dashsdk.ffi.NativeMnemonicBridge
 import org.dashj.platform.contracts.wallet.TxMetadataDocument
 import org.dashj.platform.dashpay.BlockchainIdentity
+import org.dashj.platform.dpp.contract.DataContract
+import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.sdk.KeyType
 import org.dashj.platform.sdk.platform.Platform
 import org.dashj.platform.wallet.TxMetadata
 import org.dashj.platform.wallet.TxMetadataItem
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.Base64
@@ -58,59 +67,124 @@ class TxMetadataTiedRestoreTest {
         addProperty("total_count", docs.size)
     }.toString()
 
-    private fun document(index: Int, ciphertext: ByteArray) = JsonObject().apply {
-        addProperty("\$id", id(index).toString())
+    private fun row(doc: TxMetadataDocument) = JsonObject().apply {
+        addProperty("\$id", doc.id)
         addProperty("\$ownerId", owner.toString())
         addProperty("\$updatedAt", TIME)
-        addProperty("keyIndex", 4)
-        addProperty("encryptionKeyIndex", 7)
-        addProperty("encryptedMetadata", Base64.getEncoder().encodeToString(ciphertext))
+        addProperty("keyIndex", doc.keyIndex)
+        addProperty("encryptionKeyIndex", doc.encryptionKeyIndex)
+        addProperty("encryptedMetadata", Base64.getEncoder().encodeToString(doc.encryptedMetadata))
+    }
+
+    private fun fullItem(index: Int) = TxMetadataItem(
+        txId = id(index).toBuffer(), timestamp = TIME - index, memo = "memo $index",
+        exchangeRate = 43.123456789, currencyCode = "USD", taxCategory = "expense",
+        service = "gift", customIconUrl = "https://example.test/icon", giftCardNumber = "00123",
+        giftCardPin = "0042", merchantName = "Café", originalPrice = 12.987654321,
+        barcodeValue = "001234", barcodeFormat = "QR_CODE", merchantUrl = "https://example.test/redeem",
+        otherData = mapOf("reference" to "001", "description" to "é"), order = "order-9",
+        giftCardChallenge = "challenge", index = 0
+    )
+
+    private fun legacyDocuments(identity: BlockchainIdentity, platform: Platform): List<TxMetadataDocument> {
+        val contract = DataContract(mapOf("\$id" to contractId, "ownerId" to ByteArray(32), "documents" to hashMapOf<String, Any?>()))
+        val cipher = KeyCrypterAESCBC()
+        val codec = TxMetadata(platform)
+        return (1..101).map { index ->
+            val version = if (index % 2 == 0) TxMetadataDocument.VERSION_CBOR else TxMetadataDocument.VERSION_PROTOBUF
+            val keyIndex = 1 + version
+            val encryptionIndex = 7 + version
+            val key = cipher.deriveKey(
+                identity.privateKeyAtPath(keyIndex, TxMetadataDocument.childNumber, encryptionIndex, KeyType.ECDSA_SECP256K1, null)
+            )
+            val items = if (index >= 100) listOf(
+                fullItem(index), TxMetadataItem(id(200).toBuffer(), timestamp = null),
+                TxMetadataItem(id(201).toBuffer(), timestamp = 0L, memo = "", index = 0)
+            ) else listOf(TxMetadataItem(id(index).toBuffer(), timestamp = null, memo = "memo $index"))
+            val encrypted = cipher.encrypt(codec.getBuffer(version, items), key)
+            val fields = mapOf(
+                "\$id" to id(index), "\$ownerId" to owner, "\$type" to "txMetadata", "\$dataContractId" to contractId,
+                "\$updatedAt" to TIME, "keyIndex" to keyIndex.toLong(), "encryptionKeyIndex" to encryptionIndex.toLong(),
+                "encryptedMetadata" to byteArrayOf(version.toByte()) + encrypted.initialisationVector + encrypted.encryptedBytes
+            )
+            TxMetadataDocument(Document(fields, contract))
+        }
     }
 
     @Test
     fun restores101EncryptedDocumentsWithTheSameTimestamp() = runBlocking {
         Context.propagate(Context.getOrCreate(network))
-        val seed = DeterministicSeed(ByteArray(16) { 1 }, "", 0L)
+        val seed = DeterministicSeed(ByteArray(16), "", 0L)
         val wallet = WalletEx.fromSeed(network, seed, Script.ScriptType.P2PKH)
         val auth = AuthenticationGroupExtension(wallet)
         wallet.addExtension(auth)
         auth.addKeyChains(network, seed, EnumSet.of(AuthenticationKeyChain.KeyChainType.BLOCKCHAIN_IDENTITY))
-        val platform = Platform(network)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val app = EntryPointAccessors.fromApplication(context, TxMetadataTestEntryPoint::class.java)
+        val platform = app.platformRepo().platform.platform
         val identity = BlockchainIdentity(platform, 0, wallet, auth).also { it.uniqueIdentifier = owner }
-        val cipher = KeyCrypterAESCBC()
-        val key = cipher.deriveKey(
-            identity.privateKeyAtPath(4, TxMetadataDocument.childNumber, 7, KeyType.ECDSA_SECP256K1, null)
-        )
-        val codec = TxMetadata(platform)
-        val docs = (1..101).map { index ->
-            val payload = codec.getBuffer(TxMetadataDocument.VERSION_PROTOBUF, listOf(
-                TxMetadataItem(id(index).toBuffer(), memo = "memo $index")
-            ))
-            val encrypted = cipher.encrypt(payload, key)
-            document(index, byteArrayOf(1) + encrypted.initialisationVector + encrypted.encryptedBytes)
-        }
+        val docs = legacyDocuments(identity, platform)
         val cursors = mutableListOf<String?>()
-        // Serve the fixed documents in index order at the SDK search boundary.
-        val documents = readTxMetadataPages(contractId, owner, TIME) { filter, sort, limit, startAfter ->
+        val documents = readTxMetadataPages(owner, TIME) { filter, sort, limit, startAfter ->
             assertEquals(where, filter)
             assertEquals(order, sort)
             assertEquals(100, limit)
             cursors.add(startAfter)
             val offset = startAfter?.let { cursor ->
-                val index = docs.indexOfFirst { it.get("\$id").asString == cursor }
+                val index = docs.indexOfFirst { it.id == cursor }
                 check(index >= 0) { "Unknown cursor $cursor" }
                 index + 1
             } ?: 0
-            page(docs.drop(offset).take(limit))
+            page(docs.drop(offset).take(limit).map(::row))
         }
-        val restored = documents.decryptTxMetadata(identity, null)
-        assertEquals(listOf(null, id(100).toString()), cursors)
-        assertEquals((1..101).map { id(it).toString() }, restored.keys.map { it.id })
-        assertEquals(setOf(TIME), restored.keys.map { it.updatedAt }.toSet())
-        assertEquals((1..101).map { "memo $it" }, restored.values.map { it.single().memo })
+        val phrase = checkNotNull(seed.mnemonicCode).joinToString(" ").toByteArray()
+        val resolver = object : NativeMnemonicBridge() {
+            override fun resolveMnemonicInto(walletId: ByteArray, out: ByteArray): Int {
+                phrase.copyInto(out)
+                return phrase.size
+            }
+        }
+        try {
+            val restored = documents.decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0)
+            assertEquals(listOf(null, id(100).toString()), cursors)
+            assertEquals(docs.map { it.id }, restored.keys.map { it.id })
+            assertEquals(setOf(TIME), restored.keys.map { it.updatedAt }.toSet())
+            for ((doc, actual) in docs.zip(restored.values)) {
+                val expected = identity.decryptTxMetadata(doc, null)
+                // TxMetadataItem.equals omits timestamp. Compare every protobuf field and presence bit.
+                assertEquals(expected.map { it.toProtobuf() }, actual.map { it.toProtobuf() })
+            }
+            for (index in listOf(100, 101)) {
+                val batch = restored.getValue(documents[index - 1])
+                assertEquals(fullItem(index).toProtobuf(), batch.first().toProtobuf())
+                assertEquals(null, batch[1].memo)
+                assertEquals("", batch[2].memo)
+                assertEquals(0, batch[2].index)
+                // Legacy CBOR reads the integer 0 as Int and its timestamp mapper accepts Long only.
+                assertEquals(if (index == 100) null else 0L, batch[2].timestamp)
+            }
+            val good = documents.last()
+            val bad = SdkTxMetadataDocument("truncated", null, TIME, good.keyIndex, good.encryptionKeyIndex, byteArrayOf(1))
+            assertEquals(listOf(good), listOf(bad, good).decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0).keys.toList())
+        } finally {
+            phrase.fill(0)
+        }
+    }
+
+    @Test
+    fun walletKeyFailureAbortsRestore() = runBlocking {
+        val failure = IllegalStateException("keystore unavailable")
+        val resolver = object : NativeMnemonicBridge() {
+            override fun resolveMnemonicInto(walletId: ByteArray, out: ByteArray): Int = throw failure
+        }
+        val doc = SdkTxMetadataDocument("fixture", null, TIME, 4, 7, ByteArray(33))
+        val result = runCatching { listOf(doc).decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0) }
+        assertSame(failure, result.exceptionOrNull())
     }
 
     private companion object {
+        // Platform's published testnet wallet ID for the BIP39 zero-entropy fixture.
+        val WALLET_ID = Utils.HEX.decode("0c9776ef403f2da80ef4cb3884a96d591805934effc0e014eadd2bb98a94ea6c")
         const val TIME = 1780000000000L
     }
 }

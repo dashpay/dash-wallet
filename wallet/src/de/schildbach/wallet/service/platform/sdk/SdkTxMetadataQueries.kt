@@ -21,71 +21,95 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import de.schildbach.wallet.service.platform.SystemContractIds
 import kotlinx.coroutines.CancellationException
-import org.bouncycastle.crypto.params.KeyParameter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import org.dashfoundation.dashsdk.Network
 import org.dashfoundation.dashsdk.Sdk
-import org.dashj.platform.contracts.wallet.TxMetadataDocument
-import org.dashj.platform.dashpay.BlockchainIdentity
-import org.dashj.platform.dpp.contract.DataContract
-import org.dashj.platform.dpp.document.Document
+import org.dashfoundation.dashsdk.ffi.NativeMnemonicBridge
+import org.dashfoundation.dashsdk.security.MnemonicResolverAndPersister
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.wallet.TxMetadataItem
 import org.slf4j.LoggerFactory
+import java.util.Base64
 import javax.inject.Inject
 
 class SdkTxMetadataQueries @Inject constructor(
     private val service: DashSdkService,
     private val contractIds: SystemContractIds
 ) {
-    suspend fun fetch(
-        identity: BlockchainIdentity, updatedSince: Long, walletKey: KeyParameter?
-    ): Map<TxMetadataDocument, List<TxMetadataItem>> {
-        service.ensureStarted()
-        val sdk = checkNotNull(service.sdkOrNull()) { "SDK runtime missing after ensureStarted()" }
+    internal suspend fun fetch(
+        owner: Identifier, identityIndex: Int, updatedSince: Long
+    ): Map<SdkTxMetadataDocument, List<TxMetadataItem>> = withContext(Dispatchers.IO) {
+        require(identityIndex >= 0)
+        val manager = service.startedWalletManager()
         val contractId = checkNotNull(contractIds.contractId(SystemContractIds.WALLET_UTILS))
-        val documents = sdk.fetchTxMetadataDocuments(contractId, identity.uniqueIdentifier, updatedSince)
-        return documents.decryptTxMetadata(identity, walletKey)
+        val documents = manager.sdk.fetchTxMetadataDocuments(contractId, owner, updatedSince)
+        if (documents.isEmpty()) return@withContext emptyMap()
+
+        val wallet = checkNotNull(manager.wallets.value.values.singleOrNull()) { "No single SDK wallet is bound" }
+        check(service.isIdentityManaged(wallet.walletIdHex, owner.toBuffer())) { "SDK wallet does not manage this identity" }
+        val storage = checkNotNull(service.walletStorageOrNull()) { "SDK wallet storage unavailable" }
+        MnemonicResolverAndPersister(storage).use { resolver ->
+            documents.decryptTxMetadata(resolver, wallet.walletId, manager.network, identityIndex)
+        }
     }
 }
+
+internal class SdkTxMetadataDocument(
+    val id: String,
+    val createdAt: Long?,
+    val updatedAt: Long,
+    val keyIndex: Int,
+    val encryptionKeyIndex: Int,
+    val encryptedMetadata: ByteArray
+)
 
 private val log = LoggerFactory.getLogger(SdkTxMetadataQueries::class.java)
 private const val DOCUMENT_TYPE = "txMetadata"
 private const val PAGE_SIZE = 100
 
-internal fun List<TxMetadataDocument>.decryptTxMetadata(
-    identity: BlockchainIdentity, walletKey: KeyParameter?
-): Map<TxMetadataDocument, List<TxMetadataItem>> = buildMap {
+internal suspend fun List<SdkTxMetadataDocument>.decryptTxMetadata(
+    resolver: NativeMnemonicBridge, walletId: ByteArray, network: Network, identityIndex: Int
+): Map<SdkTxMetadataDocument, List<TxMetadataItem>> = buildMap {
     for (doc in this@decryptTxMetadata) {
-        try {
-            put(doc, identity.decryptTxMetadata(doc, walletKey))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            log.warn("Could not decrypt txMetadata document {}", doc.id)
+        currentCoroutineContext().ensureActive()
+        // A locked keystore or a lost wallet binding must abort the sweep before import/checkpointing.
+        val items = SdkTxMetadataKeys.withKey(
+            resolver, walletId, network, identityIndex, doc.keyIndex, doc.encryptionKeyIndex
+        ) { key ->
+            readDocumentOrNull(doc.id) { decodeTxMetadata(doc.encryptedMetadata, key) }
         }
+        if (items != null) put(doc, items)
     }
+}
+
+private inline fun <T> readDocumentOrNull(id: String, read: () -> T): T? = try {
+    read()
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    log.warn("Skipping unreadable txMetadata document {}", id)
+    null
 }
 
 internal suspend fun Sdk.fetchTxMetadataDocuments(
     contractId: Identifier, owner: Identifier, updatedSince: Long
-): List<TxMetadataDocument> = contracts.fetch(contractId.toString()).use { contract ->
-    readTxMetadataPages(contractId, owner, updatedSince) { where, order, limit, startAfter ->
+): List<SdkTxMetadataDocument> = contracts.fetch(contractId.toString()).use { contract ->
+    readTxMetadataPages(owner, updatedSince) { where, order, limit, startAfter ->
         documents.search(contract, DOCUMENT_TYPE, where, order, limit = limit, startAfter = startAfter)
     }
 }
 
 /** Finish the entire sweep before handing any documents to the wallet for import and checkpointing. */
 internal suspend fun readTxMetadataPages(
-    contractId: Identifier, owner: Identifier, updatedSince: Long,
+    owner: Identifier, updatedSince: Long,
     search: suspend (where: String, order: String, limit: Int, startAfter: String?) -> String?
-): List<TxMetadataDocument> {
+): List<SdkTxMetadataDocument> {
     val where = """[{"field":"${'$'}ownerId","operator":"=","value":"$owner"},{"field":"${'$'}updatedAt","operator":">=","value":$updatedSince}]"""
     val order = """[{"field":"${'$'}updatedAt","ascending":true}]"""
-    // The legacy decryptor takes a Document. Its constructor needs a local contract object
-    // even though decryption only reads the two key indices and the encrypted payload.
-    val legacyContract = DataContract(
-        mapOf("\$id" to contractId, "ownerId" to ByteArray(32), "documents" to hashMapOf<String, Any?>())
-    )
-    val fetched = mutableListOf<TxMetadataDocument>()
+    val fetched = mutableListOf<SdkTxMetadataDocument>()
     val seen = mutableSetOf<String>()
     var startAfter: String? = null
     while (true) {
@@ -93,29 +117,26 @@ internal suspend fun readTxMetadataPages(
         val page = JsonParser.parseString(checkNotNull(response) { "Missing txMetadata search response" })
             .asJsonObject.getAsJsonArray("documents")
         for (entry in page) {
-            val doc = entry.asJsonObject.toTxMetadataDocument(legacyContract)
-            check(doc.ownerId == owner) { "txMetadata search returned an unexpected owner" }
-            check(seen.add(doc.id)) { "txMetadata search repeated a document" }
-            fetched.add(doc)
+            val row = entry.asJsonObject
+            val id = row.get("\$id").asString
+            check(row.get("\$ownerId").asString == owner.toString()) { "txMetadata search returned an unexpected owner" }
+            check(seen.add(id)) { "txMetadata search repeated a document" }
+            readDocumentOrNull(id) {
+                SdkTxMetadataDocument(
+                    id = id,
+                    createdAt = row.get("\$createdAt")?.takeUnless { it.isJsonNull }?.asLong,
+                    updatedAt = row.get("\$updatedAt").asLong,
+                    keyIndex = row.keyIndex("keyIndex"),
+                    encryptionKeyIndex = row.keyIndex("encryptionKeyIndex"),
+                    encryptedMetadata = Base64.getDecoder().decode(row.get("encryptedMetadata").asString)
+                )
+            }?.let(fetched::add)
+            // The transport cursor also advances over documents whose payload cannot be read.
+            startAfter = id
         }
         if (page.size() < PAGE_SIZE) break
-        startAfter = fetched.last().id
     }
     return fetched
 }
 
-private fun JsonObject.toTxMetadataDocument(contract: DataContract): TxMetadataDocument {
-    val fields = mapOf(
-        "\$id" to get("\$id").asString,
-        "\$ownerId" to get("\$ownerId").asString,
-        "\$type" to DOCUMENT_TYPE,
-        "\$dataContractId" to contract.id,
-        "\$revision" to (get("\$revision")?.takeUnless { it.isJsonNull }?.asLong ?: 1L),
-        "\$createdAt" to get("\$createdAt")?.takeUnless { it.isJsonNull }?.asLong,
-        "\$updatedAt" to get("\$updatedAt").asLong,
-        "keyIndex" to get("keyIndex").asLong,
-        "encryptionKeyIndex" to get("encryptionKeyIndex").asLong,
-        "encryptedMetadata" to get("encryptedMetadata").asString
-    )
-    return TxMetadataDocument(Document(fields, contract))
-}
+private fun JsonObject.keyIndex(name: String): Int = get(name).asBigDecimal.intValueExact().also { require(it >= 0) }

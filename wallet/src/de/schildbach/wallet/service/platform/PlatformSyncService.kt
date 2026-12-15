@@ -1359,7 +1359,7 @@ class PlatformSynchronizationService @Inject constructor(
                             async {
                                 val shouldUpdate = System.currentTimeMillis() - lastMetadataUpdateTime >= NON_CONTACTS_UPDATE_PERIOD
                                 if (shouldUpdate) {
-                                    updateTransactionMetadata(myEncryptionKey)
+                                    updateTransactionMetadata()
                                     updateSyncStatus(PreBlockStage.TransactionMetadata)
                                     lastMetadataUpdateTime = System.currentTimeMillis()
                                 }
@@ -1951,11 +1951,11 @@ class PlatformSynchronizationService @Inject constructor(
 
     /**
      * Fetches TxMetadata documents newer than the stored watermark (minus a
-     * 10-minute overlap), decrypts them with [myEncryptionKey], and imports each
+     * 10-minute overlap), decrypts them with the bound SDK wallet, and imports each
      * new document's items into the metadata table. Transactions only the SDK
      * store holds are resolved in one batch ([TransactionMetadataProvider.withBatchedImport]).
      */
-    private suspend fun updateTransactionMetadata(myEncryptionKey: KeyParameter?) {
+    private suspend fun updateTransactionMetadata() {
         val watch = Stopwatch.createStarted()
 
         val lastTxMetadataRequestTime = if (transactionMetadataDocumentDao.countAllRequests() > 0) {
@@ -1975,7 +1975,7 @@ class PlatformSynchronizationService @Inject constructor(
         log.info("fetching TxMetadataDocuments from {}", lastTxMetadataRequestTime)
 
         val identity = checkNotNull(identityRepository.blockchainIdentity)
-        val items = sdkTxMetadataQueries.fetch(identity, lastTxMetadataRequestTime, myEncryptionKey)
+        val items = sdkTxMetadataQueries.fetch(identity.uniqueIdentifier, identity.index, lastTxMetadataRequestTime)
 
         if (items.isEmpty()) {
             log.info(
@@ -2000,7 +2000,7 @@ class PlatformSynchronizationService @Inject constructor(
             items.forEach { (doc, list) ->
                 if (transactionMetadataDocumentDao.count(doc.id) == 0) {
                     docsNew++
-                    val timestamp = doc.updatedAt!!
+                    val timestamp = doc.updatedAt
                     log.info("processing TxMetadata: ${doc.id} with ${list.size} items")
                     list.forEach { metadata ->
                         if (metadata.isNotEmpty()) {
@@ -2021,7 +2021,7 @@ class PlatformSynchronizationService @Inject constructor(
                             // should we save to the DB table?
                             val metadataDocumentRecord = TransactionMetadataDocument(
                                 doc.id,
-                                doc.updatedAt!!,
+                                doc.updatedAt,
                                 txIdAsHash.toTxId()
                             )
                             val updatedMetadata = TransactionMetadata(txIdAsHash.toTxId(), 0, org.dash.wallet.common.money.Coin.ZERO, TransactionCategory.Invalid)
@@ -2032,7 +2032,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.sentTimestamp = timestamp
                                 log.info("processing TxMetadata: sent time stamp")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.sentTimestamp != null && it.sentTimestamp != timestamp
                                     } == null
                                 ) {
@@ -2044,7 +2044,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.service = service
                                 log.info("processing TxMetadata: service change")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.service != null && it.service != service
                                     } == null
                                 ) {
@@ -2054,15 +2054,8 @@ class PlatformSynchronizationService @Inject constructor(
                             }
                             metadata.memo?.let { memo ->
                                 metadataDocumentRecord.memo = memo
-                                log.info(
-                                    "processing TxMetadata: memo change: {}",
-                                    cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.memo != null && it.memo != memo
-                                    }
-                                )
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.memo != null && it.memo != memo
                                     } == null
                                 ) {
@@ -2075,7 +2068,7 @@ class PlatformSynchronizationService @Inject constructor(
                                     metadataDocumentRecord.taxCategory = taxCategory
                                     log.info("processing TxMetadata: tax category change")
                                     if (cachedItems.find {
-                                            it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                            it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                                 it.taxCategory != null && it.taxCategory?.name != taxCategoryAsString
                                         } == null
                                     ) {
@@ -2089,16 +2082,15 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.currencyCode = metadata.currencyCode
 
                                 val prevItem = cachedItems.find {
-                                    it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                    it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                         it.currencyCode != null && it.rate != null &&
                                         (
                                             it.currencyCode != metadata.currencyCode ||
                                                 it.rate != metadata.exchangeRate.toString()
                                             )
                                 }
-                                log.info("processing TxMetadata: exchange rate change change: $prevItem")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.currencyCode != null && it.rate != null &&
                                             (
                                                 it.currencyCode != metadata.currencyCode ||
@@ -2115,7 +2107,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.customIconUrl = url
                                 log.info("processing TxMetadata: custom icon url change")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.customIconUrl != null && it.customIconUrl != url
                                     } == null
                                 ) {
@@ -2127,7 +2119,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.giftCardNumber = number
                                 log.info("processing TxMetadata: gift card number change")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.giftCardNumber != null && it.giftCardNumber != number
                                     } == null
                                 ) {
@@ -2139,7 +2131,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.giftCardPin = pin
                                 log.info("processing TxMetadata: gift card pin change")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.giftCardPin != null && it.giftCardPin != pin
                                     } == null
                                 ) {
@@ -2151,7 +2143,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.merchantName = name
                                 log.info("processing TxMetadata: merchant name change")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.merchantName != null && it.merchantName != name
                                     } == null
                                 ) {
@@ -2175,7 +2167,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.barcodeValue = barcodeValue
                                 log.info("processing TxMetadata: barcode value change")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.barcodeValue != null && it.barcodeValue != barcodeValue
                                     } == null
                                 ) {
@@ -2187,15 +2179,15 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.barcodeFormat = barcodeFormat
                                 log.info("processing TxMetadata: barcode format change")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.barcodeFormat != null && it.barcodeFormat != barcodeFormat
                                     } == null
                                 ) {
                                     log.info("processing TxMetadata: barcode value change: changing value")
                                     try {
                                         giftCard.barcodeFormat = BarcodeFormat.valueOf(barcodeFormat)
-                                    } catch (e: IllegalArgumentException) {
-                                        log.warn("Invalid barcode format: {}", barcodeFormat, e)
+                                    } catch (_: IllegalArgumentException) {
+                                        log.warn("Invalid barcode format in txMetadata document {}", doc.id)
                                     }
                                 }
                             }
@@ -2203,7 +2195,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.merchantUrl = url
                                 log.info("processing TxMetadata: merchant url change")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.merchantUrl != null && it.merchantUrl != url
                                     } == null
                                 ) {
@@ -2215,7 +2207,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.order = order
                                 log.info("processing TxMetadata: order change")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.order != null && it.order != order
                                     } == null
                                 ) {
@@ -2227,7 +2219,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.giftCardChallenge = challenge
                                 log.info("processing TxMetadata: gift card challenge change")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.giftCardChallenge != null && it.giftCardChallenge != challenge
                                     } == null
                                 ) {
@@ -2239,7 +2231,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 metadataDocumentRecord.index = index
                                 log.info("processing TxMetadata: gift card index change")
                                 if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
+                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
                                             it.index != null && it.index != index
                                     } == null
                                 ) {
@@ -2248,12 +2240,10 @@ class PlatformSynchronizationService @Inject constructor(
                                 }
                             }
 
-                            log.info("syncing metadata with platform updates: $updatedMetadata")
                             transactionMetadataProvider.syncPlatformMetadata(txIdAsHash.toTxId(), updatedMetadata, giftCard, iconUrl)
-                            log.info("adding TxMetadataItem: {}", metadata)
                             transactionMetadataDocumentDao.insert(metadataDocumentRecord)
                         } else {
-                            log.info("not adding TxMetadataItem: {} since it is empty", metadata)
+                            log.info("Skipping empty item in txMetadata document {}", doc.id)
                         }
                     }
 
@@ -2654,7 +2644,7 @@ class PlatformSynchronizationService @Inject constructor(
             config.set(DashPayConfig.LAST_METADATA_PUSH, System.currentTimeMillis())
             itemsSaved = changedItems.size
 
-            updateTransactionMetadata(myEncryptionKey)
+            updateTransactionMetadata()
         } catch (_: CancellationException) {
             log.info("publishing updates canceled")
         } catch (e: Exception) {
