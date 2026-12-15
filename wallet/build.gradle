@@ -411,6 +411,7 @@ android {
             resources.srcDirs = ['androidTest/java']
             res.srcDirs = ['androidTest/testNet3/res']
         }
+        debug.java.srcDir 'debug/src'
         prod {
             manifest.srcFile 'prod/AndroidManifest.xml'
             java.srcDirs += ['standard/src']

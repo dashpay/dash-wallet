@@ -1,6 +1,6 @@
 # txMetadata migration plan for `feat/kotlin-sdk-phase-2`
 
-**Updated:** 2026-12-14
+**Updated:** 2026-12-15
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
@@ -83,6 +83,31 @@ To rerun the [pagination comparison and tie check](../wallet/androidTest/de/schi
   -Pandroid.testInstrumentationRunnerArguments.txMetadataTieMillis="$TIE_MILLIS"
 ```
 
+## Int05 testnet write and legacy readback, 2026-12-15
+
+The [Android round-trip test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataGenericCreateTest.kt) uses a funded testnet debug wallet with a registered identity bound to the SDK. The wallet encrypts a synthetic transaction ID and memo with its legacy protobuf codec. Int05 submits the two key indices and the hex-encoded ciphertext through `DocumentTransactions.create`. The legacy 5.1.0 client fetches the confirmed ID from Platform. The test compares the owner, contract, indices and encrypted bytes, then checks the decrypted transaction ID and memo.
+
+The published `5.2.0-int05-20261214.014846-1` AAR confirmed one document. The legacy wallet fetched and decrypted it during the write test and again by ID in a fresh instrumentation process. Both runs passed.
+
+| Evidence | Value |
+| --- | --- |
+| Document ID | `HfNSs3JmrqZwna9QDoa2EbhmL7jtC7aybsRx8xaLEJ6s` |
+| Testnet owner | `HAJUwRRJhr2DFPD1Z4FhqatzAjJhdRpTVFiwh7GiwxyT` |
+| Decrypted memo | `int05 generic txMetadata testnet round trip` |
+| Decrypted transaction ID bytes (hex) | `cd5ad087feb668ab332fd164a637abfaa136cc02a0d0156202865d381b2688ac` |
+
+To repeat the readback, use a debug testnet wallet restored from the same seed with the focused instrumentation APK installed. Set `SERIAL` to its ADB serial.
+
+```sh
+adb -s "$SERIAL" shell am instrument -w \
+  -e class de.schildbach.wallet.service.platform.TxMetadataGenericCreateTest \
+  -e txMetadataWriteOwner HAJUwRRJhr2DFPD1Z4FhqatzAjJhdRpTVFiwh7GiwxyT \
+  -e txMetadataDocumentId HfNSs3JmrqZwna9QDoa2EbhmL7jtC7aybsRx8xaLEJ6s \
+  hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+For a new fixture, run the same class with only `-e txMetadataPreflight true` to check the wallet binding, encryption and testnet balance. Then pass only `-e txMetadataWriteOwner "$OWNER_ID"` to spend testnet identity credits and submit one new document. The `TxMetadataRoundTrip` log reports the confirmed ID before the independent legacy read.
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
@@ -94,7 +119,7 @@ To rerun the [pagination comparison and tie check](../wallet/androidTest/de/schi
 ### 2. Prove the generic document route with the pinned SDK
 
 - [x] Use the pinned AAR on testnet to fetch legacy-readable `wallet-utils.txMetadata` documents through `Documents.search`. Verify contract lookup, `$ownerId` filtering, `$updatedAt ASC` order, document IDs, key indices, `encryptedMetadata` bytes, and the actual FFI JSON shape. Compare IDs and payloads with the legacy client.
-- [ ] Create a testnet `txMetadata` document through generic `DocumentTransactions.create` using a legacy-compatible encrypted fixture. Confirm it is owned by the expected identity and can be fetched and decrypted by the legacy client. Record any signing, schema, serialization, or payload-size failure.
+- [x] Create a testnet `txMetadata` document through generic `DocumentTransactions.create` using a legacy-compatible encrypted fixture. Confirm the owner, ciphertext and decrypted fields through the legacy client. [Testnet result](#int05-testnet-write-and-legacy-readback-2026-12-15)
 - [x] Exercise the published AAR’s numeric `startAt`, timestamp ranges, ID range, and page limit. Compare a 101+ document history with an independent cursor and reproduce a timestamp boundary loss on a full page. See the pagination results above.
 - [x] Exercise the restore pager on a controlled 101-document fixture with one `$updatedAt`. Verify two requests, the exclusive ID cursor, and every decrypted memo in order.
 - [ ] Test existing wallet/mnemonic APIs against the legacy metadata-key vectors on both networks and multiple indices. The public `deriveIdentityKeyPair(walletId, identityIndex, keyIndex)` stops at an identity key slot; determine experimentally whether another existing route supplies the required hardened descendants.
