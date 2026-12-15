@@ -314,9 +314,8 @@ class BlockchainStateDataProvider @Inject constructor(
     }
 
     /**
-     * Phase 1b item 8 (docs/upgrade-memory-and-sync-plan.md): the cutover
-     * just handed L1 to the SDK on an EXISTING (upgraded) wallet, so the SDK
-     * is about to scan from the wallet's birth height while the row still
+     * The cutover or a user-requested blockchain rescan is about to replay
+     * SDK L1 history from the wallet's birth height while the row still
      * carries dashj's "synced, 100%". Mark the replay as started NOW — before
      * the SDK's first progress update, which can trail the commit by minutes
      * — so `isSynced()` reads false (the home screen shows syncing rather than

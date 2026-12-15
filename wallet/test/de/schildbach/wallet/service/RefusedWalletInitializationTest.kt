@@ -142,11 +142,15 @@ class RefusedWalletInitializationTest {
         val application = mockk<WalletApplication>(relaxed = true)
         val binder = mockk<de.schildbach.wallet.service.platform.sdk.SdkWalletBinder>()
         val coordinator = mockk<de.schildbach.wallet.service.platform.sdk.CutoverCoordinator>()
+        val scanner = mockk<de.schildbach.wallet.service.platform.sdk.L1ShadowSyncService>()
         val blockChain = File(directory, de.schildbach.wallet.Constants.Files.BLOCKCHAIN_FILENAME)
         val headers = File(directory, de.schildbach.wallet.Constants.Files.HEADERS_FILENAME)
         var sdkOwnsL1 = true
         var databasesCleared = true
         var sdkDebtRecorded = true
+
+        /** The first-sync record can be removed; when false the rescan must not be owed. */
+        var firstSyncRecordRemoved = true
         var markerDeleted = true
         var failures = 0
 
@@ -154,10 +158,15 @@ class RefusedWalletInitializationTest {
             service.application = application
             service.sdkWalletBinder = binder
             service.cutoverCoordinator = coordinator
+            service.l1ShadowSyncService = scanner
             service.packageInfoProvider = mockk(relaxed = true)
             every { service.getDir("blockstore", any()) } returns directory
             every { coordinator.sdkOwnsL1Flow() } answers { kotlinx.coroutines.flow.flowOf(sdkOwnsL1) }
             coEvery { binder.oweSpvRescanForReset() } answers { sdkDebtRecorded }
+            // As the scanner does: the owe runs only once the record is gone.
+            coEvery { scanner.forgetFirstSyncDoneThenOweRescan(any(), any()) } coAnswers {
+                firstSyncRecordRemoved && secondArg<suspend () -> Boolean>().invoke()
+            }
             every { application.recordRecoveryResetFailure() } answers { ++failures }
             every { application.markRecoveryResetComplete() } answers { markerDeleted }
             coEvery { with(WalletApplicationExt) { application.clearDatabasesForRecoveryReset() } } answers {
@@ -206,6 +215,19 @@ class RefusedWalletInitializationTest {
         verify(exactly = 1) { application.recordRecoveryResetFailure() }
     }
 
+    /** The recovered wallet's rescan is a first scan again: its first-sync record goes first. */
+    @Test
+    fun `recovery reset removes the first-sync record before owing the rescan, and stays owed if it cannot`() =
+        withRecoveryReset {
+            assertTrue(service.performRecoveryReset())
+            coVerify(exactly = 1) { scanner.forgetFirstSyncDoneThenOweRescan("recovery reset", any()) }
+
+            firstSyncRecordRemoved = false
+            assertFalse(service.performRecoveryReset())
+            coVerify(exactly = 1) { binder.oweSpvRescanForReset() }
+            verify(exactly = 1) { application.recordRecoveryResetFailure() }
+        }
+
     @Test
     fun `recovery reset stays owed when the databases do not all clear`() = withRecoveryReset {
         databasesCleared = false
@@ -228,6 +250,7 @@ class RefusedWalletInitializationTest {
         sdkOwnsL1 = false
         assertTrue(service.performRecoveryReset())
         coVerify(exactly = 0) { binder.oweSpvRescanForReset() }
+        coVerify(exactly = 0) { scanner.forgetFirstSyncDoneThenOweRescan(any(), any()) }
         verify(exactly = 1) { application.markRecoveryResetComplete() }
     }
 
