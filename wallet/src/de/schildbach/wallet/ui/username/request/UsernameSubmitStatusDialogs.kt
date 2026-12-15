@@ -45,14 +45,23 @@ import org.dash.wallet.common.util.observe
  * - ambiguous → close-only dialog that offers NO retry and claims no
  *   "extra cost" (the outcome may already be on chain — funds safety).
  *
- * The error / pool-syncing / ambiguous surfaces are the SYNCHRONOUS
- * refusals: they are set without ever flipping `usernameRequestSubmitting`
- * true (the creation never started), so the screen is still present to
- * show them. An outcome that arrives AFTER the request started running is
- * surfaced by the home tile (in-progress / error-with-retry) and the
- * executor's sticky state — a subsequent submit of an ambiguous creation
- * is refused synchronously and re-shows the ambiguous dialog, so funds
- * safety holds without the modal.
+ * Only refusals decided BEFORE the request starts running are seen here:
+ * `submit()` refusing synchronously (error; ambiguous when the executor is
+ * still sticky at MayHaveGoneThrough) never flips
+ * `usernameRequestSubmitting`, so the screen is still present. Once the SDK
+ * executor accepts, its `submit()` publishes Proving synchronously, the
+ * ViewModel maps that to submitting = true and this handler finishes the
+ * flow — so every NotSent / MayHaveGoneThrough outcome of the creation job
+ * (funding below minimum, pool syncing, payment still confirming, generic
+ * error, ambiguous) arrives after the screen is gone and its dialog is
+ * not shown (barring a race where the job ends before Proving is
+ * observed — StateFlow conflates). CreateIdentityService then retracts the
+ * home tile without a message. Nothing was spent for those refusals (the
+ * funds-possibly-committed error reasons excepted: the next submit resumes
+ * that lock), and an ambiguous creation stays sticky, so the next submit
+ * is refused synchronously and shows the ambiguous dialog — funds safety
+ * holds.
+ * TODO: surface refusals that arrive after the hand-off on Home (tracking issue to be linked)
  *
  * Install from `onViewCreated` via [observe]; the observation is bound to
  * the fragment's view lifecycle.
@@ -97,10 +106,11 @@ class UsernameSubmitStatusDialogs(
             }
             // Terminal states. Each is shown on its rising edge only —
             // uiState re-emissions for unrelated fields must not stack
-            // duplicate dialogs. These are the SYNCHRONOUS refusals (no
-            // submitting=true flip, so the screen is still present); an
-            // outcome reached after the request started is surfaced by the
-            // home tile instead.
+            // duplicate dialogs. Only a refusal from before the hand-off
+            // (no submitting=true flip) is seen: the creation job's
+            // outcomes arrive after the route above finished the screen,
+            // and are dropped (see the class KDoc).
+            // TODO: surface refusals that arrive after the hand-off on Home (tracking issue to be linked)
             if (state.usernameSubmittedError && !errorDialogShown) {
                 errorDialogShown = true
                 showErrorDialog()
@@ -184,6 +194,10 @@ class UsernameSubmitStatusDialogs(
         ).show(fragment.requireActivity()) { }
     }
 
+    /**
+     * Only reached when the refusal lands before the hand-off — in practice only if the job
+     * refuses before Proving is observed (StateFlow conflation); see the class KDoc.
+     */
     private fun showFundingBelowMinimumDialog() {
         AdaptiveDialog.create(
             R.drawable.ic_error,
