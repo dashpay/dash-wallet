@@ -1005,6 +1005,30 @@ class SdkTxStoreWalkerTest {
         assertEquals(listOf(1), reported)
     }
 
+    /**
+     * Seed [count] co-funded receives stored with their gross amount: each
+     * spends a 0.4 coin of ours and pays us 1.0, stored INCOMING +1.0 where
+     * the wallet net is +0.6. The walker repairs the net from the mirror
+     * alone (no payload facts needed) and stores it. Returns their txids.
+     */
+    private fun seedCoFundedReceives(count: Int): List<ByteArray> {
+        insertAccount(bip44Account, 0)
+        return (0 until count).map { i ->
+            val coinAddress = "bip44_cf$i"
+            val payAddress = "bip44_cp$i"
+            insertCoreAddress(coinAddress, bip44Account)
+            insertCoreAddress(payAddress, bip44Account)
+            val coin = txid(80 + 2 * i)
+            insertTx(coin, direction = 0, netAmount = 40_000_000, payload = ByteArray(0), firstSeen = 1_700_000_100L + i)
+            insertTxo(coin, 0, 40_000_000, coinAddress)
+            val coFunded = txid(81 + 2 * i)
+            insertTx(coFunded, direction = 0, netAmount = 100_000_000, payload = ByteArray(0), firstSeen = 1_700_000_200L + i)
+            insertTxo(coFunded, 0, 100_000_000, payAddress)
+            exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid = ?", coFunded, coin)
+            coFunded
+        }
+    }
+
     /** A [DashSdkService] whose manager has this test's wallet as its only one. */
     private fun boundSdkService(): DashSdkService {
         val manager = mockk<org.dashfoundation.dashsdk.wallet.PlatformWalletManager> {
@@ -1017,17 +1041,19 @@ class SdkTxStoreWalkerTest {
     fun detailSheetPointLookup_reportsTheStoredNetItRepaired() = runBlocking {
         // The tx-detail sheet reads one record through a walker of its own
         // ([boundWalletRecordOrNull]); that read reattributes, and so writes.
-        val ids = seedS22Shape()
+        // The production walker parses real payloads only, so the repaired
+        // row is one whose correction needs no payload facts.
+        val coFunded = seedCoFundedReceives(1).single()
         val reported = mutableListOf<Int>()
-        val drainBefore = storedShape(ids.drain).second
-        val record = boundWalletRecordOrNull(boundSdkService(), db, displayHexOf(ids.drain)) { reported += it }
-        val drainAfter = storedShape(ids.drain).second
-        assertNotEquals(drainBefore, drainAfter)
-        assertEquals(drainAfter, record?.netAmountDuffs)
+        val before = storedShape(coFunded).second
+        val record = boundWalletRecordOrNull(boundSdkService(), db, displayHexOf(coFunded)) { reported += it }
+        val after = storedShape(coFunded).second
+        assertNotEquals(before, after)
+        assertEquals(after, record?.netAmountDuffs)
         assertEquals(listOf(1), reported)
 
         // Read again: the store is already right, so nothing is reported.
-        boundWalletRecordOrNull(boundSdkService(), db, displayHexOf(ids.drain)) { reported += it }
+        boundWalletRecordOrNull(boundSdkService(), db, displayHexOf(coFunded)) { reported += it }
         assertEquals(listOf(1), reported)
     }
 
@@ -1035,14 +1061,14 @@ class SdkTxStoreWalkerTest {
     fun metadataBatchLookup_reportsTheStoredNetsItRepaired() = runBlocking {
         // The metadata import reads many records in one walker pass
         // ([boundWalletRecordsOrEmpty]); its write-back is reported as one count.
-        val ids = seedS22Shape()
+        val repaired = seedCoFundedReceives(2)
         val reported = mutableListOf<Int>()
-        val hexes = listOf(ids.receive, ids.sweep, ids.drain, ids.faucet).map(::displayHexOf)
-        val before = listOf(ids.sweep, ids.drain).map { storedShape(it).second }
+        val hexes = repaired.map(::displayHexOf)
+        val before = repaired.map { storedShape(it).second }
         val records = boundWalletRecordsOrEmpty(boundSdkService(), db, hexes) { reported += it }
-        val after = listOf(ids.sweep, ids.drain).map { storedShape(it).second }
+        val after = repaired.map { storedShape(it).second }
         assertTrue(before.zip(after).all { (b, a) -> b != a })
-        assertEquals(after, listOf(ids.sweep, ids.drain).map { records[displayHexOf(it)]?.netAmountDuffs })
+        assertEquals(after, repaired.map { records[displayHexOf(it)]?.netAmountDuffs })
         assertEquals(listOf(2), reported)
 
         boundWalletRecordsOrEmpty(boundSdkService(), db, hexes) { reported += it }
@@ -1613,6 +1639,75 @@ class SdkTxStoreWalkerTest {
         assertEquals(-5_000_226L, healed.netAmountDuffs)
         assertEquals(226L, healed.feeDuffs)
         assertEquals(Triple(1, -5_000_226L, 226L), storedShape(send))
+    }
+
+    @Test
+    fun reattribution_outgoingWithoutPayloadFacts_staggeredSpentMarks_neverStoresAPositiveNet() = runBlocking {
+        insertAccount(bip44Account, 0)
+        insertCoreAddress("bip44_s0", bip44Account)
+        insertCoreAddress("bip44_s1", bip44Account)
+        insertCoreAddress("chg_s", bip44Account)
+
+        val receiveA = txid(72)
+        insertTx(receiveA, direction = 0, netAmount = 40_000_000, payload = ByteArray(0), firstSeen = 1_700_000_001)
+        insertTxo(receiveA, 0, 40_000_000, "bip44_s0")
+        val receiveB = txid(73)
+        insertTx(receiveB, direction = 0, netAmount = 60_000_000, payload = ByteArray(0), firstSeen = 1_700_000_002)
+        insertTxo(receiveB, 0, 60_000_000, "bip44_s1")
+
+        // A send of 0.1 (fee included) spending 0.4 + 0.6 with 0.9 change,
+        // stored correctly as OUTGOING −0.1. Its payload never parses. The
+        // change row has landed but only the 0.4 input's spent mark has, so
+        // the mirror says +0.5.
+        val send = txid(74)
+        insertTx(send, direction = 1, netAmount = -10_000_000, payload = byteArrayOf(38), firstSeen = 1_700_000_003)
+        insertTxo(send, 1, 90_000_000, "chg_s")
+        exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid = ?", send, receiveA)
+
+        val byHex = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = { null }).walkAll { page -> page.forEach { byHex[it.txidHex] = it } }
+        assertEquals(-10_000_000L, requireNotNull(byHex[displayHexOf(send)]).netAmountDuffs)
+        assertEquals(Triple(1, -10_000_000L, null), storedShape(send))
+
+        // The second spent mark lands: the row is still −0.1, served and stored.
+        exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid = ?", send, receiveB)
+        val byHex2 = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = { null }).walkAll { page -> page.forEach { byHex2[it.txidHex] = it } }
+        val served = requireNotNull(byHex2[displayHexOf(send)])
+        assertEquals(L1TxUiDirection.OUTGOING, served.direction)
+        assertEquals(-10_000_000L, served.netAmountDuffs)
+        assertEquals(-10_000_000L, storedShape(send).second)
+    }
+
+    @Test
+    fun reattribution_incomingWithoutPayloadFacts_missingChangeRow_isServedButNotStored() = runBlocking {
+        insertAccount(bip44Account, 0)
+        insertCoreAddress("bip44_r0", bip44Account)
+        insertCoreAddress("chg_r", bip44Account)
+
+        val receive = txid(75)
+        insertTx(receive, direction = 0, netAmount = 100_000_000, payload = ByteArray(0), firstSeen = 1_700_000_001)
+        insertTxo(receive, 0, 100_000_000, "bip44_r0")
+
+        // A replayed 0.05 send stored INCOMING +change. Its payload never
+        // parses and its change row has not landed, so the mirror says −1.0.
+        val send = txid(76)
+        insertTx(send, direction = 0, netAmount = 94_999_774, payload = byteArrayOf(39), firstSeen = 1_700_000_002)
+        exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid = ?", send, receive)
+
+        val byHex = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = { null }).walkAll { page -> page.forEach { byHex[it.txidHex] = it } }
+        // Served sign-correct from the current mirror, but nothing is stored.
+        assertEquals(L1TxUiDirection.OUTGOING, requireNotNull(byHex[displayHexOf(send)]).direction)
+        assertEquals(Triple(0, 94_999_774L, null), storedShape(send))
+
+        // The change row lands: the row heals, still without a payload.
+        insertTxo(send, 1, 94_999_774, "chg_r")
+        val byHex2 = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = { null }).walkAll { page -> page.forEach { byHex2[it.txidHex] = it } }
+        val healed = requireNotNull(byHex2[displayHexOf(send)])
+        assertEquals(L1TxUiDirection.OUTGOING, healed.direction)
+        assertEquals(-5_000_226L, healed.netAmountDuffs)
     }
 
     @Test

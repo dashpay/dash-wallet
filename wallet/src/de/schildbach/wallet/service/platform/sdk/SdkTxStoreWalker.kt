@@ -1083,6 +1083,18 @@ internal class SdkTxStoreWalker(
             // (already correct, or a refused raise) is served as stored:
             // nothing persisted, nothing logged.
             if (coinJoin && hex !in needsFactsHexes) continue
+            // Likewise a Standard OUTGOING row is corrected only toward a
+            // negative net that differs from the stored one (needsFacts). A
+            // recompute that is not negative comes from spent marks that
+            // have not all landed (a send never gains value), and applying
+            // it would store a positive OUTGOING net that the missing-facts
+            // deferral below would then keep from being repaired.
+            if (row.typeKind == TX_TYPE_KIND_STANDARD &&
+                row.record.direction == L1TxUiDirection.OUTGOING &&
+                hex !in needsFactsHexes
+            ) {
+                continue
+            }
             val fact = facts[hex]
             if (coinJoin && fact == null) {
                 // No payload facts → the completeness guard cannot run, and a
@@ -1152,7 +1164,6 @@ internal class SdkTxStoreWalker(
             }
             if (row.typeKind == TX_TYPE_KIND_STANDARD &&
                 row.record.direction == L1TxUiDirection.OUTGOING &&
-                hex in needsFactsHexes &&
                 fact == null
             ) {
                 // A Standard OUTGOING row is already sign-correct, so a
@@ -1233,7 +1244,15 @@ internal class SdkTxStoreWalker(
             // correction is served from memory each pass and never written
             // back — the store is only rewritten once the real spent marks
             // prove the same thing (the exact pre-existing durable rule).
-            val persistCorrected = if (row.spentOwnedDuffs > 0L) {
+            //
+            // Nor is a negative correction the completeness guard could not
+            // verify (no payload facts): a stored Standard INCOMING row served
+            // as OUTGOING from a mirror missing its change row would be stored
+            // as −(every input), and the OUTGOING deferral above would then
+            // keep it. Left INCOMING it stays flagged, so it is served from
+            // the current mirror on every pass and heals once the row lands.
+            val verifiable = fact != null || hex !in needsFactsHexes
+            val persistCorrected = if (row.spentOwnedDuffs > 0L && verifiable) {
                 reattributeIncomingRecord(
                     record = row.record,
                     spentOwnedCount = row.spentOwnedCount,
