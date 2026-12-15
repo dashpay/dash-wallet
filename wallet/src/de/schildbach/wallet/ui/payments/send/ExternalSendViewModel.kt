@@ -153,36 +153,6 @@ internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Bo
     source == SendBalance.CORE && destinationKind == SendBalance.CORE
 
 /**
- * Whether the destination's own kind ([ownKind], paying its own kind) can cover [amount], judged
- * after its fee and never by its gross [balance] alone (see `ExternalSendViewModel.ownKindCovers`):
- * selected ([ownKindSelected]), by [selectedLimit]; Core, by the fixed-amount ceiling
- * ([coreToCoreAmountCeilingDuffs]), since its Max is gross of the fee; otherwise by [sendable],
- * or while that is unknown by [balance] only when the selected source cannot pay
- * ([selectedPays]) either. Platform and Identity, which have no Max of their own kind, pass
- * their balance less the fee reserve ([afterOwnKindFeeReserve]) as [sendable]. An unknown or
- * empty balance, or a ceiling of zero, covers nothing. Pure.
- */
-internal fun ownKindCoversAmount(
-    ownKind: SendBalance,
-    ownKindSelected: Boolean,
-    selectedLimit: Dash?,
-    balance: Dash?,
-    sendable: Dash?,
-    selectedPays: Boolean,
-    amount: Dash
-): Boolean {
-    if (balance == null || !balance.isPositive) return false
-    val ceiling = when {
-        ownKindSelected -> selectedLimit ?: balance
-        isCoreToCore(ownKind, ownKind) -> coreToCoreAmountCeilingDuffs(balance.duffs)?.let(::Dash)
-        else -> sendable ?: balance.takeUnless { selectedPays }
-    }
-    // Positive: a ceiling of zero (a balance the fee reserve takes all of) sends nothing, so it
-    // never covers even the zero amount of a page opened without one.
-    return ceiling != null && ceiling.isPositive && ceiling >= amount
-}
-
-/**
  * Whether a Core → Core Max could exist for the pooled [balance]: its fee reserve is at least
  * that of one coin with change ([sendAllFeeReserveDuffs] of one coin) and it must leave the
  * recipient at least [CORE_PAYMENT_DUST_LIMIT_DUFFS]. Below that an unknown Max is not
@@ -268,9 +238,6 @@ data class ClipboardCandidate(val text: String, val kind: SendBalance?) {
  * @property destinationKindBalance the last known balance of the destination's own kind (the
  *   Shielded balance for a Shielded address, …), for the default source; null until read. Kept
  *   when a read is unknown, so the default does not flip back while a source switch re-reads it.
- * @property destinationKindSendable what the destination's own kind can send to it
- *   ([ExternalSendService.maxSendable]: its balance less the fee), read with
- *   [destinationKindBalance] while another source is selected; null until read.
  * @property advancedMode the Settings "Advanced mode" switch; null until first read. Off (or
  *   unread) is Basic mode: no Platform or Identity source, and no Platform address or identity
  *   destination ([balanceAllowedInMode]). The flow starts (prefill, process restore) only once
@@ -320,7 +287,6 @@ data class ExternalSendUIState(
     val source: SendBalance = SendBalance.CORE,
     val sourceChosenByUser: Boolean = false,
     val destinationKindBalance: Dash? = null,
-    val destinationKindSendable: Dash? = null,
     val advancedMode: Boolean? = null,
     val hasIdentity: Boolean? = null,
     val destinationIsOwnIdentity: Boolean? = null,
@@ -711,21 +677,11 @@ class ExternalSendViewModel internal constructor(
             .onEach { rate -> _uiState.update { it.copy(rate = rate?.fiat) } }
             .launchIn(viewModelScope)
 
-        // The own kind's balance at once, then what it can send after the fee, which may wait.
         ownKindToWatch
-            .flatMapLatest<SendBalance?, Triple<SendBalance, Dash?, Dash?>?> { kind ->
-                if (kind == null) {
-                    flowOf(null)
-                } else {
-                    service.observeBalance(kind).transformLatest { balance ->
-                        emit(Triple(kind, balance, null))
-                        if (balance != null) emit(Triple(kind, balance, service.maxSendable(kind, kind)))
-                    }
-                }
+            .flatMapLatest { kind ->
+                if (kind == null) flowOf(null) else service.observeBalance(kind).map { kind to it }
             }
-            .onEach { reading ->
-                reading?.let { (kind, balance, sendable) -> onDestinationKindBalance(kind, balance, sendable) }
-            }
+            .onEach { reading -> reading?.let { (kind, balance) -> onDestinationKindBalance(kind, balance) } }
             .launchIn(viewModelScope)
 
         // Finish an interrupted Core → Platform send, if any (background, app-scoped).
@@ -991,7 +947,6 @@ class ExternalSendViewModel internal constructor(
                 destination = destination,
                 destinationIsOwnIdentity = if (sameDestination) it.destinationIsOwnIdentity else null,
                 destinationKindBalance = if (sameDestination) it.destinationKindBalance else null,
-                destinationKindSendable = if (sameDestination) it.destinationKindSendable else null,
                 identityResolution = if (sameDestination) it.identityResolution else null,
                 coreTopUpRoute = if (sameDestination) it.coreTopUpRoute else null,
                 sourceChosenByUser = it.sourceChosenByUser && sameDestination,
@@ -1283,9 +1238,12 @@ class ExternalSendViewModel internal constructor(
         val pick = defaultSendSource(
             state.sources,
             balanceKindOf(destination),
-            // While the quick send hides the balances the own kind whatever it holds: a pick
-            // that follows the amount would tell whether that balance covers it.
-            ownKindFunded = state.balanceHidden || ownKindCovers(state, destination)
+            // The own kind only when it can cover what is asked: a smaller own-kind balance
+            // must not replace a source that pays the request. While the quick send hides the
+            // balances the own kind whatever it holds: a pick that follows the amount would
+            // tell whether that balance covers it.
+            ownKindFunded = state.balanceHidden ||
+                state.destinationKindBalance?.let { it.isPositive && it >= state.amount } == true
         ) {
             state.supportOf(it) == SendSupport.SUPPORTED
         }
@@ -1301,41 +1259,6 @@ class ExternalSendViewModel internal constructor(
     }
 
     /**
-     * Whether the destination's own kind can cover what is asked, for [autoPickSource]: a smaller
-     * own-kind balance must not replace a source that pays the request. The own kind is measured
-     * by what it can send after its fee, never by its gross balance alone, so a balance that only
-     * equals the amount does not win or keep the payment:
-     *  - selected, by its [ExternalSendUIState.limit] (re-checked when its Max is read,
-     *    [onMaxSendable]);
-     *  - Core paying a Core address, by the fixed-amount ceiling ([coreToCoreAmountCeilingDuffs]),
-     *    as its limit is: its Max is gross of the fee;
-     *  - otherwise by [ExternalSendUIState.destinationKindSendable]; until that is read, its
-     *    gross balance counts only when the selected source cannot pay the amount either.
-     *    Platform and Identity have none: their balance less the fee reserve
-     *    ([afterOwnKindFeeReserve]), as their [ExternalSendUIState.limit] when selected.
-     */
-    private fun ownKindCovers(state: ExternalSendUIState, destination: SendDestination): Boolean {
-        val ownKind = balanceKindOf(destination)
-        val selectedPays = state.amount.isPositive &&
-            state.source in state.sources &&
-            state.supportOf(state.source) == SendSupport.SUPPORTED &&
-            state.limit != null &&
-            !state.exceedsBalance
-        return ownKindCoversAmount(
-            ownKind = ownKind,
-            ownKindSelected = state.source == ownKind,
-            selectedLimit = state.limit,
-            balance = state.destinationKindBalance,
-            // Platform and Identity have no Max of their own kind: their balance less the
-            // fee reserve, which no pending read replaces.
-            sendable = state.destinationKindSendable
-                ?: afterOwnKindFeeReserve(ownKind, ownKind, state.destinationKindBalance),
-            selectedPays = selectedPays,
-            amount = state.amount
-        )
-    }
-
-    /**
      * Watch the destination's own-kind balance ([ExternalSendUIState.destinationKindBalance])
      * while another source is selected; the selected source's read ([restartBalance]) covers it
      * when it is the own kind, so a polled Platform or Identity balance is never read twice.
@@ -1347,18 +1270,14 @@ class ExternalSendViewModel internal constructor(
     }
 
     /**
-     * A read of the destination's own-kind balance, and of what it can send ([sendable], null
-     * while it is read). An unknown read keeps the last known value, and so does a re-read of
-     * the same balance while its sendable amount is read again; a new value can change the
-     * default source ([autoPickSource]) until the user picks one.
+     * A read of the destination's own-kind balance. An unknown read keeps the last known value;
+     * a new value can change the default source ([autoPickSource]) until the user picks one.
      */
-    private fun onDestinationKindBalance(kind: SendBalance, balance: Dash?, sendable: Dash? = null) {
+    private fun onDestinationKindBalance(kind: SendBalance, balance: Dash?) {
         val state = _uiState.value
         if (balance == null || state.destination?.let(::balanceKindOf) != kind) return
-        val sameBalance = balance == state.destinationKindBalance
-        val newSendable = if (sameBalance && sendable == null) state.destinationKindSendable else sendable
-        if (sameBalance && newSendable == state.destinationKindSendable) return
-        _uiState.update { it.copy(destinationKindBalance = balance, destinationKindSendable = newSendable) }
+        if (balance == state.destinationKindBalance) return
+        _uiState.update { it.copy(destinationKindBalance = balance) }
         autoPickSource()
     }
 
@@ -1423,10 +1342,6 @@ class ExternalSendViewModel internal constructor(
             }
         }
         if (before) saveAmount()
-        // The selected own kind is measured by its limit, which this Max sets: a Max that no
-        // longer covers the amount (a lower balance read late) lets a source that pays take over.
-        val state = _uiState.value
-        if (!before && !state.isMax && state.destination?.let(::balanceKindOf) == state.source) autoPickSource()
     }
 
     private fun checkIdentity(destination: SendDestination) {

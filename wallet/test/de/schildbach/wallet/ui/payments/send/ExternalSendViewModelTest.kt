@@ -853,102 +853,11 @@ class ExternalSendViewModelTest {
         viewModel.goToAmount(shieldedAddress)
         viewModel.type("1")
         // 0.1 Shielded cannot pay 1 DASH: Core, which can, stays.
-        service.max[SendBalance.SHIELDED] = Dash(9_000_000)
         service.balances.getValue(SendBalance.SHIELDED).value = Dash(10_000_000)
         assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
-        // Enough to cover it after its fee: the own kind.
-        service.max[SendBalance.SHIELDED] = Dash(199_000_000)
+        // Enough to cover it: the own kind.
         service.balances.getValue(SendBalance.SHIELDED).value = twoDash
         assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
-    }
-
-    @Test
-    fun initialSource_aLateOwnKindBalance_thatOnlyEqualsTheAmount_doesNotReplaceASourceThatPays() {
-        service.balances.getValue(SendBalance.CORE).value = twoDash
-        val viewModel = buildViewModel()
-        viewModel.goToAmount(shieldedAddress)
-        viewModel.type("1")
-        assertTrue(viewModel.uiState.value.canContinueAmount)
-        // 1 DASH Shielded holds the amount but cannot also pay the fee: Core, which pays, stays.
-        service.max[SendBalance.SHIELDED] = Dash(99_000_000)
-        service.balances.getValue(SendBalance.SHIELDED).value = oneDash
-        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
-        assertTrue(viewModel.uiState.value.canContinueAmount)
-    }
-
-    @Test
-    fun initialSource_aSelectedOwnKind_thatCanNoLongerPayItsFee_givesWayToASourceThatPays() {
-        service.balances.getValue(SendBalance.CORE).value = twoDash
-        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
-        service.max[SendBalance.SHIELDED] = Dash(199_000_000)
-        val viewModel = buildViewModel()
-        viewModel.goToAmount(shieldedAddress)
-        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
-        viewModel.type("1")
-        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
-        // A late, lower Shielded read: 1 DASH holds the amount but not its fee as well.
-        service.max[SendBalance.SHIELDED] = Dash(99_000_000)
-        service.balances.getValue(SendBalance.SHIELDED).value = oneDash
-        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
-        assertTrue(viewModel.uiState.value.canContinueAmount)
-    }
-
-    @Test
-    fun ownKindCoversAmount_judgesTheOwnKindAfterItsFee() {
-        fun covers(
-            ownKind: SendBalance,
-            selected: Boolean = false,
-            limit: Dash? = null,
-            balance: Dash? = oneDash,
-            sendable: Dash? = null,
-            selectedPays: Boolean = true,
-            amount: Dash = oneDash
-        ) = ownKindCoversAmount(ownKind, selected, limit, balance, sendable, selectedPays, amount)
-
-        // Core paying a Core address: its fixed-amount ceiling, never the gross balance or Max.
-        assertFalse(covers(SendBalance.CORE, sendable = oneDash))
-        assertFalse(covers(SendBalance.CORE, sendable = oneDash, selectedPays = false))
-        assertTrue(covers(SendBalance.CORE, balance = twoDash))
-        // Selected: its limit.
-        assertFalse(covers(SendBalance.SHIELDED, selected = true, limit = Dash(99_000_000)))
-        assertTrue(covers(SendBalance.SHIELDED, selected = true, limit = oneDash))
-        // Another kind: what it can send; its gross balance only when nothing else pays.
-        assertFalse(covers(SendBalance.SHIELDED, sendable = Dash(99_000_000), selectedPays = false))
-        assertFalse(covers(SendBalance.SHIELDED))
-        assertTrue(covers(SendBalance.SHIELDED, selectedPays = false))
-        // Unknown or empty: nothing.
-        assertFalse(covers(SendBalance.SHIELDED, balance = null, selectedPays = false))
-        assertFalse(covers(SendBalance.SHIELDED, balance = Dash.ZERO, selectedPays = false, amount = Dash.ZERO))
-        // A ceiling of zero (the fee reserve takes all of it) covers nothing, not even no amount.
-        assertFalse(covers(SendBalance.PLATFORM, sendable = Dash.ZERO, selectedPays = false, amount = Dash.ZERO))
-        assertFalse(covers(SendBalance.PLATFORM, selected = true, limit = Dash.ZERO, amount = Dash.ZERO))
-    }
-
-    @Test
-    fun platformOwnKind_isJudgedAfterItsFeeReserve() {
-        service.balances.getValue(SendBalance.CORE).value = twoDash
-        val viewModel = buildViewModel()
-        viewModel.goToAmount(platformAddress)
-        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
-        viewModel.type("1")
-        // 1 DASH on Platform holds the amount but not its fee as well: Core, which pays, stays.
-        service.balances.getValue(SendBalance.PLATFORM).value = oneDash
-        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
-        // Enough for the amount and the fee: the destination's own kind, though it has no Max.
-        service.balances.getValue(SendBalance.PLATFORM).value = twoDash
-        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
-        assertTrue(viewModel.uiState.value.canContinueAmount)
-    }
-
-    @Test
-    fun platformOwnKind_thatTheFeeReserveTakesAllOf_isNotPicked_withNoAmountYet() {
-        service.balances.getValue(SendBalance.CORE).value = twoDash
-        service.balances.getValue(SendBalance.PLATFORM).value = Dash(50_000)
-        val viewModel = buildViewModel()
-        viewModel.goToAmount(platformAddress)
-        // 0.0005 DASH on Platform cannot send anything past its 0.001 DASH fee reserve.
-        assertTrue(viewModel.uiState.value.amount.isZero)
-        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
     }
 
     @Test
@@ -964,22 +873,6 @@ class ExternalSendViewModelTest {
             assertEquals(AmountEntryProblem.InsufficientFunds, amountProblem)
             assertFalse(canContinueAmount)
         }
-    }
-
-    @Test
-    fun initialSource_anOwnKindWhoseFeeIsNotReadYet_doesNotReplaceASourceThatPays() {
-        service.balances.getValue(SendBalance.CORE).value = twoDash
-        val gate = CompletableDeferred<Unit>()
-        service.maxGates[SendBalance.SHIELDED] = gate
-        service.max[SendBalance.SHIELDED] = Dash(199_000_000)
-        val viewModel = buildViewModel()
-        viewModel.goToAmount(shieldedAddress)
-        viewModel.type("1")
-        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
-        // Its gross balance alone does not move a payment Core already pays.
-        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
-        gate.complete(Unit)
-        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
     }
 
     @Test
