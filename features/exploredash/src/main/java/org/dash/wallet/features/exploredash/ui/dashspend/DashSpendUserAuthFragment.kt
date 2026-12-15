@@ -20,6 +20,7 @@ package org.dash.wallet.features.exploredash.ui.dashspend
 import android.os.Build
 import android.os.Bundle
 import android.util.Patterns
+import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import androidx.annotation.StringRes
@@ -27,7 +28,10 @@ import androidx.core.view.isGone
 import androidx.core.view.isVisible
 import androidx.core.widget.doOnTextChanged
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.navigation.fragment.FragmentNavigator
 import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
 import dagger.hilt.android.AndroidEntryPoint
@@ -37,7 +41,6 @@ import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.ui.enter_amount.NumericKeyboardView
 import org.dash.wallet.common.ui.viewBinding
 import org.dash.wallet.common.util.KeyboardUtil
-import org.dash.wallet.common.util.safeNavigate
 import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.databinding.FragmentDashSpendUserAuthBinding
@@ -50,11 +53,50 @@ import retrofit2.HttpException
 class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_auth) {
     companion object {
         private val log = LoggerFactory.getLogger(DashSpendUserAuthFragment::class.java)
+        private const val PENDING_SUCCESS = "pending_success"
+
+        /**
+         * Whether an editor action submits the form. The on-screen keyboard's action key calls the
+         * listener once, with no event. A hardware Enter calls it with IME_ACTION_NEXT for
+         * ACTION_DOWN, again for each auto-repeat while the key is held, and for ACTION_UP, and
+         * the ACTION_UP is not delivered for every press, so submit on the first ACTION_DOWN only.
+         */
+        internal fun isSubmitEditorAction(actionId: Int, event: KeyEvent?): Boolean {
+            if (actionId != EditorInfo.IME_ACTION_NEXT) {
+                return false
+            }
+            return event == null || (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0)
+        }
+
+        /**
+         * Whether the navigation that follows an accepted email or code can run now. Navigation
+         * drops a navigate() call once the FragmentManager has saved its state (the app went to
+         * the background while the request was in flight), and this screen must not navigate
+         * while another destination, such as a dialog, is on top of it. In both cases the
+         * navigation waits until this screen is resumed and is the current destination again.
+         */
+        internal fun canNavigateOnSuccess(
+            resumed: Boolean,
+            stateSaved: Boolean,
+            currentDestination: String?,
+            thisScreen: String
+        ): Boolean = resumed && !stateSaved && currentDestination == thisScreen
     }
 
     private val binding by viewBinding(FragmentDashSpendUserAuthBinding::bind)
     private val viewModel by exploreViewModels<DashSpendViewModel>()
     private val args by navArgs<DashSpendUserAuthFragmentArgs>()
+
+    // Set from continueAction() until a request fails, so overlapping submissions (the Continue
+    // button and the keyboard's action key) send one request. A success leaves it set: this view
+    // is being replaced, and a second sign-in would stack a second code screen. onViewCreated()
+    // resets it, to busy only while a success is still waiting to navigate.
+    private var requestInFlight = false
+
+    // The email or code was accepted and the navigation to the next screen has not run yet: it was
+    // dropped while the app was in the background or a dialog was on top. Kept in the saved state
+    // and retried whenever this view resumes or the current destination changes.
+    private var pendingSuccess = false
 
     enum class AuthType(
         @StringRes val screenTitle: Int,
@@ -65,8 +107,21 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
         OTP(R.string.enter_verification_code, R.string.password)
     }
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        pendingSuccess = savedInstanceState?.getBoolean(PENDING_SUCCESS) ?: false
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(PENDING_SUCCESS, pendingSuccess)
+    }
+
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        // A new view starts idle unless a success is waiting to navigate: a request cancelled with
+        // the previous view never cleared the flag.
+        requestInFlight = pendingSuccess
         binding.titleBar.setNavigationOnClickListener {
             hideKeyboard()
             findNavController().popBackStack()
@@ -94,10 +149,12 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
             }
         }
 
-        binding.input.setOnEditorActionListener { _, actionId, _ ->
+        binding.input.setOnEditorActionListener { _, actionId, event ->
             when (actionId) {
                 EditorInfo.IME_ACTION_NEXT -> {
-                    continueAction()
+                    if (isSubmitEditorAction(actionId, event)) {
+                        continueAction()
+                    }
                     true
                 }
                 else -> false
@@ -138,6 +195,17 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
         }
 
         binding.keyboardView.onKeyboardActionListener = keyboardActionListener
+
+        if (pendingSuccess) {
+            showLoading()
+        }
+        // Runs a held success navigation once this screen can navigate again: on every resume (back
+        // from the background) and on every destination change while resumed (a dialog closed).
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                findNavController().currentBackStackEntryFlow.collect { navigateOnSuccessIfPending() }
+            }
+        }
     }
 
     private val keyboardActionListener = object : NumericKeyboardView.OnKeyboardActionListener {
@@ -173,6 +241,10 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
     }
 
     private fun continueAction() {
+        if (requestInFlight) {
+            return
+        }
+        requestInFlight = true
         showLoading()
         val input = binding.input.text.toString()
         when (args.authType) {
@@ -193,6 +265,7 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
         binding.continueButton.setText(R.string.button_continue)
         binding.continueButtonLoading.isGone = true
         binding.continueButton.isClickable = true
+        requestInFlight = false
     }
 
     private fun authUser(provider: GiftCardProviderType, email: String, isSignIn: Boolean) {
@@ -209,14 +282,9 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                 }
 
                 if (success) {
-                    safeNavigate(
-                        DashSpendUserAuthFragmentDirections.authToCtxSpendUserAuthFragment(
-                            AuthType.OTP,
-                            provider
-                        )
-                    )
-
-                    hideLoading()
+                    // Stay busy: this screen is being replaced (see requestInFlight).
+                    pendingSuccess = true
+                    navigateOnSuccessIfPending()
                     return@launch
                 } else {
                     errorMessage = getString(R.string.login_error_title, provider.name)
@@ -250,20 +318,10 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                 if (success) {
                     viewModel.logEvent(AnalyticsConstants.DashSpend.SUCCESSFUL_LOGIN)
                     hideKeyboard()
-                    // Navigate based on the provider from nav args, not viewModel.selectedProvider:
-                    // selectedProvider is non-persisted nav-graph ViewModel state that resets to null
-                    // when the ViewModel is recreated (e.g. process death while the user leaves the app
-                    // to read the emailed code). That previously crashed this success path and was
-                    // mis-reported as an invalid code. Restore it so downstream screens still have it.
-                    viewModel.selectedProvider = provider
-                    when (provider) {
-                        GiftCardProviderType.CTX -> safeNavigate(
-                            DashSpendUserAuthFragmentDirections.authToPurchaseGiftCardFragment()
-                        )
-                        GiftCardProviderType.PiggyCards -> safeNavigate(
-                            DashSpendUserAuthFragmentDirections.authToPurchaseGiftCardFragmentV2()
-                        )
-                    }
+                    // Stay busy: this screen is being replaced (see requestInFlight).
+                    pendingSuccess = true
+                    navigateOnSuccessIfPending()
+                    return@launch
                 } else {
                     // A non-exception failure means the code was accepted but the backend returned
                     // no usable tokens - a server anomaly, not a wrong code.
@@ -283,6 +341,42 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
             }
             hideLoading()
         }
+    }
+
+    /** Navigates to the screen after an accepted email or code, or holds it (see [pendingSuccess]). */
+    private fun navigateOnSuccessIfPending() {
+        if (!pendingSuccess) {
+            return
+        }
+        val navController = findNavController()
+        val currentDestination = (navController.currentDestination as? FragmentNavigator.Destination)?.className
+        if (!canNavigateOnSuccess(isResumed, parentFragmentManager.isStateSaved, currentDestination, javaClass.name)) {
+            log.info("DashSpend: holding the navigation after a successful {} until the screen resumes", args.authType)
+            return
+        }
+        pendingSuccess = false
+        val provider = args.service
+        val directions = when (args.authType) {
+            AuthType.OTP -> {
+                // Navigate based on the provider from nav args, not viewModel.selectedProvider:
+                // selectedProvider is non-persisted nav-graph ViewModel state that resets to null
+                // when the ViewModel is recreated (e.g. process death while the user leaves the app
+                // to read the emailed code). That previously crashed this success path and was
+                // mis-reported as an invalid code. Restore it so downstream screens still have it.
+                viewModel.selectedProvider = provider
+                when (provider) {
+                    GiftCardProviderType.CTX -> DashSpendUserAuthFragmentDirections.authToPurchaseGiftCardFragment()
+                    GiftCardProviderType.PiggyCards ->
+                        DashSpendUserAuthFragmentDirections.authToPurchaseGiftCardFragmentV2()
+                }
+            }
+            AuthType.SIGN_IN,
+            AuthType.CREATE_ACCOUNT -> DashSpendUserAuthFragmentDirections.authToCtxSpendUserAuthFragment(
+                AuthType.OTP,
+                provider
+            )
+        }
+        navController.navigate(directions)
     }
 
     private fun showVerifyError(message: String) {
