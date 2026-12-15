@@ -1,17 +1,33 @@
 # txMetadata migration plan for `feat/kotlin-sdk-phase-2`
 
-**Updated:** 2026-12-08
+**Updated:** 2026-12-14
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
-**Status:** On `fix/tx-metadata-sdk-migration`, the pinned phase 2 SDK read 527 documents for one mainnet identity. A separate 100-document page split a timestamp shared by three documents. Complete SDK-only restore needs a generic document-ID cursor in `dashpay/platform`.
+**Status:** The published int05 AAR selected by [wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834) passed the mainnet document retrieval checks, including a full page ending inside a timestamp tie. The next wallet step is to adopt that pin with phase 2 and page by document ID. Decryption, import, and restart safety still need verification.
 
 ## Current state and decisions
 
 - `feat/kotlin-sdk-phase-2` at `d0193cb315f46affd6683cb320affa3abe7a3778` pins `org.dashj:dash-sdk-android:5.2.0-int04-20261207.013613-1`. Its production metadata fetch and publish still call legacy `BlockchainIdentity.getTxMetaData` and `publishTxMetaData` in `PlatformSyncService`. The existing `SdkTxMetadataSource` supplies local default transaction rows; it does **not** fetch Platform metadata. The debug decrypt probe's production source throws `UnsupportedOperationException` because its earlier encrypted-document API never merged.
-- The pinned SDK's generic `Documents.search(..., startAt: Int)` forwards to native `dash_sdk_document_search`, where any positive `start_at` fails with `start_at pagination is not yet implemented. Use limit instead.` The 100-document limit is **per generic query**. The current legacy metadata query also fetches one page at a time, so repeated timestamp-based sweeps may accumulate more than 100, but a full restore is not guaranteed when a page is full or many documents share `$updatedAt`.
-- Contact requests use a different Rust query that pages with `Start::StartAfter(document_id)`; that does not make generic `Documents.search` paginated. Swift's generic `documentList` calls the same native search and converts its `startAfter`/`startAt` strings to a numeric `start_at`; it has the same generic-query limitation. This says nothing about any separate Swift contact-request sync path.
+- The int04 pin on this branch exposes numeric `startAt` only. Int05 adds an exclusive `startAfter` document-ID cursor. The 100-document limit is **per query**. The current production wallet still uses the legacy single-page metadata helper.
+- Contact requests use a dedicated Rust query that pages with `Start::StartAfter(document_id)`. Kotlin generic search now exposes that cursor in int05. The merged Kotlin PR leaves Swift’s generic `documentList` binding to separate work.
 - **Test the pinned SDK's generic document read and create route first.** Record an end-to-end failure before requesting any SDK change. If complete restore cannot be built with that route, request only the missing query capability; if legacy key derivation cannot be reproduced with the current wallet APIs, request only the missing derivation capability. Keep the txMetadata codec and sync orchestration in the Android wallet. The earlier encrypted-document work in [Platform #4277](https://github.com/dashpay/platform/pull/4277) was reverted by [#4279](https://github.com/dashpay/platform/pull/4279); [#4243](https://github.com/dashpay/platform/pull/4243) did not merge. Do not assume those APIs exist in the pinned AAR.
+
+## Int05 mainnet cursor verification, 2026-12-14
+
+[Platform #6779](https://github.com/dashpay/platform/pull/6779) merged on December 12. Wallet PR #1834 is open against `feat/kotlin-sdk-phase-2` and pins `org.dashj:dash-sdk-android:5.2.0-int05-20261214.014846-1`. The AAR used in the test had SHA-256 `84161c7ee3bce29112e65d59a35ac4509775af7e332d3de0b568d43d49bd8eff`, matching its Gradle module metadata. [PR #1834 build file](https://github.com/dashpay/dash-wallet/blob/02fcc61cf773f1b2503838f20d45dbae3c1da742/build.gradle#L20-L27)
+
+An isolated arm64 Android app queried existing mainnet documents with the published AAR. The reference reader used the legacy 5.1.0 exclusive ID cursor. For each query, every int05 ID, owner, and timestamp matched the reference in order, with no repeated IDs.
+
+| Query | Int05 result |
+| --- | --- |
+| One owner, `$updatedAt ASC`, limit 100 | 529 documents in pages of 100, 100, 100, 100, 100 and 29. |
+| Owner and inclusive lower timestamp bound chosen to split a tie on a full page, limit 100 | 404 documents in five pages. Page one contained the first of three documents at its final timestamp. Page two returned both remaining peers. |
+| One owner and one timestamp shared by nine documents, limit 1 | Nine single-document pages followed by an empty page. |
+
+Start with `startAfter = null`. On each full page pass the last returned document’s base58 `$id` as `startAfter`, keeping the owner filter, timestamp bounds, order, and limit fixed. Stop on a short or empty page. The merged binding maps the ID to Rust’s exclusive cursor. [Kotlin search](https://github.com/dashpay/platform/blob/c8698098838296c0258d744b0d4150b5001d86ea/packages/kotlin-sdk/sdk/src/main/kotlin/org/dashfoundation/dashsdk/queries/PlatformQueries.kt#L1084-L1097) · [Rust cursor](https://github.com/dashpay/platform/blob/c8698098838296c0258d744b0d4150b5001d86ea/packages/rs-sdk-ffi/src/document/queries/search.rs#L231-L240)
+
+The largest observed tie in this run had nine documents. The controlled 101-at-one-timestamp case remains open.
 
 ## Phase 2 testnet results, 2026-12-08
 
@@ -31,7 +47,7 @@ Both readers queried existing public `wallet-utils.txMetadata` documents on an a
 | Testnet owner query with limit 101 | Native error `limit 101 greater than max limit 100`. |
 | Testnet attempts to advance within a tie using `$ownerId = owner AND $updatedAt = time AND $id > lastId` | Native index validation rejected the query, including with `$id` appended to the sort. A standalone `$id > lastId` query and an owner query with an `encryptionKeyIndex` range also failed index validation. The contract indexes `($ownerId, $updatedAt)`. |
 
-**Decision.** Request an exclusive document-ID cursor for generic mobile search in `dashpay/platform`, using the existing Rust `Start::StartAfter` support. This is an SDK binding change. The deployed contract and Platform protocol already served the complete reference query. Upstream [`v5.2-dev` at the revision checked](https://github.com/dashpay/platform/blob/db8efadf7cbb3f39ab1bf036c1f2a9cac3349015/packages/rs-sdk-ffi/src/document/queries/search.rs#L201-L215) still rejects positive `start_at`. If the wallet needs complete retrieval before an updated AAR ships, it can explicitly loop with the legacy reader’s exclusive cursor, as exercised above. The current production wallet still uses the single-page legacy metadata helper.
+These int04 results motivated the exclusive document-ID cursor delivered in int05. For a wallet still using int04, the verified fallback is an explicit paging loop using the legacy reader’s exclusive cursor.
 
 ## Running the read checks
 
@@ -84,14 +100,15 @@ To rerun the [pagination comparison and tie check](../wallet/androidTest/de/schi
 
 ### 3. Request only SDK changes demonstrated by those tests
 
-- [ ] **Confirmed pagination gap.** Submit a narrow Platform PR that exposes an exclusive document-ID cursor for generic search through an ABI-safe FFI/JNI/Kotlin addition. Map the ID to `DocumentQuery.start = Start::StartAfter(id)`. Preserve query order and use the last fetched document ID in query order for the next page. Test 0, 1, 100, 101, and 200+ results, tied timestamps, invalid cursors, and no duplicates or gaps.
+- [x] Expose an exclusive document-ID cursor for Kotlin generic search. [Platform #6779](https://github.com/dashpay/platform/pull/6779) merged and shipped in the tested int05 AAR.
 - [ ] **If key derivation fails:** request a narrow wallet-scoped metadata-key derivation API through Rust/JNI/Kotlin. Keep seed and private-key handling in the SDK's resolver/security boundary; clear transient key material and do not log it. Require parity with the captured mainnet/testnet vectors.
 - [ ] **If generic create or document JSON fails:** request the smallest signing, field-conversion, or byte-array fix shown by the test. A dedicated encrypted-document SDK API needs separate evidence that the wallet-owned codec cannot meet compatibility or security requirements.
 - [ ] If a generic cursor change is made, test Swift `documentList` against that same native FFI and fix its numeric string-to-`UInt32` conversion where it prevents real document-ID pagination. Cover queries with and without a `whereClause`; no Swift app change is assumed here.
 
 ### 4. Publish and pin an SDK build only if a change is required
 
-- [ ] If section 3 produces a Platform change, merge it, publish an Android AAR containing the matching native library and Kotlin bindings, and update the `dashSdkVersion` pin on this fix branch before merging into `feat/kotlin-sdk-phase-2`. Otherwise retain the current pin.
+- [x] Verify the published int05 cursor across multiple full pages and within a timestamp tie. See the December 14 mainnet results.
+- [ ] Bring the fix branch onto phase 2’s int05 pin once wallet PR #1834 lands, including its registration API adaptations.
 - [ ] Verify the **published AAR**, not only Platform source, against each previously failing generic read/create, complete-restore, or key-vector test.
 - [ ] If Swift changes, verify its package/build uses the matching native FFI before claiming Swift pagination is fixed.
 
