@@ -5,26 +5,25 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dagger.hilt.android.EntryPointAccessors
 import de.schildbach.wallet.service.platform.sdk.SdkSourcedMasternodeListManager
+import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataPublisher
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataQueries
 import de.schildbach.wallet.service.platform.sdk.parseQuorumThresholdKeys
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Context
 import org.bitcoinj.core.Sha256Hash
-import org.bitcoinj.core.Utils
 import org.bitcoinj.params.TestNet3Params
 import org.dashfoundation.dashsdk.Network
 import org.dashj.platform.contracts.wallet.TxMetadataDocument
 import org.dashj.platform.dapiclient.model.DocumentQuery
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.wallet.TxMetadataItem
-import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.security.SecureRandom
 
 @RunWith(AndroidJUnit4::class)
 class TxMetadataGenericCreateTest {
@@ -61,33 +60,28 @@ class TxMetadataGenericCreateTest {
         legacy.setMasternodeListManager(SdkSourcedMasternodeListManager(Context.getOrCreate(params)) { quorumKeys })
         val memo = "int05 generic txMetadata testnet round trip"
         val txId = Sha256Hash.hash(memo.toByteArray(Charsets.UTF_8))
-        var submitted: TxMetadataDocument? = null
+        val fixture = TxMetadataItem(
+            txId, timestamp = 1_780_000_000_000L, memo = memo, exchangeRate = 42.125,
+            currencyCode = "USD", service = "testnet", otherData = mapOf("fixture" to "int05-publisher")
+        )
 
         // Supplying a confirmed ID repeats only the legacy read, including after an interrupted run.
+        val publisher = SdkTxMetadataPublisher(service, SystemContractIds(params))
         val id = confirmedId?.let { Identifier.from(it) } ?: run {
             val wallet = manager.wallets.value.values.singleOrNull() ?: error("No single SDK wallet is bound")
             check(wallet.dashpay.syncState(owner.toBuffer()) != null) { "Identity is not managed by this SDK wallet" }
-            val draft = TxMetadataDocument(identity.createTxMetadata(
-                listOf(TxMetadataItem(txId, memo = memo)), encryptionKey, SecureRandom().nextInt(Int.MAX_VALUE),
-                TxMetadataDocument.VERSION_PROTOBUF
-            ).single())
             if (preflight) {
                 check(checkNotNull(identities.getIdentityBalance()).balance > 0) { "Testnet identity is unfunded" }
                 Log.i(TAG, "Testnet fixture ready owner=$owner")
                 return@runBlocking
             }
-            val properties = JSONObject()
-                .put("keyIndex", draft.keyIndex)
-                .put("encryptionKeyIndex", draft.encryptionKeyIndex)
-                .put("encryptedMetadata", Utils.HEX.encode(draft.encryptedMetadata))
-            submitted = draft
-            val confirmed = manager.documentTransactions.create(
-                wallet.handle, owner.toBuffer(), contract.toBuffer(), "txMetadata", properties.toString(),
-                manager.signerHandle
-            )
-            val documentId = Identifier.from(JSONObject(confirmed).getString("\$id"))
-            Log.i(TAG, "int05 confirmed document=$documentId owner=$owner")
-            documentId
+            var submitted: Identifier? = null
+            publisher.publish(identity, listOf(fixture), { false }) { id, range ->
+                Log.i(TAG, "int05 confirmed document=$id owner=$owner")
+                assertEquals(0..0, range)
+                submitted = id
+            }
+            checkNotNull(submitted)
         }
 
         val query = DocumentQuery.Builder().where("\$id", "==", id).limit(1).build()
@@ -99,12 +93,14 @@ class TxMetadataGenericCreateTest {
         assertEquals(id.toString(), fetched.id)
         assertEquals(owner, fetched.ownerId)
         assertEquals(contract, fetched.dataContractId)
-        submitted?.let {
-            assertEquals(it.keyIndex, fetched.keyIndex)
-            assertEquals(it.encryptionKeyIndex, fetched.encryptionKeyIndex)
-            assertArrayEquals(it.encryptedMetadata, fetched.encryptedMetadata)
-        }
+        assertEquals(1L, fetched.revision)
+        assertEquals(TxMetadataDocument.VERSION_PROTOBUF, fetched.encryptedMetadata.first().toInt())
         val item = identity.decryptTxMetadata(fetched, encryptionKey).single()
+        // The earlier legacy-encrypted fixture contains just the transaction ID and memo.
+        if (id.toString() != "HfNSs3JmrqZwna9QDoa2EbhmL7jtC7aybsRx8xaLEJ6s") {
+            assertEquals(fixture.toProtobuf(), item.toProtobuf())
+        }
+        assertTrue(publisher.hasPublished(owner, Sha256Hash.of(fetched.encryptedMetadata).toString()))
         assertArrayEquals(txId, item.txId)
         assertEquals(memo, item.memo)
         val restored = SdkTxMetadataQueries(service, SystemContractIds(params))

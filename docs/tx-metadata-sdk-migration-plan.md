@@ -4,12 +4,12 @@
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
-**Status:** The migration branch includes wallet PR #1834 at `61f0a6f2724c`. Production restore uses int05 generic search and passes the last document ID to `startAfter` on each full page. The wallet derives each document’s AES key with the bound int05 wallet, decodes version 0 CBOR and version 1 protobuf, and passes the items to the existing Room importer. The Android compatibility fixture compares 101 documents sharing one timestamp with the legacy wallet. [Wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834)
+**Status:** The migration branch includes wallet PR #1834 at `61f0a6f2724c`. Production restore uses int05 generic search and passes the last document ID to `startAfter` on each full page. The wallet derives each document’s AES key with the bound int05 wallet, decodes version 0 CBOR and version 1 protobuf, and passes the items to the existing Room importer. The Android compatibility fixture compares 101 documents sharing one timestamp with the legacy wallet. The production publisher now uses the same key helper and int05 generic create. The legacy wallet fetched and decrypted a document written by this publisher on testnet. [Wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834)
 
 ## Current state and decisions
 
 - Restore fetches all matching `wallet-utils.txMetadata` documents before importing any of them. A failed page propagates to the caller, so that attempt cannot advance the stored timestamp. A later incremental sweep keeps the existing inclusive lower bound and recent-update overlap. Fresh restores start at zero.
-- Restore uses `SdkTxMetadataKeys.withKey` and the wallet envelope decoder. The decoder reuses the existing CBOR parser, protobuf schema and item mappings. Publishing still uses the legacy SDK. The separate `SdkTxMetadataSource` supplies local transaction rows for the importer. [Restore reader](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueries.kt)
+- Restore uses `SdkTxMetadataKeys.withKey` and the wallet envelope decoder. The decoder reuses the existing CBOR parser, protobuf schema and item mappings. The separate `SdkTxMetadataSource` supplies local transaction rows for the importer. [Restore reader](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueries.kt)
 - Contact requests use a dedicated Rust query that pages with `Start::StartAfter(document_id)`. Kotlin generic search now exposes that cursor in int05. The merged Kotlin PR leaves Swift’s generic `documentList` binding to separate work.
 - **Test the pinned SDK's generic document read and create route first.** Record an end-to-end failure before requesting any SDK change. If complete restore cannot be built with that route, request only the missing query capability; if legacy key derivation cannot be reproduced with the current wallet APIs, request only the missing derivation capability. Keep the txMetadata codec and sync orchestration in the Android wallet. The earlier encrypted-document work in [Platform #4277](https://github.com/dashpay/platform/pull/4277) was reverted by [#4279](https://github.com/dashpay/platform/pull/4279); [#4243](https://github.com/dashpay/platform/pull/4243) did not merge. Do not assume those APIs exist in the pinned AAR.
 
@@ -85,7 +85,7 @@ To rerun the [pagination comparison and tie check](../wallet/androidTest/de/schi
 
 ## Int05 testnet write and legacy readback, 2026-12-15
 
-The [Android round-trip test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataGenericCreateTest.kt) uses a funded testnet debug wallet with a registered identity bound to the SDK. The wallet encrypts a synthetic transaction ID and memo with its legacy protobuf codec. Int05 submits the two key indices and the hex-encoded ciphertext through `DocumentTransactions.create`. The legacy 5.1.0 client fetches the confirmed ID from Platform. The test compares the owner, contract, indices and encrypted bytes, then checks the decrypted transaction ID and memo.
+The [Android round-trip test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataGenericCreateTest.kt) uses a funded testnet debug wallet with a registered identity bound to the SDK. For this initial fixture, the wallet encrypted a synthetic transaction ID and memo with its legacy protobuf codec. Int05 submits the two key indices and the hex-encoded ciphertext through `DocumentTransactions.create`. The legacy 5.1.0 client fetches the confirmed ID from Platform. The test compares the owner, contract, indices and encrypted bytes, then checks the decrypted transaction ID and memo.
 
 The published `5.2.0-int05-20261214.014846-1` AAR confirmed one document. The legacy wallet fetched and decrypted it during the write test and again by ID in a fresh instrumentation process. Both runs passed.
 
@@ -141,6 +141,23 @@ The production reader checks the bound SDK wallet manages the document owner. It
 | Existing testnet protobuf document | The production restore query and the legacy reader independently fetched and decoded `HfNSs3JmrqZwna9QDoa2EbhmL7jtC7aybsRx8xaLEJ6s`. The complete item matched, including the known memo and transaction ID. The readback command above uses the confirmed document ID. [Live comparison](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataGenericCreateTest.kt) |
 | Failure handling | A truncated envelope left the following valid document readable. An unavailable wallet key propagated as a restore failure. A malformed final row on a full page still supplied the exclusive ID cursor for the next page. [Paging tests](../wallet/test/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueriesTest.kt) |
 
+## Production publisher and legacy testnet readback, 2026-12-15
+
+The production writer derives each batch’s key using `SdkTxMetadataKeys.withKey`, encrypts the version 1 protobuf with a fresh IV, and submits the indices and ciphertext through int05 `DocumentTransactions.create`. The Android instrumentation test called this writer with a synthetic transaction and received document **`J8PEf3Zcdpb6bVFcVa6LXye763J6bvdRYqPVRmeCQoM4`**. [Publisher](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataPublisher.kt)
+
+The legacy client queried the confirmed document ID on testnet for owner `HAJUwRRJhr2DFPD1Z4FhqatzAjJhdRpTVFiwh7GiwxyT`. It checked the wallet-utils contract, revision 1 and version byte, then decrypted the item with `BlockchainIdentity.decryptTxMetadata`. The complete protobuf matched the submitted fixture, including the transaction ID, memo, timestamp `1780000000000`, rate `42.125`, currency `USD`, service `testnet`, and `otherData.fixture = int05-publisher`. The production restore independently returned the same item. [Round-trip test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataGenericCreateTest.kt)
+
+Repeat the readback using the testnet wallet for that owner and the confirmed document ID.
+
+```sh
+adb -s "$SERIAL" shell am instrument -w \
+  -e class de.schildbach.wallet.service.platform.TxMetadataGenericCreateTest \
+  -e txMetadataDocumentId J8PEf3Zcdpb6bVFcVa6LXye763J6bvdRYqPVRmeCQoM4 \
+  hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+The queue records the ciphertext hash and source row IDs and timestamps before each create. After confirmation it acknowledges that batch. After a lost response or restart it checks the owner’s documents for the recorded hash. A definite `NOT_SENT` response permits a retry. If delivery is uncertain and the document never appears, publishing for that owner stays on hold. The live test exercises the writer and both readers directly. Queue recovery has separate unit coverage. [Queue journal](../wallet/src/de/schildbach/wallet/service/platform/TxMetadataPublishJournal.kt)
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
@@ -176,8 +193,8 @@ The production reader checks the bound SDK wallet manages the document owner. It
 ### 5. Implement the Android txMetadata codec and document adapter
 
 - [x] Use the bound wallet and `SdkTxMetadataKeys.withKey` in the wallet codec to decrypt and decode version 0 CBOR and version 1 protobuf documents. Preserve all present metadata fields, especially memos, fiat exchange rates, tax/payment categories, service, sent time, and gift-card fields. Reject/record malformed or undecryptable documents without losing the rest of the page.
-- [ ] Implement version 1 protobuf encoding, legacy AES-256-CBC envelope construction with a fresh IV, correct key indices, and document splitting so `encryptedMetadata` stays within the 4096-byte contract maximum. Keep encrypted content opaque to the Platform document API.
-- [ ] Use SDK generic document create for the wallet-utils contract and parse/verify the confirmed document ID and revision. Define collision-free key-index allocation after restore; do not rely on the current `1 + local document count` when local records can be incomplete. Preserve legacy document ownership and network selection.
+- [x] Implement version 1 protobuf encoding, legacy AES-256-CBC envelope construction with a fresh IV, correct key indices, and document splitting so `encryptedMetadata` stays within the 4096-byte contract maximum. Keep encrypted content opaque to the Platform document API.
+- [x] Use generic create for the wallet-utils contract, parse the confirmed ID and verify the owner and revision. Allocate a random derivation index outside the observed indices for that root and the current batch set. Concurrent devices can choose the same index before either write is visible. Each encryption also generates an independent IV.
 - [ ] Put SDK fetch/create and the codec behind a narrow wallet-side source so the sync logic can be tested without native code. Replace the debug probe's unsupported fetch with a real read-only compatibility check once the generic route has passed its tests.
 
 ### 6. Replace metadata restore and incremental sync in the wallet
@@ -189,8 +206,9 @@ The production reader checks the bound SDK wallet manages the document owner. It
 
 ### 7. Replace publishing and retire the legacy dependency
 
-- [ ] Route the existing metadata change queue and privacy/save settings through the new encoder and SDK document create. Preserve batching, progress, cancellation between documents, and retry behavior.
-- [ ] Remove queued changes only after each corresponding document is confirmed and locally recorded. Handle a partial publish or ambiguous network result without silently dropping changes or creating duplicate metadata on retry.
+- [x] Route the existing metadata change queue and privacy/save settings through the new encoder and SDK document create. Preserve batching, progress, cancellation between documents, and retry behavior.
+- [x] Acknowledge eligible queue rows per confirmed document, retain later batches after a failure, and reconcile ambiguous submissions by ciphertext hash.
+- [ ] Exercise process death and an offline retry through the full queue on a device, including recovery when delivery remains unresolved.
 - [ ] After read/write parity is proven, remove the legacy metadata calls and related `org.dashj.platform` types from these paths. Then complete the wider #1540/#1541 dependency-removal checks; txMetadata alone is one blocker, not the whole cutover.
 
 ### 8. Verification and rollout gate

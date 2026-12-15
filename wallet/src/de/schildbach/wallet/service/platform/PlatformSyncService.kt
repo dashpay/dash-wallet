@@ -60,6 +60,7 @@ import de.schildbach.wallet.service.platform.sdk.PlatformAddressSyncService
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
+import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataPublisher
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
@@ -94,7 +95,8 @@ import org.dash.wallet.common.transactions.TransactionCategory
 import de.schildbach.wallet.transactions.WalletTransactionFilter
 import org.dash.wallet.common.util.TickerFlow
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
-import org.dashj.platform.contracts.wallet.TxMetadataDocument
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.dashj.platform.dashpay.ContactRequest
 import org.dashj.platform.dashpay.UsernameRequestStatus
 import org.dashj.platform.dashpay.UsernameStatus
@@ -108,7 +110,6 @@ import org.dashj.platform.wallet.TxMetadataItem
 import org.dash.wallet.common.data.TxId
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
-import org.slf4j.MarkerFactory
 import java.util.Date
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -259,6 +260,7 @@ class PlatformSynchronizationService @Inject constructor(
     private val walletSeam: org.dash.wallet.common.WalletDataProvider,
     private val sdkProfileQueries: SdkProfileQueries,
     private val sdkTxMetadataQueries: SdkTxMetadataQueries,
+    private val sdkTxMetadataPublisher: SdkTxMetadataPublisher,
     private val sdkUsernameQueries: SdkUsernameQueries,
     private val sdkIdentityVerifyQueries: SdkIdentityVerifyQueries,
     private val sdkWalletBinder: SdkWalletBinder,
@@ -303,7 +305,6 @@ class PlatformSynchronizationService @Inject constructor(
         val WEEKLY_PUSH_PERIOD = 7.days.inWholeMilliseconds
         val CUTOFF_MIN = if (BuildConfig.DEBUG || Constants.IS_TESTNET_BUILD) 3.minutes else 3.hours
         val CUTOFF_MAX = if (BuildConfig.DEBUG || Constants.IS_TESTNET_BUILD) 6.minutes else 6.hours
-        private val PUBLISH = MarkerFactory.getMarker("PUBLISH")
         val NON_CONTACTS_UPDATE_PERIOD = 1.minutes.inWholeMilliseconds
         val STOP_SYNC_JOIN_TIMEOUT = 5.seconds
 
@@ -784,7 +785,13 @@ class PlatformSynchronizationService @Inject constructor(
 
         txMetadataJob = TickerFlow(PUSH_PERIOD)
             .onEach {
-                maybePublishChangeCache()
+                try {
+                    maybePublishChangeCache()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("Could not finish the scheduled txMetadata publish", e)
+                }
             }
             .launchIn(syncScope)
 
@@ -2267,68 +2274,30 @@ class PlatformSynchronizationService @Inject constructor(
         )
     }
 
-    /**
-     * @param shouldStop checked before each document is submitted; the SDK
-     *   publishes on this thread, so this and cancellation of the caller are
-     *   the only ways to stop it part way (see [publishStoppingBetweenDocuments])
-     */
-    private suspend fun publishTransactionMetadata(
-        txMetadataItems: List<TransactionMetadataCacheItem>,
-        myEncryptionKey: KeyParameter?,
-        shouldStop: () -> Boolean = { false },
-        progressListener: (suspend (Int) -> Unit)? = null
-    ): Int {
-        if (!identityRepository.hasBlockchainIdentity) {
-            return 0
-        }
-        progressListener?.invoke(0)
-        log.info(PUBLISH, txMetadataItems.joinToString("\n") { it.toString() })
-        val metadataList = txMetadataItems.map {
-            TxMetadataItem(
-                it.txId.bytes.reversedArray(), // tx hash is stored in LE
-                it.sentTimestamp,
-                it.memo,
-                // Decimal form first: a rate an older writer stored in the smallest
-                // unit would be published as billions per DASH (decimalRateString).
-                it.rate?.let { rate -> de.schildbach.wallet.service.decimalRateString(rate).toDouble() },
-                it.currencyCode,
-                it.taxCategory?.name?.lowercase(),
-                it.service,
-                it.customIconUrl,
-                it.giftCardNumber,
-                it.giftCardPin,
-                it.merchantName,
-                it.originalPrice,
-                it.barcodeValue,
-                it.barcodeFormat,
-                it.merchantUrl,
-                null,
-                it.order,
-                it.giftCardChallenge,
-                it.index
-            )
-        }
-        progressListener?.invoke(10)
-        //val walletEncryptionKey = platformRepo.getWalletEncryptionKey()
-        val keyIndex = 1 + transactionMetadataDocumentDao.countAllRequests()
-        publishStoppingBetweenDocuments(
-            shouldStop,
-            onProgress = { progress ->
-                syncScope.launch(Dispatchers.IO) {
-                    progressListener?.invoke(10 + progress * 90 / 100)
-                }
-            }
-        ) { sdkProgressListener ->
-            identityRepository.blockchainIdentity!!.publishTxMetaData(
-                metadataList,
-                myEncryptionKey,
-                keyIndex,
-                TxMetadataDocument.VERSION_PROTOBUF,
-                sdkProgressListener
-            )
-        }
-        return txMetadataItems.size
-    }
+    private fun toPlatformMetadata(item: TransactionMetadataCacheItem): TxMetadataItem =
+        TxMetadataItem(
+            item.txId.bytes.reversedArray(), // tx hash is stored in LE
+            item.sentTimestamp,
+            item.memo,
+            // Decimal form first: a rate an older writer stored in the smallest
+            // unit would be published as billions per DASH (decimalRateString).
+            item.rate?.let { rate -> de.schildbach.wallet.service.decimalRateString(rate).toDouble() },
+            item.currencyCode,
+            item.taxCategory?.name?.lowercase(),
+            item.service,
+            item.customIconUrl,
+            item.giftCardNumber,
+            item.giftCardPin,
+            item.merchantName,
+            item.originalPrice,
+            item.barcodeValue,
+            item.barcodeFormat,
+            item.merchantUrl,
+            null,
+            item.order,
+            item.giftCardChallenge,
+            item.index
+        )
 
     private fun mergeTransactionMetadataDocuments(txId: Sha256Hash, docs: List<TransactionMetadataDocument>): TransactionMetadataCacheItem {
         return TransactionMetadataCacheItem(
@@ -2512,18 +2481,14 @@ class PlatformSynchronizationService @Inject constructor(
                         // make sure it is not already saved?
 
                         val previouslySaved = transactionMetadataDocumentDao.getTransactionMetadata(txHash.toTxId())
-                        log.info("publish: previously saved: {}", previouslySaved)
 
                         val saved = mergeTransactionMetadataDocuments(txHash, previouslySaved)
-                        log.info("publish: merged saved: {}", saved)
 
                         val metadataItem = TransactionMetadataCacheItem(
                             metadata,
                             giftCard.firstOrNull()
                         )
-                        log.info("publish: item: {}", metadataItem)
                         val diff = metadataItem - saved
-                        log.info("publish: diff: {}", diff)
                         if (diff.isNotEmpty() && !transactionMetadataChangeCacheDao.has(diff)) {
                             transactionMetadataChangeCacheDao.insert(diff)
                         }
@@ -2540,89 +2505,98 @@ class PlatformSynchronizationService @Inject constructor(
         return itemsSaved
     }
 
+    private val metadataPublishMutex = Mutex()
+
     private suspend fun publishChangeCache(
         before: Long,
         saveAll: Boolean,
         shouldStop: () -> Boolean = { false },
         progressListener: (suspend (Int) -> Unit)? = null
-    ): TxMetadataSaveInfo {
+    ): TxMetadataSaveInfo = metadataPublishMutex.withLock {
         if (!Constants.SUPPORTS_TXMETADATA) {
-            return TxMetadataSaveInfo.NONE
+            return@withLock TxMetadataSaveInfo.NONE
         }
         log.info("publishing updates to tx metadata items before $before")
-        val itemsToPublish = hashMapOf<org.dash.wallet.common.data.TxId, TransactionMetadataCacheItem>()
+        val itemsToPublish = linkedMapOf<org.dash.wallet.common.data.TxId, TransactionMetadataCacheItem>()
+        val identity = identityRepository.blockchainIdentity ?: return@withLock TxMetadataSaveInfo(
+            0, transactionMetadataChangeCacheDao.getCachedItemsBefore(before).size
+        )
+        val journal = TxMetadataPublishJournal(dashPayConfig, identity.uniqueIdentifier)
+        val reconciled = journal.reconcile(transactionMetadataChangeCacheDao) { hash ->
+            sdkTxMetadataPublisher.hasPublished(identity.uniqueIdentifier, hash)
+        }
+        check(reconciled) { "Previous txMetadata submission is awaiting Platform confirmation" }
         val changedItems = transactionMetadataChangeCacheDao.getCachedItemsBefore(before)
 
         if (changedItems.isEmpty()) {
             log.info("no tx metadata changes before this time")
-            return TxMetadataSaveInfo.NONE
+            return@withLock TxMetadataSaveInfo.NONE
         }
         val saveSettings = dashPayConfig.getTransactionMetadataSettings()
 
         log.info("preparing to [publish] ${changedItems.size} tx metadata changes to platform")
 
         for (changedItem in changedItems) {
-            if (itemsToPublish.containsKey(changedItem.txId)) {
-                val item = itemsToPublish[changedItem.txId]!!
+            val item = itemsToPublish.getOrPut(changedItem.txId) {
+                TransactionMetadataCacheItem(changedItem.cacheTimestamp, changedItem.txId)
+            }
 
-                if (saveSettings.shouldSavePrivateMemos(saveAll)) {
-                    changedItem.memo?.let { memo ->
-                        item.memo = memo
-                    }
+            if (saveSettings.shouldSavePrivateMemos(saveAll)) {
+                changedItem.memo?.let { memo ->
+                    item.memo = memo
                 }
-                if (saveSettings.shouldSaveExchangeRates(saveAll)) {
-                    if (changedItem.rate != null && changedItem.currencyCode != null) {
-                        item.rate = changedItem.rate
-                        item.currencyCode = changedItem.currencyCode
-                    }
-                    changedItem.sentTimestamp?.let { timestamp ->
-                        item.sentTimestamp = timestamp
-                    }
+            }
+            if (saveSettings.shouldSaveExchangeRates(saveAll)) {
+                if (changedItem.rate != null && changedItem.currencyCode != null) {
+                    item.rate = changedItem.rate
+                    item.currencyCode = changedItem.currencyCode
                 }
-                if (saveSettings.shouldSaveTaxCategory(saveAll)) {
-                    changedItem.taxCategory?.let { taxCategory ->
-                        item.taxCategory = taxCategory
-                    }
+                changedItem.sentTimestamp?.let { timestamp ->
+                    item.sentTimestamp = timestamp
                 }
-                if (saveSettings.shouldSavePaymentCategory(saveAll)) {
-                    changedItem.service?.let { service ->
-                        item.service = service
-                    }
+            }
+            if (saveSettings.shouldSaveTaxCategory(saveAll)) {
+                changedItem.taxCategory?.let { taxCategory ->
+                    item.taxCategory = taxCategory
                 }
-                if (saveSettings.shouldSaveGiftcardInfo(saveAll)) {
-                    changedItem.customIconUrl?.let { customIconUrl ->
-                        item.customIconUrl = customIconUrl
-                    }
-                    changedItem.giftCardNumber?.let { giftCardNumber ->
-                        item.giftCardNumber = giftCardNumber
-                    }
-                    changedItem.giftCardPin?.let { giftCardPin ->
-                        item.giftCardPin = giftCardPin
-                    }
-                    changedItem.merchantName?.let { merchantName ->
-                        item.merchantName = merchantName
-                    }
-                    changedItem.originalPrice?.let { originalPrice ->
-                        item.originalPrice = originalPrice
-                    }
-                    changedItem.barcodeValue?.let { barcodeValue ->
-                        item.barcodeValue = barcodeValue
-                    }
-                    changedItem.barcodeFormat?.let { barcodeFormat ->
-                        item.barcodeFormat = barcodeFormat
-                    }
-                    changedItem.merchantUrl?.let { merchantUrl ->
-                        item.merchantUrl = merchantUrl
-                    }
-                    changedItem.order?.let { order ->
-                        item.order = order
-                    }
-                    changedItem.giftCardChallenge?.let { giftCardChallenge ->
-                        item.giftCardChallenge = giftCardChallenge
-                    }
+            }
+            if (saveSettings.shouldSavePaymentCategory(saveAll)) {
+                changedItem.service?.let { service ->
+                    item.service = service
                 }
-            } else {
-                itemsToPublish[changedItem.txId] = changedItem
+            }
+            if (saveSettings.shouldSaveGiftcardInfo(saveAll)) {
+                changedItem.customIconUrl?.let { customIconUrl ->
+                    item.customIconUrl = customIconUrl
+                }
+                changedItem.giftCardNumber?.let { giftCardNumber ->
+                    item.giftCardNumber = giftCardNumber
+                }
+                changedItem.giftCardPin?.let { giftCardPin ->
+                    item.giftCardPin = giftCardPin
+                }
+                changedItem.merchantName?.let { merchantName ->
+                    item.merchantName = merchantName
+                }
+                changedItem.originalPrice?.let { originalPrice ->
+                    item.originalPrice = originalPrice
+                }
+                changedItem.barcodeValue?.let { barcodeValue ->
+                    item.barcodeValue = barcodeValue
+                }
+                changedItem.barcodeFormat?.let { barcodeFormat ->
+                    item.barcodeFormat = barcodeFormat
+                }
+                changedItem.merchantUrl?.let { merchantUrl ->
+                    item.merchantUrl = merchantUrl
+                }
+                changedItem.order?.let { order ->
+                    item.order = order
+                }
+                changedItem.index?.let { item.index = it }
+                changedItem.giftCardChallenge?.let { giftCardChallenge ->
+                    item.giftCardChallenge = giftCardChallenge
+                }
             }
         }
         progressListener?.invoke(10)
@@ -2631,28 +2605,38 @@ class PlatformSynchronizationService @Inject constructor(
         try {
             log.info("publishing ${itemsToPublish.values.size} tx metadata items to platform")
 
-            // publish non-empty items
-            val myEncryptionKey = platformRepo.getWalletEncryptionKey()
-            publishTransactionMetadata(itemsToPublish.values.filter { it.isNotEmpty() }, myEncryptionKey, shouldStop) {
-                progressListener?.invoke(10 + it * 90 / 100)
+            val rowsByTx = changedItems.groupBy { it.txId }
+            val (eligible, excluded) = itemsToPublish.values.partition { item ->
+                item.sentTimestamp != null || item.memo != null || item.isNotEmpty()
             }
-            log.info("published ${itemsToPublish.values.size} tx metadata items to platform")
-
-            // clear out published items from the cache table
-            log.info("published and remove ${changedItems.map { it.id }} tx metadata items from cache")
-            transactionMetadataChangeCacheDao.removeByIds(changedItems.map { it.id })
+            fun rows(range: IntRange) = range.flatMap { i -> rowsByTx.getValue(eligible[i].txId) }
+            sdkTxMetadataPublisher.publish(
+                identity, eligible.map(::toPlatformMetadata), shouldStop,
+                beforeSubmit = { range, ciphertext -> journal.record(ciphertext, rows(range)) },
+                onNotSent = journal::clear
+            ) { _, range ->
+                val confirmed = rows(range)
+                transactionMetadataChangeCacheDao.removeSnapshot(confirmed.associate { it.id to it.cacheTimestamp })
+                journal.clear()
+                itemsSaved += confirmed.size
+                progressListener?.invoke(10 + itemsSaved * 90 / itemsToSave)
+            }
+            val excludedRows = excluded.flatMap { rowsByTx.getValue(it.txId) }
+            transactionMetadataChangeCacheDao.removeSnapshot(excludedRows.associate { it.id to it.cacheTimestamp })
             config.set(DashPayConfig.LAST_METADATA_PUSH, System.currentTimeMillis())
             itemsSaved = changedItems.size
 
             updateTransactionMetadata()
-        } catch (_: CancellationException) {
-            log.info("publishing updates canceled")
+        } catch (_: TxMetadataPublishStoppedException) {
+            log.info("txMetadata publish stopped between documents")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             log.error("publishing exception caught", e)
         }
 
         log.info("publishing updates to tx metadata items complete")
-        return TxMetadataSaveInfo(itemsSaved, itemsToSave)
+        TxMetadataSaveInfo(itemsSaved, itemsToSave)
     }
 
     // uses get_vote_polls to get active vote polls, but must check remaining

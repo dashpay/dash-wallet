@@ -34,6 +34,14 @@ interface TransactionMetadataChangeCacheDao {
     @Query("delete from transaction_metadata_cache where id in (:idList)")
     suspend fun removeByIds(idList: List<Long>)
 
+    @Query("DELETE FROM transaction_metadata_cache WHERE id = :id AND cacheTimestamp = :timestamp")
+    suspend fun removeIfUnchanged(id: Long, timestamp: Long)
+
+    @Transaction
+    suspend fun removeSnapshot(rows: Map<Long, Long>) {
+        rows.forEach { (id, timestamp) -> removeIfUnchanged(id, timestamp) }
+    }
+
     @Query("SELECT * FROM transaction_metadata_cache ORDER BY id")
     suspend fun load(): List<TransactionMetadataCacheItem>
 
@@ -158,6 +166,7 @@ interface TransactionMetadataChangeCacheDao {
             SELECT txId FROM transaction_metadata 
             WHERE timestamp < :maxTimestamp
         )
+        ORDER BY cacheTimestamp, id
     """)
     suspend fun getCachedItemsBefore(maxTimestamp: Long): List<TransactionMetadataCacheItem>
 

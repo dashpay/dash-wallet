@@ -85,7 +85,7 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
     override suspend fun doWorkWithBaseProgress(): Result {
 
         return try {
-            org.bitcoinj.core.Context.propagate(walletDataProvider.wallet!!.context)
+            walletDataProvider.wallet?.let { org.bitcoinj.core.Context.propagate(it.context) }
             val now = System.currentTimeMillis()
             setProgress(0)
             val saveInfo = publishUnlessWalletReset(
