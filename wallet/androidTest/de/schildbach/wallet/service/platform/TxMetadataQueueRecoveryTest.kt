@@ -2,6 +2,7 @@ package de.schildbach.wallet.service.platform
 
 import android.app.Application
 import android.content.Context
+import android.net.ConnectivityManager
 import android.os.Process
 import android.util.Log
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -41,7 +42,7 @@ class TxMetadataQueueRecoveryTest {
     fun workManagerRecoversInterruptedPublish() = runBlocking {
         val args = InstrumentationRegistry.getArguments()
         val phase = args.getString("queuePhase")
-        assumeTrue(phase == "submit" || phase == "verify")
+        assumeTrue(phase in setOf("submit", "offlineSubmit", "verify", "absent"))
         val run = UUID.fromString(args.getString("queueRun")).toString()
         val owner = checkNotNull(args.getString("queueOwner"))
         val context = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
@@ -94,7 +95,14 @@ class TxMetadataQueueRecoveryTest {
         val allIds = manager.sdk.fetchTxMetadataDocuments(contract, identity.uniqueIdentifier, 0).map { it.id }.toSet()
         val reader = SdkTxMetadataQueries(sdk, contracts)
         val documents = reader.fetch(identity.uniqueIdentifier, identity.index, 0)
-        if (phase == "submit") {
+        if (phase == "absent") {
+            assertEquals(checkNotNull(evidence.getStringSet("baseline", null)), allIds)
+            assertTrue(documents.values.flatten().none { item -> fixtures.any { it.txId.contentEquals(item.txId) } })
+            assertEquals(4, queue.load().size)
+            Log.i(TAG, "Reconnected owner history matches the pre-submit baseline; all four rows retained")
+            return@runBlocking
+        }
+        if (phase == "submit" || phase == "offlineSubmit") {
             check(evidence.all.isEmpty() && work() == null && config.getPreservingErrors(pending) == null)
             check(queue.load().isEmpty() && txIds.none { db.transactionMetadataDao().exists(it) })
             check(!config.isSavingToNetwork()) { "Use a disposable wallet with automatic publishing disabled" }
@@ -122,16 +130,40 @@ class TxMetadataQueueRecoveryTest {
             val workId = checkNotNull(work()).id.toString()
             check(evidence.edit().putString("workId", workId).commit())
             Log.i(TAG, "Enqueued work=$workId")
+            if (phase == "offlineSubmit") {
+                val network = context.getSystemService(ConnectivityManager::class.java)
+                // The host writes this gate only after observing the durable journal at create entry.
+                val offline = File(context.cacheDir, "queue-offline-$run")
+                withTimeout(600_000) {
+                    while (!offline.exists() || network.activeNetwork != null ||
+                        work()?.state != WorkInfo.State.ENQUEUED || config.getPreservingErrors(pending) != null) {
+                        check(work()?.state?.isFinished != true) { "Offline work ended: ${work()}" }
+                        delay(250)
+                    }
+                }
+                check(offline.delete())
+                val retained = queue.load()
+                assertEquals(rows.map { it.id }, retained.map { it.id })
+                assertEquals(rows, retained)
+                assertEquals(Long.MAX_VALUE, config.getPreservingErrors(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE))
+                Log.i(TAG, "Offline run=$run work=$workId retained all four rows, cleared the unsent journal and awaits retry")
+            }
             withTimeout(600_000) {
                 while (work()?.state?.isFinished == false) delay(500)
             }
-            error("The process should have been stopped at the first queue acknowledgement")
+            if (phase == "submit") error("The process should have been stopped at the first queue acknowledgement")
+            assertEquals(WorkInfo.State.SUCCEEDED, work()?.state)
         } else {
             val baseline = checkNotNull(evidence.getStringSet("baseline", null))
             val added = documents.filterKeys { it.id !in baseline }
             assertEquals(baseline + added.keys.map { it.id }, allIds)
             assertEquals(2, added.size)
-            val hash = checkNotNull(args.getString("queueHash"))
+            val unsentHash = args.getString("queueUnsentHash")
+            val hash = args.getString("queueHash")
+            check((unsentHash == null) != (hash == null))
+            if (unsentHash != null) {
+                assertTrue(documents.keys.none { Sha256Hash.of(it.encryptedMetadata).toString() == unsentHash })
+            }
             val rowIds = checkNotNull(args.getString("queueRowIds")).split(',').toSet()
             assertEquals(evidence.getStringSet("firstRows", null), rowIds)
             fixtures.forEachIndexed { i, expected ->
@@ -139,7 +171,7 @@ class TxMetadataQueueRecoveryTest {
                 val (doc, items) = matches.entries.single()
                 assertTrue(doc.id !in baseline)
                 assertEquals(expected.toProtobuf(), items.single().toProtobuf())
-                if (i == 0) assertEquals(hash, Sha256Hash.of(doc.encryptedMetadata).toString())
+                if (i == 0 && hash != null) assertEquals(hash, Sha256Hash.of(doc.encryptedMetadata).toString())
                 Log.i(TAG, "Verified batch=${i + 1} document=${doc.id} copies=1")
             }
         }

@@ -18,6 +18,7 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import com.google.protobuf.CodedOutputStream
+import de.schildbach.wallet_test.BuildConfig
 import de.schildbach.wallet.service.platform.SystemContractIds
 import de.schildbach.wallet.service.platform.checkTxMetadataPublishActive
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +36,7 @@ import org.dashj.platform.sdk.SecurityLevel
 import org.dashj.platform.wallet.TxMetadataItem
 import org.dashj.platform.wallet.WalletUtils.TxMetadataBatch
 import org.json.JSONObject
+import org.slf4j.LoggerFactory
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
@@ -61,6 +63,23 @@ internal fun txMetadataBatches(items: List<TxMetadataItem>): List<TxMetadataBatc
         size += bytes
     }
     if (size > 0) add(batch.build())
+}
+
+internal class TxMetadataCreateRetry(cause: DashSdkError) : Exception("txMetadata create was not sent", cause)
+
+// In this binary Rust loads the contract before building, signing or putting the document.
+// Both that read and a failed put use InvalidIdentityData (Generic/99, MAYBE_SENT).
+// The outer stage is assigned by the native caller. A put, even with the same nested
+// diagnostic, starts with "Failed to put document to platform". Revalidate on SDK upgrades.
+internal fun DashSdkError.isRetryableUnsentCreate(
+    contract: Identifier, sdkVersion: String = BuildConfig.DASH_SDK_VERSION
+): Boolean {
+    if (delivery == PaymentDelivery.NOT_SENT) return isRetryable
+    if (sdkVersion != "5.2.0-int05-20261214.014846-1" || delivery == PaymentDelivery.LOCK_HELD) return false
+    return this is DashSdkError.PlatformWallet.Generic && nativeCode == PWFFI_ERROR_UNKNOWN &&
+        message.orEmpty().startsWith(
+            "Invalid identity data: Failed to fetch contract $contract for document create: Dapi client error: transport error:"
+        )
 }
 
 class SdkTxMetadataPublisher @Inject constructor(
@@ -128,6 +147,15 @@ class SdkTxMetadataPublisher @Inject constructor(
                             properties.toString(), manager.signerHandle
                         )
                     } catch (e: DashSdkError) {
+                        val retryUnsent = e.isRetryableUnsentCreate(contract)
+                        LoggerFactory.getLogger(SdkTxMetadataPublisher::class.java).info(
+                            "txMetadata create failed: delivery={} nativeCode={} retryUnsent={}",
+                            e.delivery, (e as? DashSdkError.PlatformWallet.Generic)?.nativeCode, retryUnsent
+                        )
+                        if (retryUnsent) {
+                            onNotSent()
+                            throw TxMetadataCreateRetry(e)
+                        }
                         if (e.delivery == PaymentDelivery.NOT_SENT) onNotSent()
                         throw e
                     }

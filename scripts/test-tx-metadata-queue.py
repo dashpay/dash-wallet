@@ -11,6 +11,7 @@ from pathlib import Path
 
 PKG = "hashengineering.darkcoin.wallet_test"
 TEST = "de.schildbach.wallet.service.platform.TxMetadataQueue"
+CREATE = "org.dashfoundation.dashsdk.documents.DocumentTransactions.create"
 DAO = "de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao_Impl.removeSnapshot"
 RUNNER = f"{PKG}.test/androidx.test.runner.AndroidJUnitRunner"
 
@@ -32,6 +33,7 @@ def main():
     parser.add_argument("--serial", required=True)
     parser.add_argument("--owner", required=True)
     parser.add_argument("--run", type=uuid.UUID, default=uuid.uuid4())
+    parser.add_argument("--offline", action="store_true", help="disconnect at SDK create and verify recovery after reconnect")
     args = parser.parse_args()
     if not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", args.owner):
         parser.error("--owner must be a base58 testnet identity ID")
@@ -43,13 +45,40 @@ def main():
     def logs():
         return device("logcat", "-d", "-s", "TxMetadataQueueTest:I")
 
+    def network_available():
+        return re.search(r"Active default network: (\S+)", device("shell", "dumpsys", "connectivity"))[1] != "none"
+
+    def checkpoint():
+        def apk(package):
+            return device("shell", "pm", "path", package).splitlines()[0].removeprefix("package:")
+
+        cp = apk(PKG + ".test") + ":" + apk(PKG)
+        output = device("shell", "run-as", PKG, "env", "CLASSPATH=" + cp, "app_process", "/",
+                        TEST + "Checkpoint", args.owner, run)
+        print(output, flush=True)
+        match = re.fullmatch(r"queueRows=4 queueRowIds=(\d+,\d+) queueHash=([0-9a-f]{64})", output)
+        if not match:
+            raise RuntimeError("Missing queue checkpoint")
+        return match.groups()
+
+    if args.offline:
+        if device("shell", "cmd", "connectivity", "airplane-mode") != "disabled" or not network_available():
+            parser.error("Start the offline test with working connectivity and airplane mode disabled")
+        wifi = device("shell", "settings", "get", "global", "wifi_on")
+        data = device("shell", "settings", "get", "global", "mobile_data")
+
     run = str(args.run)
     instr = [*adb, "shell", "am", "instrument", "-w", "-e", "class", TEST + "RecoveryTest",
              "-e", "queueRun", run, "-e", "queueOwner", args.owner]
     print(f"Testnet queue run {run}", flush=True)
+    breakpoint = CREATE if args.offline else DAO
+    phase = "offlineSubmit" if args.offline else "submit"
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "debugger.log"
-        with subprocess.Popen([*instr, "-e", "queuePhase", "submit", RUNNER]) as submit:
+        submit_log = Path(tmp) / "submit.log"
+        with submit_log.open("w") as output, subprocess.Popen(
+            [*instr, "-e", "queuePhase", phase, RUNNER], stdout=output
+        ) as submit:
             pid = wait_for(rf"Ready run={run} pid=(\d+)", logs, submit, 300).group(1)
             port = device("forward", "tcp:0", "jdwp:" + pid)
             try:
@@ -63,15 +92,31 @@ def main():
                             debugger.stdin.write(line + "\n")
                             debugger.stdin.flush()
 
-                        command("stop in " + DAO)
-                        wait_for("Set breakpoint " + re.escape(DAO), out.read_text, debugger, 60)
+                        command("stop in " + breakpoint)
+                        wait_for("Set breakpoint " + re.escape(breakpoint), out.read_text, debugger, 60)
                         released = True
                         device("shell", "run-as", PKG, "touch", "cache/queue-armed-" + run)
-                        wait_for("Breakpoint hit:.*" + re.escape(DAO), out.read_text, debugger, 600)
+                        wait_for("Breakpoint hit:.*" + re.escape(breakpoint), out.read_text, debugger, 600)
                         command("where")
                         wait_for(r"SdkTxMetadataPublisher\$publish", out.read_text, debugger, 15)
-                        # The native create returned. Room has not entered the acknowledgement method.
-                        device("shell", "am", "force-stop", PKG)
+                        if args.offline:
+                            row_ids, digest = checkpoint()
+                            try:
+                                device("shell", "cmd", "connectivity", "airplane-mode", "enable")
+                                device("shell", "svc", "wifi", "disable")
+                                device("shell", "svc", "data", "disable")
+                                wait_for("offline", lambda: "" if network_available() else "offline", submit, 30)
+                                device("shell", "run-as", PKG, "touch", "cache/queue-offline-" + run)
+                                command("clear " + breakpoint)
+                                command("cont")
+                                wait_for("Offline run=" + run + " ", logs, submit, 600)
+                            finally:
+                                device("shell", "cmd", "connectivity", "airplane-mode", "disable")
+                                device("shell", "svc", "wifi", "enable" if wifi in ("1", "2") else "disable")
+                                device("shell", "svc", "data", "enable" if data == "1" else "disable")
+                        else:
+                            # Native create returned; Room has not entered the acknowledgement method.
+                            device("shell", "am", "force-stop", PKG)
                         released = False
                     except BaseException:
                         # Keep a failed drill from resuming the paid writer when the debugger detaches.
@@ -81,28 +126,25 @@ def main():
                         raise
                     finally:
                         debugger.terminate()
-                submit.wait(timeout=30)
+                submit.wait(timeout=600 if args.offline else 30)
+                report = submit_log.read_text()
+                print(report)
+                if args.offline and "OK (1 test)" not in report:
+                    raise RuntimeError("Offline queue assertions failed")
             finally:
                 device("forward", "--remove", "tcp:" + port)
 
-    def apk(package):
-        return device("shell", "pm", "path", package).splitlines()[0].removeprefix("package:")
-
-    cp = apk(PKG + ".test") + ":" + apk(PKG)
-    stopped = device("shell", "run-as", PKG, "env", "CLASSPATH=" + cp, "app_process", "/",
-                     TEST + "Checkpoint", args.owner, run)
-    print(stopped, flush=True)
-    checkpoint = re.fullmatch(r"queueRows=4 queueRowIds=(\d+,\d+) queueHash=([0-9a-f]{64})", stopped)
-    if not checkpoint:
-        raise RuntimeError("Missing stopped-process checkpoint")
+    if not args.offline:
+        row_ids, digest = checkpoint()
+    hash_arg = "queueUnsentHash" if args.offline else "queueHash"
     result = subprocess.check_output([*instr, "-e", "queuePhase", "verify", "-e", "queueRowIds",
-                                      checkpoint[1], "-e", "queueHash", checkpoint[2], RUNNER], text=True)
+                                      row_ids, "-e", hash_arg, digest, RUNNER], text=True)
     print(result)
     if "OK (1 test)" not in result:
         raise RuntimeError("Restart verification failed")
     current = logs().split("Ready run=" + run)[-1]
     for line in current.splitlines():
-        if any(tag in line for tag in ("Enqueued work=", "Resumed work=", "Verified batch=")):
+        if any(tag in line for tag in ("Enqueued work=", "Offline run=", "Resumed work=", "Verified batch=")):
             print(line)
 
 

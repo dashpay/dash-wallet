@@ -9,7 +9,7 @@ import java.io.File
 import java.util.UUID
 import org.json.JSONObject
 
-/** Run with app_process under the stopped wallet's UID, without starting WorkManager or loading wallet keys. */
+/** Run with app_process under the stopped or debugger-paused wallet’s UID, without starting WorkManager or loading wallet keys. */
 object TxMetadataQueueCheckpoint {
     @JvmStatic
     fun main(args: Array<String>) {

@@ -60,6 +60,7 @@ import de.schildbach.wallet.service.platform.sdk.PlatformAddressSyncService
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
+import de.schildbach.wallet.service.platform.sdk.TxMetadataCreateRetry
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataPublisher
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
@@ -2634,6 +2635,8 @@ class PlatformSynchronizationService @Inject constructor(
             itemsSaved = changedItems.size
 
             updateTransactionMetadata()
+        } catch (e: TxMetadataCreateRetry) {
+            throw e
         } catch (_: TxMetadataPublishStoppedException) {
             log.info("txMetadata publish stopped between documents")
         } catch (e: CancellationException) {

@@ -178,7 +178,30 @@ To repeat, install matching testnet debug and instrumentation APKs on a disposab
 python3 scripts/test-tx-metadata-queue.py --serial "$SERIAL" --owner "$TESTNET_OWNER"
 ```
 
-The submit instrumentation ends when the host kills the process. The verification instrumentation observes the original work UUID and reads Platform without enqueuing work. This covers a confirmed submission whose local acknowledgement was interrupted. An ambiguous submission that never appears on Platform remains a separate offline-retry case. [Host runner](../scripts/test-tx-metadata-queue.py) · [Queue assertions](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataQueueRecoveryTest.kt) · [Stopped-process checkpoint](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataQueueCheckpoint.kt)
+The submit instrumentation ends when the host kills the process. The verification instrumentation observes the original work UUID and reads Platform without enqueuing work. This covers a confirmed submission whose local acknowledgement was interrupted. The offline test below covers a failure during the SDK’s initial contract read. [Host runner](../scripts/test-tx-metadata-queue.py) · [Queue assertions](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataQueueRecoveryTest.kt) · [Stopped-process checkpoint](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataQueueCheckpoint.kt)
+
+## Offline submission and reconnect, 2026-12-15
+
+On the original branch, taking the wallet offline at entry to int05 `DocumentTransactions.create` left all four Room changes and the journal intact. WorkManager marked the request failed. After reconnect, the owner’s complete document ID set still matched its pre-submit baseline. The contract fetch failed before the SDK built or signed the document.
+
+On the fixed build, the host paused the real SDK create after the queue had journaled its first batch, disabled Wi-Fi and cellular data, verified Android had no active default network, and resumed the call. While still offline, the original request was enqueued for retry, all four rows retained their original IDs and values, and the past-save checkpoint was unchanged.
+
+| Reconnect evidence | Result |
+| --- | --- |
+| WorkManager request | `30c113db-c032-4dd7-8db4-c3c301dc1c3f` reached `SUCCEEDED` after connectivity returned. Room and the pending journal were empty. |
+| Offline ciphertext | SHA-256 `a305864970516d04b9bce0506a40d8f6a16f59c87b59584cdae0459f9e80dd38` was absent from the owner’s history. |
+| First confirmed document | `21WH2HSbERVbxtBmAJaV7yFGNH8hNe7hEVyLj1t1JAFL` |
+| Second confirmed document | `9yGGvjcBDojNnw4WzMdvCZWSBchfbjbZAqnDMKL12AdJ` |
+
+The owner gained exactly these two document IDs. Each synthetic transaction appeared once, and its decrypted protobuf matched the expected transaction ID, timestamp, memo and service. The verification phase reads the owner’s full history and never enqueues work. [Device assertions](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataQueueRecoveryTest.kt)
+
+Int05 reported `PlatformWallet.Generic(99)` and `MAYBE_SENT` for the failed contract read. Rust labels that read before constructing the document and gives errors from the later put a different outer message. For the exact AAR `5.2.0-int05-20261214.014846-1`, the wallet recognizes the native outer contract-fetch transport error for this contract and releases that batch for retry. Other SDK versions use the SDK’s typed retryable `NOT_SENT` result. An ambiguous put or lost receipt retains its journal until the ciphertext is found. A journal left by an older build contains no failure-stage evidence. [Rust contract read](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-platform-wallet/src/wallet/identity/network/document.rs#L229) · [Rust put failure](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-platform-wallet/src/wallet/identity/network/document.rs#L309) · [Wallet adapter](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataPublisher.kt)
+
+To repeat, use the same disposable funded testnet setup as the process-death test and an emulator or USB adb connection that stays connected with both radios disabled. The runner restores the radio settings before it verifies the completed request.
+
+```sh
+python3 scripts/test-tx-metadata-queue.py --serial "$SERIAL" --owner "$TESTNET_OWNER" --offline
+```
 
 ## Work list, in dependency order
 
@@ -231,7 +254,9 @@ The submit instrumentation ends when the host kills the process. The verificatio
 - [x] Route the existing metadata change queue and privacy/save settings through the new encoder and SDK document create. Preserve batching, progress, cancellation between documents, and retry behavior.
 - [x] Acknowledge eligible queue rows per confirmed document, retain later batches after a failure, and reconcile ambiguous submissions by ciphertext hash.
 - [x] Force-stop the full testnet publish queue after submission and before local acknowledgement. Verify restart recovery, all fields and exactly one document per batch. [Device results](#full-queue-recovery-after-process-death-2026-12-15)
-- [ ] Exercise offline retry through the full queue when delivery remains unresolved.
+- [x] Disconnect during create, prove the int05 contract fetch failed before broadcast, reconnect, and verify automatic recovery of all four queue rows with no duplicate documents. [Testnet results](#offline-submission-and-reconnect-2026-12-15)
+- [ ] Verify recovery when the broadcast itself has an unknown outcome and the document never appears. Int05 chooses new entropy for each create, so replaying an ambiguous put could create a duplicate.
+- [ ] On the next SDK upgrade, check whether Rust reports a retryable `NOT_SENT` for a transport failure during the initial document-create contract fetch. Remove the wallet’s version-specific match when the published AAR provides this signal.
 - [ ] After read/write parity is proven, remove the legacy metadata calls and related `org.dashj.platform` types from these paths. Then complete the wider #1540/#1541 dependency-removal checks; txMetadata alone is one blocker, not the whole cutover.
 
 ### 8. Verification and rollout gate

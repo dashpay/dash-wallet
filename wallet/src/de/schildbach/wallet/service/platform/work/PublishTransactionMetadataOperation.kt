@@ -145,6 +145,7 @@ class PublishTransactionMetadataOperation @Inject constructor(val application: A
     @SuppressLint("EnqueueWork")
     fun create(workId: String): WorkContinuation {
         val worker = OneTimeWorkRequestBuilder<PublishTransactionMetadataWorker>()
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setInputData(
                 workDataOf()
             )
