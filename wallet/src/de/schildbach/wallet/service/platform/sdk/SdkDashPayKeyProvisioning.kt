@@ -27,11 +27,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import org.dashfoundation.dashsdk.identity.IdentityKeyPreview
 import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashfoundation.dashsdk.identity.KeyPurpose
 import org.dashfoundation.dashsdk.identity.KeyType
 import org.dashfoundation.dashsdk.identity.RegistrationKeys
+import org.dashfoundation.dashsdk.identity.SecurityLevel
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -42,23 +42,48 @@ import javax.inject.Singleton
  * One persisted identity public-key row of the SDK's Room `public_keys`
  * table, reduced to what the DashPay key retrofit needs.
  *
- * [purposeRaw] / [keyTypeRaw] are the DECIMAL STRINGS the SDK's persistence
- * bridge writes (`PlatformWalletPersistenceHandler`:1190 stores
- * `(purpose and 0xFF).toString()`), i.e. the DPP discriminants of
- * [KeyPurpose] / [KeyType] — never the enum names.
+ * [purposeRaw] / [keyTypeRaw] / [securityLevelRaw] are the DECIMAL STRINGS
+ * the SDK's persistence bridge writes (`PlatformWalletPersistenceHandler`
+ * stores `(purpose and 0xFF).toString()`), i.e. the DPP discriminants of
+ * [KeyPurpose] / [KeyType] / [SecurityLevel] — never the enum names.
  */
 internal data class PersistedIdentityKey(
     val keyId: Int,
     val purposeRaw: String,
     val keyTypeRaw: String,
+    val securityLevelRaw: String,
     val disabled: Boolean,
     val publicKeyData: ByteArray
 ) {
+    /** The key's type, or null when [keyTypeRaw] names none this SDK knows. */
+    val keyType: KeyType? get() = keyTypeRaw.toIntOrNull()?.let { raw -> KeyType.entries.firstOrNull { it.ffiValue == raw } }
+
+    /**
+     * The key as a registration row, or null when a discriminant names no
+     * value this SDK knows. Only its key id and data are read by
+     * [dashPayPairRows]; the rest is carried so the row is the key's.
+     */
+    fun toIdentityPubkeyOrNull(): IdentityPubkey? {
+        val type = keyType ?: return null
+        val purpose = purposeRaw.toIntOrNull()?.let { raw -> KeyPurpose.entries.firstOrNull { it.ffiValue == raw } }
+            ?: return null
+        val level = securityLevelRaw.toIntOrNull()?.let { raw -> SecurityLevel.entries.firstOrNull { it.ffiValue == raw } }
+            ?: return null
+        return IdentityPubkey(
+            keyId = keyId,
+            keyType = type,
+            purpose = purpose,
+            securityLevel = level,
+            pubkeyBytes = publicKeyData.copyOf()
+        )
+    }
+
     override fun equals(other: Any?): Boolean =
         other is PersistedIdentityKey &&
             keyId == other.keyId &&
             purposeRaw == other.purposeRaw &&
             keyTypeRaw == other.keyTypeRaw &&
+            securityLevelRaw == other.securityLevelRaw &&
             disabled == other.disabled &&
             publicKeyData.contentEquals(other.publicKeyData)
 
@@ -66,6 +91,7 @@ internal data class PersistedIdentityKey(
         var result = keyId
         result = 31 * result + purposeRaw.hashCode()
         result = 31 * result + keyTypeRaw.hashCode()
+        result = 31 * result + securityLevelRaw.hashCode()
         result = 31 * result + disabled.hashCode()
         result = 31 * result + publicKeyData.contentHashCode()
         return result
@@ -92,17 +118,20 @@ enum class DashPayKeyState {
     PRESENT,
 
     /**
-     * No encryption key AND the identity carries EXACTLY the canonical base
-     * key set (keyIds 0..3), so the DashPay pair can be safely appended at
-     * keyIds 4/5 (see [SdkDashPayKeyProvisioning] for why the layout must be
-     * exact).
+     * No encryption key AND the identity carries exactly its own registration
+     * keys at key ids 0..n-1 (the four-key set every build before SDK
+     * 5.2.0-int05 registered, or the set Rust picked for a later one), so the
+     * DashPay pair can be safely appended at key ids n / n+1 (see
+     * [SdkDashPayKeyProvisioning] for why the layout must be exact).
      */
     MISSING,
 
     /**
      * Undecidable or unsupported: the SDK has not persisted this identity's
-     * keys yet, or the on-chain key layout is not the canonical 0..3 set.
-     * Never provisioned — the caller keeps its existing behaviour.
+     * keys yet, the key ids are not contiguous from 0, a key's type, purpose
+     * or security level is one this build does not know, or an enabled ECDSA
+     * DECRYPTION key exists without an ENCRYPTION one (half a pair already
+     * on chain). Never provisioned — the caller keeps its existing behaviour.
      */
     UNKNOWN
 }
@@ -120,25 +149,34 @@ enum class DashPayKeyState {
  *    (purpose ENCRYPTION, key type ECDSA_SECP256K1, `disabled_at` null), so
  *    PRESENT means the contact-request build will not raise "Identity has no
  *    enabled ECDSA_SECP256K1 encryption key".
- * 3. otherwise the key ids must be EXACTLY {0,1,2,3} to be
- *    [DashPayKeyState.MISSING]; anything else is [DashPayKeyState.UNKNOWN].
- *    See [SdkDashPayKeyProvisioning]'s "keyId IS the derivation index" rule.
+ * 3. an ENABLED ECDSA_SECP256K1 DECRYPTION key with no such ENCRYPTION key
+ *    → [DashPayKeyState.UNKNOWN]: half a DashPay pair is already on chain,
+ *    and adding another pair could put a second DECRYPTION key beside it.
+ * 4. otherwise the key ids must be EXACTLY {0..n-1} for the identity's n
+ *    keys, each key's discriminants known to this build, to be
+ *    [DashPayKeyState.MISSING] (the pair then goes at n / n+1, where
+ *    [RegistrationKeys.dashPayFirstKeyId] puts it on a fresh registration);
+ *    anything else is [DashPayKeyState.UNKNOWN]. The four-key layout of
+ *    every identity registered before SDK 5.2.0-int05 is n = 4. See
+ *    [SdkDashPayKeyProvisioning]'s "keyId IS the derivation index" rule.
  */
 internal fun classifyDashPayKeyState(snapshot: IdentityKeySnapshot?): DashPayKeyState {
     val keys = snapshot?.keys.orEmpty()
     if (keys.isEmpty()) return DashPayKeyState.UNKNOWN
     val encryptionPurpose = KeyPurpose.ENCRYPTION.ffiValue.toString()
+    val decryptionPurpose = KeyPurpose.DECRYPTION.ffiValue.toString()
     val ecdsaType = KeyType.ECDSA_SECP256K1.ffiValue.toString()
     val hasEncryptionKey = keys.any {
         it.purposeRaw == encryptionPurpose && it.keyTypeRaw == ecdsaType && !it.disabled
     }
     if (hasEncryptionKey) return DashPayKeyState.PRESENT
-    val expectedBaseIds = (0 until RegistrationKeys.BASE_KEY_COUNT).toSet()
-    return if (keys.map { it.keyId }.toSet() == expectedBaseIds) {
-        DashPayKeyState.MISSING
-    } else {
-        DashPayKeyState.UNKNOWN
+    val hasDecryptionKey = keys.any {
+        it.purposeRaw == decryptionPurpose && it.keyTypeRaw == ecdsaType && !it.disabled
     }
+    if (hasDecryptionKey) return DashPayKeyState.UNKNOWN
+    if (keys.map { it.keyId }.sorted() != (0 until keys.size).toList()) return DashPayKeyState.UNKNOWN
+    if (keys.any { it.toIdentityPubkeyOrNull() == null }) return DashPayKeyState.UNKNOWN
+    return DashPayKeyState.MISSING
 }
 
 // ── Source seam ───────────────────────────────────────────────────────
@@ -159,18 +197,18 @@ internal interface DashPayKeyProvisionSource {
     suspend fun identityKeySnapshot(identityId: ByteArray): IdentityKeySnapshot?
 
     /**
-     * Derive the canonical registration key SET for [identityIndex] — the
-     * IDENTICAL call the fresh-registration paths make
-     * ([TransparentUsernameSource.previewRegistrationKeySet] with
-     * `includeDashPayKeys = true`), so row `i` is the DIP-9 key at
-     * `m/9'/coin'/5'/0'/0'/identityIndex'/i'`. Pure compute — no RPCs,
-     * nothing persisted.
+     * Derive the key of [keyType] at `(identityIndex, keyIndex)` of this
+     * wallet's seed (`PlatformWalletManager.deriveIdentityKeyPair`): returns
+     * `privateKey to publicKeyData`, the key's data as an identity holds it.
+     * The caller zeroes the private key. Pure compute — no RPCs, nothing
+     * persisted. Throws for a key type the wallet does not derive.
      */
-    suspend fun previewRegistrationKeySet(
+    suspend fun deriveIdentityKeyPair(
         walletIdHex: String,
+        keyType: KeyType,
         identityIndex: Int,
-        count: Int
-    ): List<IdentityKeyPreview>
+        keyIndex: Int
+    ): Pair<ByteArray, ByteArray>
 
     /** Same contract as [TransparentUsernameSource.storeIdentityPrivateKey]. */
     suspend fun storeIdentityPrivateKey(walletIdHex: String, pubkeyHex: String, privateKey: ByteArray)
@@ -220,6 +258,7 @@ internal class DashSdkDashPayKeyProvisionSource(
                     keyId = it.keyId,
                     purposeRaw = it.purpose,
                     keyTypeRaw = it.keyType,
+                    securityLevelRaw = it.securityLevel,
                     disabled = it.disabledAt != null,
                     publicKeyData = it.publicKeyData
                 )
@@ -227,19 +266,13 @@ internal class DashSdkDashPayKeyProvisionSource(
         )
     }
 
-    override suspend fun previewRegistrationKeySet(
+    override suspend fun deriveIdentityKeyPair(
         walletIdHex: String,
+        keyType: KeyType,
         identityIndex: Int,
-        count: Int
-    ): List<IdentityKeyPreview> {
-        val manager = manager()
-        return manager.identityRegistration.previewRegistrationKeySet(
-            walletHandle = wallet(walletIdHex).handle,
-            mnemonicResolverHandle = manager.mnemonicResolverHandle,
-            identityIndex = identityIndex,
-            count = count
-        )
-    }
+        keyIndex: Int
+    ): Pair<ByteArray, ByteArray> =
+        manager().deriveIdentityKeyPair(walletId(walletIdHex), keyType, identityIndex, keyIndex)
 
     override suspend fun storeIdentityPrivateKey(
         walletIdHex: String,
@@ -268,9 +301,10 @@ internal class DashSdkDashPayKeyProvisionSource(
 // ── Service ───────────────────────────────────────────────────────────
 
 /**
- * RETROFIT the DashPay ENCRYPTION (keyId 4) + DECRYPTION (keyId 5) pair onto
- * an EXISTING Dash Platform identity, so its contact requests stop falling
- * back to dashj.
+ * RETROFIT the DashPay ENCRYPTION + DECRYPTION pair onto an EXISTING Dash
+ * Platform identity, at the key ids after its own keys (4 / 5 for the four-key
+ * layout every identity registered before SDK 5.2.0-int05 carries), so its
+ * contact requests stop falling back to dashj.
  *
  * ## The problem
  *
@@ -299,25 +333,25 @@ internal class DashSdkDashPayKeyProvisionSource(
  * DIP-9 key at INDEX N of the same identity slot. Consequences, all enforced
  * below:
  *
- * - the private keys are derived with `previewRegistrationKeySet(identityIndex,
- *   count = RegistrationKeys.keyCount(includeDashPayKeys = true))` — the
- *   IDENTICAL derive the fresh-registration paths use (rows 0..5 = key indices
- *   0..5 at the same identity slot), and rows 4 / 5 are taken verbatim;
- * - the rows are stamped by [RegistrationKeys.buildRegistrationRows] (via the
- *   shared [registrationRowsFor]), which maps list index → keyId, so keyId 4
- *   ENCRYPTION / keyId 5 DECRYPTION, both bound to the DashPay
- *   `contactRequest` document type — byte-for-byte what a fresh registration
- *   commits;
- * - provisioning runs ONLY when the identity's key ids are EXACTLY {0,1,2,3}
+ * - the pair's private keys are the ECDSA keys at key indices n / n+1 of the
+ *   same identity slot ([RegistrationKeys.DASHPAY_KEY_TYPE] at
+ *   `(identityIndex, keyId)`), n being the identity's own key count — where
+ *   [RegistrationKeys.dashPayFirstKeyId] puts the pair on a fresh registration;
+ * - the rows are stamped by [RegistrationKeys.buildRegistrationRows] (via
+ *   [dashPayPairRows]): ENCRYPTION at n, DECRYPTION at n+1, both bound to the
+ *   DashPay `contactRequest` document type — byte-for-byte what a fresh
+ *   registration commits;
+ * - provisioning runs ONLY when the identity's key ids are EXACTLY {0..n-1}
  *   ([classifyDashPayKeyState]). On any other layout the next free key ids
- *   would not be 4/5, keyId would stop equalling the derivation index, and the
- *   added keys would be permanently unusable (and un-re-derivable after a
+ *   would not be n / n+1, keyId would stop equalling the derivation index, and
+ *   the added keys would be permanently unusable (and un-re-derivable after a
  *   restart). Those identities are left alone — [DashPayKeyState.UNKNOWN];
- * - before submitting, the derived public keys for slots 0..3 are VERIFIED to
- *   reproduce the identity's persisted on-chain keys. That proves this seed +
- *   identity index really is the slot the identity was registered from; a
- *   mismatch aborts WITHOUT submitting anything (the same guard
- *   [healIdentityKeys] applies before storing a scalar).
+ * - before submitting, every existing key is re-derived BY ITS OWN KEY TYPE at
+ *   its key id and VERIFIED to reproduce the identity's persisted on-chain
+ *   key. That proves this seed + identity index really is the slot the
+ *   identity was registered from; a mismatch aborts WITHOUT submitting
+ *   anything (the same guard [healIdentityKeys] applies before storing a
+ *   scalar).
  *
  * ## Trigger, idempotency and cost
  *
@@ -329,7 +363,7 @@ internal class DashSdkDashPayKeyProvisionSource(
  * and the NEXT contact request routes through the SDK.
  *
  * Idempotency is guaranteed by the DETECTION itself, not by a flag: a
- * successful update makes the SDK persist the keyId 4/5 `public_keys` rows
+ * successful update makes the SDK persist the pair's `public_keys` rows
  * (`network/update.rs:230` → `ManagedIdentity::add_key`), after which
  * [classifyDashPayKeyState] reports [DashPayKeyState.PRESENT] forever — across
  * process restarts, with no app-side bookkeeping to drift. A per-process memo
@@ -485,8 +519,9 @@ class SdkDashPayKeyProvisioning internal constructor(
 
     /**
      * The provisioning pipeline for ONE identity — a single
-     * `IdentityUpdateTransition` adding keyId 4 (ENCRYPTION) + keyId 5
-     * (DECRYPTION). Re-runs detection first, so a stale caller decision can
+     * `IdentityUpdateTransition` adding the ENCRYPTION key at key id n and
+     * the DECRYPTION key at n+1, n being the identity's own key count.
+     * Re-runs detection first, so a stale caller decision can
      * never cause a duplicate submission. Returns the number of keys added on
      * success; the [SdkWriteResult] three-valued contract holds
      * ([SdkWriteResult.Ambiguous] is never retried by anyone).
@@ -511,58 +546,66 @@ class SdkDashPayKeyProvisioning internal constructor(
         }
         val existing = checkNotNull(snapshot)
 
-        // The DIP-9 slot every one of this identity's keys lives under. The
-        // new keys MUST come from the same slot at key indices 4/5 — see the
-        // class KDoc's "keyId IS the derivation index" rule.
-        val keys = try {
-            source.previewRegistrationKeySet(
-                walletIdHex = walletIdHex,
-                identityIndex = existing.identityIndex,
-                count = RegistrationKeys.keyCount(includeDashPayKeys = true)
-            )
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            return notBroadcast(idHex, "DashPay key derivation failed", t)
+        // The identity's own rows (MISSING guarantees ids 0..n-1, all parseable).
+        val ownRows = existing.keys.sortedBy { it.keyId }.map {
+            checkNotNull(it.toIdentityPubkeyOrNull()) { "unparseable key row after classification" }
         }
+        val firstKeyId = RegistrationKeys.dashPayFirstKeyId(ownRows)
 
-        // Everything past this point runs inside the scrub `finally` — the
-        // previews carry raw private scalars.
-        try {
-            val expectedCount = RegistrationKeys.keyCount(includeDashPayKeys = true)
-            if (keys.size != expectedCount) {
-                return notBroadcast(
-                    idHex,
-                    "expected $expectedCount derived DashPay keys, got ${keys.size}",
-                    null
+        // PROOF-OF-SLOT GUARD. Re-derive each EXISTING key by its own type at its
+        // key id and require it to reproduce the on-chain key. This proves the
+        // wallet seed + identityIndex really is the slot this identity was
+        // registered from, so the keys we are about to commit at n / n+1 will
+        // re-derive at (identityIndex, n) / (identityIndex, n+1) for every
+        // future contact request. A mismatch means we would put permanently
+        // unusable keys on chain — abort without submitting.
+        for (row in ownRows) {
+            val reproduced = try {
+                val (privateKey, publicKey) = source.deriveIdentityKeyPair(
+                    walletIdHex,
+                    row.keyType,
+                    existing.identityIndex,
+                    row.keyId
                 )
+                privateKey.fill(0)
+                publicKey.contentEquals(row.pubkeyBytes)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                return notBroadcast(idHex, "existing key #${row.keyId} could not be re-derived", t)
             }
-
-            // PROOF-OF-SLOT GUARD. Re-derive the identity's EXISTING keys
-            // (0..3) and require them to reproduce the on-chain public keys.
-            // This is what makes the retrofit safe: it proves the wallet seed
-            // + identityIndex really is the slot this identity was registered
-            // from, so the keys we are about to commit at keyIds 4/5 will
-            // re-derive at (identityIndex, 4) / (identityIndex, 5) for every
-            // future contact request. A mismatch means we would put
-            // permanently unusable keys on chain — abort without submitting.
-            val mismatch = existing.keys.firstOrNull { row ->
-                row.keyId < RegistrationKeys.BASE_KEY_COUNT &&
-                    !keys[row.keyId].publicKey.contentEquals(row.publicKeyData)
-            }
-            if (mismatch != null) {
+            if (!reproduced) {
                 return notBroadcast(
                     idHex,
-                    "slot ${existing.identityIndex} does not reproduce existing key #${mismatch.keyId}; " +
+                    "slot ${existing.identityIndex} does not reproduce existing key #${row.keyId}; " +
                         "refusing to add un-derivable DashPay keys",
                     null
                 )
             }
+        }
 
-            // Canonical rows: index → keyId, DashPay contract bounds on 4/5.
-            // Same single source of truth the fresh-registration paths use.
-            val rows = registrationRowsFor(keys)
-            val dashPayRows = rows.filter { it.keyId >= RegistrationKeys.BASE_KEY_COUNT }
-            check(dashPayRows.map { it.keyId } == listOf(4, 5)) {
+        // The pair: the ECDSA keys at key indices n / n+1 of the same slot.
+        val pair = ArrayList<Pair<ByteArray, ByteArray>>(RegistrationKeys.DASHPAY_KEY_COUNT)
+        // Everything past this point runs inside the scrub `finally` — the pair
+        // carries raw private keys.
+        try {
+            try {
+                for (keyId in firstKeyId until firstKeyId + RegistrationKeys.DASHPAY_KEY_COUNT) {
+                    pair += source.deriveIdentityKeyPair(
+                        walletIdHex,
+                        RegistrationKeys.DASHPAY_KEY_TYPE,
+                        existing.identityIndex,
+                        keyId
+                    )
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                return notBroadcast(idHex, "DashPay key derivation failed", t)
+            }
+
+            // Canonical rows: ENCRYPTION at n, DECRYPTION at n+1, DashPay
+            // contract bounds — the SDK's own builder, as a fresh registration.
+            val dashPayRows = dashPayPairRows(ownRows, pair.map { it.second })
+            check(dashPayRows.map { it.keyId } == listOf(firstKeyId, firstKeyId + 1)) {
                 "unexpected DashPay row key ids ${dashPayRows.map { it.keyId }}"
             }
 
@@ -570,8 +613,9 @@ class SdkDashPayKeyProvisioning internal constructor(
             // resolves identity signing keys by LOOKUP (retrievePrivateKey by
             // pubkey hex), never by derivation, so an unstored key throws
             // SigningKeyUnavailable the moment anything tries to sign with it.
-            // Only the two NEW rows are stored; 0..3 are already in the store
-            // (and are healed by `ensureIdentityKeysSignable`, not here).
+            // Only the two NEW rows are stored; the identity's own keys are
+            // already in the store (and are healed by
+            // `ensureIdentityKeysSignable`, not here).
             //
             // WIPE FENCE: the persist AND the transition run under one permit,
             // so a Reset Wallet either refuses them or waits for them before
@@ -581,9 +625,8 @@ class SdkDashPayKeyProvisioning internal constructor(
             }
             try {
                 try {
-                    dashPayRows.forEach { row ->
-                        val preview = keys[row.keyId]
-                        source.storeIdentityPrivateKey(walletIdHex, preview.publicKeyHex, preview.privateKey)
+                    pair.forEach { (privateKey, publicKey) ->
+                        source.storeIdentityPrivateKey(walletIdHex, hexOf(publicKey), privateKey)
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
@@ -592,8 +635,8 @@ class SdkDashPayKeyProvisioning internal constructor(
                 }
                 if (secretWriteFence.isRaised) return SdkWriteResult.NotBroadcast(REASON_WALLET_WIPE_IN_PROGRESS)
 
-                // THE state transition. Signed with keyId 0 (MASTER/AUTH) Rust-side
-                // — DPP accepts nothing else for an identity update.
+                // THE state transition. Signed with a MASTER key Rust-side —
+                // DPP accepts nothing else for an identity update.
                 return try {
                     source.addIdentityKeys(walletIdHex, identityId, dashPayRows)
                     log.info(
@@ -627,9 +670,9 @@ class SdkDashPayKeyProvisioning internal constructor(
                 secretWriteFence.release()
             }
         } finally {
-            // Every derived scalar — including the four we never stored —
-            // leaves no unscrubbed key material behind, on every exit path.
-            keys.forEach { it.privateKey.fill(0) }
+            // Every derived private key leaves no unscrubbed material behind,
+            // on every exit path.
+            pair.forEach { it.first.fill(0) }
         }
     }
 

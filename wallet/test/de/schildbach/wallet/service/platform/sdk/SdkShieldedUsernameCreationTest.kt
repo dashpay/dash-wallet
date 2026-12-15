@@ -32,7 +32,6 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.dash.wallet.common.money.Dash
 import org.dashfoundation.dashsdk.errors.DashSdkError
-import org.dashfoundation.dashsdk.identity.IdentityKeyPreview
 import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -88,13 +87,12 @@ class SdkShieldedUsernameCreationTest {
      */
     private val legacyContestedNoteCredits = 30_000_000_000L
 
-    private val registrationKeys = List(4) { index ->
-        IdentityKeyPreview(
-            identityIndex = 0,
-            derivationPath = "m/9'/1'/5'/0'/0'/0'/$index'",
-            publicKey = ByteArray(33) { index.toByte() },
-            privateKey = ByteArray(32) { (index + 1).toByte() }
-        )
+    /** The new identity's keys: four own keys plus the DashPay pair after them. */
+    private val ownKeys = fakeOwnKeys()
+    private val pairKeys = fakeDashPayKeys(ownKeys.size)
+    private val registrationKeys = ownKeys + pairKeys
+    private val registrationRows = ownKeys.map { it.row() }.let { own ->
+        own + dashPayPairRows(own, pairKeys.map { it.publicKey })
     }
 
     /** A valid bech32m-encoded testnet Platform address (0xb0 P2PKH type byte). */
@@ -117,11 +115,13 @@ class SdkShieldedUsernameCreationTest {
     private fun happySource() = mockk<ShieldedUsernameSource> {
         coEvery { boundWalletIdOrNull() } returns walletIdHex
         coEvery { managedIdentityCount(walletIdHex) } returns 0
-        coEvery { previewRegistrationKeySet(walletIdHex, 0) } returns registrationKeys
+        coEvery { newRegistrationKeys(walletIdHex, 0, any()) } coAnswers {
+            fakePreparedKeys(0, ownKeys, pairKeys, thirdArg())
+        }
         coEvery { storeIdentityPrivateKey(walletIdHex, any(), any()) } just Runs
         coEvery { fallbackPlatformAddressOrNull(walletIdHex) } returns fallbackAddress
         coEvery {
-            createIdentityFromPool(walletIdHex, 0, registrationKeys, denominationCredits, any())
+            createIdentityFromPool(walletIdHex, 0, registrationRows, denominationCredits, any())
         } returns identityId
         coEvery { registerDpnsName(walletIdHex, identityId, any()) } returns "alice2.dash"
     }
@@ -139,13 +139,15 @@ class SdkShieldedUsernameCreationTest {
     private fun claimSource() = mockk<ShieldedUsernameSource> {
         coEvery { boundWalletIdOrNull() } returns walletIdHex
         coEvery { managedIdentityCount(walletIdHex) } returns 0
-        coEvery { previewRegistrationKeySet(walletIdHex, 0) } returns registrationKeys
+        coEvery { newRegistrationKeys(walletIdHex, 0, any()) } coAnswers {
+            fakePreparedKeys(0, ownKeys, pairKeys, thirdArg())
+        }
         coEvery { storeIdentityPrivateKey(walletIdHex, any(), any()) } just Runs
         coEvery { fallbackPlatformAddressOrNull(walletIdHex) } returns fallbackAddress
         coEvery { ownDefaultOrchardAddressRaw43(walletIdHex) } returns changeAddressRaw43
         coEvery {
             createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys, any(), any(), any()
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows, any(), any(), any()
             )
         } returns identityId
     }
@@ -413,7 +415,7 @@ class SdkShieldedUsernameCreationTest {
             val source = happySource()
             coEvery {
                 source.createIdentityFromPool(
-                    walletIdHex, 0, registrationKeys, contestedDenominationCredits, any()
+                    walletIdHex, 0, registrationRows, contestedDenominationCredits, any()
                 )
             } returns identityId
 
@@ -422,11 +424,11 @@ class SdkShieldedUsernameCreationTest {
             assertTrue(result is SdkWriteResult.Broadcast)
             coVerify {
                 source.createIdentityFromPool(
-                    walletIdHex, 0, registrationKeys, contestedDenominationCredits, any()
+                    walletIdHex, 0, registrationRows, contestedDenominationCredits, any()
                 )
             }
             coVerify(exactly = 0) {
-                source.createIdentityFromPool(walletIdHex, 0, registrationKeys, denominationCredits, any())
+                source.createIdentityFromPool(walletIdHex, 0, registrationRows, denominationCredits, any())
             }
         } finally {
             balanceFlow.value = denomination
@@ -441,7 +443,7 @@ class SdkShieldedUsernameCreationTest {
         try {
             val source = happySource()
             coEvery {
-                source.createIdentityFromPool(walletIdHex, 0, registrationKeys, contestedDenominationCredits, any())
+                source.createIdentityFromPool(walletIdHex, 0, registrationRows, contestedDenominationCredits, any())
             } returns identityId
             val obligations = mutableListOf<String>()
 
@@ -473,7 +475,7 @@ class SdkShieldedUsernameCreationTest {
             val source = happySource()
             coEvery {
                 source.createIdentityFromPool(
-                    walletIdHex, 0, registrationKeys, contestedDenominationCredits, any()
+                    walletIdHex, 0, registrationRows, contestedDenominationCredits, any()
                 )
             } returns identityId
 
@@ -499,7 +501,7 @@ class SdkShieldedUsernameCreationTest {
             val source = happySource()
             coEvery {
                 source.createIdentityFromPool(
-                    walletIdHex, 0, registrationKeys, contestedDenominationCredits, any()
+                    walletIdHex, 0, registrationRows, contestedDenominationCredits, any()
                 )
             } returns identityId
             coEvery {
@@ -542,6 +544,19 @@ class SdkShieldedUsernameCreationTest {
     }
 
     @Test
+    fun denominationBelowRustsMinimumForTheNewKeys_notBroadcast_createNeverAttempted() = runTest {
+        val source = happySource()
+        coEvery { source.newRegistrationKeys(walletIdHex, 0, any()) } coAnswers {
+            fakePreparedKeys(0, ownKeys, pairKeys, thirdArg(), fundingMinimumCredits = denominationCredits + 1)
+        }
+
+        val result = service(source = source).createUsernameFromShielded("alice2")
+
+        assertEquals(REASON_IDENTITY_FUNDING_BELOW_MINIMUM, (result as SdkWriteResult.NotBroadcast).reason)
+        coVerify(exactly = 0) { source.createIdentityFromPool(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
     fun missingOrMalformedFallbackAddress_notBroadcast_createNeverAttempted() = runTest {
         val missing = happySource()
         coEvery { missing.fallbackPlatformAddressOrNull(walletIdHex) } returns null
@@ -580,18 +595,20 @@ class SdkShieldedUsernameCreationTest {
         // spend, and the pipeline runs in order: derive → persist → create
         // → DPNS name.
         coVerifyOrder {
-            source.previewRegistrationKeySet(walletIdHex, 0)
+            source.newRegistrationKeys(walletIdHex, 0, any())
             source.storeIdentityPrivateKey(walletIdHex, registrationKeys[0].publicKeyHex, any())
             source.storeIdentityPrivateKey(walletIdHex, registrationKeys[1].publicKeyHex, any())
             source.storeIdentityPrivateKey(walletIdHex, registrationKeys[2].publicKeyHex, any())
             source.storeIdentityPrivateKey(walletIdHex, registrationKeys[3].publicKeyHex, any())
-            source.createIdentityFromPool(walletIdHex, 0, registrationKeys, denominationCredits, any())
+            source.storeIdentityPrivateKey(walletIdHex, registrationKeys[4].publicKeyHex, any())
+            source.storeIdentityPrivateKey(walletIdHex, registrationKeys[5].publicKeyHex, any())
+            source.createIdentityFromPool(walletIdHex, 0, registrationRows, denominationCredits, any())
             source.registerDpnsName(walletIdHex, identityId, "alice2")
         }
         // The decoded 21-byte fallback address was passed through.
         coVerify {
             source.createIdentityFromPool(
-                walletIdHex, 0, registrationKeys, denominationCredits,
+                walletIdHex, 0, registrationRows, denominationCredits,
                 match { it.size == 21 && it[0].toInt() == 0x00 } // storage tag, NOT the 0xb0 display byte
             )
         }
@@ -813,7 +830,7 @@ class SdkShieldedUsernameCreationTest {
                 match { it.size == 32 && it[0].toInt() == 0x00 && (it[1].toInt() and 0xFF) == 0x11 },
                 changeAddressRaw43,
                 0,
-                registrationKeys,
+                registrationRows,
                 denominationCredits,
                 match { it.size == 21 && it[0].toInt() == 0x00 },
                 fundingHeight
@@ -837,7 +854,7 @@ class SdkShieldedUsernameCreationTest {
         assertTrue(result is SdkWriteResult.Broadcast)
         coVerify(exactly = 1) {
             source.createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys,
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows,
                 contestedDenominationCredits, any(), any()
             )
         }
@@ -857,7 +874,7 @@ class SdkShieldedUsernameCreationTest {
         assertTrue(result is SdkWriteResult.Broadcast)
         coVerify(exactly = 1) {
             source.createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys,
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows,
                 contestedDenominationCredits, any(), any()
             )
         }
@@ -880,7 +897,7 @@ class SdkShieldedUsernameCreationTest {
         // next allowed denomination, 0.1.
         coEvery {
             source.createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys,
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows,
                 contestedDenominationCredits, any(), any()
             )
         } throws noteBelowDenominationError()
@@ -891,11 +908,11 @@ class SdkShieldedUsernameCreationTest {
         assertEquals(identityIdBase58, (result as SdkWriteResult.Broadcast).value)
         coVerifyOrder {
             source.createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys,
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows,
                 contestedDenominationCredits, any(), any()
             )
             source.createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys,
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows,
                 10_000_000_000L, any(), any()
             )
         }
@@ -910,7 +927,7 @@ class SdkShieldedUsernameCreationTest {
         // `amt` cost one refused attempt — it moved no funds.
         coEvery {
             source.createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys,
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows,
                 contestedDenominationCredits, any(), any()
             )
         } throws noteBelowDenominationError()
@@ -923,7 +940,7 @@ class SdkShieldedUsernameCreationTest {
         assertTrue(result is SdkWriteResult.Broadcast)
         coVerify(exactly = 1) {
             source.createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys,
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows,
                 10_000_000_000L, any(), any()
             )
         }
@@ -947,7 +964,7 @@ class SdkShieldedUsernameCreationTest {
         assertTrue(result is SdkWriteResult.Broadcast)
         coVerify(exactly = 1) {
             source.createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys,
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows,
                 contestedDenominationCredits, any(), any()
             )
         }
@@ -1049,7 +1066,7 @@ class SdkShieldedUsernameCreationTest {
         // fiction — nothing may be recorded.
         coEvery {
             source.createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys,
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows,
                 contestedDenominationCredits, any(), any()
             )
         } throws noteBelowDenominationError()
@@ -1077,7 +1094,7 @@ class SdkShieldedUsernameCreationTest {
         assertTrue(result is SdkWriteResult.Broadcast)
         coVerify(exactly = 1) {
             source.createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys,
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows,
                 contestedDenominationCredits, any(), any()
             )
         }
@@ -1447,7 +1464,7 @@ class SdkShieldedUsernameCreationTest {
         val source = claimSource()
         coEvery {
             source.createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys,
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows,
                 contestedDenominationCredits, any(), any()
             )
         } returns identityId
@@ -1458,7 +1475,7 @@ class SdkShieldedUsernameCreationTest {
         assertTrue(result is SdkWriteResult.Broadcast)
         coVerify {
             source.createIdentityFromOneTimeKey(
-                walletIdHex, any(), changeAddressRaw43, 0, registrationKeys,
+                walletIdHex, any(), changeAddressRaw43, 0, registrationRows,
                 contestedDenominationCredits, any(), any()
             )
         }

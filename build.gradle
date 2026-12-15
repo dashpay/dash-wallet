@@ -8,19 +8,23 @@ buildscript {
         // truth for both the dependency coordinate (wallet/build.gradle) and the
         // DASH_SDK_VERSION BuildConfig field shown on the About screen once the
         // cutover hands L1 ownership to the SDK.
-        // 5.2.0-int04 = v5.2-dev at 075a0647cd plus the int42/int43 carry, platform#6534
+        // 5.2.0-int05 is a superset of int04. From int04 it keeps platform#6534
         // (ManagedCoreWallet.pooledSpendableBalance / pooledMaxSendable, the engine's own
-        // Max figure net of the fee, as in int03) and platform#6571: credit
-        // withdrawals (Platform address, Shielded and Identity -> Core) pay 144
-        // duffs/byte by default, readable as WithdrawalFees.defaultCoreFeePerByte,
-        // and preflightWithdrawal(Reason) now require the rate. It keeps int02's
+        // Max figure net of the fee) and platform#6571: credit withdrawals (Platform
+        // address, Shielded and Identity -> Core) pay 144 duffs/byte by default,
+        // readable as WithdrawalFees.defaultCoreFeePerByte, and
+        // preflightWithdrawal(Reason) require the rate. It keeps int02's
         // platform#6499 (every Core transaction pays 100 duffs/byte) and the v5.2-dev
         // bindings External Send uses (platform#5860 topUpIdentityFromAddresses,
         // #5873 shieldedShieldToRecipient, #5896 shieldedShieldFromIdentityToRecipient).
-        // Its dash-sdk.db is Room schema 21, as int02's and int03's are.
-        // Recipe: HashEngineering/dash-wallet-qa
-        // recipes/platform/5.2.0-int04.yaml.
-        dashSdkVersion = '5.2.0-int04-20261207.013613-1'
+        // int05 adds five bindings: Groups.contractGroupInfo (platform#5421),
+        // Identities.fetchPublicKeysWithBlockTime (#5715), SystemQueries.currentEpoch
+        // (#4453), DocumentTransactions.deleteByValues (#5419) and
+        // PlatformWalletManager.withAdditionalSigningKeys.
+        // Its dash-sdk.db moves to Room schema 22 (MIGRATION_21_22 adds per-key repair
+        // columns to public_keys). The upgrade is one-way: an int04 build cannot open
+        // a database that int05 has upgraded.
+        dashSdkVersion = '5.2.0-int05-20261214.014846-1'
         // Legacy dashj-platform SDK (org.dashj.platform). The 5.1.0 release on
         // Maven Central, for Platform 5.1; it replaces the 5.1.0-dev.3 snapshot.
         // It keeps the 5.0.1 client calls DashConnect needs (getProtocolVersion,
