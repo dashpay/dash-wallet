@@ -123,7 +123,7 @@ class ExternalSendFragment : Fragment() {
                             onAddressContinue = ::continueFromAddress,
                             onKeyInput = viewModel::onKeyInput,
                             onCurrencySelected = viewModel::onCurrencySelected,
-                            onMaxClick = { withAuthentication(viewModel::onMaxClick) },
+                            onMaxClick = { withAuthentication(keepSource = true, then = viewModel::onMaxClick) },
                             onRevealBalance = { withAuthentication {} },
                             onShowSourceSheet = viewModel::onShowSourceSheet,
                             onDismissSourceSheet = viewModel::onDismissSourceSheet,
@@ -302,7 +302,7 @@ class ExternalSendFragment : Fragment() {
             if (authManager.authenticate(activity, pinOnly) == null) return@launch
             // Authenticated: in the quick send the balances and this send's outcome may show.
             viewModel.onBalanceRevealed()
-            if (fundsUnchecked && !viewModel.coversConfirmedAmount()) return@launch
+            if (fundsUnchecked && !viewModel.coversConfirmedAmount(request)) return@launch
             // Counted when the send is accepted, as the older Send screen's handleGo does.
             if (viewModel.submit(request)) logQuickSend(AnalyticsConstants.LockScreen.SCAN_TO_SEND_SEND)
         }
@@ -357,9 +357,11 @@ class ExternalSendFragment : Fragment() {
      * biometric is asked first. So, as the older Send screen did there, revealing the balance
      * and Max ask for it; and closing or opening an outcome, which may be an earlier send's
      * "may have gone through" warning after a restart, cannot clear it from a locked phone. A
-     * failed or cancelled authentication does nothing.
+     * failed or cancelled authentication does nothing. [keepSource]: the authentication is for
+     * an action on the source shown, which revealing the balances must not replace
+     * ([ExternalSendViewModel.onBalanceRevealed]).
      */
-    private fun withAuthentication(then: () -> Unit) {
+    private fun withAuthentication(keepSource: Boolean = false, then: () -> Unit) {
         if (!viewModel.uiState.value.balanceHidden) {
             then()
             return
@@ -367,7 +369,7 @@ class ExternalSendFragment : Fragment() {
         viewLifecycleOwner.lifecycleScope.launch {
             val activity = activity ?: return@launch
             if (authManager.authenticate(activity, false) == null) return@launch
-            viewModel.onBalanceRevealed()
+            viewModel.onBalanceRevealed(keepSource)
             then()
         }
     }

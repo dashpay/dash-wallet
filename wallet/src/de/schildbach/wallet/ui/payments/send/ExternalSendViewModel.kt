@@ -406,6 +406,14 @@ data class ExternalSendUIState(
         externalSendSupport(source, it, hasIdentity == true, destinationIsOwnIdentity)
     }
 
+    /**
+     * The amount page offers Max: when the service knows the max sendable, and while the quick
+     * send hides the balances ([balanceHidden]) always, since whether there is one would tell
+     * the funds before the PIN. Max then applies, or does nothing, after it ([onMaxClick]).
+     */
+    val offersMax: Boolean
+        get() = balanceHidden || maxSendable != null
+
     /** Max is set: the exact [maxAmount], whatever the currency shown. */
     val isMax: Boolean
         get() = maxAmount != null
@@ -1067,11 +1075,14 @@ class ExternalSendViewModel internal constructor(
 
     /**
      * The user authenticated in the quick send: the balances show
-     * ([ExternalSendUIState.balanceHidden]), and the default source follows them again.
+     * ([ExternalSendUIState.balanceHidden]), and the default source follows them again, unless
+     * [keepSource]: the authentication was for Max, which is all of the source it was tapped
+     * on ([onMaxClick]), so that source stays.
      */
-    fun onBalanceRevealed() {
+    fun onBalanceRevealed(keepSource: Boolean = false) {
         if (!_uiState.value.balanceHidden) return
-        _uiState.update { it.copy(balanceRevealed = true) }
+        _uiState.update { it.copy(balanceRevealed = true, sourceChosenByUser = it.sourceChosenByUser || keepSource) }
+        if (keepSource) savedState[KEY_SOURCE_CHOSEN] = true
         autoPickSource()
     }
 
@@ -1080,11 +1091,17 @@ class ExternalSendViewModel internal constructor(
      * ([ExternalSendUIState.balanceHidden]): whether the source covers it, now that the funds
      * may be read. If not, the confirm sheet closes back to the amount page, which now says
      * "Insufficient funds" (or shows the default source that covers it); nothing is sent, and
-     * a new Confirm asks for the PIN again.
+     * a new Confirm asks for the PIN again. The [request] confirmed is checked, not the amount
+     * page's: a fiat amount converts at the live rate, which may have moved during the PIN.
      */
-    fun coversConfirmedAmount(): Boolean {
+    fun coversConfirmedAmount(request: ExternalSendRequest): Boolean {
         val state = _uiState.value
-        if (state.limit != null && !state.exceedsBalance) return true
+        val limit = state.limit
+        val covered = state.source == request.source &&
+            limit != null &&
+            !request.amount.isGreaterThan(limit) &&
+            state.balance?.let { request.amount.isGreaterThan(it) } != true
+        if (covered) return true
         onDismissConfirm()
         autoPickSource()
         return false
