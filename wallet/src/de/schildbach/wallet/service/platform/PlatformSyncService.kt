@@ -2458,6 +2458,13 @@ class PlatformSynchronizationService @Inject constructor(
         shouldStop: () -> Boolean = { false },
         progressListener: suspend (Int) -> Unit
     ): TxMetadataSaveInfo {
+        // Persisted WorkManager requests can resume before the asynchronous wallet startup finishes.
+        // Load the local identity and bind the SDK before reading history or reconciling an in-flight create.
+        if (identityRepository.blockchainIdentity == null) identityRepository.init()
+        if (identityRepository.blockchainIdentity != null && !sdkWalletBinder.bindEstablished.value) {
+            sdkWalletBinder.bindIfEnabled(nonInteractiveWalletUnlock::unlockOrNull)
+        }
+        checkTxMetadataPublishActive(shouldStop)
         // determine any changes that haven't been saved before [DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE]
         val alreadySaved = dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE) ?: 0L
         // add to those changes to the change cache

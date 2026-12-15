@@ -156,7 +156,29 @@ adb -s "$SERIAL" shell am instrument -w \
   hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-The queue records the ciphertext hash and source row IDs and timestamps before each create. After confirmation it acknowledges that batch. After a lost response or restart it checks the owner’s documents for the recorded hash. A definite `NOT_SENT` response permits a retry. If delivery is uncertain and the document never appears, publishing for that owner stays on hold. The live test exercises the writer and both readers directly. Queue recovery has separate unit coverage. [Queue journal](../wallet/src/de/schildbach/wallet/service/platform/TxMetadataPublishJournal.kt)
+The queue records the ciphertext hash and source row IDs and timestamps before each create. After confirmation it acknowledges that batch. After a lost response or restart it checks the owner’s documents for the recorded hash. A definite `NOT_SENT` response permits a retry. If delivery is uncertain and the document never appears, publishing for that owner stays on hold. The initial live test exercised the writer and both readers directly. The full WorkManager recovery test below also exercised the queue on testnet. [Queue journal](../wallet/src/de/schildbach/wallet/service/platform/TxMetadataPublishJournal.kt)
+
+## Full queue recovery after process death, 2026-12-15
+
+The first test exposed a cold-start race. WorkManager resumed its persisted request before the in-memory identity was ready, returned “only saved 0 of 4,” and marked the request failed. All four Room rows and the first submission’s journal survived. After the fix, rescheduling that retained queue once produced exactly one copy of each fixture document. The Past upload now loads the stored identity and waits for SDK wallet binding when needed before scanning transactions or reconciling the queue. [Worker entry point](../wallet/src/de/schildbach/wallet/service/platform/PlatformSyncService.kt)
+
+A fresh run on the fixed build used four synthetic Room changes for two transaction IDs. Each transaction had a memo, service and timestamp. The two 2,200-character memos forced separate encrypted documents. The settings publish operation enqueued WorkManager request `0f92484a-9159-4afa-9182-743eb1e0f4c4`.
+
+| Point in the run | Observed on the testnet emulator |
+| --- | --- |
+| First create returned | The debugger stopped at entry to Room’s `removeSnapshot`, in the publisher’s confirmation callback. The host force-stopped the wallet at that instruction. |
+| With the wallet process stopped | All four rows were still in SQLite. DataStore recorded only rows 5 and 6 with their original timestamps, and ciphertext SHA-256 `6039719c139d265df5bb20bfd7e61b3368456f1ec09bb406d6e92a20cec2a931`. |
+| After restart | The same work UUID reached `SUCCEEDED`. The queue and journal were empty. The owner’s document list gained exactly two IDs. A further read-only verification in a fresh process found the same result. |
+| First batch | `HGmR9RhKY53SnbiPbLV7nvhrzoiHF7gKdV9XZXWtRhEd` matched the pre-kill ciphertext hash. Its transaction ID occurred once, and the decrypted protobuf matched the first fixture. |
+| Second batch | `7xNxwcZb8pqG6hsWBJkHq9Da4WD5fQfE2bXHXeCGYLoL` contained the second fixture exactly once. |
+
+To repeat, install matching testnet debug and instrumentation APKs on a disposable funded wallet with automatic metadata publishing disabled and an empty change queue. The runner uses `adb` and a JDK’s `jdb` from PATH (or the `ADB` and `JDB` environment variables). Each successful run spends testnet credits on two documents. It uses a synthetic transaction history cutoff to exclude existing wallet transactions, and the stopped-process checkpoint reads only the test queue and its journal.
+
+```sh
+python3 scripts/test-tx-metadata-queue.py --serial "$SERIAL" --owner "$TESTNET_OWNER"
+```
+
+The submit instrumentation ends when the host kills the process. The verification instrumentation observes the original work UUID and reads Platform without enqueuing work. This covers a confirmed submission whose local acknowledgement was interrupted. An ambiguous submission that never appears on Platform remains a separate offline-retry case. [Host runner](../scripts/test-tx-metadata-queue.py) · [Queue assertions](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataQueueRecoveryTest.kt) · [Stopped-process checkpoint](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataQueueCheckpoint.kt)
 
 ## Work list, in dependency order
 
@@ -208,7 +230,8 @@ The queue records the ciphertext hash and source row IDs and timestamps before e
 
 - [x] Route the existing metadata change queue and privacy/save settings through the new encoder and SDK document create. Preserve batching, progress, cancellation between documents, and retry behavior.
 - [x] Acknowledge eligible queue rows per confirmed document, retain later batches after a failure, and reconcile ambiguous submissions by ciphertext hash.
-- [ ] Exercise process death and an offline retry through the full queue on a device, including recovery when delivery remains unresolved.
+- [x] Force-stop the full testnet publish queue after submission and before local acknowledgement. Verify restart recovery, all fields and exactly one document per batch. [Device results](#full-queue-recovery-after-process-death-2026-12-15)
+- [ ] Exercise offline retry through the full queue when delivery remains unresolved.
 - [ ] After read/write parity is proven, remove the legacy metadata calls and related `org.dashj.platform` types from these paths. Then complete the wider #1540/#1541 dependency-removal checks; txMetadata alone is one blocker, not the whole cutover.
 
 ### 8. Verification and rollout gate
