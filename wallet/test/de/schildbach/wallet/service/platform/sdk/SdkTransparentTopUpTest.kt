@@ -336,7 +336,7 @@ class SdkTransparentTopUpTest {
 
     // ── the L1 funding gate (a Rescan Blockchain, the first scan) ─────────
 
-    private val closedGate = WalletFundingGate(false, "SDK L1 rescan is owed; its rewind is not durable yet")
+    private val closedGate = WalletFundingGate(false, "SDK L1 filter scan has not caught up to the chain tip yet")
 
     @Test
     fun freshTopUp_refusedWhileTheL1FundingGateIsClosed() {

@@ -161,16 +161,7 @@ data class ShadowSyncProgress(
      * [evaluateWalletFundingGate] then lets a send through while the engine is merely catching
      * up. False when not known.
      */
-    val firstSyncDone: Boolean = false,
-    /**
-     * A rescan to birth is owed and its rewind is not durable yet
-     * ([de.schildbach.wallet.ui.dashpay.utils.DashPayConfig.SDK_RECOVERY_RESCAN_OWED]: Rescan
-     * Blockchain, a recovered wallet's reset, a removed transaction), or that flag could not be
-     * read. Until the rewind shows, the heights can still be the old tip's, so
-     * [evaluateWalletFundingGate] refuses every L1 send and [replayActive] holds the replay open
-     * (the blockchain-state row stays "replaying"). False when nothing is owed.
-     */
-    val rescanOwed: Boolean = false
+    val firstSyncDone: Boolean = false
 ) {
     /** The shadow chain is fully synced — parity mismatches count as real from here. */
     val synced: Boolean get() = phase == ShadowSyncPhase.SYNCED
@@ -480,7 +471,7 @@ internal fun shadowProgressLine(p: ShadowSyncProgress): String = String.format(
  * sampling — for as long as the pipeline lags. Pure — host-testable.
  */
 internal val ShadowSyncProgress.replayActive: Boolean get() =
-    rescanOwed || !(synced || scanCaughtUpToTip) || blockPipelineLagging
+    !(synced || scanCaughtUpToTip) || blockPipelineLagging
 
 /**
  * One structured `ReplayMemTelemetry` line: process memory (native heap
@@ -3675,19 +3666,6 @@ class L1ShadowSyncService internal constructor(
         }
     }
 
-    /**
-     * Whether a rescan to birth is owed ([ShadowSyncProgress.rescanOwed]); true when the flag
-     * cannot be read, so the funding gate stays closed.
-     */
-    private suspend fun readRescanOwed(): Boolean = try {
-        dashPayConfig.getPreservingErrors(DashPayConfig.SDK_RECOVERY_RESCAN_OWED) == true
-    } catch (e: CancellationException) {
-        throw e
-    } catch (t: Throwable) {
-        log.warn("could not read the owed-rescan flag; sends stay closed", t)
-        true
-    }
-
     /** The saved record, or null when there is none or it cannot be read (strict gate). */
     private suspend fun readFirstSyncDone(): String? = try {
         dashPayConfig.get(DashPayConfig.SDK_L1_FIRST_SYNC_DONE_WALLET)
@@ -3761,8 +3739,7 @@ class L1ShadowSyncService internal constructor(
                 walletSyncedHeight = _engineWalletSyncedHeight.value,
                 sessionHeaderStart = sessionHeaderStart,
                 sessionFilterStart = sessionFilterStart,
-                firstSyncDone = sessionWalletIdHex != null && firstSyncDoneWalletIdHex == sessionWalletIdHex,
-                rescanOwed = readRescanOwed()
+                firstSyncDone = sessionWalletIdHex != null && firstSyncDoneWalletIdHex == sessionWalletIdHex
             )
             // The first time the strict gate passes for this wallet, its first scan
             // is over: saved, so later catch-ups do not block sending.

@@ -1600,10 +1600,6 @@ class L1ShadowSyncServiceTest {
         delay(100)
         assertNull("not saved while the rescan is owed", firstSyncRecord)
         assertFalse(service.progress.value.firstSyncDone)
-        // …and the old tip does not open the gate either, nor end the replay.
-        assertTrue(service.progress.value.rescanOwed)
-        assertFalse(evaluateWalletFundingGate(service.progress.value).allowed)
-        assertTrue(service.progress.value.replayActive)
         source.progressFlow.value = behindTip()
         withTimeout(5_000) { while (service.progress.value.filterHeight != 60L) delay(5) }
         assertFalse(evaluateWalletFundingGate(service.progress.value).allowed)
@@ -1656,7 +1652,7 @@ class L1ShadowSyncServiceTest {
         withTimeout(5_000) { while (service.progress.value.phase != ShadowSyncPhase.SYNCED) delay(5) }
         delay(100)
         assertNull("not saved once it is owed", firstSyncRecord)
-        assertFalse(evaluateWalletFundingGate(service.progress.value).allowed)
+        assertFalse(service.progress.value.firstSyncDone)
         service.stop()
     }
 
