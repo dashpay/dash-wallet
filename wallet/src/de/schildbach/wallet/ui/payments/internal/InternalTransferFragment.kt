@@ -41,8 +41,10 @@ import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
+import de.schildbach.wallet.ui.payments.send.externalSendRequiresPin
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.launch
+import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.services.AuthenticationManager
 import org.dash.wallet.common.ui.LockScreenAware
 import org.dash.wallet.common.ui.components.DashWalletTheme
@@ -54,8 +56,8 @@ import javax.inject.Inject
  * [de.schildbach.wallet.ui.payments.PaymentsInternalFragment].
  *
  * Confirm captures the exact request, then asks for PIN/biometric (the External Send's auth
- * path), then hands it to the app-scoped [InternalTransferExecutor]: leaving the screen does not
- * cancel the transfer. Back closes an open sheet, or acknowledges a shown outcome (as the
+ * path: only the PIN at or above the Settings biometric limit), then hands it to the app-scoped
+ * [InternalTransferExecutor]: leaving the screen does not cancel the transfer. Back closes an open sheet, or acknowledges a shown outcome (as the
  * External Send does); otherwise it belongs to the host (as in the External Send, Back while a
  * transfer runs leaves it running). Closing a finished transfer's outcome returns Home, as the
  * External Send does; Not sent stays here.
@@ -75,6 +77,9 @@ class InternalTransferFragment : Fragment(), LockScreenAware {
 
     @Inject
     lateinit var authManager: AuthenticationManager
+
+    @Inject
+    lateinit var config: Configuration
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View =
         ComposeView(requireContext()).apply {
@@ -175,13 +180,15 @@ class InternalTransferFragment : Fragment(), LockScreenAware {
 
     /**
      * Capture what the confirm sheet shows BEFORE authenticating, then transfer exactly that.
-     * A failed or cancelled authentication transfers nothing.
+     * A failed or cancelled authentication transfers nothing. At or above the Settings biometric
+     * limit only the PIN authenticates ([externalSendRequiresPin]), as for the External Send.
      */
     private fun authenticateAndTransfer() {
         val request = viewModel.confirmedRequest() ?: return
+        val pinOnly = externalSendRequiresPin(request.amount, config.biometricLimit)
         viewLifecycleOwner.lifecycleScope.launch {
             val activity = activity ?: return@launch
-            if (authManager.authenticate(activity) == null) return@launch
+            if (authManager.authenticate(activity, pinOnly) == null) return@launch
             viewModel.submit(request)
         }
     }

@@ -120,7 +120,11 @@ public abstract class InputParser {
                     error(x, R.string.input_parser_invalid_paymentrequest, x.getMessage());
                 }
             } else if (input.regionMatches(true, 0, DASH_SCHEME + ":", 0, DASH_SCHEME.length() + 1)) {
-                // URI schemes are case-insensitive (RFC 3986), as PaymentURI reads them.
+                // A payment URI (AnyPay's pay: was rewritten to it above). URI schemes are
+                // case-insensitive (RFC 3986), as PaymentURI reads them. A parse error is reported
+                // as such: falling back to the loose address search would turn an invoice whose
+                // amount or other field was refused into a plain address payment and drop its r=.
+                // The loose search is for unstructured text only.
                 try {
                     final PaymentURI bitcoinUri = new PaymentURI(null, input);
                     final String address = AddressUtil.getCorrectAddress(bitcoinUri, Constants.ADDRESS_NETWORK);
@@ -130,10 +134,8 @@ public abstract class InputParser {
 
                     handlePaymentIntent(PaymentIntent.fromPaymentUri(bitcoinUri));
                 } catch (final PaymentURI.ParseException x) {
-                    if (!tryFindAnyMatch(input)) {
-                        log.info("got invalid bitcoin uri: '" + input + "'", x);
-                        error(x, R.string.input_parser_invalid_bitcoin_uri, input);
-                    }
+                    log.info("got invalid dash uri ({})", x.getClass().getSimpleName());
+                    error(x, R.string.input_parser_invalid_bitcoin_uri, input);
                 }
             } else if (PATTERN_BITCOIN_ADDRESS.matcher(input).matches()) {
                 try {

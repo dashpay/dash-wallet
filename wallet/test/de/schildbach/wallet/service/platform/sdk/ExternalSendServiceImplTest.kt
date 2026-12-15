@@ -149,6 +149,10 @@ class ExternalSendServiceImplTest {
         override suspend fun shieldedFeeCredits(kind: ShieldedFeeKind): Long? = 2_000_500L
         override suspend fun spendableUtxoCount(): Int? = utxoCount
 
+        /** The live Platform protocol version; testnet's 14 by default, null = unknown. */
+        var protocolVersion: () -> Int? = { 14 }
+        override suspend fun currentProtocolVersion(): Int? = protocolVersion()
+
         // SdkL1SendService.maxPaymentFeeReserveDuffs: uncapped, null when the count is unknown.
         override suspend fun coreMaxFeeReserveDuffs(): Long? = pooledUtxoCount?.let { sendAllFeeReserveDuffs(it) }
 
@@ -407,13 +411,23 @@ class ExternalSendServiceImplTest {
     )
 
     /** A send confirmed while [walletA] was bound (the ViewModel's capture). */
+    /**
+     * [ExternalSendServiceImpl.send] as the confirm step makes it: a withdrawal to Core carries the
+     * Core fee rule it was confirmed under, testnet's protocol 14 ([withdrawalCoreFeeDuffs()]) by
+     * default; pass [confirmedWithdrawalCoreFee] for another version (0 at 13) or null.
+     */
     private suspend fun ExternalSendServiceImpl.send(
         source: SendBalance,
         destination: SendDestination,
         amount: Dash,
         isMax: Boolean,
-        coreMaxFee: Dash? = null
-    ): ExternalSendResult = send(source, destination, amount, isMax, walletA, coreMaxFee)
+        coreMaxFee: Dash? = null,
+        confirmedWithdrawalCoreFee: Dash? = confirmedAt14
+    ): ExternalSendResult = send(source, destination, amount, isMax, walletA, coreMaxFee, confirmedWithdrawalCoreFee)
+
+    /** The Core fee confirmed at protocol 14: 190 bytes × the SDK's rate (a constant, so it needs no SDK read). */
+    private val confirmedAt14 = Dash(ASSET_UNLOCK_TX_SIZE_BYTES * SDK_WITHDRAWAL_CORE_FEE_PER_BYTE)
+    private val confirmedAt13 = Dash(0L)
 
     // ── Each supported pair: right seam, right units ──────────────────
 
@@ -600,7 +614,7 @@ class ExternalSendServiceImplTest {
         // Pool fee 2 001 duffs: 30 361 − 2 001 = 28 360 duffs gross, exactly DPP's minimum
         // (1 000 duffs + the 27 360-duff Core fee at 144 duffs/byte): the Max is the 1 000 the
         // recipient receives.
-        assertEquals(28_360L, platformMinWithdrawalCredits() / 1_000L)
+        assertEquals(28_360L, platformMinWithdrawalCredits(withdrawalCoreFeeCredits(14)) / 1_000L)
         source.shieldedBalance = Dash(30_361L)
         val max = requireNotNull(service(source).maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
         assertEquals(Dash(1_000L), max)
@@ -878,7 +892,7 @@ class ExternalSendServiceImplTest {
         }
         val source = source()
         assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.IDENTITY, core, Dash(1_000L), false))
-        assertEquals(platformMinWithdrawalCredits(), source.lastCredits)
+        assertEquals(platformMinWithdrawalCredits(withdrawalCoreFeeCredits(14)), source.lastCredits)
     }
 
     @Test
@@ -886,16 +900,130 @@ class ExternalSendServiceImplTest {
         // 190 bytes × the SDK's 144 duffs/byte.
         assertEquals(27_360L, withdrawalCoreFeeDuffs())
         assertEquals(27_360_000L, withdrawalCoreFeeCredits())
-        assertEquals(28_360_000L, platformMinWithdrawalCredits())
-        assertEquals(amountCredits + 27_360_000L, coreWithdrawalCreditsOrNull(amountCredits))
-        assertEquals(platformMinWithdrawalCredits(), coreWithdrawalCreditsOrNull(1_000_000L))
-        assertNull(coreWithdrawalCreditsOrNull(999_999L))
+        val fee = withdrawalCoreFeeCredits(14)
+        assertEquals(28_360_000L, platformMinWithdrawalCredits(fee))
+        assertEquals(amountCredits + 27_360_000L, coreWithdrawalCreditsOrNull(amountCredits, fee))
+        assertEquals(platformMinWithdrawalCredits(fee), coreWithdrawalCreditsOrNull(1_000_000L, fee))
+        assertNull(coreWithdrawalCreditsOrNull(999_999L, fee))
         assertEquals(
             PLATFORM_MAX_WITHDRAWAL_CREDITS,
-            coreWithdrawalCreditsOrNull(PLATFORM_MAX_WITHDRAWAL_CREDITS - withdrawalCoreFeeCredits())
+            coreWithdrawalCreditsOrNull(PLATFORM_MAX_WITHDRAWAL_CREDITS - withdrawalCoreFeeCredits(), fee)
         )
-        assertNull(coreWithdrawalCreditsOrNull(PLATFORM_MAX_WITHDRAWAL_CREDITS - withdrawalCoreFeeCredits() + 1))
-        assertNull(coreWithdrawalCreditsOrNull(Long.MAX_VALUE))
+        assertNull(coreWithdrawalCreditsOrNull(PLATFORM_MAX_WITHDRAWAL_CREDITS - withdrawalCoreFeeCredits() + 1, fee))
+        assertNull(coreWithdrawalCreditsOrNull(Long.MAX_VALUE, fee))
+    }
+
+    // ── Withdrawal Core fee by protocol version (v14 carves it out; v13 does not) ──
+
+    @Test
+    fun withdrawalCoreFee_isCarvedOutFromProtocol14Only() {
+        assertEquals(withdrawalCoreFeeCredits(), withdrawalCoreFeeCredits(14))
+        assertEquals(withdrawalCoreFeeCredits(), withdrawalCoreFeeCredits(15))
+        assertEquals(0L, withdrawalCoreFeeCredits(13))
+        assertEquals(0L, withdrawalCoreFeeCredits(12))
+        assertEquals(27_360L, withdrawalCoreFeeDuffs(14))
+        assertEquals(0L, withdrawalCoreFeeDuffs(13))
+        // min_withdrawal_amount_with_core_fee from v14; min_withdrawal_amount alone at 13.
+        assertEquals(28_360_000L, platformMinWithdrawalCredits(withdrawalCoreFeeCredits(14)))
+        assertEquals(1_000_000L, platformMinWithdrawalCredits(withdrawalCoreFeeCredits(13)))
+    }
+
+    @Test
+    fun coreWithdrawalCredits_atProtocol13_withdrawsExactlyTheRecipientAmount() {
+        val fee = withdrawalCoreFeeCredits(13)
+        assertEquals(amountCredits, coreWithdrawalCreditsOrNull(amountCredits, fee))
+        assertEquals(1_000_000L, coreWithdrawalCreditsOrNull(1_000_000L, fee))
+        assertNull(coreWithdrawalCreditsOrNull(999_999L, fee))
+        assertEquals(PLATFORM_MAX_WITHDRAWAL_CREDITS, coreWithdrawalCreditsOrNull(PLATFORM_MAX_WITHDRAWAL_CREDITS, fee))
+        assertNull(coreWithdrawalCreditsOrNull(PLATFORM_MAX_WITHDRAWAL_CREDITS + 1, fee))
+    }
+
+    @Test
+    fun identityToCore_followsTheProtocolVersion_andRefusesWhenItIsUnknown() = runBlocking {
+        // 13: the recipient receives the whole withdrawal, so exactly the amount is withdrawn.
+        val v13 = source().apply { protocolVersion = { 13 } }
+        assertEquals(
+            ExternalSendResult.Sent(null),
+            service(v13).send(SendBalance.IDENTITY, core, amount, false, confirmedWithdrawalCoreFee = confirmedAt13)
+        )
+        assertEquals(amountCredits, v13.lastCredits)
+        // 14: the Core fee is withdrawn on top.
+        val v14 = source()
+        assertEquals(ExternalSendResult.Sent(null), service(v14).send(SendBalance.IDENTITY, core, amount, false))
+        assertEquals(amountCredits + withdrawalCoreFeeCredits(), v14.lastCredits)
+        // Unknown (null or a failing read): refused before anything is signed.
+        for (unknown in listOf<() -> Int?>({ null }, { throw IllegalStateException("probe failed") })) {
+            val source = source().apply { protocolVersion = unknown }
+            assertEquals(
+                ExternalSendResult.NotSent(NotSentReason.GENERIC),
+                service(source).send(SendBalance.IDENTITY, core, amount, false)
+            )
+            assertNull(source.lastCredits)
+        }
+    }
+
+    @Test
+    fun shieldedToCore_followsTheProtocolVersion_inTheSendTheFeeAndTheMax() = runBlocking {
+        // Pool fee 2_000_500 credits → 2_001 duffs; balance 1_000_000 duffs; Core fee 27_360 duffs at 14.
+        val coreFee = withdrawalCoreFeeDuffs()
+        val v13 = source().apply { protocolVersion = { 13 } }
+        val s13 = service(v13)
+        assertEquals(
+            FeeEstimate(Dash(2_001L), exact = false, withdrawalCoreFee = Dash(0L)),
+            s13.estimateFee(SendBalance.SHIELDED, balanceKindOf(core))
+        )
+        // The Max is what the recipient receives: nothing carved out at 13.
+        assertEquals(Dash(1_000_000L - 2_001L), s13.maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
+        assertEquals(
+            ExternalSendResult.Sent(null),
+            s13.send(SendBalance.SHIELDED, core, amount, false, confirmedWithdrawalCoreFee = confirmedAt13)
+        )
+        assertEquals(listOf(amount), v13.shieldedAmounts)
+
+        val v14 = source()
+        val s14 = service(v14)
+        assertEquals(
+            FeeEstimate(Dash(2_001L + coreFee), exact = false, withdrawalCoreFee = Dash(coreFee)),
+            s14.estimateFee(SendBalance.SHIELDED, balanceKindOf(core))
+        )
+        assertEquals(Dash(1_000_000L - 2_001L - coreFee), s14.maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
+        assertEquals(ExternalSendResult.Sent(null), s14.send(SendBalance.SHIELDED, core, amount, false))
+        assertEquals(listOf(Dash(amount.duffs + coreFee)), v14.shieldedAmounts)
+
+        val unknown = source().apply { protocolVersion = { null } }
+        val sUnknown = service(unknown)
+        assertNull(sUnknown.estimateFee(SendBalance.SHIELDED, balanceKindOf(core)))
+        // An unknown version makes the Max unknown (no fee is assumed); the amount pages re-read it
+        // while the version read fails.
+        assertNull(sUnknown.maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
+        // A typed send and a Max are both refused before anything is submitted.
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.GENERIC),
+            sUnknown.send(SendBalance.SHIELDED, core, amount, false)
+        )
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.GENERIC),
+            sUnknown.send(SendBalance.SHIELDED, core, Dash(1_000_000L - 2_001L - coreFee), true)
+        )
+        assertTrue(unknown.shieldedAmounts.isEmpty())
+        // Other shielded destinations do not depend on the version.
+        assertEquals(FeeEstimate(Dash(2_001L), exact = false), sUnknown.estimateFee(SendBalance.SHIELDED, balanceKindOf(platform)))
+    }
+
+    @Test
+    fun shieldedToCoreMax_minimumFollowsTheProtocolVersion() = runBlocking {
+        // 1_000 + 2_001 duffs: a 1_000-duff Max meets the v13 minimum (1_000_000 credits) but not v14's
+        // (1 000 duffs + the 27 360-duff Core fee).
+        val v13 = source().apply {
+            protocolVersion = { 13 }
+            shieldedBalance = Dash(3_001L)
+        }
+        assertEquals(Dash(1_000L), service(v13).maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
+        val v14 = source().apply { shieldedBalance = Dash(3_001L) }
+        assertNull(service(v14).maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
+        // At 14 the gross needs 1 000 duffs plus the Core fee; the Max is then 1 000 duffs.
+        val enough = source().apply { shieldedBalance = Dash(3_001L + withdrawalCoreFeeDuffs()) }
+        assertEquals(Dash(1_000L), service(enough).maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
     }
 
     @Test
@@ -1005,7 +1133,7 @@ class ExternalSendServiceImplTest {
         assertTrue(!read)
         // Exactly at the minimum (gross) is sent.
         assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.PLATFORM, core, Dash(1_000L), false))
-        assertEquals(platformMinWithdrawalCredits(), source.lastInputs?.sumOf { it.credits })
+        assertEquals(platformMinWithdrawalCredits(withdrawalCoreFeeCredits(14)), source.lastInputs?.sumOf { it.credits })
     }
 
     @Test
@@ -1099,7 +1227,6 @@ class ExternalSendServiceImplTest {
         for ((from, to) in listOf(SendBalance.PLATFORM to shielded, SendBalance.IDENTITY to shielded)) {
             assertNull("$from → $to", service.maxSendable(from, balanceKindOf(to)))
         }
-        assertNull(service.estimateFee(SendBalance.IDENTITY, balanceKindOf(shielded)))
         assertNotNull(service.maxSendable(SendBalance.PLATFORM, balanceKindOf(core)))
     }
 
@@ -1109,8 +1236,11 @@ class ExternalSendServiceImplTest {
     fun platformAndIdentityFees_areTheIosApproximations() = runBlocking {
         val service = service(source())
         fun approx(duffs: Long) = FeeEstimate(Dash(duffs), exact = false)
-        // Platform → Core: the preflight's 400_500_000 credits (400_500 duffs) + the 27_360-duff Core fee.
-        assertEquals(approx(400_500L + withdrawalCoreFeeDuffs()), service.estimateFee(SendBalance.PLATFORM, balanceKindOf(core)))
+        val coreFee = Dash(withdrawalCoreFeeDuffs())
+        fun withdrawal(duffs: Long) = FeeEstimate(Dash(duffs), exact = false, withdrawalCoreFee = coreFee)
+        // Platform → Core: the preflight's 400_500_000 credits (400_500 duffs) + the 27_360-duff Core
+        // fee (protocol 14, the fake's default).
+        assertEquals(withdrawal(400_500L + withdrawalCoreFeeDuffs()), service.estimateFee(SendBalance.PLATFORM, balanceKindOf(core)))
         // Platform → Platform: 0.001 DASH.
         assertEquals(approx(100_000L), service.estimateFee(SendBalance.PLATFORM, balanceKindOf(platform)))
         // Platform → Shielded: the 2-action shielded fee, 2_000_500 credits rounded up.
@@ -1120,20 +1250,83 @@ class ExternalSendServiceImplTest {
         // Identity → Core: DPP's credit_withdrawal minimum, 400_000_000 credits, + the 27_360-duff
         // Core fee withdrawn on top of the amount (as Platform → Core): 427_360_000 credits.
         assertEquals(427_360_000L, IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS + withdrawalCoreFeeCredits())
-        assertEquals(approx(400_000L + withdrawalCoreFeeDuffs()), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
-        assertEquals(approx(427_360L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
+        assertEquals(withdrawal(400_000L + withdrawalCoreFeeDuffs()), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
+        assertEquals(withdrawal(427_360L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
         // Identity → Platform: credit_transfer_to_addresses 500_000 + one output 6_000_000 credits.
         assertEquals(approx(6_500L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(platform)))
-        // No iOS figure: unchanged.
-        assertNull(service.estimateFee(SendBalance.IDENTITY, balanceKindOf(shielded)))
-        assertNull(service.estimateFee(SendBalance.IDENTITY, balanceKindOf(ownIdentity)))
+        // Identity → Shielded: the SDK's Type 21 shield fee (the fake's 2_000_500 credits, rounded up).
+        assertEquals(approx(2_001L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(shielded)))
+        // Identity → Identity: DPP's credit_transfer minimum, 100_000 credits.
+        assertEquals(approx(100L), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(ownIdentity)))
+    }
+
+    @Test
+    fun identityToShieldedFee_asksForTheType21ShieldFee_andIsNullWhenUnknown() = runBlocking {
+        val kinds = mutableListOf<ShieldedFeeKind>()
+        val asking = object : ExternalSendSource by source() {
+            override suspend fun shieldedFeeCredits(kind: ShieldedFeeKind): Long? {
+                kinds += kind
+                return 3_000_000L
+            }
+        }
+        val service = ExternalSendServiceImpl(
+            asking,
+            AddressNetwork.DASH_TESTNET,
+            FakeStore(),
+            ioDispatcher = Dispatchers.Unconfined,
+            fundingSelection = FundingSelectionLock()
+        )
+        assertEquals(FeeEstimate(Dash(3_000L), exact = false), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(shielded)))
+        assertEquals(listOf(ShieldedFeeKind.SHIELD_FROM_IDENTITY), kinds)
+        val unknown = ExternalSendServiceImpl(
+            object : ExternalSendSource by source() {
+                override suspend fun shieldedFeeCredits(kind: ShieldedFeeKind): Long? = null
+            },
+            AddressNetwork.DASH_TESTNET,
+            FakeStore(),
+            ioDispatcher = Dispatchers.Unconfined,
+            fundingSelection = FundingSelectionLock()
+        )
+        assertNull(unknown.estimateFee(SendBalance.IDENTITY, balanceKindOf(shielded)))
+    }
+
+    /** The Platform / Identity → Core figures follow the withdrawal Core fee rule of the live version. */
+    @Test
+    fun platformAndIdentityToCoreFees_followTheProtocolVersion() = runBlocking {
+        // 13: no Core fee is withdrawn on top; the figure is the Platform fee alone.
+        val v13 = service(source().apply { protocolVersion = { 13 } })
+        assertEquals(
+            FeeEstimate(Dash(400_500L), exact = false, withdrawalCoreFee = Dash(0L)),
+            v13.estimateFee(SendBalance.PLATFORM, balanceKindOf(core))
+        )
+        assertEquals(
+            FeeEstimate(Dash(400_000L), exact = false, withdrawalCoreFee = Dash(0L)),
+            v13.estimateFee(SendBalance.IDENTITY, balanceKindOf(core))
+        )
+        // 14: plus the 27 360-duff Core fee (190 bytes × 144 duffs/byte).
+        val v14 = service(source())
+        assertEquals(
+            FeeEstimate(Dash(400_500L + 27_360L), exact = false, withdrawalCoreFee = Dash(27_360L)),
+            v14.estimateFee(SendBalance.PLATFORM, balanceKindOf(core))
+        )
+        assertEquals(
+            FeeEstimate(Dash(427_360L), exact = false, withdrawalCoreFee = Dash(27_360L)),
+            v14.estimateFee(SendBalance.IDENTITY, balanceKindOf(core))
+        )
+        // Unknown (null or a failing read): no figure for either; the other pairs are unaffected.
+        for (unknown in listOf<() -> Int?>({ null }, { throw IllegalStateException("probe failed") })) {
+            val service = service(source().apply { protocolVersion = unknown })
+            assertNull(service.estimateFee(SendBalance.PLATFORM, balanceKindOf(core)))
+            assertNull(service.estimateFee(SendBalance.IDENTITY, balanceKindOf(core)))
+            assertEquals(FeeEstimate(Dash(6_500L), exact = false), service.estimateFee(SendBalance.IDENTITY, balanceKindOf(platform)))
+        }
     }
 
     @Test
     fun platformToCoreFee_roundsThePreflightUp_andIsNullWhenTheAccountCannotWithdraw() = runBlocking {
         val rounded = source().apply { withdrawalPreflight = { PlatformWithdrawalPreflight(true, 1_000_001L) } }
         assertEquals(
-            FeeEstimate(Dash(1_001L + withdrawalCoreFeeDuffs()), exact = false),
+            FeeEstimate(Dash(1_001L + withdrawalCoreFeeDuffs()), exact = false, withdrawalCoreFee = Dash(withdrawalCoreFeeDuffs())),
             service(rounded).estimateFee(SendBalance.PLATFORM, balanceKindOf(core))
         )
         val cannot = source().apply { withdrawalPreflight = { PlatformWithdrawalPreflight(false, 0L) } }
@@ -1186,6 +1379,167 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
+    fun platformToCore_followsTheProtocolVersion_inTheMaxAndTheSend() = runBlocking {
+        val balances = { listOf(address(1, 2_039_398_000L)) }
+        // 13: no Core fee is carved out, so the Max is the whole gross and the send withdraws it.
+        val v13 = source().apply {
+            platformBalances = balances
+            protocolVersion = { 13 }
+        }
+        val max13 = requireNotNull(service(v13).maxSendable(SendBalance.PLATFORM, balanceKindOf(core)))
+        assertEquals(Dash((2_039_398_000L - 400_500_000L) / 1_000L), max13)
+        assertEquals(
+            ExternalSendResult.Sent(null),
+            service(v13).send(SendBalance.PLATFORM, core, max13, true, confirmedWithdrawalCoreFee = confirmedAt13)
+        )
+        assertEquals(2_039_398_000L - 400_500_000L, v13.lastInputs?.sumOf { it.credits })
+        // A typed amount at 13 withdraws exactly that amount.
+        val typed13 = source().apply {
+            platformBalances = balances
+            protocolVersion = { 13 }
+        }
+        assertEquals(
+            ExternalSendResult.Sent(null),
+            service(typed13).send(SendBalance.PLATFORM, core, amount, false, confirmedWithdrawalCoreFee = confirmedAt13)
+        )
+        assertEquals(amountCredits, typed13.lastInputs?.sumOf { it.credits })
+        // ...and the v13 minimum is 1_000_000 credits, the fee not added.
+        val min13 = source().apply {
+            platformBalances = balances
+            protocolVersion = { 13 }
+        }
+        assertEquals(
+            ExternalSendResult.Sent(null),
+            service(min13).send(SendBalance.PLATFORM, core, Dash(1_000L), false, confirmedWithdrawalCoreFee = confirmedAt13)
+        )
+        assertEquals(1_000_000L, min13.lastInputs?.sumOf { it.credits })
+
+        // 14: the fee is withdrawn on top of a typed amount.
+        val typed14 = source().apply { platformBalances = balances }
+        assertEquals(ExternalSendResult.Sent(null), service(typed14).send(SendBalance.PLATFORM, core, amount, false))
+        assertEquals(amountCredits + withdrawalCoreFeeCredits(), typed14.lastInputs?.sumOf { it.credits })
+
+        // Unknown: no Max, and the send is refused before anything is selected or signed.
+        val unknown = source().apply {
+            platformBalances = balances
+            protocolVersion = { null }
+        }
+        assertNull(service(unknown).maxSendable(SendBalance.PLATFORM, balanceKindOf(core)))
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.GENERIC),
+            service(unknown).send(SendBalance.PLATFORM, core, amount, false)
+        )
+        assertTrue(unknown.calls.isEmpty())
+    }
+
+    @Test
+    fun platformToCoreMaxDuffs_isPureInTheCoreFee() {
+        val candidates = listOf(address(1, 2_039_398_000L))
+        assertEquals(1_638_898L, platformToCoreMaxDuffs(candidates, 400_500_000L, 1L, withdrawalCoreFeeCredits(13)))
+        // (2 039 398 000 − 400 500 000 − 27 360 000) / 1000 at 144 duffs/byte.
+        assertEquals(1_611_538L, platformToCoreMaxDuffs(candidates, 400_500_000L, 1L, withdrawalCoreFeeCredits(14)))
+    }
+
+    // ── The 13 → 14 activation race: the confirmed Core fee rule must be the live one ──
+
+    @Test
+    fun withdrawalToCore_confirmedAt13_liveAt14_isRefused_withNothingSelectedOrSigned() = runBlocking {
+        for (from in listOf(SendBalance.PLATFORM, SendBalance.IDENTITY, SendBalance.SHIELDED)) {
+            for (isMax in listOf(false, true)) {
+                if (from == SendBalance.IDENTITY && isMax) continue
+                val source = source().apply { platformBalances = { listOf(address(1, 2_039_398_000L)) } }
+                assertEquals(
+                    "$from max=$isMax",
+                    ExternalSendResult.NotSent(NotSentReason.GENERIC),
+                    service(source).send(from, core, amount, isMax, confirmedWithdrawalCoreFee = confirmedAt13)
+                )
+                assertTrue("$from max=$isMax", source.calls.isEmpty())
+                assertTrue(source.shieldedAmounts.isEmpty())
+                assertNull(source.lastInputs)
+                assertNull(source.lastCredits)
+            }
+        }
+    }
+
+    @Test
+    fun withdrawalToCore_confirmedAt14_liveAt13_isRefused_withNothingSelectedOrSigned() = runBlocking {
+        for (from in listOf(SendBalance.PLATFORM, SendBalance.IDENTITY, SendBalance.SHIELDED)) {
+            val source = source().apply {
+                platformBalances = { listOf(address(1, 2_039_398_000L)) }
+                protocolVersion = { 13 }
+            }
+            assertEquals(
+                "$from",
+                ExternalSendResult.NotSent(NotSentReason.GENERIC),
+                service(source).send(from, core, amount, false, confirmedWithdrawalCoreFee = confirmedAt14)
+            )
+            assertTrue("$from", source.calls.isEmpty())
+            assertNull(source.lastInputs)
+            assertNull(source.lastCredits)
+        }
+    }
+
+    @Test
+    fun withdrawalToCore_withoutAConfirmedFee_isRefused() = runBlocking {
+        for (from in listOf(SendBalance.PLATFORM, SendBalance.IDENTITY, SendBalance.SHIELDED)) {
+            val source = source().apply { platformBalances = { listOf(address(1, 2_039_398_000L)) } }
+            assertEquals(
+                "$from",
+                ExternalSendResult.NotSent(NotSentReason.GENERIC),
+                service(source).send(from, core, amount, false, confirmedWithdrawalCoreFee = null)
+            )
+            assertTrue("$from", source.calls.isEmpty())
+        }
+    }
+
+    @Test
+    fun withdrawalToCore_matchingVersions_send_withTheCheckedFee() = runBlocking {
+        for ((version, confirmed) in listOf(13 to confirmedAt13, 14 to confirmedAt14)) {
+            val fee = withdrawalCoreFeeCredits(version)
+            val platformSource = source().apply {
+                platformBalances = { listOf(address(1, 2_039_398_000L)) }
+                protocolVersion = { version }
+            }
+            assertEquals(
+                ExternalSendResult.Sent(null),
+                service(platformSource).send(SendBalance.PLATFORM, core, amount, false, confirmedWithdrawalCoreFee = confirmed)
+            )
+            assertEquals(amountCredits + fee, platformSource.lastInputs?.sumOf { it.credits })
+
+            val identitySource = source().apply { protocolVersion = { version } }
+            assertEquals(
+                ExternalSendResult.Sent(null),
+                service(identitySource).send(SendBalance.IDENTITY, core, amount, false, confirmedWithdrawalCoreFee = confirmed)
+            )
+            assertEquals(amountCredits + fee, identitySource.lastCredits)
+
+            val shieldedSource = source().apply { protocolVersion = { version } }
+            assertEquals(
+                ExternalSendResult.Sent(null),
+                service(shieldedSource).send(SendBalance.SHIELDED, core, amount, false, confirmedWithdrawalCoreFee = confirmed)
+            )
+            val shieldedMax = source().apply { protocolVersion = { version } }
+            val max = Dash(1_000_000L - 2_001L)
+            assertEquals(
+                ExternalSendResult.Sent(null),
+                service(shieldedMax).send(SendBalance.SHIELDED, core, max, true, confirmedWithdrawalCoreFee = confirmed)
+            )
+            assertEquals(listOf(Dash(amount.duffs + fee / 1_000L)), shieldedSource.shieldedAmounts)
+            // A Max is what the recipient receives: the Core fee of the version is withdrawn on top.
+            assertEquals(listOf(Dash(max.duffs + fee / 1_000L)), shieldedMax.shieldedAmounts)
+        }
+    }
+
+    @Test
+    fun nonWithdrawals_ignoreTheConfirmedCoreFee() = runBlocking {
+        val source = source().apply { protocolVersion = { null } }
+        assertEquals(
+            ExternalSendResult.Sent(null),
+            service(source).send(SendBalance.SHIELDED, platform, amount, false, confirmedWithdrawalCoreFee = null)
+        )
+    }
+
+    @Test
     fun platformToCoreMax_followsTheFeePayerRule() = runBlocking {
         // 0x01 sorts first and can pay the reserve: it and every later address join.
         val both = source().apply { platformBalances = { listOf(address(1, 450_000_000L), address(2, 80_000_000L)) } }
@@ -1229,7 +1583,7 @@ class ExternalSendServiceImplTest {
             },
             // Below DPP's minimum withdrawal once the reserve and the Core fee are off: one
             // duff short of the gross minimum.
-            { s -> s.platformBalances = { listOf(address(1, 400_500_000L + platformMinWithdrawalCredits() - 1_000L)) } },
+            { s -> s.platformBalances = { listOf(address(1, 400_500_000L + platformMinWithdrawalCredits(withdrawalCoreFeeCredits(14)) - 1_000L)) } },
             { s -> s.platformBalances = { emptyList() } }
         )
         for ((index, setUp) in cases.withIndex()) {
@@ -1369,62 +1723,106 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
-    fun shieldedMax_shortByTheFee_retriesOnceWithTheDeficit() = runBlocking {
-        val source = source().apply {
-            shieldedResult = { value ->
-                if (value == amount) {
+    fun shieldedMax_shortByTheFee_isNotSent_withOneAttempt_andNoLowerAmountOffered() = runBlocking {
+        for (destination in listOf(core, platform, shielded, ownIdentity)) {
+            val source = source().apply {
+                // Short by the pool fee of more notes (500 duffs), not by principal: whatever is
+                // withdrawn (Core: the Max plus the Core fee) is available, the fee is not.
+                shieldedResult = { value ->
+                    val credits = value.duffs * 1_000L
                     SdkWriteResult.NotBroadcast(
                         "pre-broadcast",
-                        RuntimeException("Insufficient shielded balance: available 100000000, required 100500000")
+                        RuntimeException("Insufficient shielded balance: available $credits, required ${credits + 500_000L}")
                     )
-                } else {
-                    SdkWriteResult.Broadcast(Unit)
                 }
             }
+            // Not sent, nothing lower offered or attempted (the notes a smaller send selects
+            // cannot be priced).
+            assertEquals(
+                "$destination",
+                ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED),
+                service(source).send(SendBalance.SHIELDED, destination, amount, isMax = true)
+            )
+            // One attempt: the amount withdrawn (to Core with the Core fee on top).
+            val withdrawn = if (destination == core) Dash(amount.duffs + withdrawalCoreFeeDuffs()) else amount
+            assertEquals("$destination", listOf(withdrawn), source.shieldedAmounts)
         }
-        assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.SHIELDED, shielded, amount, isMax = true))
-        assertEquals(listOf(amount, Dash(99_500L)), source.shieldedAmounts)
     }
 
     @Test
-    fun shieldedToCoreMax_shortByTheFee_retriesWithTheWithdrawalLessTheDeficit() = runBlocking {
-        // The first attempt withdraws Max + the Core fee (127 360 duffs); the retry shrinks
-        // that withdrawal by the 500-duff deficit, the Core fee still inside it.
-        val withdrawn = amount.duffs + withdrawalCoreFeeDuffs()
-        assertEquals(127_360L, withdrawn)
-        val source = source().apply {
-            shieldedResult = { value ->
-                if (value == Dash(withdrawn)) {
-                    SdkWriteResult.NotBroadcast(
-                        "pre-broadcast",
-                        RuntimeException("Insufficient shielded balance: available 127360000, required 127860000")
-                    )
-                } else {
-                    SdkWriteResult.Broadcast(Unit)
-                }
-            }
-        }
-        assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.SHIELDED, core, amount, isMax = true))
-        assertEquals(listOf(Dash(withdrawn), Dash(126_860L)), source.shieldedAmounts)
+    fun shieldedToCore_belowTheMinimumOfTheCheckedFeeRule_isRefusedBeforeSigning() = runBlocking {
+        // The minimum of the checked fee rule (1 000 duffs gross at 13) is enforced at send time,
+        // before the proof: an amount priced under another rule never reaches DPP below it.
+        val source = source().apply { protocolVersion = { 13 } }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.GENERIC),
+            service(source).send(SendBalance.SHIELDED, core, Dash(999L), false, confirmedWithdrawalCoreFee = confirmedAt13)
+        )
+        assertTrue(source.shieldedAmounts.isEmpty())
+        assertEquals(
+            ExternalSendResult.Sent(null),
+            service(source).send(SendBalance.SHIELDED, core, Dash(1_000L), false, confirmedWithdrawalCoreFee = confirmedAt13)
+        )
+        assertEquals(listOf(Dash(1_000L)), source.shieldedAmounts)
     }
 
     @Test
-    fun shieldedToCoreMax_retryBelowTheWithdrawalMinimum_isRefused_notSent() = runBlocking {
-        // The Max at the threshold (1 000 duffs) withdraws exactly DPP's 28 360-duff minimum;
-        // a 500-duff deficit would take the retry below it, so it is not attempted.
+    fun shieldedMax_aFeeShortfallLeavingNoPositiveAmount_isStillMaxFeeChanged() = runBlocking {
+        // A 1-duff Shielded → Platform Max whose extra pool fee consumes it whole: still the fee
+        // shortfall (MAX_FEE_CHANGED), not a generic insufficient-funds.
+        val oneDuff = Dash(1L)
         val source = source().apply {
             shieldedResult = {
                 SdkWriteResult.NotBroadcast(
                     "pre-broadcast",
-                    RuntimeException("Insufficient shielded balance: available 28360000, required 28860000")
+                    RuntimeException("Insufficient shielded balance: available 1000, required 501000")
+                )
+            }
+        }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED),
+            service(source).send(SendBalance.SHIELDED, platform, oneDuff, isMax = true)
+        )
+        assertEquals(listOf(oneDuff), source.shieldedAmounts)
+        // Missing principal (the balance moved) stays an ordinary insufficient-funds.
+        val moved = source().apply {
+            shieldedResult = {
+                SdkWriteResult.NotBroadcast(
+                    "pre-broadcast",
+                    RuntimeException("Insufficient shielded balance: available 500, required 501000")
                 )
             }
         }
         assertEquals(
             ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS),
-            service(source).send(SendBalance.SHIELDED, core, Dash(1_000L), isMax = true)
+            service(moved).send(SendBalance.SHIELDED, platform, oneDuff, isMax = true)
         )
-        assertEquals(listOf(Dash(28_360L)), source.shieldedAmounts)
+    }
+
+    @Test
+    fun shieldedToCoreMax_isCappedAtThe500DashWithdrawalMaximum_andATypedAmountAboveIsRefused() = runBlocking {
+        val capDuffs = PLATFORM_MAX_WITHDRAWAL_CREDITS / 1_000L
+        val coreFee = withdrawalCoreFeeDuffs()
+        // A shielded balance well above 500 DASH: the gross is the cap, so the Max (what the
+        // recipient receives) is the cap less the Core fee.
+        val rich = source().apply { shieldedBalance = Dash(capDuffs + 100_000_000L) }
+        assertEquals(Dash(capDuffs - coreFee), service(rich).maxSendable(SendBalance.SHIELDED, balanceKindOf(core)))
+        // The Max sends: the Core fee is withdrawn on top, the gross exactly the cap.
+        assertEquals(ExternalSendResult.Sent(null), service(rich).send(SendBalance.SHIELDED, core, Dash(capDuffs - coreFee), true))
+        assertEquals(listOf(Dash(capDuffs)), rich.shieldedAmounts)
+        // A typed amount whose gross (amount + Core fee) exceeds the cap is refused before signing.
+        val typed = source().apply { shieldedBalance = Dash(capDuffs + 100_000_000L) }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.GENERIC),
+            service(typed).send(SendBalance.SHIELDED, core, Dash(capDuffs - coreFee + 1), false)
+        )
+        assertTrue(typed.shieldedAmounts.isEmpty())
+        // The pure helper: the recipient amount under the capped gross, null below the minimum.
+        assertEquals(capDuffs - coreFee, shieldedToCoreMaxDuffs(capDuffs * 2, withdrawalCoreFeeCredits(14)))
+        assertEquals(capDuffs, shieldedToCoreMaxDuffs(capDuffs * 2, withdrawalCoreFeeCredits(13)))
+        assertNull(shieldedToCoreMaxDuffs(1_000L + coreFee - 1, withdrawalCoreFeeCredits(14)))
+        assertEquals(1_000L, shieldedToCoreMaxDuffs(1_000L + coreFee, withdrawalCoreFeeCredits(14)))
+        assertEquals(1_000L, shieldedToCoreMaxDuffs(1_000L, withdrawalCoreFeeCredits(13)))
     }
 
     @Test
@@ -1620,7 +2018,10 @@ class ExternalSendServiceImplTest {
         assertEquals(FeeEstimate(Dash(sendAllFeeReserveDuffs(2)), exact = false), service.estimateFee(SendBalance.CORE, balanceKindOf(core)))
         // Shielded → Core: the pool fee plus the asset unlock's Core fee withdrawn on top.
         // 2 001 + 27 360 duffs (190 bytes × the SDK's 144 duffs/byte).
-        assertEquals(FeeEstimate(Dash(29_361L), exact = false), service.estimateFee(SendBalance.SHIELDED, balanceKindOf(core)))
+        assertEquals(
+            FeeEstimate(Dash(29_361L), exact = false, withdrawalCoreFee = Dash(withdrawalCoreFeeDuffs())),
+            service.estimateFee(SendBalance.SHIELDED, balanceKindOf(core))
+        )
         assertEquals(29_361L, 2_001L + withdrawalCoreFeeDuffs())
         assertEquals(FeeEstimate(Dash(2_001L), exact = false), service.estimateFee(SendBalance.SHIELDED, balanceKindOf(platform)))
     }
@@ -1680,8 +2081,12 @@ class ExternalSendServiceImplTest {
         val source = source()
         val service = service(source)
         val poolFee = Dash(52_001L)
-        // The fee shown is exactly what the lock adds on top of the amount.
-        assertEquals(FeeEstimate(poolFee, exact = false), service.estimateFee(SendBalance.CORE, balanceKindOf(shielded)))
+        // The fee shown is what the lock adds on top of the amount plus the L1 fee reserve of
+        // the lock transaction (as the Max leaves out).
+        assertEquals(
+            FeeEstimate(poolFee + assetLockMaxFeeReserve(2), exact = false),
+            service.estimateFee(SendBalance.CORE, balanceKindOf(shielded))
+        )
         // Max: the eligible balance less the L1 reserve is locked; the recipient receives it
         // minus the pool fee.
         val max = requireNotNull(service.maxSendable(SendBalance.CORE, balanceKindOf(shielded)))
@@ -1691,6 +2096,9 @@ class ExternalSendServiceImplTest {
             service.send(SendBalance.CORE, shielded, max, isMax = true)
         )
         assertEquals(listOf(Dash(5_000_000L) - assetLockMaxFeeReserve(2)), source.shieldedAmounts)
+        // The L1 reserve needs the UTXO count: unknown count, unknown fee (never the pool fee alone).
+        source.utxoCount = null
+        assertNull(service.estimateFee(SendBalance.CORE, balanceKindOf(shielded)))
     }
 
     @Test
