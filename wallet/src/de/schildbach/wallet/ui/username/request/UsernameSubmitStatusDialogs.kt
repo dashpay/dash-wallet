@@ -56,12 +56,14 @@ import org.dash.wallet.common.util.observe
  * error, ambiguous) arrives after the screen is gone and its dialog is
  * not shown (barring a race where the job ends before Proving is
  * observed — StateFlow conflates). CreateIdentityService then retracts the
- * home tile without a message. Nothing was spent for those refusals (the
- * funds-possibly-committed error reasons excepted: the next submit resumes
- * that lock), and an ambiguous creation stays sticky, so the next submit
- * is refused synchronously and shows the ambiguous dialog — funds safety
- * holds.
- * TODO: surface refusals that arrive after the hand-off on Home (tracking issue to be linked)
+ * home tile without a message. For NotSent, nothing was spent except for
+ * the funds-possibly-committed reasons, where the next submit resumes the
+ * tracked lock (no second payment). MayHaveGoneThrough means funds may
+ * already have been spent; it stays sticky in the executor, so a
+ * subsequent submit to that executor is refused synchronously and shows
+ * the ambiguous dialog without offering a retry. That prevents a second
+ * payment; it does not prove nothing was spent.
+ * TODO(#1842): surface refusals that arrive after the hand-off on Home
  *
  * Install from `onViewCreated` via [observe]; the observation is bound to
  * the fragment's view lifecycle.
@@ -110,7 +112,7 @@ class UsernameSubmitStatusDialogs(
             // (no submitting=true flip) is seen: the creation job's
             // outcomes arrive after the route above finished the screen,
             // and are dropped (see the class KDoc).
-            // TODO: surface refusals that arrive after the hand-off on Home (tracking issue to be linked)
+            // TODO(#1842): surface refusals that arrive after the hand-off on Home
             if (state.usernameSubmittedError && !errorDialogShown) {
                 errorDialogShown = true
                 showErrorDialog()

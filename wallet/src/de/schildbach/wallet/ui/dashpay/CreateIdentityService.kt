@@ -861,16 +861,16 @@ class CreateIdentityService : LifecycleService() {
                         log.info("SDK username creation broadcast — restore worker will advance the identity tile")
                     is ShieldedUsernameSubmitState.NotSent -> {
                         // Retry-safe: retract the progress tile so the user
-                        // can re-request. A NotSent / MayHaveGoneThrough
+                        // can re-request. A NotSent (like a MayHaveGoneThrough)
                         // outcome normally arrives after the request screen
                         // has finished (the hand-off routes to Home on
                         // Proving), so it is retracted here without a
-                        // message. Nothing was spent, except for the "funds
-                        // possibly committed" reasons: the L1 asset lock may
-                        // be on chain, but the next submit's resume gate
-                        // resumes it (no second payment), so it is handled
-                        // identically.
-                        // TODO: surface refusals that arrive after the hand-off on Home (tracking issue to be linked)
+                        // message. For NotSent nothing was spent, except for
+                        // the "funds possibly committed" reasons: the L1 asset
+                        // lock may be on chain, but the next submit's resume
+                        // gate resumes it (no second payment), so it is
+                        // handled identically.
+                        // TODO(#1842): surface refusals that arrive after the hand-off on Home
                         if (SdkTransparentUsernameCreation.isFundsPossiblyCommittedReason(terminal.reason)) {
                             log.warn(
                                 "SDK username creation not sent ({}) — the asset lock may be committed; the next " +
@@ -883,8 +883,10 @@ class CreateIdentityService : LifecycleService() {
                         clearSdkCreationIfUntouched()
                     }
                     ShieldedUsernameSubmitState.MayHaveGoneThrough -> {
-                        // Unconfirmed outcome (sticky in the executor; never
-                        // auto-retried). Retract the stuck progress card;
+                        // Unconfirmed outcome: funds may already have been
+                        // spent (sticky in the executor, which only blocks a
+                        // resubmit; never auto-retried). Retract the stuck
+                        // progress card;
                         // platform-sync recovery repopulates the tile if the
                         // identity actually landed on chain. No message
                         // either (see NotSent above); the next submit is
