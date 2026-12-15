@@ -485,6 +485,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        // A screen waiting for the launch's wallet load never set itself up: the state it holds
+        // for the screen created again (LaunchWalletLoadWait, put by super) keeps that state's
+        // own pending destination, which this instance's default would overwrite.
+        if (skippedWalletSetup) return
         outState.putBoolean(STATE_DESTINATION_PENDING, destinationPending)
     }
 

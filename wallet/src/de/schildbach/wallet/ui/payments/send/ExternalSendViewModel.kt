@@ -32,13 +32,12 @@ import de.schildbach.wallet.service.platform.sdk.ExternalSendServiceImpl
 import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.IdentityResolution
 import de.schildbach.wallet.service.platform.sdk.NotSentReason
-import de.schildbach.wallet.service.platform.sdk.PLATFORM_TO_PLATFORM_FEE_ESTIMATE_CREDITS
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.balanceAllowedInMode
+import de.schildbach.wallet.service.platform.sdk.afterOwnKindFeeReserve
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
-import de.schildbach.wallet.service.platform.sdk.ceilCreditsToDuffs
 import de.schildbach.wallet.service.platform.sdk.defaultSendSource
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
 import de.schildbach.wallet.service.platform.sdk.coreUriUsername
@@ -154,22 +153,6 @@ internal fun isCoreToCore(source: SendBalance, destinationKind: SendBalance): Bo
     source == SendBalance.CORE && destinationKind == SendBalance.CORE
 
 /**
- * What a Platform → Platform or Identity → Identity payment can send out of [balance]: these
- * pairs have no pre-send Max ([ExternalSendService.maxSendable] is null) yet charge their fee on
- * top of the amount, so a balance that only equals the amount cannot pay it. The reserve is
- * [PLATFORM_TO_PLATFORM_FEE_ESTIMATE_CREDITS] (0.001 DASH), the conservative maximum of an
- * address-to-address transfer and far above DPP's `credit_transfer` minimum (100 000 credits);
- * Rust meters the real fee at execution. Null for any other pair or an unknown balance; never
- * below zero. Pure.
- */
-internal fun afterOwnKindFeeReserve(source: SendBalance, destinationKind: SendBalance, balance: Dash?): Dash? {
-    if (balance == null || source != destinationKind) return null
-    if (source != SendBalance.PLATFORM && source != SendBalance.IDENTITY) return null
-    val reserve = ceilCreditsToDuffs(PLATFORM_TO_PLATFORM_FEE_ESTIMATE_CREDITS)
-    return Dash((balance.duffs - reserve).coerceAtLeast(0))
-}
-
-/**
  * Whether the destination's own kind ([ownKind], paying its own kind) can cover [amount], judged
  * after its fee and never by its gross [balance] alone (see `ExternalSendViewModel.ownKindCovers`):
  * selected ([ownKindSelected]), by [selectedLimit]; Core, by the fixed-amount ceiling
@@ -177,7 +160,7 @@ internal fun afterOwnKindFeeReserve(source: SendBalance, destinationKind: SendBa
  * or while that is unknown by [balance] only when the selected source cannot pay
  * ([selectedPays]) either. Platform and Identity, which have no Max of their own kind, pass
  * their balance less the fee reserve ([afterOwnKindFeeReserve]) as [sendable]. An unknown or
- * empty balance covers nothing. Pure.
+ * empty balance, or a ceiling of zero, covers nothing. Pure.
  */
 internal fun ownKindCoversAmount(
     ownKind: SendBalance,
@@ -194,7 +177,9 @@ internal fun ownKindCoversAmount(
         isCoreToCore(ownKind, ownKind) -> coreToCoreAmountCeilingDuffs(balance.duffs)?.let(::Dash)
         else -> sendable ?: balance.takeUnless { selectedPays }
     }
-    return ceiling != null && ceiling >= amount
+    // Positive: a ceiling of zero (a balance the fee reserve takes all of) sends nothing, so it
+    // never covers even the zero amount of a page opened without one.
+    return ceiling != null && ceiling.isPositive && ceiling >= amount
 }
 
 /**

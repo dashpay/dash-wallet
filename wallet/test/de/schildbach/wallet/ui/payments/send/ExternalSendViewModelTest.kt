@@ -919,19 +919,9 @@ class ExternalSendViewModelTest {
         // Unknown or empty: nothing.
         assertFalse(covers(SendBalance.SHIELDED, balance = null, selectedPays = false))
         assertFalse(covers(SendBalance.SHIELDED, balance = Dash.ZERO, selectedPays = false, amount = Dash.ZERO))
-    }
-
-    @Test
-    fun afterOwnKindFeeReserve_keepsTheFeeOfAPlatformOrIdentityPaymentOfItsOwnKind() {
-        val reserve = 100_000L // 0.001 DASH
-        assertEquals(Dash(oneDash.duffs - reserve), afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.PLATFORM, oneDash))
-        assertEquals(Dash(oneDash.duffs - reserve), afterOwnKindFeeReserve(SendBalance.IDENTITY, SendBalance.IDENTITY, oneDash))
-        assertEquals(Dash.ZERO, afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.PLATFORM, Dash(reserve - 1)))
-        // Other pairs have their own figure (or none); an unknown balance has nothing.
-        assertNull(afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.CORE, oneDash))
-        assertNull(afterOwnKindFeeReserve(SendBalance.SHIELDED, SendBalance.SHIELDED, oneDash))
-        assertNull(afterOwnKindFeeReserve(SendBalance.CORE, SendBalance.CORE, oneDash))
-        assertNull(afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.PLATFORM, null))
+        // A ceiling of zero (the fee reserve takes all of it) covers nothing, not even no amount.
+        assertFalse(covers(SendBalance.PLATFORM, sendable = Dash.ZERO, selectedPays = false, amount = Dash.ZERO))
+        assertFalse(covers(SendBalance.PLATFORM, selected = true, limit = Dash.ZERO, amount = Dash.ZERO))
     }
 
     @Test
@@ -948,6 +938,17 @@ class ExternalSendViewModelTest {
         service.balances.getValue(SendBalance.PLATFORM).value = twoDash
         assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
         assertTrue(viewModel.uiState.value.canContinueAmount)
+    }
+
+    @Test
+    fun platformOwnKind_thatTheFeeReserveTakesAllOf_isNotPicked_withNoAmountYet() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.balances.getValue(SendBalance.PLATFORM).value = Dash(50_000)
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        // 0.0005 DASH on Platform cannot send anything past its 0.001 DASH fee reserve.
+        assertTrue(viewModel.uiState.value.amount.isZero)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
     }
 
     @Test

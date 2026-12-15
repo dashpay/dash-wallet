@@ -737,4 +737,19 @@ class ExternalSendModelsTest {
             }
         }
     }
+
+    @Test
+    fun afterOwnKindFeeReserve_keepsTheFeeOfAPlatformOrIdentityPaymentOfItsOwnKind() {
+        val oneDash = Dash(100_000_000)
+        val reserve = 100_000L // 0.001 DASH
+        assertEquals(Dash(oneDash.duffs - reserve), afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.PLATFORM, oneDash))
+        assertEquals(Dash(oneDash.duffs - reserve), afterOwnKindFeeReserve(SendBalance.IDENTITY, SendBalance.IDENTITY, oneDash))
+        assertEquals(Dash.ZERO, afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.PLATFORM, Dash(reserve - 1)))
+        // Other pairs have their own figure (or none); an unknown balance has nothing.
+        assertNull(afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.CORE, oneDash))
+        assertNull(afterOwnKindFeeReserve(SendBalance.IDENTITY, SendBalance.PLATFORM, oneDash))
+        assertNull(afterOwnKindFeeReserve(SendBalance.SHIELDED, SendBalance.SHIELDED, oneDash))
+        assertNull(afterOwnKindFeeReserve(SendBalance.CORE, SendBalance.CORE, oneDash))
+        assertNull(afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.PLATFORM, null))
+    }
 }

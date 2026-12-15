@@ -473,6 +473,42 @@ private fun detectCoreDashUri(input: String, network: AddressNetwork): Destinati
 }
 
 /**
+ * The fee reserve, in credits, a Platform → Platform payment keeps out of its balance
+ * ([afterOwnKindFeeReserve]): 0.001 DASH, the iOS wallet's conservative maximum of an
+ * address-to-address transfer. Rust meters the real fee at execution and the SDK offers no
+ * preflight for the pair.
+ */
+internal const val PLATFORM_TO_PLATFORM_FEE_RESERVE_CREDITS = 100_000_000L
+
+/**
+ * The fee reserve, in credits, an Identity → Identity credit transfer keeps out of its balance
+ * ([afterOwnKindFeeReserve]). DPP's `credit_transfer` minimum fee (100 000 credits,
+ * `STATE_TRANSITION_MIN_FEES_VERSION1`) is no bound on the metered processing and storage cost,
+ * which the wallet cannot compute, and the SDK offers no preflight for the pair; so the reserve
+ * errs high, at 0.001 DASH (a thousand times that minimum). It only lowers what may be sent.
+ */
+internal const val IDENTITY_TO_IDENTITY_FEE_RESERVE_CREDITS = 100_000_000L
+
+/**
+ * What a payment of the destination's own kind can send out of [balance] when the pair has no
+ * pre-send Max ([ExternalSendService.maxSendable] is null) yet charges its fee on top of the
+ * amount, so a balance that only equals the amount cannot pay it: Platform → Platform
+ * ([PLATFORM_TO_PLATFORM_FEE_RESERVE_CREDITS]) and Identity → Identity
+ * ([IDENTITY_TO_IDENTITY_FEE_RESERVE_CREDITS]). The amount page bounds the amount by it and
+ * judges the own kind by it when picking the default source. Null for any other pair or an
+ * unknown balance; never below zero. Pure.
+ */
+internal fun afterOwnKindFeeReserve(source: SendBalance, destinationKind: SendBalance, balance: Dash?): Dash? {
+    if (balance == null || source != destinationKind) return null
+    val reserveCredits = when (source) {
+        SendBalance.PLATFORM -> PLATFORM_TO_PLATFORM_FEE_RESERVE_CREDITS
+        SendBalance.IDENTITY -> IDENTITY_TO_IDENTITY_FEE_RESERVE_CREDITS
+        SendBalance.CORE, SendBalance.SHIELDED -> return null
+    }
+    return Dash((balance.duffs - ceilCreditsToDuffs(reserveCredits)).coerceAtLeast(0))
+}
+
+/**
  * Whether [ExternalSendService.maxSendable] of the pair is the largest amount its send
  * accepts, so the amount page must be bounded by it and never by the raw balance (unknown
  * blocks Continue). Platform → Core and Platform → Identity: the first-sorting input keeps a
