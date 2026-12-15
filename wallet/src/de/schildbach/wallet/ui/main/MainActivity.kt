@@ -102,7 +102,8 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         private const val EXTRA_NAVIGATION_DESTINATION = "extra_destination"
         private const val EXTRA_NAVIGATION_ARGS = "extra_destination_args"
         private const val EXTRA_SCANNED_DASH_CONNECT = "extra_scanned_dash_connect"
-        private const val STATE_DESTINATION_PENDING = "destination_pending"
+        private const val STATE_PENDING_DESTINATION = "pending_destination"
+        private const val STATE_PENDING_DESTINATION_ARGS = "pending_destination_args"
 
         fun createIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
@@ -200,8 +201,12 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
     private var timeChangeReceiverRegistered = false
 
-    /** A cold-start destination waits for its retry ([navigateToDestination]); saved with the state. */
-    private var destinationPending = false
+    /**
+     * A cold-start destination waiting for its retry ([navigateToDestination]), saved with the
+     * state together with its arguments: a screen recreated before the retry opens this one, not
+     * the intent the system hands back, which may be an older one.
+     */
+    private var pendingDestination: RequestedDestination? = null
 
     private val timeChangeReceiver = object: BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -257,7 +262,9 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             // An intent delivered while this screen waited for the wallet load came after its
             // saved state, so it was never handled: handled as on a fresh start.
             deliveredWhileWaiting = intentDeliveredWhileWaiting,
-            destinationPending = savedInstanceState?.getBoolean(STATE_DESTINATION_PENDING) == true
+            restoredPending = savedInstanceState?.getInt(STATE_PENDING_DESTINATION, 0)
+                ?.takeIf { it != 0 }
+                ?.let { RequestedDestination(it, savedInstanceState.getBundle(STATE_PENDING_DESTINATION_ARGS)) }
         )
 
         // Prevent showing dialog twice or more when activity is recreated (e.g: rotating device, etc)
@@ -492,7 +499,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         // for the screen created again (LaunchWalletLoadWait, put by super) keeps that state's
         // own pending destination, which this instance's default would overwrite.
         if (skippedWalletSetup) return
-        outState.putBoolean(STATE_DESTINATION_PENDING, destinationPending)
+        pendingDestination?.let {
+            outState.putInt(STATE_PENDING_DESTINATION, it.id)
+            outState.putBundle(STATE_PENDING_DESTINATION_ARGS, it.args)
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -586,36 +596,39 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     }
 
     /**
-     * Opens the destination [intent] asks for ([EXTRA_NAVIGATION_DESTINATION], with
-     * [EXTRA_NAVIGATION_ARGS]). One-shot, as the invite: its extras are removed once it opened,
-     * so a destination such as a contact's payment (DashPayUserBottomSheet's Pay) does not open
-     * again when this screen is recreated. On a cold start the nav host is not ready while
-     * handleIntent runs from onCreate, so it is retried once the view hierarchy is laid out, as
-     * [navigateToConnections] is.
+     * Opens [destination], which [intent] asked for ([EXTRA_NAVIGATION_DESTINATION], with
+     * [EXTRA_NAVIGATION_ARGS]) or an earlier instance saved ([pendingDestination]). One-shot, as
+     * the invite: the intent's extras are removed once it opened, so a destination such as a
+     * contact's payment (DashPayUserBottomSheet's Pay) does not open again when this screen is
+     * recreated. On a cold start the nav host is not ready while handleIntent runs from onCreate,
+     * so it is retried once the view hierarchy is laid out, as [navigateToConnections] is.
      */
-    private fun navigateToDestination(intent: Intent, isRetry: Boolean = false) {
+    private fun navigateToDestination(intent: Intent, destination: RequestedDestination, isRetry: Boolean = false) {
         try {
-            val destination = intent.getIntExtra(EXTRA_NAVIGATION_DESTINATION, 0)
-            val args = intent.getBundleExtra(EXTRA_NAVIGATION_ARGS)
             val navController = findNavController(R.id.nav_host_fragment)
             // A retry's included: the destination on show may be for someone else (a restored
             // screen, then a new intent while it waited).
-            if (!requestedDestinationShown(navController.currentDestination?.id, destination, args != null)) {
-                navController.navigate(destination, args)
+            val shown = requestedDestinationShown(
+                navController.currentDestination?.id,
+                destination.id,
+                destination.args != null
+            )
+            if (!shown) {
+                navController.navigate(destination.id, destination.args)
             }
             intent.removeExtra(EXTRA_NAVIGATION_DESTINATION)
             intent.removeExtra(EXTRA_NAVIGATION_ARGS)
-            destinationPending = false
+            pendingDestination = null
         } catch (e: IllegalStateException) {
             if (!isRetry) {
                 // Saved with this screen's state: if it is recreated before the retry opens the
                 // destination, the recreated screen opens it ([handleIntent]).
-                destinationPending = true
+                pendingDestination = destination
                 window.decorView.post {
                     // A newer intent (onNewIntent) replaced this one before the retry ran: it is
-                    // what the user asked for last, and its own handling owns destinationPending
-                    // (a recreated screen replays only it), so this one is dropped.
-                    if (intent === getIntent()) navigateToDestination(intent, isRetry = true)
+                    // what the user asked for last, and its own handling owns pendingDestination,
+                    // so this one is dropped.
+                    if (intent === getIntent()) navigateToDestination(intent, destination, isRetry = true)
                 }
             } else {
                 log.warn("could not navigate to the requested destination", e)
@@ -628,14 +641,13 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
      * a restart after the process was stopped). Its navigation stack is restored with it, so
      * a destination the launching intent asked for was already opened and is not opened
      * again: the system can hand back the intent as it was first delivered, extras included.
-     * [opensRequestedDestination] has the exceptions ([deliveredWhileWaiting],
-     * [destinationPending]).
+     * [destinationToOpen] has the exceptions ([deliveredWhileWaiting], [restoredPending]).
      */
     private fun handleIntent(
         intent: Intent,
         hasSavedState: Boolean = false,
         deliveredWhileWaiting: Boolean = false,
-        destinationPending: Boolean = false
+        restoredPending: RequestedDestination? = null
     ) {
         if (intent.hasExtra(EXTRA_RESET_BLOCKCHAIN)) {
             goBack(true)
@@ -670,14 +682,16 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             intent.removeExtra(EXTRA_INVITE)
             handleInvite(invite)
         }
-        if (opensRequestedDestination(
-                hasDestination = intent.hasExtra(EXTRA_NAVIGATION_DESTINATION),
-                hasSavedState = hasSavedState,
-                deliveredWhileWaiting = deliveredWhileWaiting,
-                destinationPending = destinationPending
+        val requested = if (intent.hasExtra(EXTRA_NAVIGATION_DESTINATION)) {
+            RequestedDestination(
+                intent.getIntExtra(EXTRA_NAVIGATION_DESTINATION, 0),
+                intent.getBundleExtra(EXTRA_NAVIGATION_ARGS)
             )
-        ) {
-            navigateToDestination(intent)
+        } else {
+            null
+        }
+        destinationToOpen(requested, hasSavedState, deliveredWhileWaiting, restoredPending)?.let {
+            navigateToDestination(intent, it)
         }
         val action = intent.action
         val extras = intent.extras

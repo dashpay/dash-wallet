@@ -19,7 +19,6 @@ package de.schildbach.wallet.ui.payments.send
 
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.dao.DashPayContactRequestDao
-import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.IdentityRepository
@@ -134,22 +133,21 @@ class ContactPayeeLookupTest {
         assertEquals(PayeeLookup.Unavailable, unreadable.lookup("alice"))
         assertEquals(PayeeLookup.Unavailable, unreadable.lookupUserId("aliceId"))
 
-        // The injected read: an identity not loaded and a store that cannot be read is not
-        // "no identity", which would pay the link's address.
-        val identityRepository = mockk<IdentityRepository> { coEvery { hasIdentity() } returns false }
-        val identityConfig = mockk<BlockchainIdentityConfig> {
-            coEvery { getPreservingErrors(BlockchainIdentityConfig.IDENTITY_ID) } throws IOException("datastore")
+        // The injected read: a store that cannot be read is not "no identity", which would pay
+        // the link's address.
+        val identityRepository = mockk<IdentityRepository> {
+            coEvery { hasIdentity() } returns false
+            coEvery { hasIdentityPreservingErrors() } throws IOException("datastore")
         }
         val injected = ContactPayeeLookup(
             mockk<PlatformRepo>(),
             identityRepository,
-            identityConfig,
             mockk<DashPayContactRequestDao>(),
             mockk<ContactPaymentAddressProvider>()
         )
         assertEquals(PayeeLookup.Unavailable, injected.lookup("alice"))
         // Read and absent: no identity, so the link's address is paid.
-        coEvery { identityConfig.getPreservingErrors(BlockchainIdentityConfig.IDENTITY_ID) } returns null
+        coEvery { identityRepository.hasIdentityPreservingErrors() } returns false
         assertEquals(PayeeLookup.NotContact(null), injected.lookup("alice"))
     }
 

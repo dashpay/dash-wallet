@@ -198,7 +198,8 @@ class SendCoinsViewModelContactResubmitTest {
         runner: SendCoinsTaskRunner,
         provider: ContactPaymentAddressProvider = provider(chain),
         gate: LookupGate = LookupGate(),
-        dryRunFails: Boolean = false
+        dryRunFails: Boolean = false,
+        identityReadFailure: Exception? = null
     ): SendCoinsViewModel {
         val wallet = mockk<Wallet>(relaxed = true) {
             every { currentReceiveAddress() } returns Address.fromKey(params, ECKey())
@@ -215,6 +216,11 @@ class SendCoinsViewModelContactResubmitTest {
         }
         val identityRepository = mockk<IdentityRepository>(relaxed = true) {
             coEvery { hasIdentity() } returns true
+            if (identityReadFailure != null) {
+                coEvery { hasIdentityPreservingErrors() } throws identityReadFailure
+            } else {
+                coEvery { hasIdentityPreservingErrors() } returns true
+            }
             coEvery { hasUsername() } returns true
             coEvery { getUsername() } returns "me"
         }
@@ -663,6 +669,39 @@ class SendCoinsViewModelContactResubmitTest {
         assertTrue(error.message.orEmpty().startsWith("Failed to get contact address"))
         // Coroutine stack-trace recovery may copy exceptions (the copy's cause
         // is the original): look for the read failure along the cause chain.
+        assertTrue(
+            "the read failure is kept as the cause",
+            generateSequence(error.cause) { it.cause }.any {
+                it is java.io.IOException && it.message == unreadable.message
+            }
+        )
+        assertFalse(viewModel.everythingPlausible())
+        assertThrows(PayeeNotResolvedException::class.java) {
+            runBlocking { viewModel.signAndSendPayment(Coin.COIN, null) }
+        }
+        assertTrue("nothing was sent", sends.recipients.isEmpty())
+        assertTrue("no address was marked", chain.marks.isEmpty())
+    }
+
+    @Test
+    fun contactScreenInit_identityUnreadable_showsTheIdentityError_andNothingIsSendable() {
+        // hasIdentity reads an unreadable stored id as "no identity", which would pay the link's
+        // own address instead of the contact's: an unreadable one resolves nothing.
+        val chain = FakeDashjChain(keys)
+        val sends = Sends()
+        val unreadable = java.io.IOException("identity store unreadable")
+        val viewModel = buildViewModel(chain, succeedingRunner(sends), identityReadFailure = unreadable)
+
+        var shown: SendException? = null
+        runBlocking {
+            try {
+                viewModel.initPaymentIntent(PaymentIntent.fromUserId(contactUserId))
+            } catch (ex: SendException) {
+                shown = ex
+            }
+        }
+
+        val error = requireNotNull(shown) { "the screen shows the identity error" }
         assertTrue(
             "the read failure is kept as the cause",
             generateSequence(error.cause) { it.cause }.any {

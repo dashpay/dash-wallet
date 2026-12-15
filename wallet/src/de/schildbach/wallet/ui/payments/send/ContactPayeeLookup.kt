@@ -19,7 +19,6 @@ package de.schildbach.wallet.ui.payments.send
 
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.dao.DashPayContactRequestDao
-import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddressProvider
@@ -100,16 +99,12 @@ class ContactPayeeLookup internal constructor(
     constructor(
         platformRepo: PlatformRepo,
         identityRepository: IdentityRepository,
-        identityConfig: BlockchainIdentityConfig,
         contactRequestDao: DashPayContactRequestDao,
         addressProvider: ContactPaymentAddressProvider
     ) : this(
-        // IdentityRepository.hasIdentity reads the stored id as absent when the store cannot be
-        // read, which would pay the link's address: read it again, throwing on that failure.
-        hasIdentity = {
-            identityRepository.hasIdentity() ||
-                identityConfig.getPreservingErrors(BlockchainIdentityConfig.IDENTITY_ID) != null
-        },
+        // Not hasIdentity, which reads a stored id it cannot read as absent: that would pay the
+        // link's address.
+        hasIdentity = identityRepository::hasIdentityPreservingErrors,
         ownUsername = { if (identityRepository.hasUsername()) identityRepository.getUsername() else null },
         localUser = platformRepo::localContactByNormalizedUsername,
         localUserById = platformRepo::getLocalUserDataByUserId,

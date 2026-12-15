@@ -17,24 +17,30 @@
 
 package de.schildbach.wallet.ui.main
 
+import android.os.Bundle
+
+/** A destination [MainActivity] is asked to open: its navigation [id] and [args]. */
+internal class RequestedDestination(val id: Int, val args: Bundle?)
+
 /**
- * Whether [MainActivity] opens the destination its intent asks for ([hasDestination]) while it
- * is created. A fresh start opens it. A screen recreated with its saved state ([hasSavedState])
- * restores its navigation stack, which already holds that destination, so it is not opened
- * again, except:
- *  - [deliveredWhileWaiting]: the intent came while the screen waited for the wallet load,
- *    after its saved state, so it was never handled;
- *  - [destinationPending]: the screen was recreated before its cold-start retry opened the
- *    destination, so the restored stack does not have it.
+ * Which destination [MainActivity] opens while it is created, if any: [requested], the one its
+ * intent asks for, or [restoredPending], one an earlier instance saved because the screen was
+ * recreated before its cold-start retry opened it. A fresh start opens [requested]. A screen
+ * recreated with its saved state ([hasSavedState]) restores its navigation stack, which already
+ * holds what its intent asked for, and the system may hand back an older intent than the one it
+ * handled last: only [restoredPending] opens. Except [deliveredWhileWaiting]: the intent came
+ * while the screen waited for the wallet load, after its saved state, so it was never handled
+ * and, the user's latest request, it opens ([restoredPending] when it asks for none).
  */
-internal fun opensRequestedDestination(
-    hasDestination: Boolean,
+internal fun <T : Any> destinationToOpen(
+    requested: T?,
     hasSavedState: Boolean,
     deliveredWhileWaiting: Boolean,
-    destinationPending: Boolean
-): Boolean {
-    val restoring = hasSavedState && !deliveredWhileWaiting
-    return hasDestination && (!restoring || destinationPending)
+    restoredPending: T?
+): T? = when {
+    !hasSavedState -> requested
+    deliveredWhileWaiting -> requested ?: restoredPending
+    else -> restoredPending
 }
 
 /**
