@@ -598,10 +598,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             val args = intent.getBundleExtra(EXTRA_NAVIGATION_ARGS)
             val navController = findNavController(R.id.nav_host_fragment)
             // Already showing it does not stack a second copy: Home (the start destination,
-            // which createIntent asks for on every launch, warm or cold), or a retried cold
-            // start. A destination with arguments (a contact's payment) still opens on a warm
-            // launch: the one on show may be for someone else.
-            val shown = navController.currentDestination?.id == destination && (isRetry || args == null)
+            // which createIntent asks for on every launch, warm or cold). A destination with
+            // arguments (a contact's payment) always opens, a retry's included: the one on show
+            // may be for someone else (a restored screen, then a new intent while it waited).
+            val shown = navController.currentDestination?.id == destination && args == null
             if (!shown) {
                 navController.navigate(destination, args)
             }
