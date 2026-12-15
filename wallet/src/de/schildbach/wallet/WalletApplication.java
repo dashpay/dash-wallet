@@ -106,6 +106,7 @@ import org.dash.wallet.integrations.coinbase.service.CoinBaseClientConstants;
 import ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy;
 import ch.qos.logback.core.util.FileSize;
 import de.schildbach.wallet.security.SecurityInitializer;
+import de.schildbach.wallet.service.InactivityReminderBalance;
 import de.schildbach.wallet.service.PeriodicAlarmTier;
 import de.schildbach.wallet.service.BlockchainStateDataProvider;
 import de.schildbach.wallet.service.TxDisplayCacheService;
@@ -1300,7 +1301,9 @@ public class WalletApplication extends MultiDexApplication
                 log.warn("refusing to install a created or restored wallet: a saved wallet is already installed");
                 return WalletInstallResult.ALREADY_INSTALLED;
             }
-            return setWallet(newWallet) ? WalletInstallResult.INSTALLED : WalletInstallResult.REFUSED;
+            // Forgot-PIN recovery restores the same seed, so its stored balance stays.
+            return setWalletLocked(newWallet, !replaceInstalled)
+                    ? WalletInstallResult.INSTALLED : WalletInstallResult.REFUSED;
         }
     }
 
@@ -1308,11 +1311,16 @@ public class WalletApplication extends MultiDexApplication
         // Outside the lock: the deferred load must never wait on it.
         awaitDeferredWalletLoadForMutation();
         synchronized (walletInstallLock) {
-            return setWalletLocked(newWallet);
+            return setWalletLocked(newWallet, false);
         }
     }
 
-    private boolean setWalletLocked(Wallet newWallet) throws GeneralSecurityException, IOException {
+    /**
+     * @param forgetStoredBalance true for a created or restored wallet: the stored last-known
+     *   balance is the previous wallet's (a restore from the recovery screen keeps settings).
+     */
+    private boolean setWalletLocked(Wallet newWallet, boolean forgetStoredBalance)
+            throws GeneralSecurityException, IOException {
         if (isWalletReplacementRefused()) {
             log.warn("refusing to install a created or restored wallet: a wipe marker is on disk");
             return false;
@@ -1335,6 +1343,11 @@ public class WalletApplication extends MultiDexApplication
         // may be published from it or from the wallet it replaces (see
         // committedWallet). Under the backup-write lock, so a write that
         // checked the previous wallet is current finishes first.
+        // After the wipe-guard check, so a refused install keeps it, and before the new
+        // wallet is published, so nothing reads it as this one's.
+        if (forgetStoredBalance) {
+            InactivityReminderBalance.forgetStoredBalance(walletUIConfig, config);
+        }
         AtomicFileWriter.runExclusive(() -> this.wallet = newWallet);
         // Outside the lock above (a listener writes through AtomicFileWriter):
         // what the previous wallet file held durably is not in this one.
@@ -1691,7 +1704,7 @@ public class WalletApplication extends MultiDexApplication
         }, "wallet-startup-maintenance").start();
 
         // setup WalletBalanceObserver
-        walletBalanceObserver = new WalletBalanceObserver(wallet, walletUIConfig);
+        walletBalanceObserver = new WalletBalanceObserver(wallet, walletUIConfig, config);
 
         // Parity-free cutover (QA directive): make the SDK L1-primary from the FIRST
         // launch for EVERY wallet — UPGRADES included, not just fresh create/restore
