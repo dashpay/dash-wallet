@@ -253,7 +253,9 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
         handleIntent(
             intent,
-            restoring = savedInstanceState != null,
+            // An intent delivered while this screen waited for the wallet load came after its
+            // saved state, so it was never handled: handled as on a fresh start.
+            restoring = savedInstanceState != null && !intentDeliveredWhileWaiting,
             destinationPending = savedInstanceState?.getBoolean(STATE_DESTINATION_PENDING) == true
         )
 
@@ -611,7 +613,12 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
                 // Saved with this screen's state: if it is recreated before the retry opens the
                 // destination, the recreated screen opens it ([handleIntent]).
                 destinationPending = true
-                window.decorView.post { navigateToDestination(intent, isRetry = true) }
+                window.decorView.post {
+                    // A newer intent (onNewIntent) replaced this one before the retry ran: it is
+                    // what the user asked for last, and its own handling owns destinationPending
+                    // (a recreated screen replays only it), so this one is dropped.
+                    if (intent === getIntent()) navigateToDestination(intent, isRetry = true)
+                }
             } else {
                 log.warn("could not navigate to the requested destination", e)
             }

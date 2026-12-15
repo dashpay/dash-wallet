@@ -1058,7 +1058,8 @@ class ExternalSendViewModel internal constructor(
      * The contact [userId] (the profile sheet's Pay): resolved to their contact address, then
      * the amount step opens on it, Core only ([ExternalSendUIState.sources]). Until then the
      * screen says it is checking, and a failed lookup offers a retry ([onRetryPayee]).
-     * [restoreAmount]: a process restore, which brings back the amount the user had typed.
+     * [restoreAmount]: a process restore, which brings back the amount the user had typed,
+     * also when its first lookup failed and the user retries.
      */
     private fun seedContact(userId: String, restoreAmount: Boolean) {
         payeeJob?.cancel()
@@ -1110,7 +1111,10 @@ class ExternalSendViewModel internal constructor(
         val state = _uiState.value
         if (state.payee !is PayeeLookup.Unavailable) return
         state.contactUserId?.let {
-            seedContact(it, restoreAmount = false)
+            // Still before the amount step: the amount saved for it is a restore's whose first
+            // lookup failed (nothing else saves one before it opens), so it is brought back once
+            // the contact resolves. On the amount step a re-resolve keeps the form as it is.
+            seedContact(it, restoreAmount = state.step != ExternalSendStep.AMOUNT)
             return
         }
         val destination = state.destination ?: return

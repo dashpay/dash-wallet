@@ -104,8 +104,14 @@ class ContactPayeeLookupTest {
         assertEquals(PayeeLookup.NotContact(aliceStranger), lookup(local = { aliceStranger }).lookup("alice"))
         assertEquals(PayeeLookup.NotContact(aliceStranger), lookup(network = { aliceStranger }).lookup("alice"))
         assertEquals(PayeeLookup.NotContact(null), lookup().lookup("alice"))
-        // A failed profile search only loses the profile: the local data says "not a contact".
-        assertEquals(PayeeLookup.NotContact(null), lookup(network = { throw IOException("offline") }).lookup("alice"))
+        // A failed profile search cannot say "not a contact" (it finds the contacts whose profile
+        // is not stored yet): nothing is paid until it is read.
+        assertEquals(PayeeLookup.Unavailable, lookup(network = { throw IOException("offline") }).lookup("alice"))
+        // A stranger stored locally is never searched for.
+        assertEquals(
+            PayeeLookup.NotContact(aliceStranger),
+            lookup(local = { aliceStranger }, network = { throw IOException("offline") }).lookup("alice")
+        )
         // Without an identity of ours nothing is looked up.
         assertEquals(PayeeLookup.NotContact(null), lookup(hasIdentity = false, local = { aliceContact }).lookup("alice"))
         assertTrue(askedTargets.isEmpty())

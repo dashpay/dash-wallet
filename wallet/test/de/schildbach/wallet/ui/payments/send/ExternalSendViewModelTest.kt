@@ -2281,6 +2281,29 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun aRestoredChosenContact_whoseLookupFailsFirst_keepsAnExactMax_throughTheRetry() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = oneDash
+        val saved = SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId"))
+        val contact = PayeeLookup.Contact(contactUserData, contactAddress)
+        val first = buildViewModel(saved, contactPayees = contactResolver { contact })
+        first.onMaxClick()
+        assertTrue(first.uiState.value.isMax)
+
+        // Process recreation whose first lookup cannot be read; the user retries.
+        var answer: PayeeLookup = PayeeLookup.Unavailable
+        val restored = buildViewModel(saved, contactPayees = contactResolver { answer })
+        assertEquals(PayeeLookup.Unavailable, restored.uiState.value.payee)
+        answer = contact
+        restored.onRetryPayee()
+        with(restored.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertTrue(isMax)
+            assertEquals(oneDash, amount)
+        }
+    }
+
+    @Test
     fun theReceipt_offersTheProfileOfThePaymentItShows_notTheOpenForms() {
         service.balances.getValue(SendBalance.CORE).value = twoDash
         val gate = CompletableDeferred<ExternalSendResult>()
