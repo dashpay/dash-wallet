@@ -101,7 +101,7 @@ class AppConnectPlanTest {
         val original = plan().copy(grants = requested, proposedGrants = requested)
         val uri = com.google.gson.JsonParser.parseReader(javaClass.getResourceAsStream("/app-connect-vectors.json")!!.reader())
             .asJsonObject.getAsJsonObject("request")["uri"].asString
-        val decoded = de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri.parseKeyRequest(uri)
+        val decoded = de.schildbach.wallet.ui.more.connections.protocol.parseVectorRequest(uri)
         val request = decoded.copy(appConnect = decoded.appConnect!!.copy(auth = requested))
         for (budget in AppConnectPresets.budgets) for (days in AppConnectPresets.lifetimeDays) {
             val chosen = original.withLimits(budget, time + days * day)

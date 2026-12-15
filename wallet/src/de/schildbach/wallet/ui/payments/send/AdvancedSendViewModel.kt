@@ -45,7 +45,7 @@ data class AdvancedSendUIState(val showSendToUsername: Boolean = false, val adva
 
 /** What a scanned QR code leads to on the Advanced Send tab. */
 sealed class AdvancedScanAction {
-    /** A DashConnect `dash-key:` / `dash-st:` code, for the Connections screen. */
+    /** A DashConnect code (`dashpay://connect`, or a refused `dash-key:` / `dash-st:`), for the Connections screen. */
     data class DashConnect(val input: String) : AdvancedScanAction()
 
     /**

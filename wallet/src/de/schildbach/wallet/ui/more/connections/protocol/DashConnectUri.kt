@@ -17,7 +17,6 @@
 
 package de.schildbach.wallet.ui.more.connections.protocol
 
-import org.bitcoinj.core.Base58
 import java.util.Locale
 
 /**
@@ -41,10 +40,8 @@ enum class DashConnectNetwork(val code: String) {
  */
 class DashConnectUriException(message: String) : Exception(message)
 
-data class DashStRequest(val transitionBytes: ByteArray, val network: DashConnectNetwork)
-
 /**
- * A parsed `dash-key:` login request. Operational entry points require the v2 [appConnect] payload.
+ * A parsed App Connect login request. Operational entry points require the v2 [appConnect] payload.
  * The [label] is
  * UNAUTHENTICATED — it is a claim by the app about itself and MUST be treated as
  * spoofable in the UI.
@@ -84,24 +81,27 @@ data class DashKeyRequest(
 }
 
 /**
- * Parser for the DashConnect login URI scheme. Pure and Android-free.
+ * Parser for DashConnect URIs. Pure and Android-free.
  *
- * Rules enforced:
- *  - scheme literal followed by `:` and NO `//` authority component
- *  - the `?` query separator must be present
- *  - query params `n` and `v` are both required; `v` must equal `2` for login
- *  - `n` must decode to a known network; callers additionally gate on the wallet's active network
- *  - the body between `:` and `?` is plain Base58 (NO checksum)
+ * Only `dashpay://connect` carries a login request. The older `dash-key:` (login) and `dash-st:`
+ * (token purchase or key registration) schemes are refused on every network by their scheme alone,
+ * with [LEGACY_CODE_ERROR]: the App Connect DIP (dashpay/dips#181) forbids them on mainnet, and
+ * refusing them everywhere lets an app's developer find that out while testing on testnet or a devnet.
+ * Both schemes stay recognised by [isConnectUri] so that such a code or link reaches the Connections
+ * screen and its user sees why it was refused.
  */
 object DashConnectUri {
 
-    const val KEY_SCHEME = "dash-key:"
-    const val ST_SCHEME = "dash-st:"
+    private const val KEY_SCHEME = "dash-key:"
+    private const val ST_SCHEME = "dash-st:"
+    private val LEGACY_SCHEMES = listOf(KEY_SCHEME, ST_SCHEME)
 
     const val DASHPAY_PREFIX = "dashpay://"
     const val CONNECT_VERB = "connect"
     const val INVITE_VERB = "invite"
     const val NEEDS_NEWER_WALLET_ERROR = "This link needs a newer version of the wallet"
+    const val LEGACY_CODE_ERROR = "This app uses an older kind of code that this wallet no longer accepts. " +
+        "Ask the app for a DashPay connect link or code."
     private const val MAX_CONNECT_URI_BYTES = 4096
     private const val MAX_CONNECT_R_CHARS = 1366
     private const val MAX_CONNECT_R_BYTES = 1024
@@ -111,38 +111,14 @@ object DashConnectUri {
     const val LEGACY_KEY_REQUEST_ERROR = "Unsupported legacy connection request. Generate a new QR code."
 
     /**
-     * Parses and validates a `dash-key:` login-request URI. Returns a [DashKeyRequest] with the
-     * validated compressed ephemeral public key (guaranteed on-curve), 32-byte contract id, and
-     * the (unauthenticated) label.
-     *
-     * @throws DashConnectUriException on any malformed input or validation failure.
-     */
-    fun parseKeyRequest(uri: String): DashKeyRequest {
-        if (uri.length > 4096) throw DashConnectUriException("Connection QR is too large")
-        if (!isKeyUri(uri) || uri.startsWith("dash-key://") || '#' in uri || '?' !in uri)
-            throw DashConnectUriException("Invalid connection link")
-        try {
-            val query = AppConnectParser.query(uri.substringAfter('?'))
-            if (query["v"] == "1") throw DashConnectUriException(LEGACY_KEY_REQUEST_ERROR)
-            if (query["v"] != VERSION.toString()) throw DashConnectUriException("Unsupported connection version")
-            val network = DashConnectNetwork.fromCode(query["n"])
-                ?: throw DashConnectUriException("Unknown network")
-            return AppConnectParser.parse(decodeBase58(uri.substringAfter(KEY_SCHEME).substringBefore('?')),
-                network, query["cb"])
-        } catch (e: DashConnectUriException) { throw e }
-        catch (e: Exception) { throw DashConnectUriException("Invalid connection request") }
-    }
-
-    /**
      * Parses a `dashpay://connect` request (App Connect DIP, "connect URI"). The body after `r=` is
-     * the same request v2 body as the `dash-key:` carrier and goes through the same
-     * [AppConnectParser]; only the wrapper differs.
+     * a request v2 body, decoded by [AppConnectParser].
      *
      * Rules: scheme and host compared case-insensitively; path empty or a single `/`; no userinfo,
      * port or fragment; query split on `&` and form-decoded; a repeated `v`, `n`, `r` or `cb` is
      * invalid; unknown parameters are ignored; `v` is exactly `2`; `r` is REQUIRED canonical
      * base64url (at most 1,366 characters, 1,024 bytes); the whole URI is at most 4,096 bytes,
-     * checked before anything is decoded. `cb` keeps the `dash-key:` rules, enforced by
+     * checked before anything is decoded. `cb` is an absolute HTTPS URL, enforced by
      * [AppConnectParser.parse]. The caller still compares [DashKeyRequest.network] with the
      * wallet's network before doing any network read.
      *
@@ -187,19 +163,26 @@ object DashConnectUri {
     }
 
     /**
-     * Parses a request from either carrier: `dash-key:` or `dashpay://connect`. `dash-st:` is not a
-     * login request and is refused here, as before.
+     * Parses a scanned or opened DashConnect request. Only `dashpay://connect` is accepted; a
+     * `dash-key:` or `dash-st:` code fails with [LEGACY_CODE_ERROR] whatever its network or version.
      */
     fun parseRequest(uri: String): DashKeyRequest = when {
-        isKeyUri(uri) -> parseKeyRequest(uri)
+        isLegacyUri(uri) -> throw DashConnectUriException(LEGACY_CODE_ERROR)
         isDashPayVerbUri(uri) -> parseConnectRequest(uri)
         else -> throw DashConnectUriException("Not a DashConnect QR code")
     }
 
-    /** True if [uri] uses the `dash-key:` scheme. */
-    fun isKeyUri(uri: String): Boolean = uri.startsWith(KEY_SCHEME)
-
-    fun isStUri(uri: String): Boolean = uri.startsWith(ST_SCHEME)
+    /**
+     * True for a `dash-key:` or `dash-st:` code, by its scheme alone and in any letter case (RFC 3986
+     * schemes are case-insensitive). Only ASCII letters are folded, so a look-alike such as the Kelvin
+     * sign for `k` does not match.
+     */
+    fun isLegacyUri(uri: String): Boolean = LEGACY_SCHEMES.any { scheme ->
+        uri.length >= scheme.length && scheme.indices.all { i ->
+            val c = uri[i]
+            (if (c in 'A'..'Z') c + ('a' - 'A') else c) == scheme[i]
+        }
+    }
 
     /** True for `dashpay://connect...`, comparing scheme and host case-insensitively. */
     fun isDashPayConnectUri(uri: String): Boolean = dashPayVerb(uri) == CONNECT_VERB
@@ -210,7 +193,7 @@ object DashConnectUri {
      */
     fun isDashPayVerbUri(uri: String): Boolean = dashPayVerb(uri)?.let { it.isNotEmpty() && it != INVITE_VERB } == true
 
-    fun isConnectUri(uri: String): Boolean = isKeyUri(uri) || isStUri(uri) || isDashPayVerbUri(uri)
+    fun isConnectUri(uri: String): Boolean = isLegacyUri(uri) || isDashPayVerbUri(uri)
 
     /** The lowercased verb (host) of a `dashpay://` URI, or null when [uri] is not one. */
     private fun dashPayVerb(uri: String): String? {
@@ -254,27 +237,5 @@ object DashConnectUri {
         require(accumulator == 0) { "Non-canonical base64url trailing bits" }
         require(written <= maxBytes) { "Decoded value too large" }
         return out
-    }
-
-    fun parseStRequest(uri: String): DashStRequest {
-        if (uri.length > 6144 || !isStUri(uri) || uri.startsWith("dash-st://") || '#' in uri)
-            throw DashConnectUriException("Invalid or oversized dash-st link")
-        val body = uri.substringAfter(ST_SCHEME).substringBefore('?')
-        if ('?' !in uri || body.isEmpty() || body.length > 5594)
-            throw DashConnectUriException("Invalid dash-st payload")
-        val params = try { AppConnectParser.query(uri.substringAfter('?')) }
-        catch (error: Exception) { throw DashConnectUriException("Invalid dash-st query") }
-        if (params["v"] != "1") throw DashConnectUriException("Unsupported dash-st version")
-        val network = DashConnectNetwork.fromCode(params["n"])
-            ?: throw DashConnectUriException("Unknown dash-st network")
-        val bytes = decodeBase58(body)
-        if (bytes.isEmpty() || bytes.size > 4096) throw DashConnectUriException("Invalid dash-st payload size")
-        return DashStRequest(bytes, network)
-    }
-
-    private fun decodeBase58(body: String): ByteArray = try {
-        Base58.decode(body) // plain Base58, no checksum
-    } catch (ex: Exception) {
-        throw DashConnectUriException("Invalid Base58 payload")
     }
 }

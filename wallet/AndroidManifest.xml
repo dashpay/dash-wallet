@@ -127,8 +127,9 @@
             android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
 
-            <!-- DashConnect: login and wallet-operation URIs from scanners and browsers
-                 route to the Connections screen for validation and explicit approval. -->
+            <!-- DashConnect: the older dash-key: and dash-st: schemes stay registered only so that
+                 a link of an older app opens the Connections screen, which refuses it on every
+                 network and tells the user to ask the app for a DashPay connect link. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
 

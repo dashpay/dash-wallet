@@ -5,6 +5,7 @@ import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.PlatformService
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
+import de.schildbach.wallet.ui.more.connections.protocol.parseVectorRequest
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -39,7 +40,7 @@ class AppConnectOwnershipTest {
     private val app = mockk<DataContract>(relaxed = true)
     private val profile = mockk<DataContract>(relaxed = true)
     private val vector = JsonParser.parseReader(javaClass.getResourceAsStream("/app-connect-vectors.json")!!.reader()).asJsonObject
-    private val decoded = DashConnectUri.parseKeyRequest(vector.getAsJsonObject("request")["uri"].asString)
+    private val decoded = parseVectorRequest(vector.getAsJsonObject("request")["uri"].asString)
     private val groupRequest = decoded.copy(appConnect = decoded.appConnect!!.copy(createdAt = System.currentTimeMillis()))
     private val request = groupRequest.copy(appConnect = groupRequest.appConnect!!.let { raw ->
         raw.copy(auth = listOf(raw.auth.first().copy(kind = 0, securityLevel = 2, id = groupRequest.contractId)) + raw.auth.drop(1))

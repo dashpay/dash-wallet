@@ -35,10 +35,11 @@ checksums are enforced as described under the DashJ release below.
 
 ## Lifecycle
 
-Only v2 login requests are supported, carried by `dashpay://connect` or `dash-key:`. Legacy v1 links are rejected
+Only v2 login requests are supported, carried by `dashpay://connect`. Legacy v1 request bodies are rejected
 at parsing and again before session preparation or approval, including retries.
 There is no synthesized legacy grant or legacy response-encryption fallback.
-This does not affect the separate `dash-st:` v1 token-purchase format or
+The older `dash-key:` and `dash-st:` codes are refused on every network (see
+[Wallet Operation Links](#wallet-operation-links)). This does not affect
 record-based revocation of previously registered application keys.
 
 Preparation proves app/target ownership, encryption opt-in, identity hint and
@@ -186,35 +187,29 @@ open only after a separate, explicit host confirmation.
 
 ## Wallet Operation Links
 
-The same v2 request body is also accepted as
+A v2 request body is accepted only as
 `dashpay://connect?v=2&n=<m|t|d>&r=<base64url body>[&cb=<https URL>]` (App Connect DIP,
-dashpay/dips#181), from the scanners and as an Android browsable link. `dashpay://invite` is
+dashpay/dips#181), from the scanners and as an Android browsable link. `n=t` selects testnet and
+`n=m` mainnet; the network must match the running wallet. `dashpay://invite` is
 unchanged and still goes to the invitation handler; any other `dashpay://` verb (for example
 `sign`) is refused with a "needs a newer version of the wallet" message. `r` must be canonical
 base64url (no padding, no `+` or `/`, no non-zero trailing bits). It is at most 1,366 characters
-and decodes to at most 1,024 bytes, and the whole URI is at most 4,096 bytes.
+and decodes to at most 1,024 bytes, and the whole URI is at most 4,096 bytes. This is a custom URI
+scheme, not a verified HTTPS App Link, and does not authenticate the calling app.
 
-`dash-key:<payload>?n=d&v=2` and `dash-st:<payload>?n=d&v=1` are registered as
-Android browsable links and are also accepted by the wallet scanners. `n=t`
-selects testnet and `n=m` mainnet; the network must match the running wallet. These are custom URI schemes, not verified HTTPS App Links, and do
-not authenticate the calling app.
+The older `dash-key:` (login) and `dash-st:` (token purchase or login key registration) codes are
+refused on every network, by their scheme alone and in any letter case, whatever their version or
+`n=`. The DIP forbids both on mainnet; refusing them on testnet and devnets as well lets an app's
+developer find out while testing, instead of after release. Both schemes stay registered as
+Android browsable links, and the Connections, Send and Pay scanners still route them to the
+Connections screen, so the user sees "This app uses an older kind of code that this wallet no
+longer accepts. Ask the app for a DashPay connect link or code." The refusal comes before the
+username and busy checks: a wallet without a username, or with an approval already open, shows the
+same message and keeps that approval.
 
-`dash-st:` currently accepts only a single unsigned token direct purchase.
-The native decoder rejects trailing bytes, extra operations, grouped actions,
-fee increases, signed payloads, and mismatched token IDs. Other operations,
-including legacy login key registration, are rejected; login remains one QR.
-The wallet displays the payer identity, token and contract IDs, quantity using
-proof-verified token decimals, and maximum cost in Platform credits. Approval
-rechecks the wallet/identity and denomination, then rebuilds the operation with
-the original operation nonce and the wallet's unbound CRITICAL key. Incoming bytes are never
-signed. Network fees are additional to the purchase-price ceiling.
-
-Before submission the wallet persists a scoped receipt. Neither an SDK error
-after submission starts nor an affected-state proof justifies retrying a credit
-debit. The UI reports submitted or outcome unknown, not proof of execution,
-and the same request is blocked across restarts. Denial before approval never
-signs or broadcasts anything. Tips, key revocation and limit raises via
-`dash-st:` need their own parsers and consent flows; they are not yet supported.
+Token purchases from an app's code are therefore no longer offered, with no replacement until the
+wallet supports `dashpay://sign`. Purchase receipts written by earlier versions are kept and still
+count among the wallet's retained Connect records.
 
 The scoped Connect authorization and purchase-replay audit survives the app's
 wallet reset/wipe, while unscoped legacy rows and ordinary wallet settings are cleared.

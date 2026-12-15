@@ -114,7 +114,7 @@ class PlatformDashConnectRepository @Inject constructor(
 
     override suspend fun parseQr(qrContent: String): DashConnectQr {
         checkNetwork()
-        // Either carrier (dash-key: or dashpay://connect) carries the same request body.
+        // Refuses dash-key: and dash-st: codes on every network; only dashpay://connect is parsed.
         val request = DashConnectUri.parseRequest(qrContent.trim())
         if (request.network != walletNetwork()) throw DashConnectUriException("QR network does not match wallet network")
         request.appConnect?.requireFresh(System.currentTimeMillis())
@@ -124,22 +124,6 @@ class PlatformDashConnectRepository @Inject constructor(
     override suspend fun prepareLogin(request: DashKeyRequest): AppConnectPlan {
         checkNetwork()
         return session.prepare(request)
-    }
-
-    override suspend fun prepareTokenPurchase(request: de.schildbach.wallet.ui.more.connections.protocol.DashStRequest): TokenPurchaseApproval {
-        checkNetwork()
-        check(request.network == walletNetwork()) { "QR network does not match wallet network" }
-        return session.prepareTokenPurchase(request)
-    }
-
-    override suspend fun approveTokenPurchase(approval: TokenPurchaseApproval) {
-        checkNetwork()
-        session.submitTokenPurchase(approval)
-    }
-
-    override suspend fun setupPurchaseSigningKey(approval: TokenPurchaseApproval) {
-        checkNetwork()
-        session.setupPurchaseSigningKey(approval)
     }
 
     override suspend fun approveLogin(request: DashKeyRequest): DAppConnection =
