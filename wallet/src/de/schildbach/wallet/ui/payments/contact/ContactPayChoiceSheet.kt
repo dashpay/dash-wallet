@@ -1,0 +1,231 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package de.schildbach.wallet.ui.payments.contact
+
+import android.content.res.Configuration
+import android.os.Bundle
+import android.view.View
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import androidx.core.os.BundleCompat
+import androidx.core.os.bundleOf
+import androidx.fragment.app.FragmentActivity
+import androidx.fragment.app.FragmentManager
+import androidx.fragment.app.setFragmentResult
+import androidx.fragment.app.viewModels
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dagger.hilt.android.AndroidEntryPoint
+import de.schildbach.wallet.database.entity.DashPayProfile
+import de.schildbach.wallet_test.R
+import org.dash.wallet.common.databinding.DialogComposeSheetBinding
+import org.dash.wallet.common.ui.components.ActionItem
+import org.dash.wallet.common.ui.components.DashWalletTheme
+import org.dash.wallet.common.ui.components.Menu
+import org.dash.wallet.common.ui.components.MyImages
+import org.dash.wallet.common.ui.components.Style
+import org.dash.wallet.common.ui.components.TopNavBase
+import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
+import org.dash.wallet.common.ui.dialogs.OffsetDialogFragment
+import org.dash.wallet.common.ui.viewBinding
+
+/**
+ * The Core / Shielded choice for a contact (MO-1244), opened by picking a contact in Send to
+ * username and by Pay on a contact's profile, before any amount is entered. Figma 7391:53127
+ * ('Bottom sheet "Send > Sent to"'), with iOS's status line under Shielded
+ * (`ContactPayChoiceSheet.swift`).
+ *
+ * The host shows it on its child FragmentManager ([show]) and gets the choice back as a fragment
+ * result ([REQUEST_KEY]): Core continues to the host's own Core payment; Shielded to the
+ * placeholder ([showShieldedComingSoon]) until the amount screen exists.
+ */
+@AndroidEntryPoint
+class ContactPayChoiceSheet : OffsetDialogFragment(org.dash.wallet.common.R.layout.dialog_compose_sheet) {
+
+    companion object {
+        const val TAG = "contact_pay_choice"
+        const val REQUEST_KEY = "ContactPayChoiceSheet_result"
+        const val KEY_CHOICE = "choice"
+        const val KEY_CONTACT_USER_ID = "contact_user_id"
+        const val CHOICE_CORE = "core"
+        const val CHOICE_SHIELDED = "shielded"
+
+        private const val ARG_PROFILE = "profile"
+
+        fun newInstance(profile: DashPayProfile) = ContactPayChoiceSheet().apply {
+            arguments = bundleOf(ARG_PROFILE to profile)
+        }
+
+        /** Show the choice for [profile] on [fragmentManager], once: a second tap while it is up does nothing. */
+        fun show(fragmentManager: FragmentManager, profile: DashPayProfile) {
+            if (fragmentManager.findFragmentByTag(TAG) != null || fragmentManager.isStateSaved) return
+            newInstance(profile).show(fragmentManager, TAG)
+        }
+
+        /** The Shielded choice's placeholder until the amount and confirm screens land (MO-1246/1247). */
+        fun showShieldedComingSoon(activity: FragmentActivity) {
+            AdaptiveDialog.create(
+                R.drawable.ic_info_blue,
+                activity.getString(R.string.contact_pay_choice_shielded),
+                activity.getString(R.string.contact_pay_choice_shielded_coming_soon),
+                activity.getString(R.string.button_ok)
+            ).show(activity)
+        }
+    }
+
+    override val backgroundStyle: Int = R.style.PrimaryBackground
+    override val expandToContent: Boolean = true
+
+    private val binding by viewBinding(DialogComposeSheetBinding::bind)
+    private val viewModel by viewModels<ContactPayChoiceViewModel>()
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        val profile = arguments?.let { BundleCompat.getParcelable(it, ARG_PROFILE, DashPayProfile::class.java) }
+        if (profile == null) {
+            dismissAllowingStateLoss()
+            return
+        }
+        viewModel.open(profile)
+        binding.composeContainer.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+        binding.composeContainer.setContent {
+            DashWalletTheme {
+                val state by viewModel.uiState.collectAsStateWithLifecycle()
+                ContactPayChoiceContent(
+                    state = state,
+                    onClose = ::dismiss,
+                    onCore = { choose(CHOICE_CORE, state.contactUserId) },
+                    onShielded = { choose(CHOICE_SHIELDED, state.contactUserId) },
+                    onCheckAgain = viewModel::recheck
+                )
+            }
+        }
+    }
+
+    private fun choose(choice: String, contactUserId: String) {
+        setFragmentResult(REQUEST_KEY, bundleOf(KEY_CHOICE to choice, KEY_CONTACT_USER_ID to contactUserId))
+        dismiss()
+    }
+}
+
+/** The Shielded row's status line: what a private payment does, or why it cannot be chosen now. */
+@Composable
+private fun shieldedStatus(shielded: ShieldedAvailability): String = stringResource(
+    when (shielded) {
+        ShieldedAvailability.Checking -> R.string.contact_pay_choice_checking
+        is ShieldedAvailability.Available -> R.string.contact_pay_choice_shielded_available
+        ShieldedAvailability.CouldNotCheck -> R.string.contact_pay_choice_could_not_check
+        is ShieldedAvailability.Unavailable -> when (shielded.reason) {
+            ShieldedUnavailableReason.NOT_PUBLISHED -> R.string.contact_pay_choice_not_published
+            ShieldedUnavailableReason.USERNAME_MOVED -> R.string.contact_pay_choice_username_moved
+            ShieldedUnavailableReason.EARLIER_PAYMENT_PENDING -> R.string.contact_pay_choice_payment_pending
+            ShieldedUnavailableReason.USERNAME_UNKNOWN -> R.string.contact_pay_choice_username_unknown
+        }
+    }
+)
+
+/**
+ * Figma 7391:53127: a 74 dp toolbar (centered "Send to", close at the end), then the 380 dp menu
+ * 10 dp below with the Core and Shielded balance Action items.
+ */
+@Composable
+internal fun ContactPayChoiceContent(
+    state: ContactPayChoiceUIState,
+    onClose: () -> Unit,
+    onCore: () -> Unit,
+    onShielded: () -> Unit,
+    onCheckAgain: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(74.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            TopNavBase(
+                leadingPart = false,
+                trailingIcon = MyImages.NavBarClose,
+                trailingContentDescription = stringResource(R.string.contact_pay_choice_close),
+                onTrailingClick = onClose,
+                title = stringResource(R.string.contact_pay_choice_title)
+            )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        Menu {
+            val coreAvailable = state.core == CoreAvailability.Available
+            ActionItem(
+                title = stringResource(R.string.contact_pay_choice_core),
+                icon = org.dash.wallet.common.R.drawable.ic_dash_blue_filled,
+                enabled = coreAvailable,
+                subtitle = if (state.core == CoreAvailability.CouldNotCheck) {
+                    stringResource(R.string.contact_pay_choice_could_not_check)
+                } else {
+                    null
+                },
+                onClick = onCore
+            )
+            val shielded = state.shielded
+            val couldNotCheck = shielded == ShieldedAvailability.CouldNotCheck
+            ActionItem(
+                title = stringResource(R.string.contact_pay_choice_shielded),
+                icon = R.drawable.ic_shielded_balance,
+                // Could not be checked keeps the row live for its Check again button only.
+                enabled = shielded is ShieldedAvailability.Available || couldNotCheck,
+                subtitle = shieldedStatus(shielded),
+                subtitleMaxLines = 2,
+                trailingButtonText = if (couldNotCheck) stringResource(R.string.contact_pay_choice_check_again) else null,
+                trailingButtonStyle = Style.TintedBlue,
+                onTrailingButtonClick = if (couldNotCheck) onCheckAgain else null,
+                onClick = if (shielded is ShieldedAvailability.Available) onShielded else null
+            )
+        }
+        // content.wrapper's 60 dp bottom padding holds Figma's 34 dp home indicator, which the
+        // sheet's system-bar inset replaces here.
+        Spacer(modifier = Modifier.height(26.dp))
+    }
+}
+
+@Preview(name = "Pay choice light", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_NO)
+@Preview(name = "Pay choice dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun ContactPayChoicePreview() {
+    DashWalletTheme {
+        ContactPayChoiceContent(
+            state = ContactPayChoiceUIState(
+                username = "bob",
+                core = CoreAvailability.Available,
+                shielded = ShieldedAvailability.CouldNotCheck
+            ),
+            onClose = {},
+            onCore = {},
+            onShielded = {},
+            onCheckAgain = {}
+        )
+    }
+}

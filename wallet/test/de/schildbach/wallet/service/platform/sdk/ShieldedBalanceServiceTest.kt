@@ -59,6 +59,9 @@ import org.dashfoundation.dashsdk.persistence.entities.ShieldedActivityEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntity
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
+import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
+import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipientChange
+import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -307,6 +310,28 @@ class ShieldedBalanceServiceTest {
 
         override suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
             identityBalance(prepareCalls.get() > 0)
+
+        /** Every tip review the service asked for: wallet id, username, contact id. */
+        val tipReviews = java.util.Collections.synchronizedList(mutableListOf<Triple<ByteArray, String, ByteArray>>())
+
+        /** The SDK's tip review answer; throws to refuse. */
+        @Volatile
+        var tipReview: () -> ShieldedTipReview = {
+            ShieldedTipReview(
+                recipient = ShieldedTipRecipient(ByteArray(32) { 1 }, ByteArray(ORCHARD_RAW_ADDRESS_SIZE) { 2 }),
+                change = ShieldedTipRecipientChange.New,
+                unresolved = false
+            )
+        }
+
+        override suspend fun reviewShieldedTip(
+            walletId: ByteArray,
+            username: String,
+            contactIdentityId: ByteArray
+        ): ShieldedTipReview {
+            tipReviews += Triple(walletId, username, contactIdentityId)
+            return tipReview()
+        }
 
         /** Suspending hook inside the prover warm-up — the last suspend before ready (review 2026-09-27). */
         var onWarmUpSuspend: suspend () -> Unit = {}
@@ -1800,6 +1825,46 @@ class ShieldedBalanceServiceTest {
             job.cancel()
         }
         return values.toList()
+    }
+
+    @Test
+    fun reviewShieldedTip_runtimeNotReady_isUnknown_andAsksTheSdkNothing() = runBlocking {
+        val source = readySource()
+        val service = service(source, enabled = false)
+
+        assertNull(service.reviewShieldedTip("bob", ownIdentityBase58))
+        assertTrue(source.tipReviews.isEmpty())
+    }
+
+    @Test
+    fun reviewShieldedTip_passesTheReadyWalletAndTheContactId_andReturnsTheReview() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+
+        val result = service.reviewShieldedTip("bob", ownIdentityBase58)
+
+        assertNotNull(result)
+        assertEquals(walletIdHex, result?.walletIdHex)
+        assertFalse(result?.review?.unresolved ?: true)
+        val (walletId, username, contactId) = source.tipReviews.single()
+        assertArrayEquals(ByteArray(32) { 0xab.toByte() }, walletId)
+        assertEquals("bob", username)
+        assertArrayEquals(org.bitcoinj.core.Base58.decode(ownIdentityBase58), contactId)
+    }
+
+    @Test
+    fun reviewShieldedTip_propagatesTheSdkRefusal() = runBlocking {
+        val source = readySource()
+        source.tipReview = { throw DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch("moved") }
+        val service = service(source)
+
+        val thrown = try {
+            service.reviewShieldedTip("bob", ownIdentityBase58)
+            null
+        } catch (e: DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch) {
+            e
+        }
+        assertNotNull(thrown)
     }
 
     @Test

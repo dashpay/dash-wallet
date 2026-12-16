@@ -42,6 +42,8 @@ import de.schildbach.wallet.ui.*
 import de.schildbach.wallet.ui.dashpay.user.DashPayUserBottomSheet
 import de.schildbach.wallet.ui.main.MainViewModel
 import de.schildbach.wallet.ui.payments.PaymentsFragment.Companion.ARG_SOURCE
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceSheet
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet.ui.util.InputParser
 import de.schildbach.wallet_test.R
@@ -59,6 +61,7 @@ import org.dash.wallet.common.ui.viewBinding
 import org.dash.wallet.common.util.KeyboardUtil
 import org.dash.wallet.common.util.observe
 import org.dash.wallet.common.util.safeNavigate
+import javax.inject.Inject
 
 enum class ContactsScreenMode {
     SEARCH_CONTACTS,
@@ -122,6 +125,8 @@ class ContactsFragment : Fragment(),
     private var initialSearch = true
     private var searchEventSent = false
 
+    @Inject lateinit var contactPayChoiceGate: ContactPayChoiceGate
+
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View? {
         return inflater.inflate(R.layout.fragment_contacts_root, container, false)
     }
@@ -137,6 +142,17 @@ class ContactsFragment : Fragment(),
         ) { _, bundle ->
             if (bundle.getBoolean(DashPayUserBottomSheet.KEY_CHANGED, false)) {
                 searchContacts()
+            }
+        }
+        // The Core / Shielded choice (MO-1244) is shown on this fragment's child FragmentManager.
+        childFragmentManager.setFragmentResultListener(
+            ContactPayChoiceSheet.REQUEST_KEY,
+            viewLifecycleOwner
+        ) { _, bundle ->
+            val contactUserId = bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USER_ID)
+            when (bundle.getString(ContactPayChoiceSheet.KEY_CHOICE)) {
+                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) payOnCore(contactUserId)
+                ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.showShieldedComingSoon(requireActivity())
             }
         }
         // blockchainIdentity LiveData is populated asynchronously from DataStore.
@@ -507,9 +523,23 @@ class ContactsFragment : Fragment(),
                 DashPayUserBottomSheet.newInstance(usernameSearchResult).show(requireActivity())
             }
             ContactsScreenMode.SELECT_CONTACT -> {
-                handleString(usernameSearchResult.toContactRequest!!.toUserId, true, R.string.scan_to_pay_username_dialog_message)
+                val contactUserId = usernameSearchResult.toContactRequest?.toUserId ?: return
+                // MO-1244: with the shielded runtime on, an established contact gets the Core /
+                // Shielded choice first; otherwise (or when the flag cannot be read) Core, as before.
+                viewLifecycleOwner.lifecycleScope.launch {
+                    if (contactPayChoiceGate.isEnabled()) {
+                        ContactPayChoiceSheet.show(childFragmentManager, usernameSearchResult.dashPayProfile)
+                    } else {
+                        payOnCore(contactUserId)
+                    }
+                }
             }
         }
+    }
+
+    /** The contact payment on Core: SendCoins with the contact's identity id, as Send to username always did. */
+    private fun payOnCore(contactUserId: String) {
+        handleString(contactUserId, true, R.string.scan_to_pay_username_dialog_message)
     }
 
     override fun onAcceptRequest(usernameSearchResult: UsernameSearchResult, position: Int) {
