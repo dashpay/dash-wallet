@@ -2119,6 +2119,72 @@ class ShieldedBalanceServiceTest {
         }
     }
 
+    /**
+     * Round-2 pre-review blocker: the reader outlives a manager replacement, so its "already
+     * proved" flag must not either. After an Available read, a replaced manager that reports the
+     * account Unverified again is proved once more, and the amount comes back. Before the fix
+     * the reader had proved it once for its lifetime and stayed Unknown.
+     */
+    @Test
+    fun identityBalance_unverifiedAgainAfterTheManagerIsReplaced_isProvedAgain() = runBlocking {
+        val source = readySource()
+        val credits = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        // The current manager has proved the account once a proof was made since it came up.
+        val provesBeforeThisManager = java.util.concurrent.atomic.AtomicInteger(0)
+        source.identityBalance = {
+            if (source.prepareCalls.get() > provesBeforeThisManager.get()) {
+                ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, credits.get())
+            } else {
+                ShieldedIdentityBalance.Unverified
+            }
+        }
+        val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) }, sweepScope = identityScope)
+        assertTrue(service.ensureShieldedReady())
+        val firstManager = source.passResults
+        withTimeout(5_000) { while (firstManager.subscriptionCount.value == 0) delay(10) }
+
+        // The reader runs on one thread the test can hold, so it misses the A -> null -> A.
+        val readerThread = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val readerDispatcher = readerThread.asCoroutineDispatcher()
+        val values = java.util.Collections.synchronizedList(mutableListOf<IdentityShieldedBalance>())
+        val reader = launch(readerDispatcher) {
+            service.observeIdentityShieldedBalance().collect { values += it }
+        }
+        try {
+            withTimeout(5_000) {
+                while (values.lastOrNull() != IdentityShieldedBalance.Known(Dash(1_000L))) delay(5)
+            }
+            assertEquals(1, source.prepareCalls.get())
+
+            val hold = java.util.concurrent.CountDownLatch(1)
+            readerThread.execute { hold.await() }
+            try {
+                service.stop()
+                // A replaced manager that has not proved the account: reads are Unverified again.
+                provesBeforeThisManager.set(source.prepareCalls.get())
+                val secondManager = MutableSharedFlow<ShieldedPassResult>(extraBufferCapacity = 64)
+                source.passResults = secondManager
+                assertTrue(service.ensureShieldedReady())
+                withTimeout(5_000) { while (secondManager.subscriptionCount.value == 0) delay(10) }
+            } finally {
+                hold.countDown()
+            }
+
+            credits.set(2_000_000L)
+            withTimeout(5_000) {
+                while (values.lastOrNull() != IdentityShieldedBalance.Known(Dash(2_000L))) {
+                    source.passResults.tryEmit(passOk(walletId = walletIdBytes))
+                    delay(20)
+                }
+            }
+            assertEquals(2, source.prepareCalls.get())
+        } finally {
+            // Joined before the thread goes: shutdownNow would drop the reader's queued resumption.
+            reader.cancelAndJoin()
+            readerDispatcher.close()
+        }
+    }
+
     private fun ownershipEntry(kindTag: Int, counterparty: ByteArray = ByteArray(0), identityId: ByteArray = ByteArray(0)) =
         toShieldedActivityEntry(
             activity(entryId = 1, direction = 1, status = 1, kindTag = kindTag, fee = 1L, hasFee = true)

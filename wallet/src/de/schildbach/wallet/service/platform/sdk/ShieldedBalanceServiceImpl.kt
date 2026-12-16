@@ -2896,8 +2896,11 @@ class ShieldedBalanceServiceImpl internal constructor(
      * Unknown first, then one read of [identityId]'s account balance now and after every
      * successful sync pass of [walletId], as re-published in [passResults] (a newer pass cancels
      * a read still waiting). The first `Unverified` proves the account
-     * ([ShieldedSource.prepareIdentityAccount]) and reads again; one after that stays unknown. A busy read emits nothing (the last value stands) and is
-     * retried after [identityBalanceBusyRetryMs]. Any other failure fails the flow.
+     * ([ShieldedSource.prepareIdentityAccount]) and reads again; one after that stays unknown.
+     * An `Available` read ends that episode: a later `Unverified` (a replaced SDK manager that
+     * has not proved the account) is proved once again. A busy read emits nothing (the last
+     * value stands) and is retried after [identityBalanceBusyRetryMs]. Any other failure fails
+     * the flow.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun identityShieldedBalanceReads(
@@ -2925,6 +2928,8 @@ class ShieldedBalanceServiceImpl internal constructor(
                         prepared.set(true)
                         continue
                     }
+                    // One proof per Unverified episode, not per reader lifetime.
+                    if (read is ShieldedIdentityBalance.Available) prepared.set(false)
                     emit(identityShieldedBalanceOf(read))
                     break
                 }
