@@ -53,6 +53,7 @@ import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
+import org.dash.wallet.features.exploredash.repository.CardsRelayOrderLookupError
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
@@ -403,7 +404,13 @@ class GiftCardDetailsViewModel @Inject constructor(
                     log.error("not logged in to DashSpend ($providerName) while attempting to fetch gift card info")
                     _uiState.update {
                         it.copy(
-                            error = CTXSpendException(ResourceString(R.string.log_in_to_ctxspend_account))
+                            error = CTXSpendException(ResourceString(R.string.log_in_to_ctxspend_account)),
+                            // CardsRelay shows an order only to the email that placed it
+                            notice = if (isCardsRelay) {
+                                ResourceString(R.string.gift_card_sign_in_to_see_order, listOf(providerName))
+                            } else {
+                                it.notice
+                            }
                         )
                     }
                     cancelTicker()
@@ -627,7 +634,31 @@ class GiftCardDetailsViewModel @Inject constructor(
                     }
 
                     _uiState.update { newState }
+                } catch (ex: CancellationException) {
+                    throw ex
                 } catch (ex: Exception) {
+                    val lookupError = if (isCardsRelay) cardsRelayLookupError(ex) else null
+                    when (lookupError) {
+                        // CardsRelay's side or the connection: keep polling, and keep the user signed in
+                        CardsRelayOrderLookupError.TEMPORARY -> {
+                            log.warn("CardsRelay order lookup failed for now: {}", ex.message)
+                            return@withContext
+                        }
+                        CardsRelayOrderLookupError.SIGN_IN_AGAIN, CardsRelayOrderLookupError.OTHER_ACCOUNT -> {
+                            cancelTicker()
+                            log.error("CardsRelay order lookup refused: {}", lookupError)
+                            val notice = if (lookupError == CardsRelayOrderLookupError.SIGN_IN_AGAIN) {
+                                R.string.gift_card_sign_in_to_see_order
+                            } else {
+                                R.string.gift_card_order_other_account
+                            }
+                            _uiState.update {
+                                it.copy(error = ex, notice = ResourceString(notice, listOf(providerName)))
+                            }
+                            return@withContext
+                        }
+                        null -> {}
+                    }
                     if (retries > 0) {
                         retries--
                         return@withContext
@@ -832,6 +863,22 @@ class GiftCardDetailsViewModel @Inject constructor(
             AnalyticsConstants.DashSpend.MERCHANT_NAME,
             mapOf(AnalyticsConstants.Parameter.VALUE to giftCard.merchantName)
         )
+    }
+
+    /**
+     * What a failed CardsRelay lookup means, or null to handle it like any other failure (also when
+     * whether the user is still signed in cannot be read).
+     */
+    private suspend fun cardsRelayLookupError(ex: Exception): CardsRelayOrderLookupError? {
+        val isSignedIn = try {
+            cardsRelayRepository.isUserSignedIn()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("could not read the CardsRelay sign-in state: {}", e::class.java.simpleName)
+            return null
+        }
+        return CardsRelayOrderLookupError.of(ex, isSignedIn)
     }
 
     private fun cancelTicker() {

@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
@@ -1052,6 +1053,16 @@ class DashSpendViewModel @Inject constructor(
 
     suspend fun verifyEmail(provider: GiftCardProviderType, code: String): Boolean {
         return providers[provider]?.verifyEmail(code) == true
+    }
+
+    /**
+     * Asks [provider] to email a new sign-in code to the address the current sign-in started with.
+     * False when there is no such address (the user has to start the sign-in again).
+     */
+    suspend fun resendCode(provider: GiftCardProviderType): Boolean {
+        val repository = providers[provider] ?: return false
+        val email = repository.userEmail.first()?.takeIf { it.isNotBlank() } ?: return false
+        return repository.login(email)
     }
 
     suspend fun logout(provider: GiftCardProviderType) {

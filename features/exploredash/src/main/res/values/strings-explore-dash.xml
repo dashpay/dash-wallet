@@ -311,4 +311,30 @@
     <string name="explore_show_all_locations">Show all locations (%d)</string>
     <string name="provider">Provider</string>
     <string name="save">Save</string>
+    <!-- CardsRelay sign-in (email and one-time code) -->
+    <string name="sign_in_send_new_code">Send a new code</string>
+    <string name="sign_in_new_code_sent">We sent a new code to your email. It expires after 10 minutes.</string>
+    <plurals name="sign_in_code_invalid_attempts_left">
+        <item quantity="one">That code is wrong. You have %d attempt left.</item>
+        <item quantity="other">That code is wrong. You have %d attempts left.</item>
+    </plurals>
+    <string name="sign_in_code_invalid_no_attempts_left">That code is wrong, and no attempts are left. Please send a new code.</string>
+    <string name="sign_in_code_expired">This code has expired. Please send a new code.</string>
+    <string name="sign_in_too_many_attempts">Too many wrong codes. Please wait %s, then send a new code.</string>
+    <string name="sign_in_too_many_attempts_no_wait">Too many wrong codes. Please wait a few minutes, then send a new code.</string>
+    <string name="sign_in_rate_limited">Too many requests. Please try again in %s.</string>
+    <string name="sign_in_rate_limited_no_wait">Too many requests. Please try again in a few minutes.</string>
+    <string name="sign_in_temporarily_unavailable">%s is temporarily unavailable. Please try again in a few minutes.</string>
+    <string name="sign_in_invalid_email">Please enter a valid email address.</string>
+    <string name="sign_in_invalid_code">Please enter the 6-digit code from the email.</string>
+    <plurals name="sign_in_wait_seconds">
+        <item quantity="one">%d second</item>
+        <item quantity="other">%d seconds</item>
+    </plurals>
+    <plurals name="sign_in_wait_minutes">
+        <item quantity="one">%d minute</item>
+        <item quantity="other">%d minutes</item>
+    </plurals>
+    <string name="gift_card_sign_in_to_see_order">Sign in to %s with the email you used to buy this card to see it.</string>
+    <string name="gift_card_order_other_account">%s did not find this order for the email you are signed in with. Sign in with the email you used to buy this card to see it.</string>
 </resources>

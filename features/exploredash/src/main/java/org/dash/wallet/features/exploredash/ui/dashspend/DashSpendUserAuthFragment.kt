@@ -31,6 +31,8 @@ import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
@@ -42,6 +44,8 @@ import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.databinding.FragmentDashSpendUserAuthBinding
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
+import org.dash.wallet.features.exploredash.repository.CardsRelaySignInError
+import org.dash.wallet.features.exploredash.repository.RetryWait
 import org.dash.wallet.features.exploredash.utils.exploreViewModels
 import org.slf4j.LoggerFactory
 import retrofit2.HttpException
@@ -50,6 +54,9 @@ import retrofit2.HttpException
 class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_auth) {
     companion object {
         private val log = LoggerFactory.getLogger(DashSpendUserAuthFragment::class.java)
+
+        /** How long "Send a new code" stays off after a code was sent: CardsRelay allows 5 codes an hour. */
+        private const val RESEND_COOLDOWN_SECONDS = 30
     }
 
     private val binding by viewBinding(FragmentDashSpendUserAuthBinding::bind)
@@ -132,6 +139,11 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     binding.input.setAutofillHints("")
+                }
+
+                if (args.service == GiftCardProviderType.CardsRelay) {
+                    binding.resendCodeButton.isVisible = true
+                    binding.resendCodeButton.setOnClickListener { resendCode(args.service) }
                 }
             }
             else -> {}
@@ -221,14 +233,20 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                 } else {
                     errorMessage = getString(R.string.login_error_title, provider.name)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log.error(
                     "DashSpend: error during signup/login to ${provider.name}: ${e::class.simpleName} - ${e.message}",
                     e
                 )
 
-                val message = when (e) {
-                    is HttpException -> e.response()?.errorBody()?.string()
+                val signInError = signInErrorOf(provider, e)
+                val message = when {
+                    signInError != null -> signInErrorMessage(signInError, provider, isCodeStep = false)
+                    // CardsRelay's own text is not for display; its other refusals get the generic message
+                    provider == GiftCardProviderType.CardsRelay -> getString(R.string.login_error_title, provider.name)
+                    e is HttpException -> e.response()?.errorBody()?.string()
                     else -> e.message ?: e::class.simpleName
                 }
                 errorMessage = message ?: getString(R.string.error)
@@ -270,20 +288,106 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                     viewModel.logEvent(AnalyticsConstants.DashSpend.UNSUCCESSFUL_LOGIN)
                     showVerifyError(getString(R.string.loading_error))
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log.error(
                     "DashSpend: verify code failed for ${provider.name}: ${e::class.simpleName} - ${e.message}",
                     e
                 )
                 viewModel.logEvent(AnalyticsConstants.DashSpend.UNSUCCESSFUL_LOGIN)
-                // Only a genuine rejection of the entered code (HTTP 400) is the user's fault;
-                // transient/server/transport errors get a generic message instead of "wrong code".
-                val isInvalidCode = e is CTXSpendException && e.errorCode == 400
-                showVerifyError(getString(if (isInvalidCode) R.string.invaild_code else R.string.loading_error))
+                val signInError = signInErrorOf(provider, e)
+                if (signInError != null) {
+                    showVerifyError(signInErrorMessage(signInError, provider, isCodeStep = true))
+                } else {
+                    // Only a genuine rejection of the entered code (HTTP 400) is the user's fault;
+                    // transient/server/transport errors get a generic message instead of "wrong code".
+                    val isInvalidCode = e is CTXSpendException && e.errorCode == 400
+                    showVerifyError(getString(if (isInvalidCode) R.string.invaild_code else R.string.loading_error))
+                }
             }
             hideLoading()
         }
     }
+
+    private var resendJob: Job? = null
+
+    /** Emails a new code (CardsRelay). The button stays off while it runs and for a while after. */
+    private fun resendCode(provider: GiftCardProviderType) {
+        if (resendJob?.isActive == true) {
+            return
+        }
+        binding.resendCodeButton.isEnabled = false
+        // View-scoped for the same reason as authUser().
+        resendJob = viewLifecycleOwner.lifecycleScope.launch {
+            var cooldownSeconds = 0
+            try {
+                if (viewModel.resendCode(provider)) {
+                    applyNewValue("")
+                    binding.descLabel.setText(R.string.sign_in_new_code_sent)
+                    cooldownSeconds = RESEND_COOLDOWN_SECONDS
+                } else {
+                    // no email to send it to: the sign-in has to start again
+                    showVerifyError(getString(R.string.login_error_title, provider.name))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.error(
+                    "DashSpend: sending a new code failed for ${provider.name}: ${e::class.simpleName} - ${e.message}"
+                )
+                val signInError = signInErrorOf(provider, e)
+                showVerifyError(
+                    signInError?.let { signInErrorMessage(it, provider, isCodeStep = true) }
+                        ?: getString(R.string.loading_error)
+                )
+                cooldownSeconds = when (signInError) {
+                    is CardsRelaySignInError.RateLimited -> signInError.wait?.seconds ?: 0
+                    is CardsRelaySignInError.TooManyAttempts -> signInError.wait?.seconds ?: 0
+                    else -> 0
+                }
+            }
+            if (cooldownSeconds > 0) {
+                // CardsRelay's own wait, capped: the code limit resets within the hour
+                delay(cooldownSeconds.coerceAtMost(3600) * 1000L)
+            }
+            binding.resendCodeButton.isEnabled = true
+        }
+    }
+
+    /** The CardsRelay sign-in refusal behind [e]; null for other providers and other failures. */
+    private fun signInErrorOf(provider: GiftCardProviderType, e: Exception): CardsRelaySignInError? =
+        if (provider == GiftCardProviderType.CardsRelay) CardsRelaySignInError.of(e) else null
+
+    private fun signInErrorMessage(
+        error: CardsRelaySignInError,
+        provider: GiftCardProviderType,
+        isCodeStep: Boolean
+    ): String = when (error) {
+        is CardsRelaySignInError.CodeInvalid -> when (val left = error.attemptsLeft) {
+            null -> getString(R.string.invaild_code)
+            0 -> getString(R.string.sign_in_code_invalid_no_attempts_left)
+            else -> resources.getQuantityString(R.plurals.sign_in_code_invalid_attempts_left, left, left)
+        }
+        CardsRelaySignInError.CodeExpired -> getString(R.string.sign_in_code_expired)
+        is CardsRelaySignInError.TooManyAttempts -> error.wait?.let {
+            getString(R.string.sign_in_too_many_attempts, waitText(it))
+        } ?: getString(R.string.sign_in_too_many_attempts_no_wait)
+        is CardsRelaySignInError.RateLimited -> error.wait?.let {
+            getString(R.string.sign_in_rate_limited, waitText(it))
+        } ?: getString(R.string.sign_in_rate_limited_no_wait)
+        CardsRelaySignInError.TemporarilyUnavailable ->
+            getString(R.string.sign_in_temporarily_unavailable, provider.name)
+        CardsRelaySignInError.InvalidInput ->
+            getString(if (isCodeStep) R.string.sign_in_invalid_code else R.string.sign_in_invalid_email)
+    }
+
+    private fun waitText(wait: RetryWait): String =
+        resources.getQuantityString(
+            if (wait.inMinutes) R.plurals.sign_in_wait_minutes else R.plurals.sign_in_wait_seconds,
+            wait.amount,
+            wait.amount
+        )
 
     private fun showVerifyError(message: String) {
         binding.inputWrapper.isErrorEnabled = true

@@ -51,6 +51,7 @@ import org.dash.wallet.features.exploredash.ui.dashspend.DashSpendViewModel
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestRule
@@ -119,6 +120,7 @@ class DashSpendViewModelTest {
     private fun viewModel(
         piggyCardsRepository: DashSpendRepository,
         ctxRepository: DashSpendRepository = mock(),
+        cardsRelayRepository: DashSpendRepository = mock(),
         providers: List<GiftCardProvider> = listOf(cachedCtxRow, cachedPiggyCardsRow),
         balance: Dash = Dash.ZERO,
         sendPaymentService: SendPaymentService = mock(),
@@ -140,7 +142,7 @@ class DashSpendViewModelTest {
         val repositoryFactory = mock<DashSpendRepositoryFactory> {
             on { create(eq(GiftCardProviderType.CTX)) } doReturn ctxRepository
             on { create(eq(GiftCardProviderType.PiggyCards)) } doReturn piggyCardsRepository
-            on { create(eq(GiftCardProviderType.CardsRelay)) } doReturn mock<DashSpendRepository>()
+            on { create(eq(GiftCardProviderType.CardsRelay)) } doReturn cardsRelayRepository
         }
 
         return DashSpendViewModel(
@@ -508,5 +510,28 @@ class DashSpendViewModelTest {
             }
             assertEquals(cachedPiggyCardsRow, untouched)
         }
+    }
+
+    @Test
+    fun aNewCode_isSentToTheEmailTheSignInStartedWith(): Unit = runBlocking {
+        val cardsRelay = mock<DashSpendRepository> {
+            on { userEmail } doReturn flowOf("user@example.com")
+            onBlocking { login(any()) } doReturn true
+        }
+        val viewModel = viewModel(mock(), cardsRelayRepository = cardsRelay)
+
+        assertTrue(viewModel.resendCode(GiftCardProviderType.CardsRelay))
+        verify(cardsRelay).login("user@example.com")
+    }
+
+    @Test
+    fun noNewCode_isRequestedWithoutAnEmail(): Unit = runBlocking {
+        val cardsRelay = mock<DashSpendRepository> {
+            on { userEmail } doReturn flowOf(null)
+        }
+        val viewModel = viewModel(mock(), cardsRelayRepository = cardsRelay)
+
+        assertFalse(viewModel.resendCode(GiftCardProviderType.CardsRelay))
+        verify(cardsRelay, never()).login(any())
     }
 }
