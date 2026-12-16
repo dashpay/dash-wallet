@@ -18,6 +18,8 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import de.schildbach.wallet.database.entity.DashPayProfile
+import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
+import de.schildbach.wallet.payments.FundingSelectionLock
 import de.schildbach.wallet.service.platform.DashPayProfileWriteLock
 import de.schildbach.wallet.service.platform.work.PublishWorkDecision
 import de.schildbach.wallet.service.platform.work.publishWorkDecision
@@ -26,7 +28,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -101,6 +108,9 @@ class ShieldedAddressPublisherTest {
         var enabled = true
         var identity: String? = IDENTITY
         var walletIdHex = WALLET
+
+        /** The wallet bound now; null = the one [prepareAddress] reports. */
+        var boundWallet: String? = null
         var address = ADDRESS
         var runtimeReady = true
         var supported: () -> Boolean = { true }
@@ -112,7 +122,7 @@ class ShieldedAddressPublisherTest {
         var beforeRead: suspend () -> Unit = {}
 
         /** The write's outcome; by default it lands on [platform] and is Broadcast. */
-        var onWrite: (Write) -> SdkWriteResult<String?> = { land(it) }
+        var onWrite: suspend (Write) -> SdkWriteResult<String?> = { land(it) }
 
         var recorded: String? = null
         val calls: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
@@ -136,6 +146,8 @@ class ShieldedAddressPublisherTest {
 
         override suspend fun shieldedEnabled(): Boolean = enabled
         override suspend fun publishableIdentityId(): String? = identity
+
+        override suspend fun boundWalletIdHex(): String? = boundWallet ?: walletIdHex
 
         override suspend fun prepareAddress(identityId: String): PreparedIdentityShieldedAddress? {
             calls += "prepare"
@@ -183,7 +195,9 @@ class ShieldedAddressPublisherTest {
 
     private val lock = DashPayProfileWriteLock()
 
-    private fun publisher(source: FakeSource) = ShieldedAddressPublisher(source, lock)
+    private val funding = FundingSelectionLock()
+
+    private fun publisher(source: FakeSource) = ShieldedAddressPublisher(source, lock, funding)
 
     private fun target(network: String = NETWORK, wallet: String = WALLET, identity: String = IDENTITY) =
         ShieldedAddressPublishTarget(network, wallet, identity)
@@ -495,7 +509,19 @@ class ShieldedAddressPublisherTest {
     fun publishableIdentity_needsAConfirmedUsername() {
         assertEquals(IDENTITY, publishableIdentity(IDENTITY, "DONE", "alice"))
         assertEquals(IDENTITY, publishableIdentity(IDENTITY, "DONE_AND_DISMISS", "alice"))
+        // A contested name in its vote, with no confirmed instant secondary name: not yet.
         assertNull(publishableIdentity(IDENTITY, "VOTING", "alice"))
+        assertNull(publishableIdentity(IDENTITY, "VOTING", "alice", "alice2", null))
+        assertNull(publishableIdentity(IDENTITY, "VOTING", "alice", "alice2", "NOT_PRESENT"))
+        assertNull(publishableIdentity(IDENTITY, "VOTING", "alice", " ", "CONFIRMED"))
+        assertNull(publishableIdentity(IDENTITY, "VOTING", "alice", null, "CONFIRMED"))
+        // ...with a confirmed secondary name the identity is usable (hasUsername): publish.
+        assertEquals(IDENTITY, publishableIdentity(IDENTITY, "VOTING", "alice", "alice2", "CONFIRMED"))
+        // A confirmed secondary name counts only while the vote runs.
+        assertNull(publishableIdentity(IDENTITY, "USERNAME_REGISTERING", "alice", "alice2", "CONFIRMED"))
+        assertNull(publishableIdentity(" ", "VOTING", "alice", "alice2", "CONFIRMED"))
+        // An unknown secondary status is unknown, not "unconfirmed".
+        assertNotNull(runCatching { publishableIdentity(IDENTITY, "VOTING", "alice", "alice2", "BOGUS") }.exceptionOrNull())
         assertNull(publishableIdentity(IDENTITY, "USERNAME_REGISTERING", "alice"))
         assertNull(publishableIdentity(IDENTITY, "DONE", null))
         assertNull(publishableIdentity(IDENTITY, "DONE", " "))
@@ -505,7 +531,157 @@ class ShieldedAddressPublisherTest {
         assertNotNull(runCatching { publishableIdentity(IDENTITY, "BOGUS", "alice") }.exceptionOrNull())
     }
 
+    @Test
+    fun publishableIdentity_ofTheStoredRecord_readsTheSecondaryName() = runBlocking {
+        val values: List<Pair<androidx.datastore.preferences.core.Preferences.Key<String>, String>> = listOf(
+            Pair(BlockchainIdentityConfig.IDENTITY_ID, IDENTITY),
+            Pair(BlockchainIdentityConfig.CREATION_STATE, "VOTING"),
+            Pair(BlockchainIdentityConfig.USERNAME, "alice"),
+            Pair(BlockchainIdentityConfig.USERNAME_SECONDARY, "alice2"),
+            Pair(BlockchainIdentityConfig.USERNAME_SECONDARY_REGISTRATION_STATUS, "CONFIRMED")
+        )
+        val config = mockk<BlockchainIdentityConfig>()
+        for ((key, value) in values) {
+            coEvery { config.getPreservingErrors(key) } returns value
+            every { config.observePreservingErrors(key) } returns flowOf(value)
+        }
+
+        assertEquals(IDENTITY, config.publishableIdentityOrThrow())
+        assertEquals(IDENTITY, config.observePublishableIdentity().first())
+    }
+
+    // ── Reset Wallet ─────────────────────────────────────────────────────
+
+    @Test
+    fun aWipeRaisedBeforeThePass_noReadNoWrite_nothingRecorded_notRetried() = runBlocking {
+        val source = FakeSource().apply { platform = profile(shielded = null) }
+        funding.raiseWipeBarrier()
+
+        val outcome = publisher(source).publish(target())
+
+        assertEquals(ShieldedAddressPublishOutcome.WalletWiped(mayHaveBeenWritten = false), outcome)
+        assertEquals(PublishWorkDecision.FAILURE, publishWorkDecision(outcome, 0))
+        assertTrue(source.calls.isEmpty())
+        assertNull(source.recorded)
+    }
+
+    @Test
+    fun aWipeRaisedWhileThePassWaitsForTheProfileLock_refusesIt_beforeAnyRead() = runBlocking {
+        val source = FakeSource().apply { platform = profile(shielded = null) }
+        val editHolds = CompletableDeferred<Unit>()
+        val editMayFinish = CompletableDeferred<Unit>()
+        val edit = launch(Dispatchers.Default) {
+            lock.withLock {
+                editHolds.complete(Unit)
+                editMayFinish.await()
+            }
+        }
+        editHolds.await()
+        val publish = async(Dispatchers.Default) { publisher(source).publish(target()) }
+        withTimeout(5_000) { while (!source.calls.contains("support")) yield() }
+
+        funding.raiseWipeBarrier()
+        editMayFinish.complete(Unit)
+        edit.join()
+
+        assertEquals(
+            ShieldedAddressPublishOutcome.WalletWiped(mayHaveBeenWritten = false),
+            withTimeout(5_000) { publish.await() }
+        )
+        assertFalse(source.calls.contains("read"))
+        assertTrue(source.writes.isEmpty())
+        assertNull(source.recorded)
+        assertFalse(lock.isLocked)
+    }
+
+    @Test
+    fun aWipeDuringTheWrite_cancelsIt_drains_andIsNeverSuccess() = runBlocking {
+        val writing = CompletableDeferred<Unit>()
+        val never = CompletableDeferred<Unit>()
+        val source = FakeSource().apply {
+            platform = profile(shielded = null)
+            onWrite = {
+                writing.complete(Unit)
+                never.await() // the native write, until the wipe cancels it
+                SdkWriteResult.Broadcast("{}")
+            }
+        }
+        val publish = async(Dispatchers.Default) { publisher(source).publish(target()) }
+        withTimeout(5_000) { writing.await() }
+
+        funding.raiseWipeBarrier()
+        withTimeout(5_000) { funding.awaitWipeDrained() }
+
+        val outcome = withTimeout(5_000) { publish.await() }
+        assertEquals(ShieldedAddressPublishOutcome.WalletWiped(mayHaveBeenWritten = true), outcome)
+        assertEquals(PublishWorkDecision.FAILURE, publishWorkDecision(outcome, 0))
+        assertNull(source.recorded)
+        assertTrue(source.reconciled.isEmpty())
+        assertFalse(lock.isLocked)
+    }
+
+    @Test
+    fun aTargetThatChangedWhileThePassWaitedForTheLock_isSkipped_withoutAWrite() = runBlocking {
+        suspend fun waitThenSwitch(switch: FakeSource.() -> Unit): Pair<FakeSource, ShieldedAddressPublishOutcome> {
+            val source = FakeSource().apply { platform = profile(shielded = null) }
+            val editHolds = CompletableDeferred<Unit>()
+            val editMayFinish = CompletableDeferred<Unit>()
+            val edit = launch(Dispatchers.Default) {
+                lock.withLock {
+                    editHolds.complete(Unit)
+                    editMayFinish.await()
+                }
+            }
+            editHolds.await()
+            val publish = async(Dispatchers.Default) { publisher(source).publish(target()) }
+            withTimeout(5_000) { while (!source.calls.contains("support")) yield() }
+            source.switch()
+            editMayFinish.complete(Unit)
+            edit.join()
+            return source to withTimeout(5_000) { publish.await() }
+        }
+
+        val (identitySwitched, identityOutcome) = waitThenSwitch { identity = OTHER_IDENTITY }
+        assertEquals(ShieldedAddressPublishOutcome.Skipped("identity switched"), identityOutcome)
+        assertFalse(identitySwitched.calls.contains("read"))
+        assertTrue(identitySwitched.writes.isEmpty())
+
+        val (walletSwitched, walletOutcome) = waitThenSwitch { boundWallet = OTHER_WALLET }
+        assertEquals(ShieldedAddressPublishOutcome.Skipped("wallet or network switched"), walletOutcome)
+        assertTrue(walletSwitched.writes.isEmpty())
+
+        val (flagOff, flagOutcome) = waitThenSwitch { enabled = false }
+        assertEquals(ShieldedAddressPublishOutcome.Skipped("shielded flag off"), flagOutcome)
+        assertTrue(flagOff.writes.isEmpty())
+        assertNull(flagOff.recorded)
+    }
+
     // ── Scheduler ────────────────────────────────────────────────────────
+
+    @Test
+    fun scheduler_aWalletLookupThatFailsOnce_isRetried_withoutANewEligibilityEmission() = runBlocking<Unit> {
+        var lookups = 0
+        val enqueued = CompletableDeferred<ShieldedAddressPublishTarget>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scheduler = ShieldedAddressPublishScheduler(
+            eligibility = { MutableStateFlow(true to IDENTITY) },
+            boundWalletId = {
+                if (lookups++ == 0) throw IllegalStateException("SDK not started")
+                WALLET
+            },
+            network = NETWORK,
+            enqueue = { enqueued.complete(it) },
+            scope = scope,
+            retryDelayMs = 0
+        )
+
+        scheduler.start()
+
+        assertEquals(target(), withTimeout(5_000) { enqueued.await() })
+        assertEquals(2, lookups)
+        scheduler.stop()
+        scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+    }
 
     @Test
     fun scheduler_enqueuesWhenAUsernameIsConfirmed_andForEachNewIdentity() = runBlocking<Unit> {

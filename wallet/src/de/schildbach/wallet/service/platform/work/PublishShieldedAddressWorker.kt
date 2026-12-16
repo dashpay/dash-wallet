@@ -45,7 +45,8 @@ internal enum class PublishWorkDecision { SUCCESS, RETRY, FAILURE }
  * - [ShieldedAddressPublishOutcome.Retry]: retry with backoff, at most
  *   [PublishShieldedAddressWorker.MAX_ATTEMPTS] attempts, then fail (the next launch
  *   enqueues again);
- * - [ShieldedAddressPublishOutcome.InsufficientCredits]: fail, no retry loop (AC2).
+ * - [ShieldedAddressPublishOutcome.InsufficientCredits]: fail, no retry loop (AC2);
+ * - [ShieldedAddressPublishOutcome.WalletWiped]: fail, never retried (the wallet is being wiped).
  */
 internal fun publishWorkDecision(outcome: ShieldedAddressPublishOutcome, runAttemptCount: Int): PublishWorkDecision =
     when (outcome) {
@@ -60,7 +61,8 @@ internal fun publishWorkDecision(outcome: ShieldedAddressPublishOutcome, runAtte
             } else {
                 PublishWorkDecision.FAILURE
             }
-        is ShieldedAddressPublishOutcome.InsufficientCredits -> PublishWorkDecision.FAILURE
+        is ShieldedAddressPublishOutcome.InsufficientCredits,
+        is ShieldedAddressPublishOutcome.WalletWiped -> PublishWorkDecision.FAILURE
     }
 
 /**
@@ -93,6 +95,17 @@ class PublishShieldedAddressWorker @AssistedInject constructor(
 
         private const val BACKOFF_SECONDS = 60L
 
+        /** On every publish request, so Reset Wallet can cancel them all. */
+        private val WORK_TAG: String = PublishShieldedAddressWorker::class.java.name
+
+        /**
+         * Cancels every queued or running shielded address publish (Reset Wallet). A run under
+         * way is also cancelled and drained by the wipe barrier the publisher holds.
+         */
+        fun cancelAll(context: Context) {
+            WorkManager.getInstance(context).cancelAllWorkByTag(WORK_TAG)
+        }
+
         /**
          * Enqueue (or keep) the publish for [target]. KEEP: a chain already enqueued for the
          * same wallet, network and identity covers this trigger too.
@@ -108,7 +121,7 @@ class PublishShieldedAddressWorker @AssistedInject constructor(
                 )
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, BACKOFF_SECONDS, TimeUnit.SECONDS)
-                .addTag(PublishShieldedAddressWorker::class.java.name)
+                .addTag(WORK_TAG)
                 .build()
             WorkManager.getInstance(context)
                 .enqueueUniqueWork(target.uniqueWorkName, ExistingWorkPolicy.KEEP, work)

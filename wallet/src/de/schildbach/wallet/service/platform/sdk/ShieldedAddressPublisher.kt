@@ -19,8 +19,12 @@ package de.schildbach.wallet.service.platform.sdk
 
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
+import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.database.entity.showsSecondaryUsername
+import de.schildbach.wallet.payments.FundingSelectionLock
+import de.schildbach.wallet.payments.SubmissionMark
 import de.schildbach.wallet.service.platform.DashPayProfileWriteLock
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
@@ -30,6 +34,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import org.dashfoundation.dashsdk.errors.DashSdkError
+import org.dashj.platform.dashpay.UsernameStatus
 import org.slf4j.LoggerFactory
 import java.security.MessageDigest
 import javax.inject.Inject
@@ -77,6 +82,13 @@ sealed interface ShieldedAddressPublishOutcome {
         val requiredCredits: Long?,
         val availableCredits: Long?
     ) : ShieldedAddressPublishOutcome
+
+    /**
+     * Reset Wallet stopped the pass: refused at its wipe barrier before it wrote anything, or
+     * cancelled by it while it ran ([mayHaveBeenWritten] when the write may have been submitted
+     * by then). Nothing recorded, and never retried: the wallet it was for is being wiped.
+     */
+    data class WalletWiped(val mayHaveBeenWritten: Boolean) : ShieldedAddressPublishOutcome
 }
 
 /** The wallet, network and identity a publish is for; it names the unique work. */
@@ -132,30 +144,51 @@ private fun ULong.toLongOrNull(): Long? = if (this <= Long.MAX_VALUE.toULong()) 
 private val INSUFFICIENT_BALANCE_CONSENSUS_CODES = setOf(30000, 40210)
 
 /**
- * The registered identity whose profile carries the shielded address: the stored identity
- * id, when its creation reached [IdentityCreationState.DONE] (the username is confirmed; a
- * contested name still in its vote is not) and it has a username. Null otherwise.
+ * The registered identity whose profile carries the shielded address: the stored identity id,
+ * when the identity has a usable username, as [BlockchainIdentityData.hasUsername] decides:
+ * - its creation reached [IdentityCreationState.DONE] and it has a non-blank username; or
+ * - its contested primary name is still in its vote ([IdentityCreationState.VOTING]) and its
+ *   instant secondary name is non-blank and CONFIRMED ([showsSecondaryUsername]).
+ *
+ * A contested name in its vote with no confirmed secondary name is not publishable. Null
+ * otherwise. An unknown creation state or secondary status throws: unknown is not "none".
  */
-internal fun publishableIdentity(id: String?, state: String?, username: String?): String? {
+internal fun publishableIdentity(
+    id: String?,
+    state: String?,
+    username: String?,
+    usernameSecondary: String? = null,
+    usernameSecondaryStatus: String? = null
+): String? {
     val creation = IdentityCreationState.valueOf(state ?: IdentityCreationState.NONE.name)
-    return id?.takeIf {
-        it.isNotBlank() && creation >= IdentityCreationState.DONE && !username.isNullOrBlank()
+    val secondaryStatus = usernameSecondaryStatus?.let { UsernameStatus.valueOf(it) }
+    val name = when {
+        creation >= IdentityCreationState.DONE -> username
+        showsSecondaryUsername(creation, usernameSecondary, secondaryStatus) -> usernameSecondary
+        else -> null
     }
+    return id?.takeIf { it.isNotBlank() && !name.isNullOrBlank() }
 }
 
 /** [publishableIdentity] of the stored identity record, error-preserving: throws when unreadable. */
 internal suspend fun BlockchainIdentityConfig.publishableIdentityOrThrow(): String? = publishableIdentity(
     getPreservingErrors(BlockchainIdentityConfig.IDENTITY_ID),
     getPreservingErrors(BlockchainIdentityConfig.CREATION_STATE),
-    getPreservingErrors(BlockchainIdentityConfig.USERNAME)
+    getPreservingErrors(BlockchainIdentityConfig.USERNAME),
+    getPreservingErrors(BlockchainIdentityConfig.USERNAME_SECONDARY),
+    getPreservingErrors(BlockchainIdentityConfig.USERNAME_SECONDARY_REGISTRATION_STATUS)
 )
 
 /** [publishableIdentity] of the stored identity record, live and error-preserving. */
 internal fun BlockchainIdentityConfig.observePublishableIdentity(): Flow<String?> = combine(
     observePreservingErrors(BlockchainIdentityConfig.IDENTITY_ID),
     observePreservingErrors(BlockchainIdentityConfig.CREATION_STATE),
-    observePreservingErrors(BlockchainIdentityConfig.USERNAME)
-) { id, state, username -> publishableIdentity(id, state, username) }.distinctUntilChanged()
+    observePreservingErrors(BlockchainIdentityConfig.USERNAME),
+    observePreservingErrors(BlockchainIdentityConfig.USERNAME_SECONDARY),
+    observePreservingErrors(BlockchainIdentityConfig.USERNAME_SECONDARY_REGISTRATION_STATUS)
+) { id, state, username, secondary, secondaryStatus ->
+    publishableIdentity(id, state, username, secondary, secondaryStatus)
+}.distinctUntilChanged()
 
 /**
  * Seam over everything [ShieldedAddressPublisher] reads and writes, so its decisions are
@@ -172,6 +205,9 @@ interface ShieldedAddressPublishSource {
 
     /** [publishableIdentity] of the stored record; throws when unreadable. */
     suspend fun publishableIdentityId(): String?
+
+    /** The SDK wallet the app's seed is bound to now; null when not exactly one is bound. */
+    suspend fun boundWalletIdHex(): String?
 
     /** The identity's prepared address on the bound wallet; null when the runtime is not ready. */
     suspend fun prepareAddress(identityId: String): PreparedIdentityShieldedAddress?
@@ -216,6 +252,9 @@ internal class DashSdkShieldedAddressPublishSource(
     override suspend fun shieldedEnabled(): Boolean = dashPayConfig.shieldedEnabledOrThrow()
 
     override suspend fun publishableIdentityId(): String? = identityConfig.publishableIdentityOrThrow()
+
+    override suspend fun boundWalletIdHex(): String? =
+        sdkService.startedWalletManager().wallets.value.keys.singleOrNull()
 
     override suspend fun prepareAddress(identityId: String): PreparedIdentityShieldedAddress? =
         shieldedBalanceService.prepareIdentityShieldedAddress(identityId)
@@ -275,10 +314,13 @@ internal class DashSdkShieldedAddressPublishSource(
  * 2. a recorded success for the same (network, wallet, identity, address) ends here;
  * 3. the network must support the field (`paymentAddressSupport().shielded`), else nothing
  *    is written or recorded;
- * 4. under [DashPayProfileWriteLock] (shared with Edit Profile): read the profile from
- *    Platform; the same address already there is recorded without a write; otherwise one
- *    write sets it (creating the profile when there is none, replacing a different address)
- *    and passes the profile's current displayName / publicMessage / avatarUrl, so they stay;
+ * 4. under [DashPayProfileWriteLock] (shared with Edit Profile), then a shared hold of the
+ *    wallet wipe barrier ([FundingSelectionLock.withSharedSubmission]): check again that the
+ *    flag is on and the wallet and identity are still the ones the pass is for (it may have
+ *    waited for the lock), then read the profile from Platform; the same address already there
+ *    is recorded without a write; otherwise one write sets it (creating the profile when there
+ *    is none, replacing a different address) and passes the profile's current displayName /
+ *    publicMessage / avatarUrl, so they stay;
  * 5. read it back from Platform: only a profile that publishes this address is success. The
  *    local profile row is reconciled from that read (a created profile gets its createdAt, so
  *    a later Edit Profile updates instead of creating), then the success is recorded.
@@ -286,11 +328,23 @@ internal class DashSdkShieldedAddressPublishSource(
  * Every pass starts from a fresh Platform read, so a pass after an ambiguous write re-reads
  * before it writes again. Fails closed: an unreadable flag, identity record, profile or
  * support answer is [ShieldedAddressPublishOutcome.Retry], never success.
+ *
+ * Reset Wallet: a pass does not start once the wipe barrier is up, and the wipe waits for a
+ * pass under way (it cancels it, then drains it) before it tears anything down. A pass the
+ * wipe refused or cancelled is [ShieldedAddressPublishOutcome.WalletWiped]: nothing recorded,
+ * not retried.
+ *
+ * Lock order: [DashPayProfileWriteLock] first, then the shared hold of [FundingSelectionLock].
+ * Edit Profile takes only the profile lock, and a shared hold never waits for another shared
+ * hold, so neither writer can wait for the other in a cycle; the wipe takes neither lock while
+ * it drains, cancels the hold, and a pass waiting for the profile lock is refused at the
+ * barrier once it gets it.
  */
 @Singleton
 class ShieldedAddressPublisher internal constructor(
     private val source: ShieldedAddressPublishSource,
-    private val profileWriteLock: DashPayProfileWriteLock
+    private val profileWriteLock: DashPayProfileWriteLock,
+    private val fundingSelection: FundingSelectionLock
 ) {
     @Inject
     constructor(
@@ -302,7 +356,8 @@ class ShieldedAddressPublisher internal constructor(
         sdkDashPayWrites: SdkDashPayWrites,
         identityRepository: IdentityRepository,
         platformRepo: PlatformRepo,
-        profileWriteLock: DashPayProfileWriteLock
+        profileWriteLock: DashPayProfileWriteLock,
+        fundingSelection: FundingSelectionLock
     ) : this(
         DashSdkShieldedAddressPublishSource(
             dashPayConfig,
@@ -314,7 +369,8 @@ class ShieldedAddressPublisher internal constructor(
             identityRepository,
             platformRepo
         ),
-        profileWriteLock
+        profileWriteLock,
+        fundingSelection
     )
 
     /**
@@ -342,6 +398,10 @@ class ShieldedAddressPublisher internal constructor(
     }
 
     private suspend fun publishInner(expected: ShieldedAddressPublishTarget?): ShieldedAddressPublishOutcome {
+        // A pass never starts for a wallet that Reset Wallet is wiping.
+        if (fundingSelection.isWipeBarrierRaised) {
+            return ShieldedAddressPublishOutcome.WalletWiped(mayHaveBeenWritten = false)
+        }
         if (!source.shieldedEnabled()) return ShieldedAddressPublishOutcome.Skipped("shielded flag off")
         val identityId = source.publishableIdentityId()
             ?: return ShieldedAddressPublishOutcome.Skipped("no registered identity with a confirmed username")
@@ -369,13 +429,34 @@ class ShieldedAddressPublisher internal constructor(
             return ShieldedAddressPublishOutcome.NetworkUnsupported
         }
 
-        return profileWriteLock.withLock { publishLocked(identityId, address, recordKey) }
+        return profileWriteLock.withLock {
+            fundingSelection.withSharedSubmission(
+                refused = { ShieldedAddressPublishOutcome.WalletWiped(mayHaveBeenWritten = false) },
+                cancelled = { _, submitted -> ShieldedAddressPublishOutcome.WalletWiped(mayHaveBeenWritten = submitted) }
+            ) { mark ->
+                revalidate(target) ?: publishLocked(target.identityId, address, recordKey, mark)
+            }
+        }
+    }
+
+    /**
+     * Null when [target] is still the current wallet, network and identity with the flag on;
+     * the skip otherwise. Run under both locks: the pass may have waited for the profile lock.
+     */
+    private suspend fun revalidate(target: ShieldedAddressPublishTarget): ShieldedAddressPublishOutcome? = when {
+        !source.shieldedEnabled() -> ShieldedAddressPublishOutcome.Skipped("shielded flag off")
+        source.publishableIdentityId() != target.identityId ->
+            ShieldedAddressPublishOutcome.Skipped("identity switched")
+        source.network != target.network || source.boundWalletIdHex() != target.walletIdHex ->
+            ShieldedAddressPublishOutcome.Skipped("wallet or network switched")
+        else -> null
     }
 
     private suspend fun publishLocked(
         identityId: String,
         address: ByteArray,
-        recordKey: String
+        recordKey: String,
+        mark: SubmissionMark
     ): ShieldedAddressPublishOutcome {
         val current = source.readProfile(identityId)
         if (current != null && current.shieldedAddress?.contentEquals(address) == true) {
@@ -386,6 +467,7 @@ class ShieldedAddressPublisher internal constructor(
         if (current?.shieldedAddress != null) {
             log.info("the profile publishes a different shielded address; replacing it")
         }
+        mark.submitting()
         val written = source.writeProfile(
             identityId = identityId,
             displayName = current?.displayName,

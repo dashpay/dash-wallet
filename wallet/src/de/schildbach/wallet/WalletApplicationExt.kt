@@ -24,6 +24,7 @@ import de.schildbach.wallet.service.platform.sdk.SdkSecretsWipeOutcome
 import de.schildbach.wallet.service.platform.sdk.SeamOutputLockRegistry
 import de.schildbach.wallet.service.platform.sdk.WalletSecretWriteFence
 import de.schildbach.wallet.service.platform.sdk.fencedSdkSecretsWipe
+import de.schildbach.wallet.service.platform.work.PublishShieldedAddressWorker
 import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.TransactionMetadataSaveQueue
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -86,6 +87,9 @@ object WalletApplicationExt {
                 // ...and publishes already handed to WorkManager: the cancelAllWork()
                 // in the destroy phase comes after the same teardown.
                 PublishTransactionMetadataOperation.cancelAll(this)
+                // ...and the shielded address publish: the barrier raised above refuses a new
+                // pass and cancels the one under way; this drops the queued chain and retries.
+                PublishShieldedAddressWorker.cancelAll(this)
                 setWipeInProgress(true)
                 restartService.performRestart(this, true, false)
             }
