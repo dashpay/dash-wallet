@@ -108,9 +108,21 @@ class PublishShieldedAddressWorker @AssistedInject constructor(
         }
 
         /**
-         * Enqueue (or keep) the publish for [target]. KEEP: a chain already enqueued for the
-         * same wallet, network and identity covers this trigger too. Returns once WorkManager
-         * has stored the request; throws when it could not (its database insert failed), so the
+         * How a trigger joins the unique work of its target: [ExistingWorkPolicy.APPEND_OR_REPLACE].
+         * Not KEEP: a pass that is finishing (it read the trigger as not yet eligible and is
+         * returning Skipped) would swallow a trigger that arrives before WorkManager records its
+         * completion, and the scheduler stops retrying once the enqueue is stored. Appended, the
+         * new trigger runs one fresh pass after the current one; a pass is idempotent (recorded
+         * or already published means no write). A failed or cancelled chain (insufficient
+         * credits, attempts exhausted, a wipe) is replaced, so the trigger starts a new one. A
+         * pass appended to one that then fails is failed with it, as under KEEP; the next
+         * trigger replaces that chain.
+         */
+        internal val ENQUEUE_POLICY = ExistingWorkPolicy.APPEND_OR_REPLACE
+
+        /**
+         * Enqueue the publish for [target] ([ENQUEUE_POLICY]). Returns once WorkManager has
+         * stored the request; throws when it could not (its database insert failed), so the
          * caller retries.
          */
         suspend fun enqueue(context: Context, target: ShieldedAddressPublishTarget) {
@@ -127,7 +139,7 @@ class PublishShieldedAddressWorker @AssistedInject constructor(
                 .addTag(WORK_TAG)
                 .build()
             WorkManager.getInstance(context)
-                .enqueueUniqueWork(target.uniqueWorkName, ExistingWorkPolicy.KEEP, work)
+                .enqueueUniqueWork(target.uniqueWorkName, ENQUEUE_POLICY, work)
                 .await()
         }
     }
