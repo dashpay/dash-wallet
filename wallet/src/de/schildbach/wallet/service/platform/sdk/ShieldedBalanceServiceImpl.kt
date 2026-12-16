@@ -29,6 +29,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -1721,12 +1722,13 @@ class ShieldedBalanceServiceImpl internal constructor(
      */
     private val coreScriptToAddress: (ByteArray) -> String? = { null },
     /**
-     * The user's registered identity id (base58) when it has a username, null when there is
-     * none; the flow throws while the identity record is unreadable. Prod reads
+     * The user's registered identity id (base58), null when there is none; the flow throws
+     * while the identity record is unreadable or its creation state is unknown. Registration
+     * alone, not the username: see [observeOwnRegisteredIdentityId]. Prod reads
      * [de.schildbach.wallet.database.entity.BlockchainIdentityConfig]. The default (no identity)
      * keeps constructions that do not exercise [observeIdentityShieldedBalance] inert.
      */
-    private val ownUsernameIdentityId: () -> Flow<String?> = { flowOf(null) },
+    private val ownIdentityId: () -> Flow<String?> = { flowOf(null) },
     /** Delay before re-reading a busy Identity Shielded balance; injectable for tests. */
     private val identityBalanceBusyRetryMs: Long = IDENTITY_BALANCE_BUSY_RETRY_MS,
     /** [observeIdentityShieldedBalance]'s retry delay after a failed read; injectable for tests. */
@@ -1771,7 +1773,23 @@ class ShieldedBalanceServiceImpl internal constructor(
         elapsedRealtime = SystemClock::elapsedRealtime,
         onPlatformBalanceChanged = { platformAddressSyncService.get().schedulePlatformResync() },
         coreScriptToAddress = { script -> decodeCoreScriptAddress(script, Constants.NETWORK_PARAMETERS) },
-        ownUsernameIdentityId = { identityConfig.get().observeOwnUsernameIdentityId() }
+        ownIdentityId = { identityConfig.get().observeOwnRegisteredIdentityId() }
+    )
+
+    /**
+     * Every pass result each session's settlement collector sees, re-published for readers
+     * that outlive a session ([identityShieldedBalanceReads]). A direct
+     * [ShieldedSource.shieldedSyncResults] subscription binds to the manager current when it
+     * starts, and a manager replaced under the same wallet id (ready A -> null -> A can
+     * conflate in [readyWalletIdHex]) would leave it listening to the closed one; the
+     * settlement collector is started fresh for every bring-up. No replay: a reader only
+     * needs "a pass happened" from now on, so the oldest is dropped rather than blocking
+     * settlement.
+     */
+    private val passResults = MutableSharedFlow<ShieldedPassResult>(
+        replay = 0,
+        extraBufferCapacity = PASS_RESULTS_BUFFER,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
 
     /** Serializes [ensureShieldedReady]/[stop] — the single-flight guarantee. */
@@ -2594,6 +2612,8 @@ class ShieldedBalanceServiceImpl internal constructor(
             // completes and a later bring-up can start a fresh poller.
             val settlementJob = launch {
                 source.shieldedSyncResults().collect { result ->
+                    // Never suspends (DROP_OLDEST): settlement is not held up by a slow reader.
+                    passResults.tryEmit(result)
                     // First, so the display matches the result to its reading without
                     // waiting for this pass's settlement reads.
                     if (isDisplayPassOfSession(result, sessionGeneration)) {
@@ -2851,7 +2871,7 @@ class ShieldedBalanceServiceImpl internal constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance> =
-        combine(ownUsernameIdentityId(), readyWalletIdHex) { identity, walletHex -> identity to walletHex }
+        combine(ownIdentityId(), readyWalletIdHex) { identity, walletHex -> identity to walletHex }
             .distinctUntilChanged()
             .flatMapLatest { (identityBase58, walletHex) ->
                 val walletId = walletHex?.let(::walletIdFromHex)
@@ -2874,9 +2894,9 @@ class ShieldedBalanceServiceImpl internal constructor(
 
     /**
      * Unknown first, then one read of [identityId]'s account balance now and after every
-     * successful sync pass of [walletId] (a newer pass cancels a read still waiting). The first
-     * `Unverified` proves the account ([ShieldedSource.prepareIdentityAccount]) and reads again;
-     * one after that stays unknown. A busy read emits nothing (the last value stands) and is
+     * successful sync pass of [walletId], as re-published in [passResults] (a newer pass cancels
+     * a read still waiting). The first `Unverified` proves the account
+     * ([ShieldedSource.prepareIdentityAccount]) and reads again; one after that stays unknown. A busy read emits nothing (the last value stands) and is
      * retried after [identityBalanceBusyRetryMs]. Any other failure fails the flow.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -2886,7 +2906,9 @@ class ShieldedBalanceServiceImpl internal constructor(
     ): Flow<IdentityShieldedBalance> = flow {
         emit(IdentityShieldedBalance.Unknown)
         val prepared = java.util.concurrent.atomic.AtomicBoolean(false)
-        val passes = source.shieldedSyncResults()
+        // Through the settlement collectors (each session's own subscription), so a
+        // replaced manager under the same wallet id still delivers its passes here.
+        val passes = passResults
             .filter { it.walletId.contentEquals(walletId) && it.outcome == ShieldedPassResult.Outcome.SUCCEEDED }
             .map { }
         emitAll(
@@ -4878,6 +4900,9 @@ class ShieldedBalanceServiceImpl internal constructor(
 
         /** Delay before re-reading an Identity Shielded balance the SDK reported busy. */
         internal const val IDENTITY_BALANCE_BUSY_RETRY_MS = 2_000L
+
+        /** [passResults]' buffer: readers need only the latest "a pass happened" tick. */
+        private const val PASS_RESULTS_BUFFER = 16
 
         /**
          * The protocol's asset-lock base cost in duffs
