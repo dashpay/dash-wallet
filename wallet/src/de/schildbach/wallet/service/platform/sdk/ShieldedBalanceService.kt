@@ -427,6 +427,16 @@ interface ShieldedBalanceService {
     suspend fun prepareIdentityShieldedAddress(identityIdBase58: String): PreparedIdentityShieldedAddress? = null
 
     /**
+     * Review a shielded payment to the DashPay [username] of the contact [contactIdentityIdBase58]
+     * from the bound wallet (`reviewShieldedTip`, MO-1244): the SDK resolves the name and the
+     * shielded address its profile publishes, with proof, and refuses with
+     * `DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch` when the name now belongs to
+     * another identity. Changes nothing and moves no funds. Null when the shielded runtime is not
+     * ready (flag off, no bound wallet): unknown, never "no address". Throws what the SDK throws.
+     */
+    suspend fun reviewShieldedTip(username: String, contactIdentityIdBase58: String): ContactTipReview? = null
+
+    /**
      * Live shielded activity timeline, newest first. Emits an empty list
      * until [ensureShieldedReady] succeeds. Entries with an unrecognized
      * status or direction are not surfaced; failed ones are, as

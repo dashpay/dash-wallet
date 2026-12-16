@@ -37,8 +37,10 @@ import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.work.SendContactRequestOperation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -88,7 +90,8 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     private val walletData: WalletData,
     private val blockchainStateDao: BlockchainStateDao,
     private val txDisplayCacheDao: TxDisplayCacheDao,
-    private val displayCacheRefreshBus: DisplayCacheRefreshBus
+    private val displayCacheRefreshBus: DisplayCacheRefreshBus,
+    private val sdkProfileQueries: SdkProfileQueries
 ) : ViewModel() {
 
     companion object {
@@ -111,6 +114,10 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
 
     private var contactRequestStatusJob: Job? = null
     private var initialized = false
+
+    /** The profile read from Platform when the sheet opened ([refreshFromPlatform]); null until it lands. */
+    @Volatile
+    private var platformProfile: DashPayProfile? = null
 
     private val _uiState = MutableStateFlow(DashPayUserBottomSheetUIState())
     val uiState: StateFlow<DashPayUserBottomSheetUIState> = _uiState.asStateFlow()
@@ -203,6 +210,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
 
         _uiState.update { it.copy(userData = userData) }
         observeContactNotifications(userData.dashPayProfile)
+        viewModelScope.launch { refreshFromPlatform(userData.dashPayProfile) }
 
         viewModelScope.launch {
             platformRepo.addOrUpdateDashPayProfile(userData.dashPayProfile)
@@ -342,27 +350,38 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     }
 
     /**
-     * Platform sometimes returns a partial DashPayProfile (e.g. with an empty avatarUrl) even
-     * though the local DB and contact-request flow have richer data. Wholesale replacing
-     * `_uiState.userData` with such a partial profile makes the header avatar revert to the
-     * placeholder mid-session. Preserve non-empty fields from the current profile.
+     * The contact's profile as Platform has it now (MO-1244 AC3): read on every opening, through
+     * the SDK alone. It replaces the header's name, message and avatar — a field the contact
+     * cleared shows cleared — and is stored when newer than the held one, so the contact list
+     * shows it too. A failed read keeps what is shown; no profile on Platform changes nothing.
      */
+    private suspend fun refreshFromPlatform(profile: DashPayProfile) {
+        val read = try {
+            withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(profile.userId) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("fresh profile read failed: {}", e.javaClass.simpleName)
+            return
+        } ?: return
+        val fresh = DashPayProfile.fromDocument(read.document, profile.username)
+        platformProfile = fresh
+        _uiState.update { state ->
+            state.userData?.let { state.copy(userData = it.copy(dashPayProfile = fresh)) } ?: state
+        }
+        try {
+            platformRepo.addOrUpdateDashPayProfile(fresh)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("storing the fresh profile failed: {}", e.javaClass.simpleName)
+        }
+    }
+
     private fun mergePreservingProfileFields(
         current: UsernameSearchResult?,
         fresh: UsernameSearchResult
-    ): UsernameSearchResult {
-        if (current == null) return fresh
-        val currentProfile = current.dashPayProfile
-        val freshProfile = fresh.dashPayProfile
-        val mergedProfile = freshProfile.copy(
-            displayName = freshProfile.displayName.ifEmpty { currentProfile.displayName },
-            publicMessage = freshProfile.publicMessage.ifEmpty { currentProfile.publicMessage },
-            avatarUrl = freshProfile.avatarUrl.ifEmpty { currentProfile.avatarUrl },
-            avatarHash = freshProfile.avatarHash ?: currentProfile.avatarHash,
-            avatarFingerprint = freshProfile.avatarFingerprint ?: currentProfile.avatarFingerprint
-        )
-        return fresh.copy(dashPayProfile = mergedProfile)
-    }
+    ): UsernameSearchResult = mergeProfileForHeader(current, fresh, platformProfile)
 
     suspend fun toNotificationItems(
         userId: String,
@@ -444,4 +463,34 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
             return@withContext sortedResults
         }
     }
+}
+
+/**
+ * The header's profile when [fresh] contact data arrives (Room, the identity repository):
+ * - the Platform read of this opening ([platformProfile]) wins over anything not newer than it,
+ *   field for field, so a field the contact cleared stays cleared;
+ * - otherwise, Platform sometimes returns a partial DashPayProfile (e.g. with an empty
+ *   avatarUrl) even though the local DB and contact-request flow have richer data, and wholesale
+ *   replacing the header with it makes the avatar revert to the placeholder mid-session: keep
+ *   [current]'s non-empty fields.
+ */
+internal fun mergeProfileForHeader(
+    current: UsernameSearchResult?,
+    fresh: UsernameSearchResult,
+    platformProfile: DashPayProfile?
+): UsernameSearchResult {
+    if (platformProfile != null && platformProfile.updatedAt >= fresh.dashPayProfile.updatedAt) {
+        return fresh.copy(dashPayProfile = platformProfile)
+    }
+    if (current == null) return fresh
+    val currentProfile = current.dashPayProfile
+    val freshProfile = fresh.dashPayProfile
+    val mergedProfile = freshProfile.copy(
+        displayName = freshProfile.displayName.ifEmpty { currentProfile.displayName },
+        publicMessage = freshProfile.publicMessage.ifEmpty { currentProfile.publicMessage },
+        avatarUrl = freshProfile.avatarUrl.ifEmpty { currentProfile.avatarUrl },
+        avatarHash = freshProfile.avatarHash ?: currentProfile.avatarHash,
+        avatarFingerprint = freshProfile.avatarFingerprint ?: currentProfile.avatarFingerprint
+    )
+    return fresh.copy(dashPayProfile = mergedProfile)
 }
