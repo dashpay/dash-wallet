@@ -19,6 +19,7 @@ package org.dash.wallet.features.exploredash.repository
 
 import com.google.gson.Gson
 import kotlinx.coroutines.flow.Flow
+import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.util.ResourceString
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GetMerchantResponse
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GiftCardResponse
@@ -51,20 +52,13 @@ class CTXSpendException(
 
     /** The order was not fulfilled but its payment is being, or has been, refunded: nothing for the user to do. */
     var isRefund: Boolean = false
-    private val errorMap: Map<String, Any>
 
-    constructor(message: ResourceString, giftCardResponse: GiftCardInfo? = null) : this("") {
-        this.resourceString = message
-        this.giftCardResponse = giftCardResponse
-    }
-
-    constructor(message: String, giftCardResponse: GiftCardInfo?, txId: String) : this(message) {
-        this.giftCardResponse = giftCardResponse
-        this.txId = txId
-    }
-
-    init {
-        errorMap = try {
+    /**
+     * The body as a map, parsed on first use. CardsRelay's code and typed fields come from
+     * [cardsRelayError] instead, so a CardsRelay refusal is parsed once.
+     */
+    private val errorMap: Map<String, Any> by lazy {
+        try {
             if (errorBody != null) {
                 @Suppress("UNCHECKED_CAST")
                 Gson().fromJson(errorBody, Map::class.java) as? Map<String, Any> ?: emptyMap()
@@ -76,9 +70,28 @@ class CTXSpendException(
         }
     }
 
+    /** The typed CardsRelay error, or null for other providers and for failures without an HTTP status. */
+    val cardsRelayError: CardsRelayApiError? by lazy {
+        if (serviceName == ServiceName.CardsRelay && errorCode != null) {
+            CardsRelayApiError.parse(errorCode, errorBody)
+        } else {
+            null
+        }
+    }
+
+    constructor(message: ResourceString, giftCardResponse: GiftCardInfo? = null) : this("") {
+        this.resourceString = message
+        this.giftCardResponse = giftCardResponse
+    }
+
+    constructor(message: String, giftCardResponse: GiftCardInfo?, txId: String) : this(message) {
+        this.giftCardResponse = giftCardResponse
+        this.txId = txId
+    }
+
     /** The provider's error code from a JSON error body (CardsRelay: `code`, UPPER_SNAKE), if there is one. */
     val apiErrorCode: String?
-        get() = errorMap["code"] as? String
+        get() = if (serviceName == ServiceName.CardsRelay) cardsRelayError?.code else errorMap["code"] as? String
 
     val isLimitError: Boolean
         get() {
@@ -193,6 +206,7 @@ class CTXSpendRepository @Inject constructor(
                 percentDiscount = response.percentDiscount,
                 rate = response.rate,
                 redeemUrl = response.redeemUrl,
+                redeemUrlChallenge = response.redeemUrlChallenge,
                 fiatAmount = response.fiatAmount,
                 fiatCurrency = response.fiatCurrency,
                 paymentUrls = response.paymentUrls

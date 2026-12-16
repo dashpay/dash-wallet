@@ -65,12 +65,7 @@ class DashSpendRepositoryFactory @Inject constructor(
 
     fun createCardsRelayRepository(): CardsRelayRepository {
         val remoteDataSource = CardsRelayRemoteDataSource(cardsRelayConfig, walletDataProvider)
-        // single-use refresh tokens: retry an unconfirmed refresh once, inside CardsRelay's 60 s window
-        val tokenAuthenticator = TokenAuthenticator(
-            remoteDataSource.buildTokenApi(),
-            cardsRelayConfig,
-            retryUnconfirmedRefresh = true
-        )
+        val tokenAuthenticator = remoteDataSource.buildTokenAuthenticator()
         val api = remoteDataSource.buildApi(CardsRelayApi::class.java, tokenAuthenticator)
 
         return CardsRelayRepository(api, cardsRelayConfig, tokenAuthenticator, walletDataProvider)

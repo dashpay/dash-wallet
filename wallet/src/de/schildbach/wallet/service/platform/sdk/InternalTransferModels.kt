@@ -31,7 +31,14 @@ enum class InternalTransferSupport {
     SHIELDED_OFF,
 
     /** One side is the Identity balance and the user has no identity (or it is unknown). */
-    NO_IDENTITY
+    NO_IDENTITY,
+
+    /**
+     * One side is a balance Basic mode does not offer (Platform or Identity,
+     * [balanceAllowedInMode]) and Advanced mode is off or not read yet. A UI-only verdict:
+     * [InternalTransferService.transfer] does not read the mode.
+     */
+    ADVANCED_ONLY
 }
 
 /**
@@ -101,13 +108,19 @@ data class InternalTransferPair(val from: SendBalance, val to: SendBalance) {
 
 /**
  * The pair the Internal tab opens with: From Core; To Shielded when the shielded feature is
- * on, otherwise Identity when the user has one, otherwise Platform.
+ * on, otherwise Identity when the user has one, otherwise Platform. Basic mode
+ * ([advancedMode] false) offers only Core and Shielded ([balanceAllowedInMode]), so it always
+ * opens Core → Shielded (disabled while the shielded feature is off).
  */
-fun defaultInternalTransferPair(shieldedEnabled: Boolean, hasIdentity: Boolean): InternalTransferPair =
+fun defaultInternalTransferPair(
+    shieldedEnabled: Boolean,
+    hasIdentity: Boolean,
+    advancedMode: Boolean
+): InternalTransferPair =
     InternalTransferPair(
         SendBalance.CORE,
         when {
-            shieldedEnabled -> SendBalance.SHIELDED
+            shieldedEnabled || !advancedMode -> SendBalance.SHIELDED
             hasIdentity -> SendBalance.IDENTITY
             else -> SendBalance.PLATFORM
         }

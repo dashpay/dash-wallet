@@ -106,6 +106,7 @@ import org.dash.wallet.integrations.coinbase.service.CoinBaseClientConstants;
 import ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy;
 import ch.qos.logback.core.util.FileSize;
 import de.schildbach.wallet.security.SecurityInitializer;
+import de.schildbach.wallet.service.InactivityReminderBalance;
 import de.schildbach.wallet.service.PeriodicAlarmTier;
 import de.schildbach.wallet.service.BlockchainStateDataProvider;
 import de.schildbach.wallet.service.TxDisplayCacheService;
@@ -915,7 +916,7 @@ public class WalletApplication extends MultiDexApplication
 
     /**
      * For a background component that changes the wallet it got from
-     * {@link #getWallet()} (BootstrapReceiver's upgrade and maintenance on
+     * {@link #getWallet()} (PackageReplacedReceiver's upgrade and maintenance on
      * MY_PACKAGE_REPLACED): wait until the launch's wallet load has finished
      * completely, main-thread initialisation included. A no-op otherwise.
      */
@@ -1300,7 +1301,9 @@ public class WalletApplication extends MultiDexApplication
                 log.warn("refusing to install a created or restored wallet: a saved wallet is already installed");
                 return WalletInstallResult.ALREADY_INSTALLED;
             }
-            return setWallet(newWallet) ? WalletInstallResult.INSTALLED : WalletInstallResult.REFUSED;
+            // Forgot-PIN recovery restores the same seed, so its stored balance stays.
+            return setWalletLocked(newWallet, !replaceInstalled)
+                    ? WalletInstallResult.INSTALLED : WalletInstallResult.REFUSED;
         }
     }
 
@@ -1308,11 +1311,16 @@ public class WalletApplication extends MultiDexApplication
         // Outside the lock: the deferred load must never wait on it.
         awaitDeferredWalletLoadForMutation();
         synchronized (walletInstallLock) {
-            return setWalletLocked(newWallet);
+            return setWalletLocked(newWallet, false);
         }
     }
 
-    private boolean setWalletLocked(Wallet newWallet) throws GeneralSecurityException, IOException {
+    /**
+     * @param forgetStoredBalance true for a created or restored wallet: the stored last-known
+     *   balance is the previous wallet's (a restore from the recovery screen keeps settings).
+     */
+    private boolean setWalletLocked(Wallet newWallet, boolean forgetStoredBalance)
+            throws GeneralSecurityException, IOException {
         if (isWalletReplacementRefused()) {
             log.warn("refusing to install a created or restored wallet: a wipe marker is on disk");
             return false;
@@ -1335,6 +1343,11 @@ public class WalletApplication extends MultiDexApplication
         // may be published from it or from the wallet it replaces (see
         // committedWallet). Under the backup-write lock, so a write that
         // checked the previous wallet is current finishes first.
+        // After the wipe-guard check, so a refused install keeps it, and before the new
+        // wallet is published, so nothing reads it as this one's.
+        if (forgetStoredBalance) {
+            InactivityReminderBalance.forgetStoredBalance(walletUIConfig, config);
+        }
         AtomicFileWriter.runExclusive(() -> this.wallet = newWallet);
         // Outside the lock above (a listener writes through AtomicFileWriter):
         // what the previous wallet file held durably is not in this one.
@@ -1691,7 +1704,7 @@ public class WalletApplication extends MultiDexApplication
         }, "wallet-startup-maintenance").start();
 
         // setup WalletBalanceObserver
-        walletBalanceObserver = new WalletBalanceObserver(wallet, walletUIConfig);
+        walletBalanceObserver = new WalletBalanceObserver(wallet, walletUIConfig, config);
 
         // Parity-free cutover (QA directive): make the SDK L1-primary from the FIRST
         // launch for EVERY wallet — UPGRADES included, not just fresh create/restore
@@ -2770,47 +2783,6 @@ public class WalletApplication extends MultiDexApplication
                     startService(getBlockchainServiceIntent());
                 }
             }
-        }
-    }
-
-    /**
-     * Start the blockchain service after an app UPGRADE, bypassing the
-     * process-importance guard in {@link #startBlockchainService(boolean)}.
-     *
-     * WHY THIS EXISTS. That guard only calls {@code startService} when the
-     * process importance is at or better than {@code IMPORTANCE_FOREGROUND};
-     * it is an old workaround for an Android P bug
-     * (issuetracker.google.com/issues/113122354). A process started for the
-     * {@code MY_PACKAGE_REPLACED} broadcast sits at receiver importance, well
-     * below that, so the call is a silent no-op. Measured on the 2026-09-16
-     * emulator upgrade test: the receiver fired, {@code startBlockchainService}
-     * did nothing, no foreground service ever started, and the SDK L1 engine
-     * — which since the §10.4 change only starts from the foreground service —
-     * never scanned a single block. Nothing would have started it for up to
-     * 18 hours, when the daily fallback alarm was due.
-     *
-     * {@code MY_PACKAGE_REPLACED} is one of the documented exemptions to the
-     * Android 12+ background foreground-service-start restrictions, so a
-     * {@code startForegroundService} from here is allowed; the service
-     * promotes itself immediately via the {@code START_AS_FOREGROUND_EXTRA}
-     * promise it already honors. If the platform refuses anyway, fall back to
-     * the same delayed AlarmManager start that the boot path uses on
-     * Android 15+, where an alarm-driven start is exempt.
-     *
-     * @return true when the start was issued directly, false when it was
-     *         deferred to the alarm.
-     */
-    public boolean startBlockchainServiceAfterUpgrade() {
-        final Intent serviceIntent = new Intent(this, BlockchainServiceImpl.class);
-        serviceIntent.putExtra(BlockchainServiceImpl.START_AS_FOREGROUND_EXTRA, true);
-        try {
-            androidx.core.content.ContextCompat.startForegroundService(this, serviceIntent);
-            log.info("blockchain service started as a foreground service after the package replacement");
-            return true;
-        } catch (final Throwable t) {
-            log.warn("could not start the blockchain service directly after the package replacement; "
-                    + "deferring to the alarm-driven start", t);
-            return false;
         }
     }
 

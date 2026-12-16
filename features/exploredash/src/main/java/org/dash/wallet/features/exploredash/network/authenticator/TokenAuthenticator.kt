@@ -89,8 +89,7 @@ class TokenAuthenticator(
      *   If another caller already rotated the token, the freshly stored token is returned
      *   without a network call. Pass null to force a refresh.
      * @return the valid access token, or null when the refresh token was rejected (state is
-     *   cleared), the refresh failed transiently (state is preserved), or the user signed out or
-     *   in again while it ran (that newer state is left alone). With
+     *   cleared) or the refresh failed transiently (state is preserved). With
      *   [retryUnconfirmedRefresh], a failure that may have spent the token is retried once first.
      */
     suspend fun refreshAccessToken(staleAccessToken: String? = null): String? = tokenMutex.withLock {
@@ -100,17 +99,10 @@ class TokenAuthenticator(
             return@withLock currentAccessToken
         }
 
-        // The refresh suspends (and may retry), while sign-out and sign-in write the token store without
-        // this lock. Every write below first checks that the store still holds the token this refresh
-        // sent, so a late result never revives a signed-out session or overwrites a newer sign-in.
-        val sentRefreshToken = config.getSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN) ?: ""
-        suspend fun sameSession() =
-            (config.getSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN) ?: "") == sentRefreshToken
-
         try {
             withContext(NonCancellable) {
                 val tokenResponse = try {
-                    requestToken(sentRefreshToken)
+                    getUpdatedToken()
                 } catch (e: Exception) {
                     if (!retryUnconfirmedRefresh || !e.mayHaveSpentToken()) {
                         throw e
@@ -118,19 +110,11 @@ class TokenAuthenticator(
                     // the one retry CardsRelay honours, well inside its 60 second window
                     log.warn("token refresh outcome unknown ({}); retrying once", e::class.java.simpleName)
                     delay(retryDelay)
-                    if (!sameSession()) {
-                        log.info("signed out or in again during the token refresh; not retrying")
-                        return@withContext null
-                    }
-                    requestToken(sentRefreshToken)
+                    getUpdatedToken()
                 }
                 val accessToken = tokenResponse?.accessToken?.takeIf { it.isNotBlank() }
                     ?: return@withContext null
 
-                if (!sameSession()) {
-                    log.info("signed out or in again during the token refresh; dropping its result")
-                    return@withContext null
-                }
                 config.saveTokenState(accessToken, tokenResponse.refreshToken)
                 accessToken
             }
@@ -139,15 +123,17 @@ class TokenAuthenticator(
             // returns HTTP 401 for that case, which ErrorHandlingInterceptor's /refresh-token
             // passthrough surfaces as an HttpException; any other failure is treated as
             // transient and the tokens are kept so the user stays signed in.
-            if (e.isRefreshTokenRejected() && sameSession()) {
+            if (e.isRefreshTokenRejected()) {
                 config.clearTokenState()
             }
             null
         }
     }
 
-    private suspend fun requestToken(refreshToken: String): RefreshTokenResponse? =
-        tokenApi.refreshToken(RefreshTokenRequest(refreshToken = refreshToken))
+    private suspend fun getUpdatedToken(): RefreshTokenResponse? {
+        val refreshToken = config.getSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN) ?: ""
+        return tokenApi.refreshToken(RefreshTokenRequest(refreshToken = refreshToken))
+    }
 
     private val Response.responseCount: Int
         get() {
