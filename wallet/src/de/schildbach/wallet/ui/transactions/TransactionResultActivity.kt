@@ -70,6 +70,7 @@ class TransactionResultActivity : LockScreenActivity() {
         private const val EXTRA_PAYEE_VERIFIED_BY = "payee_verified_by"
         private const val EXTRA_USER_DATA = "user_data"
         private const val STATE_PENDING_FINISH = "pending_finish_on_sheet_dismiss"
+        private const val EXTRA_SWEEP = "sweep"
 
         @JvmStatic
         fun createIntent(
@@ -108,6 +109,14 @@ class TransactionResultActivity : LockScreenActivity() {
                 putExtra(EXTRA_PAYEE_VERIFIED_BY, payeeVerifiedBy)
             }
         }
+
+        /**
+         * For a paper-wallet sweep: built and signed by dashj, never by the SDK, so after the
+         * cutover the sheet does not wait for an SDK row the SDK need never write.
+         */
+        @JvmStatic
+        fun createSweepIntent(context: Context, transaction: Transaction, userAuthorized: Boolean): Intent =
+            createIntent(context, null, transaction, userAuthorized).putExtra(EXTRA_SWEEP, true)
 
         /**
          * For a send that reports only its txid (no dashj [Transaction] in hand), e.g. an SDK-built
@@ -201,7 +210,11 @@ class TransactionResultActivity : LockScreenActivity() {
         }
 
         // A send's result: after the cutover the SDK made it, so the sheet waits for the SDK row.
-        viewModel.init(txId, awaitSdkRow = true)
+        // A sweep is dashj's, and is shown from dashj when the SDK does not hold it.
+        viewModel.init(txId, awaitSdkRow = !intent.getBooleanExtra(EXTRA_SWEEP, false))
+        // Whichever source serves the sheet, and before it has: closing never waits for it.
+        binding.transactionCloseBtn.setOnClickListener { onTransactionDetailsDismiss() }
+        contentBinding.reportIssueCard.setOnClickListener { showReportIssue() }
 
         viewModel.transaction.filterNotNull().observe(this) { tx ->
             transactionResultViewBinder.setTransactionIcon(R.drawable.check_animated)
@@ -272,12 +285,9 @@ class TransactionResultActivity : LockScreenActivity() {
             transactionResultViewBinder.setTransactionIcon(R.drawable.check_animated)
         }
         transactionResultViewBinder.bindSdkDetail(sheet.detail, sheet.contact, sheet.exchangeRate)
-
-        // A top-up's Platform-credits row, read again on each bind: credits land after the lock.
-        lifecycleScope.launch {
-            viewModel.topUpCredited(txId)?.let { credited ->
-                transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, credited)
-            }
+        // A top-up's Platform-credits row: the sheet carries its credited state, kept current.
+        sheet.topUpCredited?.let { credited ->
+            transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, credited)
         }
         transactionResultViewBinder.setPaymentMemo(
             intent.getStringExtra(EXTRA_PAYMENT_MEMO),

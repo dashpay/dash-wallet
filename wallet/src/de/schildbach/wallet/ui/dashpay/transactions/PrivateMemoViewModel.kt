@@ -24,7 +24,9 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetailProvider
 import de.schildbach.wallet.service.platform.sdk.toDefaultMetadata
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.bitcoinj.core.Sha256Hash
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
@@ -74,7 +76,8 @@ class PrivateMemoViewModel @Inject constructor(
         }
 
         viewModelScope.launch {
-            val existing = metadataProvider.getTransactionMetadata(txId.toTxId())
+            // Off the main thread: making a missing row reads the dashj wallet, under its lock.
+            val existing = withContext(Dispatchers.IO) { metadataProvider.getTransactionMetadata(txId.toTxId()) }
             if (existing != null) {
                 initialMemo = existing.memo
                 memo.value = initialMemo

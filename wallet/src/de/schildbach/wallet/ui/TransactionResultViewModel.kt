@@ -103,6 +103,16 @@ class TransactionResultViewModel @Inject constructor(
 
         /** How long the sheet waits for a removal to finish before saying it finishes by itself. */
         private val REMOVAL_WAIT = 60.seconds
+
+        /** First and longest wait before the history sheet asks an unreadable SDK store again. */
+        private val SOURCE_FIRST_RETRY = 1.seconds
+        private val SOURCE_MAX_RETRY = 15.seconds
+
+        /** Pause before a failed display-row read is retried. */
+        private val ROW_READ_RETRY = 5.seconds
+
+        /** Debounce of the display cache's refresh signal (it fires on every cache write). */
+        private val CACHE_REFRESH_DEBOUNCE = 2.seconds
     }
 
     val dashFormat: MonetaryFormat = configuration.format.noCode()
@@ -140,12 +150,21 @@ class TransactionResultViewModel @Inject constructor(
     data class SdkTxSheet(
         val detail: SdkTxDetail,
         val exchangeRate: org.bitcoinj.utils.ExchangeRate?,
-        val contact: DashPayProfile?
+        val contact: DashPayProfile?,
+        /** A top-up's credited state ([topUpCredited]), kept current; null when not a top-up. */
+        val topUpCredited: Boolean? = null
     )
 
+    /** [SdkTxSheet.topUpCredited], read again whenever the transaction's row or the cache changes. */
+    private val _sdkTopUpCredited = MutableStateFlow<Boolean?>(null)
+
     val sdkTxSheet: StateFlow<SdkTxSheet?> =
-        combine(_sdkTxDetail, _sdkRowRate, _sdkContact, _transactionMetadata) { detail, rowRate, contact, metadata ->
-            detail?.let { SdkTxSheet(it, rowRate ?: metadata?.storedExchangeRateOrNull(), contact) }
+        combine(
+            combine(_sdkTxDetail, _sdkRowRate, _sdkContact, ::Triple),
+            _transactionMetadata,
+            _sdkTopUpCredited
+        ) { (detail, rowRate, contact), metadata, credited ->
+            detail?.let { SdkTxSheet(it, rowRate ?: metadata?.storedExchangeRateOrNull(), contact, credited) }
         }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /**
@@ -369,19 +388,42 @@ class TransactionResultViewModel @Inject constructor(
                 loadPreCutover(txId)
                 return@launch
             }
-            val first = if (awaitSdkRow) null else withContext(Dispatchers.IO) { loadSdkDetailOrNull(txId) }
-            if (first != null) {
-                publishSdkDetail(txId, first)
-            } else if (!awaitSdkRow && withContext(Dispatchers.IO) { sdkPresenceOf(txId) } == SdkTxPresence.ABSENT) {
-                // Only a store that answered "not held": a failed or stub read waits for the SDK,
-                // never shows the frozen dashj copy of a transaction the SDK may hold.
-                val tx = withContext(Dispatchers.IO) { walletData.wallet?.getTransaction(txId) }
-                if (tx != null) {
-                    showDashjTransaction(tx)
-                    return@launch
-                }
+            if (!awaitSdkRow && withContext(Dispatchers.IO) { resolveFromDashj(txId) }) {
+                return@launch
             }
             followSdkDetail(txId)
+        }
+    }
+
+    /**
+     * The history sheet's choice of source after the cutover: the SDK detail when the store has
+     * it (published here), dashj only when the store answers that it does not hold the
+     * transaction and dashj does. A store that cannot be read is asked again, with backoff,
+     * until it answers: neither its silence nor a failed read may select the frozen dashj copy,
+     * and a dashj-only transaction must not stay blank once the store recovers. True when the
+     * dashj transaction is shown.
+     */
+    private suspend fun resolveFromDashj(txId: Sha256Hash): Boolean {
+        var poll = SOURCE_FIRST_RETRY
+        while (true) {
+            val detail = loadSdkDetailOrNull(txId)
+            if (detail != null) {
+                publishSdkDetail(txId, detail)
+                return false
+            }
+            when (sdkPresenceOf(txId)) {
+                SdkTxPresence.ABSENT -> {
+                    val tx = walletData.wallet?.getTransaction(txId) ?: return false
+                    showDashjTransaction(tx)
+                    return true
+                }
+                // Only its stub so far: the transaction itself is the SDK's to deliver.
+                SdkTxPresence.HELD -> return false
+                SdkTxPresence.UNAVAILABLE -> {
+                    delay(poll)
+                    poll = minOf(poll * 2, SOURCE_MAX_RETRY)
+                }
+            }
         }
     }
 
@@ -410,26 +452,46 @@ class TransactionResultViewModel @Inject constructor(
 
     /**
      * Follow the SDK detail of [txId] ([sdkTxDetailFeed]) and its display row: the row's changes
-     * (the SDK pipeline inserting it, the engine's IS lock or block flipping it) re-read the
-     * detail, and the row carries the fiat rate and the DashPay contact the sheet shows. A failed
-     * row read only leaves the fiat value and contact hidden.
+     * (the SDK pipeline inserting it, the engine's IS lock or block flipping it) and the display
+     * cache's explicit refresh signal ([DisplayCacheRefreshBus], for a change Room's tracker
+     * misses) re-read the detail and a top-up's credited state, and the row carries the fiat
+     * rate and the DashPay contact the sheet shows. A failed row read is retried; meanwhile the
+     * fiat value and contact stay as they were.
      */
-    @OptIn(ExperimentalCoroutinesApi::class)
+    @OptIn(ExperimentalCoroutinesApi::class, kotlinx.coroutines.FlowPreview::class)
     private fun followSdkDetail(txId: Sha256Hash) {
+        val rowId = txId.toString()
         val row = MutableStateFlow<TxDisplayCacheEntry?>(null)
+        val cacheRefreshes = displayCacheRefreshBus.changes.debounce(CACHE_REFRESH_DEBOUNCE)
         viewModelScope.launch(Dispatchers.IO) {
-            txDisplayCacheDao.observeEntryById(txId.toString())
-                .catch { t ->
-                    if (t is CancellationException) throw t
-                    log.warn("transaction detail: display row read failed ({})", t.javaClass.simpleName)
+            merge(
+                txDisplayCacheDao.observeEntryById(rowId),
+                // the explicit signal re-reads the row itself
+                cacheRefreshes.map { txDisplayCacheDao.getEntriesByIds(listOf(rowId)).firstOrNull() }
+            )
+                .retryWhen { cause, _ ->
+                    if (cause is CancellationException) return@retryWhen false
+                    log.warn("transaction detail: display row read failed ({}); retrying", cause.javaClass.simpleName)
+                    delay(ROW_READ_RETRY)
+                    true
                 }
                 .collect { row.value = it }
         }
+        val refreshes = merge(row.drop(1).map { }, cacheRefreshes)
         viewModelScope.launch(Dispatchers.IO) {
             sdkTxDetailFeed(
                 load = { loadSdkDetailOrNull(txId) },
-                refreshSignals = row.drop(1).map { }
+                refreshSignals = refreshes
             ).collect { detail -> publishSdkDetail(txId, detail) }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            // A top-up's credits land after its lock: re-read on every refresh, not only when the
+            // detail changes (the detail carries no credited state).
+            merge(_sdkTxDetail.filterNotNull().take(1).map { }, refreshes).collect {
+                if (_sdkTxDetail.value?.assetLockKind == AssetLockKind.TOPUP) {
+                    _sdkTopUpCredited.value = topUpCredited(txId)
+                }
+            }
         }
         viewModelScope.launch(Dispatchers.IO) {
             row.map { it?.exchangeRateOrNull() }.collect { _sdkRowRate.value = it }

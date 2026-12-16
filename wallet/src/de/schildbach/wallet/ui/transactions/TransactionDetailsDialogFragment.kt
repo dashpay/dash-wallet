@@ -238,12 +238,9 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
 
     private fun bindSdkSheet(sheet: TransactionResultViewModel.SdkTxSheet) {
         transactionResultViewBinder.bindSdkDetail(sheet.detail, sheet.contact, sheet.exchangeRate)
-
-        // A top-up's Platform-credits row, read again on each bind: credits land after the lock.
-        viewLifecycleOwner.lifecycleScope.launch {
-            viewModel.topUpCredited(txId)?.let { credited ->
-                transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, credited)
-            }
+        // A top-up's Platform-credits row: the sheet carries its credited state, kept current.
+        sheet.topUpCredited?.let { credited ->
+            transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, credited)
         }
         contentBinding.openExplorerCard.setOnClickListener { viewOnBlockExplorer() }
         contentBinding.reportIssueCard.setOnClickListener { showReportIssue() }

@@ -23,7 +23,12 @@ import de.schildbach.wallet.database.dao.DashPayProfileDao
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
+import de.schildbach.wallet.database.dao.TopUpsDao
+import de.schildbach.wallet.service.DisplayCacheRefreshBus
+import de.schildbach.wallet.service.platform.sdk.AssetLockKind
+import de.schildbach.wallet.service.platform.sdk.AssetLockKindResolver
 import de.schildbach.wallet.service.platform.sdk.CutoverUiDataService
+import de.schildbach.wallet.service.platform.sdk.SdkTopUpRecoveryService
 import de.schildbach.wallet.service.platform.sdk.L1TxUiDirection
 import de.schildbach.wallet.service.platform.sdk.L1TxUiStatus
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
@@ -79,6 +84,10 @@ class TransactionResultViewModelSourceTest {
     private val txDisplayCacheDao = mockk<TxDisplayCacheDao>(relaxed = true)
     private val dashPayProfileDao = mockk<DashPayProfileDao>(relaxed = true)
     private val transactionMetadataProvider = mockk<TransactionMetadataProvider>(relaxed = true)
+    private val refreshBus = DisplayCacheRefreshBus()
+    private val assetLockKindResolver = mockk<AssetLockKindResolver>(relaxed = true)
+    private val sdkTopUpRecoveryService = mockk<SdkTopUpRecoveryService>(relaxed = true)
+    private val topUpsDao = mockk<TopUpsDao>(relaxed = true)
     private val row = MutableStateFlow<TxDisplayCacheEntry?>(null)
     private var viewModel: TransactionResultViewModel? = null
 
@@ -136,16 +145,16 @@ class TransactionResultViewModelSourceTest {
             swapOrderDao = mockk(relaxed = true),
             configuration = mockk(relaxed = true),
             dashPayProfileDao = dashPayProfileDao,
-            topUpsDao = mockk(relaxed = true),
+            topUpsDao = topUpsDao,
             identityRepository = mockk(relaxed = true),
             platformRepo = mockk(relaxed = true),
             sdkTxDetailProvider = sdkTxDetailProvider,
             cutoverUiDataService = cutoverUiDataService,
-            assetLockKindResolver = mockk(relaxed = true),
-            sdkTopUpRecoveryService = mockk(relaxed = true),
+            assetLockKindResolver = assetLockKindResolver,
+            sdkTopUpRecoveryService = sdkTopUpRecoveryService,
             shieldedBalanceService = mockk(relaxed = true),
             txDisplayCacheDao = txDisplayCacheDao,
-            displayCacheRefreshBus = mockk(relaxed = true),
+            displayCacheRefreshBus = refreshBus,
             unconfirmedTxRemovalService = mockk(relaxed = true),
             analytics = mockk(relaxed = true),
             walletApplication = mockk(relaxed = true)
@@ -259,6 +268,68 @@ class TransactionResultViewModelSourceTest {
         assertEquals(detail(), vm.sdkTxDetail.awaitValue())
         assertNull(vm.transaction.value)
         verify(exactly = 0) { walletData.wallet }
+    }
+
+    @Test
+    fun `after the cutover a dashj-only transaction is shown once an unreadable store answers not held`() {
+        // The store could not be read at first: the sheet waits, and asks again until it answers.
+        // A transaction the SDK does not hold must not stay blank once it does.
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns null
+        var answers = 0
+        coEvery { sdkTxDetailProvider.presenceOf(txId.toTxId()) } answers {
+            if (++answers == 1) SdkTxPresence.UNAVAILABLE else SdkTxPresence.ABSENT
+        }
+        val tx = mockk<Transaction>(relaxed = true)
+        every { tx.txId } returns txId
+        val wallet = mockk<Wallet>()
+        every { wallet.getTransaction(txId) } returns tx
+        every { walletData.wallet } returns wallet
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId)
+
+        assertEquals(tx, vm.transaction.awaitValue())
+        assertNull(vm.sdkTxDetail.value)
+    }
+
+    @Test
+    fun `the display cache's refresh signal re-reads a row whose change Room did not report`() {
+        var stored = detail(L1TxUiStatus.PENDING)
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } answers { stored }
+        coEvery { txDisplayCacheDao.getEntriesByIds(listOf(txId.toString())) } answers {
+            listOf(displayRow(statusText = "Sent"))
+        }
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, awaitSdkRow = true)
+        assertEquals(L1TxUiStatus.PENDING, vm.sdkTxDetail.awaitValue().status)
+
+        // the row changed, but Room's tracker missed it: only the explicit signal says so
+        stored = detail(L1TxUiStatus.INSTANT_LOCKED)
+        refreshBus.signalChanged()
+
+        runBlocking {
+            withTimeout(10_000) { vm.sdkTxDetail.first { it?.status == L1TxUiStatus.INSTANT_LOCKED } }
+        }
+    }
+
+    @Test
+    fun `an SDK top-up's credited state follows the row, not only a changed detail`() {
+        // Credits land after the lock and change nothing in the detail itself.
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail().copy(assetLockKind = AssetLockKind.TOPUP)
+        every { topUpsDao.observe(txId) } returns flowOf(null)
+        coEvery { assetLockKindResolver.kindFor(txId.toString()) } returns AssetLockKind.TOPUP
+        var pending = true
+        coEvery { sdkTopUpRecoveryService.isTopUpPending(txId.toString()) } answers { pending }
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, awaitSdkRow = true)
+        runBlocking { withTimeout(5_000) { vm.sdkTxSheet.first { it?.topUpCredited == false } } }
+
+        pending = false // the recovery consumed the lock
+        row.value = displayRow(statusText = "Sent")
+
+        runBlocking { withTimeout(5_000) { vm.sdkTxSheet.first { it?.topUpCredited == true } } }
     }
 
     @Test
