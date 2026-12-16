@@ -21,6 +21,8 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
@@ -30,10 +32,12 @@ import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.RefreshToke
 import org.dash.wallet.features.exploredash.network.authenticator.TokenAuthenticator
 import org.dash.wallet.features.exploredash.network.service.ctxspend.CTXSpendTokenApi
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
+import org.dash.wallet.features.exploredash.repository.CardsRelayOrderError
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.dash.wallet.features.exploredash.utils.CardsRelayConfig
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -152,6 +156,51 @@ class CardsRelayTokenRefreshTest {
         val api = ScriptedTokenApi(cardsRelay(503))
         assertNull(authenticator(api, retry = false).refreshAccessToken())
         assertEquals(1, api.sent.size)
+    }
+
+    /** The 401 an authenticated request got for [accessToken], as OkHttp hands it to the authenticator. */
+    private fun unauthorized(accessToken: String): okhttp3.Response {
+        val request = Request.Builder()
+            .url("https://api-staging1.cardsrelay.com/gift-cards")
+            .header("Authorization", "Bearer $accessToken")
+            .build()
+        return okhttp3.Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(401)
+            .message("Unauthorized")
+            .body("""{"code":"AUTH_INVALID"}""".toResponseBody("application/json".toMediaType()))
+            .build()
+    }
+
+    private val checkout401 = CTXSpendException(
+        "CardsRelay error 401 POST /gift-cards",
+        ServiceName.CardsRelay,
+        401,
+        """{"code":"AUTH_INVALID","message":"Token expired"}"""
+    )
+
+    private suspend fun signedIn() = !config.getSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN).isNullOrEmpty()
+
+    @Test
+    fun `checkout 401 after a refresh that only failed for now keeps the user signed in`() = runTest {
+        // the refresh hits a 503, its one retry is rate limited: no verdict on the refresh token
+        val api = ScriptedTokenApi(cardsRelay(503), cardsRelay(429))
+        assertNull(authenticator(api).authenticate(null, unauthorized("old-access")))
+        // OkHttp now returns the checkout's own 401 to the screen
+        assertTrue(signedIn())
+        assertEquals(
+            CardsRelayOrderError.TEMPORARILY_UNAVAILABLE,
+            CardsRelayOrderError.of(checkout401, isSignedIn = signedIn())
+        )
+    }
+
+    @Test
+    fun `checkout 401 after the refresh token was rejected asks to sign in again`() = runTest {
+        val api = ScriptedTokenApi(http401())
+        assertNull(authenticator(api).authenticate(null, unauthorized("old-access")))
+        assertFalse(signedIn())
+        assertEquals(CardsRelayOrderError.SIGN_IN_AGAIN, CardsRelayOrderError.of(checkout401, isSignedIn = signedIn()))
     }
 
     private object PlainTextEncryptionProvider : EncryptionProvider {

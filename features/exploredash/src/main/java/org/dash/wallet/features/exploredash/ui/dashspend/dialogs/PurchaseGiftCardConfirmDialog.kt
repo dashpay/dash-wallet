@@ -329,7 +329,11 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                     viewModel.purchaseGiftCard()
                 } catch (ex: CTXSpendException) {
                     hideLoading()
-                    val cardsRelayError = CardsRelayOrderError.of(ex)
+                    val cardsRelayError = CardsRelayOrderError.of(
+                        ex,
+                        isSignedIn = ex.serviceName == ServiceName.CardsRelay &&
+                            viewModel.isUserSignedInService(GiftCardProviderType.CardsRelay)
+                    )
                     when {
                         cardsRelayError != null -> showCardsRelayOrderError(ex, cardsRelayError)
                         ex.isNetworkError -> {
@@ -526,12 +530,8 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
     }
 
     /** A CardsRelay refusal with its own message; no order was created. */
-    private suspend fun showCardsRelayOrderError(ex: CTXSpendException, error: CardsRelayOrderError) {
-        viewModel.logError(ex, "CardsRelay refused the order: ${ex.errorCode} ${ex.apiErrorCode}")
-        if (error == CardsRelayOrderError.SIGN_IN_AGAIN) {
-            // the refresh could not renew the session: drop it, so the next Buy opens the sign-in
-            viewModel.logout(GiftCardProviderType.CardsRelay)
-        }
+    private fun showCardsRelayOrderError(ex: CTXSpendException, error: CardsRelayOrderError) {
+        viewModel.logError(ex, "CardsRelay refused the order: ${ex.errorCode} ${ex.apiErrorCode} -> $error")
         if (!isAdded) {
             return
         }

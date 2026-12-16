@@ -27,7 +27,7 @@ import org.dash.wallet.common.data.ServiceName
  * codes, `retryAfter` or `attemptsLeft` beside `code`. Screens branch on [code], never on [message]
  * (safe to log, not for display).
  *
- * [isAuthInvalid] (401, sign in again) and [isTemporary] (503, retry, stay signed in) are kept apart:
+ * [isAuthInvalid] (401, a token was refused) and [isTemporary] (503, retry, stay signed in) are kept apart:
  * CardsRelay returns 503 for any failure on its side, never 401.
  */
 data class CardsRelayApiError(

@@ -409,7 +409,7 @@ class CardsRelayApiParsingTest {
         assertEquals(mapOf("fiatAmount" to "1.00", "min" to "5.00", "max" to "200.00"), error.fields)
         assertFalse(error.isAuthInvalid)
         assertFalse(error.isTemporary)
-        assertNull(CardsRelayOrderError.of(ex))
+        assertNull(CardsRelayOrderError.of(ex, isSignedIn = true))
     }
 
     @Test
@@ -436,7 +436,7 @@ class CardsRelayApiParsingTest {
     }
 
     @Test
-    fun `401 means sign in again, 503 means try later`() = runTest {
+    fun `401 means sign in again only once the session is gone, 503 means try later`() = runTest {
         server.on("GET /merchants/$fixedId", 200, fixedMerchant)
         val cart = GiftCardShoppingCart(10.0, 1)
 
@@ -444,13 +444,15 @@ class CardsRelayApiParsingTest {
         val auth = errorOf { repository.orderGiftcard("DASH", "USD", cart, fixedId) }
         assertTrue(checkNotNull(CardsRelayApiError.of(auth)).isAuthInvalid)
         assertFalse(checkNotNull(CardsRelayApiError.of(auth)).isTemporary)
-        assertEquals(CardsRelayOrderError.SIGN_IN_AGAIN, CardsRelayOrderError.of(auth))
+        // the refresh dropped the session: sign in again; tokens still stored: the refresh only failed for now
+        assertEquals(CardsRelayOrderError.SIGN_IN_AGAIN, CardsRelayOrderError.of(auth, isSignedIn = false))
+        assertEquals(CardsRelayOrderError.TEMPORARILY_UNAVAILABLE, CardsRelayOrderError.of(auth, isSignedIn = true))
 
         server.on("POST /gift-cards", 503, """{ "code": "SERVICE_UNAVAILABLE", "message": "Checkout paused" }""")
         val down = errorOf { repository.orderGiftcard("DASH", "USD", cart, fixedId) }
         assertTrue(checkNotNull(CardsRelayApiError.of(down)).isTemporary)
         assertFalse(checkNotNull(CardsRelayApiError.of(down)).isAuthInvalid)
-        assertEquals(CardsRelayOrderError.TEMPORARILY_UNAVAILABLE, CardsRelayOrderError.of(down))
+        assertEquals(CardsRelayOrderError.TEMPORARILY_UNAVAILABLE, CardsRelayOrderError.of(down, isSignedIn = true))
     }
 
     @Test
