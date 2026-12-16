@@ -28,6 +28,7 @@ import de.schildbach.wallet.database.dao.TransactionMetadataDao
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.rates.ExchangeRatesRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.TxMetadataPublishStatus
 import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus
 import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.TransactionMetadataSaveQueue
@@ -100,6 +101,7 @@ data class TransactionMetadataSettingsUIState(
     val unsavedTxCount: Int = 0,
     val firstUnsavedTxDate: Long = 0,
     val selectedExchangeRate: ExchangeRate? = null,
+    val publishStatus: TxMetadataPublishStatus? = null,
     val restoreStatus: TxMetadataRestoreStatus = TxMetadataRestoreStatus()
 ) {
     /**
@@ -143,6 +145,10 @@ class TransactionMetadataSettingsViewModel @Inject constructor(
     private val _oldUnsavedTransactions = MutableStateFlow<List<org.dash.wallet.common.transactions.TxInfo>>(listOf())
 
     init {
+        platformSyncService.txMetadataPublishStatus
+            .onEach { status -> _uiState.update { it.copy(publishStatus = status) } }
+            .launchIn(viewModelScope)
+
         platformSyncService.txMetadataRestoreStatus
             .onEach { status -> _uiState.update { it.copy(restoreStatus = status) } }
             .launchIn(viewModelScope)

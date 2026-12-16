@@ -14,6 +14,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.tooling.preview.Preview
@@ -24,6 +25,7 @@ import androidx.lifecycle.liveData
 import androidx.work.WorkInfo
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.ui.dashpay.utils.TransactionMetadataSettings
+import de.schildbach.wallet.ui.txMetadataPublishMessage
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -122,14 +124,16 @@ fun ResetWalletDialog(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val lastSaveWorkId = uiState.lastSaveWorkId
+    val resources = LocalContext.current.resources
+    val publish = uiState.publishStatus?.let { resources.txMetadataPublishMessage(it) }
 
     ModalDialog(
         showDialog = true,
         onDismissRequest = onDismissRequest,
         icon = ImageVector.vectorResource(R.drawable.ic_info_blue),
         heading = stringResource(R.string.reset_wallet_metadata_title),
-        textBlocks = listOf(
-            stringResource(R.string.reset_wallet_metadata_message)
+        textBlocks = listOfNotNull(
+            stringResource(R.string.reset_wallet_metadata_message), publish?.detail
         ),
         moreInfoButton = ButtonData(
             stringResource(R.string.learn_more),
@@ -142,7 +146,7 @@ fun ResetWalletDialog(
         buttons = listOf(
             ButtonData(stringResource(R.string.reset_wallet_metadata_button_without), { onResetWithoutSaving() }, false, Style.TintedGray, lastSaveWorkId == null),
             if (lastSaveWorkId != null) {
-                ButtonData(stringResource(R.string.reset_wallet_metadata_button_saving), {  }, false, Style.PlainRed, true, progress = true)
+                ButtonData(publish?.title ?: stringResource(R.string.reset_wallet_metadata_button_saving), {  }, false, Style.PlainRed, true, progress = true)
             } else {
                 ButtonData(stringResource(R.string.reset_wallet_metadata_button_with), { onSaveAndReset() }, false, Style.TintedGray)
             }

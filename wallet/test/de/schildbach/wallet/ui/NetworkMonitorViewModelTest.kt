@@ -23,6 +23,7 @@ import de.schildbach.wallet.service.L1SyncStatusService
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.TxMetadataPublishStatus
 import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus
 import io.mockk.every
 import io.mockk.mockk
@@ -30,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -165,6 +167,7 @@ class NetworkMonitorViewModelTest {
 
     // ── The ViewModel wiring (seam flow → uiState) ────────────────────
 
+    private val publishStatus = MutableStateFlow<TxMetadataPublishStatus?>(null)
     private val restore = MutableStateFlow(TxMetadataRestoreStatus())
 
     @Test
@@ -176,6 +179,17 @@ class NetworkMonitorViewModelTest {
         )
         assertTrue(vm.uiState.value.isSynced)
         assertEquals(TxMetadataRestoreStatus.Result.FAILED, vm.txMetadataRestoreStatus.value.result)
+    }
+
+    @Test
+    fun queuedConfirmationIsVisibleWhileChainAndRestoreAreComplete() = runTest {
+        val vm = viewModel(flowOf(detail(stage = L1SyncStage.SYNCED, isSynced = true)), flowOf(false))
+        restore.value = TxMetadataRestoreStatus(phase = TxMetadataRestoreStatus.Phase.FINALIZING,
+            result = TxMetadataRestoreStatus.Result.COMPLETE)
+        publishStatus.value = TxMetadataPublishStatus.RETRY_QUEUED
+        assertTrue(vm.uiState.value.isSynced)
+        assertEquals(TxMetadataRestoreStatus.Result.COMPLETE, vm.txMetadataRestoreStatus.value.result)
+        assertEquals(TxMetadataPublishStatus.RETRY_QUEUED, vm.txMetadataPublishStatus.first())
     }
 
     private fun viewModel(
@@ -190,6 +204,7 @@ class NetworkMonitorViewModelTest {
         }
         val platform = mockk<PlatformSyncService> {
             every { txMetadataRestoreStatus } returns restore
+            every { txMetadataPublishStatus } returns publishStatus
         }
         return NetworkMonitorViewModel(service, config, platform)
     }

@@ -23,12 +23,46 @@ import com.google.gson.JsonParser
 import de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao
 import de.schildbach.wallet.database.entity.TransactionMetadataCacheItem
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import org.bitcoinj.core.Sha256Hash
 import org.dashj.platform.dpp.identifier.Identifier
 
+/** Null status means the active identity has no outstanding submission. */
+enum class TxMetadataPublishStatus { PENDING, RETRY_QUEUED, CHECKING }
+
+private fun journalKey(owner: String) = stringPreferencesKey("pending_txmetadata_create_$owner")
+
+/** Reconstruct status from the same journal that prevents a duplicate create, including older
+ * journals and scheduled publishes with no WorkManager request. Never expose its contents. */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun observeTxMetadataPublishStatus(
+    config: DashPayConfig,
+    owners: Flow<String?>,
+    checkingOwner: Flow<String?>,
+    retryQueued: () -> Flow<Boolean>
+): Flow<TxMetadataPublishStatus?> = owners.distinctUntilChanged().flatMapLatest { owner ->
+    if (owner.isNullOrBlank()) return@flatMapLatest flowOf(null)
+    config.observe(journalKey(owner)).map { it != null }.distinctUntilChanged().flatMapLatest { pending ->
+        if (!pending) flowOf(null)
+        else combine(checkingOwner, retryQueued()) { checking, queued ->
+            when {
+                checking == owner -> TxMetadataPublishStatus.CHECKING
+                queued -> TxMetadataPublishStatus.RETRY_QUEUED
+                else -> TxMetadataPublishStatus.PENDING
+            }
+        }
+    }
+}.distinctUntilChanged()
+
 /** One in-flight create per owner. int05 chooses the document ID on submission. */
 internal class TxMetadataPublishJournal(private val config: DashPayConfig, owner: Identifier) {
-    private val key = stringPreferencesKey("pending_txmetadata_create_$owner")
+    private val key = journalKey(owner.toString())
 
     suspend fun record(envelope: ByteArray, rows: List<TransactionMetadataCacheItem>) {
         val ids = JsonObject()

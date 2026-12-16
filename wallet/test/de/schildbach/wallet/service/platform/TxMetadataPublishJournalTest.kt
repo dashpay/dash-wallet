@@ -23,8 +23,11 @@ import de.schildbach.wallet.database.entity.TransactionMetadataCacheItem
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Sha256Hash
 import org.dashj.platform.dpp.identifier.Identifier
@@ -32,6 +35,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TxMetadataPublishJournalTest {
+    @Test
+    fun onlyAnActiveOwnerJournalCanShowPendingOrRetry() = runBlocking {
+        val config = mockk<DashPayConfig>()
+        val owner = MutableStateFlow<String?>("one")
+        val checking = MutableStateFlow<String?>(null)
+        val queued = MutableStateFlow(true)
+        val journal = MutableStateFlow<String?>(null)
+        every { config.observe(stringPreferencesKey("pending_txmetadata_create_one")) } returns journal
+        every { config.observe(stringPreferencesKey("pending_txmetadata_create_two")) } returns MutableStateFlow(null)
+        fun status() = observeTxMetadataPublishStatus(config, owner, checking) { queued }
+
+        // A NOT_SENT retry without a journal must not imply an ambiguous submission.
+        assertNull(status().first())
+        journal.value = "existing journal"
+        assertEquals(TxMetadataPublishStatus.RETRY_QUEUED, status().first())
+        checking.value = "one"
+        assertEquals(TxMetadataPublishStatus.CHECKING, status().first())
+        owner.value = "two"
+        assertNull(status().first())
+        owner.value = null
+        assertNull(status().first())
+        owner.value = "one"
+        checking.value = "two"
+        queued.value = false
+        assertEquals(TxMetadataPublishStatus.PENDING, status().first())
+        journal.value = null
+        assertNull(status().first())
+    }
+
     @Test
     fun ambiguousCreateWaitsForMatchingCiphertextBeforeAcknowledgingOriginalSnapshot() = runBlocking {
         val config = mockk<DashPayConfig>(relaxed = true)

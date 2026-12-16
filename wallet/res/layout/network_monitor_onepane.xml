@@ -56,6 +56,16 @@
             tools:text="@string/network_monitor_connection_connected" />
 
         <TextView
+            android:id="@+id/network_status_metadata_publish"
+            style="@style/Overline.Secondary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:visibility="gone"
+            tools:visibility="visible"
+            tools:text="@string/tx_metadata_publish_pending" />
+
+        <TextView
             android:id="@+id/network_status_metadata"
             style="@style/Overline.Secondary"
             android:layout_width="match_parent"

@@ -25,6 +25,7 @@ import de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao
 import de.schildbach.wallet.database.dao.TransactionMetadataDao
 import de.schildbach.wallet.rates.ExchangeRatesRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.TxMetadataPublishStatus
 import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus
 import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.TransactionMetadataSaveQueue
@@ -180,6 +181,7 @@ class DashPayConfigTransactionMetadataSettingsTest {
         },
         transactionMetadataChangeCacheDao = mockk<TransactionMetadataChangeCacheDao>(),
         platformSyncService = mockk<PlatformSyncService> {
+            every { txMetadataPublishStatus } returns MutableStateFlow<TxMetadataPublishStatus?>(null)
             every { txMetadataRestoreStatus } returns MutableStateFlow(TxMetadataRestoreStatus())
             coEvery { getUnsavedTransactions() } returns Pair(emptyList(), 0L)
         },

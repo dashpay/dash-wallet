@@ -25,7 +25,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import de.schildbach.wallet.service.platform.sdk.TxMetadataAwaitingConfirmation
 import de.schildbach.wallet.service.platform.sdk.TxMetadataCreateRetry
-import de.schildbach.wallet.service.platform.PlatformSynchronizationService
+import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.service.platform.TxMetadataSaveInfo
 import de.schildbach.wallet.service.work.BaseWorker
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -42,7 +42,8 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
     @Assisted context: Context,
     @Assisted parameters: WorkerParameters,
     private val analytics: AnalyticsService,
-    private val platformSynchronizationService: PlatformSynchronizationService,
+    // Use the same singleton and publish mutex as the ticker and the confirmation UI.
+    private val platformSyncService: PlatformSyncService,
     private val walletDataProvider: WalletData,
     private val dashPayConfig: DashPayConfig,
     private val saveQueue: TransactionMetadataSaveQueue
@@ -95,7 +96,7 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
                 publish = {
                     // checked again before each document: the SDK publishes
                     // them one by one and cannot be cancelled part way
-                    platformSynchronizationService.publishPastTxMetadata(::walletResetInProgress) { progress ->
+                    platformSyncService.publishPastTxMetadata(::walletResetInProgress) { progress ->
                         setProgress(progress)
                     }
                 },

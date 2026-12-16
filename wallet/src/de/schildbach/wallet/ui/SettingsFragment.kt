@@ -49,7 +49,10 @@ import de.schildbach.wallet.ui.more.TransactionMetadataSettingsViewModel
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.data.Status
@@ -138,62 +141,29 @@ class SettingsFragment : Fragment() {
         }
     }
 
-    private var isSavingTransactionMetadata = false
-
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun setupTransactionMetadataObservers() {
-        // The field outlives the view; a rebuilt view must not inherit a
-        // "saving" its publish observer may never clear.
-        isSavingTransactionMetadata = false
-        lifecycleScope.launch {
-            transactionMetadataSettingsViewModel.loadLastWorkId()
+        val metadata = transactionMetadataSettingsViewModel
+        viewLifecycleOwner.lifecycleScope.launch { metadata.loadLastWorkId() }
+        val saving = metadata.uiState.map { it.lastSaveWorkId }.distinctUntilChanged().flatMapLatest { workId ->
+            if (workId == null) flowOf(null)
+            else metadata.observePublishOperation(workId).map { work ->
+                val progress = BaseWorker.extractProgress(work.data?.progress)
+                progress.takeIf { work.status == Status.LOADING && it in 0..99 }
+            }.onStart { emit(null) }
         }
-
-        transactionMetadataSettingsViewModel.uiState
-            .map { it.lastSaveWorkId }
-            .filterNotNull()
-            .distinctUntilChanged()
-            .observe(viewLifecycleOwner) { workId ->
-                transactionMetadataSettingsViewModel.observePublishOperation(workId).observe(viewLifecycleOwner) {
-                    val progress = it.data?.progress?.let { data -> BaseWorker.extractProgress(data) } ?: 0
-                    // Only running work is saving. A cancelled Resource carries no
-                    // WorkInfo, so its progress reads 0 and looked like "still saving".
-                    isSavingTransactionMetadata = it.status == Status.LOADING && progress != 100 && progress != -1
-                    setTransactionMetadataText(isSavingTransactionMetadata, progress)
-                }
-            }
-
-        // lastSaveDate arrives from DataStore after the view is built and moves
-        // when a publish completes; reading it once showed a blank row forever.
-        transactionMetadataSettingsViewModel.uiState
-            .map { it.lastSaveDate }
-            .distinctUntilChanged()
-            .observe(viewLifecycleOwner) {
-                if (!isSavingTransactionMetadata) {
-                    setTransactionMetadataText(isSaving = false, saveProgress = -1)
-                }
-            }
-    }
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private fun setTransactionMetadataText(isSaving: Boolean, saveProgress: Int) {
-        viewLifecycleOwner.lifecycleScope.launch {
-            val subtitle = if (isSaving) {
-                getString(R.string.transaction_metadata_saving_to_network, saveProgress)
-            } else {
-                val lastSavedDate = transactionMetadataSettingsViewModel.uiState.value.lastSaveDate
-                when {
-                    lastSavedDate > 0  -> {
-                        getString(
-                            R.string.transaction_metadata_last_saved_date,
-                            dateFormat.format(Date(lastSavedDate))
-                        )
-                    }
-                    viewModel.isSavingTransactionMetadata() -> {
-                        getString(R.string.transaction_metadata_data_being_saved)
-                    }
-                    else -> null
-                }
+        // A queued confirmation check takes precedence over stale progress and earlier save dates.
+        combine(metadata.uiState, saving) { state, progress ->
+            Triple(state.publishStatus, progress, state.lastSaveDate)
+        }.distinctUntilChanged().observe(viewLifecycleOwner) { (publish, progress, lastSavedDate) ->
+            val subtitle = when {
+                publish != null -> resources.txMetadataPublishMessage(publish).title
+                progress != null -> getString(R.string.transaction_metadata_saving_to_network, progress)
+                lastSavedDate > 0 -> getString(
+                    R.string.transaction_metadata_last_saved_date, dateFormat.format(Date(lastSavedDate))
+                )
+                viewModel.isSavingTransactionMetadata() -> getString(R.string.transaction_metadata_data_being_saved)
+                else -> null
             }
             viewModel.updateTransactionMetadataSubtitle(subtitle)
         }

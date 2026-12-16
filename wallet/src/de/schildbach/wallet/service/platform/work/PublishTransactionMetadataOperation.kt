@@ -44,6 +44,13 @@ class PublishTransactionMetadataOperation @Inject constructor(val application: A
         /** on every publish request, so a wallet reset can cancel them all */
         private const val WORK_TAG = "PublishTransactionMetadataWorker"
 
+        // Every metadata worker reconciles the current journal before creating another document.
+        // WorkManager persists backoff and connectivity waits even after the app process is gone.
+        internal fun observeQueuedRetry(application: Application): Flow<Boolean> =
+            WorkManager.getInstance(application).getWorkInfosByTagFlow(WORK_TAG).map { work ->
+                work.any { it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount > 0 }
+            }
+
         /** Cancels every queued or running metadata publish. */
         fun cancelAll(application: Application) {
             WorkManager.getInstance(application).cancelAllWorkByTag(WORK_TAG)

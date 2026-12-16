@@ -115,6 +115,12 @@ class NetworkMonitorActivity : AbstractBindServiceActivity() {
         pager.addOnPageChangeListener(onPageChangeListener)
 
         viewModel.uiState.observe(this) { state -> render(state) }
+        val publish = findViewById<TextView>(R.id.network_status_metadata_publish)
+        viewModel.txMetadataPublishStatus.observe(this) { status ->
+            val message = status?.let { resources.txMetadataPublishMessage(it) }
+            publish.text = message?.let { "${it.title}\n${it.detail}" }
+            publish.visibility = if (message == null) View.GONE else View.VISIBLE
+        }
         val restore = findViewById<TextView>(R.id.network_status_metadata)
         viewModel.txMetadataRestoreStatus.observe(this) { status ->
             val message = resources.txMetadataRestoreMessage(status)

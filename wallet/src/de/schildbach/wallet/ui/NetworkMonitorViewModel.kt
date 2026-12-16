@@ -154,6 +154,7 @@ class NetworkMonitorViewModel @Inject constructor(
 
     // The L1 stage can be synced while a metadata page is still missing.
     val txMetadataRestoreStatus = platformSyncService.txMetadataRestoreStatus
+    val txMetadataPublishStatus = platformSyncService.txMetadataPublishStatus
 
     private val _uiState = MutableStateFlow(NetworkMonitorUIState())
     val uiState: StateFlow<NetworkMonitorUIState> = _uiState.asStateFlow()

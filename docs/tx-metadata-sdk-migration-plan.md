@@ -324,6 +324,33 @@ python3 scripts/test-tx-metadata-broadcast.py --serial "$serial" --owner "$owner
 python3 scripts/test-tx-metadata-broadcast.py --serial "$serial" --owner "$owner" --upstream "$testnet_https_dapi" --cut missing
 ```
 
+## Pending publish confirmation, 2026-12-16
+
+Transaction metadata settings and Network Monitor show an outstanding upload independently of restore progress, blockchain sync and the last successful save. The Settings list and the save-before-reset dialog also surface the pending state. The [status observer](../wallet/src/de/schildbach/wallet/service/platform/TxMetadataPublishJournal.kt) uses the active identity’s existing journal, including entries written before this change. Opening a screen performs no network requests and enqueues no work.
+
+| Visible status | Evidence |
+| --- | --- |
+| Metadata upload awaiting confirmation | The current identity has a journal. No active lookup or queued retry is visible. This also covers periodic uploads without a WorkManager request. |
+| Confirmation check queued | The journal remains and WorkManager has an enqueued metadata worker with a previous attempt. Connectivity and backoff determine when the check runs. |
+| Checking upload confirmation… | The publisher is looking for the journaled ciphertext in the owner’s history. This transient state ends when the lookup returns or throws. |
+
+The [worker](../wallet/src/de/schildbach/wallet/service/platform/work/PublishTransactionMetadataWorker.kt) now uses the same singleton sync service and publish lock as periodic sync and the UI. A retry without a journal, including a known pre-broadcast failure, does not display a pending confirmation. A missing match leaves the queue intact. Automatic resubmission of an unresolved `MAYBE_SENT` still requires replay-safe Platform support.
+
+The [restart test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataPublishStatusTest.kt) used a synthetic owner, an isolated on-disk Room queue, the wallet’s DataStore journal and a test worker returning `Result.retry()`. It used controlled history results and rendered the production Compose settings screen with the status observer. No document was broadcast. Android accessibility found the queued label and explanation in two distinct app processes, with the same WorkManager request, one attempt and one row. A negative check returned to queued. Cancelling the test worker left the pending label visible. A positive match removed the row and the label. All 132 focused JVM tests and four Android tests passed.
+
+To repeat the force-stop check with the focused instrumentation APK on a disposable emulator, run both phases inside the test worker’s ten-minute backoff.
+
+```sh
+RUN=$(uuidgen)
+for PHASE in queue resume; do
+  adb -s "$SERIAL" shell am force-stop hashengineering.darkcoin.wallet_test
+  adb -s "$SERIAL" shell am instrument -w \
+    -e class de.schildbach.wallet.service.platform.TxMetadataPublishStatusTest \
+    -e publishRun "$RUN" -e publishPhase "$PHASE" \
+    hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+done
+```
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
@@ -379,6 +406,7 @@ python3 scripts/test-tx-metadata-broadcast.py --serial "$serial" --owner "$owner
 - [x] Force-stop the full testnet publish queue after submission and before local acknowledgement. Verify restart recovery, all fields and exactly one document per batch. [Device results](#full-queue-recovery-after-process-death-2026-12-15)
 - [x] Disconnect during create, prove the int05 contract fetch failed before broadcast, reconnect, and verify automatic recovery of all four queue rows with no duplicate documents. [Testnet results](#offline-submission-and-reconnect-2026-12-15)
 - [x] Drop the connection during a signed broadcast, reconnect and verify both outcomes on int05. Positive confirmation drains the queue with one copy of each batch. A confirmed owner-history read with no match retains the queue and journal. [Testnet results](#disconnect-during-the-signed-broadcast-2026-12-15)
+- [x] Display pending upload confirmation, queued retries and active checks for `MAYBE_SENT`. Verify the status after a force-stop. [Restart test](#pending-publish-confirmation-2026-12-16)
 - [ ] For automatic completion when the first broadcast never arrived, expose entropy on generic wallet-managed create and persist a replayable signed transition (including its nonce) before dispatch. Repeat both disconnect cases against the published SDK on the supported protocol versions. Verify the owner gains exactly one document per batch even if both attempts reach a node.
 - [ ] On the next SDK upgrade, check whether Rust reports a retryable `NOT_SENT` for a transport failure during the initial document-create contract fetch. Remove the wallet’s version-specific match when the published AAR provides this signal.
 - [ ] After read/write parity is proven, remove the legacy metadata calls and related `org.dashj.platform` types from these paths. Then complete the wider #1540/#1541 dependency-removal checks; txMetadata alone is one blocker, not the whole cutover.

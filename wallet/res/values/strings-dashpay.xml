@@ -549,6 +549,12 @@
     <string name="group_by">Group by</string>
     <string name="transaction_metadata_title">Transaction metadata</string>
     <string name="tx_metadata_restoring">Restoring transaction metadata</string>
+    <string name="tx_metadata_publish_pending">Metadata upload awaiting confirmation</string>
+    <string name="tx_metadata_publish_queued">Confirmation check queued</string>
+    <string name="tx_metadata_publish_checking">Checking upload confirmation…</string>
+    <string name="tx_metadata_publish_pending_detail">Your changes are stored on this device. The wallet will check for the original upload before sending any more changes.</string>
+    <string name="tx_metadata_publish_queued_detail">Your changes are stored on this device. When connected, the wallet will check again without resending the upload.</string>
+    <string name="tx_metadata_publish_checking_detail">The wallet is looking for the original upload on Platform. Your changes are still stored on this device.</string>
     <string name="tx_metadata_restore_preparing">Checking saved records…</string>
     <string name="tx_metadata_restore_fetching">Downloading page %1$d · %2$d documents fetched</string>
     <string name="tx_metadata_restore_decrypting">Reading encrypted documents · %1$d of %2$d</string>

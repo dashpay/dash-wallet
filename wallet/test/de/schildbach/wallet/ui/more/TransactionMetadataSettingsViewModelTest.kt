@@ -25,6 +25,7 @@ import de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao
 import de.schildbach.wallet.database.dao.TransactionMetadataDao
 import de.schildbach.wallet.rates.ExchangeRatesRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.TxMetadataPublishStatus
 import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus
 import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.TransactionMetadataSaveQueue
@@ -86,9 +87,11 @@ class TransactionMetadataSettingsViewModelTest {
     private val transactionMetadataDao = mockk<TransactionMetadataDao> {
         every { observeByTimestampRange(any(), any()) } returns emptyFlow()
     }
+    private val publishStatus = MutableStateFlow<TxMetadataPublishStatus?>(null)
     private val restore = MutableStateFlow(TxMetadataRestoreStatus())
     private val platformSyncService = mockk<PlatformSyncService> {
         every { txMetadataRestoreStatus } returns restore
+        every { txMetadataPublishStatus } returns publishStatus
         coEvery { getUnsavedTransactions() } returns Pair(emptyList(), 0L)
     }
     private val continuation = mockk<WorkContinuation> {
@@ -121,6 +124,28 @@ class TransactionMetadataSettingsViewModelTest {
         saveQueue = saveQueue,
         publishOperation = publishOperation
     )
+
+    @Test
+    fun pendingConfirmationSurvivesReopenAndDoesNotChangeLastSaveOrRestore() = runTest(dispatcher) {
+        val vm = viewModel()
+        advanceUntilIdle()
+        publishStatus.value = TxMetadataPublishStatus.RETRY_QUEUED
+        advanceUntilIdle()
+        val reopened = viewModel()
+        advanceUntilIdle()
+        assertEquals(TxMetadataPublishStatus.RETRY_QUEUED, reopened.uiState.value.publishStatus)
+        assertEquals(0L, reopened.uiState.value.lastSaveDate)
+        assertNull(reopened.uiState.value.lastSaveWorkId)
+        publishStatus.value = TxMetadataPublishStatus.CHECKING
+        advanceUntilIdle()
+        assertEquals(TxMetadataPublishStatus.CHECKING, vm.uiState.value.publishStatus)
+        assertEquals(TxMetadataRestoreStatus(), vm.uiState.value.restoreStatus)
+        publishStatus.value = null
+        advanceUntilIdle()
+        assertNull(vm.uiState.value.publishStatus)
+        assertNull(reopened.uiState.value.publishStatus)
+        verify(exactly = 0) { publishOperation.create(any()) }
+    }
 
     @Test
     fun restoreProgressAndFailureSurviveReopeningWithoutChangingSaveSettings() = runTest(dispatcher) {

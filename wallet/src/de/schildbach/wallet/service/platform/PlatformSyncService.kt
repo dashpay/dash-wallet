@@ -65,6 +65,7 @@ import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataPublisher
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
+import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.RestoreIdentityOperation
 import de.schildbach.wallet.ui.dashpay.OnContactsUpdated
 import de.schildbach.wallet.ui.dashpay.OnPreBlockProgressListener
@@ -76,6 +77,8 @@ import de.schildbach.wallet.ui.payments.send.ExternalSendExecutor
 import de.schildbach.wallet.ui.shielded.ShieldedTransferExecutor
 import de.schildbach.wallet_test.BuildConfig
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
@@ -135,6 +138,7 @@ import de.schildbach.wallet.util.toTxId
 import de.schildbach.wallet.util.toSha256Hash
 
 interface PlatformSyncService {
+    val txMetadataPublishStatus: Flow<TxMetadataPublishStatus?>
     val txMetadataRestoreStatus: StateFlow<TxMetadataRestoreStatus>
     fun init()
     suspend fun initSync(runFirstUpdateBlocking: Boolean = false)
@@ -209,6 +213,10 @@ interface PlatformSyncService {
     suspend fun clearDatabases()
     suspend fun getUnsavedTransactions(): Pair<List<org.dash.wallet.common.transactions.TxInfo>, Long>
     suspend fun hasPendingTxMetadataToSave(): Boolean
+    suspend fun publishPastTxMetadata(
+        shouldStop: () -> Boolean = { false },
+        progressListener: suspend (Int) -> Unit
+    ): TxMetadataSaveInfo
 }
 
 class PlatformSynchronizationService @Inject constructor(
@@ -2130,8 +2138,8 @@ class PlatformSynchronizationService @Inject constructor(
      *   once it returns true nothing more is published and the change cache
      *   is left as it is
      */
-    suspend fun publishPastTxMetadata(
-        shouldStop: () -> Boolean = { false },
+    override suspend fun publishPastTxMetadata(
+        shouldStop: () -> Boolean,
         progressListener: suspend (Int) -> Unit
     ): TxMetadataSaveInfo {
         // Persisted WorkManager requests can resume before the asynchronous wallet startup finishes.
@@ -2189,6 +2197,12 @@ class PlatformSynchronizationService @Inject constructor(
     }
 
     private val metadataPublishMutex = Mutex()
+    private val checkingMetadataOwner = MutableStateFlow<String?>(null)
+
+    override val txMetadataPublishStatus: Flow<TxMetadataPublishStatus?>
+        get() = observeTxMetadataPublishStatus(
+            dashPayConfig, identityConfig.observe(BlockchainIdentityConfig.IDENTITY_ID), checkingMetadataOwner
+        ) { PublishTransactionMetadataOperation.observeQueuedRetry(walletApplication) }
 
     private suspend fun publishChangeCache(
         before: Long,
@@ -2206,11 +2220,14 @@ class PlatformSynchronizationService @Inject constructor(
         )
         val journal = TxMetadataPublishJournal(dashPayConfig, identity.uniqueIdentifier)
         val reconciled = journal.reconcile(transactionMetadataChangeCacheDao) { hash ->
+            checkingMetadataOwner.value = identity.uniqueIdentifier.toString()
             try {
                 sdkTxMetadataPublisher.hasPublished(identity.uniqueIdentifier, hash)
             } catch (e: DashSdkError) {
                 if (e.isRetryable) throw TxMetadataAwaitingConfirmation(e)
                 throw e
+            } finally {
+                checkingMetadataOwner.value = null
             }
         }
         if (!reconciled) {
