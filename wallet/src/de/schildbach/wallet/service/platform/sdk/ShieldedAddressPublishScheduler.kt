@@ -33,6 +33,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -54,6 +57,23 @@ import javax.inject.Singleton
  * [retryDelayMs] too, until it succeeds or the eligibility changes. The work is keyed on the bound SDK wallet, so the scheduler
  * waits for exactly one bound wallet before it enqueues.
  */
+/**
+ * The id of the one wallet the current SDK wallet manager has loaded, waiting until there is
+ * exactly one. Follows [generation] ([DashSdkService.walletManagerGeneration]), as
+ * [SdkBlockchainStateService] does: a manager replaced by [DashSdkService.reloadWalletManager]
+ * never emits again, so each generation subscribes to [currentWallets] of the manager running
+ * then. A failure to get the manager throws (the caller retries).
+ */
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+internal suspend fun singleBoundWalletId(
+    generation: Flow<Long>,
+    currentWallets: suspend () -> Flow<Set<String>>
+): String = generation
+    .flatMapLatest { flow { emitAll(currentWallets()) } }
+    .map { it.singleOrNull() }
+    .filterNotNull()
+    .first()
+
 @Singleton
 class ShieldedAddressPublishScheduler internal constructor(
     private val eligibility: () -> Flow<Pair<Boolean, String?>>,
@@ -78,10 +98,9 @@ class ShieldedAddressPublishScheduler internal constructor(
             ) { enabled, identity -> enabled to identity }
         },
         boundWalletId = {
-            sdkService.startedWalletManager().wallets
-                .map { it.keys.singleOrNull() }
-                .filterNotNull()
-                .first()
+            singleBoundWalletId(sdkService.walletManagerGeneration) {
+                sdkService.startedWalletManager().wallets.map { it.keys }
+            }
         },
         network = Constants.NETWORK_PARAMETERS.id,
         enqueue = { target -> PublishShieldedAddressWorker.enqueue(context, target) },

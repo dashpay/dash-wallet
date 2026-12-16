@@ -694,6 +694,47 @@ class ShieldedAddressPublisherTest {
     }
 
     @Test
+    fun enqueue_appendsOrReplaces_soATriggerBehindAFinishingPassIsNotSwallowed() {
+        assertEquals(
+            androidx.work.ExistingWorkPolicy.APPEND_OR_REPLACE,
+            de.schildbach.wallet.service.platform.work.PublishShieldedAddressWorker.ENQUEUE_POLICY
+        )
+    }
+
+    @Test
+    fun scheduler_aWalletManagerReplacedWhileItWaits_isFollowed_andThePublishIsEnqueued() = runBlocking<Unit> {
+        // The first manager has no wallet loaded yet; the SDK then reloads the manager, and the
+        // new one loads the wallet. The old manager never emits again.
+        val generation = MutableStateFlow(0L)
+        val oldManagerWallets = MutableStateFlow(emptySet<String>())
+        val newManagerWallets = MutableStateFlow(emptySet<String>())
+        val enqueued = CompletableDeferred<ShieldedAddressPublishTarget>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scheduler = ShieldedAddressPublishScheduler(
+            eligibility = { MutableStateFlow(true to IDENTITY) },
+            boundWalletId = {
+                singleBoundWalletId(generation) {
+                    if (generation.value == 0L) oldManagerWallets else newManagerWallets
+                }
+            },
+            network = NETWORK,
+            enqueue = { enqueued.complete(it) },
+            scope = scope
+        )
+
+        scheduler.start()
+        withTimeout(5_000) { oldManagerWallets.subscriptionCount.first { it > 0 } }
+        generation.value = 1L
+        withTimeout(5_000) { newManagerWallets.subscriptionCount.first { it > 0 } }
+        assertEquals(0, oldManagerWallets.subscriptionCount.value)
+        newManagerWallets.value = setOf(WALLET)
+
+        assertEquals(target(), withTimeout(5_000) { enqueued.await() })
+        scheduler.stop()
+        scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+    }
+
+    @Test
     fun scheduler_aWalletLookupThatFailsOnce_isRetried_withoutANewEligibilityEmission() = runBlocking<Unit> {
         var lookups = 0
         val enqueued = CompletableDeferred<ShieldedAddressPublishTarget>()
