@@ -25,6 +25,7 @@ import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.platform.sdk.SdkDashPayWrites
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyWrites
 import de.schildbach.wallet.service.platform.sdk.SdkMasternodeQueries
+import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
 import de.schildbach.wallet.service.platform.sdk.WalletUnlock
@@ -91,7 +92,8 @@ class PlatformDocumentBroadcastService @Inject constructor(
     val sdkIdentityVerifyWrites: SdkIdentityVerifyWrites,
     val sdkWalletBinder: SdkWalletBinder,
     val sdkMasternodeQueries: SdkMasternodeQueries,
-    val profileWriteLock: DashPayProfileWriteLock
+    val profileWriteLock: DashPayProfileWriteLock,
+    val sdkProfileQueries: SdkProfileQueries
 ) : PlatformBroadcastService {
     companion object {
         private val log: Logger = LoggerFactory.getLogger(PlatformDocumentBroadcastService::class.java)
@@ -411,9 +413,16 @@ class PlatformDocumentBroadcastService @Inject constructor(
     }
 
     /**
-     * The whole write — the SDK attempt, the dashj fallback and the local reconcile — runs
-     * under [DashPayProfileWriteLock], so the automatic shielded address publish (MO-1243)
-     * never interleaves its read-modify-write with it.
+     * The whole write — the create-or-update decision, the SDK attempt, the dashj fallback and
+     * the local reconcile — runs under [DashPayProfileWriteLock], so the automatic shielded
+     * address publish (MO-1243) never interleaves its read-modify-write with it.
+     *
+     * Create or update: a profile document is never deleted, so a known createdAt (the
+     * caller's, or the local row's) proves it exists and the save updates, with no Platform
+     * read. Only when neither knows one does one read of the profile from Platform
+     * ([SdkProfileQueries.currentOwnProfile]) decide: the shielded address publish may have
+     * created the document without the local row learning of it (a failed read-back, a process
+     * death). A read that fails fails the save; nothing is written.
      */
     @Throws(Exception::class)
     override suspend fun broadcastUpdatedProfile(
@@ -433,12 +442,38 @@ class PlatformDocumentBroadcastService @Inject constructor(
         val blockchainIdentity = identityRepository.blockchainIdentity
             ?: throw IllegalStateException("blockchain identity not available; ensure identity is loaded before calling PlatformBroadcastService.broadcastUpdatedProfile")
 
-        // Create only when the profile document does not exist yet. The caller's createdAt is
-        // the local row it was opened with; the shielded address publish may have CREATED the
-        // document since (and reconciled the local row) while this edit waited for the lock.
-        // Creating again would fail on Platform, so the local row read now decides too.
-        val isCreate = dashPayProfile.createdAt == 0L &&
-            (identityRepository.getLocalUserProfile()?.createdAt ?: 0L) == 0L
+        // A profile document is never deleted: a known createdAt (the caller's or the local
+        // row's) proves it exists, so update without asking Platform. With neither, the shielded
+        // address publish may still have created the document and not reconciled the local row
+        // (its read-back failed, the process died), and creating again fails on Platform, so
+        // Platform decides. That read throws on failure: unknown is not "none".
+        val createdAtKnown = dashPayProfile.createdAt != 0L ||
+            (identityRepository.getLocalUserProfile()?.createdAt ?: 0L) != 0L
+        val isCreate = if (createdAtKnown) {
+            false
+        } else {
+            val remoteProfile = try {
+                sdkProfileQueries.currentOwnProfile(blockchainIdentity.uniqueIdString)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                log.warn("could not read the profile from Platform; the profile save fails", e)
+                throw e
+            }
+            if (remoteProfile != null) {
+                // The local row missed a profile created elsewhere: take Platform's now, so it
+                // has the createdAt even if the write below fails. Best-effort; the write
+                // reconciles too.
+                try {
+                    platformRepo.updateDashPayProfile(
+                        DashPayProfile.fromDocument(remoteProfile.document, dashPayProfile.username)
+                    )
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    log.warn("could not reconcile the local profile row from Platform", e)
+                }
+            }
+            remoteProfile == null
+        }
 
         val displayName = if (dashPayProfile.displayName.isNotEmpty()) dashPayProfile.displayName else null
         val publicMessage = if (dashPayProfile.publicMessage.isNotEmpty()) dashPayProfile.publicMessage else null

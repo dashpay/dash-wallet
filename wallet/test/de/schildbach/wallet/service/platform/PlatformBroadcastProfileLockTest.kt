@@ -18,7 +18,10 @@
 package de.schildbach.wallet.service.platform
 
 import de.schildbach.wallet.database.entity.DashPayProfile
+import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.SdkDashPayWrites
+import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
+import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -34,14 +37,17 @@ import kotlinx.coroutines.withTimeout
 import org.bitcoinj.core.Base58
 import org.bouncycastle.crypto.params.KeyParameter
 import org.dashj.platform.dashpay.BlockchainIdentity
+import org.dashj.platform.dpp.identifier.Identifier
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * Edit Profile ([PlatformDocumentBroadcastService.broadcastUpdatedProfile]) shares
- * [DashPayProfileWriteLock] with the automatic shielded address publish (MO-1243), and does not
- * create a profile the publish already created.
+ * [DashPayProfileWriteLock] with the automatic shielded address publish (MO-1243). A known
+ * createdAt (the caller's or the local row's) means update with no Platform read; with neither,
+ * one read of the profile on Platform decides create or update.
  */
 class PlatformBroadcastProfileLockTest {
 
@@ -64,11 +70,30 @@ class PlatformBroadcastProfileLockTest {
 
     private val lock = DashPayProfileWriteLock()
 
+    private val platformRepo = mockk<de.schildbach.wallet.ui.dashpay.PlatformRepo>(relaxed = true)
+
+    /** Platform has no profile unless a test says otherwise. */
+    private val sdkProfileQueries = mockk<SdkProfileQueries> {
+        coEvery { currentOwnProfile(ownId) } returns null
+    }
+
+    private val remoteCreatedAt = 1_700_000_000_000L
+
+    /** The profile on Platform, as the SDK search returns it. */
+    private fun remoteProfile(): OwnProfileRead = checkNotNull(
+        SdkProfileMapping.ownProfileFromJson(
+            "[{\"\$id\":\"$ownId\",\"\$ownerId\":\"$ownId\",\"\$createdAt\":$remoteCreatedAt," +
+                "\"\$updatedAt\":$remoteCreatedAt,\"displayName\":\"Alice\"}]",
+            Identifier.from(ownId),
+            SdkProfileMapping.minimalDashPayContract(Identifier.from(ByteArray(32) { 9 }))
+        )
+    )
+
     private fun service() = PlatformDocumentBroadcastService(
         dashSystemService = mockk(relaxed = true),
         platform = mockk(relaxed = true),
         identityRepository = identityRepository,
-        platformRepo = mockk(relaxed = true),
+        platformRepo = platformRepo,
         analytics = mockk(relaxed = true),
         walletDataProvider = mockk(relaxed = true),
         platformSyncService = mockk(relaxed = true),
@@ -76,7 +101,8 @@ class PlatformBroadcastProfileLockTest {
         sdkIdentityVerifyWrites = mockk(relaxed = true),
         sdkWalletBinder = mockk(relaxed = true),
         sdkMasternodeQueries = mockk(relaxed = true),
-        profileWriteLock = lock
+        profileWriteLock = lock,
+        sdkProfileQueries = sdkProfileQueries
     )
 
     private fun profile(createdAt: Long) = DashPayProfile(ownId, "alice", "Alice", createdAt = createdAt)
@@ -123,24 +149,61 @@ class PlatformBroadcastProfileLockTest {
     }
 
     @Test
-    fun editProfile_openedBeforeThePublishCreatedTheProfile_updatesInsteadOfCreating() = runBlocking {
-        // The edit was opened with no profile (createdAt 0); the publish created the document and
-        // reconciled the local row while the edit waited for the lock.
-        coEvery { identityRepository.getLocalUserProfile() } returns profile(createdAt = 1_700_000_000_000L)
+    fun editProfile_aProfileOnPlatformTheLocalRowMissed_updates_andReconcilesTheRow() = runBlocking {
+        // The publish created the document, but its read-back failed (or the process died)
+        // before it reconciled the local row: the caller and the row both say createdAt 0.
+        coEvery { sdkProfileQueries.currentOwnProfile(ownId) } returns remoteProfile()
+        coEvery { identityRepository.getLocalUserProfile() } returns profile(createdAt = 0L)
 
         runCatching { service().broadcastUpdatedProfile(profile(createdAt = 0L), KeyParameter(ByteArray(32))) }
 
         coVerify(exactly = 1) {
             sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any(), doCreate = false)
         }
+        coVerify(exactly = 1) {
+            platformRepo.updateDashPayProfile(match<DashPayProfile> { it.createdAt == remoteCreatedAt && it.userId == ownId })
+        }
     }
 
     @Test
-    fun editProfile_withNoProfileAnywhere_creates() = runBlocking {
+    fun editProfile_aKnownCreatedAt_updates_withoutReadingPlatform() = runBlocking {
+        // The caller's createdAt is known (the local row says nothing).
+        runCatching { service().broadcastUpdatedProfile(profile(createdAt = remoteCreatedAt), KeyParameter(ByteArray(32))) }
+        // The local row's createdAt is known (the caller opened the edit with none: the publish
+        // created and reconciled the profile while the edit waited for the lock).
+        coEvery { identityRepository.getLocalUserProfile() } returns profile(createdAt = remoteCreatedAt)
+        runCatching { service().broadcastUpdatedProfile(profile(createdAt = 0L), KeyParameter(ByteArray(32))) }
+
+        coVerify(exactly = 2) {
+            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any(), doCreate = false)
+        }
+        coVerify(exactly = 0) { sdkProfileQueries.currentOwnProfile(any()) }
+        coVerify(exactly = 0) { platformRepo.updateDashPayProfile(any<DashPayProfile>()) }
+    }
+
+    @Test
+    fun editProfile_withNoProfileOnPlatform_creates() = runBlocking {
         runCatching { service().broadcastUpdatedProfile(profile(createdAt = 0L), KeyParameter(ByteArray(32))) }
 
         coVerify(exactly = 1) {
             sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any(), doCreate = true)
         }
+    }
+
+    @Test
+    fun editProfile_aFailedPlatformRead_failsTheSave_andWritesNothing() = runBlocking {
+        val readFailure = IllegalStateException("profile read timed out")
+        coEvery { sdkProfileQueries.currentOwnProfile(ownId) } throws readFailure
+
+        val result = runCatching {
+            service().broadcastUpdatedProfile(profile(createdAt = 0L), KeyParameter(ByteArray(32)))
+        }
+
+        assertEquals(readFailure, result.exceptionOrNull())
+        coVerify(exactly = 0) { sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { blockchainIdentity.registerProfile(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { blockchainIdentity.updateProfile(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { platformRepo.updateDashPayProfile(any<DashPayProfile>()) }
+        assertFalse(lock.isLocked)
     }
 }

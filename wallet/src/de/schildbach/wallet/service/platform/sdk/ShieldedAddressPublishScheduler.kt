@@ -50,7 +50,8 @@ import javax.inject.Singleton
  * Started once per process, from the platform sync's SDK-engine kick after the bind pass.
  *
  * A flag or identity record it cannot read is retried after [retryDelayMs]; it never
- * enqueues on an unknown state. The work is keyed on the bound SDK wallet, so the scheduler
+ * enqueues on an unknown state. A wallet lookup or enqueue that fails is retried after
+ * [retryDelayMs] too, until it succeeds or the eligibility changes. The work is keyed on the bound SDK wallet, so the scheduler
  * waits for exactly one bound wallet before it enqueues.
  */
 @Singleton
@@ -103,14 +104,19 @@ class ShieldedAddressPublishScheduler internal constructor(
                 }
                 .collectLatest { (enabled, identityId) ->
                     if (!enabled || identityId == null) return@collectLatest
-                    try {
-                        val walletIdHex = boundWalletId()
-                        log.info("enqueueing the shielded address publish")
-                        enqueue(ShieldedAddressPublishTarget(network, walletIdHex, identityId))
-                    } catch (e: Exception) {
-                        if (e is CancellationException) throw e
-                        // The next eligibility change or launch enqueues it.
-                        log.warn("could not enqueue the shielded address publish", e)
+                    // Until it is enqueued: the eligibility flow does not emit again for this
+                    // state. A new emission cancels this (collectLatest).
+                    while (true) {
+                        try {
+                            val walletIdHex = boundWalletId()
+                            log.info("enqueueing the shielded address publish")
+                            enqueue(ShieldedAddressPublishTarget(network, walletIdHex, identityId))
+                            break
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            log.warn("could not enqueue the shielded address publish; retrying", e)
+                        }
+                        delay(retryDelayMs)
                     }
                 }
         }

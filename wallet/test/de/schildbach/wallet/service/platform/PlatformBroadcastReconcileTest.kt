@@ -78,7 +78,8 @@ class PlatformBroadcastReconcileTest {
         sdkIdentityVerifyWrites = mockk(relaxed = true),
         sdkWalletBinder = mockk(relaxed = true),
         sdkMasternodeQueries = mockk(relaxed = true),
-        profileWriteLock = profileWriteLock
+        profileWriteLock = profileWriteLock,
+        sdkProfileQueries = mockk(relaxed = true)
     )
 
     private val profileWriteLock = DashPayProfileWriteLock()

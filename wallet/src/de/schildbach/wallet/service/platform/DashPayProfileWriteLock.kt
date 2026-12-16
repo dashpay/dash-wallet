@@ -32,6 +32,12 @@ import javax.inject.Singleton
  *   read through its write, its verification and its local reconcile (MO-1243).
  *
  * Process-wide; not reentrant: a holder must not call the other writer.
+ *
+ * Lock order: this lock is taken BEFORE a shared hold of the wallet wipe barrier
+ * ([de.schildbach.wallet.payments.FundingSelectionLock]), never while holding one: the publish
+ * takes this lock, then the shared hold, around its read, write and reconcile. Edit Profile takes
+ * only this lock. A shared hold never waits for another one, and a wipe cancels the holds and
+ * waits for them to drain without taking this lock, so none of the three can wait in a cycle.
  */
 @Singleton
 class DashPayProfileWriteLock @Inject constructor() {
