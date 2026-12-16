@@ -45,14 +45,25 @@ import org.dash.wallet.common.util.observe
  * - ambiguous → close-only dialog that offers NO retry and claims no
  *   "extra cost" (the outcome may already be on chain — funds safety).
  *
- * The error / pool-syncing / ambiguous surfaces are the SYNCHRONOUS
- * refusals: they are set without ever flipping `usernameRequestSubmitting`
- * true (the creation never started), so the screen is still present to
- * show them. An outcome that arrives AFTER the request started running is
- * surfaced by the home tile (in-progress / error-with-retry) and the
- * executor's sticky state — a subsequent submit of an ambiguous creation
- * is refused synchronously and re-shows the ambiguous dialog, so funds
- * safety holds without the modal.
+ * Only refusals decided BEFORE the request starts running are seen here:
+ * `submit()` refusing synchronously (error; ambiguous when the executor is
+ * still sticky at MayHaveGoneThrough) never flips
+ * `usernameRequestSubmitting`, so the screen is still present. Once the SDK
+ * executor accepts, its `submit()` publishes Proving synchronously, the
+ * ViewModel maps that to submitting = true and this handler finishes the
+ * flow — so every NotSent / MayHaveGoneThrough outcome of the creation job
+ * (funding below minimum, pool syncing, payment still confirming, generic
+ * error, ambiguous) arrives after the screen is gone and its dialog is
+ * not shown (barring a race where the job ends before Proving is
+ * observed — StateFlow conflates). CreateIdentityService then retracts the
+ * home tile without a message. For NotSent, nothing was spent except for
+ * the funds-possibly-committed reasons, where the next submit resumes the
+ * tracked lock (no second payment). MayHaveGoneThrough means funds may
+ * already have been spent; it stays sticky in the executor, so a
+ * subsequent submit to that executor is refused synchronously and shows
+ * the ambiguous dialog without offering a retry. That prevents a second
+ * payment; it does not prove nothing was spent.
+ * TODO(#1842): surface refusals that arrive after the hand-off on Home
  *
  * Install from `onViewCreated` via [observe]; the observation is bound to
  * the fragment's view lifecycle.
@@ -76,6 +87,7 @@ class UsernameSubmitStatusDialogs(
     private var errorDialogShown = false
     private var poolSyncingDialogShown = false
     private var stillConfirmingDialogShown = false
+    private var fundingBelowMinimumDialogShown = false
     private var ambiguousDialogShown = false
     private var navigatedHome = false
 
@@ -96,10 +108,11 @@ class UsernameSubmitStatusDialogs(
             }
             // Terminal states. Each is shown on its rising edge only —
             // uiState re-emissions for unrelated fields must not stack
-            // duplicate dialogs. These are the SYNCHRONOUS refusals (no
-            // submitting=true flip, so the screen is still present); an
-            // outcome reached after the request started is surfaced by the
-            // home tile instead.
+            // duplicate dialogs. Only a refusal from before the hand-off
+            // (no submitting=true flip) is seen: the creation job's
+            // outcomes arrive after the route above finished the screen,
+            // and are dropped (see the class KDoc).
+            // TODO(#1842): surface refusals that arrive after the hand-off on Home
             if (state.usernameSubmittedError && !errorDialogShown) {
                 errorDialogShown = true
                 showErrorDialog()
@@ -121,6 +134,14 @@ class UsernameSubmitStatusDialogs(
                 showPaymentStillConfirmingDialog()
             } else if (!state.usernameSubmittedPaymentStillConfirming) {
                 stillConfirmingDialogShown = false
+            }
+            // The funding is below what Platform needs for the new identity's keys: nothing new
+            // was sent and the same request would be refused again, so no "Try again".
+            if (state.usernameSubmittedFundingBelowMinimum && !fundingBelowMinimumDialogShown) {
+                fundingBelowMinimumDialogShown = true
+                showFundingBelowMinimumDialog()
+            } else if (!state.usernameSubmittedFundingBelowMinimum) {
+                fundingBelowMinimumDialogShown = false
             }
             if (state.usernameSubmittedAmbiguous && !ambiguousDialogShown) {
                 ambiguousDialogShown = true
@@ -170,6 +191,20 @@ class UsernameSubmitStatusDialogs(
             R.drawable.ic_hourglass,
             fragment.getString(R.string.something_wrong_title),
             fragment.getString(R.string.payment_still_confirming),
+            fragment.getString(R.string.button_ok),
+            null
+        ).show(fragment.requireActivity()) { }
+    }
+
+    /**
+     * Only reached when the refusal lands before the hand-off — in practice only if the job
+     * refuses before Proving is observed (StateFlow conflation); see the class KDoc.
+     */
+    private fun showFundingBelowMinimumDialog() {
+        AdaptiveDialog.create(
+            R.drawable.ic_error,
+            fragment.getString(R.string.something_wrong_title),
+            fragment.getString(R.string.username_funding_below_minimum),
             fragment.getString(R.string.button_ok),
             null
         ).show(fragment.requireActivity()) { }

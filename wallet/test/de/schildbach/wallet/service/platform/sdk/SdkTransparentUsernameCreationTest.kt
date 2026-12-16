@@ -46,12 +46,15 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.TestScope
 import org.dashfoundation.dashsdk.errors.DashSdkError
-import org.dashfoundation.dashsdk.identity.IdentityKeyPreview
+import org.dashfoundation.dashsdk.identity.IdentityPubkey
+import org.dashfoundation.dashsdk.identity.KeyPurpose
+import org.dashfoundation.dashsdk.identity.KeyType
 import org.dashfoundation.dashsdk.wallet.TrackedAssetLock
 import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -113,18 +116,17 @@ class SdkTransparentUsernameCreationTest {
         chainLockHeight = 0
     )
 
-    /** A FRESH key list per call: the pipeline zeroes each scalar after storing it. */
-    private fun keys(count: Int) = List(count) { index ->
-        IdentityKeyPreview(
-            identityIndex = 0,
-            derivationPath = "m/9'/1'/5'/0'/0'/0'/$index'",
-            publicKey = ByteArray(33) { (index + 2).toByte() },
-            privateKey = ByteArray(32) { (index + 1).toByte() }
-        )
-    }
+    /** A fresh registration's keys: Rust's four own keys plus the DashPay pair. */
+    private val ownKeys = fakeOwnKeys()
+    private val pairKeys = fakeDashPayKeys(ownKeys.size)
+    private val ownRows = ownKeys.map { it.row() }
 
-    private val fourKeyPubHexes = keys(4).map { it.publicKeyHex }
-    private val sixKeyPubHexes = keys(6).map { it.publicKeyHex }
+    /** The four ECDSA keys a pre-int05 build committed (different data from [ownKeys]). */
+    private val legacyKeys = fakeOwnKeys(seed = 0x20)
+    private val legacyRows = legacyOwnRegistrationRows(legacyKeys.map { it.publicKey })
+
+    private val fourKeyPubHexes = ownKeys.map { it.publicKeyHex }
+    private val sixKeyPubHexes = (ownKeys + pairKeys).map { it.publicKeyHex }
 
     private val pauses = mutableListOf<Long>()
     private val creationStates = mutableListOf<IdentityCreationState>()
@@ -138,8 +140,18 @@ class SdkTransparentUsernameCreationTest {
         coEvery { boundWalletIdOrNull() } returns walletIdHex
         coEvery { managedIdentityCount(walletIdHex) } returns 0
         coEvery { unresolvedRegistrationAssetLock(walletIdHex, 0) } returnsMany listOf(null, lockAfterFailure)
-        coEvery { previewRegistrationKeySet(walletIdHex, 0, true) } answers { keys(6) }
-        coEvery { previewRegistrationKeySet(walletIdHex, 0, false) } answers { keys(4) }
+        coEvery { newRegistrationKeys(walletIdHex, 0, any()) } coAnswers {
+            fakePreparedKeys(0, ownKeys, pairKeys, thirdArg())
+        }
+        // The committed-rows record, in memory: written by the fresh build, read by a resume.
+        var committed: List<IdentityPubkey>? = null
+        coEvery { recordCommittedRows(walletIdHex, 0, any()) } answers { committed = thirdArg() }
+        coEvery { committedRows(walletIdHex, 0) } answers { committed }
+        coEvery { restoreRegistrationKeys(walletIdHex, 0, ownRows, any()) } coAnswers { fakeRestore(ownKeys, arg(3)) }
+        coEvery { legacyRegistrationKeys(walletIdHex, 0, any()) } coAnswers {
+            fakeRestore(legacyKeys, thirdArg())
+            legacyRows
+        }
         coEvery { storeIdentityPrivateKey(walletIdHex, any(), any()) } just Runs
         coEvery { registerWithWalletFunding(walletIdHex, feeDuffs, 0, 0, any()) } throws falseLocked
         coEvery { registrationAssetLockTxidDisplayHex(walletIdHex, 0) } returns null
@@ -166,7 +178,7 @@ class SdkTransparentUsernameCreationTest {
     )
 
     @Test
-    fun `false-locked after the lock is tracked auto-resumes with the four-key set`() = runTest {
+    fun `false-locked after the lock is tracked auto-resumes with the committed own rows`() = runTest {
         val source = source(lockAfterFailure = lock)
         coEvery {
             source.resumeRegistrationFromAssetLock(walletIdHex, lock, 0, any())
@@ -180,16 +192,13 @@ class SdkTransparentUsernameCreationTest {
         assertEquals(ShieldedUsernameNameStatus.REGISTERED, outcome.nameStatus)
         // Exactly ONE fresh build — the recovery only ever resumes.
         coVerify(exactly = 1) { source.registerWithWalletFunding(any(), any(), any(), any(), any()) }
-        // The resume re-persisted and signed with the base FOUR keys.
-        coVerify(exactly = 1) {
-            source.resumeRegistrationFromAssetLock(
-                walletIdHex,
-                lock,
-                0,
-                match { k -> k.map { it.publicKeyHex } == fourKeyPubHexes }
-            )
-        }
-        coVerify(exactly = 1) { source.previewRegistrationKeySet(walletIdHex, 0, false) }
+        // The fresh build recorded its own rows before funding; the resume
+        // re-derived exactly those (no DashPay pair) and signed with them.
+        coVerify(exactly = 1) { source.recordCommittedRows(walletIdHex, 0, ownRows) }
+        coVerify(exactly = 1) { source.resumeRegistrationFromAssetLock(walletIdHex, lock, 0, ownRows) }
+        coVerify(exactly = 1) { source.restoreRegistrationKeys(walletIdHex, 0, ownRows, any()) }
+        coVerify(exactly = 1) { source.newRegistrationKeys(walletIdHex, 0, any()) }
+        coVerify(exactly = 0) { source.legacyRegistrationKeys(any(), any(), any()) }
         fourKeyPubHexes.forEach { hex ->
             // Once for the fresh six-key persist, once for the resume persist.
             coVerify(exactly = 2) { source.storeIdentityPrivateKey(walletIdHex, hex, any()) }
@@ -290,7 +299,7 @@ class SdkTransparentUsernameCreationTest {
         val result = creation(source).createUsernameTransparent(label)
 
         coVerify(exactly = 0) { source.resumeRegistrationFromAssetLock(any(), any(), any(), any()) }
-        coVerify(exactly = 0) { source.previewRegistrationKeySet(walletIdHex, 0, false) }
+        coVerify(exactly = 0) { source.restoreRegistrationKeys(any(), any(), any(), any()) }
         assertTrue("no auto-resume back-off", pauses.isEmpty())
         // The lock is committed, so the result says so (resumable on the
         // next submit after unlock) instead of the classifier's "nothing spent".
@@ -372,7 +381,7 @@ class SdkTransparentUsernameCreationTest {
 
         assertTrue("must be Broadcast, got $result", result is SdkWriteResult.Broadcast)
         coVerify(exactly = 0) { source.registerWithWalletFunding(any(), any(), any(), any(), any()) }
-        coVerify(exactly = 0) { source.previewRegistrationKeySet(walletIdHex, 0, true) }
+        coVerify(exactly = 0) { source.newRegistrationKeys(any(), any(), any()) }
         coVerify(exactly = 2) { source.resumeRegistrationFromAssetLock(walletIdHex, lock, 0, any()) }
         assertEquals(listOf(500L), pauses)
     }
@@ -558,10 +567,10 @@ class SdkTransparentUsernameCreationTest {
     fun `a raised fence refuses before any key is persisted or funded`() = runTest {
         val source = source(lockAfterFailure = null)
         val fence = WalletSecretWriteFence()
-        // The wipe starts while the key set is being derived.
-        coEvery { source.previewRegistrationKeySet(walletIdHex, 0, true) } answers {
+        // The wipe starts while the key set is being derived, before any key is stored.
+        coEvery { source.newRegistrationKeys(walletIdHex, 0, any()) } coAnswers {
             fence.raise()
-            keys(6)
+            fakePreparedKeys(0, ownKeys, pairKeys, thirdArg())
         }
 
         val result = creation(source, fence).createUsernameTransparent(label)
@@ -599,7 +608,7 @@ class SdkTransparentUsernameCreationTest {
             (result as SdkWriteResult.NotBroadcast).reason
         )
         coVerify(exactly = 0) { source.resumeRegistrationFromAssetLock(any(), any(), any(), any()) }
-        coVerify(exactly = 0) { source.previewRegistrationKeySet(walletIdHex, 0, false) }
+        coVerify(exactly = 0) { source.restoreRegistrationKeys(any(), any(), any(), any()) }
         // Only the original six-key persist — no re-persist for the resume.
         coVerify(exactly = 6) { source.storeIdentityPrivateKey(walletIdHex, any(), any()) }
     }
@@ -658,6 +667,141 @@ class SdkTransparentUsernameCreationTest {
         coVerify(exactly = 0) { source.registerWithWalletFunding(any(), any(), any(), any(), any()) }
     }
 
+    // ── SDK 5.2.0-int05 key sets: fresh, committed, resumed ──────────────
+
+    @Test
+    fun `a fresh registration records Rust's own rows before funding and registers them with the DashPay pair`() =
+        runTest {
+            val source = happySource()
+
+            val result = creation(source).createUsernameTransparent(label)
+
+            assertTrue("must be Broadcast, got $result", result is SdkWriteResult.Broadcast)
+            val registered = ownRows + dashPayPairRows(ownRows, pairKeys.map { it.publicKey })
+            coVerifyOrder {
+                source.newRegistrationKeys(walletIdHex, 0, any())
+                source.recordCommittedRows(walletIdHex, 0, ownRows)
+                source.registerWithWalletFunding(walletIdHex, feeDuffs, 0, 0, registered)
+            }
+            // The pair goes right after the own rows, where the SDK's builder puts it.
+            assertEquals(listOf(4, 5), registered.drop(ownRows.size).map { it.keyId })
+            sixKeyPubHexes.forEach { hex ->
+                coVerify(exactly = 1) { source.storeIdentityPrivateKey(walletIdHex, hex, any()) }
+            }
+        }
+
+    @Test
+    fun `a resume after a restart registers exactly the recorded rows and never asks Rust again`() = runTest {
+        // An ML-DSA set the killed attempt committed; Rust might pick another set now.
+        val mlDsaKeys = fakeOwnKeys(count = 3, keyType = KeyType.ML_DSA_65, seed = 0x30)
+        val recorded = mlDsaKeys.map { it.row() }
+        val source = source(lockAfterFailure = null)
+        coEvery { source.unresolvedRegistrationAssetLock(walletIdHex, 0) } returns lock
+        coEvery { source.committedRows(walletIdHex, 0) } returns recorded
+        coEvery { source.restoreRegistrationKeys(walletIdHex, 0, recorded, any()) } coAnswers {
+            fakeRestore(mlDsaKeys, arg(3))
+        }
+        coEvery { source.resumeRegistrationFromAssetLock(walletIdHex, lock, 0, recorded) } returns identityId
+
+        val result = creation(source).createUsernameTransparent(label)
+
+        assertTrue("must be Broadcast, got $result", result is SdkWriteResult.Broadcast)
+        coVerify(exactly = 1) { source.resumeRegistrationFromAssetLock(walletIdHex, lock, 0, recorded) }
+        coVerify(exactly = 0) { source.newRegistrationKeys(any(), any(), any()) }
+        coVerify(exactly = 0) { source.legacyRegistrationKeys(any(), any(), any()) }
+        coVerify(exactly = 0) { source.recordCommittedRows(any(), any(), any()) }
+        mlDsaKeys.forEach { key ->
+            coVerify(exactly = 1) { source.storeIdentityPrivateKey(walletIdHex, key.publicKeyHex, any()) }
+        }
+    }
+
+    @Test
+    fun `a lock a pre-int05 build left tracked resumes with that build's four-key layout`() = runTest {
+        val source = source(lockAfterFailure = null)
+        coEvery { source.unresolvedRegistrationAssetLock(walletIdHex, 0) } returns lock
+        coEvery { source.resumeRegistrationFromAssetLock(walletIdHex, lock, 0, legacyRows) } returns identityId
+
+        val result = creation(source).createUsernameTransparent(label)
+
+        assertTrue("must be Broadcast, got $result", result is SdkWriteResult.Broadcast)
+        coVerify(exactly = 1) { source.resumeRegistrationFromAssetLock(walletIdHex, lock, 0, legacyRows) }
+        coVerify(exactly = 0) { source.newRegistrationKeys(any(), any(), any()) }
+        coVerify(exactly = 0) { source.restoreRegistrationKeys(any(), any(), any(), any()) }
+        assertEquals(
+            listOf(KeyPurpose.AUTHENTICATION, KeyPurpose.AUTHENTICATION, KeyPurpose.AUTHENTICATION, KeyPurpose.TRANSFER),
+            legacyRows.map { it.purpose }
+        )
+    }
+
+    @Test
+    fun `an unreadable committed-rows record refuses the resume instead of guessing the layout`() = runTest {
+        val source = source(lockAfterFailure = null)
+        coEvery { source.unresolvedRegistrationAssetLock(walletIdHex, 0) } returns lock
+        coEvery { source.committedRows(walletIdHex, 0) } throws IllegalStateException("store unreadable")
+
+        val result = creation(source).createUsernameTransparent(label)
+
+        assertTrue("must be NotBroadcast, got $result", result is SdkWriteResult.NotBroadcast)
+        coVerify(exactly = 0) { source.resumeRegistrationFromAssetLock(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { source.legacyRegistrationKeys(any(), any(), any()) }
+        coVerify(exactly = 0) { source.registerWithWalletFunding(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `funding below Rust's minimum for the new keys is refused before anything is recorded or funded`() =
+        runTest {
+            val source = happySource()
+            coEvery { source.newRegistrationKeys(walletIdHex, 0, any()) } coAnswers {
+                // One credit more than the funding holds.
+                fakePreparedKeys(0, ownKeys, pairKeys, thirdArg(), fundingMinimumCredits = feeDuffs * 1_000L + 1)
+            }
+
+            val result = creation(source).createUsernameTransparent(label)
+
+            assertEquals(
+                REASON_IDENTITY_FUNDING_BELOW_MINIMUM,
+                (result as SdkWriteResult.NotBroadcast).reason
+            )
+            assertTrue(isIdentityFundingBelowMinimumReason(result.reason))
+            coVerify(exactly = 0) { source.recordCommittedRows(any(), any(), any()) }
+            coVerify(exactly = 0) { source.registerWithWalletFunding(any(), any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `funding exactly at Rust's minimum is built`() = runTest {
+        val source = happySource()
+        coEvery { source.newRegistrationKeys(walletIdHex, 0, any()) } coAnswers {
+            fakePreparedKeys(0, ownKeys, pairKeys, thirdArg(), fundingMinimumCredits = feeDuffs * 1_000L)
+        }
+
+        val result = creation(source).createUsernameTransparent(label)
+
+        assertTrue("must be Broadcast, got $result", result is SdkWriteResult.Broadcast)
+    }
+
+    @Test
+    fun `a failed committed-rows record refuses the fresh build`() = runTest {
+        val source = happySource()
+        coEvery { source.recordCommittedRows(walletIdHex, 0, any()) } throws java.io.IOException("disk full")
+
+        val result = creation(source).createUsernameTransparent(label)
+
+        assertTrue("must be NotBroadcast, got $result", result is SdkWriteResult.NotBroadcast)
+        coVerify(exactly = 0) { source.registerWithWalletFunding(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `the SDK's IdentityFundingBelowMinimum refusal is the funding-below-minimum reason`() = runTest {
+        val source = source(lockAfterFailure = null)
+        val refusal = DashSdkError.PlatformWallet.IdentityFundingBelowMinimum(3_000_000uL, 3_500_000uL)
+        coEvery { source.registerWithWalletFunding(walletIdHex, feeDuffs, 0, 0, any()) } throws refusal
+
+        val result = creation(source).createUsernameTransparent(label)
+
+        assertEquals(REASON_IDENTITY_FUNDING_BELOW_MINIMUM, (result as SdkWriteResult.NotBroadcast).reason)
+        assertSame(refusal, result.cause)
+    }
+
     // ── name-only retry for an existing identity ─────────────────────────
 
     private class RetryRun {
@@ -709,7 +853,7 @@ class SdkTransparentUsernameCreationTest {
     private fun neverFunded(source: TransparentUsernameSource) {
         coVerify(exactly = 0) { source.registerWithWalletFunding(any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { source.resumeRegistrationFromAssetLock(any(), any(), any(), any()) }
-        coVerify(exactly = 0) { source.previewRegistrationKeySet(any(), any(), any()) }
+        coVerify(exactly = 0) { source.newRegistrationKeys(any(), any(), any()) }
     }
 
     @Test

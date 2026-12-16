@@ -41,6 +41,7 @@ import de.schildbach.wallet.service.platform.sdk.ContestedUsernameFees
 import de.schildbach.wallet.service.platform.sdk.DashSdkService
 import de.schildbach.wallet.service.platform.sdk.SdkAssetLockFundingPreflight
 import de.schildbach.wallet.service.platform.sdk.assetLockFundingVerdict
+import de.schildbach.wallet.service.platform.sdk.isIdentityFundingBelowMinimumReason
 import de.schildbach.wallet.service.platform.sdk.SdkShieldedUsernameCreation
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
@@ -145,6 +146,14 @@ data class RequestUserNameUIState(
      * spent; the screen shows `R.string.payment_still_confirming`, not the network-error dialog.
      */
     val usernameSubmittedPaymentStillConfirming: Boolean = false,
+    /**
+     * The submit was refused because its funding is below what Dash Platform needs for the new
+     * identity's keys at the network's protocol version
+     * ([de.schildbach.wallet.service.platform.sdk.isIdentityFundingBelowMinimumReason]). Nothing
+     * new was sent, and retrying as it is cannot help, so the screen shows
+     * `R.string.username_funding_below_minimum` with no "Try again".
+     */
+    val usernameSubmittedFundingBelowMinimum: Boolean = false,
     /**
      * The shielded creation's outcome is UNCONFIRMED (may already be on
      * chain; the spent notes stay reserved) — the UI must NOT offer a
@@ -1042,8 +1051,14 @@ class RequestUserNameViewModel @Inject constructor(
                 // dialog (Fix A). (Transparent funding never emits these.)
                 val poolNotReady = SdkShieldedUsernameCreation.isPoolNotReadyReason(state.reason)
                 val stillConfirming = isPaymentStillConfirmingReason(state.reason)
+                val fundingBelowMinimum = isIdentityFundingBelowMinimumReason(state.reason)
                 _uiState.update {
-                    if (poolNotReady) {
+                    if (fundingBelowMinimum) {
+                        it.copy(
+                            usernameRequestSubmitting = false,
+                            usernameSubmittedFundingBelowMinimum = true
+                        )
+                    } else if (poolNotReady) {
                         it.copy(
                             usernameRequestSubmitting = false,
                             usernameSubmittedPoolSyncing = true
@@ -1392,6 +1407,7 @@ class RequestUserNameViewModel @Inject constructor(
                 usernameSubmittedError = false,
                 usernameSubmittedPoolSyncing = false,
                 usernameSubmittedPaymentStillConfirming = false,
+                usernameSubmittedFundingBelowMinimum = false,
                 usernameRequestSubmitted = false,
                 usernameRequestSubmitting = false
             )
@@ -1525,6 +1541,7 @@ class RequestUserNameViewModel @Inject constructor(
                     usernameSubmittedError = false,
                     usernameSubmittedPoolSyncing = false,
                     usernameSubmittedPaymentStillConfirming = false,
+                    usernameSubmittedFundingBelowMinimum = false,
                     usernameContested = usernameContested, usernameExists = usernameExists,
                     usernameBlocked = usernameBlocked,
                     checkedUsername = username,
@@ -1878,6 +1895,7 @@ class RequestUserNameViewModel @Inject constructor(
                 usernameSubmittedError = false,
                 usernameSubmittedPoolSyncing = false,
                 usernameSubmittedPaymentStillConfirming = false,
+                usernameSubmittedFundingBelowMinimum = false,
                 checkingUsername = if (lookupWillFollow) it.checkingUsername else false,
                 usernameCheckSuccess = false,
                 usernameCheckFailed = false,

@@ -239,12 +239,20 @@ internal suspend fun ensureRecoveredMnemonicStored(
 // the collaborators (Room DAO reads, the FFI derive, Keystore-backed
 // storage) are passed in as suspend lambdas.
 
-/** One persisted identity public-key row, reduced to what healing needs. */
+/**
+ * One persisted identity public-key row, reduced to what healing needs.
+ * [keyType] is the row's own key type (null when the row names a type this
+ * SDK does not know): from SDK 5.2.0-int05 an identity's keys need not all be
+ * ECDSA secp256k1 (ML-DSA-65 keys, for one), and each is re-derived in its own
+ * type's tree.
+ */
 internal data class IdentityKeyCandidate(
     val keyId: Int,
     val publicKeyData: ByteArray,
     val readOnly: Boolean = false,
-    val disabled: Boolean = false
+    val disabled: Boolean = false,
+    val keyType: org.dashfoundation.dashsdk.identity.KeyType? =
+        org.dashfoundation.dashsdk.identity.KeyType.ECDSA_SECP256K1
 ) {
     val publicKeyHex: String get() = publicKeyData.joinToString("") { "%02x".format(it) }
 }
@@ -257,8 +265,10 @@ internal data class IdentityKeyCandidate(
  *
  * 1. already stored ([hasPrivateKey]) → healthy, untouched (idempotency);
  * 2. read-only / disabled → watch-only (permanently not signable);
- * 3. derive the canonical keypair at the key's slot ([deriveKeyPair],
- *    `(private, public)` — the resolver-keyed Rust derive), VERIFY the
+ * 3. a row whose key type this SDK does not know → watch-only;
+ * 4. derive the keypair of the row's own key type at the key's slot
+ *    ([deriveKeyPair], `(private, public)` — the resolver-keyed Rust
+ *    derive), VERIFY the
  *    public half byte-equals the on-chain key, then [storePrivateKey]
  *    the scalar keyed by the pubkey hex. A mismatch → watch-only WITHOUT
  *    storing (never poison the signer's store with a wrong scalar); a
@@ -270,7 +280,7 @@ internal data class IdentityKeyCandidate(
 internal suspend fun healIdentityKeys(
     candidates: List<IdentityKeyCandidate>,
     hasPrivateKey: suspend (pubkeyHex: String) -> Boolean,
-    deriveKeyPair: suspend (keyIndex: Int) -> Pair<ByteArray, ByteArray>,
+    deriveKeyPair: suspend (keyIndex: Int, keyType: org.dashfoundation.dashsdk.identity.KeyType) -> Pair<ByteArray, ByteArray>,
     storePrivateKey: suspend (pubkeyHex: String, privateKey: ByteArray) -> Unit,
     onKeyOutcome: (keyId: Int, outcome: String) -> Unit = { _, _ -> }
 ): IdentityKeyHealReport {
@@ -289,7 +299,13 @@ internal suspend fun healIdentityKeys(
                 onKeyOutcome(candidate.keyId, "watch-only (read-only/disabled row)")
                 continue
             }
-            val (privateKey, publicKey) = deriveKeyPair(candidate.keyId)
+            val keyType = candidate.keyType
+            if (keyType == null) {
+                watchOnly++
+                onKeyOutcome(candidate.keyId, "watch-only (key type unknown to this SDK)")
+                continue
+            }
+            val (privateKey, publicKey) = deriveKeyPair(candidate.keyId, keyType)
             try {
                 if (!publicKey.contentEquals(candidate.publicKeyData)) {
                     // The load-bearing guard (mirrors Rust discovery's
@@ -1047,12 +1063,16 @@ class DashSdkServiceImpl @Inject constructor(
                     keyId = it.keyId,
                     publicKeyData = it.publicKeyData,
                     readOnly = it.readOnly,
-                    disabled = it.disabledAt != null
+                    disabled = it.disabledAt != null,
+                    keyType = it.keyType.toIntOrNull()?.let { raw ->
+                        org.dashfoundation.dashsdk.identity.KeyType.entries.firstOrNull { type -> type.ffiValue == raw }
+                    }
                 )
             },
             hasPrivateKey = { pubkeyHex -> current.walletStorage.hasPrivateKey(pubkeyHex) },
-            deriveKeyPair = { keyIndex ->
-                manager.deriveIdentityKeyPair(walletId, identityIndex, keyIndex)
+            deriveKeyPair = { keyIndex, keyType ->
+                // Each row in its own key type's tree (SDK 5.2.0-int05).
+                manager.deriveIdentityKeyPair(walletId, keyType, identityIndex, keyIndex)
             },
             storePrivateKey = { pubkeyHex, privateKey ->
                 secretWriteFence.withSecretWritePermit("identity key heal") {
