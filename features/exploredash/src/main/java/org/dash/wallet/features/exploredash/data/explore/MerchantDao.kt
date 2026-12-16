@@ -43,7 +43,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND (:paymentMethod = '' OR paymentMethod = :paymentMethod)
             AND (:denomType = '' OR paymentMethod = 'dash' OR (:provider != '' AND merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND denominationsType = :denomType)) OR (:provider = '' AND denominationsType = :denomType))
             AND type IN (:types)
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
         ORDER BY
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
@@ -78,7 +77,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND latitude > :southLat
             AND longitude < :eastLng
             AND longitude > :westLng
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
         GROUP BY merchantId
         HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
@@ -113,7 +111,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND latitude > :southLat
             AND longitude < :eastLng
             AND longitude > :westLng
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
     """
     )
@@ -142,7 +139,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND latitude > :southLat
             AND longitude < :eastLng
             AND longitude > :westLng
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
         GROUP BY merchantId
         HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
@@ -180,7 +176,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND latitude > :southLat
             AND longitude < :eastLng
             AND longitude > :westLng
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
     """
     )
@@ -205,7 +200,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND (:paymentMethod = '' OR paymentMethod = :paymentMethod)
             AND (:denomType = '' OR paymentMethod = 'dash' OR (:provider != '' AND merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND denominationsType = :denomType)) OR (:provider = '' AND denominationsType = :denomType))
             AND type IN (:types)
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
         GROUP BY merchantId
         HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
@@ -241,7 +235,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND (:paymentMethod = '' OR paymentMethod = :paymentMethod)
             AND (:denomType = '' OR paymentMethod = 'dash' OR (:provider != '' AND merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND denominationsType = :denomType)) OR (:provider = '' AND denominationsType = :denomType))
             AND type IN (:types)
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
     """
     )
@@ -264,7 +257,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND (:paymentMethod = '' OR paymentMethod = :paymentMethod)
             AND (:denomType = '' OR paymentMethod = 'dash' OR (:provider != '' AND merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND denominationsType = :denomType)) OR (:provider = '' AND denominationsType = :denomType))
             AND type IN (:types)
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
         GROUP BY merchantId
         HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
@@ -303,7 +295,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND (:paymentMethod = '' OR paymentMethod = :paymentMethod)
             AND (:denomType = '' OR paymentMethod = 'dash' OR (:provider != '' AND merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND denominationsType = :denomType)) OR (:provider = '' AND denominationsType = :denomType))
             AND type IN (:types)
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
     """
     )
@@ -324,7 +315,6 @@ interface MerchantDao : BaseDao<Merchant> {
         WHERE (:paymentMethod = '' OR paymentMethod = :paymentMethod)
             AND (:denomType = '' OR paymentMethod = 'dash' OR (:provider != '' AND merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND denominationsType = :denomType)) OR (:provider = '' AND denominationsType = :denomType))
             AND type IN (:types)
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
         GROUP BY merchantId
         HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
@@ -350,7 +340,6 @@ interface MerchantDao : BaseDao<Merchant> {
         WHERE (:paymentMethod = '' OR paymentMethod = :paymentMethod)
             AND (:denomType = '' OR paymentMethod = 'dash' OR (:provider != '' AND merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND denominationsType = :denomType)) OR (:provider = '' AND denominationsType = :denomType))
             AND type IN (:types)
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
     """
     )
@@ -371,7 +360,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND (:paymentMethod = '' OR paymentMethod = :paymentMethod)
             AND (:denomType = '' OR paymentMethod = 'dash' OR (:provider != '' AND merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND denominationsType = :denomType)) OR (:provider = '' AND denominationsType = :denomType))
             AND type IN (:types)
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
         GROUP BY merchantId
         HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
@@ -400,7 +388,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND (:paymentMethod = '' OR paymentMethod = :paymentMethod)
             AND (:denomType = '' OR paymentMethod = 'dash' OR (:provider != '' AND merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND denominationsType = :denomType)) OR (:provider = '' AND denominationsType = :denomType))
             AND type IN (:types)
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
     """
     )
@@ -425,7 +412,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND latitude > :southLat
             AND longitude < :eastLng
             AND longitude > :westLng
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
         LIMIT :limit
     """
@@ -457,7 +443,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND latitude > :southLat
             AND longitude < :eastLng
             AND longitude > :westLng
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
     """
     )
@@ -483,7 +468,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND (:paymentMethod = '' OR paymentMethod = :paymentMethod)
             AND (:denomType = '' OR paymentMethod = 'dash' OR (:provider != '' AND merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND denominationsType = :denomType)) OR (:provider = '' AND denominationsType = :denomType))
             AND (:excludeType = '' OR type != :excludeType)
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
         LIMIT :limit
     """
@@ -509,7 +493,6 @@ interface MerchantDao : BaseDao<Merchant> {
             AND (:paymentMethod = '' OR paymentMethod = :paymentMethod)
             AND (:denomType = '' OR paymentMethod = 'dash' OR (:provider != '' AND merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND denominationsType = :denomType)) OR (:provider = '' AND denominationsType = :denomType))
             AND (:excludeType = '' OR type != :excludeType)
-            AND (redeemType <> 'url' OR source = 'CardsRelay')
             AND (:provider = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0))
     """
     )

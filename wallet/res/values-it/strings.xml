@@ -531,6 +531,8 @@
     <string name="advanced_send_invalid_qr">Questo codice QR non è un indirizzo Dash né una richiesta di pagamento.</string>
     <string name="external_send_wrong_network">Questo indirizzo appartiene a un\'altra rete Dash.</string>
     <string name="external_send_invalid_address">Questo non è un indirizzo Dash o un ID identità valido.</string>
+    <string name="external_send_invalid_address_basic">Questo non è un indirizzo Dash valido.</string>
+    <string name="external_send_needs_advanced_mode">L\'invio a indirizzi Platform e identità richiede la Modalità avanzata. Attivala in Impostazioni.</string>
     <string name="external_send_address_title">Indirizzo</string>
     <string name="external_send_address_label">Indirizzo DASH</string>
     <string name="external_send_address_placeholder">Inserisci indirizzo</string>
@@ -582,6 +584,13 @@
     <string name="external_send_not_sent_still_confirming">Un pagamento precedente è ancora in attesa di conferma. Non è stato inviato nulla; riprova quando sarà confermato.</string>
     <string name="external_send_not_sent_in_progress">È ancora in corso l\'invio di un altro pagamento. Non è stato inviato nulla; riprova al termine.</string>
     <string name="external_send_not_sent_generic">Impossibile inviare il pagamento. Non è stato inviato nulla.</string>
+    <string name="external_send_not_sent_contact_address_used">L\'indirizzo di pagamento di questo contatto è già stato usato. Non è stato inviato nulla; conferma di nuovo per pagare il suo indirizzo successivo.</string>
+    <string name="external_send_contact_checking">Verifica di %s…</string>
+    <string name="external_send_contact_resolving">Ricerca dell\'indirizzo di pagamento del tuo contatto…</string>
+    <string name="external_send_contact_resolve_failed">Impossibile trovare l\'indirizzo di pagamento del tuo contatto. Non verrà inviato nulla finché non sarà trovato.</string>
+    <string name="external_send_contact_not_contact">%s non ti ha inviato una richiesta di contatto, quindi non c\'è un indirizzo del contatto da pagare.</string>
+    <string name="external_send_contact_this_user">Questo utente</string>
+    <string name="external_send_contact_unavailable">Impossibile verificare se %s è uno dei tuoi contatti. Non verrà inviato nulla finché non sarà verificato.</string>
     <string name="external_send_not_sent_own_shielded_address">Non puoi inviare al tuo indirizzo schermato. Non è stato inviato nulla.</string>
     <string name="external_send_ambiguous_title">Stato del pagamento sconosciuto</string>
     <string name="external_send_not_sent_balance_changed">Il tuo saldo è cambiato dopo la conferma. Non è stato inviato nulla; controlla l\'importo e riprova.</string>
@@ -607,4 +616,10 @@
     <string name="crowdnode_withdrawal_reminder_message">Questi fondi devono essere prelevati da CrowdNode. Puoi trasferire questi fondi a questo portafoglio oppure tramite il tuo account online su un altro dispositivo.</string>
     <string name="crowdnode_withdraw_funds">Prelevare fondi</string>
     <string name="dash_connect_revoke_access">Revoca accesso</string>
+    <string name="incomplete_install_title">Installa Dash Wallet da Google Play</string>
+    <string name="incomplete_install_message">In questa copia di Dash Wallet mancano file necessari per funzionare su questo dispositivo. Può succedere quando l\'app viene copiata da un altro telefono o installata al di fuori di Google Play.\n\nInstalla o aggiorna Dash Wallet da Google Play. Disinstallare l\'app elimina il portafoglio da questo dispositivo, quindi disinstallala solo se hai la tua frase di recupero.</string>
+    <string name="incomplete_install_open_play">Apri Google Play</string>
+    <string name="incomplete_install_play_unavailable">Impossibile aprire Google Play. Per installare Dash Wallet, vai a %s nel Play Store o in un browser.</string>
+    <string name="incomplete_install_title_test_build">Installa una copia completa di questa build</string>
+    <string name="incomplete_install_message_test_build">In questa copia di Dash Wallet mancano file necessari per funzionare su questo dispositivo. Può succedere quando l\'app viene copiata da un altro telefono o estratta da un app bundle.\n\nInstalla una copia completa di questa build dalla fonte da cui l\'hai ottenuta. Disinstallare l\'app elimina il portafoglio da questo dispositivo, quindi disinstallala solo se hai la tua frase di recupero.</string>
 </resources>

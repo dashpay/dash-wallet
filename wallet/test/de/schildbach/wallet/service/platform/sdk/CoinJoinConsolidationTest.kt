@@ -65,8 +65,31 @@ class CoinJoinConsolidationTest {
         assertTrue(snapshot.needsConsolidation)
         assertFalse(snapshot.drain)
         assertEquals(499_839_800L, snapshot.batchAmount())
-        assertFalse(snapshot.copy(coins = snapshot.coins.take(100)).needsConsolidation)
+        assertFalse(snapshot.copy(coins = snapshot.coins.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)).needsConsolidation)
         assertTrue(snapshot.copy(coins = snapshot.coins.take(500)).drain)
+    }
+
+    /**
+     * The direct drain's lock is redeemed with an InstantSend proof, which embeds the whole lock
+     * transaction and its InstantLock: about 184 bytes per input (a 148-byte P2PKH input and a
+     * 36-byte outpoint in the lock). The shield transition must stay under Platform's 20 480-byte
+     * `max_state_transition_size`; the SDK's own model prices it at 2 932 bytes of envelope plus
+     * 2 681 per Orchard action (2 actions here), with 40 bytes of proof already in the envelope
+     * (rs-dpp `shielded/mod.rs`). A 92-input drain on 12.0.3 came to 25 364 bytes and could never
+     * be redeemed with that proof, so the limit must leave the largest direct drain room.
+     */
+    @Test fun directDrainLimitKeepsTheInstantProofUnderTheStateTransitionSize() {
+        val maxStateTransitionBytes = 20_480
+        val transitionWithoutProofBytes = 2_932 + 2 * 2_681 - 40
+        val proofBytesPerInput = 148 + 36
+        // Transaction and InstantLock without their inputs, and the proof's own framing, rounded up.
+        val proofFixedBytes = 240
+        val largestDirectProof = proofFixedBytes + COIN_JOIN_ASSET_LOCK_INPUT_LIMIT * proofBytesPerInput
+        assertTrue(transitionWithoutProofBytes + largestDirectProof <= maxStateTransitionBytes)
+        // The case from the field: 92 inputs must consolidate first.
+        val snapshot = CoinJoinConsolidationSnapshot(walletId, (0 until 92).map(::coin), destination)
+        assertTrue(snapshot.needsConsolidation)
+        assertTrue(snapshot.drain)
     }
 
     /** key-wallet `LARGEST_FIRST` at 2 duffs/byte: first descending prefix reaching target + fee, change above dust. */
@@ -440,7 +463,7 @@ class CoinJoinConsolidationTest {
     /** A user move inside its native call when the wipe starts: the wipe waits for it, and it writes nothing after. */
     @Test fun walletWipeWaitsForARunningMoveWhichThenWritesNothing() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         val inNativeCall = kotlinx.coroutines.CompletableDeferred<Unit>()
         coEvery { f.shield.shieldMixedFundsFromWallet(any(), any(), any(), any()) } coAnswers {
@@ -555,15 +578,15 @@ class CoinJoinConsolidationTest {
 
     // ── SHIELD completion: the migration's own proof, never a shielded balance ──
 
-    /** A direct SHIELD of 100 coins broadcast; its inputs recorded, its lock not yet consumed. */
+    /** A direct SHIELD of the largest account that skips consolidation, broadcast; its inputs recorded, its lock not yet consumed. */
     private suspend fun TestScope.directShieldInFlight(f: Fixture) {
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         coEvery { f.shield.shieldMixedFundsFromWallet(any(), any(), any(), any()) } returns
             SdkWriteResult.Broadcast(ShieldFromWalletOutcome.SHIELD_PENDING_RETRY)
         assertEquals(MixedFundsMigrationOutcome.STARTED, f.service.shieldMixedFunds(Dash.COIN))
         runCurrent()
-        assertEquals(100, decodeOutpoints(f.shieldInputs).size)
+        assertEquals(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT, decodeOutpoints(f.shieldInputs).size)
         assertNotNull(f.service.inFlightMigration())
     }
 
@@ -1358,7 +1381,7 @@ class CoinJoinConsolidationTest {
      */
     @Test fun aStoppedWatcherNeverExpiresARecordReplacedAfterItsRead() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         val locked = SdkWriteResult.NotBroadcast(
             REASON_PRE_BROADCAST_ASSET_LOCK_SIGNING,
@@ -1388,7 +1411,7 @@ class CoinJoinConsolidationTest {
     /** A definitive failure the watcher derived for the record it read is never written over a replacement. */
     @Test fun aStaleWatcherNeverFailsAReplacedRecord() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         val replaced = formatInFlightMigration(
             InFlightMixedFundsMigration(MixedFundsMigrationAction.SHIELD, System.currentTimeMillis() + 5)
@@ -1531,7 +1554,7 @@ class CoinJoinConsolidationTest {
     /** The signer-locked retry's marker re-read survives a read error and keeps retrying. */
     @Test fun signerLockedRetrySurvivesAMarkerReadError() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         val locked = SdkWriteResult.NotBroadcast(
             REASON_PRE_BROADCAST_ASSET_LOCK_SIGNING,
@@ -1636,14 +1659,14 @@ class CoinJoinConsolidationTest {
 
     /** No shielded balance is read before a move: an unreadable one refuses or defers nothing. */
     @Test fun shieldStartsWithAnUnreadableShieldedBalance() = runTest {
-        for (coinCount in listOf(100, 101)) {
+        for (coinCount in listOf(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT, COIN_JOIN_ASSET_LOCK_INPUT_LIMIT + 1)) {
             val f = Fixture(this)
             f.coins.value = (0 until coinCount).map(::coin)
             f.engineBalance = f.coins.value.sumOf { it.amount }
             every { f.shield.observeShieldedBalance() } returns flow { throw IllegalStateException("note store") }
             assertEquals("$coinCount", MixedFundsMigrationOutcome.STARTED, f.service.shieldMixedFunds(Dash.COIN))
             assertNotNull("$coinCount", f.service.inFlightMigration())
-            if (coinCount == 100) {
+            if (coinCount == COIN_JOIN_ASSET_LOCK_INPUT_LIMIT) {
                 coVerify(exactly = 1) { f.shield.shieldMixedFundsFromWallet(any(), any(), walletId, any()) }
             } else {
                 assertNotEquals("$coinCount", "", f.consolidation)
@@ -1802,7 +1825,7 @@ class CoinJoinConsolidationTest {
 
     @Test fun smallAccountShieldsDirectlyWithMarkerBeforeFunding() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         coEvery { f.shield.shieldMixedFundsFromWallet(any(), any(), any(), any()) } coAnswers {
             assertNotNull(parseInFlightMigration(f.marker))
@@ -1928,7 +1951,7 @@ class CoinJoinConsolidationTest {
 
     @Test fun unrelatedBip44LockNeitherSkipsTheDrainNorCompletesTheMigration() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         // An ordinary "transfer to shielded" lock is pending; it is not CoinJoin-funded.
         coEvery { f.shield.pendingWalletShieldLockCount() } returns 1
@@ -1958,7 +1981,7 @@ class CoinJoinConsolidationTest {
         // migration must keep its processing state and retry the same step,
         // not expire into "could not confirm".
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         val locked = SdkWriteResult.NotBroadcast(
             REASON_PRE_BROADCAST_ASSET_LOCK_SIGNING,
@@ -1994,7 +2017,7 @@ class CoinJoinConsolidationTest {
 
     @Test fun otherPreBroadcastShieldFailureEndsTheAttemptAsADefinitiveFailure() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         coEvery { f.shield.shieldMixedFundsFromWallet(any(), any(), any(), any()) } returns
             SdkWriteResult.NotBroadcast(REASON_PRE_BROADCAST_ASSET_LOCK_SELECTION, Exception("coin selection is short"))
@@ -2018,7 +2041,7 @@ class CoinJoinConsolidationTest {
 
     @Test fun persistedShieldStageDrainsDespiteAnUnrelatedPendingLock() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         coEvery { f.shield.pendingWalletShieldLockCount() } returns 1
         f.consolidation = CoinJoinConsolidationState(walletId, destination).encode()
@@ -2031,7 +2054,7 @@ class CoinJoinConsolidationTest {
 
     @Test fun shieldingStageWithoutACoinJoinLockNeverBuildsAnotherDrain() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         // The funding call was reached (e.g. it returned Ambiguous): a missing
         // lock row does not prove nothing was broadcast, and the coins still
@@ -2052,7 +2075,7 @@ class CoinJoinConsolidationTest {
 
     @Test fun shieldInterruptedBeforeTheFundingCallKeepsPollingThenDrainsOnce() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         // Persistence and the engine disagree for now: the snapshot is unknown.
         f.engineBalance = f.coins.value.sumOf { it.amount } + 1
         f.consolidation = CoinJoinConsolidationState(walletId, destination,
@@ -2071,7 +2094,7 @@ class CoinJoinConsolidationTest {
 
     @Test fun shieldStageRecordsTheSubmissionRightBeforeTheFundingCall() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         coEvery { f.shield.shieldMixedFundsFromWallet(any(), any(), any(), any()) } coAnswers {
             assertEquals(CoinJoinConsolidationState.SHIELD_PREPARING,
@@ -2090,7 +2113,7 @@ class CoinJoinConsolidationTest {
 
     @Test fun directShieldInterruptedBeforeSubmissionIsReconciledButASubmittedOneIsKept() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         val stale = formatInFlightMigration(
             InFlightMixedFundsMigration(MixedFundsMigrationAction.SHIELD, System.currentTimeMillis())
@@ -2127,7 +2150,7 @@ class CoinJoinConsolidationTest {
 
     @Test fun pendingCoinJoinLockIsResumedWithoutASecondDrain() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         f.coinJoinLocks = 1
         f.consolidation = CoinJoinConsolidationState(walletId, destination, CoinJoinConsolidationState.SHIELDING).encode()
@@ -2424,7 +2447,7 @@ class CoinJoinConsolidationTest {
     @Test fun shieldPreparingPastAPlatformConsumedStrangerDrainsOnce() = runTest {
         val f = Fixture(this)
         f.trackLocks(lockA(ASSET_LOCK_STATUS_RECOVERED_FROM_CHAIN).copy(platformConsumed = true))
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         f.consolidation = CoinJoinConsolidationState(walletId, destination,
             CoinJoinConsolidationState.SHIELD_PREPARING).encode()
@@ -2691,7 +2714,7 @@ class CoinJoinConsolidationTest {
     @Test fun definitiveShieldFailureAfterConsolidationOffersTheWalletBalanceFallback() = runTest {
         val f = Fixture(this)
         every { f.wallet.unadvertisedDestinationLive() } returns Address.fromBase58(params, regular)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         coEvery { f.shield.shieldMixedFundsFromWallet(any(), any(), any(), any()) } returns
             SdkWriteResult.NotBroadcast(REASON_PRE_BROADCAST_ASSET_LOCK_SELECTION, Exception("pool fee not covered"))
@@ -2906,7 +2929,7 @@ class CoinJoinConsolidationTest {
 
     @Test fun definitiveFailureAndItsReleaseLeaveTheFlagUnset() = runTest {
         val f = Fixture(this)
-        f.coins.value = f.coins.value.take(100)
+        f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
         f.engineBalance = f.coins.value.sumOf { it.amount }
         coEvery { f.shield.shieldMixedFundsFromWallet(any(), any(), any(), any()) } returns
             SdkWriteResult.NotBroadcast(REASON_PRE_BROADCAST_ASSET_LOCK_SELECTION, Exception("coin selection is short"))
@@ -4250,7 +4273,7 @@ class CoinJoinConsolidationTest {
         for (coinJoinInputs in listOf(false, true)) {
             val label = "coinJoinInputs $coinJoinInputs"
             val f = Fixture(this)
-            f.coins.value = f.coins.value.take(100)
+            f.coins.value = f.coins.value.take(COIN_JOIN_ASSET_LOCK_INPUT_LIMIT)
             f.engineBalance = f.coins.value.sumOf { it.amount }
             coEvery { f.shield.shieldMixedFundsFromWallet(any(), any(), any(), any()) } returns
                 SdkWriteResult.Broadcast(ShieldFromWalletOutcome.COMPLETED)

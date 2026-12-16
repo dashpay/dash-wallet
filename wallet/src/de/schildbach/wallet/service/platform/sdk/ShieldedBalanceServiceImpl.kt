@@ -3753,7 +3753,8 @@ class ShieldedBalanceServiceImpl internal constructor(
                             } finally {
                                 endSpend()
                             }
-                            kickImmediateShieldedSync()
+                            // No refresh here, as in [runShieldedWrite]: [endSpend] started the
+                            // settlement passes, and the user is waiting on the send screen.
                             // The new lock is the outPointHex absent from lockedBefore; its txid
                             // part (before ':') is ALREADY display hex (AssetLockEntity keys on
                             // display). It is reported to [onLockTxId] (External Send's result
@@ -3970,9 +3971,13 @@ class ShieldedBalanceServiceImpl internal constructor(
                     log.info("pending wallet-shield lock {} resumed and consumed", lock.outPointHex)
                     // An earlier (unauthenticated) already-consumed answer no longer stands.
                     if (lock.platformConsumed) forgetPlatformConsumed(listOf(lock.outPointHex))
-                    // The direct path kicks this too — without it a shield
-                    // completed via RESUME (interrupted stage (b)) sat on the
-                    // ~60s tick before the balance appeared (observed live).
+                    // Without this a shield completed via RESUME (interrupted
+                    // stage (b)) sat on the ~60s tick before the balance appeared
+                    // (observed live). Inline here, unlike the direct path, which
+                    // leaves the refresh to the settlement passes [endLocalSpend]
+                    // starts: the [walletShieldResumed] announcement below says the
+                    // shielded balance is updated, and an explicit retry re-reads the
+                    // amount when this sweep returns.
                     kickImmediateShieldedSync()
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
@@ -4421,11 +4426,11 @@ class ShieldedBalanceServiceImpl internal constructor(
         } finally {
             endLocalSpend(spendStartedAtMs)
         }
-        when (result) {
-            is SdkWriteResult.Broadcast -> kickImmediateShieldedSync()
-            is SdkWriteResult.Ambiguous -> requestImmediateShieldedSync()
-            is SdkWriteResult.NotBroadcast -> Unit
-        }
+        // No refresh of its own: [endLocalSpend] started the settlement passes that reconcile
+        // the balance. Waiting on a pass here held the send screen for a whole network-driven
+        // pass (14.5 s after a 12.1.0 mainnet send, longer than the proof and broadcast
+        // together), and a background pass outside that driver is bound to no runtime: after
+        // a restart it could take the new runtime's scan slot from the settlement passes.
         return result
     }
 
