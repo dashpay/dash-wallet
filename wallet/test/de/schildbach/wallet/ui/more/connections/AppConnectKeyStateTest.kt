@@ -38,6 +38,69 @@ class AppConnectKeyStateTest {
         assertNull(AppConnectKeyState.currentEncryptionKey(9, listOf(olderId, encryption(9, data = byteArrayOf(3, 4))), olderId.data, time))
         assertNull(AppConnectKeyState.currentEncryptionKey(null, listOf(olderId), olderId.data, time))
     }
+    private fun encryptionKey(id: Int, data: ByteArray) = IdentityPublicKey(
+        id, KeyType.ECDSA_SECP256K1, Purpose.ENCRYPTION, SecurityLevel.MEDIUM, null, data, false)
+
+    // Fake derivation: a secret's "public key" is the secret itself, rotation r is [r], the legacy key is [99].
+    private fun derive(identityKeys: List<IdentityPublicKey>, includeLegacy: Boolean = true) =
+        AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION, identityKeys, includeLegacy,
+            publicKey = { it.copyOf() }, rotation = { byteArrayOf(it.toByte()) }, legacy = { byteArrayOf(99) })
+            .map { it.single().toInt() }
+
+    @Test fun `an identity with no encryption key derives rotation 0 and the legacy path off mainnet`() {
+        assertEquals(listOf(0, 99), derive(emptyList()))
+        assertEquals(listOf(0), derive(emptyList(), includeLegacy = false))
+    }
+
+    @Test fun `later rotations are derived while the one before is on the identity`() {
+        val keys = listOf(encryptionKey(4, byteArrayOf(0)), encryptionKey(5, byteArrayOf(1)), encryptionKey(6, byteArrayOf(50)))
+        assertEquals(listOf(0, 1, 99), derive(keys))
+        assertEquals(listOf(0, 99), derive(listOf(encryptionKey(4, byteArrayOf(99)))))
+    }
+
+    @Test fun `rotations stop at the number of keys the identity has, and a dropped rotation is wiped`() {
+        val issued = mutableListOf<ByteArray>()
+        val keys = AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION, listOf(encryptionKey(4, byteArrayOf(0))), false,
+            publicKey = { byteArrayOf(it[0]) }, rotation = { byteArrayOf(it.toByte(), 7).also(issued::add) }, legacy = { error("mainnet") })
+        assertEquals(listOf(0), keys.map { it[0].toInt() })
+        assertEquals(1, issued.size)
+
+        issued.clear()
+        val missing = AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION,
+            listOf(encryptionKey(4, byteArrayOf(0)), encryptionKey(5, byteArrayOf(50))), false,
+            publicKey = { byteArrayOf(it[0]) }, rotation = { byteArrayOf(it.toByte(), 7).also(issued::add) }, legacy = { error("mainnet") })
+        assertEquals(1, missing.size)
+        assertArrayEquals(byteArrayOf(0, 0), issued[1])
+    }
+
+    @Test fun `a failed derivation wipes every key derived before it`() {
+        val issued = mutableListOf<ByteArray>()
+        assertThrows(IllegalStateException::class.java) {
+            AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION, emptyList(), true,
+                publicKey = { byteArrayOf(it[0]) }, rotation = { byteArrayOf(it.toByte(), 7).also(issued::add) },
+                legacy = { error("derivation failed") })
+        }
+        assertArrayEquals(byteArrayOf(0, 0), issued.single())
+    }
+
+    @Test fun `a current later rotation is sent`() {
+        val r0 = encryptionKey(4, byteArrayOf(0))
+        val r1 = encryptionKey(5, byteArrayOf(1))
+        val derived = AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION, listOf(r0, r1), true,
+            publicKey = { it.copyOf() }, rotation = { byteArrayOf(it.toByte()) }, legacy = { byteArrayOf(99) })
+        assertEquals(IndexedValue(1, r1), AppConnectKeyState.currentDerivedEncryptionKey(5, listOf(r0, r1), derived, time))
+    }
+
+    @Test fun `a current key at the pre-rotation path is sent, not left out`() {
+        val legacy = encryptionKey(7, byteArrayOf(99))
+        val derived = AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION, listOf(legacy), true,
+            publicKey = { it.copyOf() }, rotation = { byteArrayOf(it.toByte()) }, legacy = { byteArrayOf(99) })
+        val current = AppConnectKeyState.currentDerivedEncryptionKey(7, listOf(legacy), derived, time)
+        assertEquals(IndexedValue(1, legacy), current)
+        assertNull(AppConnectKeyState.currentDerivedEncryptionKey(7, listOf(legacy), derived.take(1), time))
+        assertNull(AppConnectKeyState.currentDerivedEncryptionKey(7, listOf(encryptionKey(7, byteArrayOf(42))), derived, time))
+    }
+
     // These tests exercise Kotlin key matching, not native SDK calls. Supply the enum
     // constants through a shadow so the host JVM does not need the Android JNI library.
     @Implements(className = "org.dashj.platform.sdk.dashsdkJNI", isInAndroidSdk = false)

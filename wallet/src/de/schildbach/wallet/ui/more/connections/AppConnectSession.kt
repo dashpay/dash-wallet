@@ -335,24 +335,33 @@ internal class AppConnectSession(
                 parsed.encryption.forEachIndexed { index, binding ->
                     if (index !in plan.selectedEncryption) return@forEachIndexed
                     val purpose = if (binding.purpose == 1) Purpose.ENCRYPTION else Purpose.DECRYPTION
-                    val secret = ApplicationKeyDerivation.encryption(
-                        seed, identity.id.toBuffer(), binding.contractId, purpose, rotation = 0L, isMainnet = isMainnet)
-                    privateKeys.add(secret)
-                    val data = KeyExchangeCrypto.compressedPublicKey(secret)
-                    val candidates = identity.publicKeys.filter { it.purpose == purpose && it.contractBounds is SingleContractBounds &&
-                        it.contractBounds!!.identifier == Identifier.from(binding.contractId) }
-                    val indexedId = platform.client.getCurrentContractKeyId(identity.id, Identifier.from(binding.contractId), purpose)
-                    val current = AppConnectKeyState.currentEncryptionKey(indexedId, candidates, data, time)
-                    val key = when {
-                        current != null -> current
-                        indexedId == null && candidates.isEmpty() -> IdentityPublicKey(nextId++,
-                            KeyType.ECDSA_SECP256K1, purpose, SecurityLevel.MEDIUM, SingleContractBounds(Identifier.from(binding.contractId)), data, false)
-                        else -> null
+                    val derived = AppConnectKeyState.derivableEncryptionKeys(purpose, identity.publicKeys, includeLegacy = !isMainnet,
+                        publicKey = KeyExchangeCrypto::compressedPublicKey,
+                        rotation = { ApplicationKeyDerivation.encryption(
+                            seed, identity.id.toBuffer(), binding.contractId, purpose, rotation = it, isMainnet = isMainnet) },
+                        legacy = { ApplicationKeyDerivation.legacyEncryptionWithoutRotation(
+                            seed, identity.id.toBuffer(), binding.contractId, purpose, isMainnet) })
+                    var sent: Int? = null
+                    try {
+                        val derivedData = derived.map { KeyExchangeCrypto.compressedPublicKey(it) }
+                        val candidates = identity.publicKeys.filter { it.purpose == purpose && it.contractBounds is SingleContractBounds &&
+                            it.contractBounds!!.identifier == Identifier.from(binding.contractId) }
+                        val indexedId = platform.client.getCurrentContractKeyId(identity.id, Identifier.from(binding.contractId), purpose)
+                        val current = AppConnectKeyState.currentDerivedEncryptionKey(indexedId, candidates, derivedData, time)
+                        when {
+                            current != null -> {
+                                keys.add(current.value)
+                                sent = current.index
+                            }
+                            indexedId == null && candidates.isEmpty() -> {
+                                keys.add(IdentityPublicKey(nextId++, KeyType.ECDSA_SECP256K1, purpose, SecurityLevel.MEDIUM,
+                                    SingleContractBounds(Identifier.from(binding.contractId)), derivedData[0], false))
+                                sent = 0
+                            }
+                        }
+                    } finally {
+                        derived.forEachIndexed { i, secret -> if (i == sent) privateKeys.add(secret) else KeyExchangeCrypto.wipe(secret) }
                     }
-                    if (key == null) {
-                        privateKeys.removeAt(privateKeys.lastIndex)
-                        KeyExchangeCrypto.wipe(secret)
-                    } else keys.add(key)
                 }
                 if (record != null) {
                     val saved = decodeKeys(record)

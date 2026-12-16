@@ -52,6 +52,42 @@ internal object AppConnectKeyState {
             it.type == KeyType.ECDSA_SECP256K1 && it.securityLevel == SecurityLevel.MEDIUM &&
             it.totalBudget == null && it.expiresAt == null }
 
+    // Rotation 0', later rotations while on the identity, then (testnet/devnet) the pre-rotation path older wallets registered.
+    fun derivableEncryptionKeys(
+        purpose: Purpose,
+        identityKeys: List<IdentityPublicKey>,
+        includeLegacy: Boolean,
+        publicKey: (ByteArray) -> ByteArray,
+        rotation: (Long) -> ByteArray,
+        legacy: () -> ByteArray
+    ): List<ByteArray> {
+        fun onIdentity(secret: ByteArray) = publicKey(secret).let { data ->
+            identityKeys.any { it.purpose == purpose && it.data.contentEquals(data) }
+        }
+        val maxRotations = maxOf(1, identityKeys.count { it.purpose == purpose })
+        val keys = mutableListOf(rotation(0))
+        try {
+            while (keys.size < maxRotations && onIdentity(keys.last())) {
+                keys.add(rotation(keys.size.toLong()))
+                if (!onIdentity(keys.last())) {
+                    keys.removeAt(keys.lastIndex).fill(0)
+                    break
+                }
+            }
+            if (includeLegacy) keys.add(legacy())
+            return keys
+        } catch (e: Throwable) {
+            keys.forEach { it.fill(0) }
+            throw e
+        }
+    }
+
+    fun currentDerivedEncryptionKey(
+        indexedId: Int?, candidates: List<IdentityPublicKey>, derivedData: List<ByteArray>, time: Long
+    ): IndexedValue<IdentityPublicKey>? = derivedData.withIndex().firstNotNullOfOrNull { (index, data) ->
+        currentEncryptionKey(indexedId, candidates, data, time)?.let { IndexedValue(index, it) }
+    }
+
     fun unrecordedKeys(actual: List<IdentityPublicKey>, recorded: List<IdentityPublicKey>,
                        belongsToApp: (IdentityPublicKey) -> Boolean): List<Int> = actual.filter { key ->
         key.purpose == Purpose.AUTHENTICATION && key.contractBounds != null && key.disabledAt == null &&
