@@ -35,7 +35,8 @@ import org.junit.Test
 /**
  * [deliverReportWhenResumed]: the chooser and the dismiss wait for the sheet to be resumed, so
  * a report that finishes while the user is in another app no longer dismisses a stopped sheet
- * (the IllegalStateException crash), and auto-logout is restored on every path.
+ * (the IllegalStateException crash), and auto-logout is back on as soon as the report is built,
+ * never left off for the wait.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ContactSupportReportDeliveryTest {
@@ -76,12 +77,13 @@ class ContactSupportReportDeliveryTest {
         built.complete("report")
 
         assertTrue("nothing may be delivered to a stopped sheet", delivered.isEmpty())
+        assertEquals("auto-logout is back on before the wait", 1, restored)
         assertTrue(job.isActive)
 
         owner.registry.currentState = Lifecycle.State.RESUMED
 
         assertEquals(listOf("report"), delivered)
-        assertEquals("deliver restores auto-logout itself (dismiss)", 0, restored)
+        assertEquals(1, restored)
         assertTrue(job.isCompleted)
     }
 
@@ -99,11 +101,11 @@ class ContactSupportReportDeliveryTest {
         )
 
         assertEquals(listOf("report"), delivered)
-        assertEquals(0, restored)
+        assertEquals(1, restored)
     }
 
     @Test
-    fun `a sheet destroyed before the user returns restores auto-logout and delivers nothing`() =
+    fun `a sheet destroyed before the user returns delivers nothing and leaves auto-logout on`() =
         runTest(dispatcher) {
             val owner = Owner().apply { registry.currentState = Lifecycle.State.CREATED }
             val delivered = mutableListOf<String>()
@@ -125,25 +127,52 @@ class ContactSupportReportDeliveryTest {
         }
 
     @Test
-    fun `a sheet whose scope is cancelled while waiting restores auto-logout`() = runTest(dispatcher) {
-        val owner = Owner().apply { registry.currentState = Lifecycle.State.CREATED }
+    fun `a sheet whose scope is cancelled while the report is built restores auto-logout`() =
+        runTest(dispatcher) {
+            val owner = Owner().apply { registry.currentState = Lifecycle.State.RESUMED }
+            val built = CompletableDeferred<String>()
+            val delivered = mutableListOf<String>()
+            var restored = 0
+
+            val job = launch {
+                deliverReportWhenResumed(
+                    lifecycle = owner.lifecycle,
+                    build = { built.await() },
+                    deliver = { delivered += it },
+                    restoreAutoLogout = { restored++ }
+                )
+            }
+            job.cancel()
+
+            assertTrue(delivered.isEmpty())
+            assertEquals(1, restored)
+        }
+
+    @Test
+    fun `a failed build restores auto-logout and delivers nothing`() = runTest(dispatcher) {
+        val owner = Owner().apply { registry.currentState = Lifecycle.State.RESUMED }
+        val delivered = mutableListOf<String>()
         var restored = 0
 
-        val job = launch {
-            deliverReportWhenResumed(
+        val failure = try {
+            deliverReportWhenResumed<String>(
                 lifecycle = owner.lifecycle,
-                build = { "report" },
-                deliver = { },
+                build = { throw IllegalStateException("collection failed") },
+                deliver = { delivered += it },
                 restoreAutoLogout = { restored++ }
             )
+            null
+        } catch (e: IllegalStateException) {
+            e
         }
-        job.cancel()
 
+        assertTrue(failure != null)
+        assertTrue(delivered.isEmpty())
         assertEquals(1, restored)
     }
 
     @Test
-    fun `a failed delivery restores auto-logout`() = runTest(dispatcher) {
+    fun `a failed delivery leaves auto-logout on`() = runTest(dispatcher) {
         val owner = Owner().apply { registry.currentState = Lifecycle.State.RESUMED }
         var restored = 0
 

@@ -133,12 +133,11 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
         // report directory (a failed collection deletes its partial output).
         binding.submitReport.isEnabled = false
         val owner = viewLifecycleOwner
-        // Captured now: the activity may be gone by the time this sheet is
-        // abandoned, and the timer it restores lives in the application.
+        // Captured now: the activity may be gone by the time the report is
+        // built, and the timer it restores lives in the application.
         val secureActivity = requireActivity() as? SecureActivity
         owner.lifecycleScope.launch {
             binding.reportGenerationProgressContainer.isVisible = true
-            secureActivity?.turnOffAutoLogout()
             val description = binding.reportIssueDialogDescription.text.toString()
             val collectDeviceInfo = binding.reportIssueDialogCollectDeviceInfo.isChecked
             val collectInstalledPackages = binding.reportIssueDialogCollectInstalledPackages.isChecked
@@ -147,6 +146,7 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
             deliverReportWhenResumed(
                 lifecycle = owner.lifecycle,
                 build = {
+                    secureActivity?.turnOffAutoLogout()
                     // The sections keep their own failures (reportSection); this is the
                     // backstop for anything outside them. An exception escaping this
                     // coroutine crashed the app, which relaunched to the home screen
@@ -221,9 +221,11 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
  * the chooser at all. So [deliver] (open the chooser, close the sheet) runs only when the user
  * is back, which is at once if they never left.
  *
- * Auto-logout is off while the report is built. [deliver] turns it back on as it closes the
- * sheet; if the sheet is destroyed first (or [build] or [deliver] fails), [restoreAutoLogout]
- * does, so the timer is never left off.
+ * Auto-logout is off only while the report is built: [restoreAutoLogout] runs as soon as
+ * [build] returns or fails, before the wait. Its timer advances only while it runs, so leaving it
+ * off for the wait would let a user who comes back after the timeout in without the PIN. If the
+ * timeout passes while the user is away, the logout finishes the activity and the report is not
+ * delivered.
  */
 internal suspend fun <R> deliverReportWhenResumed(
     lifecycle: Lifecycle,
@@ -231,16 +233,12 @@ internal suspend fun <R> deliverReportWhenResumed(
     deliver: (R) -> Unit,
     restoreAutoLogout: () -> Unit
 ) {
-    var delivered = false
-    try {
-        val report = build()
-        lifecycle.withResumed {
-            deliver(report)
-            delivered = true
-        }
+    val report = try {
+        build()
     } finally {
-        if (!delivered) {
-            restoreAutoLogout()
-        }
+        restoreAutoLogout()
+    }
+    lifecycle.withResumed {
+        deliver(report)
     }
 }
