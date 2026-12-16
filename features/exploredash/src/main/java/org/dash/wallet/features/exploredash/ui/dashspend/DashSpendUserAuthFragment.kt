@@ -412,13 +412,23 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
         }
         requestInFlight = true
         binding.resendCodeButton.isEnabled = false
+        // The code on screen when the resend started: cleared after a success only if the user has not
+        // typed since, so digits entered during the request are kept.
+        val codeAtStart = binding.input.text.toString()
         // View-scoped for the same reason as authUser().
         viewLifecycleOwner.lifecycleScope.launch {
             try {
                 if (viewModel.resendCode(provider)) {
                     binding.descLabel.setText(R.string.sign_in_new_code_sent)
+                    // the old code and its error no longer apply to the new code
+                    binding.inputWrapper.isErrorEnabled = false
+                    binding.inputErrorTv.isVisible = false
+                    if (binding.input.text.toString() == codeAtStart) {
+                        binding.input.text?.clear()
+                    }
                 } else {
                     // no email to send it to: the sign-in has to start again
+                    binding.descLabel.setText(R.string.verification_check_email)
                     showVerifyError(getString(R.string.login_error_title, provider.name))
                 }
             } catch (e: CancellationException) {
@@ -427,8 +437,11 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                 log.error(
                     "DashSpend: sending a new code failed for ${provider.name}: ${e::class.simpleName} - ${e.message}"
                 )
+                // no new code was sent: an earlier "new code sent" no longer holds
+                binding.descLabel.setText(R.string.verification_check_email)
+                // the resend submits the email, so a validation refusal is about the email
                 showVerifyError(
-                    signInErrorOf(provider, e)?.let { signInErrorMessage(it, provider, isCodeStep = true) }
+                    signInErrorOf(provider, e)?.let { signInErrorMessage(it, provider, isCodeStep = false) }
                         ?: getString(R.string.loading_error)
                 )
             }

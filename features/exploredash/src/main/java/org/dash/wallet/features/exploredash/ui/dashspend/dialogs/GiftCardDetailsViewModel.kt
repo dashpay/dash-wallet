@@ -78,7 +78,13 @@ data class GiftCardUIState(
     val status: GiftCardStatus? = null,
     val queries: Int = 0,
     /** Information about the order shown under its cards (CardsRelay: cards being refunded). */
-    val notice: ResourceString? = null
+    val notice: ResourceString? = null,
+    /**
+     * CardsRelay: the order can't be looked up until the user signs in to the account that placed it
+     * (signed out, or signed in with another email). Polling has stopped, so the card is not shown as
+     * on its way, and [notice] says what to do.
+     */
+    val accountRequired: Boolean = false
 ) {
     private val position: Int get() = giftCards.indexOfFirst { it.index == index }
     val giftCard: GiftCard? get() = position.takeIf { it >= 0 }?.let { giftCards[it] }
@@ -410,7 +416,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                                 ResourceString(R.string.gift_card_sign_in_to_see_order, listOf(providerName))
                             } else {
                                 it.notice
-                            }
+                            },
+                            accountRequired = isCardsRelay || it.accountRequired
                         )
                     }
                     cancelTicker()
@@ -633,7 +640,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                         )
                     }
 
-                    _uiState.update { newState }
+                    // the service answered for this account
+                    _uiState.update { newState.copy(accountRequired = false) }
                 } catch (ex: CancellationException) {
                     throw ex
                 } catch (ex: Exception) {
@@ -652,7 +660,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                                     notice = ResourceString(
                                         R.string.gift_card_order_other_account,
                                         listOf(providerName)
-                                    )
+                                    ),
+                                    accountRequired = true
                                 )
                             }
                             return@withContext

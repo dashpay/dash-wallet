@@ -271,11 +271,15 @@ internal fun GiftCardDetailsView(
     var showHowToUse by remember { mutableStateOf(false) }
 
     val hasExceededWaitLimit = uiState.queries >= waitLimitForError
-    val shouldShowTimeoutError = when (uiState.status) {
-        GiftCardStatus.UNPAID, GiftCardStatus.PAID -> hasExceededWaitLimit
-        else -> false
-    }
-    val shouldShowError = (shouldShowTimeoutError || uiState.status == GiftCardStatus.REJECTED) && uiState.error != null
+    // an order waiting for the right account is not delayed or failed: the notice says what to do
+    val shouldShowTimeoutError = !uiState.accountRequired &&
+        when (uiState.status) {
+            GiftCardStatus.UNPAID, GiftCardStatus.PAID -> hasExceededWaitLimit
+            else -> false
+        }
+    val shouldShowError = !uiState.accountRequired &&
+        (shouldShowTimeoutError || uiState.status == GiftCardStatus.REJECTED) &&
+        uiState.error != null
 
     Column(
         modifier = Modifier
@@ -304,6 +308,7 @@ internal fun GiftCardDetailsView(
                 onCopyPin = onCopyPin,
                 onCopyOrder = onCopyOrder,
                 onRefresh = onRefresh,
+                accountRequired = uiState.accountRequired,
                 // a card a partly refunded order did not issue: it will never arrive, so no waiting
                 isNotIssued = uiState.notice != null &&
                     uiState.status == GiftCardStatus.FULFILLED &&
@@ -424,6 +429,7 @@ private fun GiftCardItemCard(
     onCopyPin: (String) -> Unit,
     onCopyOrder: (String) -> Unit,
     onRefresh: () -> Unit,
+    accountRequired: Boolean = false,
     isNotIssued: Boolean = false
 ) {
     val colors = LocalDashColors.current
@@ -437,7 +443,9 @@ private fun GiftCardItemCard(
     val hasPin = !giftCard?.pin.isNullOrEmpty()
     val hasMerchantUrl = !giftCard?.merchantUrl.isNullOrEmpty()
     val hasRedeemUrlChallenge = !giftCard?.redeemUrlChallenge.isNullOrEmpty()
+    // polling stopped until the user signs in to the right account: nothing is on its way yet
     val isLoading = giftCard != null &&
+        !accountRequired &&
         !isNotIssued &&
         !hasNumber &&
         !hasMerchantUrl &&
@@ -450,7 +458,7 @@ private fun GiftCardItemCard(
         }
 
         // Barcode area
-        if (!shouldShowError && !hasMerchantUrl && !isNotIssued) {
+        if (!shouldShowError && !hasMerchantUrl && !isNotIssued && !(accountRequired && barcode == null)) {
             BarcodeSection(
                 barcode = barcode,
                 onMaxBrightness = onMaxBrightness
