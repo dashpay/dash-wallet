@@ -44,6 +44,11 @@ import org.junit.Test
 import java.io.IOException
 
 class InternalTransferServiceImplTest {
+    init {
+        // The fakes size the Core fee at the SDK rate (production reads it from the SDK).
+        useSdkWithdrawalCoreFeeRate()
+    }
+
 
     private companion object {
         const val WALLET_A = "wallet-a"
@@ -94,12 +99,20 @@ class InternalTransferServiceImplTest {
             amount: Dash,
             isMax: Boolean,
             expectedWalletIdHex: String?,
-            coreMaxFee: Dash?
+            coreMaxFee: Dash?,
+            confirmedWithdrawalCoreFee: Dash?
         ): ExternalSendResult {
             sends += Send(source, destination, amount, isMax, expectedWalletIdHex)
+            confirmedFees += confirmedWithdrawalCoreFee
             duringSend()
             return result
         }
+
+        /** The confirmed withdrawal Core fee each send carried, in order. */
+        val confirmedFees = mutableListOf<Dash?>()
+        // From the test constants, not the SDK read (no dependency on the rate being installed first).
+        var withdrawalFee: Dash? = Dash(ASSET_UNLOCK_TX_SIZE_BYTES * SDK_WITHDRAWAL_CORE_FEE_PER_BYTE)
+        override suspend fun withdrawalCoreFee(): Dash? = withdrawalFee
 
         /** Runs inside every send, after it is recorded. */
         var duringSend: suspend () -> Unit = {}
@@ -217,7 +230,7 @@ class InternalTransferServiceImplTest {
     )
 
     private fun transfer(from: SendBalance, to: SendBalance, isMax: Boolean = false, wallet: String? = WALLET_A) =
-        runBlocking { service.transfer(from, to, amount, isMax, wallet) }
+        runBlocking { service.transfer(from, to, amount, isMax, wallet, Dash(withdrawalCoreFeeDuffs())) }
 
     private fun assertNothingSubmitted() {
         assertEquals(emptyList<Send>(), external.sends)
@@ -225,6 +238,16 @@ class InternalTransferServiceImplTest {
     }
 
     // ── own destinations ─────────────────────────────────────────────────────
+
+    @Test
+    fun `a transfer to Core passes the confirmed Core fee rule to the send, which checks it`() {
+        val confirmed = Dash(withdrawalCoreFeeDuffs())
+        for (from in listOf(SHIELDED, IDENTITY, PLATFORM)) {
+            runBlocking { service.transfer(from, CORE, amount, false, WALLET_A, confirmed) }
+        }
+        runBlocking { service.transfer(PLATFORM, CORE, amount, false, WALLET_A, null) }
+        assertEquals(listOf<Dash?>(confirmed, confirmed, confirmed, null), external.confirmedFees)
+    }
 
     @Test
     fun `Core destinations are the unadvertised address`() {
@@ -517,15 +540,17 @@ class InternalTransferServiceImplTest {
     }
 
     @Test
-    fun `a Max unshield retries once with the reported fee deficit`() {
+    fun `a Max unshield short by the fee is not sent, with one attempt and no lower amount offered`() {
         val credits = dashToCredits(amount)
         source.unshieldResults += SdkWriteResult.NotBroadcast(
             "Insufficient shielded balance: available $credits, required ${credits + 1000}"
         )
-        transfer(SHIELDED, PLATFORM, isMax = true)
-        assertEquals(2, source.writes.size)
-        // Both attempts in ONE held-destination scope: the retry reuses the first attempt's row.
-        assertEquals(listOf(listOf(amount.duffs, amount.duffs - 1)), source.unshieldScopes)
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.MAX_FEE_CHANGED),
+            transfer(SHIELDED, PLATFORM, isMax = true)
+        )
+        assertEquals(1, source.writes.size)
+        assertEquals(listOf(listOf(amount.duffs)), source.unshieldScopes)
     }
 
     // ── gating ───────────────────────────────────────────────────────────────
@@ -681,11 +706,11 @@ class InternalTransferServiceImplTest {
         // Core → Platform: the External Send's lock reserve + margin fee and its Max.
         assertEquals(fee, service.estimateFee(CORE, PLATFORM))
         assertEquals(Dash(5000), service.maxSendable(CORE, PLATFORM))
-        // Identity → Shielded is the own self-shield, metered by Rust: never the External Send's
-        // figures, so null.
+        // Identity → Shielded is the own Type 21 self-shield: the External Send's Identity →
+        // Shielded estimate is the same Type 21 shield fee; there is no Max.
         external.pairFees[IDENTITY to SHIELDED] = fee
         external.pairMax[IDENTITY to SHIELDED] = Dash(5000)
-        assertNull(service.estimateFee(IDENTITY, SHIELDED))
+        assertEquals(fee, service.estimateFee(IDENTITY, SHIELDED))
         assertNull(service.maxSendable(IDENTITY, SHIELDED))
         // The same balance never asks the External Send.
         external.pairFees[CORE to CORE] = fee

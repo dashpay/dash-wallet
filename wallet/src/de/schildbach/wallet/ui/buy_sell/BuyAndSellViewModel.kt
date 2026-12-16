@@ -197,8 +197,10 @@ class BuyAndSellViewModel @Inject constructor(
     private fun showRowBalance(serviceType: ServiceType, amount: String) {
         val list = _uiState.value.servicesList.map { model ->
             if (model.serviceType == serviceType) {
+                // A service-reported balance: parsed with the bounded common parser (dashj's
+                // expands an exponent amount until memory runs out), then converted by value.
                 val balance = try {
-                    Coin.parseCoin(amount)
+                    Coin.valueOf(org.dash.wallet.common.money.Coin.parseCoin(amount).value)
                 } catch (x: Exception) {
                     Coin.ZERO
                 }
