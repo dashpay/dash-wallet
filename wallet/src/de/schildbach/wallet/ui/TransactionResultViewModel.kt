@@ -27,6 +27,7 @@ import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.dao.TopUpsDao
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.database.entity.TopUp
+import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.BlockchainService
 import de.schildbach.wallet.service.BlockchainServiceImpl
@@ -41,6 +42,7 @@ import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetailState
 import de.schildbach.wallet.service.platform.sdk.platformActivityDetailFeed
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetailProvider
+import de.schildbach.wallet.service.platform.sdk.sdkTxDetailFeed
 import de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalRequest
 import de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService
 import de.schildbach.wallet.service.platform.sdk.toDefaultMetadata
@@ -112,29 +114,35 @@ class TransactionResultViewModel @Inject constructor(
         get() = _transaction
 
     /**
-     * Step B1 fallback: the neutral SDK-sourced detail for a transaction
-     * the dashj wallet does NOT hold (post-cutover SDK-only txs — the
-     * blank-detail-sheet gap). Non-null only when [transaction] stayed
-     * null and the SDK store had the row.
+     * The neutral SDK-sourced detail ([init]): after the cutover every transaction the SDK
+     * store holds, kept current; before it, one the dashj wallet does not hold. Non-null only
+     * when [transaction] stayed null and the SDK store had the row.
      */
     private val _sdkTxDetail = MutableStateFlow<SdkTxDetail?>(null)
     val sdkTxDetail: StateFlow<SdkTxDetail?>
         get() = _sdkTxDetail
 
+    /** The fiat rate the transaction's display row records ([followSdkDetail]); null = none. */
+    private val _sdkRowRate = MutableStateFlow<org.bitcoinj.utils.ExchangeRate?>(null)
+
+    /** The DashPay contact the transaction's display row names ([followSdkDetail]); null = none. */
+    private val _sdkContact = MutableStateFlow<DashPayProfile?>(null)
+
     /**
-     * Bug A: a direction/amount OVERRIDE for a transaction the dashj wallet
-     * DOES hold but reads wrong post-cutover. An SDK-authored send is committed
-     * into the held/frozen dashj wallet (rollback coherence), but that wallet
-     * doesn't recognize the SDK send's inputs/outputs, so `tx.getValue(wallet)`
-     * is 0 → the sheet mislabels it "Amount Received +0.00". When the cutover is
-     * active we load the authoritative SDK row and expose it here; the binder
-     * drives `isSent` + the net amount from it instead of `tx.getValue(wallet)`.
-     * Non-null only when [transaction] IS non-null (the SDK-only, blank-sheet
-     * case stays on [sdkTxDetail]). Permanently null pre-cutover.
+     * What the sheet shows for a transaction served from the SDK store: the detail, the fiat
+     * rate of its display row (the rate its Home row shows) and the DashPay contact that row
+     * names. Null until [sdkTxDetail] is.
      */
-    private val _sdkDirectionOverride = MutableStateFlow<SdkTxDetail?>(null)
-    val sdkDirectionOverride: StateFlow<SdkTxDetail?>
-        get() = _sdkDirectionOverride
+    data class SdkTxSheet(
+        val detail: SdkTxDetail,
+        val exchangeRate: org.bitcoinj.utils.ExchangeRate?,
+        val contact: DashPayProfile?
+    )
+
+    val sdkTxSheet: StateFlow<SdkTxSheet?> =
+        combine(_sdkTxDetail, _sdkRowRate, _sdkContact) { detail, rate, contact ->
+            detail?.let { SdkTxSheet(it, rate, contact) }
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /**
      * The shielded-pool activity entry a `shielded:` Home row opens (no Core
@@ -220,11 +228,17 @@ class TransactionResultViewModel @Inject constructor(
         .filterNotNull()
         .asLiveData()
 
-    /** The DEX swap this tx funded, or null if it isn't a swap. */
+    /** The transaction [init] was given. */
+    private val _txId = MutableStateFlow<Sha256Hash?>(null)
+
+    /** The transaction once the sheet has it from either source ([transaction] or [sdkTxDetail]). */
+    private val _shownTxId = MutableStateFlow<Sha256Hash?>(null)
+
+    /** The DEX swap this tx funded, or null if it isn't a swap. Keyed by txid: serves both sources. */
     @OptIn(ExperimentalCoroutinesApi::class)
-    val swapOrder = _transaction
+    val swapOrder = _shownTxId
         .filterNotNull()
-        .flatMapLatest { swapOrderDao.observeOrder(it.txId.toTxId()) }
+        .flatMapLatest { swapOrderDao.observeOrder(it.toTxId()) }
         .asLiveData()
 
     private val _contact = MutableLiveData<DashPayProfile?>()
@@ -323,45 +337,117 @@ class TransactionResultViewModel @Inject constructor(
 
     var topUpError: Boolean = false
     var topUpComplete: Boolean = false
-    fun init(txId: Sha256Hash?) {
-        txId?.let {
-            removalTxId = txId
-            viewModelScope.launch {
-                val offered = unconfirmedTxRemovalService.isOffered(txId.toString())
-                _removalState.update { it.copy(offered = offered) }
+    /**
+     * Load the transaction [txId] for the sheet, once per ViewModel.
+     *
+     * Before the cutover, as always: the dashj wallet's transaction, else a one-shot read of the
+     * SDK detail.
+     *
+     * After the cutover the SDK owns L1 and the dashj wallet is frozen, so the SDK detail comes
+     * first and is followed live ([followSdkDetail]: status, fiat rate and contact update in
+     * place). With [awaitSdkRow] (the result screen of a send the SDK just made) nothing else is
+     * read: the sheet fills in when the SDK row lands. Without it (the history sheet) a
+     * transaction the SDK store does not hold, but the dashj wallet does, is shown from dashj,
+     * as before the cutover.
+     */
+    fun init(txId: Sha256Hash?, awaitSdkRow: Boolean = false) {
+        if (txId == null || _txId.value != null) return
+        _txId.value = txId
+        removalTxId = txId
+        viewModelScope.launch {
+            val offered = unconfirmedTxRemovalService.isOffered(txId.toString())
+            _removalState.update { it.copy(offered = offered) }
+        }
+        viewModelScope.launch {
+            // Fails closed (cut over) when the persisted state cannot be read: never the frozen
+            // dashj wallet for a wallet whose L1 the SDK may own.
+            val cutOver = withContext(Dispatchers.IO) { cutoverUiDataService.cutoverOwnershipCommittedBlocking() }
+            if (!cutOver) {
+                loadPreCutover(txId)
+                return@launch
             }
-            // should this be viewModelScope.launch(Dispatchers.IO) and not use withContext
-            viewModelScope.launch {
-                val tx = withContext(Dispatchers.IO) { walletData.wallet!!.getTransaction(txId) }
+            val first = if (awaitSdkRow) null else withContext(Dispatchers.IO) { loadSdkDetailOrNull(txId) }
+            if (first != null) {
+                publishSdkDetail(txId, first)
+            } else if (!awaitSdkRow) {
+                val tx = withContext(Dispatchers.IO) { walletData.wallet?.getTransaction(txId) }
                 if (tx != null) {
-                    _transaction.value = tx
-                    // Bug A: post-cutover the held dashj wallet can misread an
-                    // SDK-authored send (value==0 → "Received +0.00"). When the
-                    // cutover is active, load the authoritative SDK row and expose
-                    // it as a direction/amount override the binder reads.
-                    // Reads the EXPLICIT cutover gate — this used to test
-                    // `sdkBalanceOrNull() != null`, which is equivalent only by
-                    // accident of that flow being pinned to null pre-cutover.
-                    if (cutoverUiDataService.isCutoverActive()) {
-                        val override = withContext(Dispatchers.IO) { loadSdkDetailOrNull(txId) }
-                        if (override != null) {
-                            _sdkDirectionOverride.value = override
-                        }
-                    }
-                    monitorTransactionMetadata(tx.txId)
-                    findContact(tx)
-                } else {
-                    // Not in the dashj wallet — post-cutover this is an
-                    // SDK-only transaction (a receive the held dashj wallet
-                    // never saw). Serve the detail from the SDK store via
-                    // the transaction_decode binding instead of a blank sheet.
-                    val detail = withContext(Dispatchers.IO) { loadSdkDetailOrNull(txId) }
-                    if (detail != null) {
-                        _sdkTxDetail.value = detail
-                        monitorTransactionMetadata(txId)
-                    }
+                    showDashjTransaction(tx)
+                    return@launch
                 }
             }
+            followSdkDetail(txId)
+        }
+    }
+
+    private suspend fun loadPreCutover(txId: Sha256Hash) {
+        val tx = withContext(Dispatchers.IO) { walletData.wallet?.getTransaction(txId) }
+        if (tx != null) {
+            showDashjTransaction(tx)
+        } else {
+            // Not in the dashj wallet: serve the detail from the SDK store via the
+            // transaction_decode binding instead of a blank sheet.
+            val detail = withContext(Dispatchers.IO) { loadSdkDetailOrNull(txId) }
+            if (detail != null) {
+                _sdkTxDetail.value = detail
+                _shownTxId.value = txId
+                monitorTransactionMetadata(txId)
+            }
+        }
+    }
+
+    private suspend fun showDashjTransaction(tx: Transaction) {
+        _transaction.value = tx
+        _shownTxId.value = tx.txId
+        monitorTransactionMetadata(tx.txId)
+        findContact(tx)
+    }
+
+    /**
+     * Follow the SDK detail of [txId] ([sdkTxDetailFeed]) and its display row: the row's changes
+     * (the SDK pipeline inserting it, the engine's IS lock or block flipping it) re-read the
+     * detail, and the row carries the fiat rate and the DashPay contact the sheet shows. A failed
+     * row read only leaves the fiat value and contact hidden.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun followSdkDetail(txId: Sha256Hash) {
+        val row = MutableStateFlow<TxDisplayCacheEntry?>(null)
+        viewModelScope.launch(Dispatchers.IO) {
+            txDisplayCacheDao.observeEntryById(txId.toString())
+                .catch { t ->
+                    if (t is CancellationException) throw t
+                    log.warn("transaction detail: display row read failed ({})", t.javaClass.simpleName)
+                }
+                .collect { row.value = it }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            sdkTxDetailFeed(
+                load = { loadSdkDetailOrNull(txId) },
+                refreshSignals = row.drop(1).map { }
+            ).collect { detail -> publishSdkDetail(txId, detail) }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            row.map { it?.exchangeRateOrNull() }.collect { _sdkRowRate.value = it }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            row.map { it?.contactUserId }
+                .distinctUntilChanged()
+                .flatMapLatest { userId -> userId?.let { dashPayProfileDao.observeByUserId(it) } ?: flowOf(null) }
+                .catch { t ->
+                    if (t is CancellationException) throw t
+                    log.warn("transaction detail: contact read failed ({})", t.javaClass.simpleName)
+                }
+                .collect { _sdkContact.value = it }
+        }
+    }
+
+    /** Show [detail]; the first one also starts the metadata the sheet shows with it. */
+    private fun publishSdkDetail(txId: Sha256Hash, detail: SdkTxDetail) {
+        val first = _sdkTxDetail.value == null
+        _sdkTxDetail.value = detail
+        if (first) {
+            _shownTxId.value = txId
+            monitorTransactionMetadata(txId)
         }
     }
 

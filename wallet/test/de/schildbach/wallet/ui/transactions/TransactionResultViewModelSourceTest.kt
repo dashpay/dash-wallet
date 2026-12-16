@@ -1,0 +1,259 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package de.schildbach.wallet.ui.transactions
+
+import androidx.lifecycle.viewModelScope
+import de.schildbach.wallet.data.WalletData
+import de.schildbach.wallet.database.dao.DashPayProfileDao
+import de.schildbach.wallet.database.dao.TxDisplayCacheDao
+import de.schildbach.wallet.database.entity.DashPayProfile
+import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
+import de.schildbach.wallet.service.platform.sdk.CutoverUiDataService
+import de.schildbach.wallet.service.platform.sdk.L1TxUiDirection
+import de.schildbach.wallet.service.platform.sdk.L1TxUiStatus
+import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
+import de.schildbach.wallet.service.platform.sdk.SdkTxDetailProvider
+import de.schildbach.wallet.ui.TransactionResultViewModel
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.verify
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import org.bitcoinj.core.Sha256Hash
+import org.bitcoinj.core.Transaction
+import org.bitcoinj.wallet.Wallet
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Before
+import org.junit.Test
+
+/**
+ * Where the result and history sheets read a transaction from ([TransactionResultViewModel.init]).
+ *
+ * After the cutover the SDK owns L1 and the dashj wallet is frozen; reading it (its read lock)
+ * is what held a send's success screen blank while the dashj commit of the send ran. So after
+ * the cutover a send's result screen reads only the SDK store and fills in when its row lands;
+ * the history sheet falls back to dashj only for a transaction the SDK store does not hold.
+ * Before the cutover nothing changes.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class TransactionResultViewModelSourceTest {
+
+    private val txId = Sha256Hash.wrap("ab".repeat(32))
+    private val walletData = mockk<WalletData>(relaxed = true)
+    private val sdkTxDetailProvider = mockk<SdkTxDetailProvider>()
+    private val cutoverUiDataService = mockk<CutoverUiDataService>(relaxed = true)
+    private val txDisplayCacheDao = mockk<TxDisplayCacheDao>(relaxed = true)
+    private val dashPayProfileDao = mockk<DashPayProfileDao>(relaxed = true)
+    private val row = MutableStateFlow<TxDisplayCacheEntry?>(null)
+    private var viewModel: TransactionResultViewModel? = null
+
+    @Before
+    fun setup() {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        every { txDisplayCacheDao.observeEntryById(txId.toString()) } returns row
+    }
+
+    @After
+    fun tearDown() {
+        viewModel?.viewModelScope?.cancel()
+        Dispatchers.resetMain()
+    }
+
+    private fun detail(status: L1TxUiStatus = L1TxUiStatus.PENDING) = SdkTxDetail(
+        txIdDisplayHex = txId.toString(),
+        netAmountDuffs = -100_226L,
+        feeDuffs = 226L,
+        timestampMs = 1_700_000_000_000L,
+        status = status,
+        direction = L1TxUiDirection.OUTGOING,
+        inputAddresses = emptyList(),
+        outputAddresses = listOf("yMY5bqWcknGy5xYBHSsh2xvHZiJsRucjuy"),
+        hasOpReturn = false
+    )
+
+    private fun displayRow(statusText: String, contactUserId: String? = null) = TxDisplayCacheEntry(
+        rowId = txId.toString(),
+        title = "Sent",
+        valueSatoshis = -100_226L,
+        iconType = 0,
+        iconBgType = 0,
+        statusText = statusText,
+        comment = "",
+        transactionAmount = 1,
+        time = 1_700_000_000_000L,
+        hasErrors = false,
+        service = null,
+        exchangeRateFiatCode = "USD",
+        exchangeRateFiatValue = 300_000L,
+        contactUsername = null,
+        contactDisplayName = null,
+        contactAvatarUrl = null,
+        contactUserId = contactUserId
+    )
+
+    private fun newViewModel(cutOver: Boolean): TransactionResultViewModel {
+        every { cutoverUiDataService.cutoverOwnershipCommittedBlocking(any()) } returns cutOver
+        every { cutoverUiDataService.cutoverOwnershipCommittedBlocking() } returns cutOver
+        return TransactionResultViewModel(
+            transactionMetadataProvider = mockk(relaxed = true),
+            giftCardDao = mockk(relaxed = true),
+            walletData = walletData,
+            swapOrderDao = mockk(relaxed = true),
+            configuration = mockk(relaxed = true),
+            dashPayProfileDao = dashPayProfileDao,
+            topUpsDao = mockk(relaxed = true),
+            identityRepository = mockk(relaxed = true),
+            platformRepo = mockk(relaxed = true),
+            sdkTxDetailProvider = sdkTxDetailProvider,
+            cutoverUiDataService = cutoverUiDataService,
+            assetLockKindResolver = mockk(relaxed = true),
+            sdkTopUpRecoveryService = mockk(relaxed = true),
+            shieldedBalanceService = mockk(relaxed = true),
+            txDisplayCacheDao = txDisplayCacheDao,
+            displayCacheRefreshBus = mockk(relaxed = true),
+            unconfirmedTxRemovalService = mockk(relaxed = true),
+            analytics = mockk(relaxed = true),
+            walletApplication = mockk(relaxed = true)
+        ).also { viewModel = it }
+    }
+
+    private fun <T> Flow<T?>.awaitValue(): T = runBlocking { withTimeout(5_000) { filterNotNull().first() } }
+
+    @Test
+    fun `after the cutover a send's result screen reads the SDK and never the dashj wallet`() {
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail()
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, awaitSdkRow = true)
+
+        assertEquals(detail(), vm.sdkTxDetail.awaitValue())
+        assertNull(vm.transaction.value)
+        verify(exactly = 0) { walletData.wallet }
+    }
+
+    @Test
+    fun `after the cutover the result screen fills in when the SDK row lands`() {
+        var stored: SdkTxDetail? = null
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } answers { stored }
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, awaitSdkRow = true)
+        runBlocking { coVerify(timeout = 5_000) { sdkTxDetailProvider.load(txId.toString()) } }
+        assertNull(vm.sdkTxDetail.value)
+
+        // The SDK pipeline inserts the display row as it records the send.
+        stored = detail()
+        row.value = displayRow(statusText = "Sending")
+
+        assertEquals(detail(), vm.sdkTxDetail.awaitValue())
+        verify(exactly = 0) { walletData.wallet }
+    }
+
+    @Test
+    fun `after the cutover the IS lock updates the sheet in place`() {
+        var stored = detail(L1TxUiStatus.PENDING)
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } answers { stored }
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, awaitSdkRow = true)
+        assertEquals(L1TxUiStatus.PENDING, vm.sdkTxDetail.awaitValue().status)
+
+        stored = detail(L1TxUiStatus.INSTANT_LOCKED)
+        row.value = displayRow(statusText = "Sent")
+
+        runBlocking {
+            withTimeout(5_000) { vm.sdkTxDetail.first { it?.status == L1TxUiStatus.INSTANT_LOCKED } }
+        }
+    }
+
+    @Test
+    fun `after the cutover the sheet shows the fiat rate and contact of the display row`() {
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail()
+        val contact = DashPayProfile(userId = "contact-id", username = "alice", displayName = "Alice")
+        every { dashPayProfileDao.observeByUserId("contact-id") } returns flowOf(contact)
+        row.value = displayRow(statusText = "Sent", contactUserId = "contact-id")
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, awaitSdkRow = true)
+
+        val sheet = runBlocking {
+            withTimeout(5_000) { vm.sdkTxSheet.first { it?.contact != null && it.exchangeRate != null } }
+        }
+        assertEquals(contact, sheet?.contact)
+        assertEquals("USD", sheet?.exchangeRate?.fiat?.currencyCode)
+        assertEquals(300_000L, sheet?.exchangeRate?.fiat?.value)
+    }
+
+    @Test
+    fun `after the cutover the history sheet shows dashj only for a transaction the SDK does not hold`() {
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns null
+        val tx = mockk<Transaction>(relaxed = true)
+        every { tx.txId } returns txId
+        val wallet = mockk<Wallet>()
+        every { wallet.getTransaction(txId) } returns tx
+        every { walletData.wallet } returns wallet
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId)
+
+        assertEquals(tx, vm.transaction.awaitValue())
+        assertNull(vm.sdkTxDetail.value)
+    }
+
+    @Test
+    fun `after the cutover the history sheet prefers the SDK detail over the dashj wallet`() {
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail()
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId)
+
+        assertEquals(detail(), vm.sdkTxDetail.awaitValue())
+        assertNull(vm.transaction.value)
+        verify(exactly = 0) { walletData.wallet }
+    }
+
+    @Test
+    fun `before the cutover the dashj wallet is read first, as before`() {
+        val tx = mockk<Transaction>(relaxed = true)
+        every { tx.txId } returns txId
+        val wallet = mockk<Wallet>()
+        every { wallet.getTransaction(txId) } returns tx
+        every { walletData.wallet } returns wallet
+
+        val vm = newViewModel(cutOver = false)
+        vm.init(txId, awaitSdkRow = true)
+
+        assertEquals(tx, vm.transaction.awaitValue())
+        coVerify(exactly = 0) { sdkTxDetailProvider.load(any()) }
+    }
+}

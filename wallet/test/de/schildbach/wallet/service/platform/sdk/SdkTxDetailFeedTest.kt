@@ -1,0 +1,149 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package de.schildbach.wallet.service.platform.sdk
+
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import kotlin.time.Duration.Companion.seconds
+
+/**
+ * [sdkTxDetailFeed]: the result and history sheets follow the SDK detail of a transaction after
+ * the cutover. A send's sheet can open before the SDK has recorded the send, so the feed must
+ * fill in when the row lands (a signal or a poll), never stay blank, and update in place.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class SdkTxDetailFeedTest {
+
+    private fun detail(status: L1TxUiStatus = L1TxUiStatus.PENDING) = SdkTxDetail(
+        txIdDisplayHex = "ab".repeat(32),
+        netAmountDuffs = -100_226L,
+        feeDuffs = 226L,
+        timestampMs = 1_700_000_000_000L,
+        status = status,
+        direction = L1TxUiDirection.OUTGOING,
+        inputAddresses = emptyList(),
+        outputAddresses = listOf("yMY5bqWcknGy5xYBHSsh2xvHZiJsRucjuy"),
+        hasOpReturn = false
+    )
+
+    @Test
+    fun `a detail the store already holds is emitted at once`() = runTest {
+        val shown = mutableListOf<SdkTxDetail>()
+        val job = launch { sdkTxDetailFeed(load = { detail() }, refreshSignals = emptyFlow()).collect { shown += it } }
+        runCurrent()
+
+        assertEquals(listOf(detail()), shown)
+        job.cancel()
+    }
+
+    @Test
+    fun `an absent row is polled with backoff until it lands`() = runTest {
+        var reads = 0
+        var stored: SdkTxDetail? = null
+        val shown = mutableListOf<SdkTxDetail>()
+        val job = launch {
+            sdkTxDetailFeed(
+                load = { reads++; stored },
+                refreshSignals = emptyFlow(),
+                firstPoll = 1.seconds,
+                maxPoll = 4.seconds
+            ).collect { shown += it }
+        }
+        runCurrent()
+        assertEquals(1, reads)
+        advanceTimeBy(1_001) // 1 s
+        assertEquals(2, reads)
+        advanceTimeBy(2_000) // then 2 s
+        assertEquals(3, reads)
+        advanceTimeBy(4_000) // then 4 s, the cap
+        assertEquals(4, reads)
+        advanceTimeBy(4_000) // stays at the cap
+        assertEquals(5, reads)
+        assertEquals(emptyList<SdkTxDetail>(), shown)
+
+        stored = detail()
+        advanceTimeBy(4_000)
+        assertEquals(listOf(detail()), shown)
+
+        // Found: no more polling, only signals re-read it.
+        val readsWhenFound = reads
+        advanceTimeBy(60_000)
+        assertEquals(readsWhenFound, reads)
+        job.cancel()
+    }
+
+    @Test
+    fun `a signal re-reads at once, before the next poll`() = runTest {
+        val signals = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        var stored: SdkTxDetail? = null
+        val shown = mutableListOf<SdkTxDetail>()
+        val job = launch {
+            sdkTxDetailFeed(load = { stored }, refreshSignals = signals, firstPoll = 10.seconds)
+                .collect { shown += it }
+        }
+        runCurrent()
+        stored = detail()
+        signals.tryEmit(Unit)
+        runCurrent()
+
+        assertEquals(listOf(detail()), shown)
+        job.cancel()
+    }
+
+    @Test
+    fun `a changed detail is emitted in place and an unchanged one is not repeated`() = runTest {
+        val signals = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        var stored = detail(L1TxUiStatus.PENDING)
+        val shown = mutableListOf<SdkTxDetail>()
+        val job = launch { sdkTxDetailFeed(load = { stored }, refreshSignals = signals).collect { shown += it } }
+        runCurrent()
+
+        signals.tryEmit(Unit) // nothing changed
+        runCurrent()
+        stored = detail(L1TxUiStatus.INSTANT_LOCKED) // the IS lock flips its display row
+        signals.tryEmit(Unit)
+        runCurrent()
+
+        assertEquals(listOf(detail(L1TxUiStatus.PENDING), detail(L1TxUiStatus.INSTANT_LOCKED)), shown)
+        job.cancel()
+    }
+
+    @Test
+    fun `a later failed read keeps what is shown`() = runTest {
+        val signals = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        var stored: SdkTxDetail? = detail()
+        val shown = mutableListOf<SdkTxDetail>()
+        val job = launch { sdkTxDetailFeed(load = { stored }, refreshSignals = signals).collect { shown += it } }
+        runCurrent()
+
+        stored = null
+        signals.tryEmit(Unit)
+        runCurrent()
+        advanceTimeBy(60_000) // and no polling resumes
+
+        assertEquals(listOf(detail()), shown)
+        job.cancel()
+    }
+}
