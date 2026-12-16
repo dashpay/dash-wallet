@@ -26,6 +26,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.await
 import androidx.work.workDataOf
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
@@ -108,9 +109,11 @@ class PublishShieldedAddressWorker @AssistedInject constructor(
 
         /**
          * Enqueue (or keep) the publish for [target]. KEEP: a chain already enqueued for the
-         * same wallet, network and identity covers this trigger too.
+         * same wallet, network and identity covers this trigger too. Returns once WorkManager
+         * has stored the request; throws when it could not (its database insert failed), so the
+         * caller retries.
          */
-        fun enqueue(context: Context, target: ShieldedAddressPublishTarget) {
+        suspend fun enqueue(context: Context, target: ShieldedAddressPublishTarget) {
             val work = OneTimeWorkRequestBuilder<PublishShieldedAddressWorker>()
                 .setInputData(
                     workDataOf(
@@ -125,6 +128,7 @@ class PublishShieldedAddressWorker @AssistedInject constructor(
                 .build()
             WorkManager.getInstance(context)
                 .enqueueUniqueWork(target.uniqueWorkName, ExistingWorkPolicy.KEEP, work)
+                .await()
         }
     }
 

@@ -659,6 +659,33 @@ class ShieldedAddressPublisherTest {
     // ── Scheduler ────────────────────────────────────────────────────────
 
     @Test
+    fun scheduler_anEnqueueThatFailsOnce_isRetried_withoutANewEligibilityEmission() = runBlocking<Unit> {
+        var attempts = 0
+        val enqueued = CompletableDeferred<ShieldedAddressPublishTarget>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scheduler = ShieldedAddressPublishScheduler(
+            eligibility = { MutableStateFlow(true to IDENTITY) },
+            boundWalletId = { WALLET },
+            network = NETWORK,
+            enqueue = { target ->
+                yield() // a suspend seam, as WorkManager's stored-result await is
+                // WorkManager could not store the request (its database insert failed).
+                if (attempts++ == 0) throw IllegalStateException("SQLiteFullException")
+                enqueued.complete(target)
+            },
+            scope = scope,
+            retryDelayMs = 0
+        )
+
+        scheduler.start()
+
+        assertEquals(target(), withTimeout(5_000) { enqueued.await() })
+        assertEquals(2, attempts)
+        scheduler.stop()
+        scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+    }
+
+    @Test
     fun scheduler_aWalletLookupThatFailsOnce_isRetried_withoutANewEligibilityEmission() = runBlocking<Unit> {
         var lookups = 0
         val enqueued = CompletableDeferred<ShieldedAddressPublishTarget>()
