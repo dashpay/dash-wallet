@@ -734,10 +734,8 @@ class PlatformRepo @Inject constructor(
      * @param dashPayProfile
      */
     suspend fun addOrUpdateDashPayProfile(dashPayProfile: DashPayProfile) {
-        val currentProfile = dashPayProfileDao.loadByUserId(dashPayProfile.userId)
-        if (currentProfile == null || (currentProfile.updatedAt < dashPayProfile.updatedAt)) {
-            updateDashPayProfile(dashPayProfile)
-        }
+        // One transaction: a newer row written between the read and the write is kept.
+        dashPayProfileDao.insertIfNewer(dashPayProfile)
     }
 
     //

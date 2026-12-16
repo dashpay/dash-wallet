@@ -43,11 +43,13 @@ import de.schildbach.wallet.ui.dashpay.user.DashPayUserBottomSheet
 import de.schildbach.wallet.ui.main.MainViewModel
 import de.schildbach.wallet.ui.payments.PaymentsFragment.Companion.ARG_SOURCE
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceOpening
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceSheet
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet.ui.util.InputParser
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.FragmentContactsRootBinding
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.PrefixedChecksummedBytes
 import org.bitcoinj.core.Transaction
@@ -126,6 +128,7 @@ class ContactsFragment : Fragment(),
     private var searchEventSent = false
 
     @Inject lateinit var contactPayChoiceGate: ContactPayChoiceGate
+    private val payChoiceOpening = ContactPayChoiceOpening()
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View? {
         return inflater.inflate(R.layout.fragment_contacts_root, container, false)
@@ -526,11 +529,17 @@ class ContactsFragment : Fragment(),
                 val contactUserId = usernameSearchResult.toContactRequest?.toUserId ?: return
                 // MO-1244: with the shielded runtime on, an established contact gets the Core /
                 // Shielded choice first; otherwise (or when the flag cannot be read) Core, as before.
-                viewLifecycleOwner.lifecycleScope.launch {
-                    if (contactPayChoiceGate.isEnabled()) {
-                        ContactPayChoiceSheet.show(childFragmentManager, usernameSearchResult.dashPayProfile)
-                    } else {
-                        payOnCore(contactUserId)
+                // Claimed before suspending: a second tap while the gate is read does nothing.
+                if (!payChoiceOpening.tryClaim()) return
+                viewLifecycleOwner.lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        if (contactPayChoiceGate.isEnabled()) {
+                            ContactPayChoiceSheet.show(childFragmentManager, usernameSearchResult.dashPayProfile)
+                        } else {
+                            payOnCore(contactUserId)
+                        }
+                    } finally {
+                        payChoiceOpening.release()
                     }
                 }
             }

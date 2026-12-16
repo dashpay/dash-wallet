@@ -81,10 +81,14 @@ class ContactPayChoiceSheet : OffsetDialogFragment(org.dash.wallet.common.R.layo
             arguments = bundleOf(ARG_PROFILE to profile)
         }
 
-        /** Show the choice for [profile] on [fragmentManager], once: a second tap while it is up does nothing. */
+        /**
+         * Show the choice for [profile] on [fragmentManager], once: a tap while it is up does
+         * nothing. Shown synchronously ([showNow]), so the sheet is found by its tag as soon as
+         * this returns and the host's [ContactPayChoiceOpening] can be released.
+         */
         fun show(fragmentManager: FragmentManager, profile: DashPayProfile) {
             if (fragmentManager.findFragmentByTag(TAG) != null || fragmentManager.isStateSaved) return
-            newInstance(profile).show(fragmentManager, TAG)
+            newInstance(profile).showNow(fragmentManager, TAG)
         }
 
         /** The Shielded choice's placeholder until the amount and confirm screens land (MO-1246/1247). */

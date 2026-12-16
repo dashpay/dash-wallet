@@ -84,11 +84,13 @@ import de.schildbach.wallet.ui.compose_views.ProfileAvatar
 import de.schildbach.wallet.ui.dashpay.widget.ContactRequestPaneCompose
 import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceOpening
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceSheet
 import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet.ui.transactions.TransactionDetailsDialogFragment
 import de.schildbach.wallet_test.R
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.Transaction
@@ -143,6 +145,7 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
     override val backgroundStyle: Int = R.style.PrimaryBackground
 
     @Inject lateinit var contactPayChoiceGate: ContactPayChoiceGate
+    private val payChoiceOpening = ContactPayChoiceOpening()
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
@@ -315,11 +318,17 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
      * (or when the flag cannot be read) Core straight away, as before.
      */
     private fun onPay(profile: DashPayProfile) {
-        viewLifecycleOwner.lifecycleScope.launch {
-            if (contactPayChoiceGate.isEnabled()) {
-                ContactPayChoiceSheet.show(childFragmentManager, profile)
-            } else {
-                startPayActivity(profile.userId)
+        // Claimed before suspending: a second tap while the gate is read does nothing.
+        if (!payChoiceOpening.tryClaim()) return
+        viewLifecycleOwner.lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                if (contactPayChoiceGate.isEnabled()) {
+                    ContactPayChoiceSheet.show(childFragmentManager, profile)
+                } else {
+                    startPayActivity(profile.userId)
+                }
+            } finally {
+                payChoiceOpening.release()
             }
         }
     }
