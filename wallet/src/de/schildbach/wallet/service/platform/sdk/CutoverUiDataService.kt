@@ -3184,6 +3184,18 @@ class CutoverUiDataService internal constructor(
      * The live read ([sdkReceiveAddressLiveOrNull]) keeps its own IO hop: it
      * blocks waiting for the binding and must never run on the caller's thread.
      */
+    /**
+     * Called after a balance is saved as the last-known one: it is the installed wallet's, so
+     * a mark left by a failed removal on install ([Configuration.markStoredBalanceUntrusted])
+     * is cleared. Default no-op for the snapshot tests.
+     */
+    private val onLastKnownBalanceSaved: () -> Unit = {},
+    /**
+     * False while the stored last-known balance may be the previous wallet's: it could not be
+     * removed when this wallet was installed ([Configuration.isStoredBalanceUntrusted]). It is
+     * then not read as this wallet's. Default trusted for the snapshot tests.
+     */
+    private val lastKnownBalanceTrusted: () -> Boolean = { true },
     private val receiveRefreshDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO
 ) {
     @Inject
@@ -3290,6 +3302,8 @@ class CutoverUiDataService internal constructor(
             txids.chunked(500).flatMapTo(mutableSetOf()) { instantSendLockDao.getLockedTxIds(it) }
         },
         resolveString = { resId -> context.getString(resId) },
+        onLastKnownBalanceSaved = { configuration.clearStoredBalanceUntrusted() },
+        lastKnownBalanceTrusted = { !configuration.isStoredBalanceUntrusted },
         notifyCoinsReceived = { duffs ->
             notificationService.showNotification(
                 "sdk_coins_received",
@@ -5131,7 +5145,12 @@ class CutoverUiDataService internal constructor(
         // degrades to the pre-fix behaviour (the live figure) rather than
         // freezing the header on a value we could not read.
         _lastKnownTotalBalance.value = runCatching {
-            walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE)?.let(Coin::valueOf)
+            if (!lastKnownBalanceTrusted()) {
+                log.info("the stored last-known balance may be the previous wallet's; not using it")
+                null
+            } else {
+                walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE)?.let(Coin::valueOf)
+            }
         }.onFailure { log.warn("failed to read LAST_TOTAL_BALANCE", it) }.getOrNull()
 
         // BEFORE the first figure is published: whether the wallet still has
@@ -5547,6 +5566,7 @@ class CutoverUiDataService internal constructor(
             log.warn("failed to persist LAST_TOTAL_BALANCE", t)
             return
         }
+        onLastKnownBalanceSaved()
         // The figure just saved as the last-known balance is also what the
         // header must fall back to for the rest of THIS process; see
         // [_lastKnownTotalBalance]. Only after the write succeeded, so the

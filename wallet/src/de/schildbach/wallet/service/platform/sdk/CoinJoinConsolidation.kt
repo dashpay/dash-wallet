@@ -13,7 +13,15 @@ import org.dashfoundation.dashsdk.persistence.entities.TxoEntity
 import org.json.JSONException
 import org.json.JSONObject
 
-internal const val COIN_JOIN_ASSET_LOCK_INPUT_LIMIT = 100
+/**
+ * The most CoinJoin coins drained straight into one shield asset lock; a larger account is
+ * consolidated inside the CoinJoin account first. Bounded by the shield transition's size, not by
+ * the 100-input asset-lock cap: the lock is redeemed with an InstantSend proof that embeds the
+ * whole lock transaction (about 184 bytes per input), and the transition must fit Platform's
+ * 20 480-byte limit, which leaves room for about 65 inputs. Above that the shield can only be
+ * completed with a ChainLock proof, after the lock is already broadcast.
+ */
+internal const val COIN_JOIN_ASSET_LOCK_INPUT_LIMIT = 60
 internal const val COIN_JOIN_CONSOLIDATION_INPUT_LIMIT = 500
 
 /** A partial batch pays ≤ 2 outputs (target + change), so 3 inputs always shrink the account. */
