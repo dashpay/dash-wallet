@@ -1929,18 +1929,15 @@ class PlatformSynchronizationService @Inject constructor(
         }
     }
 
-    /**
-     * Fetches TxMetadata documents newer than the stored watermark (minus a
-     * 10-minute overlap), decrypts them with the bound SDK wallet, and imports each
-     * new document's items into the metadata table. Transactions only the SDK
-     * store holds are resolved in one batch ([TransactionMetadataProvider.withBatchedImport]).
-     */
+    private val txMetadataRestore = TxMetadataRestore(
+        transactionMetadataProvider, transactionMetadataChangeCacheDao, transactionMetadataDocumentDao
+    )
+
     private suspend fun updateTransactionMetadata() {
-        TxMetadataRestore(
-            transactionMetadataProvider, transactionMetadataChangeCacheDao, transactionMetadataDocumentDao
-        ).restore { since ->
-            val identity = checkNotNull(identityRepository.blockchainIdentity)
-            sdkTxMetadataQueries.fetch(identity.uniqueIdentifier, identity.index, since)
+        val identity = checkNotNull(identityRepository.blockchainIdentity)
+        val owner = identity.uniqueIdentifier
+        txMetadataRestore.restore(owner.toString(), dashPayConfig) { since ->
+            sdkTxMetadataQueries.fetch(owner, identity.index, since)
         }
     }
 
@@ -2017,7 +2014,10 @@ class PlatformSynchronizationService @Inject constructor(
                 dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_REMERGE_DONE, true)
                 return
             }
-            val byTx = docs.groupBy { it.txId }
+            // A queued edit can deliberately clear a field. Do not re-merge stale history
+            // over it during the separate local repair of previously dropped rows.
+            val queued = transactionMetadataChangeCacheDao.getAllTransactionIds().toSet()
+            val byTx = docs.filterNot { it.txId in queued }.groupBy { it.txId }
             log.info(
                 "TxMetadata re-merge: {} stored document row(s) across {} transaction(s)",
                 docs.size, byTx.size
@@ -2039,7 +2039,7 @@ class PlatformSynchronizationService @Inject constructor(
                             item.memo ?: "",
                             service = item.service
                         )
-                        transactionMetadataProvider.syncPlatformMetadata(txId, metadata, null)
+                        transactionMetadataProvider.syncPlatformMetadata(txId, metadata, null, fillMissingOnly = true)
                         merged++
                     } catch (e: CancellationException) {
                         throw e

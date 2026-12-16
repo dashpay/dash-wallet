@@ -18,14 +18,18 @@
 package de.schildbach.wallet.service.platform
 
 import android.text.format.DateUtils
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import com.google.common.base.Stopwatch
 import com.google.zxing.BarcodeFormat
 import de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao
 import de.schildbach.wallet.database.dao.TransactionMetadataDocumentDao
 import de.schildbach.wallet.database.entity.TransactionMetadataDocument
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataDocument
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
@@ -59,27 +63,41 @@ internal class TxMetadataRestore(
 ) {
     private val log = LoggerFactory.getLogger(TxMetadataRestore::class.java)
 
-    suspend fun restore(fetch: suspend (Long) -> Map<SdkTxMetadataDocument, List<TxMetadataItem>>) {
+    private val restoreMutex = Mutex()
+
+    /** Serialize periodic and post-publish sweeps, including the completion check. */
+    suspend fun restore(
+        owner: String,
+        config: DashPayConfig,
+        fetch: suspend (Long) -> Map<SdkTxMetadataDocument, List<TxMetadataItem>>
+    ) = restoreMutex.withLock {
+        val completed = booleanPreferencesKey("tx_metadata_atomic_import_rescan_v1_$owner")
+        val rescan = config.getPreservingErrors(completed) != true
         val watch = Stopwatch.createStarted()
         val latest = if (documents.countAllRequests() == 0) 0L else documents.getLastTimestamp()
         val overlap = 10 * DateUtils.MINUTE_IN_MILLIS
-        val since = if (latest < System.currentTimeMillis() - overlap) latest else latest - overlap
+        val incrementalSince = if (latest < System.currentTimeMillis() - overlap) latest else latest - overlap
+        val since = if (rescan) 0L else incrementalSince
         val items = fetch(since)
         val pending = pendingTxMetadata(items) { documents.importedTxIds(it.id).toSet() }
         var applied = 0
         if (pending.isNotEmpty()) {
             val txIds = pending.values.flatMap { list -> list.map { it.first } }
             provider.withBatchedImport(txIds) {
-                for ((doc, list) in pending) {
+                // Historical gaps only fill empty fields. Visit the newest gap first so that an
+                // older value cannot win when several missing documents describe the same tx.
+                val (history, current) = pending.entries.partition { it.key.updatedAt < incrementalSince }
+                for ((doc, list) in history.asReversed() + current) {
+                    val historical = doc.updatedAt < incrementalSince
                     currentCoroutineContext().ensureActive()
                     val icons = mutableMapOf<TxId, String>()
                     var changed = false
                     documents.importDocument(doc.id) { held ->
                         // Keep the snapshot fixed. A document may contain several edits to one tx.
-                        for ((txId, item) in list) {
+                        for ((txId, item) in if (historical) list.asReversed() else list) {
                             if (txId in held) continue
                             currentCoroutineContext().ensureActive()
-                            applyItem(doc, txId, item)?.let { icons[txId] = it }
+                            applyItem(doc, txId, item, historical)?.let { icons[txId] = it }
                             changed = true
                         }
                     }
@@ -89,6 +107,12 @@ internal class TxMetadataRestore(
                 }
             }
         }
+        // Never mark a failed or interrupted sweep complete. Retrying from zero is safe because
+        // each committed (document, transaction) pair is rechecked in the Room transaction.
+        if (rescan) {
+            currentCoroutineContext().ensureActive()
+            config.set(completed, true)
+        }
         log.info(
             "TxMetadata fetch summary: {} document(s) at or after {}, {} applied, {} stored item(s); took {}",
             items.size, since, applied, documents.countAllRequests(), watch
@@ -96,7 +120,9 @@ internal class TxMetadataRestore(
     }
 
     /** Store the original remote fields even when a newer queued edit wins in the visible row. */
-    private suspend fun applyItem(doc: SdkTxMetadataDocument, txId: TxId, item: TxMetadataItem): String? {
+    private suspend fun applyItem(
+        doc: SdkTxMetadataDocument, txId: TxId, item: TxMetadataItem, historical: Boolean
+    ): String? {
         // findAfter already restricts both the transaction ID and the timestamp.
         val edits = changes.findAfter(txId, doc.updatedAt)
         val category = item.taxCategory?.let { TaxCategory.fromValue(it) }
@@ -126,7 +152,7 @@ internal class TxMetadataRestore(
             index = item.index ?: 0,
             redeemUrlChallenge = item.giftCardChallenge.takeUnless { edits.any { it.giftCardChallenge != null } }
         )
-        provider.syncPlatformMetadata(txId, metadata, card)
+        provider.syncPlatformMetadata(txId, metadata, card, fillMissingOnly = historical)
         documents.insert(
             TransactionMetadataDocument(
                 doc.id, doc.updatedAt, txId, sentTimestamp = item.timestamp, taxCategory = category,
@@ -139,6 +165,7 @@ internal class TxMetadataRestore(
                 index = item.index
             )
         )
-        return item.customIconUrl?.takeIf { it.isNotEmpty() && edits.none { it.customIconUrl != null } }
+        val url = item.customIconUrl?.takeIf { it.isNotEmpty() && edits.none { it.customIconUrl != null } }
+        return url?.takeUnless { historical && documents.hasStoredIcon(txId) }
     }
 }

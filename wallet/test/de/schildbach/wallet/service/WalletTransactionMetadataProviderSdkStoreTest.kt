@@ -224,6 +224,20 @@ class WalletTransactionMetadataProviderSdkStoreTest {
     }
 
     @Test
+    fun `historical repair only fills gaps and later incremental updates still apply`() = runTest {
+        val local = sdkRow.copy(memo = "local", taxCategory = TaxCategory.Income, rate = "23.50", currencyCode = "EUR")
+        store[sdkOnlyTxId] = local
+        val remote = sdkRow.copy(
+            memo = "remote", service = "restored", taxCategory = TaxCategory.Expense,
+            rate = "20.00", currencyCode = "USD", timestamp = 1L
+        )
+        provider.syncPlatformMetadata(sdkOnlyTxId, remote, null, fillMissingOnly = true)
+        assertEquals(local.copy(service = "restored"), store[sdkOnlyTxId])
+        provider.syncPlatformMetadata(sdkOnlyTxId, remote, null)
+        assertEquals(remote, store[sdkOnlyTxId])
+    }
+
+    @Test
     fun `should resolve a platform sync batch with one SDK lookup`() = runTest {
         val existingTxId = TxId.wrap("00000000000000000000000000000000000000000000000000000000000000bb")
         store[existingTxId] = sdkRow.copy(txId = existingTxId)

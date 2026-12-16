@@ -143,7 +143,7 @@ The production reader checks the bound SDK wallet manages the document owner. It
 
 ## Atomic restore after process death, 2026-12-16
 
-The [restart test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataRestoreRestartTest.kt) supplies 101 decoded documents with the same old timestamp to the [production importer](../wallet/src/de/schildbach/wallet/service/platform/TxMetadataRestore.kt). It uses the installed testnet wallet’s Room database and metadata provider. Document 51 contains four distinct transactions. The other documents each contain one. The test kills the app process after the second record in document 51, once it has also observed the corresponding memo and gift card. A separate instrumentation invocation checks that the PID changed and resumes from the stored timestamp. This test requires no network or funds.
+The [restart test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataRestoreRestartTest.kt) supplies 101 decoded documents with the same old timestamp to the [production importer](../wallet/src/de/schildbach/wallet/service/platform/TxMetadataRestore.kt). It uses the installed testnet wallet’s Room database and metadata provider. Document 51 contains four distinct transactions. The other documents each contain one. The test kills the app process after the second record in document 51, once it has also observed the corresponding memo and gift card. A separate instrumentation invocation checks that the PID changed and resumes the interrupted restore. This test requires no network or funds.
 
 | Run | State after process death | Next restore |
 | --- | --- | --- |
@@ -153,7 +153,7 @@ The [restart test](../wallet/androidTest/de/schildbach/wallet/service/platform/T
 
 Both successful runs verified all 104 transaction IDs, document IDs, memos, services, sent times and four gift cards. A newer local memo won over its remote value. The original queue row kept its ID, timestamp and value, and the remote memo remained in document history.
 
-The [document DAO](../wallet/src/de/schildbach/wallet/database/dao/TransactionMetadataDocumentDao.kt) rechecks the stored transaction IDs inside the same Room transaction as the metadata, gift cards and document records. SDK prefetch runs before those transactions. New icon downloads start after commit. Only committed records contribute to the timestamp used for the next inclusive query. The [cancellation test](../wallet/test/de/schildbach/wallet/service/platform/TxMetadataRestoreTest.kt) also checks rollback when the interrupted document has a later timestamp. Older partial documents can be repaired when fetched again. There is no automatic full-history rescan for gaps older than the query window.
+The [document DAO](../wallet/src/de/schildbach/wallet/database/dao/TransactionMetadataDocumentDao.kt) rechecks the stored transaction IDs inside the same Room transaction as the metadata, gift cards and document records. SDK prefetch runs before those transactions. New icon downloads start after commit. Only committed records contribute to the timestamp used for the next inclusive query. The [cancellation test](../wallet/test/de/schildbach/wallet/service/platform/TxMetadataRestoreTest.kt) also checks rollback when the interrupted document has a later timestamp. The [one-time history scan](#one-time-history-scan-2026-12-16) brings older partial documents back into this import path.
 
 To repeat on a **disposable, empty testnet install**, disable automatic publishing and install both focused debug APKs from the read checks above. Set `SERIAL` to the emulator serial. The first command should report a process crash. The second must pass and validates the recorded interruption point. Keep the app data between invocations.
 
@@ -164,6 +164,29 @@ do
   adb -s "$SERIAL" shell am instrument -w \
     -e class de.schildbach.wallet.service.platform.TxMetadataRestoreRestartTest \
     -e restorePhase "$PHASE" -e restoreRun "$RUN" \
+    hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+done
+```
+
+## One-time history scan, 2026-12-16
+
+The first [restore](../wallet/src/de/schildbach/wallet/service/platform/TxMetadataRestore.kt) for each identity on this build starts at timestamp zero, even if the database already contains newer records. It uses the existing paginated SDK read. A fresh wallet already reads from zero, so the repair adds no second fetch. Periodic sync and post-publish refresh share a mutex. The wallet records completion in DataStore for that identity after the import finishes. A failed fetch, cancellation or process death before completion leaves the scan eligible for retry. Subsequent restores use the inclusive timestamp and the existing ten-minute overlap for recent updates.
+
+The importer checks each document and transaction ID before writing. Historical items outside the normal window fill gaps in the wallet, newest first. They preserve populated wallet fields and check newer queued edits, including intentional clears. The document table keeps the remote values for comparison. Repair does not enqueue a publish or reset the timestamp. The older local re-merge has a separate completion marker.
+
+The [device test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataRescanTest.kt) supplies decoded fixtures to the production importer on a disposable testnet wallet. It starts with one of four items stored and another document dated a day later. On December 16 the process was killed after inserting the first missing item. The next process found just the original historical row, retried from zero and wrote exactly the three missing records. The third process started at the newer timestamp and wrote zero records. A second identity still requested history from zero. The original queued memo deletion kept its row ID and timestamp. The local memo, gift-card merchant and newer service remained intact while missing fields were restored.
+
+The 101-document restart fixture also passed on this build. The 62 focused JVM tests passed, including cancellation, a failed page followed by concurrent refreshes, and normal updates after historical repair.
+
+With the focused APKs installed on an empty disposable testnet emulator and automatic publishing disabled, use the same run ID for all three invocations. The interrupt phase deliberately kills the process. Both subsequent phases must pass.
+
+```sh
+RUN=$(uuidgen)
+for PHASE in interrupt repair verify
+do
+  adb -s "$SERIAL" shell am instrument -w \
+    -e class de.schildbach.wallet.service.platform.TxMetadataRescanTest \
+    -e rescanPhase "$PHASE" -e rescanRun "$RUN" \
     hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
 done
 ```
@@ -297,6 +320,7 @@ python3 scripts/test-tx-metadata-broadcast.py --serial "$serial" --owner "$owner
 
 - [x] Query the identity's `txMetadata` documents in `$updatedAt ASC` order and exhaust every result page using the continuation proven in section 2 or added in section 3. Use the timestamp only as a **between-sweep high-water mark**. Never advance it from an incomplete page or rely on a timestamp boundary that can skip tied documents.
 - [x] Commit each document atomically, preserve local changes and batched SDK lookups, and deduplicate by document and transaction ID. Verify restart and overlap with 101 documents sharing one timestamp. [Device results](#atomic-restore-after-process-death-2026-12-16)
+- [x] Rescan once per identity to recover partial imports older than the incremental window. [One-time history scan](#one-time-history-scan-2026-12-16)
 - [ ] Preserve the current overlap/recheck behavior for recent updates, but prove it cannot hide unprocessed documents. Add visible fetch totals and failure state so a partial restore is not reported as complete.
 - [ ] Route the existing settings, worker, ticker, and on-demand refresh calls through the new source. Continue to honor wallet reset/cancellation and identity availability gates.
 

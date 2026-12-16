@@ -373,7 +373,8 @@ class WalletTransactionMetadataProvider @Inject constructor(
     override suspend fun syncPlatformMetadata(
         txId: TxId,
         metadata: TransactionMetadata,
-        giftCard: GiftCard?
+        giftCard: GiftCard?,
+        fillMissingOnly: Boolean
     ) {
         // Pass the platform row as the fallback. Without it, a transaction the
         // HELD dashj wallet does not hold — post-cutover that is essentially
@@ -384,21 +385,20 @@ class WalletTransactionMetadataProvider @Inject constructor(
         // (field report, 11.10.93). Same defect class as the CSV exporter and the
         // "Past" upload gate: a read that still assumed dashj owns the wallet.
         updateAndInsertIfNotExist(txId, true, fallbackMetadata = metadata) { existing ->
+            val preferred = if (fillMissingOnly) existing else metadata
+            val fallback = if (fillMissingOnly) metadata else existing
+            val rate = if (preferred.rate != null && preferred.currencyCode != null) preferred else fallback
             val updated = existing.copy(
-                // txId and value are kept the same
-                txId = existing.txId,
-                value = existing.value,
-                // update the rest from platform if not empty, otherwise keep existing
-                type = metadata.type.takeIf { it != TransactionCategory.Invalid } ?: existing.type,
-                taxCategory = metadata.taxCategory ?: existing.taxCategory,
-                currencyCode = metadata.currencyCode ?: existing.currencyCode,
-                rate = metadata.rate ?: existing.rate,
-                memo = metadata.memo.ifEmpty { existing.memo },
-                service = metadata.service ?: existing.service,
-                timestamp = metadata.timestamp.takeIf { it != 0L } ?: existing.timestamp
+                type = preferred.type.takeIf { it != TransactionCategory.Invalid } ?: fallback.type,
+                taxCategory = preferred.taxCategory ?: fallback.taxCategory,
+                currencyCode = rate.currencyCode,
+                rate = rate.rate,
+                memo = preferred.memo.ifEmpty { fallback.memo },
+                service = preferred.service ?: fallback.service,
+                timestamp = preferred.timestamp.takeIf { it != 0L } ?: fallback.timestamp
             )
 
-            transactionMetadataDao.update(updated)
+            if (updated != existing) transactionMetadataDao.update(updated)
             // What actually landed in the UI-visible table, per field. This is
             // the boundary where fetched platform metadata becomes displayable,
             // so a memo that is on the network but absent on screen is either
@@ -417,7 +417,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
         }
 
         if (giftCard != null) {
-            insertOrUpdateGiftCard(giftCard)
+            insertOrUpdateGiftCard(giftCard, fillMissingOnly)
         }
     }
 
@@ -934,7 +934,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
         return outputStream.toByteArray()
     }
 
-    private suspend fun insertOrUpdateGiftCard(giftCard: GiftCard) {
+    private suspend fun insertOrUpdateGiftCard(giftCard: GiftCard, fillMissingOnly: Boolean = false) {
         if (giftCard.merchantName.isEmpty() && giftCard.number == null && giftCard.pin == null &&
             (giftCard.barcodeValue == null || giftCard.barcodeFormat == null)
         ) {
@@ -947,18 +947,20 @@ class WalletTransactionMetadataProvider @Inject constructor(
         if (existingGiftCard == null) {
             giftCardDao.insertGiftCard(giftCard)
         } else {
+            val preferred = if (fillMissingOnly) existingGiftCard else giftCard
+            val fallback = if (fillMissingOnly) giftCard else existingGiftCard
             val updatedGiftCard = existingGiftCard.copy(
-                merchantName = giftCard.merchantName.ifEmpty { existingGiftCard.merchantName },
-                price = giftCard.price.takeIf { it != 0.0 } ?: existingGiftCard.price,
-                number = giftCard.number ?: existingGiftCard.number,
-                pin = giftCard.pin ?: existingGiftCard.pin,
-                barcodeValue = giftCard.barcodeValue ?: existingGiftCard.barcodeValue,
-                barcodeFormat = giftCard.barcodeFormat ?: existingGiftCard.barcodeFormat,
-                merchantUrl = giftCard.merchantUrl ?: existingGiftCard.merchantUrl,
-                note = giftCard.note ?: existingGiftCard.note,
-                redeemUrlChallenge = giftCard.redeemUrlChallenge ?: existingGiftCard.redeemUrlChallenge
+                merchantName = preferred.merchantName.ifEmpty { fallback.merchantName },
+                price = preferred.price.takeIf { it != 0.0 } ?: fallback.price,
+                number = preferred.number ?: fallback.number,
+                pin = preferred.pin ?: fallback.pin,
+                barcodeValue = preferred.barcodeValue ?: fallback.barcodeValue,
+                barcodeFormat = preferred.barcodeFormat ?: fallback.barcodeFormat,
+                merchantUrl = preferred.merchantUrl ?: fallback.merchantUrl,
+                note = preferred.note ?: fallback.note,
+                redeemUrlChallenge = preferred.redeemUrlChallenge ?: fallback.redeemUrlChallenge
             )
-            giftCardDao.updateGiftCard(updatedGiftCard)
+            if (updatedGiftCard != existingGiftCard) giftCardDao.updateGiftCard(updatedGiftCard)
         }
     }
 

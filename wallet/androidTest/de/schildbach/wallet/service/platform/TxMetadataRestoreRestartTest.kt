@@ -71,8 +71,9 @@ class TxMetadataRestoreRestartTest {
             }
         }
         val restore = TxMetadataRestore(app.metadataProvider(), queue, observed)
-        suspend fun sweep() = restore.restore { since ->
-            if (phase != "interrupt") assertEquals(TIME, since)
+        var expectedSince = 0L
+        suspend fun sweep() = restore.restore(run, app.config()) { since ->
+            assertEquals(expectedSince, since)
             fixtures.filterKeys { it.updatedAt >= since }
         }
         if (phase == "interrupt") {
@@ -113,6 +114,7 @@ class TxMetadataRestoreRestartTest {
             assertEquals(fixtures.values.drop(50).flatten().map(::id), writes)
         }
         writes.clear()
+        expectedSince = TIME
         sweep()
         assertTrue("overlap re-applied records", writes.isEmpty())
         val rows = documents.load().filter { it.id.startsWith("$run-") }

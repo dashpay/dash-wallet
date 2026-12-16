@@ -30,6 +30,9 @@ interface TransactionMetadataDocumentDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(transactionMetadata: TransactionMetadataDocument)
 
+    @Query("SELECT EXISTS(SELECT 1 FROM transaction_metadata WHERE txId = :txId AND customIconId IS NOT NULL)")
+    suspend fun hasStoredIcon(txId: TxId): Boolean
+
     @Query("SELECT txId FROM transaction_metadata_platform WHERE id = :id")
     suspend fun importedTxIds(id: String): List<TxId>
 
