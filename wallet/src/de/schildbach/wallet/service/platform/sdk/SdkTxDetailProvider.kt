@@ -707,7 +707,8 @@ class SdkTxDetailProvider internal constructor(
 
     /**
      * [SdkTxMetadataSource]: the default metadata row for a tx the SDK store holds,
-     * from the same corrected record the history list shows.
+     * from the same corrected record the history list shows. Null for its TXO-parent
+     * stub ([L1TxUiRecord.isStoreStub]), as for a tx it does not hold.
      *
      * Never starts the SDK. When it is not running there is no SDK store to consult,
      * and starting it as a side effect of a metadata lookup (for example a platform
@@ -723,8 +724,11 @@ class SdkTxDetailProvider internal constructor(
         return try {
             val db = sdkService.databaseOrNull() ?: return null
             val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
+            // A TXO-parent stub is not the transaction yet: a caller's own fallback row (or none)
+            // rather than a row dated 1970 with a zero value.
+            val storeRecord = storeRecordOf(entity).takeUnless { it.isStoreStub } ?: return null
             correctedRecord(
-                storeRecordOf(entity),
+                storeRecord,
                 walletRecord = walletRecordFor(db, txIdDisplayHex),
                 cacheEntry = cacheEntryFor(txIdDisplayHex),
                 derivedFee = null
@@ -770,7 +774,9 @@ class SdkTxDetailProvider internal constructor(
             for (txId in txIds) {
                 val hex = txId.toString().lowercase()
                 val wire = displayTxIdToWireBytes(hex) ?: continue
-                txDao.getByTxid(wire)?.let { storeRecords[hex] = txId to storeRecordOf(it) }
+                // A TXO-parent stub is not the transaction yet: no metadata from it.
+                txDao.getByTxid(wire)?.let(::storeRecordOf)?.takeUnless { it.isStoreStub }
+                    ?.let { storeRecords[hex] = txId to it }
             }
             if (storeRecords.isEmpty()) return emptyMap()
 
