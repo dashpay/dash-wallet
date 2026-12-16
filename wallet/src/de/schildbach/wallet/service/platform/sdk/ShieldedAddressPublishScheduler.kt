@@ -59,7 +59,8 @@ class ShieldedAddressPublishScheduler internal constructor(
     private val eligibility: () -> Flow<Pair<Boolean, String?>>,
     private val boundWalletId: suspend () -> String,
     private val network: String,
-    private val enqueue: (ShieldedAddressPublishTarget) -> Unit,
+    /** Returns once WorkManager has stored the work; throws when it could not. */
+    private val enqueue: suspend (ShieldedAddressPublishTarget) -> Unit,
     private val scope: CoroutineScope,
     private val retryDelayMs: Long = DEFAULT_RETRY_DELAY_MS
 ) {
