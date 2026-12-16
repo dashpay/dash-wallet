@@ -30,6 +30,18 @@ interface TransactionMetadataDocumentDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(transactionMetadata: TransactionMetadataDocument)
 
+    @Query("SELECT txId FROM transaction_metadata_platform WHERE id = :id")
+    suspend fun importedTxIds(id: String): List<TxId>
+
+    /**
+     * Recheck the committed keys under the writer lock. The provider's metadata and gift-card
+     * writes and every document row in [apply] share this Room transaction and its rollback.
+     */
+    @Transaction
+    suspend fun importDocument(id: String, apply: suspend (Set<TxId>) -> Unit) {
+        apply(importedTxIds(id).toSet())
+    }
+
     @Query("SELECT * FROM transaction_metadata_platform ORDER BY timestamp")
     suspend fun load(): List<TransactionMetadataDocument>
 

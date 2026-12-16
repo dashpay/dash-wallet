@@ -7,12 +7,14 @@ import de.schildbach.wallet.database.AppDatabase
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.service.platform.sdk.DashSdkService
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
+import org.dash.wallet.common.services.TransactionMetadataProvider
 
-/** Allows device tests to use the installed debug wallet's own signer and legacy decryptor. */
+/** Access to the installed debug wallet for device integration tests. */
 @EntryPoint
 @InstallIn(SingletonComponent::class)
 interface TxMetadataTestEntryPoint {
     fun database(): AppDatabase
+    fun metadataProvider(): TransactionMetadataProvider
     fun config(): DashPayConfig
     fun sdkService(): DashSdkService
     fun identityRepository(): IdentityRepository

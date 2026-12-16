@@ -61,14 +61,16 @@ interface TransactionMetadataProvider {
      * Merges metadata fetched from platform into the row for [txId], creating the
      * row first when needed (see [importTransactionMetadata]; [metadata] itself is
      * the last-resort row). Non-empty platform fields win; txid and value are kept.
-     * Stores [giftCard] and fetches [iconUrl] when given.
+     * Stores [giftCard] when given.
      */
     suspend fun syncPlatformMetadata(
         txId: TxId,
         metadata: TransactionMetadata,
-        giftCard: GiftCard?,
-        iconUrl: String?
+        giftCard: GiftCard?
     )
+
+    /** Schedule the icon download only after the corresponding document has committed. */
+    fun fetchPlatformIcon(txId: TxId, iconUrl: String)
 
     /**
      * Runs [block], which will import metadata for [txIds] one at a time (for

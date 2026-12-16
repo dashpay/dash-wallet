@@ -4,7 +4,7 @@
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
-**Status:** The migration branch includes wallet PR #1834 at `61f0a6f2724c`. Production restore uses int05 generic search and passes the last document ID to `startAfter` on each full page. The wallet derives each document’s AES key with the bound int05 wallet, decodes version 0 CBOR and version 1 protobuf, and passes the items to the existing Room importer. The Android compatibility fixture compares 101 documents sharing one timestamp with the legacy wallet. The production publisher now uses the same key helper and int05 generic create. The legacy wallet fetched and decrypted a document written by this publisher on testnet. [Wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834)
+**Status:** The migration branch includes wallet PR #1834 at `61f0a6f2724c`. Production restore uses int05 generic search and passes the last document ID to `startAfter` on each full page. The wallet derives each document’s AES key with the bound int05 wallet, decodes version 0 CBOR and version 1 protobuf, and commits each document in one Room transaction. The Android compatibility fixture compares 101 documents sharing one timestamp with the legacy wallet. The production publisher now uses the same key helper and int05 generic create. The legacy wallet fetched and decrypted a document written by this publisher on testnet. [Wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834)
 
 ## Current state and decisions
 
@@ -141,6 +141,33 @@ The production reader checks the bound SDK wallet manages the document owner. It
 | Existing testnet protobuf document | The production restore query and the legacy reader independently fetched and decoded `HfNSs3JmrqZwna9QDoa2EbhmL7jtC7aybsRx8xaLEJ6s`. The complete item matched, including the known memo and transaction ID. The readback command above uses the confirmed document ID. [Live comparison](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataGenericCreateTest.kt) |
 | Failure handling | A truncated envelope left the following valid document readable. An unavailable wallet key propagated as a restore failure. A malformed final row on a full page still supplied the exclusive ID cursor for the next page. [Paging tests](../wallet/test/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueriesTest.kt) |
 
+## Atomic restore after process death, 2026-12-16
+
+The [restart test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataRestoreRestartTest.kt) supplies 101 decoded documents with the same old timestamp to the [production importer](../wallet/src/de/schildbach/wallet/service/platform/TxMetadataRestore.kt). It uses the installed testnet wallet’s Room database and metadata provider. Document 51 contains four distinct transactions. The other documents each contain one. The test kills the app process after the second record in document 51, once it has also observed the corresponding memo and gift card. A separate instrumentation invocation checks that the PID changed and resumes from the stored timestamp. This test requires no network or funds.
+
+| Run | State after process death | Next restore |
+| --- | --- | --- |
+| Original import logic | 52 records, including two rows and two gift cards from document 51 | The wallet skipped the incomplete document and applied the last 50 documents. Two changes remained missing. |
+| Fixed APK installed over that database | 102 records after the original retry | The wallet applied just the two missing transactions. |
+| Fixed import logic, fresh run | 50 committed records, no rows or gift cards from document 51, original visible memos intact | The wallet applied all 54 remaining items. A second inclusive sweep wrote zero records. |
+
+Both successful runs verified all 104 transaction IDs, document IDs, memos, services, sent times and four gift cards. A newer local memo won over its remote value. The original queue row kept its ID, timestamp and value, and the remote memo remained in document history.
+
+The [document DAO](../wallet/src/de/schildbach/wallet/database/dao/TransactionMetadataDocumentDao.kt) rechecks the stored transaction IDs inside the same Room transaction as the metadata, gift cards and document records. SDK prefetch runs before those transactions. New icon downloads start after commit. Only committed records contribute to the timestamp used for the next inclusive query. The [cancellation test](../wallet/test/de/schildbach/wallet/service/platform/TxMetadataRestoreTest.kt) also checks rollback when the interrupted document has a later timestamp. Older partial documents can be repaired when fetched again. There is no automatic full-history rescan for gaps older than the query window.
+
+To repeat on a **disposable, empty testnet install**, disable automatic publishing and install both focused debug APKs from the read checks above. Set `SERIAL` to the emulator serial. The first command should report a process crash. The second must pass and validates the recorded interruption point. Keep the app data between invocations.
+
+```sh
+RUN=$(uuidgen)
+for PHASE in interrupt verify
+do
+  adb -s "$SERIAL" shell am instrument -w \
+    -e class de.schildbach.wallet.service.platform.TxMetadataRestoreRestartTest \
+    -e restorePhase "$PHASE" -e restoreRun "$RUN" \
+    hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+done
+```
+
 ## Production publisher and legacy testnet readback, 2026-12-15
 
 The production writer derives each batch’s key using `SdkTxMetadataKeys.withKey`, encrypts the version 1 protobuf with a fresh IV, and submits the indices and ciphertext through int05 `DocumentTransactions.create`. The Android instrumentation test called this writer with a synthetic transaction and received document **`J8PEf3Zcdpb6bVFcVa6LXye763J6bvdRYqPVRmeCQoM4`**. [Publisher](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataPublisher.kt)
@@ -269,7 +296,7 @@ python3 scripts/test-tx-metadata-broadcast.py --serial "$serial" --owner "$owner
 ### 6. Replace metadata restore and incremental sync in the wallet
 
 - [x] Query the identity's `txMetadata` documents in `$updatedAt ASC` order and exhaust every result page using the continuation proven in section 2 or added in section 3. Use the timestamp only as a **between-sweep high-water mark**. Never advance it from an incomplete page or rely on a timestamp boundary that can skip tied documents.
-- [ ] Reuse the existing document-ID deduplication, Room document records, local-change conflict handling, batched SDK-only transaction-row lookup, and metadata import path. Make page application and checkpointing restart-safe, including a full page of documents sharing one timestamp.
+- [x] Commit each document atomically, preserve local changes and batched SDK lookups, and deduplicate by document and transaction ID. Verify restart and overlap with 101 documents sharing one timestamp. [Device results](#atomic-restore-after-process-death-2026-12-16)
 - [ ] Preserve the current overlap/recheck behavior for recent updates, but prove it cannot hide unprocessed documents. Add visible fetch totals and failure state so a partial restore is not reported as complete.
 - [ ] Route the existing settings, worker, ticker, and on-demand refresh calls through the new source. Continue to honor wallet reset/cancellation and identity availability gates.
 

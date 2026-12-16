@@ -24,6 +24,7 @@ import com.google.gson.JsonObject
 import dagger.hilt.android.EntryPointAccessors
 import de.schildbach.wallet.service.platform.SystemContractIds
 import de.schildbach.wallet.service.platform.TxMetadataTestEntryPoint
+import de.schildbach.wallet.util.MnemonicCodeExt
 import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Context
 import org.bitcoinj.core.Utils
@@ -114,12 +115,14 @@ class TxMetadataTiedRestoreTest {
     @Test
     fun restores101EncryptedDocumentsWithTheSameTimestamp() = runBlocking {
         Context.propagate(Context.getOrCreate(network))
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        // A clean install can run instrumentation before wallet startup loads the word list.
+        MnemonicCodeExt.initMnemonicCode(context)
         val seed = DeterministicSeed(ByteArray(16), "", 0L)
         val wallet = WalletEx.fromSeed(network, seed, Script.ScriptType.P2PKH)
         val auth = AuthenticationGroupExtension(wallet)
         wallet.addExtension(auth)
         auth.addKeyChains(network, seed, EnumSet.of(AuthenticationKeyChain.KeyChainType.BLOCKCHAIN_IDENTITY))
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
         val app = EntryPointAccessors.fromApplication(context, TxMetadataTestEntryPoint::class.java)
         val platform = app.platformRepo().platform.platform
         val identity = BlockchainIdentity(platform, 0, wallet, auth).also { it.uniqueIdentifier = owner }

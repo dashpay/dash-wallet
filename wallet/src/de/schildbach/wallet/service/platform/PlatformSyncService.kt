@@ -22,7 +22,6 @@ import android.content.Intent
 import android.text.format.DateUtils
 import com.google.common.base.Stopwatch
 import com.google.common.util.concurrent.SettableFuture
-import com.google.zxing.BarcodeFormat
 import de.schildbach.wallet.AppForegroundMonitor
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.WalletApplication
@@ -89,8 +88,6 @@ import org.bitcoinj.evolution.EvolutionContact
 import org.bouncycastle.crypto.params.KeyParameter
 import de.schildbach.wallet.data.WalletData
 import org.dashfoundation.dashsdk.errors.DashSdkError
-import org.dash.wallet.common.data.TaxCategory
-import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dash.wallet.common.services.analytics.AnalyticsService
@@ -110,7 +107,6 @@ import org.dashj.platform.sdk.platform.DomainDocument
 import org.dashj.platform.sdk.platform.Names
 import org.dashj.platform.wallet.IdentityVerify
 import org.dashj.platform.wallet.TxMetadataItem
-import org.dash.wallet.common.data.TxId
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import java.util.Date
@@ -211,32 +207,6 @@ interface PlatformSyncService {
     suspend fun clearDatabases()
     suspend fun getUnsavedTransactions(): Pair<List<org.dash.wallet.common.transactions.TxInfo>, Long>
     suspend fun hasPendingTxMetadataToSave(): Boolean
-}
-
-/**
- * The txids a TxMetadata fetch will import, for the batch prefetch around the
- * import loop: the non-empty items of documents not yet held ([isHeld]).
- *
- * The fetch window overlaps the previous one by 10 minutes, so some documents are
- * already held; the import loop skips those, so they are left out here too. An
- * item whose txid is not 32 bytes is left out rather than converted:
- * `Sha256Hash.wrapReversed` throws on it, and that must not abort the whole fetch
- * before any document is processed.
- */
-internal suspend fun <D> importableTxIds(
-    items: Map<D, List<TxMetadataItem>>,
-    isHeld: suspend (D) -> Boolean
-): List<TxId> {
-    val out = ArrayList<TxId>()
-    for ((doc, list) in items) {
-        if (isHeld(doc)) continue
-        for (item in list) {
-            if (item.isNotEmpty() && item.txId.size == Sha256Hash.LENGTH) {
-                out += Sha256Hash.wrapReversed(item.txId).toTxId()
-            }
-        }
-    }
-    return out
 }
 
 class PlatformSynchronizationService @Inject constructor(
@@ -1966,315 +1936,12 @@ class PlatformSynchronizationService @Inject constructor(
      * store holds are resolved in one batch ([TransactionMetadataProvider.withBatchedImport]).
      */
     private suspend fun updateTransactionMetadata() {
-        val watch = Stopwatch.createStarted()
-
-        val lastTxMetadataRequestTime = if (transactionMetadataDocumentDao.countAllRequests() > 0) {
-            val lastTimeStamp = transactionMetadataDocumentDao.getLastTimestamp()
-            // if the last txmetadata document was received in the past 10 minutes, then query for
-            // documents that are 10 minutes before it.  If the tx metadata documented was
-            // more than 10 minutes ago, then query all metadata documents that came after it.
-            if (lastTimeStamp < System.currentTimeMillis() - DateUtils.MINUTE_IN_MILLIS * 10) {
-                lastTimeStamp
-            } else {
-                lastTimeStamp - DateUtils.MINUTE_IN_MILLIS * 10
-            }
-        } else {
-            0L
+        TxMetadataRestore(
+            transactionMetadataProvider, transactionMetadataChangeCacheDao, transactionMetadataDocumentDao
+        ).restore { since ->
+            val identity = checkNotNull(identityRepository.blockchainIdentity)
+            sdkTxMetadataQueries.fetch(identity.uniqueIdentifier, identity.index, since)
         }
-
-        log.info("fetching TxMetadataDocuments from {}", lastTxMetadataRequestTime)
-
-        val identity = checkNotNull(identityRepository.blockchainIdentity)
-        val items = sdkTxMetadataQueries.fetch(identity.uniqueIdentifier, identity.index, lastTxMetadataRequestTime)
-
-        if (items.isEmpty()) {
-            log.info(
-                "TxMetadata fetch: 0 decryptable documents at or after {} " +
-                    "(stored locally: {} documents)",
-                lastTxMetadataRequestTime,
-                transactionMetadataDocumentDao.countAllRequests()
-            )
-            return
-        }
-        log.info(
-            "TxMetadata fetch: {} document(s) returned for watermark {}",
-            items.size, lastTxMetadataRequestTime
-        )
-
-        var docsNew = 0
-        var docsAlreadyHeld = 0
-        // Every txid this fetch can import, so a transaction only the SDK store holds
-        // is resolved in one batch instead of one wallet-wide walker pass per txid.
-        val fetchedTxIds = importableTxIds(items) { doc -> transactionMetadataDocumentDao.count(doc.id) != 0 }
-        transactionMetadataProvider.withBatchedImport(fetchedTxIds) {
-            items.forEach { (doc, list) ->
-                if (transactionMetadataDocumentDao.count(doc.id) == 0) {
-                    docsNew++
-                    val timestamp = doc.updatedAt
-                    log.info("processing TxMetadata: ${doc.id} with ${list.size} items")
-                    list.forEach { metadata ->
-                        if (metadata.isNotEmpty()) {
-                            val txIdAsHash = Sha256Hash.wrapReversed(metadata.txId)
-                            val cachedItems = transactionMetadataChangeCacheDao.findAfter(
-                                txIdAsHash.toTxId(), // tx hash is stored in LE
-                                timestamp
-                            )
-                            log.info(
-                                "processing TxMetadata: found ${cachedItems.size} related items in this document"
-                            )
-
-                            // what if the updates from platform are older
-
-                            // if not change the main table
-
-                            // we need to find a new way -- how can we know that we should change something?
-                            // should we save to the DB table?
-                            val metadataDocumentRecord = TransactionMetadataDocument(
-                                doc.id,
-                                doc.updatedAt,
-                                txIdAsHash.toTxId()
-                            )
-                            val updatedMetadata = TransactionMetadata(txIdAsHash.toTxId(), 0, org.dash.wallet.common.money.Coin.ZERO, TransactionCategory.Invalid)
-                            var iconUrl: String? = null
-                            val giftCard = GiftCard(txIdAsHash.toTxId())
-
-                            metadata.timestamp?.let { timestamp ->
-                                metadataDocumentRecord.sentTimestamp = timestamp
-                                log.info("processing TxMetadata: sent time stamp")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.sentTimestamp != null && it.sentTimestamp != timestamp
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: service change: changing timestamp")
-                                    updatedMetadata.timestamp = timestamp
-                                }
-                            }
-                            metadata.service?.let { service ->
-                                metadataDocumentRecord.service = service
-                                log.info("processing TxMetadata: service change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.service != null && it.service != service
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: service change: changing service")
-                                    updatedMetadata.service = service
-                                }
-                            }
-                            metadata.memo?.let { memo ->
-                                metadataDocumentRecord.memo = memo
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.memo != null && it.memo != memo
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: memo change: changing memo")
-                                    updatedMetadata.memo = memo
-                                }
-                            }
-                            metadata.taxCategory?.let { taxCategoryAsString ->
-                                TaxCategory.fromValue(taxCategoryAsString)?.let { taxCategory ->
-                                    metadataDocumentRecord.taxCategory = taxCategory
-                                    log.info("processing TxMetadata: tax category change")
-                                    if (cachedItems.find {
-                                            it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                                it.taxCategory != null && it.taxCategory?.name != taxCategoryAsString
-                                        } == null
-                                    ) {
-                                        log.info("processing TxMetadata: tax category change: changing category")
-                                        updatedMetadata.taxCategory = taxCategory
-                                    }
-                                }
-                            }
-                            if (metadata.exchangeRate != null && metadata.currencyCode != null) {
-                                metadataDocumentRecord.rate = metadata.exchangeRate
-                                metadataDocumentRecord.currencyCode = metadata.currencyCode
-
-                                val prevItem = cachedItems.find {
-                                    it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                        it.currencyCode != null && it.rate != null &&
-                                        (
-                                            it.currencyCode != metadata.currencyCode ||
-                                                it.rate != metadata.exchangeRate.toString()
-                                            )
-                                }
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.currencyCode != null && it.rate != null &&
-                                            (
-                                                it.currencyCode != metadata.currencyCode ||
-                                                    it.rate != metadata.exchangeRate.toString()
-                                                )
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: exchange rate change change: setting rate")
-                                    updatedMetadata.currencyCode = metadata.currencyCode
-                                    updatedMetadata.rate = metadata.exchangeRate.toString()
-                                }
-                            }
-                            metadata.customIconUrl?.let { url ->
-                                metadataDocumentRecord.customIconUrl = url
-                                log.info("processing TxMetadata: custom icon url change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.customIconUrl != null && it.customIconUrl != url
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: custom icon url change: changing icon")
-                                    iconUrl = url
-                                }
-                            }
-                            metadata.giftCardNumber?.let { number ->
-                                metadataDocumentRecord.giftCardNumber = number
-                                log.info("processing TxMetadata: gift card number change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.giftCardNumber != null && it.giftCardNumber != number
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: gift card number change: changing number")
-                                    giftCard.number = number
-                                }
-                            }
-                            metadata.giftCardPin?.let { pin ->
-                                metadataDocumentRecord.giftCardPin = pin
-                                log.info("processing TxMetadata: gift card pin change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.giftCardPin != null && it.giftCardPin != pin
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: gift card pin change: changing pin")
-                                    giftCard.pin = pin
-                                }
-                            }
-                            metadata.merchantName?.let { name ->
-                                metadataDocumentRecord.merchantName = name
-                                log.info("processing TxMetadata: merchant name change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.merchantName != null && it.merchantName != name
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: merchant name change: changing name")
-                                    giftCard.merchantName = name
-                                }
-                            }
-                            metadata.originalPrice?.let { price ->
-                                metadataDocumentRecord.originalPrice = price
-                                log.info("processing TxMetadata: gift card price change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > (doc.createdAt ?: timestamp) &&
-                                            it.originalPrice != null && it.originalPrice != price
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: gift card price change: changing price")
-                                    giftCard.price = price
-                                }
-                            }
-                            metadata.barcodeValue?.let { barcodeValue ->
-                                metadataDocumentRecord.barcodeValue = barcodeValue
-                                log.info("processing TxMetadata: barcode value change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.barcodeValue != null && it.barcodeValue != barcodeValue
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: barcode value change: changing value")
-                                    giftCard.barcodeValue = barcodeValue
-                                }
-                            }
-                            metadata.barcodeFormat?.let { barcodeFormat ->
-                                metadataDocumentRecord.barcodeFormat = barcodeFormat
-                                log.info("processing TxMetadata: barcode format change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.barcodeFormat != null && it.barcodeFormat != barcodeFormat
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: barcode value change: changing value")
-                                    try {
-                                        giftCard.barcodeFormat = BarcodeFormat.valueOf(barcodeFormat)
-                                    } catch (_: IllegalArgumentException) {
-                                        log.warn("Invalid barcode format in txMetadata document {}", doc.id)
-                                    }
-                                }
-                            }
-                            metadata.merchantUrl?.let { url ->
-                                metadataDocumentRecord.merchantUrl = url
-                                log.info("processing TxMetadata: merchant url change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.merchantUrl != null && it.merchantUrl != url
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: merchant url change: changing url")
-                                    giftCard.merchantUrl = url
-                                }
-                            }
-                            metadata.order?.let { order ->
-                                metadataDocumentRecord.order = order
-                                log.info("processing TxMetadata: order change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.order != null && it.order != order
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: order change: changing order")
-                                    giftCard.note = order
-                                }
-                            }
-                            metadata.giftCardChallenge?.let { challenge ->
-                                metadataDocumentRecord.giftCardChallenge = challenge
-                                log.info("processing TxMetadata: gift card challenge change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.giftCardChallenge != null && it.giftCardChallenge != challenge
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: gift card challenge change: changing challenge")
-                                    giftCard.redeemUrlChallenge = challenge
-                                }
-                            }
-                            metadata.index?.let { index ->
-                                metadataDocumentRecord.index = index
-                                log.info("processing TxMetadata: gift card index change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt &&
-                                            it.index != null && it.index != index
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: gift card index change: changing index")
-                                    giftCard.index = index
-                                }
-                            }
-
-                            transactionMetadataProvider.syncPlatformMetadata(txIdAsHash.toTxId(), updatedMetadata, giftCard, iconUrl)
-                            transactionMetadataDocumentDao.insert(metadataDocumentRecord)
-                        } else {
-                            log.info("Skipping empty item in txMetadata document {}", doc.id)
-                        }
-                    }
-
-                    // configuration.txMetadataUpdateTime = doc.createdAt!!
-                } else {
-                    docsAlreadyHeld++
-                    log.info("TxMetadataDocument:  this item already exists ${doc.id}")
-                }
-            }
-        }
-
-        // One line that answers "did anything actually arrive and land?" — the
-        // question a support log could not previously answer, because a fetch
-        // that returned only already-held documents looked the same as one that
-        // returned nothing at all.
-        log.info(
-            "TxMetadata fetch summary: {} document(s) returned, {} new (applied), {} already held; " +
-                "{} document(s) now stored locally; took {}",
-            items.size, docsNew, docsAlreadyHeld,
-            transactionMetadataDocumentDao.countAllRequests(), watch
-        )
     }
 
     private fun toPlatformMetadata(item: TransactionMetadataCacheItem): TxMetadataItem =
@@ -2372,7 +2039,7 @@ class PlatformSynchronizationService @Inject constructor(
                             item.memo ?: "",
                             service = item.service
                         )
-                        transactionMetadataProvider.syncPlatformMetadata(txId, metadata, null, null)
+                        transactionMetadataProvider.syncPlatformMetadata(txId, metadata, null)
                         merged++
                     } catch (e: CancellationException) {
                         throw e

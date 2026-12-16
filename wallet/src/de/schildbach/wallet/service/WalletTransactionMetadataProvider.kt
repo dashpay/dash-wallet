@@ -373,8 +373,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
     override suspend fun syncPlatformMetadata(
         txId: TxId,
         metadata: TransactionMetadata,
-        giftCard: GiftCard?,
-        iconUrl: String?
+        giftCard: GiftCard?
     ) {
         // Pass the platform row as the fallback. Without it, a transaction the
         // HELD dashj wallet does not hold — post-cutover that is essentially
@@ -420,13 +419,13 @@ class WalletTransactionMetadataProvider @Inject constructor(
         if (giftCard != null) {
             insertOrUpdateGiftCard(giftCard)
         }
+    }
 
-        if (!iconUrl.isNullOrEmpty()) {
-            try {
-                updateIcon(txId, iconUrl)
-            } catch (ex: Exception) {
-                log.error("Failed to make an http call for icon: $iconUrl")
-            }
+    override fun fetchPlatformIcon(txId: TxId, iconUrl: String) {
+        try {
+            updateIcon(txId, iconUrl)
+        } catch (ex: IllegalArgumentException) {
+            log.warn("Invalid platform icon URL for {}", txId)
         }
     }
 

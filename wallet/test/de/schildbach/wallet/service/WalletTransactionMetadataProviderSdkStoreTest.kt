@@ -237,8 +237,8 @@ class WalletTransactionMetadataProviderSdkStoreTest {
 
         // What PlatformSyncService does: one batch around the per-item imports.
         provider.withBatchedImport(listOf(sdkOnlyTxId, unknownTxId, existingTxId)) {
-            provider.syncPlatformMetadata(sdkOnlyTxId, platformRow, null, null)
-            provider.syncPlatformMetadata(unknownTxId, platformRow.copy(txId = unknownTxId), null, null)
+            provider.syncPlatformMetadata(sdkOnlyTxId, platformRow, null)
+            provider.syncPlatformMetadata(unknownTxId, platformRow.copy(txId = unknownTxId), null)
         }
 
         // Only the txids with no metadata row were looked up, in one batch.
