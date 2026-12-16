@@ -218,12 +218,12 @@ interface ShieldedAddressPublishSource {
     /** The identity's profile on Platform now; null only when it has none. */
     suspend fun readProfile(identityId: String): OwnProfileRead?
 
-    /** The one profile writer ([SdkDashPayWrites.publishShieldedAddress]). */
+    /**
+     * The one profile writer ([SdkDashPayWrites.publishShieldedAddress]): sets the shielded
+     * address and nothing else.
+     */
     suspend fun writeProfile(
         identityId: String,
-        displayName: String?,
-        publicMessage: String?,
-        avatarUrl: String?,
         doCreate: Boolean,
         address: ByteArray
     ): SdkWriteResult<String?>
@@ -271,16 +271,10 @@ internal class DashSdkShieldedAddressPublishSource(
 
     override suspend fun writeProfile(
         identityId: String,
-        displayName: String?,
-        publicMessage: String?,
-        avatarUrl: String?,
         doCreate: Boolean,
         address: ByteArray
     ): SdkWriteResult<String?> = sdkDashPayWrites.publishShieldedAddress(
         ownUserId = identityId,
-        displayName = displayName,
-        publicMessage = publicMessage,
-        avatarUrl = avatarUrl,
         doCreate = doCreate,
         shieldedAddress = address
     )
@@ -319,8 +313,9 @@ internal class DashSdkShieldedAddressPublishSource(
  *    flag is on and the wallet and identity are still the ones the pass is for (it may have
  *    waited for the lock), then read the profile from Platform; the same address already there
  *    is recorded without a write; otherwise one write sets it (creating the profile when there
- *    is none, replacing a different address) and passes the profile's current displayName /
- *    publicMessage / avatarUrl, so they stay;
+ *    is none, replacing a different address) and sends no other field, so the SDK keeps the
+ *    document's current displayName / publicMessage / avatar, even one another device wrote
+ *    after the read;
  * 5. read it back from Platform: only a profile that publishes this address is success. The
  *    local profile row is reconciled from that read (a created profile gets its createdAt, so
  *    a later Edit Profile updates instead of creating), then the success is recorded.
@@ -468,11 +463,10 @@ class ShieldedAddressPublisher internal constructor(
             log.info("the profile publishes a different shielded address; replacing it")
         }
         mark.submitting()
+        // Only the shielded address: the other fields are not sent, so a change another device
+        // made after the read above stays (the SDK overlays only the fields that are set).
         val written = source.writeProfile(
             identityId = identityId,
-            displayName = current?.displayName,
-            publicMessage = current?.publicMessage,
-            avatarUrl = current?.avatarUrl,
             doCreate = current == null,
             address = address
         )

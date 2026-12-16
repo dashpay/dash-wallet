@@ -1117,12 +1117,12 @@ class SdkDashPayWritesTest {
     }
 
     @Test
-    fun publishShieldedAddress_setsTheAddress_withTheGivenFields_noAvatarBytes_andIgnoresTheWritesFlag() = runBlocking {
+    fun publishShieldedAddress_setsOnlyTheAddress_noTextOrAvatarFields_andIgnoresTheWritesFlag() = runBlocking {
         val address = ByteArray(43) { 5 }
         val source = readySource().apply { profileJson = """{"shieldedAddress":"05"}""" }
 
         val result = writes(source, enabled = false).publishShieldedAddress(
-            ownUserId, "Alice", "hi", "https://a/b.png", doCreate = false, shieldedAddress = address
+            ownUserId, doCreate = false, shieldedAddress = address
         )
 
         assertEquals(SdkWriteResult.Broadcast<String?>("""{"shieldedAddress":"05"}"""), result)
@@ -1130,10 +1130,38 @@ class SdkDashPayWritesTest {
         assertNull(source.lastAvatarBytes)
         val (identityId, displayName, publicMessage, avatarUrl, doCreate) = source.lastProfileArgs!!
         assertArrayEquals(Identifier.from(ownUserId).toBuffer(), identityId as ByteArray)
-        assertEquals("Alice", displayName)
-        assertEquals("hi", publicMessage)
-        assertEquals("https://a/b.png", avatarUrl)
+        // Null text and avatar fields: the SDK overlay keeps what Platform holds.
+        assertNull(displayName)
+        assertNull(publicMessage)
+        assertNull(avatarUrl)
         assertEquals(false, doCreate)
+    }
+
+    @Test
+    fun publishShieldedAddress_create_sendsTheAddressAlone() = runBlocking {
+        val address = ByteArray(43) { 6 }
+        val source = readySource()
+
+        writes(source).publishShieldedAddress(ownUserId, doCreate = true, shieldedAddress = address)
+
+        assertEquals(DashPayPaymentAddressUpdate.Set(address), source.lastShieldedAddress)
+        assertNull(source.lastAvatarBytes)
+        val (_, displayName, publicMessage, avatarUrl, doCreate) = source.lastProfileArgs!!
+        assertNull(displayName)
+        assertNull(publicMessage)
+        assertNull(avatarUrl)
+        assertEquals(true, doCreate)
+    }
+
+    @Test
+    fun editProfile_returnsTheMergedProfileJsonTheSdkWrote() = runBlocking {
+        val source = readySource().apply { profileJson = """{"displayName":"Alice"}""" }
+
+        val result = writes(source).createOrUpdateProfile(
+            ownUserId, null, null, null, avatarBytes = null, doCreate = false
+        )
+
+        assertEquals(SdkWriteResult.Broadcast<String?>("""{"displayName":"Alice"}"""), result)
     }
 
     @Test
@@ -1143,7 +1171,7 @@ class SdkDashPayWritesTest {
         }
 
         val result = writes(source).publishShieldedAddress(
-            ownUserId, null, null, null, doCreate = true, shieldedAddress = ByteArray(43)
+            ownUserId, doCreate = true, shieldedAddress = ByteArray(43)
         )
 
         assertTrue(result is SdkWriteResult.Ambiguous)

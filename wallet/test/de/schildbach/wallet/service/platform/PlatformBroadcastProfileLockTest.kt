@@ -22,7 +22,9 @@ import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.SdkDashPayWrites
 import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
+import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
+import de.schildbach.wallet.service.platform.sdk.WalletUnlock
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -30,6 +32,7 @@ import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -39,6 +42,7 @@ import org.bitcoinj.core.Base58
 import org.bouncycastle.crypto.params.KeyParameter
 import org.dashj.platform.dashpay.BlockchainIdentity
 import org.dashj.platform.dpp.identifier.Identifier
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -75,6 +79,16 @@ class PlatformBroadcastProfileLockTest {
 
     private val platform = mockk<PlatformService>(relaxed = true)
 
+    /** The bind the save joins before its write; already done unless a test gates it. */
+    private var bindJob: Job = Job().apply { complete() }
+    private val bindAsked = CompletableDeferred<Unit>()
+    private val sdkWalletBinder = mockk<SdkWalletBinder> {
+        every { bindInBackground(any<WalletUnlock>()) } answers {
+            bindAsked.complete(Unit)
+            bindJob
+        }
+    }
+
     private val platformRepo = mockk<de.schildbach.wallet.ui.dashpay.PlatformRepo>(relaxed = true)
 
     /** Platform has no profile unless a test says otherwise. */
@@ -104,7 +118,7 @@ class PlatformBroadcastProfileLockTest {
         platformSyncService = mockk(relaxed = true),
         sdkDashPayWrites = sdkDashPayWrites,
         sdkIdentityVerifyWrites = mockk(relaxed = true),
-        sdkWalletBinder = mockk(relaxed = true),
+        sdkWalletBinder = sdkWalletBinder,
         sdkMasternodeQueries = mockk(relaxed = true),
         profileWriteLock = lock,
         sdkProfileQueries = sdkProfileQueries
@@ -214,10 +228,11 @@ class PlatformBroadcastProfileLockTest {
 
     // ── Kotlin SDK only: read-back, NotBroadcast, avatar ─────────────────
 
-    private fun broadcasts() {
+    /** The SDK confirms the write and returns [mergedJson], the merged profile it wrote. */
+    private fun broadcasts(mergedJson: String? = """{"displayName":"Alice"}""") {
         coEvery {
             sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any())
-        } returns SdkWriteResult.Broadcast(Unit)
+        } returns SdkWriteResult.Broadcast(mergedJson)
     }
 
     /** No dashj-platform call on the Edit Profile write path. */
@@ -241,22 +256,86 @@ class PlatformBroadcastProfileLockTest {
     }
 
     @Test
-    fun editProfile_aReadBackThatFailsAfterABroadcast_isStillSuccess_andUpdatesTheLocalRow() = runBlocking {
-        broadcasts()
-        val local = profile(createdAt = remoteCreatedAt)
-        coEvery { identityRepository.getLocalUserProfile() } returns local
-        coEvery { sdkProfileQueries.currentOwnProfile(ownId) } throws IllegalStateException("profile read timed out")
-        val edited = DashPayProfile(ownId, "alice", "Bob", "new message", createdAt = 0L)
+    fun editProfile_aReadBackThatFailsAfterABroadcast_isStillSuccess_andTakesTheMergedProfileTheSdkWrote() =
+        runBlocking {
+            // The user cleared the display name; the SDK keeps a field sent as null, so Platform
+            // still has "Alice", and the merged profile the write returned says so.
+            broadcasts(
+                """{"displayName":"Alice","publicMessage":"new message","avatarUrl":"https://x/a.png",""" +
+                    """"avatarHash":"${"07".repeat(32)}","avatarFingerprint":"${"08".repeat(8)}"}"""
+            )
+            val local = profile(createdAt = remoteCreatedAt)
+            coEvery { identityRepository.getLocalUserProfile() } returns local
+            coEvery { sdkProfileQueries.currentOwnProfile(ownId) } throws IllegalStateException("profile read timed out")
+            val edited = DashPayProfile(ownId, "alice", "", "new message", createdAt = 0L)
 
-        val saved = service().broadcastUpdatedProfile(edited, KeyParameter(ByteArray(32)))
+            val saved = service().broadcastUpdatedProfile(edited, KeyParameter(ByteArray(32)))
 
-        // The written values, with the local row's createdAt.
-        assertEquals("Bob", saved.displayName)
-        assertEquals("new message", saved.publicMessage)
-        assertEquals(remoteCreatedAt, saved.createdAt)
-        assertNotEquals(0L, saved.updatedAt)
-        coVerify(exactly = 1) { platformRepo.updateDashPayProfile(saved) }
-        verifyNoDashjProfileCalls()
+            assertEquals("Alice", saved.displayName)
+            assertEquals("new message", saved.publicMessage)
+            assertEquals("https://x/a.png", saved.avatarUrl)
+            assertArrayEquals(ByteArray(32) { 7 }, saved.avatarHash)
+            assertArrayEquals(ByteArray(8) { 8 }, saved.avatarFingerprint)
+            assertEquals(remoteCreatedAt, saved.createdAt)
+            assertNotEquals(0L, saved.updatedAt)
+            coVerify(exactly = 1) { platformRepo.updateDashPayProfile(saved) }
+            verifyNoDashjProfileCalls()
+        }
+
+    @Test
+    fun editProfile_aReadBackThatFails_withNoMergedProfileEither_leavesTheLocalRowUntouched() = runBlocking {
+        for (json in listOf(null, "not json", """{"avatarHash":"zz"}""")) {
+            broadcasts(json)
+            val local = profile(createdAt = remoteCreatedAt)
+            coEvery { identityRepository.getLocalUserProfile() } returns local
+            coEvery { sdkProfileQueries.currentOwnProfile(ownId) } throws IllegalStateException("profile read timed out")
+
+            val saved = service().broadcastUpdatedProfile(
+                DashPayProfile(ownId, "alice", "Bob", createdAt = 0L),
+                KeyParameter(ByteArray(32))
+            )
+
+            assertSame(local, saved)
+        }
+        coVerify(exactly = 0) { platformRepo.updateDashPayProfile(any<DashPayProfile>()) }
+    }
+
+    @Test
+    fun editProfile_writesOnlyAfterTheBindJobCompletes() = runBlocking {
+        val bind = Job()
+        bindJob = bind
+        var bindDoneAtWrite: Boolean? = null
+        coEvery {
+            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any())
+        } answers {
+            bindDoneAtWrite = bind.isCompleted
+            SdkWriteResult.Broadcast("""{"displayName":"Alice"}""")
+        }
+
+        val save = async(Dispatchers.Default) {
+            service().broadcastUpdatedProfile(profile(createdAt = 1L), KeyParameter(ByteArray(32)))
+        }
+        withTimeout(5_000) { bindAsked.await() }
+        bind.complete()
+        withTimeout(5_000) { save.await() }
+
+        assertEquals(true, bindDoneAtWrite)
+    }
+
+    @Test
+    fun editProfile_aBindThatFailed_stillRunsTheWrite_whichFailsWithItsReason() = runBlocking {
+        bindJob = Job().apply { completeExceptionally(IllegalStateException("bind failed")) }
+        coEvery {
+            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any())
+        } returns SdkWriteResult.NotBroadcast("app wallet not bound to the SDK")
+
+        val error = runCatching {
+            service().broadcastUpdatedProfile(profile(createdAt = 1L), KeyParameter(ByteArray(32)))
+        }.exceptionOrNull()
+
+        assertTrue(error is ProfileNotSubmittedException)
+        assertTrue(error?.message?.contains("app wallet not bound to the SDK") == true)
+        coVerify(exactly = 1) { sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test

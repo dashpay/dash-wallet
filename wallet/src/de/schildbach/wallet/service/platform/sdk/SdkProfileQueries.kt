@@ -260,6 +260,39 @@ object SdkProfileMapping {
         else -> null
     }
 
+    /**
+     * The merged profile a confirmed SDK profile write returns (the JNI `profile_to_json` of
+     * rs-platform-wallet `record_own_profile_write`): `displayName`, `publicMessage`,
+     * `avatarUrl` as strings, `avatarHash` (32 bytes) and `avatarFingerprint` (8 bytes) as lower
+     * hex, each present only when the profile has it. Null when [json] is not such an object or
+     * any of those fields is malformed: unknown is never "cleared". It carries no timestamps.
+     */
+    fun writtenProfileFromJson(json: String?): WrittenProfile? {
+        val obj = json?.let { parseOrNull(it) }?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        fun text(key: String): Result<String?> = when {
+            obj.get(key) == null || obj.get(key).isJsonNull -> Result.success(null)
+            else -> obj.stringOrNull(key)?.let { Result.success(it) }
+                ?: Result.failure(IllegalStateException(key))
+        }
+        fun hex(key: String, size: Int): Result<ByteArray?> = text(key).mapCatching { value ->
+            value?.let {
+                check(it.length == size * 2) { key }
+                ByteArray(size) { i -> it.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+            }
+        }
+        return try {
+            WrittenProfile(
+                displayName = text("displayName").getOrThrow(),
+                publicMessage = text("publicMessage").getOrThrow(),
+                avatarUrl = text("avatarUrl").getOrThrow(),
+                avatarHash = hex("avatarHash", 32).getOrThrow(),
+                avatarFingerprint = hex("avatarFingerprint", 8).getOrThrow()
+            )
+        } catch (e: RuntimeException) {
+            null
+        }
+    }
+
     /** Accept `[…]` or `{"documents":[…]}`; anything else is malformed. */
     private fun documentsArray(element: JsonElement?): JsonArray? = when {
         element == null -> null
@@ -295,6 +328,15 @@ object SdkProfileMapping {
      */
     private val SYNTHETIC_DOCUMENT_ID: ByteArray get() = ByteArray(32)
 }
+
+/** The text and avatar fields of a profile an SDK write returned ([SdkProfileMapping.writtenProfileFromJson]). */
+class WrittenProfile(
+    val displayName: String?,
+    val publicMessage: String?,
+    val avatarUrl: String?,
+    val avatarHash: ByteArray?,
+    val avatarFingerprint: ByteArray?
+)
 
 /**
  * The identity's own profile as read from Platform (MO-1243): [document] in the form

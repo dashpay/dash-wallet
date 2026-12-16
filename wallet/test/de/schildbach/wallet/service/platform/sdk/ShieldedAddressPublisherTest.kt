@@ -95,10 +95,8 @@ class ShieldedAddressPublisherTest {
         }
     }
 
+    /** A publish write: the shielded address and nothing else (no text or avatar field). */
     private data class Write(
-        val displayName: String?,
-        val publicMessage: String?,
-        val avatarUrl: String?,
         val doCreate: Boolean,
         val address: ByteArray
     )
@@ -120,6 +118,7 @@ class ShieldedAddressPublisherTest {
         var platform: OwnProfileRead? = null
         var readFailure: Throwable? = null
         var beforeRead: suspend () -> Unit = {}
+        var beforeWrite: suspend () -> Unit = {}
 
         /** The write's outcome; by default it lands on [platform] and is Broadcast. */
         var onWrite: suspend (Write) -> SdkWriteResult<String?> = { land(it) }
@@ -134,9 +133,10 @@ class ShieldedAddressPublisherTest {
             check(write.doCreate == (existing == null)) { "create of an existing profile / update of none" }
             platform = profile(
                 shielded = write.address,
-                displayName = write.displayName ?: existing?.displayName,
-                publicMessage = write.publicMessage ?: existing?.publicMessage,
-                avatarUrl = write.avatarUrl ?: existing?.avatarUrl,
+                // Unset fields stay as Platform has them NOW (the SDK overlay).
+                displayName = existing?.displayName,
+                publicMessage = existing?.publicMessage,
+                avatarUrl = existing?.avatarUrl,
                 // The SDK keeps the stored hashes with an unchanged avatarUrl and no bytes.
                 avatarHash = if (existing?.document?.data?.containsKey("avatarHash") == true) AVATAR_HASH else null,
                 createdAt = existing?.document?.createdAt ?: (CREATED_AT + 5)
@@ -168,14 +168,12 @@ class ShieldedAddressPublisherTest {
 
         override suspend fun writeProfile(
             identityId: String,
-            displayName: String?,
-            publicMessage: String?,
-            avatarUrl: String?,
             doCreate: Boolean,
             address: ByteArray
         ): SdkWriteResult<String?> {
             calls += "write"
-            val write = Write(displayName, publicMessage, avatarUrl, doCreate, address.copyOf())
+            beforeWrite()
+            val write = Write(doCreate, address.copyOf())
             writes += write
             return onWrite(write)
         }
@@ -253,9 +251,6 @@ class ShieldedAddressPublisherTest {
         assertEquals(ShieldedAddressPublishOutcome.Published, outcome)
         val write = source.writes.single()
         assertFalse(write.doCreate)
-        assertEquals("Alice", write.displayName)
-        assertEquals("hi", write.publicMessage)
-        assertEquals("https://x/y.png", write.avatarUrl)
         val after = checkNotNull(source.platform)
         assertArrayEquals(ADDRESS, after.shieldedAddress)
         assertEquals("Alice", after.displayName)
@@ -274,9 +269,7 @@ class ShieldedAddressPublisherTest {
         assertEquals(ShieldedAddressPublishOutcome.Published, outcome)
         val write = source.writes.single()
         assertTrue(write.doCreate)
-        assertNull(write.displayName)
-        assertNull(write.publicMessage)
-        assertNull(write.avatarUrl)
+        assertNull(source.platform?.displayName)
         val local = source.reconciled.single()
         assertEquals(IDENTITY, local.userId)
         // A later Edit Profile sees createdAt != 0 and updates instead of creating.
@@ -422,9 +415,24 @@ class ShieldedAddressPublisherTest {
         editMayFinish.complete(Unit)
         edit.join()
         assertEquals(ShieldedAddressPublishOutcome.Published, withTimeout(5_000) { publish.await() })
-        // It read after the edit, so it kept the edit's name.
-        assertEquals("Bob", source.writes.single().displayName)
+        // The edit's name stays.
         assertEquals("Bob", source.platform?.displayName)
+    }
+
+    @Test
+    fun anEditFromAnotherDeviceBetweenTheReadAndTheWrite_isKept() = runBlocking {
+        val source = FakeSource().apply {
+            platform = profile(shielded = null)
+            // Another device renames the profile after this pass read it.
+            beforeWrite = { platform = profile(shielded = null, displayName = "Carol", publicMessage = "new") }
+        }
+
+        assertEquals(ShieldedAddressPublishOutcome.Published, publisher(source).publish(target()))
+
+        val after = checkNotNull(source.platform)
+        assertEquals("Carol", after.displayName)
+        assertEquals("new", after.publicMessage)
+        assertArrayEquals(ADDRESS, after.shieldedAddress)
     }
 
     @Test
