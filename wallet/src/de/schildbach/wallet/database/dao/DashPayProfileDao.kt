@@ -21,6 +21,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import de.schildbach.wallet.database.entity.DashPayProfile
 import kotlinx.coroutines.flow.Flow
 
@@ -31,6 +32,20 @@ interface DashPayProfileDao {
 
     @Query("SELECT * FROM dashpay_profile WHERE userId = :userId")
     suspend fun loadByUserId(userId: String): DashPayProfile?
+
+    /**
+     * Store [dashPayProfile] when no profile of its user is held or the held one is older
+     * (`updatedAt`), in one transaction, so a newer profile written by another path (the contact
+     * sync, the pay choice) between the read and the write is never overwritten. Returns whether
+     * it was stored.
+     */
+    @Transaction
+    suspend fun insertIfNewer(dashPayProfile: DashPayProfile): Boolean {
+        val current = loadByUserId(dashPayProfile.userId)
+        if (current != null && current.updatedAt >= dashPayProfile.updatedAt) return false
+        insert(dashPayProfile)
+        return true
+    }
 
     @Query("SELECT * FROM dashpay_profile where userId = :userId")
     fun observeByUserId(userId: String): Flow<DashPayProfile?>

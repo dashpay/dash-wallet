@@ -80,7 +80,7 @@ class ContactPayChoiceViewModelTest {
     )
 
     private fun established() = mockk<UsernameSearchResult> {
-        every { type } returns UsernameSearchResult.Type.CONTACT_ESTABLISHED
+        every { requestReceived } returns true
     }
 
     private fun givenReads(
@@ -205,6 +205,23 @@ class ContactPayChoiceViewModelTest {
         advanceTimeBy(2)
         runCurrent()
         assertEquals(ShieldedAvailability.CouldNotCheck, vm.uiState.value.shielded)
+    }
+
+    @Test
+    fun aReviewThatNeverAnswers_endsInCouldNotCheck_atTheDeadline_andCanBeCheckedAgain() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        coEvery { repository.reviewShieldedTip("bob", contactId) } coAnswers { awaitCancellation() }
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceTimeBy(ContactPayChoiceViewModel.READ_DEADLINE_MS + 1)
+        runCurrent()
+
+        assertEquals(ShieldedAvailability.CouldNotCheck, vm.uiState.value.shielded)
+        coEvery { repository.reviewShieldedTip("bob", contactId) } returns review()
+        vm.recheck()
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
     }
 
     @Test

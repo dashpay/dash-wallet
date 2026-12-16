@@ -18,10 +18,11 @@
 package de.schildbach.wallet.ui.payments.contact
 
 import de.schildbach.wallet.data.UsernameSearchResult
+import de.schildbach.wallet.database.entity.DashPayContactRequest
+import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.sdk.ContactTipReview
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
-import io.mockk.every
 import io.mockk.mockk
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
@@ -103,11 +104,34 @@ class ContactPayChoiceTest {
     }
 
     @Test
-    fun core_onlyForAnEstablishedContact() {
-        fun contact(type: UsernameSearchResult.Type) = mockk<UsernameSearchResult> { every { this@mockk.type } returns type }
-        assertEquals(CoreAvailability.Available, coreAvailabilityOf(contact(UsernameSearchResult.Type.CONTACT_ESTABLISHED)))
-        assertEquals(CoreAvailability.NotEstablished, coreAvailabilityOf(contact(UsernameSearchResult.Type.REQUEST_SENT)))
-        assertEquals(CoreAvailability.NotEstablished, coreAvailabilityOf(contact(UsernameSearchResult.Type.REQUEST_RECEIVED)))
+    fun core_whenTheWalletHoldsTheirRequest_asTheCorePaymentDecides() {
+        val profile = DashPayProfile(contactId, "bob")
+        val theirs = mockk<DashPayContactRequest>(relaxed = true)
+        val ours = mockk<DashPayContactRequest>(relaxed = true)
+        assertEquals(
+            CoreAvailability.Available,
+            coreAvailabilityOf(UsernameSearchResult("bob", profile, ours, theirs))
+        )
+        assertEquals(
+            "an incoming request alone carries their payment keys: Core can pay them",
+            CoreAvailability.Available,
+            coreAvailabilityOf(UsernameSearchResult("bob", profile, null, theirs))
+        )
+        assertEquals(
+            "only our request to them: nothing to pay them at",
+            CoreAvailability.NotEstablished,
+            coreAvailabilityOf(UsernameSearchResult("bob", profile, ours, null))
+        )
+        assertEquals(CoreAvailability.NotEstablished, coreAvailabilityOf(UsernameSearchResult("bob", profile, null, null)))
         assertEquals(CoreAvailability.NotEstablished, coreAvailabilityOf(null))
+    }
+
+    @Test
+    fun opening_aSecondTapWhileTheFirstIsDeciding_isRefused_untilReleased() {
+        val opening = ContactPayChoiceOpening()
+        assertTrue(opening.tryClaim())
+        assertFalse("the second tap queues no second sheet", opening.tryClaim())
+        opening.release()
+        assertTrue(opening.tryClaim())
     }
 }

@@ -20,6 +20,7 @@ package de.schildbach.wallet.ui.dashpay.user
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.entity.DashPayProfile
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /** MO-1244 AC3: the profile sheet's header after its fresh Platform read ([mergeProfileForHeader]). */
@@ -61,5 +62,28 @@ class DashPayUserHeaderMergeTest {
 
         assertEquals("Old Bob", merged.dashPayProfile.displayName)
         assertEquals("https://old/avatar.png", merged.dashPayProfile.avatarUrl)
+    }
+
+    @Test
+    fun aPlatformReadOlderThanTheShownProfile_doesNotReplaceIt() {
+        val shownNewer = result(DashPayProfile(userId, "bob", "Robert", "", "https://new/avatar.png", updatedAt = 300))
+        val staleRead = DashPayProfile(userId, "bob", "Old Bob", "", "", updatedAt = 200)
+
+        assertNull(headerWithPlatformProfile(shownNewer, staleRead))
+        val replaced = headerWithPlatformProfile(result(stale), staleRead)
+        assertEquals("a read not older than the shown profile replaces it", "Old Bob", replaced?.dashPayProfile?.displayName)
+        assertEquals("", replaced?.dashPayProfile?.avatarUrl)
+    }
+
+    @Test
+    fun merge_aPlatformReadOlderThanTheShownProfile_doesNotWin() {
+        val shownNewer = result(DashPayProfile(userId, "bob", "Robert", "", "https://new/avatar.png", updatedAt = 300))
+        val staleRead = DashPayProfile(userId, "bob", "", "", "", updatedAt = 200)
+        val incoming = result(DashPayProfile(userId, "bob", "", "", "", updatedAt = 100))
+
+        val merged = mergeProfileForHeader(shownNewer, incoming, staleRead)
+
+        assertEquals("Robert", merged.dashPayProfile.displayName)
+        assertEquals("https://new/avatar.png", merged.dashPayProfile.avatarUrl)
     }
 }

@@ -365,9 +365,18 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
             return
         } ?: return
         val fresh = DashPayProfile.fromDocument(read.document, profile.username)
-        platformProfile = fresh
+        // The identity lookup and the Room observation run alongside this read and may already
+        // show a newer profile: replace the header only when this read is not older.
+        var installed = false
         _uiState.update { state ->
-            state.userData?.let { state.copy(userData = it.copy(dashPayProfile = fresh)) } ?: state
+            installed = false
+            val shown = state.userData ?: return@update state
+            val replaced = headerWithPlatformProfile(shown, fresh) ?: return@update state
+            installed = true
+            state.copy(userData = replaced)
+        }
+        if (installed) {
+            platformProfile = fresh
         }
         try {
             platformRepo.addOrUpdateDashPayProfile(fresh)
@@ -466,9 +475,18 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
 }
 
 /**
+ * The header with the profile [platform] read from Platform in place of [shown]'s, field for field
+ * (a field the contact cleared shows cleared); null when the read is older (`updatedAt`) than the
+ * profile already shown, which then stays.
+ */
+internal fun headerWithPlatformProfile(shown: UsernameSearchResult, platform: DashPayProfile): UsernameSearchResult? =
+    if (platform.updatedAt >= shown.dashPayProfile.updatedAt) shown.copy(dashPayProfile = platform) else null
+
+/**
  * The header's profile when [fresh] contact data arrives (Room, the identity repository):
- * - the Platform read of this opening ([platformProfile]) wins over anything not newer than it,
- *   field for field, so a field the contact cleared stays cleared;
+ * - the Platform read of this opening ([platformProfile]) wins, field for field, when it is not
+ *   older than either [fresh] or the profile shown ([current]), so a field the contact cleared
+ *   stays cleared;
  * - otherwise, Platform sometimes returns a partial DashPayProfile (e.g. with an empty
  *   avatarUrl) even though the local DB and contact-request flow have richer data, and wholesale
  *   replacing the header with it makes the avatar revert to the placeholder mid-session: keep
@@ -479,7 +497,10 @@ internal fun mergeProfileForHeader(
     fresh: UsernameSearchResult,
     platformProfile: DashPayProfile?
 ): UsernameSearchResult {
-    if (platformProfile != null && platformProfile.updatedAt >= fresh.dashPayProfile.updatedAt) {
+    if (platformProfile != null &&
+        platformProfile.updatedAt >= fresh.dashPayProfile.updatedAt &&
+        platformProfile.updatedAt >= (current?.dashPayProfile?.updatedAt ?: 0L)
+    ) {
         return fresh.copy(dashPayProfile = platformProfile)
     }
     if (current == null) return fresh

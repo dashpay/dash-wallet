@@ -24,6 +24,7 @@ import de.schildbach.wallet.service.platform.sdk.ContactTipReview
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
+import de.schildbach.wallet.service.platform.sdk.boundedSdkPlatformQuery
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
@@ -37,15 +38,17 @@ import javax.inject.Inject
 private const val SHIELDED_ADDRESS_BYTES = 43
 
 /**
- * Whether a contact can be paid on Core from the pay choice (MO-1244): only an established
- * contact, as before. Decided from the contacts the wallet holds, read when the choice opens.
+ * Whether a contact can be paid on Core from the pay choice (MO-1244): whenever the wallet holds
+ * the contact's request to us, which carries the key material Core pays them with — an
+ * established contact or an incoming request, as the Core payment itself decides. Read from the
+ * contacts the wallet holds when the choice opens.
  */
 sealed interface CoreAvailability {
     data object Checking : CoreAvailability
 
     data object Available : CoreAvailability
 
-    /** The relationship is no longer established (both contact requests are not held). */
+    /** The wallet holds no contact request from them, so Core has nothing to pay them at. */
     data object NotEstablished : CoreAvailability
 
     /** The local read failed: unknown, so Core is not offered. */
@@ -124,9 +127,14 @@ internal fun shieldedAvailabilityOf(error: Throwable): ShieldedAvailability = wh
     else -> ShieldedAvailability.CouldNotCheck
 }
 
-/** Core is offered only for an established contact; a missing local contact is not one. */
+/**
+ * Core is offered exactly when the Core payment can pay the contact: when we hold their contact
+ * request ([UsernameSearchResult.requestReceived]), the rule of
+ * [de.schildbach.wallet.ui.payments.send.ContactPayeeLookup.lookupUserId] and
+ * `SendCoinsViewModel.handleDashIdentity`. A missing local contact is not one.
+ */
 internal fun coreAvailabilityOf(contact: UsernameSearchResult?): CoreAvailability =
-    if (contact?.type == UsernameSearchResult.Type.CONTACT_ESTABLISHED) {
+    if (contact?.requestReceived == true) {
         CoreAvailability.Available
     } else {
         CoreAvailability.NotEstablished
@@ -139,6 +147,28 @@ internal fun coreAvailabilityOf(contact: UsernameSearchResult?): CoreAvailabilit
  */
 internal fun contactPayChoiceEnabled(supportsPlatform: Boolean, shieldedFlag: Boolean?): Boolean =
     supportsPlatform && shieldedFlag == true
+
+/**
+ * One opening of the pay choice at a time, per host (Send to username, a profile's Pay). A tap
+ * claims the opening synchronously ([tryClaim]) before the host suspends to read the gate, so a
+ * second tap while the first is still deciding does nothing, instead of both queueing a sheet.
+ * The host releases it ([release]) once the sheet is shown or the contact was paid on Core. Main
+ * thread only, like the taps it guards.
+ */
+class ContactPayChoiceOpening {
+    private var claimed = false
+
+    /** True when this tap may open the choice; false while another opening is in progress. */
+    fun tryClaim(): Boolean {
+        if (claimed) return false
+        claimed = true
+        return true
+    }
+
+    fun release() {
+        claimed = false
+    }
+}
 
 /** Reads [contactPayChoiceEnabled]'s inputs for the entry points (Send to username, a profile's Pay). */
 class ContactPayChoiceGate @Inject constructor(private val dashPayConfig: DashPayConfig) {
@@ -161,11 +191,19 @@ class ContactPayChoiceGate @Inject constructor(private val dashPayConfig: DashPa
 }
 
 /** What the pay choice reads: the held contact, the contact's profile on Platform, the tip review. */
-class ContactPayChoiceRepository @Inject constructor(
+class ContactPayChoiceRepository internal constructor(
     private val platformRepo: PlatformRepo,
     private val sdkProfileQueries: SdkProfileQueries,
-    private val shieldedBalanceService: ShieldedBalanceService
+    private val shieldedBalanceService: ShieldedBalanceService,
+    private val reviewTimeoutMs: Long
 ) {
+    @Inject
+    constructor(
+        platformRepo: PlatformRepo,
+        sdkProfileQueries: SdkProfileQueries,
+        shieldedBalanceService: ShieldedBalanceService
+    ) : this(platformRepo, sdkProfileQueries, shieldedBalanceService, ContactPayChoiceViewModel.READ_DEADLINE_MS)
+
     /** The contact as the wallet holds it (profile and contact requests); throws when the read fails. */
     suspend fun localContact(userId: String): UsernameSearchResult? =
         withContext(Dispatchers.IO) { platformRepo.getLocalUserDataByUserId(userId) }
@@ -178,7 +216,15 @@ class ContactPayChoiceRepository @Inject constructor(
     suspend fun saveProfileIfNewer(profile: DashPayProfile) =
         withContext(Dispatchers.IO) { platformRepo.addOrUpdateDashPayProfile(profile) }
 
-    /** [ShieldedBalanceService.reviewShieldedTip]; null when the shielded runtime is not ready. */
+    /**
+     * [ShieldedBalanceService.reviewShieldedTip]; null when the shielded runtime is not ready, or
+     * when no answer came within [reviewTimeoutMs]. The bring-up (`bindShielded`) and the review
+     * end in blocking native calls that cancellation cannot interrupt, so the call runs outside
+     * the caller's job ([boundedSdkPlatformQuery]): the caller stops waiting at the deadline, or
+     * when it is cancelled, and a late answer is dropped.
+     */
     suspend fun reviewShieldedTip(username: String, contactUserId: String): ContactTipReview? =
-        shieldedBalanceService.reviewShieldedTip(username, contactUserId)
+        boundedSdkPlatformQuery("payChoice.reviewShieldedTip", reviewTimeoutMs) {
+            shieldedBalanceService.reviewShieldedTip(username, contactUserId)
+        }?.orElse(null)
 }
