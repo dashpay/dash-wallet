@@ -23,31 +23,24 @@ package org.dash.wallet.features.exploredash.repository
  */
 enum class CardsRelayOrderLookupError {
     /**
-     * 503, or a 401 whose refresh could not reach a verdict (tokens still stored): CardsRelay's side or the
-     * connection. Keep polling and keep the user signed in.
+     * 503, or a 401 that the token refresh did not cure: keep polling. A 503 is CardsRelay's side. After a
+     * 401 the refresh has either kept the session (it failed for a reason that passes) or cleared the tokens,
+     * and the next poll's sign-in check stops polling and asks the user to sign in in that case.
      */
     TEMPORARY,
 
-    /** 401 and the refresh dropped the session: the user has to sign in again to see the order. */
-    SIGN_IN_AGAIN,
-
     /**
-     * NOT_FOUND while signed in: CardsRelay shows an order only to the email that placed it, so the user is
-     * most likely signed in with another email.
+     * NOT_FOUND: CardsRelay accepted the access token (a refused one is a 401) but shows an order only to
+     * the email that placed it, so the user is most likely signed in with another email.
      */
     OTHER_ACCOUNT;
 
     companion object {
-        /**
-         * @param isSignedIn whether CardsRelay tokens are still stored, read after the lookup failed (see
-         *   [CardsRelayOrderError.of]).
-         */
-        fun of(ex: Throwable, isSignedIn: Boolean): CardsRelayOrderLookupError? {
+        fun of(ex: Throwable): CardsRelayOrderLookupError? {
             val error = (ex as? CTXSpendException)?.let { CardsRelayApiError.of(it) } ?: return null
             return when {
-                error.isAuthInvalid -> if (isSignedIn) TEMPORARY else SIGN_IN_AGAIN
-                error.isTemporary -> TEMPORARY
-                error.code == CardsRelayApiError.NOT_FOUND -> if (isSignedIn) OTHER_ACCOUNT else SIGN_IN_AGAIN
+                error.isAuthInvalid || error.isTemporary -> TEMPORARY
+                error.code == CardsRelayApiError.NOT_FOUND -> OTHER_ACCOUNT
                 else -> null
             }
         }

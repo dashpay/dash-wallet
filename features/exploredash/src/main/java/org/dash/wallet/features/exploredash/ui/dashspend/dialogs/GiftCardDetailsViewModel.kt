@@ -57,8 +57,8 @@ import org.dash.wallet.features.exploredash.repository.CardsRelayOrderLookupErro
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
-import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
+import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.slf4j.LoggerFactory
 import java.time.Instant
 import java.time.LocalDateTime
@@ -637,23 +637,23 @@ class GiftCardDetailsViewModel @Inject constructor(
                 } catch (ex: CancellationException) {
                     throw ex
                 } catch (ex: Exception) {
-                    val lookupError = if (isCardsRelay) cardsRelayLookupError(ex) else null
-                    when (lookupError) {
-                        // CardsRelay's side or the connection: keep polling, and keep the user signed in
+                    when (if (isCardsRelay) CardsRelayOrderLookupError.of(ex) else null) {
+                        // keep polling; a session the refresh dropped is caught by the next poll's sign-in check
                         CardsRelayOrderLookupError.TEMPORARY -> {
                             log.warn("CardsRelay order lookup failed for now: {}", ex.message)
                             return@withContext
                         }
-                        CardsRelayOrderLookupError.SIGN_IN_AGAIN, CardsRelayOrderLookupError.OTHER_ACCOUNT -> {
+                        CardsRelayOrderLookupError.OTHER_ACCOUNT -> {
                             cancelTicker()
-                            log.error("CardsRelay order lookup refused: {}", lookupError)
-                            val notice = if (lookupError == CardsRelayOrderLookupError.SIGN_IN_AGAIN) {
-                                R.string.gift_card_sign_in_to_see_order
-                            } else {
-                                R.string.gift_card_order_other_account
-                            }
+                            log.error("CardsRelay did not find the order for the signed-in email")
                             _uiState.update {
-                                it.copy(error = ex, notice = ResourceString(notice, listOf(providerName)))
+                                it.copy(
+                                    error = ex,
+                                    notice = ResourceString(
+                                        R.string.gift_card_order_other_account,
+                                        listOf(providerName)
+                                    )
+                                )
                             }
                             return@withContext
                         }
@@ -863,22 +863,6 @@ class GiftCardDetailsViewModel @Inject constructor(
             AnalyticsConstants.DashSpend.MERCHANT_NAME,
             mapOf(AnalyticsConstants.Parameter.VALUE to giftCard.merchantName)
         )
-    }
-
-    /**
-     * What a failed CardsRelay lookup means, or null to handle it like any other failure (also when
-     * whether the user is still signed in cannot be read).
-     */
-    private suspend fun cardsRelayLookupError(ex: Exception): CardsRelayOrderLookupError? {
-        val isSignedIn = try {
-            cardsRelayRepository.isUserSignedIn()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            log.warn("could not read the CardsRelay sign-in state: {}", e::class.java.simpleName)
-            return null
-        }
-        return CardsRelayOrderLookupError.of(ex, isSignedIn)
     }
 
     private fun cancelTicker() {

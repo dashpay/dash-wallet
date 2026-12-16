@@ -32,34 +32,29 @@ class CardsRelayOrderLookupErrorTest {
     @Test
     fun a503_keepsPolling() {
         val ex = cardsRelay(503, """{"code":"SERVICE_UNAVAILABLE"}""")
-        assertEquals(CardsRelayOrderLookupError.TEMPORARY, CardsRelayOrderLookupError.of(ex, isSignedIn = true))
+        assertEquals(CardsRelayOrderLookupError.TEMPORARY, CardsRelayOrderLookupError.of(ex))
     }
 
     @Test
-    fun a401_signsInAgainOnlyWhenTheRefreshDroppedTheSession() {
+    fun a401_keepsPolling_theNextPollsSignInCheckDecides() {
+        // the lookup itself never reads the sign-in state: an unreadable store must not pass for signed out
         val ex = cardsRelay(401, """{"code":"AUTH_INVALID"}""")
-        assertEquals(CardsRelayOrderLookupError.SIGN_IN_AGAIN, CardsRelayOrderLookupError.of(ex, isSignedIn = false))
-        // tokens still stored: the refresh failed for a reason that passes
-        assertEquals(CardsRelayOrderLookupError.TEMPORARY, CardsRelayOrderLookupError.of(ex, isSignedIn = true))
+        assertEquals(CardsRelayOrderLookupError.TEMPORARY, CardsRelayOrderLookupError.of(ex))
     }
 
     @Test
-    fun notFound_whileSignedIn_isAnotherAccount() {
+    fun notFound_isAnotherAccount() {
         val ex = cardsRelay(404, """{"code":"NOT_FOUND","message":"Order not found"}""")
-        assertEquals(CardsRelayOrderLookupError.OTHER_ACCOUNT, CardsRelayOrderLookupError.of(ex, isSignedIn = true))
-        assertEquals(CardsRelayOrderLookupError.SIGN_IN_AGAIN, CardsRelayOrderLookupError.of(ex, isSignedIn = false))
+        assertEquals(CardsRelayOrderLookupError.OTHER_ACCOUNT, CardsRelayOrderLookupError.of(ex))
         // a bare 404 is NOT_FOUND too
-        assertEquals(
-            CardsRelayOrderLookupError.OTHER_ACCOUNT,
-            CardsRelayOrderLookupError.of(cardsRelay(404, ""), isSignedIn = true)
-        )
+        assertEquals(CardsRelayOrderLookupError.OTHER_ACCOUNT, CardsRelayOrderLookupError.of(cardsRelay(404, "")))
     }
 
     @Test
     fun otherFailures_areNotMapped() {
-        assertNull(CardsRelayOrderLookupError.of(cardsRelay(400, """{"code":"VALIDATION_ERROR"}"""), true))
-        assertNull(CardsRelayOrderLookupError.of(IOException("timeout"), true))
+        assertNull(CardsRelayOrderLookupError.of(cardsRelay(400, """{"code":"VALIDATION_ERROR"}""")))
+        assertNull(CardsRelayOrderLookupError.of(IOException("timeout")))
         val ctx = CTXSpendException("CTX error", ServiceName.CTXSpend, 503, "")
-        assertNull(CardsRelayOrderLookupError.of(ctx, true))
+        assertNull(CardsRelayOrderLookupError.of(ctx))
     }
 }
