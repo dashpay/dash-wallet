@@ -19,6 +19,7 @@ package de.schildbach.wallet.service.platform.sdk
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
+import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.JsonPrimitive
@@ -211,6 +212,54 @@ object SdkProfileMapping {
         return Document(map, contract)
     }
 
+    /** The DashPay profile's `shieldedAddress` property (MO-1243). */
+    const val SHIELDED_ADDRESS = "shieldedAddress"
+
+    /**
+     * The profile of [ownerId] in a document-search payload, for the shielded address
+     * publish (MO-1243): null when the payload holds no document (Platform has no profile),
+     * the profile otherwise. Fails closed — throws — on a payload that is not a document
+     * array, on documents of another owner only, and on a `shieldedAddress` that does not
+     * decode: none of those says "no profile" or "no address".
+     *
+     * `shieldedAddress` is a byte array; the search JSON carries bytes as base64 strings
+     * (platform-value's human-readable form), and a JSON number array is accepted too.
+     */
+    fun ownProfileFromJson(json: String, ownerId: Identifier, contract: DataContract): OwnProfileRead? {
+        val array = documentsArray(parseOrNull(json))
+            ?: throw IllegalStateException("malformed profile payload")
+        if (array.size() == 0) return null
+        val obj = array.mapNotNull { it as? JsonObject }
+            .firstOrNull { it.stringOrNull("\$ownerId") == ownerId.toString() }
+            ?: throw IllegalStateException("profile payload holds no document of the owner")
+        val data = obj.get("data")?.takeIf { it.isJsonObject }?.asJsonObject
+        val shieldedAddress = when (val element = obj.get(SHIELDED_ADDRESS) ?: data?.get(SHIELDED_ADDRESS)) {
+            null, is JsonNull -> null
+            else -> bytesOf(element) ?: throw IllegalStateException("malformed shieldedAddress in the profile")
+        }
+        return OwnProfileRead(profileDocument(obj, ownerId.toString(), contract), shieldedAddress)
+    }
+
+    private fun bytesOf(element: JsonElement): ByteArray? = when {
+        element is JsonPrimitive && element.isString -> try {
+            java.util.Base64.getDecoder().decode(element.asString)
+        } catch (e: IllegalArgumentException) {
+            null
+        }
+        element is JsonArray -> try {
+            val bytes = ByteArray(element.size())
+            element.forEachIndexed { i, value ->
+                val n = value.asInt
+                if (n !in 0..255) return null
+                bytes[i] = n.toByte()
+            }
+            bytes
+        } catch (e: RuntimeException) {
+            null
+        }
+        else -> null
+    }
+
     /** Accept `[…]` or `{"documents":[…]}`; anything else is malformed. */
     private fun documentsArray(element: JsonElement?): JsonArray? = when {
         element == null -> null
@@ -245,6 +294,22 @@ object SdkProfileMapping {
      * without one share a fixed 32-byte placeholder id.
      */
     private val SYNTHETIC_DOCUMENT_ID: ByteArray get() = ByteArray(32)
+}
+
+/**
+ * The identity's own profile as read from Platform (MO-1243): [document] in the form
+ * `DashPayProfile.fromDocument` reads (displayName, publicMessage, avatarUrl, the avatar
+ * hashes, `$createdAt` / `$updatedAt`), and the published [shieldedAddress] (raw bytes, null
+ * when none is published). Address data: never log it.
+ */
+class OwnProfileRead(val document: Document, val shieldedAddress: ByteArray?) {
+    val displayName: String? get() = textField("displayName")
+    val publicMessage: String? get() = textField("publicMessage")
+    val avatarUrl: String? get() = textField("avatarUrl")
+
+    private fun textField(key: String): String? = (document.data[key] as? String)?.takeIf { it.isNotEmpty() }
+
+    override fun toString(): String = "OwnProfileRead(hasShieldedAddress=${shieldedAddress != null})"
 }
 
 /**
@@ -376,6 +441,27 @@ class SdkProfileQueries internal constructor(
             log.warn("SDK profile getList failed; falling back to dashj for profiles.getList", t)
             null
         }
+    }
+
+    /**
+     * The profile of [userId] as Platform has it now, read through the SDK alone, for the
+     * shielded address publish (MO-1243). Unlike the reads above it has no dashj fallback and
+     * no flag: it returns null only when Platform has no profile, and throws on every failure
+     * (SDK down, timeout, malformed payload) — unknown is never "no profile".
+     */
+    suspend fun currentOwnProfile(userId: String): OwnProfileRead? {
+        val id = checkNotNull(dashPayContractId()) { "DashPay contract id unavailable" }
+        val contract = SdkProfileMapping.minimalDashPayContract(id)
+        val ownerId = Identifier.from(userId)
+        val payload = boundedSdkPlatformQuery("profiles.currentOwn") {
+            source.searchProfiles(
+                whereJson = SdkProfileMapping.whereOwnerIdEquals(ownerId),
+                orderByJson = null,
+                limit = 1
+            )
+        } ?: throw IllegalStateException("profile read timed out")
+        val json = payload.orElse(null) ?: return null
+        return SdkProfileMapping.ownProfileFromJson(json, ownerId, contract)
     }
 
     private suspend fun isEnabled(): Boolean = try {

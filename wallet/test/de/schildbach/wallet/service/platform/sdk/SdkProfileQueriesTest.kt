@@ -362,4 +362,71 @@ class SdkProfileQueriesTest {
         // on: dashj's HashUtils/Converters decodes base64 strings.
         assertArrayEquals(ByteArray(32) { 7 }, Converters.fromBase64(avatarHashBase64))
     }
+
+    // ── Own profile read for the shielded address publish (MO-1243) ──────
+
+    private val shieldedBytes = ByteArray(43) { (it + 1).toByte() }
+    private val shieldedBase64 = java.util.Base64.getEncoder().encodeToString(shieldedBytes)
+
+    private fun ownProfileJson(shielded: String?): String {
+        val field = shielded?.let { ""","shieldedAddress":$it""" } ?: ""
+        return """[{"${'$'}id":"$otherIdentityId","${'$'}ownerId":"$identityId","${'$'}revision":3,
+            "${'$'}createdAt":1700000000000,"${'$'}updatedAt":1700000001000,
+            "displayName":"Alice","publicMessage":"hi","avatarUrl":"https://x/y.png"$field}]"""
+    }
+
+    @Test
+    fun ownProfile_decodesTheBase64ShieldedAddress_andKeepsTheOtherFields() {
+        val read = SdkProfileMapping.ownProfileFromJson(
+            ownProfileJson("\"$shieldedBase64\""), Identifier.from(identityId), contract
+        )
+        assertNotNull(read)
+        assertArrayEquals(shieldedBytes, read!!.shieldedAddress)
+        assertEquals("Alice", read.displayName)
+        assertEquals("hi", read.publicMessage)
+        assertEquals("https://x/y.png", read.avatarUrl)
+        assertEquals(1700000000000L, DashPayProfile.fromDocument(read.document, "alice").createdAt)
+    }
+
+    @Test
+    fun ownProfile_withoutAShieldedAddress_hasNone() {
+        val read = SdkProfileMapping.ownProfileFromJson(ownProfileJson(null), Identifier.from(identityId), contract)
+        assertNotNull(read)
+        assertNull(read!!.shieldedAddress)
+    }
+
+    @Test
+    fun ownProfile_anEmptyPayload_isNoProfile() {
+        assertNull(SdkProfileMapping.ownProfileFromJson("[]", Identifier.from(identityId), contract))
+        assertNull(
+            SdkProfileMapping.ownProfileFromJson("""{"documents":[]}""", Identifier.from(identityId), contract)
+        )
+    }
+
+    @Test
+    fun ownProfile_failsClosed_onAnUndecodableAddress_anotherOwner_orAMalformedPayload() {
+        val owner = Identifier.from(identityId)
+        listOf(
+            ownProfileJson("\"not base64 !!\""),
+            ownProfileJson("42"),
+            "[${profileJson(ownerId = otherIdentityId)}]",
+            "not json"
+        ).forEach { json ->
+            val thrown = runCatching { SdkProfileMapping.ownProfileFromJson(json, owner, contract) }.exceptionOrNull()
+            assertTrue("expected a failure for $json", thrown is IllegalStateException)
+        }
+    }
+
+    @Test
+    fun currentOwnProfile_ignoresTheReadFlag_andPropagatesFailures() = runBlocking {
+        val present = queries(FakeSource(result = { ownProfileJson("\"$shieldedBase64\"") }), enabled = false)
+        assertArrayEquals(shieldedBytes, present.currentOwnProfile(identityId)?.shieldedAddress)
+
+        val absent = queries(FakeSource(result = { null }), enabled = false)
+        assertNull(absent.currentOwnProfile(identityId))
+
+        val failing = queries(FakeSource(result = { throw DashSdkError.NetworkError("down") }))
+        val thrown = runCatching { failing.currentOwnProfile(identityId) }.exceptionOrNull()
+        assertTrue(generateSequence(thrown) { it.cause }.any { it is DashSdkError.NetworkError })
+    }
 }

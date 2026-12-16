@@ -20,6 +20,7 @@ package de.schildbach.wallet.service.platform.sdk
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
 import org.dashfoundation.dashsdk.errors.DashSdkError
+import org.dashfoundation.dashsdk.tokens.DashPayPaymentAddressUpdate
 import org.dashj.platform.dpp.identifier.Identifier
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -619,6 +620,15 @@ interface SdkDashPayWriteSource {
      * Rust-side — it does not accept the app's precomputed pair. Null when the
      * profile carries no avatar (or the bytes could not be fetched, in which
      * case the caller must not route an avatar-bearing profile here).
+     *
+     * [shieldedAddress] is what the write does with the profile's published
+     * `shieldedAddress`: Edit Profile passes [DashPayPaymentAddressUpdate.Keep]
+     * (the SDK merges onto the on-Platform document, so the published address
+     * stays); the automatic publish passes [DashPayPaymentAddressUpdate.Set].
+     * The core and platform payment addresses are always kept.
+     *
+     * Returns the SDK's profile JSON for the written document (same shape as
+     * `Dashpay.getProfile`), or null when the SDK returned none.
      */
     suspend fun createOrUpdateProfile(
         walletIdHex: String,
@@ -627,8 +637,9 @@ interface SdkDashPayWriteSource {
         publicMessage: String?,
         avatarUrl: String?,
         avatarBytes: ByteArray?,
-        doCreate: Boolean
-    )
+        doCreate: Boolean,
+        shieldedAddress: DashPayPaymentAddressUpdate
+    ): String?
 
     /**
      * FEE-LEDGER read: [identityIdBase58]'s current Platform credit balance
@@ -688,17 +699,21 @@ internal class DashSdkDashPayWriteSource(
         publicMessage: String?,
         avatarUrl: String?,
         avatarBytes: ByteArray?,
-        doCreate: Boolean
-    ) {
+        doCreate: Boolean,
+        shieldedAddress: DashPayPaymentAddressUpdate
+    ): String? {
         val manager = manager()
-        wallet(manager, walletIdHex).dashpay.createOrUpdateProfile(
+        return wallet(manager, walletIdHex).dashpay.createOrUpdateProfile(
             identityId = identityId,
             displayName = displayName,
             publicMessage = publicMessage,
             avatarUrl = avatarUrl,
             avatarBytes = avatarBytes,
             doCreate = doCreate,
-            signerHandle = manager.signerHandle
+            signerHandle = manager.signerHandle,
+            corePaymentAddress = DashPayPaymentAddressUpdate.Keep,
+            platformPaymentAddress = DashPayPaymentAddressUpdate.Keep,
+            shieldedAddress = shieldedAddress
         )
     }
 
@@ -927,9 +942,49 @@ class SdkDashPayWrites internal constructor(
         }
         return runWrite(ownUserId, "createOrUpdateProfile", feeStep = IdentityFeeStep.PROFILE) { walletId, ownId ->
             source.createOrUpdateProfile(
-                walletId, ownId, displayName, publicMessage, avatarUrl, avatarBytes, doCreate
+                walletId, ownId, displayName, publicMessage, avatarUrl, avatarBytes, doCreate,
+                DashPayPaymentAddressUpdate.Keep
             )
+            Unit
         }
+    }
+
+    /**
+     * The automatic publish of the identity's shielded address (MO-1243): one profile write
+     * that sets `shieldedAddress` to [shieldedAddress] and keeps the core and platform payment
+     * addresses. [displayName] / [publicMessage] / [avatarUrl] are the values the caller just
+     * read from Platform, so the other fields stay as they are; no avatar bytes are sent, and
+     * an unchanged `avatarUrl` keeps the stored avatar hashes. [doCreate] creates the profile
+     * document when the identity has none.
+     *
+     * Not gated on [DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES]: that flag chooses between
+     * the SDK and dashj for Edit Profile, and this write has no dashj path. Its caller gates
+     * it on the shielded flag. A [SdkWriteResult.NotBroadcast] here means nothing was
+     * submitted; there is no fallback.
+     *
+     * The caller must hold [de.schildbach.wallet.service.platform.DashPayProfileWriteLock]
+     * across its read, this write and its reconcile.
+     *
+     * @return [SdkWriteResult.Broadcast] carrying the SDK's profile JSON of the written
+     *   document (null when it returned none).
+     */
+    suspend fun publishShieldedAddress(
+        ownUserId: String,
+        displayName: String?,
+        publicMessage: String?,
+        avatarUrl: String?,
+        doCreate: Boolean,
+        shieldedAddress: ByteArray
+    ): SdkWriteResult<String?> = runWrite(
+        ownUserId,
+        "publishShieldedAddress",
+        feeStep = IdentityFeeStep.PROFILE,
+        gateOnWritesFlag = false
+    ) { walletId, ownId ->
+        source.createOrUpdateProfile(
+            walletId, ownId, displayName, publicMessage, avatarUrl, null, doCreate,
+            DashPayPaymentAddressUpdate.Set(shieldedAddress.copyOf())
+        )
     }
 
     /**
@@ -947,15 +1002,19 @@ class SdkDashPayWrites internal constructor(
      * bounded best-effort balance read right before the broadcast and one
      * after it (skipped when the attempt was provably pre-broadcast). The
      * reads never affect the returned result.
+     *
+     * [gateOnWritesFlag] false skips the [DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES] check,
+     * for a write that has no dashj path ([publishShieldedAddress]).
      */
-    private suspend fun runWrite(
+    private suspend fun <T> runWrite(
         ownUserId: String,
         operation: String,
         feeStep: IdentityFeeStep,
+        gateOnWritesFlag: Boolean = true,
         extraPreflight: suspend (walletIdHex: String, ownIdentityId: ByteArray) -> String? = { _, _ -> null },
-        block: suspend (walletIdHex: String, ownIdentityId: ByteArray) -> Unit
-    ): SdkWriteResult<Unit> {
-        if (!isEnabled()) return SdkWriteResult.NotBroadcast("flag off")
+        block: suspend (walletIdHex: String, ownIdentityId: ByteArray) -> T
+    ): SdkWriteResult<T> {
+        if (gateOnWritesFlag && !isEnabled()) return SdkWriteResult.NotBroadcast("flag off")
         val ownId = identityBytesOrNull(ownUserId)
             ?: return SdkWriteResult.NotBroadcast("malformed own identity id")
 
@@ -982,9 +1041,8 @@ class SdkDashPayWrites internal constructor(
         }
 
         // The single broadcast attempt.
-        val result = try {
-            block(walletId, ownId)
-            SdkWriteResult.Broadcast(Unit)
+        val result: SdkWriteResult<T> = try {
+            SdkWriteResult.Broadcast(block(walletId, ownId))
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             val classified = classifyBroadcastFailure(t)

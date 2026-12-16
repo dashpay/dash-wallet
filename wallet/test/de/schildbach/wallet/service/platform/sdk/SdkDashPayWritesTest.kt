@@ -22,6 +22,7 @@ import io.mockk.coEvery
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
+import org.dashfoundation.dashsdk.tokens.DashPayPaymentAddressUpdate
 import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -65,6 +66,8 @@ class SdkDashPayWritesTest {
         var lastRecipient: ByteArray? = null
         var lastWalletId: String? = null
         var lastProfileArgs: List<Any?>? = null
+        var lastShieldedAddress: DashPayPaymentAddressUpdate? = null
+        var profileJson: String? = null
 
         override suspend fun boundWalletIdOrNull(): String? {
             boundCalls++
@@ -95,15 +98,18 @@ class SdkDashPayWritesTest {
             publicMessage: String?,
             avatarUrl: String?,
             avatarBytes: ByteArray?,
-            doCreate: Boolean
-        ) {
+            doCreate: Boolean,
+            shieldedAddress: DashPayPaymentAddressUpdate
+        ): String? {
             broadcastCalls++
             lastWalletId = walletIdHex
             lastAvatarBytes = avatarBytes
+            lastShieldedAddress = shieldedAddress
             lastProfileArgs = listOf(identityId, displayName, publicMessage, avatarUrl, doCreate)
             onCreateOrUpdateProfile(
                 walletIdHex, identityId, displayName, publicMessage, avatarUrl, avatarBytes, doCreate
             )
+            return profileJson
         }
 
         override suspend fun identityCreditBalance(identityIdBase58: String): Long? {
@@ -1084,5 +1090,49 @@ class SdkDashPayWritesTest {
         assertTrue(broadcast is SdkWriteResult.Broadcast)
         assertFalse(notBroadcast is SdkWriteResult.Ambiguous)
         assertFalse(ambiguous is SdkWriteResult.NotBroadcast)
+    }
+
+    // ── Shielded address publish (MO-1243) ───────────────────────────────
+
+    @Test
+    fun editProfile_keepsThePublishedShieldedAddress() = runBlocking {
+        val source = readySource()
+        writes(source).createOrUpdateProfile(
+            ownUserId, "Alice", null, null, avatarBytes = null, hasAvatarDigest = false, doCreate = false
+        )
+        assertSame(DashPayPaymentAddressUpdate.Keep, source.lastShieldedAddress)
+    }
+
+    @Test
+    fun publishShieldedAddress_setsTheAddress_withTheGivenFields_noAvatarBytes_andIgnoresTheWritesFlag() = runBlocking {
+        val address = ByteArray(43) { 5 }
+        val source = readySource().apply { profileJson = """{"shieldedAddress":"05"}""" }
+
+        val result = writes(source, enabled = false).publishShieldedAddress(
+            ownUserId, "Alice", "hi", "https://a/b.png", doCreate = false, shieldedAddress = address
+        )
+
+        assertEquals(SdkWriteResult.Broadcast<String?>("""{"shieldedAddress":"05"}"""), result)
+        assertEquals(DashPayPaymentAddressUpdate.Set(address), source.lastShieldedAddress)
+        assertNull(source.lastAvatarBytes)
+        val (identityId, displayName, publicMessage, avatarUrl, doCreate) = source.lastProfileArgs!!
+        assertArrayEquals(Identifier.from(ownUserId).toBuffer(), identityId as ByteArray)
+        assertEquals("Alice", displayName)
+        assertEquals("hi", publicMessage)
+        assertEquals("https://a/b.png", avatarUrl)
+        assertEquals(false, doCreate)
+    }
+
+    @Test
+    fun publishShieldedAddress_aDroppedConnection_isAmbiguous() = runBlocking {
+        val source = readySource().apply {
+            onCreateOrUpdateProfile = { _, _, _, _, _, _, _ -> throw DashSdkError.NetworkError("dropped") }
+        }
+
+        val result = writes(source).publishShieldedAddress(
+            ownUserId, null, null, null, doCreate = true, shieldedAddress = ByteArray(43)
+        )
+
+        assertTrue(result is SdkWriteResult.Ambiguous)
     }
 }

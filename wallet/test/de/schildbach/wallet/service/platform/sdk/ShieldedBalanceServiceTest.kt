@@ -298,10 +298,11 @@ class ShieldedBalanceServiceTest {
         /** Every proof attempt, failed ones included. */
         val prepareAttempts = java.util.concurrent.atomic.AtomicInteger()
 
-        override suspend fun prepareIdentityAccount(walletId: ByteArray, identityId: ByteArray) {
+        override suspend fun prepareIdentityAccount(walletId: ByteArray, identityId: ByteArray): ByteArray {
             prepareAttempts.incrementAndGet()
             prepareFailure?.let { throw it }
             prepareCalls.incrementAndGet()
+            return ByteArray(ORCHARD_RAW_ADDRESS_SIZE) { 7 }
         }
 
         override suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
