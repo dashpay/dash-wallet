@@ -20,7 +20,6 @@ package org.dash.wallet.features.exploredash.repository
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
-import org.dash.wallet.common.data.ServiceName
 
 /**
  * A CardsRelay error response: HTTP [httpStatus] with the body `{code, message, fields}` and, for a few
@@ -59,12 +58,7 @@ data class CardsRelayApiError(
         const val VALIDATION_ERROR = "VALIDATION_ERROR"
 
         /** The CardsRelay error behind [ex], or null when [ex] is from another provider or has no HTTP status. */
-        fun of(ex: CTXSpendException): CardsRelayApiError? {
-            if (ex.serviceName != ServiceName.CardsRelay || ex.errorCode == null) {
-                return null
-            }
-            return parse(ex.errorCode, ex.errorBody)
-        }
+        fun of(ex: CTXSpendException): CardsRelayApiError? = ex.cardsRelayError
 
         /** Never throws: a body that is not a JSON object leaves every body field empty. */
         fun parse(httpStatus: Int?, body: String?): CardsRelayApiError {

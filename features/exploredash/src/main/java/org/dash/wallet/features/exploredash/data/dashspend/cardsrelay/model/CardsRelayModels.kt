@@ -119,7 +119,8 @@ data class CardsRelaySavingsBand(
 
 /**
  * GET /merchants/{id}: live detail for one catalogue entry ({productId}-fixed or -range). Nullable
- * throughout for the same reason as [CardsRelayOrderResponse]; a missing [enabled] reads as disabled.
+ * throughout for the same reason as [CardsRelayOrderResponse], list items and map values included (Gson
+ * fills a JSON null into them); a missing [enabled] reads as disabled.
  */
 data class CardsRelayMerchantResponse(
     @SerializedName("id") val id: String? = null,
@@ -129,9 +130,9 @@ data class CardsRelayMerchantResponse(
     @SerializedName("denominations") val denominations: List<String?>? = null,
     /** Lowest saving across the card, signed basis points net of fees. */
     @SerializedName("savingsPercentage") val savingsPercentage: Int? = null,
-    @SerializedName("savingsByDenomination") val savingsByDenomination: Map<String, Int>? = null,
-    @SerializedName("savingsByRange") val savingsByRange: List<CardsRelaySavingsBand>? = null,
+    @SerializedName("savingsByDenomination") val savingsByDenomination: Map<String, Int?>? = null,
+    @SerializedName("savingsByRange") val savingsByRange: List<CardsRelaySavingsBand?>? = null,
     @SerializedName("redeemType") val redeemType: String? = null,
     /** Fixed cards only: how many of each denomination one order may buy (0 = sold out). */
-    @SerializedName("stock") val stock: Map<String, Int>? = null
+    @SerializedName("stock") val stock: Map<String, Int?>? = null
 )

@@ -118,7 +118,8 @@ class CardsRelayRepository(
                 mapOf()
             } else {
                 response.stock.orEmpty().mapNotNull { (denomination, count) ->
-                    denomination.toDoubleOrNull()?.let { it to count }
+                    val amount = denomination.toDoubleOrNull()
+                    if (amount != null && count != null) amount to count else null
                 }.toMap()
             }
         )
@@ -195,14 +196,14 @@ class CardsRelayRepository(
         val merchant = merchantMap[merchantId] ?: return 0.0
         val amount = BigDecimal.valueOf(denomination)
         val bps = if (merchant.denominationsType == CardsRelayConstants.MODE_RANGE) {
-            merchant.savingsByRange?.firstOrNull { band ->
+            merchant.savingsByRange.orEmpty().filterNotNull().firstOrNull { band ->
                 val min = band.min?.toBigDecimalOrNull()
                 val max = band.max?.toBigDecimalOrNull()
                 min != null && max != null && amount >= min && amount <= max
             }?.bps
         } else {
-            merchant.savingsByDenomination?.entries?.firstOrNull { (key, _) ->
-                key.toBigDecimalOrNull()?.compareTo(amount) == 0
+            merchant.savingsByDenomination?.entries?.firstOrNull { (key, value) ->
+                value != null && key.toBigDecimalOrNull()?.compareTo(amount) == 0
             }?.value
         } ?: merchant.savingsPercentage ?: 0
         return bps / 10000.0

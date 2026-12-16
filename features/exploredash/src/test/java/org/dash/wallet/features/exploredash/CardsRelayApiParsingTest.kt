@@ -257,6 +257,39 @@ class CardsRelayApiParsingTest {
     }
 
     @Test
+    fun `null list items and map values are skipped, not dereferenced`() = runTest {
+        val range = """
+            { "id": "$rangeId", "enabled": true, "denominationsType": "range", "denominations": ["5", "200"],
+              "savingsPercentage": 400, "savingsByRange": [ null, { "min": "5", "max": "200", "bps": 500 } ] }
+        """.trimIndent()
+        server.on("GET /merchants/$rangeId", 200, range)
+        checkNotNull(repository.getMerchant(rangeId))
+        assertEquals(0.05, repository.getGiftCardDiscount(rangeId, 20.0), 1e-9)
+
+        val fixed = """
+            { "id": "$fixedId", "enabled": true, "denominationsType": "fixed", "denominations": ["10", "25"],
+              "savingsPercentage": 300, "savingsByDenomination": { "10": null, "25": 500 },
+              "stock": { "10": null, "25": 2 } }
+        """.trimIndent()
+        server.on("GET /merchants/$fixedId", 200, fixed)
+        val details = checkNotNull(repository.getMerchant(fixedId))
+        assertEquals(mapOf(25.0 to 2), details.quantity)
+        assertEquals(0.03, repository.getGiftCardDiscount(fixedId, 10.0), 1e-9)
+        assertEquals(0.05, repository.getGiftCardDiscount(fixedId, 25.0), 1e-9)
+    }
+
+    @Test
+    fun `a band list with nothing usable falls back to the lowest saving`() = runTest {
+        val range = """
+            { "id": "$rangeId", "enabled": true, "denominationsType": "range", "denominations": ["5", "200"],
+              "savingsPercentage": 400, "savingsByRange": [ null, { "min": null, "max": "200", "bps": 900 } ] }
+        """.trimIndent()
+        server.on("GET /merchants/$rangeId", 200, range)
+        checkNotNull(repository.getMerchant(rangeId))
+        assertEquals(0.04, repository.getGiftCardDiscount(rangeId, 20.0), 1e-9)
+    }
+
+    @Test
     fun `create order sends the idempotency key and refund address, parses the response`() = runTest {
         server.on("GET /merchants/$fixedId", 200, fixedMerchant)
         server.on("POST /gift-cards", 200, unpaidOrder)
