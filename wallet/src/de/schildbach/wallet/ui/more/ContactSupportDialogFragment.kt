@@ -33,6 +33,7 @@ import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.DialogContactSupportBinding
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.SecureActivity
+import org.dash.wallet.common.ui.LockScreenAware
 import org.dash.wallet.common.ui.dialogs.OffsetDialogFragment
 import org.dash.wallet.common.ui.viewBinding
 import org.dash.wallet.common.util.observe
@@ -42,9 +43,15 @@ import org.slf4j.LoggerFactory
  * @author Samuel Barbosa
  */
 @AndroidEntryPoint
-class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contact_support) {
+class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contact_support), LockScreenAware {
     private val binding by viewBinding(DialogContactSupportBinding::bind)
     private val viewModel: ContactSupportViewModel by viewModels()
+
+    /**
+     * Set when the lock screen takes over: it stops the auto-logout timer and dismisses this
+     * sheet, and restarts the timer itself once the user unlocks.
+     */
+    private var lockScreenOwnsAutoLogout = false
 
     override val forceExpand = false
 
@@ -123,6 +130,10 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
         }
     }
 
+    override fun onLockScreenActivated() {
+        lockScreenOwnsAutoLogout = true
+    }
+
     private fun imitateUserInteraction() {
         requireActivity().onUserInteraction()
     }
@@ -165,7 +176,8 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
                     binding.reportGenerationProgressContainer.isVisible = false
                     dismiss()
                 },
-                restoreAutoLogout = { secureActivity?.turnOnAutoLogout() }
+                restoreAutoLogout = { secureActivity?.turnOnAutoLogout() },
+                lockScreenOwnsAutoLogout = { lockScreenOwnsAutoLogout }
             )
         }
     }
@@ -226,17 +238,24 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
  * off for the wait would let a user who comes back after the timeout in without the PIN. If the
  * timeout passes while the user is away, the logout finishes the activity and the report is not
  * delivered.
+ *
+ * Unless [lockScreenOwnsAutoLogout]: the lock screen stopped the timer and dismissed the sheet,
+ * which cancels [build]. It restarts the timer on unlock, and restarting it under the PIN screen
+ * would log out again on the next tick, clearing a PIN being typed.
  */
 internal suspend fun <R> deliverReportWhenResumed(
     lifecycle: Lifecycle,
     build: suspend () -> R,
     deliver: (R) -> Unit,
-    restoreAutoLogout: () -> Unit
+    restoreAutoLogout: () -> Unit,
+    lockScreenOwnsAutoLogout: () -> Boolean
 ) {
     val report = try {
         build()
     } finally {
-        restoreAutoLogout()
+        if (!lockScreenOwnsAutoLogout()) {
+            restoreAutoLogout()
+        }
     }
     lifecycle.withResumed {
         deliver(report)

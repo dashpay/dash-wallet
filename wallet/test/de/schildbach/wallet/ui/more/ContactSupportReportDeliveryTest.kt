@@ -69,7 +69,8 @@ class ContactSupportReportDeliveryTest {
                 lifecycle = owner.lifecycle,
                 build = { built.await() },
                 deliver = { delivered += it },
-                restoreAutoLogout = { restored++ }
+                restoreAutoLogout = { restored++ },
+                lockScreenOwnsAutoLogout = { false }
             )
         }
         // The user leaves the app while the report is generated: the host stops.
@@ -97,7 +98,8 @@ class ContactSupportReportDeliveryTest {
             lifecycle = owner.lifecycle,
             build = { "report" },
             deliver = { delivered += it },
-            restoreAutoLogout = { restored++ }
+            restoreAutoLogout = { restored++ },
+            lockScreenOwnsAutoLogout = { false }
         )
 
         assertEquals(listOf("report"), delivered)
@@ -116,7 +118,8 @@ class ContactSupportReportDeliveryTest {
                     lifecycle = owner.lifecycle,
                     build = { "report" },
                     deliver = { delivered += it },
-                    restoreAutoLogout = { restored++ }
+                    restoreAutoLogout = { restored++ },
+                lockScreenOwnsAutoLogout = { false }
                 )
             }
             owner.registry.currentState = Lifecycle.State.DESTROYED
@@ -139,7 +142,8 @@ class ContactSupportReportDeliveryTest {
                     lifecycle = owner.lifecycle,
                     build = { built.await() },
                     deliver = { delivered += it },
-                    restoreAutoLogout = { restored++ }
+                    restoreAutoLogout = { restored++ },
+                lockScreenOwnsAutoLogout = { false }
                 )
             }
             job.cancel()
@@ -159,7 +163,8 @@ class ContactSupportReportDeliveryTest {
                 lifecycle = owner.lifecycle,
                 build = { throw IllegalStateException("collection failed") },
                 deliver = { delivered += it },
-                restoreAutoLogout = { restored++ }
+                restoreAutoLogout = { restored++ },
+                lockScreenOwnsAutoLogout = { false }
             )
             null
         } catch (e: IllegalStateException) {
@@ -181,7 +186,8 @@ class ContactSupportReportDeliveryTest {
                 lifecycle = owner.lifecycle,
                 build = { "report" },
                 deliver = { throw IllegalStateException("dismiss failed") },
-                restoreAutoLogout = { restored++ }
+                restoreAutoLogout = { restored++ },
+                lockScreenOwnsAutoLogout = { false }
             )
             null
         } catch (e: IllegalStateException) {
@@ -190,5 +196,28 @@ class ContactSupportReportDeliveryTest {
 
         assertTrue(failure != null)
         assertEquals(1, restored)
+    }
+
+    @Test
+    fun `a report cancelled by the lock screen leaves the timer to the lock screen`() = runTest(dispatcher) {
+        val owner = Owner().apply { registry.currentState = Lifecycle.State.RESUMED }
+        val built = CompletableDeferred<String>()
+        var lockScreenActive = false
+        var restored = 0
+
+        val job = launch {
+            deliverReportWhenResumed(
+                lifecycle = owner.lifecycle,
+                build = { built.await() },
+                deliver = { },
+                restoreAutoLogout = { restored++ },
+                lockScreenOwnsAutoLogout = { lockScreenActive }
+            )
+        }
+        // The lock screen takes over the timer and dismisses the sheet, cancelling the report.
+        lockScreenActive = true
+        job.cancel()
+
+        assertEquals("the timer is not restarted under the PIN screen", 0, restored)
     }
 }
