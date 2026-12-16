@@ -1,0 +1,130 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package de.schildbach.wallet.service.platform.sdk
+
+import android.content.Context
+import de.schildbach.wallet.Constants
+import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
+import de.schildbach.wallet.service.platform.work.PublishShieldedAddressWorker
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.launch
+import org.slf4j.LoggerFactory
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * Enqueues the shielded address publish ([PublishShieldedAddressWorker]) whenever the wallet
+ * has a registered identity with a confirmed username and the shielded flag is on (MO-1243):
+ * at every launch (an existing username, the first launch after the update included; a
+ * recorded success makes that pass local-only) and as soon as a new username is confirmed.
+ * Started once per process, from the platform sync's SDK-engine kick after the bind pass.
+ *
+ * A flag or identity record it cannot read is retried after [retryDelayMs]; it never
+ * enqueues on an unknown state. The work is keyed on the bound SDK wallet, so the scheduler
+ * waits for exactly one bound wallet before it enqueues.
+ */
+@Singleton
+class ShieldedAddressPublishScheduler internal constructor(
+    private val eligibility: () -> Flow<Pair<Boolean, String?>>,
+    private val boundWalletId: suspend () -> String,
+    private val network: String,
+    private val enqueue: (ShieldedAddressPublishTarget) -> Unit,
+    private val scope: CoroutineScope,
+    private val retryDelayMs: Long = DEFAULT_RETRY_DELAY_MS
+) {
+    @Inject
+    constructor(
+        @ApplicationContext context: Context,
+        dashPayConfig: DashPayConfig,
+        identityConfig: BlockchainIdentityConfig,
+        sdkService: DashSdkService
+    ) : this(
+        eligibility = {
+            combine(
+                dashPayConfig.observePreservingErrors(DashPayConfig.USE_KOTLIN_SDK_SHIELDED).map { it == true },
+                identityConfig.observePublishableIdentity()
+            ) { enabled, identity -> enabled to identity }
+        },
+        boundWalletId = {
+            sdkService.startedWalletManager().wallets
+                .map { it.keys.singleOrNull() }
+                .filterNotNull()
+                .first()
+        },
+        network = Constants.NETWORK_PARAMETERS.id,
+        enqueue = { target -> PublishShieldedAddressWorker.enqueue(context, target) },
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    )
+
+    private var job: Job? = null
+
+    /** Start observing; idempotent. */
+    @Synchronized
+    fun start() {
+        if (job?.isActive == true) return
+        job = scope.launch {
+            eligibility()
+                .distinctUntilChanged()
+                .retryWhen { e, _ ->
+                    if (e is CancellationException) throw e
+                    log.warn("shielded address publish eligibility unreadable; retrying", e)
+                    delay(retryDelayMs)
+                    true
+                }
+                .collectLatest { (enabled, identityId) ->
+                    if (!enabled || identityId == null) return@collectLatest
+                    try {
+                        val walletIdHex = boundWalletId()
+                        log.info("enqueueing the shielded address publish")
+                        enqueue(ShieldedAddressPublishTarget(network, walletIdHex, identityId))
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        // The next eligibility change or launch enqueues it.
+                        log.warn("could not enqueue the shielded address publish", e)
+                    }
+                }
+        }
+    }
+
+    /** Stop observing (tests). Enqueued work is WorkManager's and stays. */
+    @Synchronized
+    fun stop() {
+        job?.cancel()
+        job = null
+    }
+
+    companion object {
+        private val log = LoggerFactory.getLogger(ShieldedAddressPublishScheduler::class.java)
+        private const val DEFAULT_RETRY_DELAY_MS = 30_000L
+    }
+}

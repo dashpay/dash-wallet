@@ -258,6 +258,16 @@ open class DashPayConfig @Inject constructor(
         val SHIELDED_TIMING_INFO_SHOWN = booleanPreferencesKey("shielded_timing_info_shown")
 
         /**
+         * The shielded address publish (MO-1243) that was last confirmed on Platform: a
+         * [de.schildbach.wallet.service.platform.sdk.ShieldedAddressPublishRecord] key of the
+         * network, the SDK wallet id, the identity and a SHA-256 of the address (never the
+         * address itself). A launch whose current tuple matches it skips the network round
+         * trip; a switched wallet, network, identity or address does not match, so it
+         * publishes again. Unreadable reads as "not recorded" (the publish re-checks Platform).
+         */
+        val SHIELDED_ADDRESS_PUBLISHED = stringPreferencesKey("shielded_address_published")
+
+        /**
          * Whether the post-upgrade MIXED-FUNDS (CoinJoin) migration has been
          * handled for this wallet — set once the user picks an option that
          * actually spends (shield / combine) or dismisses the prompt for

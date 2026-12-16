@@ -90,7 +90,8 @@ class PlatformDocumentBroadcastService @Inject constructor(
     val sdkDashPayWrites: SdkDashPayWrites,
     val sdkIdentityVerifyWrites: SdkIdentityVerifyWrites,
     val sdkWalletBinder: SdkWalletBinder,
-    val sdkMasternodeQueries: SdkMasternodeQueries
+    val sdkMasternodeQueries: SdkMasternodeQueries,
+    val profileWriteLock: DashPayProfileWriteLock
 ) : PlatformBroadcastService {
     companion object {
         private val log: Logger = LoggerFactory.getLogger(PlatformDocumentBroadcastService::class.java)
@@ -409,8 +410,21 @@ class PlatformDocumentBroadcastService @Inject constructor(
         return votes
     }
 
+    /**
+     * The whole write — the SDK attempt, the dashj fallback and the local reconcile — runs
+     * under [DashPayProfileWriteLock], so the automatic shielded address publish (MO-1243)
+     * never interleaves its read-modify-write with it.
+     */
     @Throws(Exception::class)
     override suspend fun broadcastUpdatedProfile(
+        dashPayProfile: DashPayProfile,
+        encryptionKey: KeyParameter,
+        avatarBytes: ByteArray?
+    ): DashPayProfile = profileWriteLock.withLock {
+        broadcastUpdatedProfileLocked(dashPayProfile, encryptionKey, avatarBytes)
+    }
+
+    private suspend fun broadcastUpdatedProfileLocked(
         dashPayProfile: DashPayProfile,
         encryptionKey: KeyParameter,
         avatarBytes: ByteArray?
@@ -418,6 +432,13 @@ class PlatformDocumentBroadcastService @Inject constructor(
         log.info("broadcast profile")
         val blockchainIdentity = identityRepository.blockchainIdentity
             ?: throw IllegalStateException("blockchain identity not available; ensure identity is loaded before calling PlatformBroadcastService.broadcastUpdatedProfile")
+
+        // Create only when the profile document does not exist yet. The caller's createdAt is
+        // the local row it was opened with; the shielded address publish may have CREATED the
+        // document since (and reconciled the local row) while this edit waited for the lock.
+        // Creating again would fail on Platform, so the local row read now decides too.
+        val isCreate = dashPayProfile.createdAt == 0L &&
+            (identityRepository.getLocalUserProfile()?.createdAt ?: 0L) == 0L
 
         val displayName = if (dashPayProfile.displayName.isNotEmpty()) dashPayProfile.displayName else null
         val publicMessage = if (dashPayProfile.publicMessage.isNotEmpty()) dashPayProfile.publicMessage else null
@@ -446,7 +467,7 @@ class PlatformDocumentBroadcastService @Inject constructor(
             avatarUrl = avatarUrl,
             avatarBytes = avatarBytes,
             hasAvatarDigest = dashPayProfile.avatarHash != null || dashPayProfile.avatarFingerprint != null,
-            doCreate = dashPayProfile.createdAt == 0L
+            doCreate = isCreate
         )
         when (sdkResult) {
             is SdkWriteResult.Broadcast -> {
@@ -482,7 +503,7 @@ class PlatformDocumentBroadcastService @Inject constructor(
 
         //Create Contact Request
         val timer: AnalyticsTimer
-        val createdProfile = if (dashPayProfile.createdAt == 0L) {
+        val createdProfile = if (isCreate) {
             timer = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_PROFILE_CREATE)
             blockchainIdentity.registerProfile(displayName,
                 publicMessage,
