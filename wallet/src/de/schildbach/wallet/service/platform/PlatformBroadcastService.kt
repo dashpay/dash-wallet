@@ -26,6 +26,7 @@ import de.schildbach.wallet.service.platform.sdk.SdkDashPayWrites
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyWrites
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.SdkMasternodeQueries
+import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
@@ -512,10 +513,12 @@ class PlatformDocumentBroadcastService @Inject constructor(
             }
         }
 
-        // Phase 3f: opportunistic background (re)bind while the decrypt key
-        // is in scope — see sendContactRequest. Fire-and-forget; inert
-        // unless a USE_KOTLIN_SDK_* flag is on.
-        sdkWalletBinder.bindInBackground(WalletUnlock.EncryptionKey(encryptionKey))
+        // The (re)bind while the decrypt key is in scope — see sendContactRequest — and,
+        // unlike there, waited for: the profile write has no fallback, and its preflight needs
+        // the wallet bound. The bind runs on the binder's own scope, so a bind that fails or is
+        // inert (flags off) completes the job without throwing here; the write's preflight then
+        // fails with its reason. Only this caller's own cancellation is thrown.
+        sdkWalletBinder.bindInBackground(WalletUnlock.EncryptionKey(encryptionKey)).join()
 
         // The profile write, through the Kotlin SDK only. Broadcast → read the committed
         // document back and update the database; Ambiguous → surface the error (it may have
@@ -542,7 +545,7 @@ class PlatformDocumentBroadcastService @Inject constructor(
             is SdkWriteResult.Broadcast -> {
                 timer.logTiming()
                 log.info("profile broadcast via Kotlin SDK; reconciling from platform")
-                return reconcileAfterWrite(ownId, dashPayProfile, localProfile)
+                return reconcileAfterWrite(ownId, dashPayProfile, localProfile, sdkResult.value)
             }
             is SdkWriteResult.Ambiguous -> {
                 log.error("SDK profile broadcast outcome ambiguous (may be broadcast); surfacing the error")
@@ -557,30 +560,49 @@ class PlatformDocumentBroadcastService @Inject constructor(
 
     /**
      * The local row after a confirmed SDK profile write. The SDK waits for Platform, so the
-     * write landed: a read-back that fails or finds nothing does NOT fail the save. Then the
-     * row is updated from the values just written, keeping the local row's createdAt (one that
-     * stays 0 after a create makes the next save ask Platform), and that profile is returned.
-     *
-     * The SDK's own write result is not used: it carries the profile's properties, not its
-     * `$createdAt` / `$updatedAt`.
+     * write landed: nothing here fails the save.
+     * - The profile read back from Platform, when that read works.
+     * - Otherwise the merged profile the write returned ([writtenJson], see
+     *   [SdkProfileMapping.writtenProfileFromJson]): what Platform now holds, including a field
+     *   this save sent as null, which the SDK kept. createdAt from the local row, else the
+     *   caller's (one that stays 0 after a create makes the next save ask Platform); updatedAt
+     *   now.
+     * - Neither: the local row is not written (the next profile sync corrects it) and is
+     *   returned as it is, or the caller's profile when there is none.
      */
     private suspend fun reconcileAfterWrite(
         ownId: String,
         written: DashPayProfile,
-        localProfile: DashPayProfile?
+        localProfile: DashPayProfile?,
+        writtenJson: String?
     ): DashPayProfile {
         val readBack = try {
             sdkProfileQueries.currentOwnProfile(ownId)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            log.warn("profile written, but reading it back from Platform failed; keeping the written values", e)
+            log.warn("profile written, but reading it back from Platform failed", e)
             null
         }
         val updated = if (readBack != null) {
             DashPayProfile.fromDocument(readBack.document, written.username)
         } else {
-            log.warn("profile written; the local row takes the written values until the next profile sync")
-            written.copy(
+            val merged = SdkProfileMapping.writtenProfileFromJson(writtenJson)
+            if (merged == null) {
+                log.warn(
+                    "profile written, but neither the read-back nor the write's result says what " +
+                        "it holds; the local row waits for the next profile sync"
+                )
+                return localProfile ?: written
+            }
+            log.info("profile written; the local row takes the merged profile the write returned")
+            DashPayProfile(
+                userId = ownId,
+                username = written.username,
+                displayName = merged.displayName.orEmpty(),
+                publicMessage = merged.publicMessage.orEmpty(),
+                avatarUrl = merged.avatarUrl.orEmpty(),
+                avatarHash = merged.avatarHash,
+                avatarFingerprint = merged.avatarFingerprint,
                 createdAt = localProfile?.createdAt?.takeIf { it != 0L } ?: written.createdAt,
                 updatedAt = System.currentTimeMillis()
             )

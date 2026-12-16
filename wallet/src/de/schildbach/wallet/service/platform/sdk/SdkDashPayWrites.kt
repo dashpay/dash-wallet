@@ -926,6 +926,9 @@ class SdkDashPayWrites internal constructor(
      *
      * Keeps the profile's published shielded, core and platform payment addresses
      * ([DashPayPaymentAddressUpdate.Keep]).
+     *
+     * @return [SdkWriteResult.Broadcast] carrying the SDK's JSON of the merged profile as
+     *   written (see [SdkProfileMapping.writtenProfileFromJson]; null when it returned none).
      */
     suspend fun createOrUpdateProfile(
         ownUserId: String,
@@ -934,7 +937,7 @@ class SdkDashPayWrites internal constructor(
         avatarUrl: String?,
         avatarBytes: ByteArray?,
         doCreate: Boolean
-    ): SdkWriteResult<Unit> = runWrite(
+    ): SdkWriteResult<String?> = runWrite(
         ownUserId,
         "createOrUpdateProfile",
         feeStep = IdentityFeeStep.PROFILE,
@@ -944,16 +947,16 @@ class SdkDashPayWrites internal constructor(
             walletId, ownId, displayName, publicMessage, avatarUrl, avatarBytes, doCreate,
             DashPayPaymentAddressUpdate.Keep
         )
-        Unit
     }
 
     /**
      * The automatic publish of the identity's shielded address (MO-1243): one profile write
-     * that sets `shieldedAddress` to [shieldedAddress] and keeps the core and platform payment
-     * addresses. [displayName] / [publicMessage] / [avatarUrl] are the values the caller just
-     * read from Platform, so the other fields stay as they are; no avatar bytes are sent, and
-     * an unchanged `avatarUrl` keeps the stored avatar hashes. [doCreate] creates the profile
-     * document when the identity has none.
+     * that sets `shieldedAddress` to [shieldedAddress] and changes nothing else. It sends no
+     * displayName, publicMessage, avatarUrl or avatar bytes, so the SDK's overlay keeps the
+     * document's current values, including ones another device wrote after the caller's read,
+     * and keeps the core and platform payment addresses. [doCreate] creates the profile
+     * document when the identity has none, with the shielded address alone (enough for the
+     * contract's `minProperties`).
      *
      * Not gated on [DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES]: this write has no dashj
      * path. Its caller gates
@@ -968,9 +971,6 @@ class SdkDashPayWrites internal constructor(
      */
     suspend fun publishShieldedAddress(
         ownUserId: String,
-        displayName: String?,
-        publicMessage: String?,
-        avatarUrl: String?,
         doCreate: Boolean,
         shieldedAddress: ByteArray
     ): SdkWriteResult<String?> = runWrite(
@@ -980,7 +980,7 @@ class SdkDashPayWrites internal constructor(
         gateOnWritesFlag = false
     ) { walletId, ownId ->
         source.createOrUpdateProfile(
-            walletId, ownId, displayName, publicMessage, avatarUrl, null, doCreate,
+            walletId, ownId, null, null, null, null, doCreate,
             DashPayPaymentAddressUpdate.Set(shieldedAddress.copyOf())
         )
     }
