@@ -27,6 +27,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -40,6 +41,8 @@ import org.dashj.platform.dashpay.BlockchainIdentity
 import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -64,11 +67,13 @@ class PlatformBroadcastProfileLockTest {
     /** Ambiguous ends the edit right after the SDK write (no reconcile to fake). */
     private val sdkDashPayWrites = mockk<SdkDashPayWrites> {
         coEvery {
-            createOrUpdateProfile(any(), any(), any(), any(), any(), any(), any())
+            createOrUpdateProfile(any(), any(), any(), any(), any(), any())
         } returns SdkWriteResult.Ambiguous(IllegalStateException("unknown"))
     }
 
     private val lock = DashPayProfileWriteLock()
+
+    private val platform = mockk<PlatformService>(relaxed = true)
 
     private val platformRepo = mockk<de.schildbach.wallet.ui.dashpay.PlatformRepo>(relaxed = true)
 
@@ -91,7 +96,7 @@ class PlatformBroadcastProfileLockTest {
 
     private fun service() = PlatformDocumentBroadcastService(
         dashSystemService = mockk(relaxed = true),
-        platform = mockk(relaxed = true),
+        platform = platform,
         identityRepository = identityRepository,
         platformRepo = platformRepo,
         analytics = mockk(relaxed = true),
@@ -123,12 +128,12 @@ class PlatformBroadcastProfileLockTest {
             runCatching { service().broadcastUpdatedProfile(profile(createdAt = 1L), KeyParameter(ByteArray(32))) }
         }
         delay(200)
-        coVerify(exactly = 0) { sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any()) }
 
         publishMayFinish.complete(Unit)
         publish.join()
         assertTrue(withTimeout(5_000) { edit.await() }.isFailure) // Ambiguous surfaces as an error
-        coVerify(exactly = 1) { sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 1) { sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any()) }
         assertFalse(lock.isLocked)
     }
 
@@ -136,7 +141,7 @@ class PlatformBroadcastProfileLockTest {
     fun editProfile_holdsTheLockAcrossItsWrite() = runBlocking {
         var heldDuringWrite = false
         coEvery {
-            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any(), any())
+            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any())
         } answers {
             heldDuringWrite = lock.isLocked
             SdkWriteResult.Ambiguous(IllegalStateException("unknown"))
@@ -158,7 +163,7 @@ class PlatformBroadcastProfileLockTest {
         runCatching { service().broadcastUpdatedProfile(profile(createdAt = 0L), KeyParameter(ByteArray(32))) }
 
         coVerify(exactly = 1) {
-            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any(), doCreate = false)
+            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), doCreate = false)
         }
         coVerify(exactly = 1) {
             platformRepo.updateDashPayProfile(match<DashPayProfile> { it.createdAt == remoteCreatedAt && it.userId == ownId })
@@ -175,7 +180,7 @@ class PlatformBroadcastProfileLockTest {
         runCatching { service().broadcastUpdatedProfile(profile(createdAt = 0L), KeyParameter(ByteArray(32))) }
 
         coVerify(exactly = 2) {
-            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any(), doCreate = false)
+            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), doCreate = false)
         }
         coVerify(exactly = 0) { sdkProfileQueries.currentOwnProfile(any()) }
         coVerify(exactly = 0) { platformRepo.updateDashPayProfile(any<DashPayProfile>()) }
@@ -186,7 +191,7 @@ class PlatformBroadcastProfileLockTest {
         runCatching { service().broadcastUpdatedProfile(profile(createdAt = 0L), KeyParameter(ByteArray(32))) }
 
         coVerify(exactly = 1) {
-            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any(), doCreate = true)
+            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), doCreate = true)
         }
     }
 
@@ -200,10 +205,135 @@ class PlatformBroadcastProfileLockTest {
         }
 
         assertEquals(readFailure, result.exceptionOrNull())
-        coVerify(exactly = 0) { sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { blockchainIdentity.registerProfile(any(), any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { blockchainIdentity.updateProfile(any(), any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { platformRepo.updateDashPayProfile(any<DashPayProfile>()) }
         assertFalse(lock.isLocked)
+    }
+
+    // ── Kotlin SDK only: read-back, NotBroadcast, avatar ─────────────────
+
+    private fun broadcasts() {
+        coEvery {
+            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any())
+        } returns SdkWriteResult.Broadcast(Unit)
+    }
+
+    /** No dashj-platform call on the Edit Profile write path. */
+    private fun verifyNoDashjProfileCalls() {
+        verify(exactly = 0) { platform.profiles }
+        verify(exactly = 0) { blockchainIdentity.registerProfile(any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { blockchainIdentity.updateProfile(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { platformRepo.ensureIdentityChainKeys(any(), any()) }
+    }
+
+    @Test
+    fun editProfile_afterABroadcast_takesTheProfileReadBackThroughTheSdk() = runBlocking {
+        broadcasts()
+        coEvery { sdkProfileQueries.currentOwnProfile(ownId) } returns remoteProfile()
+
+        val saved = service().broadcastUpdatedProfile(profile(createdAt = 1L), KeyParameter(ByteArray(32)))
+
+        assertEquals(remoteCreatedAt, saved.createdAt)
+        coVerify(exactly = 1) { platformRepo.updateDashPayProfile(saved) }
+        verifyNoDashjProfileCalls()
+    }
+
+    @Test
+    fun editProfile_aReadBackThatFailsAfterABroadcast_isStillSuccess_andUpdatesTheLocalRow() = runBlocking {
+        broadcasts()
+        val local = profile(createdAt = remoteCreatedAt)
+        coEvery { identityRepository.getLocalUserProfile() } returns local
+        coEvery { sdkProfileQueries.currentOwnProfile(ownId) } throws IllegalStateException("profile read timed out")
+        val edited = DashPayProfile(ownId, "alice", "Bob", "new message", createdAt = 0L)
+
+        val saved = service().broadcastUpdatedProfile(edited, KeyParameter(ByteArray(32)))
+
+        // The written values, with the local row's createdAt.
+        assertEquals("Bob", saved.displayName)
+        assertEquals("new message", saved.publicMessage)
+        assertEquals(remoteCreatedAt, saved.createdAt)
+        assertNotEquals(0L, saved.updatedAt)
+        coVerify(exactly = 1) { platformRepo.updateDashPayProfile(saved) }
+        verifyNoDashjProfileCalls()
+    }
+
+    @Test
+    fun editProfile_aReadBackThatFindsNothingAfterABroadcast_isStillSuccess() = runBlocking {
+        broadcasts()
+        // createdAt known from the caller: no Platform read before the write; none after either.
+        val saved = service().broadcastUpdatedProfile(profile(createdAt = 5L), KeyParameter(ByteArray(32)))
+
+        assertEquals("Alice", saved.displayName)
+        assertEquals(5L, saved.createdAt)
+        coVerify(exactly = 1) { platformRepo.updateDashPayProfile(saved) }
+    }
+
+    @Test
+    fun editProfile_notBroadcast_failsTheSave_withItsReason_andNoDashjCall() = runBlocking {
+        val cause = IllegalStateException("bind lookup failed")
+        coEvery {
+            sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any())
+        } returns SdkWriteResult.NotBroadcast("app wallet not bound to the SDK", cause)
+
+        val result = runCatching {
+            service().broadcastUpdatedProfile(profile(createdAt = 1L), KeyParameter(ByteArray(32)))
+        }
+
+        val error = result.exceptionOrNull()
+        assertTrue(error is ProfileNotSubmittedException)
+        assertTrue(error?.message?.contains("app wallet not bound to the SDK") == true)
+        assertSame(cause, error?.cause)
+        coVerify(exactly = 0) { platformRepo.updateDashPayProfile(any<DashPayProfile>()) }
+        verifyNoDashjProfileCalls()
+        assertFalse(lock.isLocked)
+    }
+
+    @Test
+    fun editProfile_anUnchangedAvatarWithoutItsBytes_goesThroughTheSdk_withNullBytes() = runBlocking {
+        broadcasts()
+        val url = "https://x/avatar.png"
+        coEvery { identityRepository.getLocalUserProfile() } returns
+            DashPayProfile(ownId, "alice", "Alice", avatarUrl = url, avatarHash = ByteArray(32), createdAt = 1L)
+        val edited = DashPayProfile(ownId, "alice", "Bob", avatarUrl = url, avatarHash = ByteArray(32), createdAt = 1L)
+
+        service().broadcastUpdatedProfile(edited, KeyParameter(ByteArray(32)), avatarBytes = null)
+
+        coVerify(exactly = 1) {
+            sdkDashPayWrites.createOrUpdateProfile(ownId, "Bob", null, url, null, false)
+        }
+        verifyNoDashjProfileCalls()
+    }
+
+    @Test
+    fun editProfile_aChangedAvatarWithoutItsBytes_failsBeforeTheWrite() = runBlocking {
+        broadcasts()
+        coEvery { identityRepository.getLocalUserProfile() } returns
+            DashPayProfile(ownId, "alice", "Alice", avatarUrl = "https://x/old.png", createdAt = 1L)
+        val edited = DashPayProfile(ownId, "alice", "Alice", avatarUrl = "https://x/new.png", createdAt = 1L)
+
+        val result = runCatching {
+            service().broadcastUpdatedProfile(edited, KeyParameter(ByteArray(32)), avatarBytes = null)
+        }
+
+        assertTrue(result.exceptionOrNull() is ProfileNotSubmittedException)
+        coVerify(exactly = 0) { sdkDashPayWrites.createOrUpdateProfile(any(), any(), any(), any(), any(), any()) }
+        verifyNoDashjProfileCalls()
+    }
+
+    @Test
+    fun editProfile_aChangedAvatarWithItsBytes_goesThroughTheSdk() = runBlocking {
+        broadcasts()
+        coEvery { identityRepository.getLocalUserProfile() } returns
+            DashPayProfile(ownId, "alice", "Alice", avatarUrl = "https://x/old.png", createdAt = 1L)
+        val edited = DashPayProfile(ownId, "alice", "Alice", avatarUrl = "https://x/new.png", createdAt = 1L)
+        val bytes = ByteArray(4) { 1 }
+
+        service().broadcastUpdatedProfile(edited, KeyParameter(ByteArray(32)), avatarBytes = bytes)
+
+        coVerify(exactly = 1) {
+            sdkDashPayWrites.createOrUpdateProfile(ownId, "Alice", null, "https://x/new.png", bytes, false)
+        }
     }
 }
