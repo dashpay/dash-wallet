@@ -1093,6 +1093,8 @@ class PendingDirectPaymentVerifierTest {
         // wallets and made dashj count the send as a receive of its change.
         coEvery { engine.sdkOwnsL1() } returns true
         val tx = createTransaction()
+        coEvery { metadataProvider.getTransactionMetadata(tx.txId.toTxId()) } returns
+            mockk(relaxed = true) { every { service } returns "PiggyCards" }
         val result = verifier.quarantine(
             tx,
             paymentUrl,
@@ -1112,6 +1114,34 @@ class PendingDirectPaymentVerifierTest {
         // the send analytics the bridge's tail used to log
         coVerify(exactly = 1) { engine.logSend(tx) }
         tx.inputs.forEach { assertFalse("its inputs are freed", wallet.isLockedOutput(it.outpoint)) }
+    }
+
+    @Test
+    fun `once the SDK owns L1 a payment is not settled until its attribution is recorded`() = runBlocking {
+        // The engine's evidence (an InstantSend lock) can arrive before the SDK records the
+        // transaction, and with no dashj commit the metadata row comes from that record: until it
+        // holds the service, the pending record is the only copy of it and must stay.
+        coEvery { engine.sdkOwnsL1() } returns true
+        val tx = createTransaction()
+        var recorded = false
+        coEvery { metadataProvider.getTransactionMetadata(tx.txId.toTxId()) } answers {
+            if (recorded) mockk(relaxed = true) { every { service } returns "PiggyCards" } else null
+        }
+        val result = verifier.quarantine(
+            tx,
+            paymentUrl,
+            "PiggyCards",
+            PaymentRecoveryMetadata(isGiftCardPurchase = true, merchantIconUrl = "https://logo.example/x.png")
+        )
+        coEvery { engine.observation(tx.txId.toString()) } returns EngineObservation.OBSERVED
+
+        delay(300)
+        assertFalse("settled before its attribution was recorded", result.isCompleted)
+        coVerify(exactly = 0) { config.remove(tx.txId) }
+
+        recorded = true // the SDK recorded it; the next attempt's attribution lands
+        assertSame(tx, withTimeout(5_000) { result.await() })
+        coVerify { config.remove(tx.txId) }
     }
 
     @Test

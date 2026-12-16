@@ -2345,6 +2345,62 @@ class SendCoinsTaskRunnerBIP70Test {
             paymentRequestId = org.dash.wallet.common.util.Constants.HEX.encode(requestHash), walletId = Sha256Hash.of(wallet.watchingKey.pubKey).toString()
         ).also { stored.add(it) }
 
+    /**
+     * An abandoned record found for the invoice, gone by the time the resubmission reactivates it
+     * (its watch settled it, or discarded it once a conflicting spend made it invalid).
+     */
+    private fun abandonedT1GoneAfterItsLookup(requestHash: ByteArray) {
+        val stored = storeBackedPendingPayments()
+        abandonedT1For(requestHash, stored)
+        var lookedUp = false
+        coEvery { pendingPaymentConfig.getAllOrThrow() } answers {
+            if (lookedUp) emptyList() else stored.toList().also { lookedUp = true }
+        }
+    }
+
+    @Test
+    fun `after the cutover a resubmission its watch settled meanwhile is paid when the network shows it`() = runBlocking {
+        coEvery { sdkL1SendService.cutoverCommitted() } returns true
+        val requestHash = ByteArray(32) { 6 }
+        abandonedT1GoneAfterItsLookup(requestHash)
+        coEvery { l1SendProbeService.observedTxContext(deferredTxidHex) } returns 0
+        val intent = bip70PaymentIntent(
+            Address.fromString(networkParams, "yWdXnYxGbouNoo8yMvcbZmZ3Gdp6BpySxL"),
+            Coin.parseCoin("1.0"),
+            mockWebServer.url("/payment").toString(),
+            requestHash
+        )
+
+        val result = sendCoinsTaskRunner.resubmitAbandonedPayment(intent, wallet)
+
+        assertEquals(deferredTx.txId, result.txId)
+        assertEquals("nothing posted again", 0, mockWebServer.requestCount)
+    }
+
+    @Test
+    fun `after the cutover a resubmission whose record is gone and unseen is not reported paid`() = runBlocking {
+        // The record went because a conflicting spend made T1 invalid: no dashj commit proves
+        // anything after the cutover, and without the network's sighting it is not paid.
+        coEvery { sdkL1SendService.cutoverCommitted() } returns true
+        val requestHash = ByteArray(32) { 7 }
+        abandonedT1GoneAfterItsLookup(requestHash)
+        coEvery { l1SendProbeService.observedTxContext(deferredTxidHex) } returns null
+        val intent = bip70PaymentIntent(
+            Address.fromString(networkParams, "yWdXnYxGbouNoo8yMvcbZmZ3Gdp6BpySxL"),
+            Coin.parseCoin("1.0"),
+            mockWebServer.url("/payment").toString(),
+            requestHash
+        )
+
+        try {
+            sendCoinsTaskRunner.resubmitAbandonedPayment(intent, wallet)
+            fail("a payment that is no longer on record and unseen was reported as paid")
+        } catch (e: IllegalStateException) {
+            assertTrue(e.message.orEmpty().contains("no longer on record"))
+        }
+        assertEquals(0, mockWebServer.requestCount)
+    }
+
     @Test
     fun `re-confirming an abandoned invoice posts the exact stored transaction and completes on ack`() = runBlocking {
         val stored = storeBackedPendingPayments()

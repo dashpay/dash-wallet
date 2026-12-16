@@ -204,6 +204,10 @@ import de.schildbach.wallet.util.toSha256Hash
  *   cutover nothing is committed into dashj; an SDK send the dashj sync diagnostic finds in a
  *   block arrives unstamped, and [correctedNet] (its SDK display row) keeps it from being
  *   announced.
+ * - [sdkOwnsL1] — the cutover is committed: the SDK announces every receive itself (its
+ *   `sdk_coins_received` notification), and dashj runs only as the sync diagnostic. Nothing dashj
+ *   delivers is announced then, so an SDK send it finds (unstamped, nothing commits it into dashj,
+ *   and valued by its change before the SDK's display row exists) can never read as a receive.
  * - [correctedNet] — the signed net effect on the wallet, SDK-corrected where a display row exists.
  *   Must be the SAME value the notification goes on to announce: reading it twice is what let the
  *   gate say "received" while the announced amount read "-0.0x" (MO-995).
@@ -211,8 +215,8 @@ import de.schildbach.wallet.util.toSha256Hash
  * Pre-cutover this changes nothing: a dashj-authored send is valued negative and already failed the
  * sign test, and a genuine receive is neither self-authored nor negative.
  */
-internal fun shouldAnnounceCoinsReceived(walletAuthored: Boolean, correctedNet: Coin): Boolean =
-    !walletAuthored && correctedNet.signum() > 0
+internal fun shouldAnnounceCoinsReceived(walletAuthored: Boolean, correctedNet: Coin, sdkOwnsL1: Boolean): Boolean =
+    !sdkOwnsL1 && !walletAuthored && correctedNet.signum() > 0
 
 /**
  * @author Andreas Schildbach
@@ -868,6 +872,15 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     @Volatile
     private var dashjHeldByCutover = false
 
+    @Inject lateinit var cutoverUiDataService: de.schildbach.wallet.service.platform.sdk.CutoverUiDataService
+
+    /**
+     * Whether the SDK owns L1 and announces receives itself: held by the cutover this launch, or
+     * the cutover committed while this launch's dashj engine was already running. Non-blocking:
+     * read on the wallet-listener thread.
+     */
+    private fun sdkAnnouncesReceives(): Boolean = dashjHeldByCutover || cutoverUiDataService.isCutoverActive()
+
     /** Whether the dashj-sync diagnostic toggle was on when the gate resolved. */
     @Volatile
     private var dashjSyncDiagnostic = false
@@ -1255,7 +1268,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                 // [amount] is the SDK-corrected net resolved once on the wallet-listener thread
                 // (see onCoinsReceived) — the SAME number the notification announces, so the gate
                 // and the announced value can no longer disagree.
-                if (!shouldAnnounceCoinsReceived(walletAuthored, amount)) {
+                if (!shouldAnnounceCoinsReceived(walletAuthored, amount, sdkOwnsL1 = sdkAnnouncesReceives())) {
                     if (walletAuthored) {
                         log.info("tx {} was authored by this wallet — not a receive, no notification", tx.txId)
                     }

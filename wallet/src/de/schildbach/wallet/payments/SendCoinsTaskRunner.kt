@@ -1905,10 +1905,15 @@ class SendCoinsTaskRunner @Inject constructor(
                     throw PaymentSubmissionPendingException(tx.txId.toString(), null)
                 PendingDirectPaymentVerifier.Reactivation.SETTLED -> {
                     // settled meanwhile (restoration found it on the network): that is the result.
-                    // After the cutover it was settled without a dashj commit, so the earlier
-                    // payment's own transaction is it.
+                    // After the cutover it is settled without a dashj commit, so the network's
+                    // sighting proves it: a record discarded because a conflicting spend made it
+                    // invalid is gone too, and must not read as paid.
                     wallet.getTransaction(tx.txId)?.let { return@withContext it }
-                    if (sdkL1SendService.cutoverCommittedOrUnknown() != false) return@withContext tx
+                    if (sdkL1SendService.cutoverCommittedOrUnknown() != false &&
+                        pendingPaymentVerifier.isTransactionOnNetwork(tx)
+                    ) {
+                        return@withContext tx
+                    }
                     throw IllegalStateException("the earlier payment for this request is no longer on record")
                 }
             }

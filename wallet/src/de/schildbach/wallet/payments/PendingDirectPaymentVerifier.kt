@@ -1528,6 +1528,15 @@ class PendingDirectPaymentVerifier @Inject constructor(
                 log.info("keeping the service already recorded for {}: {}", tx.txId, recordedService)
             }
         }
+        if (sdkOwnsL1 && payment.serviceName != null &&
+            metadataProvider.getTransactionMetadata(tx.txId.toTxId())?.service.isNullOrEmpty()
+        ) {
+            // With no dashj commit the metadata row comes from the SDK store, which can record the
+            // transaction after the network evidence arrived (an InstantSend lock seen first). The
+            // record is the only durable copy of the service until then: it stays, and the watch
+            // tries again on its next round.
+            throw IllegalStateException("payment ${tx.txId} is on the network but not attributed yet; keeping its record")
+        }
         val walletTx = if (sdkOwnsL1) tx else wallet.getTransaction(tx.txId) ?: tx
         // harmless if the merchant already broadcast it; makes sure the network has it otherwise.
         // A reservation still held is consumed through the engine that made it, and before the
