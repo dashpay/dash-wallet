@@ -28,6 +28,10 @@ import de.schildbach.wallet.service.platform.sdk.L1TxUiDirection
 import de.schildbach.wallet.service.platform.sdk.L1TxUiStatus
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetailProvider
+import de.schildbach.wallet.service.platform.sdk.SdkTxPresence
+import de.schildbach.wallet.util.toTxId
+import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.services.TransactionMetadataProvider
 import de.schildbach.wallet.ui.TransactionResultViewModel
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -74,6 +78,7 @@ class TransactionResultViewModelSourceTest {
     private val cutoverUiDataService = mockk<CutoverUiDataService>(relaxed = true)
     private val txDisplayCacheDao = mockk<TxDisplayCacheDao>(relaxed = true)
     private val dashPayProfileDao = mockk<DashPayProfileDao>(relaxed = true)
+    private val transactionMetadataProvider = mockk<TransactionMetadataProvider>(relaxed = true)
     private val row = MutableStateFlow<TxDisplayCacheEntry?>(null)
     private var viewModel: TransactionResultViewModel? = null
 
@@ -125,7 +130,7 @@ class TransactionResultViewModelSourceTest {
         every { cutoverUiDataService.cutoverOwnershipCommittedBlocking(any()) } returns cutOver
         every { cutoverUiDataService.cutoverOwnershipCommittedBlocking() } returns cutOver
         return TransactionResultViewModel(
-            transactionMetadataProvider = mockk(relaxed = true),
+            transactionMetadataProvider = transactionMetadataProvider,
             giftCardDao = mockk(relaxed = true),
             walletData = walletData,
             swapOrderDao = mockk(relaxed = true),
@@ -217,6 +222,7 @@ class TransactionResultViewModelSourceTest {
     @Test
     fun `after the cutover the history sheet shows dashj only for a transaction the SDK does not hold`() {
         coEvery { sdkTxDetailProvider.load(txId.toString()) } returns null
+        coEvery { sdkTxDetailProvider.presenceOf(txId.toTxId()) } returns SdkTxPresence.ABSENT
         val tx = mockk<Transaction>(relaxed = true)
         every { tx.txId } returns txId
         val wallet = mockk<Wallet>()
@@ -228,6 +234,64 @@ class TransactionResultViewModelSourceTest {
 
         assertEquals(tx, vm.transaction.awaitValue())
         assertNull(vm.sdkTxDetail.value)
+    }
+
+    @Test
+    fun `after the cutover a failed SDK read never selects the frozen dashj copy`() {
+        // The store could not be read: nothing says the SDK does not hold it, and the dashj copy
+        // of an SDK-authored send is wrong (dashj does not know its inputs). Wait for the SDK.
+        var stored: SdkTxDetail? = null
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } answers { stored }
+        coEvery { sdkTxDetailProvider.presenceOf(txId.toTxId()) } returns SdkTxPresence.UNAVAILABLE
+        val tx = mockk<Transaction>(relaxed = true)
+        every { tx.txId } returns txId
+        val wallet = mockk<Wallet>()
+        every { wallet.getTransaction(txId) } returns tx
+        every { walletData.wallet } returns wallet
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId)
+        runBlocking { coVerify(timeout = 5_000) { sdkTxDetailProvider.presenceOf(txId.toTxId()) } }
+
+        stored = detail()
+        row.value = displayRow(statusText = "Sent")
+
+        assertEquals(detail(), vm.sdkTxDetail.awaitValue())
+        assertNull(vm.transaction.value)
+        verify(exactly = 0) { walletData.wallet }
+    }
+
+    @Test
+    fun `after the cutover a transaction with no display row of its own shows its metadata's rate`() {
+        // A CoinJoin group member: grouping replaces its own display row with the group's.
+        assertMetadataRateShown(storedRate = "25.50")
+    }
+
+    @Test
+    fun `a metadata rate stored by the older writer as smallest-unit digits reads the same`() {
+        assertMetadataRateShown(storedRate = "2550000000")
+    }
+
+    private fun assertMetadataRateShown(storedRate: String) {
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail()
+        coEvery { transactionMetadataProvider.observeTransactionMetadata(txId.toTxId()) } returns flowOf(
+            TransactionMetadata(
+                txId = txId.toTxId(),
+                timestamp = 1_700_000_000_000L,
+                value = org.dash.wallet.common.money.Coin.valueOf(-100_226L),
+                type = org.dash.wallet.common.transactions.TransactionCategory.Sent,
+                currencyCode = "EUR",
+                rate = storedRate
+            )
+        )
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, awaitSdkRow = true)
+
+        val sheet = runBlocking { withTimeout(5_000) { vm.sdkTxSheet.first { it?.exchangeRate != null } } }
+        assertEquals("EUR", sheet?.exchangeRate?.fiat?.currencyCode)
+        // 25.50 EUR per DASH, in the eight-decimal smallest unit
+        assertEquals(2_550_000_000L, sheet?.exchangeRate?.fiat?.value)
     }
 
     @Test

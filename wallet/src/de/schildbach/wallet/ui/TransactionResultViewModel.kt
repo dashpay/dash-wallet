@@ -42,6 +42,7 @@ import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetailState
 import de.schildbach.wallet.service.platform.sdk.platformActivityDetailFeed
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetailProvider
+import de.schildbach.wallet.service.platform.sdk.SdkTxPresence
 import de.schildbach.wallet.service.platform.sdk.sdkTxDetailFeed
 import de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalRequest
 import de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService
@@ -122,6 +123,8 @@ class TransactionResultViewModel @Inject constructor(
     val sdkTxDetail: StateFlow<SdkTxDetail?>
         get() = _sdkTxDetail
 
+    private val _transactionMetadata: MutableStateFlow<TransactionMetadata?> = MutableStateFlow(null)
+
     /** The fiat rate the transaction's display row records ([followSdkDetail]); null = none. */
     private val _sdkRowRate = MutableStateFlow<org.bitcoinj.utils.ExchangeRate?>(null)
 
@@ -130,8 +133,9 @@ class TransactionResultViewModel @Inject constructor(
 
     /**
      * What the sheet shows for a transaction served from the SDK store: the detail, the fiat
-     * rate of its display row (the rate its Home row shows) and the DashPay contact that row
-     * names. Null until [sdkTxDetail] is.
+     * rate of its display row (the rate its Home row shows; else the rate its metadata records,
+     * for a transaction with no row of its own, such as a member of a CoinJoin group) and the
+     * DashPay contact that row names. Null until [sdkTxDetail] is.
      */
     data class SdkTxSheet(
         val detail: SdkTxDetail,
@@ -140,8 +144,8 @@ class TransactionResultViewModel @Inject constructor(
     )
 
     val sdkTxSheet: StateFlow<SdkTxSheet?> =
-        combine(_sdkTxDetail, _sdkRowRate, _sdkContact) { detail, rate, contact ->
-            detail?.let { SdkTxSheet(it, rate, contact) }
+        combine(_sdkTxDetail, _sdkRowRate, _sdkContact, _transactionMetadata) { detail, rowRate, contact, metadata ->
+            detail?.let { SdkTxSheet(it, rowRate ?: metadata?.storedExchangeRateOrNull(), contact) }
         }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /**
@@ -209,7 +213,6 @@ class TransactionResultViewModel @Inject constructor(
         }
     }
 
-    private val _transactionMetadata: MutableStateFlow<TransactionMetadata?> = MutableStateFlow(null)
     val transactionMetadata
         get() = _transactionMetadata.filterNotNull()
 
@@ -369,7 +372,9 @@ class TransactionResultViewModel @Inject constructor(
             val first = if (awaitSdkRow) null else withContext(Dispatchers.IO) { loadSdkDetailOrNull(txId) }
             if (first != null) {
                 publishSdkDetail(txId, first)
-            } else if (!awaitSdkRow) {
+            } else if (!awaitSdkRow && withContext(Dispatchers.IO) { sdkPresenceOf(txId) } == SdkTxPresence.ABSENT) {
+                // Only a store that answered "not held": a failed or stub read waits for the SDK,
+                // never shows the frozen dashj copy of a transaction the SDK may hold.
                 val tx = withContext(Dispatchers.IO) { walletData.wallet?.getTransaction(txId) }
                 if (tx != null) {
                     showDashjTransaction(tx)
@@ -448,6 +453,31 @@ class TransactionResultViewModel @Inject constructor(
         if (first) {
             _shownTxId.value = txId
             monitorTransactionMetadata(txId)
+        }
+    }
+
+    private suspend fun sdkPresenceOf(txId: Sha256Hash): SdkTxPresence =
+        try {
+            sdkTxDetailProvider.presenceOf(txId.toTxId())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            log.warn("SDK presence lookup failed ({})", t.javaClass.simpleName)
+            SdkTxPresence.UNAVAILABLE
+        }
+
+    /** The fiat rate this metadata records, or null when it has none or it cannot be read. */
+    private fun TransactionMetadata.storedExchangeRateOrNull(): org.bitcoinj.utils.ExchangeRate? {
+        val code = currencyCode ?: return null
+        val value = rate ?: return null
+        return try {
+            // decimalRateString: an older writer stored the digits of the smallest unit
+            org.bitcoinj.utils.ExchangeRate(
+                org.bitcoinj.core.Coin.COIN,
+                org.bitcoinj.utils.Fiat.parseFiat(code, de.schildbach.wallet.service.decimalRateString(value))
+            )
+        } catch (e: RuntimeException) {
+            null
         }
     }
 
@@ -562,6 +592,16 @@ class TransactionResultViewModel @Inject constructor(
     }
 
     fun topUpStatus(txId: Sha256Hash): Flow<TopUp?> = topUpsDao.observe(txId)
+
+    /**
+     * Credited state of a top-up for the SDK sheet: a legacy top-up's own `topups` row decides
+     * it, as on the dashj path; one without a row is an SDK top-up ([sdkTopUpCredited]). Null
+     * when it is not a top-up or the state cannot be told.
+     */
+    suspend fun topUpCredited(txId: Sha256Hash): Boolean? {
+        val legacy = topUpsDao.observe(txId).first()
+        return if (legacy != null) legacy.used() else sdkTopUpCredited(txId)
+    }
 
     /**
      * Credited state for an SDK-era top-up (which has no `topups`-table

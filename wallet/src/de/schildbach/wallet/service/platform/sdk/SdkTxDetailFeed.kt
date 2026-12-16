@@ -37,9 +37,10 @@ internal val SDK_TX_DETAIL_MAX_POLL: Duration = 15.seconds
  *
  * Reads [load] at once, again on every [refreshSignals] tick (the transaction's own display
  * row changing: the engine's IS lock or block flips it, and the SDK pipeline inserts it), and,
- * while [load] has not yet found the transaction, also on a timer that starts at [firstPoll] and
- * doubles up to [maxPoll]. So a sheet opened before the SDK has recorded a fresh send fills in
- * when the row lands instead of staying blank, and a missed signal costs at most one poll.
+ * while its latest read found nothing, also on a timer that starts at [firstPoll] and doubles up
+ * to [maxPoll]. So a sheet opened before the SDK has recorded a fresh send fills in when the row
+ * lands instead of staying blank, a read that failed after a signal is retried rather than left
+ * stale until the next signal, and a missed signal costs at most one poll.
  *
  * Emits only details [load] found, and only when one differs from the last emitted: a later
  * null (a failed read, a removed row) keeps what is shown. Never completes on its own; collect
@@ -61,10 +62,11 @@ fun sdkTxDetailFeed(
             last = detail
             send(detail)
         }
-        if (last == null) {
+        if (detail == null) {
             withTimeoutOrNull(poll) { wake.receive() }
             poll = minOf(poll * 2, maxPoll)
         } else {
+            poll = firstPoll
             wake.receive()
         }
     }

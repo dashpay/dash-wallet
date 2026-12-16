@@ -940,13 +940,15 @@ class TransactionResultViewBinder(
     }
 
     /**
-     * Refresh the Platform-credits row of an SDK-era top-up bound via
-     * [bindSdkDetail] once its credited state is known (lock gone from the
-     * SDK's recovery queue = credited). No-op for non-top-up details.
+     * Refresh the Platform-credits row of a top-up bound via [bindSdkDetail]
+     * once its credited state is known (a legacy top-up's `topups` row, else
+     * its lock gone from the SDK's recovery queue = credited). Remembered and
+     * applied by the next [bindSdkDetail]; no-op for non-top-up details.
      */
     fun setSdkTopUpState(error: Boolean, completed: Boolean) {
-        if (sdkAssetLockKind != AssetLockKind.TOPUP) return
+        // Kept even before the detail is bound: [bindSdkDetail] applies it then.
         sdkTopUpState = error to completed
+        if (sdkAssetLockKind != AssetLockKind.TOPUP) return
         binding.transactionOutputOpReturnsContainer.removeAllViews()
         binding.transactionOutputOpReturnsContainer.isVisible = true
         val opReturnView = LayoutInflater.from(context).inflate(

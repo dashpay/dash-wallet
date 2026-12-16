@@ -219,13 +219,18 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
                 // (lock still queued = pending, gone = credited).
                 viewModel.topUpComplete = topUp?.used() == true ||
                     (topUp == null && viewModel.sdkTopUpCredited(txId) == true)
-                viewModel.transaction.value?.let {
+                val tx = viewModel.transaction.value
+                if (tx != null) {
                     transactionResultViewBinder.setSentToReturn(
-                        it.versionShort,
-                        it.type,
+                        tx.versionShort,
+                        tx.type,
                         viewModel.topUpError,
                         viewModel.topUpComplete
                     )
+                } else {
+                    // The SDK sheet's Platform-credits row (applied when it is bound): a legacy
+                    // top-up's own row decides it, as on the dashj path.
+                    transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, viewModel.topUpComplete)
                 }
             }
         }
@@ -234,11 +239,10 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
     private fun bindSdkSheet(sheet: TransactionResultViewModel.SdkTxSheet) {
         transactionResultViewBinder.bindSdkDetail(sheet.detail, sheet.contact, sheet.exchangeRate)
 
-        // SDK top-up: swap the OP_RETURN row's pending label for
-        // "Platform credits" once the credits have landed.
+        // A top-up's Platform-credits row, read again on each bind: credits land after the lock.
         viewLifecycleOwner.lifecycleScope.launch {
-            viewModel.sdkTopUpCredited(txId)?.let { credited ->
-                transactionResultViewBinder.setSdkTopUpState(error = false, completed = credited)
+            viewModel.topUpCredited(txId)?.let { credited ->
+                transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, credited)
             }
         }
         contentBinding.openExplorerCard.setOnClickListener { viewOnBlockExplorer() }

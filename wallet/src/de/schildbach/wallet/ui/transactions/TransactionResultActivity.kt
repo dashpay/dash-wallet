@@ -249,12 +249,18 @@ class TransactionResultActivity : LockScreenActivity() {
                 // (lock still queued = pending, gone = credited).
                 viewModel.topUpComplete = topUp?.used() == true ||
                     (topUp == null && viewModel.sdkTopUpCredited(txId) == true)
-                transactionResultViewBinder.setSentToReturn(
-                    viewModel.transaction.value?.versionShort ?: Transaction.SPECIAL_VERSION,
-                    viewModel.transaction.value?.type ?: Transaction.Type.TRANSACTION_ASSET_LOCK,
-                    viewModel.topUpError,
-                    viewModel.topUpComplete
-                )
+                // The SDK sheet's Platform-credits row, now or when the sheet is bound: a legacy
+                // top-up's own row decides it, as on the dashj path.
+                transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, viewModel.topUpComplete)
+                // The SDK sheet keeps its own outputs; only the dashj sheet is rebuilt here.
+                if (viewModel.sdkTxDetail.value == null) {
+                    transactionResultViewBinder.setSentToReturn(
+                        viewModel.transaction.value?.versionShort ?: Transaction.SPECIAL_VERSION,
+                        viewModel.transaction.value?.type ?: Transaction.Type.TRANSACTION_ASSET_LOCK,
+                        viewModel.topUpError,
+                        viewModel.topUpComplete
+                    )
+                }
             }
         }
     }
@@ -266,18 +272,17 @@ class TransactionResultActivity : LockScreenActivity() {
             transactionResultViewBinder.setTransactionIcon(R.drawable.check_animated)
         }
         transactionResultViewBinder.bindSdkDetail(sheet.detail, sheet.contact, sheet.exchangeRate)
+
+        // A top-up's Platform-credits row, read again on each bind: credits land after the lock.
+        lifecycleScope.launch {
+            viewModel.topUpCredited(txId)?.let { credited ->
+                transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, credited)
+            }
+        }
         transactionResultViewBinder.setPaymentMemo(
             intent.getStringExtra(EXTRA_PAYMENT_MEMO),
             intent.getStringExtra(EXTRA_PAYEE_VERIFIED_BY)
         )
-
-        // SDK top-up: swap the OP_RETURN row's pending label for
-        // "Platform credits" once the credits have landed.
-        lifecycleScope.launch {
-            viewModel.sdkTopUpCredited(txId)?.let { credited ->
-                transactionResultViewBinder.setSdkTopUpState(error = false, completed = credited)
-            }
-        }
         contentBinding.openExplorerCard.setOnClickListener {
             viewOnExplorerByTxId(sheet.detail.txIdDisplayHex)
         }

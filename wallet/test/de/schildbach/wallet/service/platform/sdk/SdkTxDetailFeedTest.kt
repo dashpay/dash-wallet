@@ -131,19 +131,32 @@ class SdkTxDetailFeedTest {
     }
 
     @Test
-    fun `a later failed read keeps what is shown`() = runTest {
+    fun `a later failed read keeps what is shown and is retried until a read succeeds`() = runTest {
+        // A display-row correction can be the last signal: a read that fails on it must not
+        // leave the sheet on the old detail until some other signal comes.
         val signals = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
         var stored: SdkTxDetail? = detail()
+        var reads = 0
         val shown = mutableListOf<SdkTxDetail>()
-        val job = launch { sdkTxDetailFeed(load = { stored }, refreshSignals = signals).collect { shown += it } }
+        val job = launch {
+            sdkTxDetailFeed(load = { reads++; stored }, refreshSignals = signals, firstPoll = 1.seconds)
+                .collect { shown += it }
+        }
         runCurrent()
 
-        stored = null
+        stored = null // the read on the correction's signal fails
         signals.tryEmit(Unit)
         runCurrent()
-        advanceTimeBy(60_000) // and no polling resumes
-
         assertEquals(listOf(detail()), shown)
+
+        stored = detail(L1TxUiStatus.IN_BLOCK) // the corrected detail, readable again
+        advanceTimeBy(1_001)
+
+        assertEquals(listOf(detail(), detail(L1TxUiStatus.IN_BLOCK)), shown)
+        // found again: polling stops until the next signal
+        val readsWhenFound = reads
+        advanceTimeBy(60_000)
+        assertEquals(readsWhenFound, reads)
         job.cancel()
     }
 }
