@@ -20,7 +20,25 @@ package de.schildbach.wallet.ui.main
 import android.os.Bundle
 
 /** A destination [MainActivity] is asked to open: its navigation [id] and [args]. */
-internal class RequestedDestination(val id: Int, val args: Bundle?)
+internal class RequestedDestination(val id: Int, val args: Bundle?) {
+    /**
+     * One bundle for the saved state, so the saved-state size guard (LockScreenActivity), which
+     * drops whole entries, drops the id with its arguments: an id restored without them would
+     * open a contact's payment for no one.
+     */
+    fun toBundle(): Bundle = Bundle().apply {
+        putInt(KEY_ID, id)
+        putBundle(KEY_ARGS, args)
+    }
+
+    companion object {
+        private const val KEY_ID = "id"
+        private const val KEY_ARGS = "args"
+
+        fun fromBundle(bundle: Bundle?): RequestedDestination? =
+            bundle?.getInt(KEY_ID, 0)?.takeIf { it != 0 }?.let { RequestedDestination(it, bundle.getBundle(KEY_ARGS)) }
+    }
+}
 
 /**
  * Which destination [MainActivity] opens while it is created, if any: [requested], the one its

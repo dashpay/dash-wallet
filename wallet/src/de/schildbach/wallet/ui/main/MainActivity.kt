@@ -103,7 +103,6 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         private const val EXTRA_NAVIGATION_ARGS = "extra_destination_args"
         private const val EXTRA_SCANNED_DASH_CONNECT = "extra_scanned_dash_connect"
         private const val STATE_PENDING_DESTINATION = "pending_destination"
-        private const val STATE_PENDING_DESTINATION_ARGS = "pending_destination_args"
 
         fun createIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
@@ -262,9 +261,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             // An intent delivered while this screen waited for the wallet load came after its
             // saved state, so it was never handled: handled as on a fresh start.
             deliveredWhileWaiting = intentDeliveredWhileWaiting,
-            restoredPending = savedInstanceState?.getInt(STATE_PENDING_DESTINATION, 0)
-                ?.takeIf { it != 0 }
-                ?.let { RequestedDestination(it, savedInstanceState.getBundle(STATE_PENDING_DESTINATION_ARGS)) }
+            restoredPending = RequestedDestination.fromBundle(savedInstanceState?.getBundle(STATE_PENDING_DESTINATION))
         )
 
         // Prevent showing dialog twice or more when activity is recreated (e.g: rotating device, etc)
@@ -494,15 +491,15 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     override val handlesNewIntents: Boolean = true
 
     override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        // A screen waiting for the launch's wallet load never set itself up: the state it holds
-        // for the screen created again (LaunchWalletLoadWait, put by super) keeps that state's
-        // own pending destination, which this instance's default would overwrite.
-        if (skippedWalletSetup) return
-        pendingDestination?.let {
-            outState.putInt(STATE_PENDING_DESTINATION, it.id)
-            outState.putBundle(STATE_PENDING_DESTINATION_ARGS, it.args)
+        // Put before super: LockScreenActivity's saved-state size guard runs there and must
+        // measure the arguments too, which an exported launch intent supplies. A screen waiting
+        // for the launch's wallet load never set itself up: the state it holds for the screen
+        // created again (LaunchWalletLoadWait, put by super) keeps that state's own pending
+        // destination.
+        if (!skippedWalletSetup) {
+            pendingDestination?.let { outState.putBundle(STATE_PENDING_DESTINATION, it.toBundle()) }
         }
+        super.onSaveInstanceState(outState)
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -513,6 +510,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         // activity replays getIntent() when it is recreated, so the extras
         // handleIntent consumes must be consumed from that same instance.
         setIntent(intent)
+        // The newer intent is what the user asked for last, whatever it opens (Connections, an
+        // invite, its own destination): a destination still waiting for its cold-start retry is
+        // dropped, as the retry itself is, so a recreated screen does not reopen it over this.
+        pendingDestination = null
         handleIntent(intent)
     }
 
