@@ -19,7 +19,6 @@ package org.dash.wallet.features.exploredash.ui.dashspend
 
 import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
 import android.util.Patterns
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -55,29 +54,6 @@ import retrofit2.HttpException
 class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_auth) {
     companion object {
         private val log = LoggerFactory.getLogger(DashSpendUserAuthFragment::class.java)
-
-        /** How long "Send a new code" stays off after a code was sent: CardsRelay allows 5 codes an hour. */
-        private const val RESEND_COOLDOWN_SECONDS = 30
-
-        /** The longest wait honoured: CardsRelay's code limit resets within the hour. */
-        private const val MAX_RESEND_HOLD_SECONDS = 3600
-        private const val KEY_RESEND_AVAILABLE_AT = "resend_available_at"
-    }
-
-    /**
-     * When "Send a new code" may be used again, in [SystemClock.elapsedRealtime] millis. Kept by the fragment
-     * and in its saved state, so recreating the view or the activity does not lift the wait.
-     */
-    private var resendAvailableAt = 0L
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        resendAvailableAt = savedInstanceState?.getLong(KEY_RESEND_AVAILABLE_AT) ?: 0L
-    }
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        outState.putLong(KEY_RESEND_AVAILABLE_AT, resendAvailableAt)
     }
 
     private val binding by viewBinding(FragmentDashSpendUserAuthBinding::bind)
@@ -165,7 +141,6 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                 if (args.service == GiftCardProviderType.CardsRelay) {
                     binding.resendCodeButton.isVisible = true
                     binding.resendCodeButton.setOnClickListener { resendCode(args.service) }
-                    applyResendHold()
                 }
             }
             else -> {}
@@ -207,6 +182,10 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
     }
 
     private fun continueAction() {
+        // one request at a time: a code being checked and a new code being sent would race on this screen
+        if (resendJob?.isActive == true) {
+            return
+        }
         showLoading()
         val input = binding.input.text.toString()
         when (args.authType) {
@@ -334,22 +313,21 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
 
     private var resendJob: Job? = null
 
-    /** Emails a new code (CardsRelay). The button stays off while it runs and for a while after. */
+    /**
+     * Emails a new code (CardsRelay). Not while a code is being checked, and the code can't be checked while
+     * this runs. CardsRelay enforces the limit on codes (5 per email per hour) and says how long to wait.
+     */
     private fun resendCode(provider: GiftCardProviderType) {
-        if (resendJob?.isActive == true) {
+        if (resendJob?.isActive == true || binding.continueButtonLoading.isVisible) {
             return
         }
         binding.resendCodeButton.isEnabled = false
-        // held from the start: if the view goes while the request is out, the code may still have been sent
-        resendAvailableAt = SystemClock.elapsedRealtime() + RESEND_COOLDOWN_SECONDS * 1000L
+        binding.continueButton.isClickable = false
         // View-scoped for the same reason as authUser().
         resendJob = viewLifecycleOwner.lifecycleScope.launch {
-            var cooldownSeconds = 0
             try {
                 if (viewModel.resendCode(provider)) {
-                    applyNewValue("")
                     binding.descLabel.setText(R.string.sign_in_new_code_sent)
-                    cooldownSeconds = RESEND_COOLDOWN_SECONDS
                 } else {
                     // no email to send it to: the sign-in has to start again
                     showVerifyError(getString(R.string.login_error_title, provider.name))
@@ -360,38 +338,13 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                 log.error(
                     "DashSpend: sending a new code failed for ${provider.name}: ${e::class.simpleName} - ${e.message}"
                 )
-                val signInError = signInErrorOf(provider, e)
                 showVerifyError(
-                    signInError?.let { signInErrorMessage(it, provider, isCodeStep = true) }
+                    signInErrorOf(provider, e)?.let { signInErrorMessage(it, provider, isCodeStep = true) }
                         ?: getString(R.string.loading_error)
                 )
-                cooldownSeconds = when (signInError) {
-                    is CardsRelaySignInError.RateLimited -> signInError.wait?.seconds ?: 0
-                    is CardsRelaySignInError.TooManyAttempts -> signInError.wait?.seconds ?: 0
-                    else -> 0
-                }
             }
-            resendAvailableAt = SystemClock.elapsedRealtime() +
-                cooldownSeconds.coerceIn(0, MAX_RESEND_HOLD_SECONDS) * 1000L
-            applyResendHold()
-        }
-    }
-
-    private var resendHoldJob: Job? = null
-
-    /** Turns "Send a new code" off until [resendAvailableAt], and back on then. */
-    private fun applyResendHold() {
-        resendHoldJob?.cancel()
-        // capped: after a reboot the clock restarts, and a saved deadline could look far away
-        val remaining = (resendAvailableAt - SystemClock.elapsedRealtime())
-            .coerceIn(0L, MAX_RESEND_HOLD_SECONDS * 1000L)
-        binding.resendCodeButton.isEnabled = remaining == 0L
-        if (remaining > 0L) {
-            // View-scoped: it touches the binding
-            resendHoldJob = viewLifecycleOwner.lifecycleScope.launch {
-                delay(remaining)
-                binding.resendCodeButton.isEnabled = true
-            }
+            binding.resendCodeButton.isEnabled = true
+            binding.continueButton.isClickable = true
         }
     }
 
