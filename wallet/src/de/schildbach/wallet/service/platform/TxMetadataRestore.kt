@@ -18,7 +18,8 @@
 package de.schildbach.wallet.service.platform
 
 import android.text.format.DateUtils
-import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import com.google.common.base.Stopwatch
 import com.google.zxing.BarcodeFormat
 import de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao
@@ -83,7 +84,7 @@ internal class TxMetadataRestore(
         state.update { if (it.phase == Phase.IDLE) it else change(it) }
     }
 
-    private val readProgress = object : TxMetadataReadProgress {
+    private fun readProgress(retryIds: Set<String>) = object : TxMetadataReadProgress(retryIds) {
         override fun pageFetched(count: Int, unreadable: Int, last: Boolean) = report {
             it.copy(
                 phase = if (last) Phase.DECRYPTING else Phase.FETCHING,
@@ -92,6 +93,10 @@ internal class TxMetadataRestore(
                 checked = it.checked + unreadable,
                 skipped = it.skipped + unreadable
             )
+        }
+
+        override fun retryFetched(readable: Boolean) = report {
+            if (readable) it.copy(fetched = it.fetched + 1) else it.copy(skipped = it.skipped + 1)
         }
 
         override fun documentChecked(readable: Boolean) = report {
@@ -125,17 +130,29 @@ internal class TxMetadataRestore(
         config: DashPayConfig,
         fetch: suspend (Long, TxMetadataReadProgress) -> Map<SdkTxMetadataDocument, List<TxMetadataItem>>
     ) {
-        val completed = booleanPreferencesKey("tx_metadata_atomic_import_rescan_v1_$owner")
-        val rescan = config.getPreservingErrors(completed) != true
+        // The previous boolean marker could not identify documents skipped by older builds.
+        // Discover those once. The timestamp also covers histories with no importable rows.
+        val checkpoint = longPreferencesKey("tx_metadata_restore_v2_$owner")
+        val retryKey = stringSetPreferencesKey("tx_metadata_unreadable_$owner")
+        val scannedThrough = config.getPreservingErrors(checkpoint)
+        val retryIds = config.getPreservingErrors(retryKey).orEmpty()
+        val progress = readProgress(retryIds)
         val watch = Stopwatch.createStarted()
-        val latest = if (documents.countAllRequests() == 0) 0L else documents.getLastTimestamp()
+        val importedThrough = if (documents.countAllRequests() == 0) 0L else documents.getLastTimestamp()
+        val latest = maxOf(importedThrough, scannedThrough ?: 0L)
         val overlap = 10 * DateUtils.MINUTE_IN_MILLIS
         val incrementalSince = if (latest < System.currentTimeMillis() - overlap) latest else latest - overlap
-        val since = if (rescan) 0L else incrementalSince
+        val since = if (scannedThrough == null) 0L else incrementalSince
         report { it.copy(phase = Phase.FETCHING) }
-        val items = fetch(since, readProgress)
+        val items = fetch(since, progress)
         currentCoroutineContext().ensureActive()
-        report { it.copy(phase = Phase.PREPARING, fetched = items.size + it.skipped) }
+        // Room may advance the incremental window on the very first commit. Persist new
+        // gaps first, but retain recovered IDs until every document transaction commits.
+        val journal = retryIds + progress.unreadableIds
+        if (journal != retryIds) config.set(retryKey, journal)
+        val remaining = journal.toMutableSet()
+        if (remaining.isNotEmpty()) items.keys.forEach { remaining.remove(it.id) }
+        report { it.copy(phase = Phase.PREPARING, fetched = maxOf(it.fetched, items.size), skipped = remaining.size) }
         val pending = pendingTxMetadata(items) { documents.importedTxIds(it.id).toSet() }
         report { it.copy(phase = Phase.IMPORTING, pending = pending.size) }
         var applied = 0
@@ -169,11 +186,13 @@ internal class TxMetadataRestore(
             }
         }
         report { it.copy(phase = Phase.FINALIZING) }
-        // Never mark a failed or interrupted sweep complete. Retrying from zero is safe because
-        // each committed (document, transaction) pair is rechecked in the Room transaction.
-        if (rescan) {
-            currentCoroutineContext().ensureActive()
-            config.set(completed, true)
+        currentCoroutineContext().ensureActive()
+        val through = maxOf(latest, progress.latestPageTimestamp)
+        if (through != scannedThrough || remaining != journal) {
+            config.editPreferences { prefs ->
+                prefs[checkpoint] = through
+                if (remaining.isEmpty()) prefs.remove(retryKey) else prefs[retryKey] = remaining
+            }
         }
         log.info(
             "TxMetadata fetch summary: {} document(s) at or after {}, {} applied, {} stored item(s); took {}",

@@ -1,6 +1,6 @@
 # txMetadata migration plan for `feat/kotlin-sdk-phase-2`
 
-**Updated:** 2026-12-15
+**Updated:** 2026-12-16
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
@@ -208,6 +208,36 @@ A separate emulator check used simulated status values on the real Compose setti
 
 Run `TxMetadataTiedRestoreTest` with the focused instrumentation setup in [Running the read checks](#running-the-read-checks). The [restore tests](../wallet/test/de/schildbach/wallet/service/platform/TxMetadataRestoreTest.kt) also check a failed incremental refresh after a previous success, cancellation during import, unreadable documents and failure to save the marker.
 
+## Unreadable document recovery, 2026-12-16
+
+The [restore coordinator](../wallet/src/de/schildbach/wallet/service/platform/TxMetadataRestore.kt) now saves an identity-specific set of unreadable document IDs in DataStore. It records new IDs before the first Room commit, so a crash after importing a newer document cannot hide an older gap. After all document transactions finish, one DataStore edit removes recovered IDs and records the latest scanned timestamp. A failed page still aborts the sweep. A key resolver failure also aborts, since it can affect the entire wallet.
+
+The earlier boolean completion marker did not contain skipped IDs. Each identity gets one history scan on upgrade to the new checkpoint. Even if every payload is unreadable, a valid Platform `$updatedAt` advances the next inclusive query window. The existing ten-minute overlap still applies to recent history.
+
+On each subsequent sync the [reader](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueries.kt) checks which IDs already appeared in normal pages. For each remaining ID it makes one int05 `documents.fetch` request against the same contract and document type, checks the returned ID and owner, and uses the normal decoder and importer. A missing, mismatched or malformed response stays pending. Recovered historical data only fills gaps. The wallet shows an incomplete restore while any IDs are outstanding. A permanently unreadable ID costs at most one extra lookup per sweep.
+
+The [Android fixture](../wallet/androidTest/de/schildbach/wallet/service/platform/sdk/TxMetadataTiedRestoreTest.kt) used controlled SDK responses, a real encrypted legacy batch, the int05 key helper, DataStore and an isolated on-disk Room database. Four separate emulator processes used the same run ID. The oldest two documents had invalid base64 and a truncated envelope respectively. Only the second became readable.
+
+| Process | Query lower bound (ms) | ID lookups | Outstanding IDs | Stored rows |
+| --- | ---: | ---: | ---: | ---: |
+| Initial scan | 0 | 0 | 2 | 1 |
+| One lookup fails offline, a newer document arrives | 1780086400000 | 2 | 2 | 2 |
+| Previously truncated document decodes | 1780086400001 | 2 | 1 | 3 |
+| Only the permanently malformed ID remains | 1780086400001 | 1 | 1 | 3 |
+
+Run the full `TxMetadataTiedRestoreTest` class for the same checks with a database reopen between steps. To force fresh processes after installing the focused instrumentation APK, use the following commands on a disposable testnet emulator.
+
+```sh
+RUN=$(uuidgen)
+for STEP in 0 1 2 3; do
+  adb -s "$SERIAL" shell am force-stop hashengineering.darkcoin.wallet_test
+  adb -s "$SERIAL" shell am instrument -w \
+    -e class 'de.schildbach.wallet.service.platform.sdk.TxMetadataTiedRestoreTest#retriesUnreadableDocumentsOutsideTheWindow' \
+    -e retryRun "$RUN" -e retryPhase "$STEP" \
+    hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+done
+```
+
 ## Production publisher and legacy testnet readback, 2026-12-15
 
 The production writer derives each batch’s key using `SdkTxMetadataKeys.withKey`, encrypts the version 1 protobuf with a fresh IV, and submits the indices and ciphertext through int05 `DocumentTransactions.create`. The Android instrumentation test called this writer with a synthetic transaction and received document **`J8PEf3Zcdpb6bVFcVa6LXye763J6bvdRYqPVRmeCQoM4`**. [Publisher](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataPublisher.kt)
@@ -339,6 +369,7 @@ python3 scripts/test-tx-metadata-broadcast.py --serial "$serial" --owner "$owner
 - [x] Commit each document atomically, preserve local changes and batched SDK lookups, and deduplicate by document and transaction ID. Verify restart and overlap with 101 documents sharing one timestamp. [Device results](#atomic-restore-after-process-death-2026-12-16)
 - [x] Rescan once per identity to recover partial imports older than the incremental window. [One-time history scan](#one-time-history-scan-2026-12-16)
 - [x] Show restore progress and failures. Verify a failed page cannot report completion, advance the watermark or consume the retry window. [Failure and retry results](#restore-progress-and-page-failures-2026-12-16)
+- [x] Persist unreadable document IDs per identity and retry them independently across restarts. Verify one permanently malformed document does not restart the full scan. [Retry results](#unreadable-document-recovery-2026-12-16)
 - [ ] Route the existing settings, worker, ticker, and on-demand refresh calls through the new source. Continue to honor wallet reset/cancellation and identity availability gates.
 
 ### 7. Replace publishing and retire the legacy dependency

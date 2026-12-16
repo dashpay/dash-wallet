@@ -25,6 +25,7 @@ import de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao
 import de.schildbach.wallet.database.dao.TransactionMetadataDao
 import de.schildbach.wallet.rates.ExchangeRatesRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus
 import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.TransactionMetadataSaveQueue
 import de.schildbach.wallet.ui.more.TransactionMetadataSettingsViewModel
@@ -39,6 +40,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -178,6 +180,7 @@ class DashPayConfigTransactionMetadataSettingsTest {
         },
         transactionMetadataChangeCacheDao = mockk<TransactionMetadataChangeCacheDao>(),
         platformSyncService = mockk<PlatformSyncService> {
+            every { txMetadataRestoreStatus } returns MutableStateFlow(TxMetadataRestoreStatus())
             coEvery { getUnsavedTransactions() } returns Pair(emptyList(), 0L)
         },
         saveQueue = TransactionMetadataSaveQueue(scope),

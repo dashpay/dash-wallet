@@ -96,6 +96,38 @@ class SdkTxMetadataQueriesTest {
     }
 
     @Test
+    fun retriesOnlyMissingIdsAndIsolatesFailedOrMismatchedResponses() = runBlocking {
+        val ids = (1..7).map { id(it).toString() }
+        val progress = object : TxMetadataReadProgress(ids.toSet()) {
+            override fun pageFetched(count: Int, unreadable: Int, last: Boolean) = Unit
+            override fun documentChecked(readable: Boolean) = Unit
+            override fun retryFetched(readable: Boolean) = Unit
+        }
+        val malformed = document(2, byteArrayOf()).apply { addProperty("encryptedMetadata", "!!") }
+        val calls = mutableListOf<String>()
+        val result = readTxMetadataPages(owner, TIME, progress, fetchById = { requested ->
+            calls += requested
+            when (requested) {
+                ids[2] -> null
+                ids[3] -> throw java.io.IOException("offline")
+                ids[4] -> document(99, ByteArray(33)).toString()
+                ids[5] -> document(6, ByteArray(33)).apply { addProperty("\$ownerId", id(44).toString()) }.toString()
+                ids[6] -> document(7, ByteArray(33)).apply { addProperty("\$updatedAt", TIME - 1) }.toString()
+                else -> throw AssertionError("duplicate read")
+            }
+        }) { _, _, _, _ -> page(listOf(document(1, ByteArray(33)), malformed)) }
+        assertEquals(ids.drop(2), calls)
+        assertEquals(listOf(ids.last(), ids.first()), result.map { it.id })
+        assertEquals(ids.subList(1, 6).toSet(), progress.unreadableIds)
+        assertEquals(TIME, progress.latestPageTimestamp)
+        val cancelled = kotlinx.coroutines.CancellationException("stop")
+        val failed = runCatching {
+            readTxMetadataPages(owner, TIME, progress, fetchById = { throw cancelled }) { _, _, _, _ -> page(emptyList()) }
+        }
+        assertSame(cancelled, failed.exceptionOrNull())
+    }
+
+    @Test
     fun failedSecondPageDoesNotReturnAPartialSweep() = runBlocking {
         val first = (1..100).map { document(it, ByteArray(32)) }
         coEvery { sdk.documents.search(contract, "txMetadata", where, order, 100, startAfter = null) } returns page(first)

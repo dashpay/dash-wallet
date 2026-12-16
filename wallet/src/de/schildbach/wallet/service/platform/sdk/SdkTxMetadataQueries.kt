@@ -35,10 +35,19 @@ import org.slf4j.LoggerFactory
 import java.util.Base64
 import javax.inject.Inject
 
-/** Optional for callers such as the publisher that also read owner history. */
-internal interface TxMetadataReadProgress {
-    fun pageFetched(count: Int, unreadable: Int, last: Boolean)
-    fun documentChecked(readable: Boolean)
+/** One restore sweep. Publisher history reads omit this and never run restore retries. */
+internal abstract class TxMetadataReadProgress(val retryIds: Set<String>) {
+    val unreadableIds = mutableSetOf<String>()
+    var latestPageTimestamp = 0L
+        private set
+
+    fun observeTimestamp(timestamp: Long) {
+        latestPageTimestamp = maxOf(latestPageTimestamp, timestamp)
+    }
+
+    abstract fun pageFetched(count: Int, unreadable: Int, last: Boolean)
+    abstract fun documentChecked(readable: Boolean)
+    abstract fun retryFetched(readable: Boolean)
 }
 
 class SdkTxMetadataQueries @Inject constructor(
@@ -88,7 +97,7 @@ internal suspend fun List<SdkTxMetadataDocument>.decryptTxMetadata(
         ) { key ->
             readDocumentOrNull(doc.id) { decodeTxMetadata(doc.encryptedMetadata, key) }
         }
-        if (items != null) put(doc, items)
+        if (items != null) put(doc, items) else progress?.unreadableIds?.add(doc.id)
         progress?.documentChecked(items != null)
     }
 }
@@ -105,7 +114,9 @@ private inline fun <T> readDocumentOrNull(id: String, read: () -> T): T? = try {
 internal suspend fun Sdk.fetchTxMetadataDocuments(
     contractId: Identifier, owner: Identifier, updatedSince: Long, progress: TxMetadataReadProgress? = null
 ): List<SdkTxMetadataDocument> = contracts.fetch(contractId.toString()).use { contract ->
-    readTxMetadataPages(owner, updatedSince, progress) { where, order, limit, startAfter ->
+    readTxMetadataPages(owner, updatedSince, progress, fetchById = { id ->
+        documents.fetch(contract, DOCUMENT_TYPE, id)
+    }) { where, order, limit, startAfter ->
         documents.search(contract, DOCUMENT_TYPE, where, order, limit = limit, startAfter = startAfter)
     }
 }
@@ -113,6 +124,7 @@ internal suspend fun Sdk.fetchTxMetadataDocuments(
 /** Finish the entire sweep before handing any documents to the wallet for import and checkpointing. */
 internal suspend fun readTxMetadataPages(
     owner: Identifier, updatedSince: Long, progress: TxMetadataReadProgress? = null,
+    fetchById: (suspend (String) -> String?)? = null,
     search: suspend (where: String, order: String, limit: Int, startAfter: String?) -> String?
 ): List<SdkTxMetadataDocument> {
     val where = """[{"field":"${'$'}ownerId","operator":"=","value":"$owner"},{"field":"${'$'}updatedAt","operator":">=","value":$updatedSince}]"""
@@ -131,23 +143,45 @@ internal suspend fun readTxMetadataPages(
             val id = row.get("\$id").asString
             check(row.get("\$ownerId").asString == owner.toString()) { "txMetadata search returned an unexpected owner" }
             check(seen.add(id)) { "txMetadata search repeated a document" }
-            readDocumentOrNull(id) {
-                SdkTxMetadataDocument(
-                    id = id,
-                    createdAt = row.get("\$createdAt")?.takeUnless { it.isJsonNull }?.asLong,
-                    updatedAt = row.get("\$updatedAt").asLong,
-                    keyIndex = row.keyIndex("keyIndex"),
-                    encryptionKeyIndex = row.keyIndex("encryptionKeyIndex"),
-                    encryptedMetadata = Base64.getDecoder().decode(row.get("encryptedMetadata").asString)
-                )
-            }?.let(fetched::add)
+            val doc = readDocumentOrNull(id) {
+                val updated = row.get("\$updatedAt").asBigDecimal.longValueExact()
+                progress?.observeTimestamp(updated)
+                row.toMetadataDocument(id, updated)
+            }
+            if (doc != null) fetched.add(doc) else progress?.unreadableIds?.add(id)
             // The transport cursor also advances over documents whose payload cannot be read.
             startAfter = id
         }
         progress?.pageFetched(page.size(), page.size() - (fetched.size - before), page.size() < PAGE_SIZE)
         if (page.size() < PAGE_SIZE) break
     }
+    // A failed point read must not block importing the regular pages or any other retry.
+    // The inclusive query may already have returned some of the journaled documents.
+    if (progress != null && progress.retryIds.isNotEmpty()) {
+        val lookup = checkNotNull(fetchById) { "Missing txMetadata lookup" }
+        val pagedDocuments = fetched.size
+        for (id in progress.retryIds - seen) {
+            currentCoroutineContext().ensureActive()
+            val doc = readDocumentOrNull(id) {
+                val row = JsonParser.parseString(checkNotNull(lookup(id))).asJsonObject
+                check(row.get("\$id").asString == id && row.get("\$ownerId").asString == owner.toString())
+                row.toMetadataDocument(id, row.get("\$updatedAt").asBigDecimal.longValueExact())
+            }
+            if (doc != null) fetched.add(doc) else progress.unreadableIds.add(id)
+            progress.retryFetched(doc != null)
+        }
+        if (fetched.size > pagedDocuments) fetched.sortBy { it.updatedAt }
+    }
     return fetched
 }
+
+private fun JsonObject.toMetadataDocument(id: String, updated: Long) = SdkTxMetadataDocument(
+    id = id,
+    createdAt = get("\$createdAt")?.takeUnless { it.isJsonNull }?.asLong,
+    updatedAt = updated,
+    keyIndex = keyIndex("keyIndex"),
+    encryptionKeyIndex = keyIndex("encryptionKeyIndex"),
+    encryptedMetadata = Base64.getDecoder().decode(get("encryptedMetadata").asString)
+)
 
 private fun JsonObject.keyIndex(name: String): Int = get(name).asBigDecimal.intValueExact().also { require(it >= 0) }

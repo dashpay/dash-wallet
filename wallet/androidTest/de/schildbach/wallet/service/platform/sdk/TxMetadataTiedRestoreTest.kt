@@ -18,6 +18,8 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -127,8 +129,9 @@ class TxMetadataTiedRestoreTest {
         }
     }
 
-    @Test
-    fun restores101EncryptedDocumentsWithTheSameTimestamp() = runBlocking {
+    private suspend fun withEncryptedFixtures(
+        check: suspend (TxMetadataTestEntryPoint, BlockchainIdentity, List<TxMetadataDocument>, NativeMnemonicBridge) -> Unit
+    ) {
         Context.propagate(Context.getOrCreate(network))
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         // A clean install can run instrumentation before wallet startup loads the word list.
@@ -142,19 +145,6 @@ class TxMetadataTiedRestoreTest {
         val platform = app.platformRepo().platform.platform
         val identity = BlockchainIdentity(platform, 0, wallet, auth).also { it.uniqueIdentifier = owner }
         val docs = legacyDocuments(identity, platform)
-        val cursors = mutableListOf<String?>()
-        val documents = readTxMetadataPages(owner, TIME) { filter, sort, limit, startAfter ->
-            assertEquals(where, filter)
-            assertEquals(order, sort)
-            assertEquals(100, limit)
-            cursors.add(startAfter)
-            val offset = startAfter?.let { cursor ->
-                val index = docs.indexOfFirst { it.id == cursor }
-                check(index >= 0) { "Unknown cursor $cursor" }
-                index + 1
-            } ?: 0
-            page(docs.drop(offset).take(limit).map(::row))
-        }
         val phrase = checkNotNull(seed.mnemonicCode).joinToString(" ").toByteArray()
         val resolver = object : NativeMnemonicBridge() {
             override fun resolveMnemonicInto(walletId: ByteArray, out: ByteArray): Int {
@@ -163,6 +153,28 @@ class TxMetadataTiedRestoreTest {
             }
         }
         try {
+            check(app, identity, docs, resolver)
+        } finally {
+            phrase.fill(0)
+        }
+    }
+
+    @Test
+    fun restores101EncryptedDocumentsWithTheSameTimestamp() = runBlocking {
+        withEncryptedFixtures { app, identity, docs, resolver ->
+            val cursors = mutableListOf<String?>()
+            val documents = readTxMetadataPages(owner, TIME) { filter, sort, limit, startAfter ->
+                assertEquals(where, filter)
+                assertEquals(order, sort)
+                assertEquals(100, limit)
+                cursors.add(startAfter)
+                val offset = startAfter?.let { cursor ->
+                    val index = docs.indexOfFirst { it.id == cursor }
+                    check(index >= 0) { "Unknown cursor $cursor" }
+                    index + 1
+                } ?: 0
+                page(docs.drop(offset).take(limit).map(::row))
+            }
             verifyFailedPageAndRetry(app, docs, resolver)
             val restored = documents.decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0)
             assertEquals(listOf(null, id(100).toString()), cursors)
@@ -185,8 +197,6 @@ class TxMetadataTiedRestoreTest {
             val good = documents.last()
             val bad = SdkTxMetadataDocument("truncated", null, TIME, good.keyIndex, good.encryptionKeyIndex, byteArrayOf(1))
             assertEquals(listOf(good), listOf(bad, good).decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0).keys.toList())
-        } finally {
-            phrase.fill(0)
         }
     }
 
@@ -199,7 +209,7 @@ class TxMetadataTiedRestoreTest {
         val documents = db.transactionMetadataDocumentDao()
         val config = app.config()
         val run = UUID.randomUUID().toString()
-        val marker = booleanPreferencesKey("tx_metadata_atomic_import_rescan_v1_$run")
+        val marker = longPreferencesKey("tx_metadata_restore_v2_$run")
         val failure = IllegalStateException("page two unavailable")
         try {
             lateinit var restore: TxMetadataRestore
@@ -265,12 +275,103 @@ class TxMetadataTiedRestoreTest {
             assertEquals(101, done.fetched)
             assertEquals(101, done.applied)
             assertEquals(101, documents.load().map { it.id }.distinct().size)
-            assertEquals(true, config.getPreservingErrors(marker))
+            assertEquals(TIME, config.getPreservingErrors(marker))
             assertEquals(context.getString(R.string.tx_metadata_restore_complete),
                 context.resources.txMetadataRestoreMessage(done)?.title)
         } finally {
             db.close()
             config.remove(marker)
+        }
+    }
+
+    /** Supply the same retryRun UUID with retryPhase 0, 1, 2 and 3 to use four app processes. */
+    @Test
+    fun retriesUnreadableDocumentsOutsideTheWindow() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val phase = args.getString("retryPhase")?.toInt()
+        val run = if (phase == null) UUID.randomUUID().toString() else UUID.fromString(args.getString("retryRun")).toString()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "retry-$run.db"
+        val checkpoint = longPreferencesKey("tx_metadata_restore_v2_$run")
+        val retryKey = stringSetPreferencesKey("tx_metadata_unreadable_$run")
+        val oldMarker = booleanPreferencesKey("tx_metadata_atomic_import_rescan_v1_$run")
+        withEncryptedFixtures { app, _, docs, resolver ->
+            val config = app.config()
+            val permanent = docs[0].id
+            val repaired = docs[1].id
+            val broken = row(docs[0]).apply { addProperty("encryptedMetadata", "!!") }
+            val truncated = row(docs[1]).apply { addProperty("encryptedMetadata", "AQ==") }
+            val latest = TIME + 86_400_000L
+            val newer = row(docs[2]).apply { addProperty("\$updatedAt", latest) }
+            val newest = row(docs[3]).apply { addProperty("\$updatedAt", latest + 1) }
+            for (step in if (phase == null) 0..3 else phase..phase) {
+                require(step in 0..3)
+                if (step == 0) config.set(oldMarker, true)
+                val db = Room.databaseBuilder(context, AppDatabase::class.java, name).build()
+                try {
+                    val docsDao = db.transactionMetadataDocumentDao()
+                    val provider = object : TransactionMetadataProvider by app.metadataProvider() {
+                        override suspend fun <T> withBatchedImport(txIds: Collection<TxId>, block: suspend () -> T) = block()
+                        override suspend fun syncPlatformMetadata(
+                            txId: TxId, metadata: TransactionMetadata, giftCard: GiftCard?, fillMissingOnly: Boolean
+                        ) {
+                            assertEquals(metadata.memo == "memo 2", fillMissingOnly)
+                            db.transactionMetadataDao().insert(metadata)
+                        }
+                    }
+                    val restore = TxMetadataRestore(provider, db.transactionMetadataCacheDao(), docsDao)
+                    val reads = mutableListOf<String>()
+                    val expected = listOf(0L, latest, latest + 1, latest + 1)[step]
+                    restore.restore(run, config) { since, progress ->
+                        assertEquals(expected, since)
+                        val rows = readTxMetadataPages(owner, since, progress, fetchById = { id ->
+                            reads += id
+                            when (id) {
+                                permanent -> broken.toString()
+                                repaired -> if (step == 1) throw java.io.IOException("offline") else row(docs[1]).toString()
+                                else -> throw AssertionError("Unexpected retry")
+                            }
+                        }) { filter, _, _, cursor ->
+                            assertNull(cursor)
+                            assertEquals(where.replace(TIME.toString(), expected.toString()), filter)
+                            page(when (step) {
+                                0 -> listOf(broken, truncated, newer)
+                                1 -> listOf(newer, newest)
+                                else -> listOf(newest)
+                            })
+                        }
+                        rows.decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0, progress)
+                    }
+                    val both = setOf(permanent, repaired)
+                    val expectedReads = when (step) {
+                        0 -> emptySet()
+                        3 -> setOf(permanent)
+                        else -> both
+                    }
+                    assertEquals(expectedReads, reads.toSet())
+                    assertEquals(expectedReads.size, reads.size)
+                    assertEquals(if (step < 2) both else setOf(permanent), config.getPreservingErrors(retryKey))
+                    assertEquals(if (step == 0) latest else latest + 1, config.getPreservingErrors(checkpoint))
+                    val status = restore.status.value
+                    assertEquals(Result.INCOMPLETE, status.result)
+                    assertEquals(if (step < 2) 2 else 1, status.skipped)
+                    assertEquals(if (step == 3) 0 else 1, status.applied)
+                    assertEquals(0, docsDao.count(permanent))
+                    assertEquals(if (step < 2) 0 else 1, docsDao.count(repaired))
+                    assertEquals(minOf(step + 1, 3), docsDao.countAllRequests())
+                    if (step >= 2) assertEquals("memo 2", docsDao.load().single { it.id == repaired }.memo)
+                    android.util.Log.i("TxRetry", "pid=" + android.os.Process.myPid() + " step=$step since=$expected " +
+                        "lookups=" + reads.size + " pending=" + status.skipped + " rows=" + docsDao.countAllRequests())
+                } finally {
+                    db.close()
+                }
+            }
+            if (phase == null || phase == 3) {
+                context.deleteDatabase(name)
+                config.remove(oldMarker)
+                config.remove(checkpoint)
+                config.remove(retryKey)
+            }
         }
     }
 
