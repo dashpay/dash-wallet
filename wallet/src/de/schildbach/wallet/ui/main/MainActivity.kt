@@ -576,11 +576,17 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     }
 
     /**
-     * Navigates to the Connections screen with a scanned/opened DashConnect URI. On a cold
-     * start the nav host is not ready while handleIntent runs from onCreate, so retry once
-     * the view hierarchy is laid out.
+     * Navigates to the Connections screen with a scanned/opened DashConnect URI, which [intent]
+     * carried. On a cold start the nav host is not ready while handleIntent runs from onCreate,
+     * so retry once the view hierarchy is laid out, unless a newer intent replaced [intent] by
+     * then ([navigateToDestination] has the same rule).
      */
-    private fun navigateToConnections(uri: String, openedFromUrl: Boolean, isRetry: Boolean = false) {
+    private fun navigateToConnections(
+        intent: Intent,
+        uri: String,
+        openedFromUrl: Boolean,
+        isRetry: Boolean = false
+    ) {
         try {
             findNavController(R.id.nav_host_fragment).navigate(
                 R.id.connectionsFragment,
@@ -589,7 +595,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             )
         } catch (e: IllegalStateException) {
             if (!isRetry) {
-                window.decorView.post { navigateToConnections(uri, openedFromUrl, isRetry = true) }
+                window.decorView.post {
+                    // A newer intent (onNewIntent) is what the user asked for last.
+                    if (intent === getIntent()) navigateToConnections(intent, uri, openedFromUrl, isRetry = true)
+                }
             } else {
                 log.warn("could not navigate to connections for DashConnect uri", e)
             }
@@ -664,13 +673,13 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             // routed to InviteHandlerActivity by the manifest and never gets here.
             val uri = intent.data.toString()
             intent.data = null // consume, so recreation doesn't navigate again
-            navigateToConnections(uri, openedFromUrl = true)
+            navigateToConnections(intent, uri, openedFromUrl = true)
             return
         }
         if (intent.hasExtra(EXTRA_SCANNED_DASH_CONNECT)) {
             val uri = scannedDashConnect(intent)
             intent.removeExtra(EXTRA_SCANNED_DASH_CONNECT) // consume, as the VIEW path above
-            if (uri != null) navigateToConnections(uri, openedFromUrl = false)
+            if (uri != null) navigateToConnections(intent, uri, openedFromUrl = false)
             return
         }
         if (intent.hasExtra(EXTRA_INVITE)) {
