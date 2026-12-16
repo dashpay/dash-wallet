@@ -206,6 +206,43 @@ internal suspend fun maxAwaitsProtocolVersion(
 ): Boolean = source == SendBalance.SHIELDED && destinationKind == SendBalance.CORE && readWithdrawalCoreFee() == null
 
 /**
+ * Re-reads an unknown Max of a [source] → [destinationKind] pair after its first read
+ * ([initialMax]), emitting each known one through [emitMax]: on the [retryDelayMs] cadence while
+ * [retry] ([retriesUnknownMax]) or while the protocol version cannot be read
+ * ([maxAwaitsProtocolVersion]). When the version probe succeeds after a null Max, that Max may
+ * have failed only on the version read the probe now passes, and an unchanged balance never
+ * re-reads it: it is read once more at once, and a null then is a real "none". Shared by the
+ * External Send and Internal Transfer amount pages.
+ */
+internal suspend fun retryUnknownMax(
+    initialMax: Dash?,
+    retry: Boolean,
+    source: SendBalance,
+    destinationKind: SendBalance,
+    retryDelayMs: Long,
+    readWithdrawalCoreFee: suspend () -> Dash?,
+    readMax: suspend () -> Dash?,
+    emitMax: suspend (Dash) -> Unit
+) {
+    var max = initialMax
+    while (max == null) {
+        if (!retry) {
+            var feeKnown = false
+            val awaits = maxAwaitsProtocolVersion(source, destinationKind) {
+                readWithdrawalCoreFee().also { feeKnown = it != null }
+            }
+            if (!awaits) {
+                if (feeKnown) readMax()?.let { emitMax(it) }
+                return
+            }
+        }
+        delay(retryDelayMs)
+        max = readMax()
+        if (max != null) emitMax(max)
+    }
+}
+
+/**
  * The mode External Send follows: Basic for the quick send ([ExternalSendViewModel.ARG_QUICK_SEND]),
  * as Quick Receive's tabs are (`ReceiveViewModel.tabModeFor`), else the [setting].
  */
@@ -1333,7 +1370,7 @@ class ExternalSendViewModel internal constructor(
                     emit(balance to null)
                     return@transformLatest
                 }
-                var max = service.maxSendable(source, destinationKind)
+                val max = service.maxSendable(source, destinationKind)
                 emit(balance to max)
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and the
                 // balance feed is distinct: an unchanged balance never re-reads it. So a failed
@@ -1343,13 +1380,18 @@ class ExternalSendViewModel internal constructor(
                 // balance a Max could exist for, so an empty or CoinJoin-only wallet is not polled
                 // ([retriesUnknownMax]). A Shielded → Core Max is unknown while the protocol
                 // version cannot be read: it is re-read while that read itself fails, never while
-                // the version is known and the Max a real "none" ([maxAwaitsProtocolVersion]).
-                val retry = retriesUnknownMax(source, destinationKind, balance)
-                while (max == null && (retry || maxAwaitsProtocolVersion(source, destinationKind) { service.withdrawalCoreFee() })) {
-                    delay(maxRetryDelayMs)
-                    max = service.maxSendable(source, destinationKind)
-                    if (max != null) emit(balance to max)
-                }
+                // the version is known and the Max a real "none" ([maxAwaitsProtocolVersion]),
+                // after one immediate re-read once the probe passes ([retryUnknownMax]).
+                retryUnknownMax(
+                    initialMax = max,
+                    retry = retriesUnknownMax(source, destinationKind, balance),
+                    source = source,
+                    destinationKind = destinationKind,
+                    retryDelayMs = maxRetryDelayMs,
+                    readWithdrawalCoreFee = { service.withdrawalCoreFee() },
+                    readMax = { service.maxSendable(source, destinationKind) },
+                    emitMax = { emit(balance to it) }
+                )
             }
             .onEach { (balance, max) ->
                 if (generation == balanceGeneration) onMaxSendable(balance, max)

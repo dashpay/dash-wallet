@@ -29,6 +29,11 @@ import java.math.BigDecimal
  * BigInteger and exhaust memory.
  */
 class CoinParseTest {
+    private companion object {
+        /** Coin's private limit on a parsed string's length. */
+        const val MAX_PARSE_CHARS = 64
+    }
+
 
     @Test(timeout = 5_000)
     fun `a huge positive exponent is refused quickly`() {
@@ -46,7 +51,7 @@ class CoinParseTest {
 
     @Test(timeout = 5_000)
     fun `an overlong string is refused`() {
-        val overlong = "1" + "0".repeat(Coin.MAX_PARSE_CHARS)
+        val overlong = "1" + "0".repeat(MAX_PARSE_CHARS)
         assertThrows(IllegalArgumentException::class.java) { Coin.parseCoin(overlong) }
         assertThrows(IllegalArgumentException::class.java) { Coin.parseCoin("0." + "0".repeat(100_000) + "1") }
         assertThrows(IllegalArgumentException::class.java) { Coin.parseCoinInexact(overlong) }

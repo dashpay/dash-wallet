@@ -86,8 +86,9 @@ public abstract class InputParser {
             if (supportAnypayUrls) {
                 // replaces Anypay scheme with the Dash one
                 // ie "pay:?r=https://(...)" become "dash:?r=https://(...)"
-                if (input.startsWith(ANYPAY_SCHEME + ":")) {
-                    this.input = input.replaceFirst(ANYPAY_SCHEME, DASH_SCHEME);
+                // case-insensitively, as URI schemes are: "PAY:" too
+                if (input.regionMatches(true, 0, ANYPAY_SCHEME + ":", 0, ANYPAY_SCHEME.length() + 1)) {
+                    this.input = DASH_SCHEME + input.substring(ANYPAY_SCHEME.length());
                     return;
                 }
             }

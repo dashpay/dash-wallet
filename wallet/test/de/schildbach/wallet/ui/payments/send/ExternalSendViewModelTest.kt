@@ -147,9 +147,16 @@ class ExternalSendViewModelTest {
             return fee
         }
         var maxReads = 0
+
+        /** Reads of [maxSendable] still to fail (null), as when its protocol-version read fails. */
+        var maxFailures = 0
         override suspend fun maxSendable(source: SendBalance, destinationKind: SendBalance): Dash? {
             maxReads++
             maxGates[source]?.await()
+            if (maxFailures > 0) {
+                maxFailures--
+                return null
+            }
             return max[source]
         }
         override suspend fun send(
@@ -1549,6 +1556,23 @@ class ExternalSendViewModelTest {
         mainDispatcher.scheduler.advanceTimeBy(3 * ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
         mainDispatcher.scheduler.runCurrent()
         assertEquals(reads, service.maxReads)
+    }
+
+    @Test
+    fun shieldedToCore_aMaxWhoseReadFailed_isReReadAtOnce_whenTheVersionProbePasses() {
+        // The Max read fails on its own protocol-version read, but the probe right after it
+        // succeeds: with the balance unchanged, nothing else would re-read the Max.
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        service.max[SendBalance.SHIELDED] = oneDash
+        service.withdrawalFee = Dash(0L)
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(coreAddress)
+        mainDispatcher.scheduler.runCurrent()
+        service.maxFailures = 1 // the first Shielded read
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(0, service.maxFailures)
+        assertEquals(oneDash, viewModel.uiState.value.maxSendable)
     }
 
     @Test

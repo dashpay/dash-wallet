@@ -101,7 +101,15 @@ class InternalTransferViewModelTest {
             feeReads++
             return fee
         }
-        override suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash? = max[from to to]
+        /** Reads of [maxSendable] still to fail (null), as when its protocol-version read fails. */
+        var maxFailures = 0
+        override suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash? {
+            if (maxFailures > 0) {
+                maxFailures--
+                return null
+            }
+            return max[from to to]
+        }
         var withdrawalFee: Dash? = Dash(ASSET_UNLOCK_TX_SIZE_BYTES * SDK_WITHDRAWAL_CORE_FEE_PER_BYTE)
         override suspend fun withdrawalCoreFee(): Dash? = withdrawalFee
 
@@ -656,6 +664,22 @@ class InternalTransferViewModelTest {
         service.max[SHIELDED to CORE] = oneDash
         mainDispatcher.scheduler.advanceTimeBy(ExternalSendServiceImpl.BALANCE_POLL_MS + 1)
         mainDispatcher.scheduler.runCurrent()
+        assertEquals(oneDash, viewModel.state.maxSendable)
+    }
+
+    @Test
+    fun `a Shielded to Core Max whose read failed is re-read at once when the version probe passes`() {
+        // The Max read fails on its own protocol-version read, but the probe right after it
+        // succeeds: with the balance unchanged, nothing else would re-read the Max.
+        service.balances.getValue(SHIELDED).value = twoDash
+        service.max[SHIELDED to CORE] = oneDash
+        service.withdrawalFee = Dash(0L)
+        val viewModel = buildViewModel()
+        mainDispatcher.scheduler.runCurrent()
+        service.maxFailures = 1 // the first Shielded → Core read
+        viewModel.onSwap() // Shielded → Core
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(0, service.maxFailures)
         assertEquals(oneDash, viewModel.state.maxSendable)
     }
 

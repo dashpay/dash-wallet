@@ -66,6 +66,18 @@ class InputParserDashUriTest {
     }
 
     @Test
+    fun `an AnyPay invoice in any case with a refused amount is an invalid URI, not an address payment`() {
+        for (input in listOf(
+            "PAY:$address?amount=1e3&r=https://merchant.example/i/1",
+            "Pay:$address?amount=1e3&r=https://merchant.example/i/1"
+        )) {
+            val parsed = parse(input)
+            assertTrue(input.take(12), parsed.intents.isEmpty())
+            assertEquals(input.take(12), listOf(R.string.input_parser_invalid_bitcoin_uri), parsed.errors)
+        }
+    }
+
+    @Test
     fun `unstructured text still finds an address`() {
         val parsed = parse("please pay $address thanks")
         assertEquals(1, parsed.intents.size)

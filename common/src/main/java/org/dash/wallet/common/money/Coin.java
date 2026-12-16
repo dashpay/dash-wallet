@@ -125,7 +125,7 @@ public final class Coin implements Monetary, Comparable<Coin>, Serializable {
      * notation below 1E-6): a sign, up to 34 significant digits (DECIMAL128), a point and an exponent stay under 48
      * characters. A Dash amount written out in full needs at most 21 ("-92233720368.54775807").
      */
-    static final int MAX_PARSE_CHARS = 64;
+    private static final int MAX_PARSE_CHARS = 64;
 
     /**
      * The most integer digits, in DASH, a parsed amount may have: {@link Long#MAX_VALUE} duffs is 92233720368.5 DASH

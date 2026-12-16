@@ -43,9 +43,9 @@ import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountEntryProblem
 import de.schildbach.wallet.ui.payments.send.confirmedWithdrawalCoreFee
 import de.schildbach.wallet.ui.payments.send.isTopUpMinimumRefusal
-import de.schildbach.wallet.ui.payments.send.maxAwaitsProtocolVersion
 import de.schildbach.wallet.ui.payments.send.payoutMayDropAtUpgrade
 import de.schildbach.wallet.ui.payments.send.retriesUnknownMax
+import de.schildbach.wallet.ui.payments.send.retryUnknownMax
 import de.schildbach.wallet.ui.payments.send.withdrawsToCore
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
@@ -579,19 +579,24 @@ class InternalTransferViewModel @Inject constructor(
                     emit(null)
                     return@transformLatest
                 }
-                var max = service.maxSendable(from, to)
+                val max = service.maxSendable(from, to)
                 emit(max)
                 // For a pair whose Max is its bound, an unknown Max blocks Continue, and an
                 // unchanged balance never re-reads it (as in the External Send). So a failed
                 // read is retried on the balance poll cadence until it is known
                 // ([retriesUnknownMax]); so is a Shielded → Core Max while the protocol version
-                // read itself fails ([maxAwaitsProtocolVersion]), never a real "none".
-                val retry = retriesUnknownMax(from, to, balance)
-                while (max == null && (retry || maxAwaitsProtocolVersion(from, to) { service.withdrawalCoreFee() })) {
-                    delay(ExternalSendServiceImpl.BALANCE_POLL_MS)
-                    max = service.maxSendable(from, to)
-                    if (max != null) emit(max)
-                }
+                // read itself fails ([maxAwaitsProtocolVersion]), never a real "none", after one
+                // immediate re-read once the probe passes ([retryUnknownMax]).
+                retryUnknownMax(
+                    initialMax = max,
+                    retry = retriesUnknownMax(from, to, balance),
+                    source = from,
+                    destinationKind = to,
+                    retryDelayMs = ExternalSendServiceImpl.BALANCE_POLL_MS,
+                    readWithdrawalCoreFee = { service.withdrawalCoreFee() },
+                    readMax = { service.maxSendable(from, to) },
+                    emitMax = { emit(it) }
+                )
             }
             .onEach { max: Dash? ->
                 if (generation == balanceGeneration) {
