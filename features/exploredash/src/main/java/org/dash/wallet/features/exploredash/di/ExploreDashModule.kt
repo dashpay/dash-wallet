@@ -40,6 +40,7 @@ import org.dash.wallet.features.exploredash.repository.*
 import org.dash.wallet.features.exploredash.services.UserLocationState
 import org.dash.wallet.features.exploredash.services.UserLocationStateInt
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
+import org.dash.wallet.features.exploredash.utils.CardsRelayConfig
 import org.dash.wallet.features.exploredash.utils.PiggyCardsConfig
 
 @Module
@@ -74,9 +75,15 @@ abstract class ExploreDashModule {
         fun provideDashSpendFactory(
             ctxSpendConfig: CTXSpendConfig,
             piggyCardsConfig: PiggyCardsConfig,
+            cardsRelayConfig: CardsRelayConfig,
             walletDataProvider: WalletDataProvider
         ): DashSpendRepositoryFactory {
-            return DashSpendRepositoryFactory(ctxSpendConfig, piggyCardsConfig, walletDataProvider)
+            return DashSpendRepositoryFactory(ctxSpendConfig, piggyCardsConfig, cardsRelayConfig, walletDataProvider)
+        }
+
+        @Provides
+        fun provideCardsRelayRepository(factory: DashSpendRepositoryFactory): CardsRelayRepository {
+            return factory.createCardsRelayRepository()
         }
 
         @Provides

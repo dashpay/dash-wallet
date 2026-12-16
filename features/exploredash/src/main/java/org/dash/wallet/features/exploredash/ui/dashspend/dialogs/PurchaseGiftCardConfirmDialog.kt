@@ -84,6 +84,7 @@ import org.dash.wallet.common.util.Constants
 import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
+import org.dash.wallet.features.exploredash.repository.CardsRelayOrderError
 import org.dash.wallet.features.exploredash.ui.dashspend.DashSpendViewModel
 import org.dash.wallet.features.exploredash.ui.dashspend.DuplicateGiftCardSubmissionException
 import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardPurchaseMode
@@ -327,7 +328,9 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                     viewModel.purchaseGiftCard()
                 } catch (ex: CTXSpendException) {
                     hideLoading()
+                    val cardsRelayError = CardsRelayOrderError.of(ex)
                     when {
+                        cardsRelayError != null -> showCardsRelayOrderError(ex, cardsRelayError)
                         ex.isNetworkError -> {
                             if (isAdded) {
                                 AdaptiveDialog.create(
@@ -360,10 +363,10 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                     getString(R.string.gift_card_purchase_failed),
                                     getString(R.string.gift_card_limit_error),
                                     getString(R.string.button_close),
-                                    if (ex.serviceName == ServiceName.CTXSpend) {
-                                        getString(R.string.gift_card_contact_ctx)
-                                    } else {
-                                        getString(R.string.gift_card_contact_piggycards)
+                                    when (ex.serviceName) {
+                                        ServiceName.CTXSpend -> getString(R.string.gift_card_contact_ctx)
+                                        ServiceName.CardsRelay -> getString(R.string.gift_card_contact_support)
+                                        else -> getString(R.string.gift_card_contact_piggycards)
                                     }
                                 ).show(requireActivity()) { result ->
                                     if (result == true) {
@@ -408,7 +411,11 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                             }
                         }
                         ex.errorCode == 500 -> {
-                            val serviceName = if (ex.serviceName == ServiceName.CTXSpend) "CTX" else "PiggyCards"
+                            val serviceName = when (ex.serviceName) {
+                                ServiceName.CTXSpend -> "CTX"
+                                ServiceName.CardsRelay -> "CardsRelay"
+                                else -> "PiggyCards"
+                            }
                             viewModel.logError(ex, "${ex.serviceName} returned error: Error 500")
                             if (isAdded) {
                                 AdaptiveDialog.create(
@@ -416,10 +423,10 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                     getString(R.string.gift_card_purchase_failed),
                                     getString(R.string.gift_card_server_error, serviceName),
                                     getString(R.string.button_close),
-                                    if (ex.serviceName == ServiceName.CTXSpend) {
-                                        getString(R.string.gift_card_contact_ctx)
-                                    } else {
-                                        getString(R.string.gift_card_contact_piggycards)
+                                    when (ex.serviceName) {
+                                        ServiceName.CTXSpend -> getString(R.string.gift_card_contact_ctx)
+                                        ServiceName.CardsRelay -> getString(R.string.gift_card_contact_support)
+                                        else -> getString(R.string.gift_card_contact_piggycards)
                                     }
                                 ).show(requireActivity()) { result ->
                                     if (result == true) {
@@ -513,6 +520,49 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                 }
             } finally {
                 viewModel.releaseUnusedSubmission()
+            }
+        }
+    }
+
+    /** A CardsRelay refusal with its own message; no order was created. */
+    private fun showCardsRelayOrderError(ex: CTXSpendException, error: CardsRelayOrderError) {
+        viewModel.logError(ex, "CardsRelay refused the order: ${ex.apiErrorCode}")
+        if (!isAdded) {
+            return
+        }
+        when (error) {
+            CardsRelayOrderError.TRY_AGAIN_SHORTLY -> AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.gift_card_purchase_failed),
+                getString(R.string.gift_card_try_again_shortly),
+                getString(R.string.button_close)
+            ).show(requireActivity())
+            CardsRelayOrderError.UNPAID_ORDERS_BLOCK, CardsRelayOrderError.DAILY_LIMIT -> {
+                val unpaid = error == CardsRelayOrderError.UNPAID_ORDERS_BLOCK
+                val message = getString(
+                    if (unpaid) R.string.gift_card_unpaid_orders_block else R.string.gift_card_daily_limit_error
+                )
+                val subject = if (unpaid) {
+                    "CardsRelay Issue: Orders Paused, Unpaid Orders"
+                } else {
+                    "CardsRelay Issue: Spending Limit Problem"
+                }
+                AdaptiveDialog.create(
+                    R.drawable.ic_error,
+                    getString(R.string.gift_card_purchase_failed),
+                    message,
+                    getString(R.string.button_close),
+                    getString(R.string.gift_card_contact_support)
+                ).show(requireActivity()) { result ->
+                    if (result == true) {
+                        val intent = viewModel.createEmailIntent(subject, sendToService = true, ex)
+                        val chooser = Intent.createChooser(
+                            intent,
+                            getString(R.string.report_issue_dialog_mail_intent_chooser)
+                        )
+                        launcher.launch(chooser)
+                    }
+                }
             }
         }
     }

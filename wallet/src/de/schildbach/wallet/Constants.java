@@ -133,7 +133,8 @@ public final class Constants {
                 // faucet.testnet.networks.dash.org, which no longer accepts
                 // connections and whose captcha challenge fails).
                 org.dash.wallet.common.util.Constants.FAUCET_URL = "https://faucet.thepasta.org/";
-                org.dash.wallet.common.util.Constants.INSTANCE.setEXPLORE_GC_FILE_PATH("explore/explore-v4-testnet.db");
+                // CardsRelay (testnet only) is published only in the v5 dataset, which no released wallet reads
+                org.dash.wallet.common.util.Constants.INSTANCE.setEXPLORE_GC_FILE_PATH("explore/explore-v5-testnet.db");
                 break;
             }
             case "devnet": {

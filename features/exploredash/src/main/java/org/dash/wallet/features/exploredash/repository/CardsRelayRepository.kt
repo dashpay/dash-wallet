@@ -1,0 +1,281 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+package org.dash.wallet.features.exploredash.repository
+
+import com.google.zxing.BarcodeFormat
+import kotlinx.coroutines.flow.Flow
+import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.common.currentReceiveAddressStringOffMain
+import org.dash.wallet.common.data.ServiceName
+import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayMerchantResponse
+import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderItem
+import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderRequest
+import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderResponse
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.DenominationType
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.LoginRequest
+import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.VerifyEmailRequest
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
+import org.dash.wallet.features.exploredash.data.dashspend.model.UpdatedMerchantDetails
+import org.dash.wallet.features.exploredash.network.authenticator.TokenAuthenticator
+import org.dash.wallet.features.exploredash.network.service.cardsrelay.CardsRelayApi
+import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardShoppingCart
+import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
+import org.dash.wallet.features.exploredash.utils.CardsRelayConfig
+import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
+import org.slf4j.LoggerFactory
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * CardsRelay client API v1. Login, tokens and errors follow CTX; orders take one card and one
+ * denomination (1 to 3 units) with an Idempotency-Key and a refund address, and a paid order
+ * returns one entry in `cards` per unit.
+ *
+ * Merchant ids here are catalogue entry ids (`{productId}-fixed` / `{productId}-range`), which the
+ * explore dataset stores as `gift_card_providers.sourceId`.
+ */
+class CardsRelayRepository(
+    private val api: CardsRelayApi,
+    private val config: CardsRelayConfig,
+    private val tokenAuthenticator: TokenAuthenticator,
+    private val walletDataProvider: WalletDataProvider
+) : DashSpendRepository {
+    companion object {
+        private val log = LoggerFactory.getLogger(CardsRelayRepository::class.java)
+        const val DASH_PAYMENT_KEY = "DASH.DASH"
+    }
+
+    private val merchantMap = ConcurrentHashMap<String, CardsRelayMerchantResponse>()
+
+    override val userEmail: Flow<String?> = config.observeSecureData(CTXSpendConfig.PREFS_KEY_CTX_PAY_EMAIL)
+
+    override suspend fun signup(email: String) = login(email)
+
+    override suspend fun login(email: String): Boolean {
+        api.login(LoginRequest(email = email))
+        config.setSecuredData(CTXSpendConfig.PREFS_KEY_CTX_PAY_EMAIL, email)
+        return true
+    }
+
+    override suspend fun verifyEmail(code: String): Boolean {
+        val email = config.getSecuredData(CTXSpendConfig.PREFS_KEY_CTX_PAY_EMAIL)
+            ?: throw IllegalStateException("no CardsRelay email to verify")
+        val response = api.verifyEmail(VerifyEmailRequest(email = email, code = code))
+        val accessToken = response?.accessToken
+        val refreshToken = response?.refreshToken
+
+        if (accessToken.isNullOrBlank() || refreshToken.isNullOrBlank()) {
+            return false
+        }
+
+        config.saveTokenState(accessToken, refreshToken)
+        return config.getSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN)?.isNotEmpty() ?: false
+    }
+
+    override suspend fun isUserSignedIn() =
+        config.getSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN)?.isNotEmpty() ?: false
+
+    override suspend fun logout() {
+        config.clearAll()
+    }
+
+    override suspend fun refreshToken(): Boolean = tokenAuthenticator.refreshAccessToken() != null
+
+    suspend fun getAccountEmail(): String? = config.getSecuredData(CTXSpendConfig.PREFS_KEY_CTX_PAY_EMAIL)
+
+    /** The browse endpoint needs no sign-in. */
+    override suspend fun getMerchant(merchantId: String): UpdatedMerchantDetails? {
+        val response = api.getMerchant(merchantId)
+        merchantMap[merchantId] = response
+        val isRange = response.denominationsType == CardsRelayConstants.MODE_RANGE
+        val denominations = response.denominations.mapNotNull { it.toDoubleOrNull() }
+        return UpdatedMerchantDetails(
+            id = response.id,
+            denominations = denominations,
+            // the explore dataset stores a range card as min-max, which is what the purchase screens read
+            denominationsType = if (isRange) DenominationType.MinMax.value else DenominationType.Fixed.value,
+            savingsPercentage = response.savingsPercentage ?: 0,
+            redeemType = response.redeemType ?: "",
+            enabled = response.enabled,
+            quantity = if (isRange) {
+                mapOf()
+            } else {
+                response.stock.orEmpty().mapNotNull { (denomination, count) ->
+                    denomination.toDoubleOrNull()?.let { it to count }
+                }.toMap()
+            }
+        )
+    }
+
+    override suspend fun orderGiftcard(
+        cryptoCurrency: String,
+        fiatCurrency: String,
+        order: GiftCardShoppingCart,
+        merchantId: String
+    ): List<GiftCardInfo> {
+        val items = order.map { it }.filter { it.quantity > 0 }
+        require(items.size == 1) { "CardsRelay takes one card and one denomination per order" }
+        val item = items.first()
+        require(item.quantity in 1..CardsRelayConstants.MAX_QUANTITY) {
+            "CardsRelay takes 1 to ${CardsRelayConstants.MAX_QUANTITY} cards per order"
+        }
+
+        val merchant = merchantMap[merchantId] ?: api.getMerchant(merchantId).also { merchantMap[merchantId] = it }
+        val isRange = merchant.denominationsType == CardsRelayConstants.MODE_RANGE
+        val refundAddress = walletDataProvider.currentReceiveAddressStringOffMain()
+        val request = if (isRange) {
+            require(item.quantity == 1) { "a CardsRelay range card is ordered one at a time" }
+            CardsRelayOrderRequest(
+                merchantId = merchantId,
+                fiatCurrency = fiatCurrency,
+                cryptoCurrency = cryptoCurrency,
+                refundAddress = refundAddress,
+                fiatAmount = BigDecimal.valueOf(item.value).setScale(2, RoundingMode.HALF_UP).toPlainString()
+            )
+        } else {
+            CardsRelayOrderRequest(
+                merchantId = merchantId,
+                fiatCurrency = fiatCurrency,
+                cryptoCurrency = cryptoCurrency,
+                refundAddress = refundAddress,
+                items = listOf(CardsRelayOrderItem(merchant.denominationString(item.value), item.quantity))
+            )
+        }
+        // one key per purchase attempt; the request is not retried here
+        val response = api.createOrder(UUID.randomUUID().toString(), request)
+        log.info("CardsRelay order {} created: status {}, expires {}", response.id, response.status, response.expiresAt)
+
+        if (response.paymentUrls?.get(DASH_PAYMENT_KEY).isNullOrEmpty()) {
+            throw CTXSpendException(
+                "CardsRelay order ${response.id} has no DASH payment url",
+                ServiceName.CardsRelay,
+                200,
+                response.toString()
+            )
+        }
+
+        val cardValue = if (isRange) {
+            request.fiatAmount
+        } else {
+            BigDecimal(request.items!!.first().denomination).setScale(2, RoundingMode.HALF_UP).toPlainString()
+        }
+        // one local card per unit, like PiggyCards: they share the order id and are matched by position
+        return (0 until item.quantity).map {
+            response.toGiftCardInfo(cardFiatAmount = cardValue)
+        }
+    }
+
+    override suspend fun getGiftCard(giftCardId: String): List<GiftCardInfo> =
+        api.getOrder(giftCardId).toGiftCardInfoList()
+
+    /** [txId] is the 64 hex character transaction id. */
+    override suspend fun getGiftCardByTxId(txId: String): List<GiftCardInfo> =
+        api.getOrderByTxId(txId).toGiftCardInfoList()
+
+    override fun getGiftCardDiscount(merchantId: String, denomination: Double): Double {
+        val merchant = merchantMap[merchantId] ?: return 0.0
+        val amount = BigDecimal.valueOf(denomination)
+        val bps = if (merchant.denominationsType == CardsRelayConstants.MODE_RANGE) {
+            merchant.savingsByRange?.firstOrNull { band ->
+                val min = band.min.toBigDecimalOrNull()
+                val max = band.max.toBigDecimalOrNull()
+                min != null && max != null && amount >= min && amount <= max
+            }?.bps
+        } else {
+            merchant.savingsByDenomination?.entries?.firstOrNull { (key, _) ->
+                key.toBigDecimalOrNull()?.compareTo(amount) == 0
+            }?.value
+        } ?: merchant.savingsPercentage ?: 0
+        return bps / 10000.0
+    }
+
+    private fun CardsRelayMerchantResponse.denominationString(value: Double): String {
+        val amount = BigDecimal.valueOf(value)
+        return denominations.firstOrNull { it.toBigDecimalOrNull()?.compareTo(amount) == 0 }
+            ?: amount.stripTrailingZeros().toPlainString()
+    }
+
+    private fun barcodeFormatOf(format: String?): BarcodeFormat? = when (format?.lowercase()) {
+        "code128", "code128a" -> BarcodeFormat.CODE_128
+        "itf" -> BarcodeFormat.ITF
+        "code39" -> BarcodeFormat.CODE_39
+        "pdf417" -> BarcodeFormat.PDF_417
+        "ean13" -> BarcodeFormat.EAN_13
+        "upca" -> BarcodeFormat.UPC_A
+        "qr" -> BarcodeFormat.QR_CODE
+        else -> null
+    }
+
+    private fun CardsRelayOrderResponse.giftCardStatus(): GiftCardStatus = when (status.lowercase()) {
+        "unpaid" -> GiftCardStatus.UNPAID
+        "paid" -> GiftCardStatus.PAID
+        "fulfilled" -> GiftCardStatus.FULFILLED
+        "rejected" -> GiftCardStatus.REJECTED
+        // the guide: a status added later is to be read as paid, never as rejected
+        else -> GiftCardStatus.PAID
+    }
+
+    private fun CardsRelayOrderResponse.toGiftCardInfo(
+        cardFiatAmount: String? = paymentFiatAmount,
+        index: Int = -1
+    ): GiftCardInfo {
+        val card = cards?.getOrNull(index)
+        return GiftCardInfo(
+            id = id,
+            merchantName = null,
+            status = giftCardStatus(),
+            // barcodeUrl is a sample picture on mock cards and encodes nothing: never used
+            barcodeUrl = null,
+            barcodeContent = card?.barcodeValue?.takeIf { it.isNotBlank() },
+            // null with a barcodeContent means the value is shown as text, not drawn
+            barcodeFormat = barcodeFormatOf(card?.barcodeFormat),
+            cardNumber = card?.number,
+            cardPin = card?.pin,
+            cryptoAmount = paymentCryptoAmount,
+            cryptoCurrency = paymentCryptoCurrency,
+            paymentCryptoNetwork = paymentCryptoCurrency,
+            paymentId = id,
+            // savings is exact; percentDiscount is rounded to one decimal place
+            percentDiscount = savings?.let { BigDecimal(it).movePointLeft(2).toPlainString() } ?: percentDiscount,
+            rate = rate,
+            redeemUrl = card?.redeemUrl,
+            redeemUrlChallenge = card?.redeemUrlChallenge,
+            fiatAmount = cardFiatAmount,
+            fiatCurrency = paymentFiatCurrency,
+            paymentUrls = paymentUrls,
+            rejectionReason = reason,
+            refundTxId = refund?.txId,
+            partialRefundCards = partialRefund?.cardsRefunded,
+            partialRefundStatus = partialRefund?.status
+        )
+    }
+
+    private fun CardsRelayOrderResponse.toGiftCardInfoList(): List<GiftCardInfo> {
+        if (reason != null) {
+            log.info("CardsRelay order {}: {} ({})", id, status, reason)
+        }
+        val cardList = cards.orEmpty()
+        return if (cardList.isEmpty()) {
+            listOf(toGiftCardInfo())
+        } else {
+            cardList.indices.map { toGiftCardInfo(index = it) }
+        }
+    }
+}

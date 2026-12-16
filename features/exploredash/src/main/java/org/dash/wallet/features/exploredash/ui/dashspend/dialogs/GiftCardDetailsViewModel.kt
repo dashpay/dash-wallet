@@ -53,13 +53,17 @@ import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
+import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
+import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
+import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.slf4j.LoggerFactory
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
 import javax.inject.Inject
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 data class GiftCardUIState(
@@ -71,7 +75,9 @@ data class GiftCardUIState(
     val error: Exception? = null,
     val serviceName: String? = null,
     val status: GiftCardStatus? = null,
-    val queries: Int = 0
+    val queries: Int = 0,
+    /** Information about the order shown under its cards (CardsRelay: cards being refunded). */
+    val notice: ResourceString? = null
 ) {
     private val position: Int get() = giftCards.indexOfFirst { it.index == index }
     val giftCard: GiftCard? get() = position.takeIf { it >= 0 }?.let { giftCards[it] }
@@ -87,11 +93,16 @@ class GiftCardDetailsViewModel @Inject constructor(
     private val analyticsService: AnalyticsService,
     private val ctxSpendRepository: CTXSpendRepository,
     private val piggyCardsRepository: PiggyCardsRepository,
+    private val cardsRelayRepository: CardsRelayRepository,
     private val walletData: WalletDataProvider,
     private val ctxSpendConfig: CTXSpendConfig
 ) : ViewModel() {
     companion object {
         private val log = LoggerFactory.getLogger(GiftCardDetailsViewModel::class.java)
+        private val POLL_INITIAL_DELAY = 1.seconds
+        private val FAST_POLL_PERIOD = 0.5.seconds
+        private val FAST_POLL_WINDOW = 60.seconds
+        private val SLOW_POLL_PERIOD = 5.seconds
     }
 
     lateinit var transactionId: String
@@ -135,6 +146,9 @@ class GiftCardDetailsViewModel @Inject constructor(
                             when {
                                 it.barcodeValue != null && it.barcodeFormat != null ->
                                     Barcode(it.barcodeValue!!, it.barcodeFormat!!)
+                                it.barcodeValue != null ->
+                                    // a value with no format we can draw is shown as text, never as the number
+                                    null
                                 it.number != null ->
                                     // in case the barcodeValue is missing
                                     Barcode(it.number!!, BarcodeFormat.CODE_128)
@@ -149,13 +163,28 @@ class GiftCardDetailsViewModel @Inject constructor(
                     card.number == null && card.merchantUrl.isNullOrEmpty() && card.note != null
                 }
                 if (needsPolling && tickerJob?.isActive != true) {
-                    tickerJob = TickerFlow(period = 0.5.seconds, initialDelay = 1.seconds)
+                    tickerJob = pollingFlow()
                         .cancellable()
                         .onEach { fetchGiftCardInfo(transactionId) }
                         .launchIn(viewModelScope)
                 }
             }
             .launchIn(viewModelScope)
+    }
+
+    /**
+     * Polls the service for the order: every [FAST_POLL_PERIOD] for the first [FAST_POLL_WINDOW], then
+     * every [SLOW_POLL_PERIOD]. A card normally arrives within seconds; one that is being retried or
+     * held for review can stay paid for minutes or hours, and needs no request twice a second.
+     */
+    private fun pollingFlow(): Flow<Unit> = flow {
+        delay(POLL_INITIAL_DELAY)
+        val start = System.currentTimeMillis()
+        while (true) {
+            emit(Unit)
+            val elapsed = (System.currentTimeMillis() - start).milliseconds
+            delay(if (elapsed < FAST_POLL_WINDOW) FAST_POLL_PERIOD else SLOW_POLL_PERIOD)
+        }
     }
 
     // for testing/debugging only
@@ -176,7 +205,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 newCards.forEach {
                     giftCardDao.updateGiftCard(it)
                 }
-                tickerJob = TickerFlow(period = 0.5.seconds, initialDelay = 1.seconds)
+                tickerJob = pollingFlow()
                     .cancellable()
                     .onEach { fetchGiftCardInfo(transactionId) }
                     .launchIn(viewModelScope)
@@ -355,11 +384,23 @@ class GiftCardDetailsViewModel @Inject constructor(
                     _uiState.update { it.copy(error = ex) }
                 }
             }
-            ServiceName.PiggyCards -> {
-                val email = piggyCardsRepository.getAccountEmail()
+            // Both return one entry per card of a multi-card order, matched to local rows by position
+            ServiceName.PiggyCards, ServiceName.CardsRelay -> {
+                val isCardsRelay = metadata.service == ServiceName.CardsRelay
+                val providerName = if (isCardsRelay) {
+                    GiftCardProviderType.CardsRelay.name
+                } else {
+                    GiftCardProviderType.PiggyCards.name
+                }
+                val repository: DashSpendRepository = if (isCardsRelay) cardsRelayRepository else piggyCardsRepository
+                val email = if (isCardsRelay) {
+                    cardsRelayRepository.getAccountEmail()
+                } else {
+                    piggyCardsRepository.getAccountEmail()
+                }
 
-                if (!piggyCardsRepository.isUserSignedIn() || email.isNullOrEmpty()) {
-                    log.error("not logged in to DashSpend (PiggyCards) while attempting to fetch gift card info")
+                if (!repository.isUserSignedIn() || email.isNullOrEmpty()) {
+                    log.error("not logged in to DashSpend ($providerName) while attempting to fetch gift card info")
                     _uiState.update {
                         it.copy(
                             error = CTXSpendException(ResourceString(R.string.log_in_to_ctxspend_account))
@@ -370,18 +411,27 @@ class GiftCardDetailsViewModel @Inject constructor(
                 }
 
                 val orderId = giftCardDao.getCardForTransaction(TxIds.toBytes(txid)).firstOrNull()?.note
-                if (orderId == null) {
+                if (orderId == null && !isCardsRelay) {
                     log.error("piggycards order # is missing for $txid")
                     return@withContext
                 }
-                log.info(
-                    "piggycard tx: {} and order: {}",
-                    walletData.getTransactionHex(txid),
-                    orderId
-                )
+                if (isCardsRelay) {
+                    log.info("CardsRelay tx: {} and order: {}", txid, orderId)
+                } else {
+                    log.info(
+                        "piggycard tx: {} and order: {}",
+                        walletData.getTransactionHex(txid),
+                        orderId
+                    )
+                }
 
                 try {
-                    val giftCards = piggyCardsRepository.getGiftCard(orderId)
+                    // CardsRelay can also find an order by the transaction that paid it
+                    val giftCards = if (orderId != null) {
+                        repository.getGiftCard(orderId)
+                    } else {
+                        repository.getGiftCardByTxId(txid)
+                    }
                     val giftCard = giftCards.firstOrNull()
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
@@ -426,7 +476,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                                             AnalyticsConstants.Parameter.TIME to (
                                                 System.currentTimeMillis() - startPurchaseTime
                                                 ).toDouble() / 1000,
-                                            AnalyticsConstants.Parameter.ARG1 to "PiggyCards",
+                                            AnalyticsConstants.Parameter.ARG1 to providerName,
                                             AnalyticsConstants.Parameter.ARG2 to (
                                                 giftCard.merchantName ?: "unknown merchant"
                                                 )
@@ -476,9 +526,20 @@ class GiftCardDetailsViewModel @Inject constructor(
                                         )
                                         return@forEachIndexed
                                     }
-                                    if (!giftCard.cardNumber.isNullOrEmpty()) {
+                                    if (isCardsRelay && !giftCard.redeemUrl.isNullOrEmpty()) {
+                                        // a CardsRelay link card also has a number: keep both, in one write
+                                        updateGiftCardWithURL(
+                                            cardIndex,
+                                            giftCard.redeemUrl,
+                                            giftCard.redeemUrlChallenge,
+                                            giftCard.cardNumber,
+                                            giftCard.cardPin
+                                        )
+                                    } else if (isCardsRelay && !giftCard.cardNumber.isNullOrEmpty()) {
+                                        updateCardsRelayCard(cardIndex, giftCard)
+                                    } else if (!giftCard.cardNumber.isNullOrEmpty()) {
                                         updateGiftCard(cardIndex, giftCard.cardNumber, giftCard.cardPin)
-                                        log.info("PiggyCards: saving barcode for: ${giftCard.barcodeUrl}")
+                                        log.info("$providerName: saving barcode for: ${giftCard.barcodeUrl}")
                                         giftCard.barcodeUrl?.let {
                                             if (!saveBarcodeUrl(it, cardIndex)) {
                                                 saveBarcode(giftCard, cardIndex)
@@ -496,35 +557,46 @@ class GiftCardDetailsViewModel @Inject constructor(
                                 uiState.value.copy(
                                     status = giftCard.status,
                                     queries = uiState.value.queries + 1,
-                                    error = null
+                                    error = null,
+                                    notice = if (isCardsRelay) partialRefundNotice(giftCard) else null
                                 )
                             }
 
                             GiftCardStatus.REJECTED -> {
-                                log.error("PiggyCards returned error: rejected")
-                                analyticsService.logError(
-                                    CTXSpendException("PiggyCards returned error: rejected", giftCard, ""),
-                                    "PiggyCards returned error: rejected ${
-                                    giftCard.merchantName
-                                    } for ${giftCard.fiatAmount} ${giftCard.fiatCurrency}"
-                                )
+                                // reported once: a CardsRelay order with a refund to come is still polled
+                                if (uiState.value.status != GiftCardStatus.REJECTED) {
+                                    log.error("$providerName returned error: rejected")
+                                    analyticsService.logError(
+                                        CTXSpendException("$providerName returned error: rejected", giftCard, ""),
+                                        "$providerName returned error: rejected ${
+                                        giftCard.merchantName
+                                        } for ${giftCard.fiatAmount} ${giftCard.fiatCurrency}"
+                                    )
+                                }
                                 val newState = uiState.value.copy(
                                     status = giftCard.status,
                                     queries = uiState.value.queries + 1,
-                                    error = CTXSpendException(
-                                        ResourceString(
-                                            R.string.gift_card_rejected,
-                                            listOf(
-                                                GiftCardProviderType.PiggyCards.name,
-                                                giftCard.id,
-                                                giftCard.paymentId ?: "",
-                                                txid
-                                            )
-                                        ),
-                                        giftCard
-                                    )
+                                    error = if (isCardsRelay) {
+                                        cardsRelayRejection(giftCard, txid)
+                                    } else {
+                                        CTXSpendException(
+                                            ResourceString(
+                                                R.string.gift_card_rejected,
+                                                listOf(
+                                                    providerName,
+                                                    giftCard.id,
+                                                    giftCard.paymentId ?: "",
+                                                    txid
+                                                )
+                                            ),
+                                            giftCard
+                                        )
+                                    }
                                 )
-                                cancelTicker()
+                                // a CardsRelay refund still to come moves on to REFUNDED: keep watching
+                                if (!(isCardsRelay && giftCard.rejectionReason in CardsRelayConstants.REFUND_TO_COME)) {
+                                    cancelTicker()
+                                }
                                 newState
                             }
 
@@ -542,7 +614,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                             return@withContext
                         }
                         cancelTicker()
-                        log.error("PiggyCards returned null gift card")
+                        log.error("$providerName returned null gift card")
                         uiState.value.copy(
                             queries = uiState.value.queries + 1,
                             error = CTXSpendException(
@@ -570,6 +642,72 @@ class GiftCardDetailsViewModel @Inject constructor(
         }
     }
 
+    /**
+     * What a rejected CardsRelay order means for the user. A refund pending or sent needs nothing from
+     * them, so it is not presented as a failure to report; other reasons name the order and payment.
+     */
+    private fun cardsRelayRejection(giftCard: GiftCardInfo, txid: String): CTXSpendException =
+        when (giftCard.rejectionReason) {
+            // The wallet paid, so a payment that reached a closed order is either honoured (a late
+            // payment within 24 hours) or returned: never ask for it again.
+            CardsRelayConstants.REASON_QUOTE_EXPIRED -> CTXSpendException(
+                ResourceString(R.string.gift_card_order_expired_paid),
+                giftCard
+            ).apply { isRefund = true }
+            CardsRelayConstants.REASON_CANCELLED -> CTXSpendException(
+                ResourceString(R.string.gift_card_order_cancelled_paid),
+                giftCard
+            ).apply { isRefund = true }
+            CardsRelayConstants.REASON_REFUND_PENDING -> CTXSpendException(
+                ResourceString(R.string.gift_card_refund_pending),
+                giftCard
+            ).apply { isRefund = true }
+            CardsRelayConstants.REASON_REFUNDED -> CTXSpendException(
+                giftCard.refundTxId?.let { ResourceString(R.string.gift_card_refunded_tx, listOf(it)) }
+                    ?: ResourceString(R.string.gift_card_refunded),
+                giftCard
+            ).apply { isRefund = true }
+            else -> CTXSpendException(
+                ResourceString(
+                    R.string.gift_card_rejected_order,
+                    listOf(GiftCardProviderType.CardsRelay.name, giftCard.id, txid)
+                ),
+                giftCard
+            )
+        }
+
+    /**
+     * Saves a CardsRelay card in one write: its number and pin, and the barcode it gives as
+     * barcodeValue and barcodeFormat. Without a value the card number is drawn, as for other
+     * providers; a value in a format the wallet cannot draw is kept and shown as text.
+     */
+    private suspend fun updateCardsRelayCard(index: Int, giftCard: GiftCardInfo) {
+        val card = uiState.value.giftCards.find { it.index == index } ?: return
+        val barcodeValue = giftCard.barcodeContent?.takeIf { it.isNotBlank() }
+        applicationScope.launch {
+            metadataProvider.updateGiftCardMetadata(
+                card.copyCard(
+                    number = giftCard.cardNumber,
+                    pin = giftCard.cardPin,
+                    barcodeValue = barcodeValue,
+                    barcodeFormat = barcodeValue?.let { giftCard.barcodeFormat }
+                )
+            )
+        }.join()
+
+        logOnPurchaseEvents(card)
+    }
+
+    /** Some cards of a fulfilled multi-card CardsRelay order could not be issued and are refunded. */
+    private fun partialRefundNotice(giftCard: GiftCardInfo): ResourceString? {
+        val cards = giftCard.partialRefundCards?.takeIf { it > 0 } ?: return null
+        return if (giftCard.partialRefundStatus == CardsRelayConstants.REASON_REFUNDED) {
+            ResourceString(R.string.gift_card_partial_refunded, listOf(cards))
+        } else {
+            ResourceString(R.string.gift_card_partial_refund_pending, listOf(cards))
+        }
+    }
+
     private suspend fun updateGiftCard(index: Int, number: String, pinCode: String?) {
         val giftCard = uiState.value.giftCards.find { it.index == index } ?: return
         applicationScope.launch {
@@ -584,14 +722,22 @@ class GiftCardDetailsViewModel @Inject constructor(
         logOnPurchaseEvents(giftCard)
     }
 
-    private suspend fun updateGiftCardWithURL(index: Int, redeemUrl: String, redeemUrlChallenge: String?) {
+    private suspend fun updateGiftCardWithURL(
+        index: Int,
+        redeemUrl: String,
+        redeemUrlChallenge: String?,
+        number: String? = null,
+        pin: String? = null
+    ) {
         val giftCard = uiState.value.giftCards.find { it.index == index } ?: return
 
         applicationScope.launch {
             metadataProvider.updateGiftCardMetadata(
                 giftCard.copyCard(
                     merchantUrl = redeemUrl,
-                    redeemUrlChallenge = redeemUrlChallenge
+                    redeemUrlChallenge = redeemUrlChallenge,
+                    number = number ?: giftCard.number,
+                    pin = pin ?: giftCard.pin
                 )
             )
         }.join()

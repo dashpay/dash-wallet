@@ -59,7 +59,8 @@ open class SearchResult(
 
         // CTX records do not use address2, address3, address4
         if (source?.lowercase() == GiftCardProviderType.CTX.name.lowercase() ||
-            source?.lowercase() == GiftCardProviderType.PiggyCards.name.lowercase()
+            source?.lowercase() == GiftCardProviderType.PiggyCards.name.lowercase() ||
+            source?.lowercase() == GiftCardProviderType.CardsRelay.name.lowercase()
         ) {
             val cityAndTerritory = listOf(city, territory)
                 .filter { !it.isNullOrBlank() }
