@@ -19,7 +19,6 @@ package de.schildbach.wallet.service.platform.sdk
 
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
-import de.schildbach.wallet_test.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -1353,12 +1352,6 @@ internal suspend fun DashPayConfig.cutoverCommittedOrThrow(): Boolean =
  * inflated streaks while the marker is fresh. The deficit direction needs
  * no guard (see the decider's `recentSelfSpendMarker` doc).
  *
- * Phase 5c.2 addendum: on DEBUG builds every successful broadcast also
- * launches [SdkBridgedTransactionFactory.bridgeInBackground], which
- * commits the SDK tx straight into the dashj wallet (usually before the
- * bloom delivery above) — see that class and the [bridgeAfterBroadcast]
- * hook for the gating rationale.
- *
  * Flag off (the default): provably inert — one DataStore flag read per
  * send, [SdkL1SendSource] untouched (verified by unit test).
  */
@@ -1446,15 +1439,6 @@ class SdkL1SendService internal constructor(
     /** Post-broadcast hook: [L1ShadowSyncService.noteSelfSpendBroadcast]. */
     private val onSelfSpendBroadcast: () -> Unit = {},
     /**
-     * Post-broadcast hook, Phase 5c.2: fire-and-forget
-     * [SdkBridgedTransactionFactory.bridgeInBackground] for the broadcast
-     * txid. DEBUG builds only (wired in the injected constructor):
-     * bridging mutates dashj wallet state, so production stays txid-only
-     * until the 5c.4 cutover. Contained — a throw here never affects the
-     * already-decided [SdkWriteResult.Broadcast].
-     */
-    private val bridgeAfterBroadcast: (String) -> Unit = {},
-    /**
      * True while an uncertain BIP70 payment has inputs the engine is not reserving
      * ([de.schildbach.wallet.payments.PendingDirectPaymentVerifier.hasUnprotectedPendingPayment]).
      * The FFI has no UTXO-exclusion API, so every SDK-funded build refuses while it holds; the
@@ -1474,7 +1458,6 @@ class SdkL1SendService internal constructor(
         sdkService: DashSdkService,
         dashPayConfig: DashPayConfig,
         l1ShadowSyncService: L1ShadowSyncService,
-        bridgedTransactionFactory: SdkBridgedTransactionFactory,
         walletData: de.schildbach.wallet.data.WalletData,
         seamOutputLockRegistry: SeamOutputLockRegistry,
         // A Provider: the verifier reaches this service through its engine, so a direct edge
@@ -1532,12 +1515,6 @@ class SdkL1SendService internal constructor(
         },
         seamOutputLockRegistry = seamOutputLockRegistry,
         onSelfSpendBroadcast = { l1ShadowSyncService.noteSelfSpendBroadcast() },
-        bridgeAfterBroadcast = { txidHex ->
-            // 5c.2 soak consumer: DEBUG-only until the 5c.4 cutover.
-            if (BuildConfig.DEBUG) {
-                bridgedTransactionFactory.bridgeInBackground(txidHex)
-            }
-        },
         hasUnprotectedPendingPayment = { pendingPaymentVerifier.get().hasUnprotectedPendingPayment() },
         fundingSelection = fundingSelection
     )
@@ -1919,10 +1896,6 @@ class SdkL1SendService internal constructor(
                 // Parity-decider guard, never affects the send result.
                 runCatching { onSelfSpendBroadcast() }
                     .onFailure { log.warn("failed to record the self-spend marker", it) }
-                // Phase 5c.2 (DEBUG builds — see the hook's KDoc): bridge the
-                // SDK tx into the dashj wallet, fire-and-forget.
-                runCatching { bridgeAfterBroadcast(txidHex) }
-                    .onFailure { log.warn("failed to launch the bridged-tx commit for {}", txidHex, it) }
                 SdkWriteResult.Broadcast(txidHex)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -2030,8 +2003,6 @@ class SdkL1SendService internal constructor(
                 log.info("SDK {}: drained the CoinJoin account to {}…, txid {}", operation, address.take(8), txidHex)
                 runCatching { onSelfSpendBroadcast() }
                     .onFailure { log.warn("failed to record the self-spend marker", it) }
-                runCatching { bridgeAfterBroadcast(txidHex) }
-                    .onFailure { log.warn("failed to launch the bridged-tx commit for {}", txidHex, it) }
                 SdkWriteResult.Broadcast(txidHex)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -2127,7 +2098,6 @@ class SdkL1SendService internal constructor(
                 }
             }
             runCatching { onSelfSpendBroadcast() }
-            runCatching { bridgeAfterBroadcast(txid) }
             SdkWriteResult.Broadcast(txid)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
@@ -2185,7 +2155,6 @@ class SdkL1SendService internal constructor(
             }
             log.info("SDK consolidation replay: re-submitted {}", expectedTxid)
             runCatching { onSelfSpendBroadcast() }
-            runCatching { bridgeAfterBroadcast(expectedTxid) }
             ConsolidationReplay.SUBMITTED
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
@@ -2465,9 +2434,9 @@ class SdkL1SendService internal constructor(
      * [classifyDeferredBroadcastFailure]; the token-error refusals (stale /
      * consumed / wallet mismatch) are definitively pre-network →
      * [SdkWriteResult.NotBroadcast]. Fires the self-spend parity marker on
-     * success like every other SDK broadcast. Deliberately NO bridge hook
-     * here — the BIP70 caller bridges synchronously with the raw bytes it
-     * already holds.
+     * success like every other SDK broadcast. Before the cutover the BIP70
+     * caller bridges the tx into the dashj wallet with the raw bytes it
+     * already holds; after it nothing is committed into dashj.
      *
      * Runs under a shared funding hold (reentrant: a caller already holding one passes through),
      * so a wipe, which cancels and drains every hold before it swaps the wallet, is serialized

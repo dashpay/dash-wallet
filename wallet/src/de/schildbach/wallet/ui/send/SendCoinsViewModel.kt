@@ -61,6 +61,7 @@ import org.bitcoinj.core.Coin
 import org.bitcoinj.core.Context
 import org.bitcoinj.core.ECKey
 import org.bitcoinj.core.InsufficientMoneyException
+import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.core.Transaction
 import org.bitcoinj.evolution.AssetLockTransaction
 import org.bitcoinj.script.Script
@@ -158,7 +159,8 @@ class SendCoinsViewModel @Inject constructor(
         abstract val autoAcceptContactRequest: Boolean
 
         data class Sent(
-            val transaction: Transaction,
+            /** The sent transaction's id: after the cutover there is no dashj transaction. */
+            val txId: Sha256Hash,
             override val autoAcceptContactRequest: Boolean
         ) : SendOutcome()
 
@@ -731,7 +733,7 @@ class SendCoinsViewModel @Inject constructor(
         editedAmount: Coin,
         exchangeRate: ExchangeRate?,
         confirmed: DryRunResult? = null
-    ): Transaction {
+    ): Sha256Hash {
         if (paymentOutcomeUnknown.value) {
             throw SendRefusedException("an earlier send's outcome is unknown; nothing was sent")
         }
@@ -770,7 +772,7 @@ class SendCoinsViewModel @Inject constructor(
         exchangeRate: ExchangeRate?,
         submitted: AtomicBoolean,
         confirmed: DryRunResult?
-    ): Transaction = withContext(Dispatchers.IO) {
+    ): Sha256Hash = withContext(Dispatchers.IO) {
         Context.propagate(wallet.context)
         _state.postValue(State.SENDING)
         // One consistent snapshot of what was resolved: its intent and its
@@ -783,7 +785,7 @@ class SendCoinsViewModel @Inject constructor(
 
         // The contact payment this send pays, once known (inside the try).
         var contactPayment: ContactPaymentAddress? = null
-        val transaction = try {
+        val txId = try {
             // A resolution is pending (or failed): the UI cannot confirm
             // (isPayeePlausible), and nothing is sent.
             if (resolved == null) {
@@ -950,7 +952,7 @@ class SendCoinsViewModel @Inject constructor(
         }
 
         _state.postValue(State.SENT)
-        transaction
+        txId
     }
 
 

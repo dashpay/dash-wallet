@@ -242,7 +242,7 @@ class SendCoinsTaskRunnerBIP70Test {
         // don't wait the production 30 seconds for network evidence in tests
         sendCoinsTaskRunner.ambiguousSubmissionWaitMs = 500L
 
-        coEvery { sendCoinsTaskRunner.logSendTxEvent(any(), any()) } returns Unit
+        coEvery { sendCoinsTaskRunner.logSendTxEvent(any()) } returns Unit
 
     }
 
@@ -1066,10 +1066,53 @@ class SendCoinsTaskRunnerBIP70Test {
 
         // the quarantine record is the only durable copy of the provider until this is written
         coVerifyOrder {
-            metadataProvider.markGiftCardTransaction(any(), "CTXSpend", "https://icon")
+            metadataProvider.markGiftCardTransaction(any(), "CTXSpend", "https://icon", any())
             pendingPaymentConfig.remove(deferredTx.txId)
         }
     }
+
+    @Test
+    fun `after the cutover an acknowledged gift card payment returns its own transaction and commits nothing to dashj`() =
+        runTest {
+            // The dashj commit of an SDK send (maybeCommitTx: a whole-wallet consistency check and a
+            // save under the write lock) held the success screen for minutes on large wallets. Once
+            // the SDK owns L1 nothing is committed into dashj; the attribution still lands, written
+            // from the payment's own figures when the SDK has not recorded the transaction yet.
+            coEvery { sdkL1SendService.cutoverCommitted() } returns true
+            val testAddress = Address.fromString(networkParams, "yWdXnYxGbouNoo8yMvcbZmZ3Gdp6BpySxL")
+            val paymentIntent =
+                bip70PaymentIntent(testAddress, Coin.parseCoin("1.0"), mockWebServer.url("/payment").toString())
+            val payment = deferredPayment()
+            coEvery { sdkL1SendService.broadcastDeferredPayment(payment, any()) } returns
+                de.schildbach.wallet.service.platform.sdk.SdkWriteResult.Broadcast(deferredTxidHex)
+            mockWebServer.enqueue(
+                MockResponse()
+                    .setResponseCode(HttpURLConnection.HTTP_OK)
+                    .setHeader("Content-Type", PaymentProtocol.MIMETYPE_PAYMENTACK)
+                    .setBody(okio.Buffer().write(createPaymentAck()))
+            )
+
+            val result = sendCoinsTaskRunner.sendPrebuiltDirectPayment(
+                payment,
+                paymentIntent,
+                wallet,
+                "CTXSpend",
+                PaymentRecoveryMetadata(isGiftCardPurchase = true, merchantIconUrl = "https://icon")
+            )
+
+            assertEquals(deferredTx.txId, result.txId)
+            io.mockk.coVerify(exactly = 0) { bridgedTransactionFactory.bridge(any(), any(), any(), any(), any()) }
+            assertNull("nothing was committed into the dashj wallet", wallet.getTransaction(deferredTx.txId))
+            val fallback = io.mockk.slot<org.dash.wallet.common.data.entity.TransactionMetadata>()
+            coVerifyOrder {
+                metadataProvider.markGiftCardTransaction(any(), "CTXSpend", "https://icon", capture(fallback))
+                pendingPaymentConfig.remove(deferredTx.txId)
+            }
+            // a send of the invoice's 1 DASH plus the payment's 1000 duff fee
+            assertEquals(-(Coin.COIN.value + 1000L), fallback.captured.value.value)
+            assertEquals(org.dash.wallet.common.transactions.TransactionCategory.Sent, fallback.captured.type)
+            assertFalse(pendingPaymentVerifier.isTracked(deferredTx.txId))
+        }
 
     @Test
     fun `an acknowledged payment whose display bridge fails is pending and stays quarantined`() = runTest {
@@ -1749,8 +1792,6 @@ class SendCoinsTaskRunnerBIP70Test {
         // otherwise leave a paid order with nothing to redeem it against.
         coEvery { sdkL1SendService.cutoverCommitted() } returns true
         val payment = deferredPayment()
-        val liveTx = mockk<Transaction>(relaxed = true)
-        every { liveTx.txId } returns deferredTx.txId
         coEvery { sdkL1SendService.buildDeferredPayment(any(), any()) } returns payment
         var callbackRan = false
         var recordWritten = false
@@ -1760,8 +1801,6 @@ class SendCoinsTaskRunnerBIP70Test {
             assertTrue("the recovery record must exist before the broadcast", recordWritten)
             de.schildbach.wallet.service.platform.sdk.SdkWriteResult.Broadcast(deferredTxidHex)
         }
-        coEvery { bridgedTransactionFactory.bridge(deferredTxidHex, any(), any(), any(), any()) } returns
-            de.schildbach.wallet.service.platform.sdk.BridgedTxResult.Bridged(liveTx, adoptedWalletInstance = false)
         // the old one-step SDK send, which broadcasts before the caller can record anything
         coEvery { sdkL1SendService.sendToAddress(any(), any(), any(), any()) } returns
             de.schildbach.wallet.service.platform.sdk.SdkWriteResult.Broadcast(deferredTxidHex)
@@ -1778,11 +1817,17 @@ class SendCoinsTaskRunnerBIP70Test {
         assertEquals(deferredTx.txId, result.txId)
         io.mockk.coVerify(exactly = 1) { sdkL1SendService.broadcastDeferredPayment(payment, any()) }
         io.mockk.coVerify(exactly = 0) { sdkL1SendService.sendToAddress(any(), any(), any(), any()) }
-        // resolved: attributed, then the record dropped
+        // the SDK owns L1: nothing is committed into the dashj wallet
+        io.mockk.coVerify(exactly = 0) { bridgedTransactionFactory.bridge(any(), any(), any(), any(), any()) }
+        assertNull(wallet.getTransaction(deferredTx.txId))
+        // resolved: attributed (from the payment's own figures if the SDK has no row yet), then the
+        // record dropped
+        val fallback = io.mockk.slot<org.dash.wallet.common.data.entity.TransactionMetadata>()
         coVerifyOrder {
-            metadataProvider.markGiftCardTransaction(any(), "PiggyCards", "https://icon")
+            metadataProvider.markGiftCardTransaction(any(), "PiggyCards", "https://icon", capture(fallback))
             pendingPaymentConfig.remove(deferredTx.txId)
         }
+        assertEquals(-(Coin.COIN.value + 1000L), fallback.captured.value.value)
     }
 
     @Test

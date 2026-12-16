@@ -138,6 +138,21 @@ class TransactionResultActivity : LockScreenActivity() {
             }
         }
 
+        /**
+         * The result of a send that reports only its txid, from a screen that was started with
+         * [action] (which decides where closing the result goes).
+         */
+        @JvmStatic
+        fun createIntent(
+            context: Context,
+            action: String?,
+            txId: Sha256Hash,
+            userAuthorized: Boolean,
+            userData: UsernameSearchResult?
+        ): Intent {
+            return createIntent(context, txId, userAuthorized, userData).apply { setAction(action) }
+        }
+
         @JvmStatic
         fun createIntent(context: Context, action: String?, transaction: Transaction, userAuthorized: Boolean,
                          userData: UsernameSearchResult?): Intent {

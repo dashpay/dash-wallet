@@ -121,7 +121,7 @@ class SendCoinsTaskRunnerSelfSpendGraceTest {
                 fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
             )
         )
-        coEvery { runner.logSendTxEvent(any(), any()) } returns Unit
+        coEvery { runner.logSendTxEvent(any()) } returns Unit
     }
 
     @After
