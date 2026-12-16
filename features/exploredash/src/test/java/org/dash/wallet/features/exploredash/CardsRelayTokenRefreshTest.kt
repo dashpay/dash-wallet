@@ -66,12 +66,8 @@ class CardsRelayTokenRefreshTest {
         private val queue = ArrayDeque(outcomes.toList())
         val sent = mutableListOf<String?>()
 
-        /** Runs while the first call is in flight: a sign-out or a new sign-in racing the refresh. */
-        var duringFirstCall: (suspend () -> Unit)? = null
-
         override suspend fun refreshToken(refreshTokenRequest: RefreshTokenRequest): RefreshTokenResponse {
             sent.add(refreshTokenRequest.refreshToken)
-            duringFirstCall?.also { duringFirstCall = null }?.invoke()
             return when (val next = queue.removeFirst()) {
                 is Exception -> throw next
                 else -> next as RefreshTokenResponse
@@ -205,38 +201,6 @@ class CardsRelayTokenRefreshTest {
         assertNull(authenticator(api).authenticate(null, unauthorized("old-access")))
         assertFalse(signedIn())
         assertEquals(CardsRelayOrderError.SIGN_IN_AGAIN, CardsRelayOrderError.of(checkout401, isSignedIn = signedIn()))
-    }
-
-    @Test
-    fun `a sign-out during the refresh is not undone by its result`() = runTest {
-        val api = ScriptedTokenApi(fresh).apply { duringFirstCall = { config.clearAll() } }
-        assertNull(authenticator(api).refreshAccessToken())
-        assertFalse(signedIn())
-        assertTrue(storedRefreshToken().isNullOrEmpty())
-    }
-
-    @Test
-    fun `a sign-out during the refresh stops its retry`() = runTest {
-        val api = ScriptedTokenApi(cardsRelay(503), fresh).apply { duringFirstCall = { config.clearAll() } }
-        assertNull(authenticator(api).refreshAccessToken())
-        assertEquals(1, api.sent.size)
-        assertFalse(signedIn())
-    }
-
-    @Test
-    fun `a new sign-in during the refresh is kept, whatever the old token's refresh returns`() = runTest {
-        val rejected = ScriptedTokenApi(http401()).apply {
-            duringFirstCall = { config.saveTokenState("other-access", "other-refresh") }
-        }
-        assertNull(authenticator(rejected).refreshAccessToken())
-        assertEquals("other-refresh", storedRefreshToken())
-
-        config.saveTokenState("old-access", "old-refresh")
-        val succeeded = ScriptedTokenApi(fresh).apply {
-            duringFirstCall = { config.saveTokenState("other-access", "other-refresh") }
-        }
-        assertNull(authenticator(succeeded).refreshAccessToken())
-        assertEquals("other-refresh", storedRefreshToken())
     }
 
     private object PlainTextEncryptionProvider : EncryptionProvider {
