@@ -24,7 +24,9 @@ import androidx.core.os.bundleOf
 import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet_test.R
@@ -130,29 +132,41 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
         // and a second tap would race the first over the same files in the
         // report directory (a failed collection deletes its partial output).
         binding.submitReport.isEnabled = false
-        lifecycleScope.launch {
+        val owner = viewLifecycleOwner
+        // Captured now: the activity may be gone by the time this sheet is
+        // abandoned, and the timer it restores lives in the application.
+        val secureActivity = requireActivity() as? SecureActivity
+        owner.lifecycleScope.launch {
             binding.reportGenerationProgressContainer.isVisible = true
-            (requireActivity() as? SecureActivity)?.turnOffAutoLogout()
+            secureActivity?.turnOffAutoLogout()
             val description = binding.reportIssueDialogDescription.text.toString()
             val collectDeviceInfo = binding.reportIssueDialogCollectDeviceInfo.isChecked
             val collectInstalledPackages = binding.reportIssueDialogCollectInstalledPackages.isChecked
             val collectApplicationLog = binding.reportIssueDialogCollectApplicationLog.isChecked
             val collectWalletDump = binding.reportIssueDialogCollectWalletDump.isChecked
-            // The sections keep their own failures (reportSection); this is the
-            // backstop for anything outside them. An exception escaping this
-            // coroutine crashed the app, which relaunched to the home screen
-            // with no chooser and nothing sent — so a failure here still sends
-            // the user's description, and says why the rest is missing.
-            val (reportText, attachments) = viewModel.createReportOrFallback(
-                description,
-                collectDeviceInfo,
-                collectInstalledPackages,
-                collectApplicationLog,
-                collectWalletDump
+            deliverReportWhenResumed(
+                lifecycle = owner.lifecycle,
+                build = {
+                    // The sections keep their own failures (reportSection); this is the
+                    // backstop for anything outside them. An exception escaping this
+                    // coroutine crashed the app, which relaunched to the home screen
+                    // with no chooser and nothing sent — so a failure here still sends
+                    // the user's description, and says why the rest is missing.
+                    viewModel.createReportOrFallback(
+                        description,
+                        collectDeviceInfo,
+                        collectInstalledPackages,
+                        collectApplicationLog,
+                        collectWalletDump
+                    )
+                },
+                deliver = { (reportText, attachments) ->
+                    startSend(viewModel.subject(), reportText, attachments)
+                    binding.reportGenerationProgressContainer.isVisible = false
+                    dismiss()
+                },
+                restoreAutoLogout = { secureActivity?.turnOnAutoLogout() }
             )
-            startSend(viewModel.subject(), reportText, attachments)
-            binding.reportGenerationProgressContainer.isVisible = false
-            dismiss()
         }
     }
 
@@ -193,6 +207,40 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
             // The class only: the report text is in this intent, and its
             // message can carry it (wallet.log is attached to the next report).
             log.error("report issue failed: {}", x.javaClass.simpleName)
+        }
+    }
+}
+
+/**
+ * Builds a support report, then hands it over once [lifecycle] is RESUMED.
+ *
+ * The report can take half a minute (the parity breakdown alone waits up to 30 s), and the
+ * user often switches apps meanwhile. Once the sheet's host is stopped its state is saved, so
+ * dismissing it then throws `IllegalStateException` ("Can not perform this action after
+ * onSaveInstanceState") and crashes the app, and a backgrounded app may not be allowed to open
+ * the chooser at all. So [deliver] (open the chooser, close the sheet) runs only when the user
+ * is back, which is at once if they never left.
+ *
+ * Auto-logout is off while the report is built. [deliver] turns it back on as it closes the
+ * sheet; if the sheet is destroyed first (or [build] or [deliver] fails), [restoreAutoLogout]
+ * does, so the timer is never left off.
+ */
+internal suspend fun <R> deliverReportWhenResumed(
+    lifecycle: Lifecycle,
+    build: suspend () -> R,
+    deliver: (R) -> Unit,
+    restoreAutoLogout: () -> Unit
+) {
+    var delivered = false
+    try {
+        val report = build()
+        lifecycle.withResumed {
+            deliver(report)
+            delivered = true
+        }
+    } finally {
+        if (!delivered) {
+            restoreAutoLogout()
         }
     }
 }
