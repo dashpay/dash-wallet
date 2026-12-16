@@ -76,6 +76,7 @@ import de.schildbach.wallet.ui.payments.send.ExternalSendExecutor
 import de.schildbach.wallet.ui.shielded.ShieldedTransferExecutor
 import de.schildbach.wallet_test.BuildConfig
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import org.bitcoinj.coinjoin.utils.CoinJoinTransactionType
@@ -134,6 +135,7 @@ import de.schildbach.wallet.util.toTxId
 import de.schildbach.wallet.util.toSha256Hash
 
 interface PlatformSyncService {
+    val txMetadataRestoreStatus: StateFlow<TxMetadataRestoreStatus>
     fun init()
     suspend fun initSync(runFirstUpdateBlocking: Boolean = false)
     fun resume()
@@ -1004,6 +1006,7 @@ class PlatformSynchronizationService @Inject constructor(
         // replaced or wiped, so the NEXT full sync is an INITIAL sync again
         // and must show as one — a restore is exactly when the user needs to
         // see the indicator until their contacts are actually back.
+        txMetadataRestore.resetStatus()
         dashPaySyncStatus.resetForWalletReset()
         log.info("platform sync machinery stopped")
     }
@@ -1933,11 +1936,14 @@ class PlatformSynchronizationService @Inject constructor(
         transactionMetadataProvider, transactionMetadataChangeCacheDao, transactionMetadataDocumentDao
     )
 
+    override val txMetadataRestoreStatus: StateFlow<TxMetadataRestoreStatus>
+        get() = txMetadataRestore.status
+
     private suspend fun updateTransactionMetadata() {
         val identity = checkNotNull(identityRepository.blockchainIdentity)
         val owner = identity.uniqueIdentifier
-        txMetadataRestore.restore(owner.toString(), dashPayConfig) { since ->
-            sdkTxMetadataQueries.fetch(owner, identity.index, since)
+        txMetadataRestore.restore(owner.toString(), dashPayConfig) { since, progress ->
+            sdkTxMetadataQueries.fetch(owner, identity.index, since, progress)
         }
     }
 
@@ -2914,6 +2920,7 @@ class PlatformSynchronizationService @Inject constructor(
         releaseIdentityDiscoveryLatch("platform database clear")
         // Twin of the reset in [stopSync]: the contacts this latch attested to
         // have just been deleted.
+        txMetadataRestore.resetStatus()
         dashPaySyncStatus.resetForWalletReset()
     }
 

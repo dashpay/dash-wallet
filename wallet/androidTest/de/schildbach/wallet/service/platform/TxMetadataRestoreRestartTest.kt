@@ -72,7 +72,7 @@ class TxMetadataRestoreRestartTest {
         }
         val restore = TxMetadataRestore(app.metadataProvider(), queue, observed)
         var expectedSince = 0L
-        suspend fun sweep() = restore.restore(run, app.config()) { since ->
+        suspend fun sweep() = restore.restore(run, app.config()) { since, _ ->
             assertEquals(expectedSince, since)
             fixtures.filterKeys { it.updatedAt >= since }
         }

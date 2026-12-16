@@ -24,9 +24,16 @@ import com.google.zxing.BarcodeFormat
 import de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao
 import de.schildbach.wallet.database.dao.TransactionMetadataDocumentDao
 import de.schildbach.wallet.database.entity.TransactionMetadataDocument
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus.Phase
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus.Result
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataDocument
+import de.schildbach.wallet.service.platform.sdk.TxMetadataReadProgress
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -64,13 +71,60 @@ internal class TxMetadataRestore(
     private val log = LoggerFactory.getLogger(TxMetadataRestore::class.java)
 
     private val restoreMutex = Mutex()
+    private val state = MutableStateFlow(TxMetadataRestoreStatus())
+    val status = state.asStateFlow()
+
+    fun resetStatus() {
+        state.value = TxMetadataRestoreStatus()
+    }
+
+    // stopSync can reset the wallet while an SDK call is still unwinding.
+    private inline fun report(change: (TxMetadataRestoreStatus) -> TxMetadataRestoreStatus) {
+        state.update { if (it.phase == Phase.IDLE) it else change(it) }
+    }
+
+    private val readProgress = object : TxMetadataReadProgress {
+        override fun pageFetched(count: Int, unreadable: Int, last: Boolean) = report {
+            it.copy(
+                phase = if (last) Phase.DECRYPTING else Phase.FETCHING,
+                pages = it.pages + 1,
+                fetched = it.fetched + count,
+                checked = it.checked + unreadable,
+                skipped = it.skipped + unreadable
+            )
+        }
+
+        override fun documentChecked(readable: Boolean) = report {
+            it.copy(phase = Phase.DECRYPTING, checked = it.checked + 1,
+                skipped = it.skipped + if (readable) 0 else 1)
+        }
+    }
 
     /** Serialize periodic and post-publish sweeps, including the completion check. */
     suspend fun restore(
         owner: String,
         config: DashPayConfig,
-        fetch: suspend (Long) -> Map<SdkTxMetadataDocument, List<TxMetadataItem>>
+        fetch: suspend (Long, TxMetadataReadProgress) -> Map<SdkTxMetadataDocument, List<TxMetadataItem>>
     ) = restoreMutex.withLock {
+        state.value = TxMetadataRestoreStatus(phase = Phase.PREPARING)
+        try {
+            runSweep(owner, config, fetch)
+            currentCoroutineContext().ensureActive()
+            report { it.copy(result = if (it.skipped == 0) Result.COMPLETE else Result.INCOMPLETE) }
+        } catch (e: CancellationException) {
+            report { it.copy(result = Result.CANCELLED) }
+            throw e
+        } catch (e: Exception) {
+            report { it.copy(result = Result.FAILED) }
+            throw e
+        }
+    }
+
+    private suspend fun runSweep(
+        owner: String,
+        config: DashPayConfig,
+        fetch: suspend (Long, TxMetadataReadProgress) -> Map<SdkTxMetadataDocument, List<TxMetadataItem>>
+    ) {
         val completed = booleanPreferencesKey("tx_metadata_atomic_import_rescan_v1_$owner")
         val rescan = config.getPreservingErrors(completed) != true
         val watch = Stopwatch.createStarted()
@@ -78,8 +132,12 @@ internal class TxMetadataRestore(
         val overlap = 10 * DateUtils.MINUTE_IN_MILLIS
         val incrementalSince = if (latest < System.currentTimeMillis() - overlap) latest else latest - overlap
         val since = if (rescan) 0L else incrementalSince
-        val items = fetch(since)
+        report { it.copy(phase = Phase.FETCHING) }
+        val items = fetch(since, readProgress)
+        currentCoroutineContext().ensureActive()
+        report { it.copy(phase = Phase.PREPARING, fetched = items.size + it.skipped) }
         val pending = pendingTxMetadata(items) { documents.importedTxIds(it.id).toSet() }
+        report { it.copy(phase = Phase.IMPORTING, pending = pending.size) }
         var applied = 0
         if (pending.isNotEmpty()) {
             val txIds = pending.values.flatMap { list -> list.map { it.first } }
@@ -101,12 +159,16 @@ internal class TxMetadataRestore(
                             changed = true
                         }
                     }
-                    if (changed) applied++
+                    if (changed) {
+                        applied++
+                        report { it.copy(applied = applied) }
+                    }
                     // A rolled-back document must never start its asynchronous icon downloads.
                     icons.forEach { (txId, url) -> provider.fetchPlatformIcon(txId, url) }
                 }
             }
         }
+        report { it.copy(phase = Phase.FINALIZING) }
         // Never mark a failed or interrupted sweep complete. Retrying from zero is safe because
         // each committed (document, transaction) pair is rechecked in the Room transaction.
         if (rescan) {

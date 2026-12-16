@@ -5,6 +5,8 @@ import androidx.test.core.app.ApplicationProvider
 import de.schildbach.wallet.database.AppDatabase
 import de.schildbach.wallet.database.dao.TransactionMetadataDocumentDao
 import de.schildbach.wallet.database.entity.TransactionMetadataDocument
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus.Phase
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus.Result
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataDocument
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.mockk.coEvery
@@ -44,7 +46,7 @@ class TxMetadataRestoreTest {
         val response = mapOf(held to listOf(TxMetadataItem(id.bytes.reversedArray(), memo = "held")))
         val requests = mutableListOf<Long>()
         try {
-            restore.restore("owner", config) { since ->
+            restore.restore("owner", config) { since, _ ->
                 requests += since
                 throw IOException("page unavailable")
             }
@@ -52,10 +54,12 @@ class TxMetadataRestoreTest {
         } catch (_: IOException) {
             assertFalse(complete)
         }
+        assertEquals(Result.FAILED, restore.status.value.result)
+        assertEquals(Phase.FETCHING, restore.status.value.phase)
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val retry = async {
-            restore.restore("owner", config) { since ->
+            restore.restore("owner", config) { since, _ ->
                 requests += since
                 entered.complete(Unit)
                 release.await()
@@ -63,8 +67,9 @@ class TxMetadataRestoreTest {
             }
         }
         entered.await()
+        assertNull(restore.status.value.result)
         val refresh = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-            restore.restore("owner", config) { since ->
+            restore.restore("owner", config) { since, _ ->
                 requests += since
                 response
             }
@@ -73,7 +78,66 @@ class TxMetadataRestoreTest {
         retry.await()
         refresh.await()
         assertEquals(listOf(0L, 0L, 100L), requests)
+        assertEquals(Result.COMPLETE, restore.status.value.result)
+        assertEquals(0, restore.status.value.applied)
         assertTrue(complete)
+    }
+
+    @Test
+    fun failedIncrementalPageReplacesPriorSuccessAndKeepsTheOverlapForRetry() = runBlocking {
+        val config = mockk<DashPayConfig>()
+        coEvery { config.getPreservingErrors<Boolean>(any()) } returns true
+        val documents = mockk<TransactionMetadataDocumentDao>()
+        val latest = System.currentTimeMillis() - 1000
+        coEvery { documents.countAllRequests() } returns 1
+        coEvery { documents.getLastTimestamp() } returns latest
+        val restore = TxMetadataRestore(mockk(), mockk(), documents)
+        val bounds = mutableListOf<Long>()
+        suspend fun sweep(fail: Boolean) = restore.restore("owner", config) { since, progress ->
+            bounds += since
+            assertNull(restore.status.value.result)
+            if (fail) {
+                progress.pageFetched(100, 0, last = false)
+                throw IOException("second page")
+            }
+            emptyMap()
+        }
+        sweep(false)
+        assertEquals(Result.COMPLETE, restore.status.value.result)
+        assertTrue(runCatching { sweep(true) }.exceptionOrNull() is IOException)
+        assertEquals(Result.FAILED, restore.status.value.result)
+        assertEquals(100, restore.status.value.fetched)
+        assertEquals(0, restore.status.value.applied)
+        sweep(false)
+        assertEquals(List(3) { latest - 600_000L }, bounds)
+        assertEquals(Result.COMPLETE, restore.status.value.result)
+        assertEquals(0, restore.status.value.fetched)
+    }
+
+    @Test
+    fun incompleteDocumentsAndFailedCheckpointAreNeverSuccessful() = runBlocking {
+        val config = mockk<DashPayConfig>()
+        coEvery { config.getPreservingErrors<Boolean>(any()) } returns null
+        val documents = mockk<TransactionMetadataDocumentDao>()
+        coEvery { documents.countAllRequests() } returns 0
+        val restore = TxMetadataRestore(mockk(), mockk(), documents)
+        val failure = IOException("could not record completion")
+        coEvery { config.set(any(), true) } throws failure
+        val result = runCatching { restore.restore("owner", config) { _, _ -> emptyMap() } }
+        assertSame(failure, result.exceptionOrNull())
+        assertEquals(Phase.FINALIZING, restore.status.value.phase)
+        assertEquals(Result.FAILED, restore.status.value.result)
+
+        coEvery { config.set(any(), true) } returns Unit
+        restore.restore("owner", config) { _, progress ->
+            progress.pageFetched(2, 1, last = true)
+            progress.documentChecked(readable = false)
+            emptyMap()
+        }
+        assertEquals(Result.INCOMPLETE, restore.status.value.result)
+        assertEquals(2, restore.status.value.fetched)
+        assertEquals(2, restore.status.value.skipped)
+        assertEquals(0, restore.status.value.applied)
     }
 
     @Test
@@ -119,13 +183,19 @@ class TxMetadataRestoreTest {
             val fixtures = linkedMapOf(doc(10) to listOf(item(1, "committed")),
                 doc(20) to listOf(item(2, "first"), item(3, "last")))
             val ids = fixtures.values.flatten().map { TxId(it.txId.reversedArray()) }
+            val interrupted = TxMetadataRestore(provider, db.transactionMetadataCacheDao(), failing)
             try {
-                TxMetadataRestore(provider, db.transactionMetadataCacheDao(), failing).restore("owner", config) { fixtures }
+                interrupted.restore("owner", config) { _, _ -> fixtures }
                 fail("Cancellation did not propagate")
             } catch (e: CancellationException) {
                 assertEquals("stop before final record", e.message)
             }
             assertFalse(complete)
+            assertEquals(Result.CANCELLED, interrupted.status.value.result)
+            assertEquals(1, interrupted.status.value.applied)
+            assertEquals(2, interrupted.status.value.pending)
+            interrupted.resetStatus()
+            assertEquals(TxMetadataRestoreStatus(), interrupted.status.value)
             assertEquals(10L, documents.getLastTimestamp())
             assertEquals(listOf(ids.first()), documents.load().map { it.txId })
             assertEquals(listOf(ids.first()), metadata.load().map { it.txId })
@@ -133,12 +203,12 @@ class TxMetadataRestoreTest {
             for (txId in ids.drop(1)) assertTrue(cards.getCardForTransaction(txId.bytes).isEmpty())
 
             val restore = TxMetadataRestore(provider, db.transactionMetadataCacheDao(), documents)
-            restore.restore("owner", config) { since ->
+            restore.restore("owner", config) { since, _ ->
                 assertEquals(0L, since)
                 fixtures
             }
             assertTrue(complete)
-            restore.restore("owner", config) { since ->
+            restore.restore("owner", config) { since, _ ->
                 assertEquals(20L, since)
                 fixtures.filterKeys { it.updatedAt >= since }
             }

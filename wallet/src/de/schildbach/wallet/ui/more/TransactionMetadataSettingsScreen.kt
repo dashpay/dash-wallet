@@ -22,12 +22,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.vectorResource
@@ -35,6 +37,8 @@ import android.content.res.Configuration
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.work.WorkInfo
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus
+import de.schildbach.wallet.ui.txMetadataRestoreMessage
 import de.schildbach.wallet.service.work.BaseWorker
 import de.schildbach.wallet.ui.dashpay.utils.TransactionMetadataSettings
 import de.schildbach.wallet_test.R
@@ -74,7 +78,9 @@ fun TransactionMetadataSettingsScreen(
     val lastSaveDate = uiState.lastSaveDate
     val futureSaveDate = uiState.futureSaveDate
     val hasPastTransactionsToSave = uiState.hasPastTransactionsToSave
-    val publishingState by viewModel.observePublishOperation(uiState.lastSaveWorkId ?: "").collectAsState(Resource.canceled())
+    val publishingState by remember(viewModel, uiState.lastSaveWorkId) {
+        viewModel.observePublishOperation(uiState.lastSaveWorkId ?: "")
+    }.collectAsState(Resource.canceled())
     val isSaving = BaseWorker.extractProgress(publishingState.data?.progress) != -1
     val currentDate = Date(System.currentTimeMillis())
 
@@ -112,6 +118,8 @@ fun TransactionMetadataSettingsScreen(
             )
 
             Spacer(modifier = Modifier.height(20.dp))
+
+            RestoreStatusCard(uiState.restoreStatus)
 
             // SECTION 1: Select transactions types
             SectionTitle("Select transactions types")
@@ -250,6 +258,37 @@ fun TransactionMetadataSettingsScreen(
 }
 
 @Composable
+private fun RestoreStatusCard(status: TxMetadataRestoreStatus) {
+    val message = LocalContext.current.resources.txMetadataRestoreMessage(status) ?: return
+    val colors = LocalDashColors.current
+    CardSection {
+        Column(Modifier.padding(horizontal = 8.dp, vertical = 14.dp)) {
+            Text(
+                text = message.title,
+                color = if (message.warning) colors.systemRed else colors.textPrimary,
+                style = MyTheme.Body2Medium
+            )
+            Text(
+                text = message.detail,
+                modifier = Modifier.padding(top = 4.dp),
+                color = colors.textSecondary,
+                style = MyTheme.Body2Regular
+            )
+            if (status.result == null) {
+                val bar = Modifier.fillMaxWidth().padding(top = 10.dp)
+                val fraction = message.fraction
+                if (fraction == null) {
+                    LinearProgressIndicator(modifier = bar, color = colors.dashBlue)
+                } else {
+                    LinearProgressIndicator(progress = { fraction }, modifier = bar, color = colors.dashBlue)
+                }
+            }
+        }
+    }
+    Spacer(Modifier.height(20.dp))
+}
+
+@Composable
 fun SectionTitle(titleId: Int) {
     val colors = LocalDashColors.current
     Box(
@@ -306,6 +345,9 @@ fun TransactionMetadataScreenPreview() {
                 lastSaveWorkId = UUID.randomUUID().toString(),
                 lastSaveDate = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(2),
                 futureSaveDate = System.currentTimeMillis(),
+                restoreStatus = TxMetadataRestoreStatus(
+                    phase = TxMetadataRestoreStatus.Phase.IMPORTING, fetched = 101, pending = 101, applied = 50
+                ),
                 hasPastTransactionsToSave = true
             )
         )

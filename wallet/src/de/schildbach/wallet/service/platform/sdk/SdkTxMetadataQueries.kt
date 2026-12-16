@@ -35,24 +35,30 @@ import org.slf4j.LoggerFactory
 import java.util.Base64
 import javax.inject.Inject
 
+/** Optional for callers such as the publisher that also read owner history. */
+internal interface TxMetadataReadProgress {
+    fun pageFetched(count: Int, unreadable: Int, last: Boolean)
+    fun documentChecked(readable: Boolean)
+}
+
 class SdkTxMetadataQueries @Inject constructor(
     private val service: DashSdkService,
     private val contractIds: SystemContractIds
 ) {
     internal suspend fun fetch(
-        owner: Identifier, identityIndex: Int, updatedSince: Long
+        owner: Identifier, identityIndex: Int, updatedSince: Long, progress: TxMetadataReadProgress? = null
     ): Map<SdkTxMetadataDocument, List<TxMetadataItem>> = withContext(Dispatchers.IO) {
         require(identityIndex >= 0)
         val manager = service.startedWalletManager()
         val contractId = checkNotNull(contractIds.contractId(SystemContractIds.WALLET_UTILS))
-        val documents = manager.sdk.fetchTxMetadataDocuments(contractId, owner, updatedSince)
+        val documents = manager.sdk.fetchTxMetadataDocuments(contractId, owner, updatedSince, progress)
         if (documents.isEmpty()) return@withContext emptyMap()
 
         val wallet = checkNotNull(manager.wallets.value.values.singleOrNull()) { "No single SDK wallet is bound" }
         check(service.isIdentityManaged(wallet.walletIdHex, owner.toBuffer())) { "SDK wallet does not manage this identity" }
         val storage = checkNotNull(service.walletStorageOrNull()) { "SDK wallet storage unavailable" }
         MnemonicResolverAndPersister(storage).use { resolver ->
-            documents.decryptTxMetadata(resolver, wallet.walletId, manager.network, identityIndex)
+            documents.decryptTxMetadata(resolver, wallet.walletId, manager.network, identityIndex, progress)
         }
     }
 }
@@ -71,7 +77,8 @@ private const val DOCUMENT_TYPE = "txMetadata"
 private const val PAGE_SIZE = 100
 
 internal suspend fun List<SdkTxMetadataDocument>.decryptTxMetadata(
-    resolver: NativeMnemonicBridge, walletId: ByteArray, network: Network, identityIndex: Int
+    resolver: NativeMnemonicBridge, walletId: ByteArray, network: Network, identityIndex: Int,
+    progress: TxMetadataReadProgress? = null
 ): Map<SdkTxMetadataDocument, List<TxMetadataItem>> = buildMap {
     for (doc in this@decryptTxMetadata) {
         currentCoroutineContext().ensureActive()
@@ -82,6 +89,7 @@ internal suspend fun List<SdkTxMetadataDocument>.decryptTxMetadata(
             readDocumentOrNull(doc.id) { decodeTxMetadata(doc.encryptedMetadata, key) }
         }
         if (items != null) put(doc, items)
+        progress?.documentChecked(items != null)
     }
 }
 
@@ -95,16 +103,16 @@ private inline fun <T> readDocumentOrNull(id: String, read: () -> T): T? = try {
 }
 
 internal suspend fun Sdk.fetchTxMetadataDocuments(
-    contractId: Identifier, owner: Identifier, updatedSince: Long
+    contractId: Identifier, owner: Identifier, updatedSince: Long, progress: TxMetadataReadProgress? = null
 ): List<SdkTxMetadataDocument> = contracts.fetch(contractId.toString()).use { contract ->
-    readTxMetadataPages(owner, updatedSince) { where, order, limit, startAfter ->
+    readTxMetadataPages(owner, updatedSince, progress) { where, order, limit, startAfter ->
         documents.search(contract, DOCUMENT_TYPE, where, order, limit = limit, startAfter = startAfter)
     }
 }
 
 /** Finish the entire sweep before handing any documents to the wallet for import and checkpointing. */
 internal suspend fun readTxMetadataPages(
-    owner: Identifier, updatedSince: Long,
+    owner: Identifier, updatedSince: Long, progress: TxMetadataReadProgress? = null,
     search: suspend (where: String, order: String, limit: Int, startAfter: String?) -> String?
 ): List<SdkTxMetadataDocument> {
     val where = """[{"field":"${'$'}ownerId","operator":"=","value":"$owner"},{"field":"${'$'}updatedAt","operator":">=","value":$updatedSince}]"""
@@ -113,9 +121,11 @@ internal suspend fun readTxMetadataPages(
     val seen = mutableSetOf<String>()
     var startAfter: String? = null
     while (true) {
+        currentCoroutineContext().ensureActive()
         val response = search(where, order, PAGE_SIZE, startAfter)
         val page = JsonParser.parseString(checkNotNull(response) { "Missing txMetadata search response" })
             .asJsonObject.getAsJsonArray("documents")
+        val before = fetched.size
         for (entry in page) {
             val row = entry.asJsonObject
             val id = row.get("\$id").asString
@@ -134,6 +144,7 @@ internal suspend fun readTxMetadataPages(
             // The transport cursor also advances over documents whose payload cannot be read.
             startAfter = id
         }
+        progress?.pageFetched(page.size(), page.size() - (fetched.size - before), page.size() < PAGE_SIZE)
         if (page.size() < PAGE_SIZE) break
     }
     return fetched

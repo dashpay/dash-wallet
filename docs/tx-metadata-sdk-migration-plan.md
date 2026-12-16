@@ -191,6 +191,23 @@ do
 done
 ```
 
+## Restore progress and page failures, 2026-12-16
+
+**Transaction metadata** settings and **Tools → Network Monitor** show the same [restore status](../wallet/src/de/schildbach/wallet/service/platform/TxMetadataRestoreStatus.kt). The wallet shows the requested page and fetched count while downloading, then the number of encrypted documents checked and the number of pending documents committed. Applied counts advance only after a Room transaction returns. A multi-item document counts once. The total fetched can exceed the total applied because an inclusive read can return records that are already present.
+
+The [status message](../wallet/src/de/schildbach/wallet/ui/TxMetadataRestoreMessage.kt) distinguishes a failed request, an interrupted attempt, unreadable documents and a successful restore. Completion requires the last page, decryption, import and any required rescan marker write to finish. Skipped documents produce an incomplete result. The in-memory status survives reopening the screen and clears on wallet reset. Publishing and blockchain sync report their own results.
+
+The [Android fixture](../wallet/androidTest/de/schildbach/wallet/service/platform/sdk/TxMetadataTiedRestoreTest.kt) uses 101 encrypted legacy documents with one timestamp. It injects the page responses and uses the real pager, wallet decryptor, importer, isolated Room tables and Android string resources. The test substitutes the transaction provider to keep synthetic rows and icon URLs out of the installed wallet.
+
+| Attempt | Fetched | Applied | Result |
+| --- | ---: | ---: | --- |
+| Page two fails | 100 | 0 | Failed on page 2. No Room document rows and no rescan completion marker. |
+| Retry from zero | 101 | 101 | Complete after both pages and all document commits. |
+
+A separate emulator check used simulated status values on the real Compose settings screen. Android accessibility reported the page-two progress text, the failed-page message, the 50-of-101 import count and the final 101-of-101 totals. The completion label was absent in all three earlier states. Both Android fixture tests and 113 focused JVM tests passed.
+
+Run `TxMetadataTiedRestoreTest` with the focused instrumentation setup in [Running the read checks](#running-the-read-checks). The [restore tests](../wallet/test/de/schildbach/wallet/service/platform/TxMetadataRestoreTest.kt) also check a failed incremental refresh after a previous success, cancellation during import, unreadable documents and failure to save the marker.
+
 ## Production publisher and legacy testnet readback, 2026-12-15
 
 The production writer derives each batch’s key using `SdkTxMetadataKeys.withKey`, encrypts the version 1 protobuf with a fresh IV, and submits the indices and ciphertext through int05 `DocumentTransactions.create`. The Android instrumentation test called this writer with a synthetic transaction and received document **`J8PEf3Zcdpb6bVFcVa6LXye763J6bvdRYqPVRmeCQoM4`**. [Publisher](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataPublisher.kt)
@@ -321,7 +338,7 @@ python3 scripts/test-tx-metadata-broadcast.py --serial "$serial" --owner "$owner
 - [x] Query the identity's `txMetadata` documents in `$updatedAt ASC` order and exhaust every result page using the continuation proven in section 2 or added in section 3. Use the timestamp only as a **between-sweep high-water mark**. Never advance it from an incomplete page or rely on a timestamp boundary that can skip tied documents.
 - [x] Commit each document atomically, preserve local changes and batched SDK lookups, and deduplicate by document and transaction ID. Verify restart and overlap with 101 documents sharing one timestamp. [Device results](#atomic-restore-after-process-death-2026-12-16)
 - [x] Rescan once per identity to recover partial imports older than the incremental window. [One-time history scan](#one-time-history-scan-2026-12-16)
-- [ ] Preserve the current overlap/recheck behavior for recent updates, but prove it cannot hide unprocessed documents. Add visible fetch totals and failure state so a partial restore is not reported as complete.
+- [x] Show restore progress and failures. Verify a failed page cannot report completion, advance the watermark or consume the retry window. [Failure and retry results](#restore-progress-and-page-failures-2026-12-16)
 - [ ] Route the existing settings, worker, ticker, and on-demand refresh calls through the new source. Continue to honor wallet reset/cancellation and identity availability gates.
 
 ### 7. Replace publishing and retire the legacy dependency

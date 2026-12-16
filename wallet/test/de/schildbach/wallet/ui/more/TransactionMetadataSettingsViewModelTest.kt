@@ -25,6 +25,7 @@ import de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao
 import de.schildbach.wallet.database.dao.TransactionMetadataDao
 import de.schildbach.wallet.rates.ExchangeRatesRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus
 import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.TransactionMetadataSaveQueue
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -85,7 +86,9 @@ class TransactionMetadataSettingsViewModelTest {
     private val transactionMetadataDao = mockk<TransactionMetadataDao> {
         every { observeByTimestampRange(any(), any()) } returns emptyFlow()
     }
+    private val restore = MutableStateFlow(TxMetadataRestoreStatus())
     private val platformSyncService = mockk<PlatformSyncService> {
+        every { txMetadataRestoreStatus } returns restore
         coEvery { getUnsavedTransactions() } returns Pair(emptyList(), 0L)
     }
     private val continuation = mockk<WorkContinuation> {
@@ -118,6 +121,24 @@ class TransactionMetadataSettingsViewModelTest {
         saveQueue = saveQueue,
         publishOperation = publishOperation
     )
+
+    @Test
+    fun restoreProgressAndFailureSurviveReopeningWithoutChangingSaveSettings() = runTest(dispatcher) {
+        val vm = viewModel()
+        advanceUntilIdle()
+        vm.updatePreferences(TransactionMetadataSettings(saveToNetwork = true, savePrivateMemos = true))
+        val draft = vm.uiState.value.settings
+        restore.value = TxMetadataRestoreStatus(phase = TxMetadataRestoreStatus.Phase.FETCHING, pages = 1, fetched = 100)
+        advanceUntilIdle()
+        assertEquals(restore.value, vm.uiState.value.restoreStatus)
+        restore.value = restore.value.copy(result = TxMetadataRestoreStatus.Result.FAILED)
+        advanceUntilIdle()
+        assertEquals(draft, vm.uiState.value.settings)
+        assertEquals(restore.value, vm.uiState.value.restoreStatus)
+        val reopened = viewModel()
+        advanceUntilIdle()
+        assertEquals(restore.value, reopened.uiState.value.restoreStatus)
+    }
 
     @Test
     fun saveToNetwork_survivesViewModelClearedMidWrite() = runTest(dispatcher) {

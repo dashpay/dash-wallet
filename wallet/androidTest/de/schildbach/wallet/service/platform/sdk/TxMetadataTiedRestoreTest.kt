@@ -17,12 +17,20 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import dagger.hilt.android.EntryPointAccessors
+import de.schildbach.wallet.database.AppDatabase
 import de.schildbach.wallet.service.platform.SystemContractIds
+import de.schildbach.wallet.service.platform.TxMetadataRestore
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus.Phase
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus.Result
+import de.schildbach.wallet.ui.txMetadataRestoreMessage
+import de.schildbach.wallet_test.R
 import de.schildbach.wallet.service.platform.TxMetadataTestEntryPoint
 import de.schildbach.wallet.util.MnemonicCodeExt
 import kotlinx.coroutines.runBlocking
@@ -35,6 +43,10 @@ import org.bitcoinj.wallet.AuthenticationKeyChain
 import org.bitcoinj.wallet.DeterministicSeed
 import org.bitcoinj.wallet.WalletEx
 import org.bitcoinj.wallet.authentication.AuthenticationGroupExtension
+import org.dash.wallet.common.data.TxId
+import org.dash.wallet.common.data.entity.GiftCard
+import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dashfoundation.dashsdk.Network
 import org.dashfoundation.dashsdk.ffi.NativeMnemonicBridge
 import org.dashj.platform.contracts.wallet.TxMetadataDocument
@@ -48,10 +60,13 @@ import org.dashj.platform.wallet.TxMetadata
 import org.dashj.platform.wallet.TxMetadataItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.Base64
 import java.util.EnumSet
+import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class TxMetadataTiedRestoreTest {
@@ -148,6 +163,7 @@ class TxMetadataTiedRestoreTest {
             }
         }
         try {
+            verifyFailedPageAndRetry(app, docs, resolver)
             val restored = documents.decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0)
             assertEquals(listOf(null, id(100).toString()), cursors)
             assertEquals(docs.map { it.id }, restored.keys.map { it.id })
@@ -171,6 +187,90 @@ class TxMetadataTiedRestoreTest {
             assertEquals(listOf(good), listOf(bad, good).decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0).keys.toList())
         } finally {
             phrase.fill(0)
+        }
+    }
+
+    /** Exercise the real pager, decryptor, importer and status messages against isolated Room tables. */
+    private suspend fun verifyFailedPageAndRetry(
+        app: TxMetadataTestEntryPoint, docs: List<TxMetadataDocument>, resolver: NativeMnemonicBridge
+    ) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val documents = db.transactionMetadataDocumentDao()
+        val config = app.config()
+        val run = UUID.randomUUID().toString()
+        val marker = booleanPreferencesKey("tx_metadata_atomic_import_rescan_v1_$run")
+        val failure = IllegalStateException("page two unavailable")
+        try {
+            lateinit var restore: TxMetadataRestore
+            // Keep the synthetic transactions and icon URLs out of the installed wallet.
+            val provider = object : TransactionMetadataProvider by app.metadataProvider() {
+                override suspend fun <T> withBatchedImport(txIds: Collection<TxId>, block: suspend () -> T) = block()
+                override fun fetchPlatformIcon(txId: TxId, iconUrl: String) = Unit
+                override suspend fun syncPlatformMetadata(
+                    txId: TxId, metadata: TransactionMetadata, giftCard: GiftCard?, fillMissingOnly: Boolean
+                ) {
+                    val progress = restore.status.value
+                    assertEquals(Phase.IMPORTING, progress.phase)
+                    assertNull(progress.result)
+                    assertEquals(101, progress.pending)
+                    if (metadata.memo == "memo 51") {
+                        // The current item is inside the transaction and must not count yet.
+                        assertEquals(50, progress.applied)
+                        assertEquals(50f / 101f, context.resources.txMetadataRestoreMessage(progress)?.fraction)
+                    }
+                    db.transactionMetadataDao().insert(metadata)
+                }
+            }
+            restore = TxMetadataRestore(provider, db.transactionMetadataCacheDao(), documents)
+            suspend fun sweep(fail: Boolean) = restore.restore(run, config) { since, progress ->
+                assertEquals(0L, since)
+                val fetched = readTxMetadataPages(owner, since, progress) { _, _, limit, cursor ->
+                    if (cursor == null) {
+                        assertEquals(0, restore.status.value.fetched)
+                        page(docs.take(limit).map(::row))
+                    } else {
+                        assertEquals(id(100).toString(), cursor)
+                        val loading = restore.status.value
+                        assertEquals(Phase.FETCHING, loading.phase)
+                        assertEquals(100, loading.fetched)
+                        assertEquals(1, loading.pages)
+                        assertNull(loading.result)
+                        if (fail) throw failure
+                        page(docs.drop(limit).map(::row))
+                    }
+                }
+                fetched.decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0, progress).also {
+                    assertEquals(Phase.DECRYPTING, restore.status.value.phase)
+                    assertEquals(101, restore.status.value.checked)
+                    assertNull(restore.status.value.result)
+                }
+            }
+            assertSame(failure, runCatching { sweep(true) }.exceptionOrNull())
+            val failed = restore.status.value
+            assertEquals(Result.FAILED, failed.result)
+            assertEquals(100, failed.fetched)
+            assertEquals(0, failed.applied)
+            assertEquals(0, documents.countAllRequests())
+            assertNull(config.getPreservingErrors(marker))
+            val message = checkNotNull(context.resources.txMetadataRestoreMessage(failed))
+            assertTrue(message.warning)
+            assertEquals(context.getString(R.string.tx_metadata_restore_failed), message.title)
+            assertEquals(context.getString(R.string.tx_metadata_restore_failed_page, 2, 100), message.detail)
+
+            sweep(false)
+            val done = restore.status.value
+            assertEquals(Result.COMPLETE, done.result)
+            assertEquals(2, done.pages)
+            assertEquals(101, done.fetched)
+            assertEquals(101, done.applied)
+            assertEquals(101, documents.load().map { it.id }.distinct().size)
+            assertEquals(true, config.getPreservingErrors(marker))
+            assertEquals(context.getString(R.string.tx_metadata_restore_complete),
+                context.resources.txMetadataRestoreMessage(done)?.title)
+        } finally {
+            db.close()
+            config.remove(marker)
         }
     }
 

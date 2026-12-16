@@ -28,6 +28,7 @@ import de.schildbach.wallet.database.dao.TransactionMetadataDao
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.rates.ExchangeRatesRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus
 import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.TransactionMetadataSaveQueue
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -98,7 +99,8 @@ data class TransactionMetadataSettingsUIState(
     val hasPastTransactionsToSave: Boolean = false,
     val unsavedTxCount: Int = 0,
     val firstUnsavedTxDate: Long = 0,
-    val selectedExchangeRate: ExchangeRate? = null
+    val selectedExchangeRate: ExchangeRate? = null,
+    val restoreStatus: TxMetadataRestoreStatus = TxMetadataRestoreStatus()
 ) {
     /**
      * The date unsaved transactions go back to, or null when none is known:
@@ -141,6 +143,10 @@ class TransactionMetadataSettingsViewModel @Inject constructor(
     private val _oldUnsavedTransactions = MutableStateFlow<List<org.dash.wallet.common.transactions.TxInfo>>(listOf())
 
     init {
+        platformSyncService.txMetadataRestoreStatus
+            .onEach { status -> _uiState.update { it.copy(restoreStatus = status) } }
+            .launchIn(viewModelScope)
+
         // Re-emits on every DashPayConfig write, and a save queued by an
         // earlier visit to this screen can still be writing after the user
         // has started editing here. Edits are always compared against the

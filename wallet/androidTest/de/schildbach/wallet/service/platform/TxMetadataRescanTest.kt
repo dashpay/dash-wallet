@@ -95,7 +95,7 @@ class TxMetadataRescanTest {
             }
         }
         val restore = TxMetadataRestore(app.metadataProvider(), queue, observed)
-        suspend fun sweep(owner: String, expected: Long) = restore.restore(owner, config) { since ->
+        suspend fun sweep(owner: String, expected: Long) = restore.restore(owner, config) { since, _ ->
             assertEquals(expected, since)
             fixtures.filterKeys { it.updatedAt >= since }
         }
