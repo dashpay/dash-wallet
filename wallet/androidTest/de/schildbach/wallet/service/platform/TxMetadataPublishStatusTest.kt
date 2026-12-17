@@ -40,7 +40,7 @@ import org.bitcoinj.core.Sha256Hash
 import org.dash.wallet.common.data.Resource
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.ui.components.DashWalletTheme
-import org.dashj.platform.dpp.identifier.Identifier
+import org.bitcoinj.core.Base58
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -68,10 +68,10 @@ class TxMetadataPublishStatusTest {
         val db = Room.databaseBuilder(context, AppDatabase::class.java, name).build()
         val queue = db.transactionMetadataCacheDao()
         val envelope = run.toString().toByteArray()
-        val owner = Identifier.from(Sha256Hash.hash(envelope))
+        val owner = Base58.encode(Sha256Hash.hash(envelope))
         val journal = TxMetadataPublishJournal(config, owner)
         val checking = MutableStateFlow<String?>(null)
-        val status = observeTxMetadataPublishStatus(config, flowOf(owner.toString()), checking) {
+        val status = observeTxMetadataPublishStatus(config, flowOf(owner), checking) {
             PublishTransactionMetadataOperation.observeQueuedRetry(context)
         }
         val vm = object : TransactionMetadataSettingsPreviewViewModel {
@@ -138,7 +138,7 @@ class TxMetadataPublishStatusTest {
                     keepForRestart = true
                     return@runBlocking
                 }
-                checking.value = owner.toString()
+                checking.value = owner
                 assertFalse(journal.reconcile(queue) {
                     expect(TxMetadataPublishStatus.CHECKING)
                     false

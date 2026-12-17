@@ -38,7 +38,7 @@ import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.money.Coin
 import org.dash.wallet.common.transactions.TransactionCategory
 import org.dash.wallet.common.util.Constants
-import org.dashj.platform.dpp.identifier.Identifier
+import org.bitcoinj.core.Base58
 import org.dash.wallet.txmetadata.TxMetadataItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -88,7 +88,7 @@ class TxMetadataDiagnosticsAndroidTest {
         }.apply { start() }
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
         val config = app.config()
-        val owner = Identifier.from(UUID.randomUUID().toString().toByteArray().copyOf(32))
+        val owner = Base58.encode(UUID.randomUUID().toString().toByteArray().copyOf(32))
         val journal = TxMetadataPublishJournal(config, owner)
         val run = "privacy-$owner"
         val file = File(context.filesDir, WalletApplication.LOG_DIRECTORY + "/wallet.log")

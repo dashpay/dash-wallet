@@ -19,7 +19,7 @@ package de.schildbach.wallet.service.platform.sdk
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
-import de.schildbach.wallet.service.platform.SystemContractIds
+import de.schildbach.wallet.service.platform.WALLET_UTILS_ID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -29,7 +29,6 @@ import org.dashfoundation.dashsdk.Network
 import org.dashfoundation.dashsdk.Sdk
 import org.dashfoundation.dashsdk.ffi.NativeMnemonicBridge
 import org.dashfoundation.dashsdk.security.MnemonicResolverAndPersister
-import org.dashj.platform.dpp.identifier.Identifier
 import org.dash.wallet.txmetadata.TxMetadataItem
 import org.dash.wallet.txmetadata.decodeTxMetadata
 import org.slf4j.LoggerFactory
@@ -52,23 +51,20 @@ internal abstract class TxMetadataReadProgress(val retryIds: Set<String>) {
 }
 
 class SdkTxMetadataQueries @Inject constructor(
-    private val service: DashSdkService,
-    private val contractIds: SystemContractIds
+    private val service: DashSdkService
 ) {
     internal suspend fun fetch(
-        owner: Identifier, identityIndex: Int, updatedSince: Long, progress: TxMetadataReadProgress? = null
+        owner: String, updatedSince: Long, progress: TxMetadataReadProgress? = null
     ): Map<SdkTxMetadataDocument, List<TxMetadataItem>> = withContext(Dispatchers.IO) {
-        require(identityIndex >= 0)
         val manager = service.startedWalletManager()
-        val contractId = checkNotNull(contractIds.contractId(SystemContractIds.WALLET_UTILS))
-        val documents = manager.sdk.fetchTxMetadataDocuments(contractId, owner, updatedSince, progress)
+        val wallet = checkNotNull(manager.wallets.value.values.singleOrNull()) { "No single SDK wallet is bound" }
+        val identity = wallet.txMetadataIdentity(owner)
+        val documents = manager.sdk.fetchTxMetadataDocuments(WALLET_UTILS_ID, owner, updatedSince, progress)
         if (documents.isEmpty()) return@withContext emptyMap()
 
-        val wallet = checkNotNull(manager.wallets.value.values.singleOrNull()) { "No single SDK wallet is bound" }
-        check(service.isIdentityManaged(wallet.walletIdHex, owner.toBuffer())) { "SDK wallet does not manage this identity" }
         val storage = checkNotNull(service.walletStorageOrNull()) { "SDK wallet storage unavailable" }
         MnemonicResolverAndPersister(storage).use { resolver ->
-            documents.decryptTxMetadata(resolver, wallet.walletId, manager.network, identityIndex, progress)
+            documents.decryptTxMetadata(resolver, wallet.walletId, manager.network, identity.registrationIndex, progress)
         }
     }
 }
@@ -113,8 +109,8 @@ private inline fun <T> readDocumentOrNull(read: () -> T): T? = try {
 }
 
 internal suspend fun Sdk.fetchTxMetadataDocuments(
-    contractId: Identifier, owner: Identifier, updatedSince: Long, progress: TxMetadataReadProgress? = null
-): List<SdkTxMetadataDocument> = contracts.fetch(contractId.toString()).use { contract ->
+    contractId: String, owner: String, updatedSince: Long, progress: TxMetadataReadProgress? = null
+): List<SdkTxMetadataDocument> = contracts.fetch(contractId).use { contract ->
     readTxMetadataPages(owner, updatedSince, progress, fetchById = { id ->
         documents.fetch(contract, DOCUMENT_TYPE, id)
     }) { where, order, limit, startAfter ->
@@ -124,10 +120,11 @@ internal suspend fun Sdk.fetchTxMetadataDocuments(
 
 /** Finish the entire sweep before handing any documents to the wallet for import and checkpointing. */
 internal suspend fun readTxMetadataPages(
-    owner: Identifier, updatedSince: Long, progress: TxMetadataReadProgress? = null,
+    owner: String, updatedSince: Long, progress: TxMetadataReadProgress? = null,
     fetchById: (suspend (String) -> String?)? = null,
     search: suspend (where: String, order: String, limit: Int, startAfter: String?) -> String?
 ): List<SdkTxMetadataDocument> {
+    txMetadataIdBytes(owner)
     val where = """[{"field":"${'$'}ownerId","operator":"=","value":"$owner"},{"field":"${'$'}updatedAt","operator":">=","value":$updatedSince}]"""
     val order = """[{"field":"${'$'}updatedAt","ascending":true}]"""
     val fetched = mutableListOf<SdkTxMetadataDocument>()
@@ -142,7 +139,7 @@ internal suspend fun readTxMetadataPages(
         for (entry in page) {
             val row = entry.asJsonObject
             val id = row.get("\$id").asString
-            check(row.get("\$ownerId").asString == owner.toString()) { "txMetadata search returned an unexpected owner" }
+            check(row.get("\$ownerId").asString == owner) { "txMetadata search returned an unexpected owner" }
             check(seen.add(id)) { "txMetadata search repeated a document" }
             val doc = readDocumentOrNull {
                 val updated = row.get("\$updatedAt").asBigDecimal.longValueExact()
@@ -165,7 +162,7 @@ internal suspend fun readTxMetadataPages(
             currentCoroutineContext().ensureActive()
             val doc = readDocumentOrNull {
                 val row = JsonParser.parseString(checkNotNull(lookup(id))).asJsonObject
-                check(row.get("\$id").asString == id && row.get("\$ownerId").asString == owner.toString())
+                check(row.get("\$id").asString == id && row.get("\$ownerId").asString == owner)
                 row.toMetadataDocument(id, row.get("\$updatedAt").asBigDecimal.longValueExact())
             }
             if (doc != null) fetched.add(doc) else progress.unreadableIds.add(id)

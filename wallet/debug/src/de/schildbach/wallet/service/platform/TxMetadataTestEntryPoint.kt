@@ -4,6 +4,7 @@ import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 import de.schildbach.wallet.database.AppDatabase
+import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.service.DashjDiagnosticSyncState
 import de.schildbach.wallet.service.PackageInfoProvider
 import de.schildbach.wallet.service.platform.sdk.L1ShadowSyncService
@@ -27,6 +28,7 @@ interface TxMetadataTestEntryPoint {
     fun config(): DashPayConfig
     fun sdkService(): DashSdkService
     fun metadataSource(): SdkTxMetadataSource
+    fun identityConfig(): BlockchainIdentityConfig
     fun identityRepository(): IdentityRepository
     fun platformRepo(): PlatformRepo
 }

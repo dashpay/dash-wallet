@@ -17,7 +17,7 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
-import de.schildbach.wallet.service.platform.IdentityRepository
+import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import kotlinx.coroutines.CancellationException
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -27,9 +27,9 @@ class SdkTxMetadataDecryptProbe internal constructor(
     private val read: suspend (TxMetadataReadProgress) -> Int?
 ) {
     @Inject
-    constructor(identities: IdentityRepository, queries: SdkTxMetadataQueries) : this({ progress ->
-        identities.blockchainIdentity?.let { identity ->
-            queries.fetch(identity.uniqueIdentifier, identity.index, 0L, progress).size
+    constructor(identities: BlockchainIdentityConfig, queries: SdkTxMetadataQueries) : this({ progress ->
+        identities.ownIdentityIdOrThrow()?.let { owner ->
+            queries.fetch(owner, 0L, progress).size
         }
     })
 

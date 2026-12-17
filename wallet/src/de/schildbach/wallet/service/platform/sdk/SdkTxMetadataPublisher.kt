@@ -18,7 +18,7 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import de.schildbach.wallet_test.BuildConfig
-import de.schildbach.wallet.service.platform.SystemContractIds
+import de.schildbach.wallet.service.platform.WALLET_UTILS_ID
 import de.schildbach.wallet.service.platform.checkTxMetadataPublishActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -28,10 +28,6 @@ import org.bitcoinj.core.Utils
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.errors.PaymentDelivery
 import org.dashfoundation.dashsdk.security.MnemonicResolverAndPersister
-import org.dashj.platform.dashpay.BlockchainIdentity
-import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.sdk.Purpose
-import org.dashj.platform.sdk.SecurityLevel
 import org.dash.wallet.txmetadata.TxMetadataItem
 import org.dash.wallet.txmetadata.encryptTxMetadata
 import org.dash.wallet.txmetadata.txMetadataBatches
@@ -54,7 +50,7 @@ internal class TxMetadataCreateRetry(cause: DashSdkError) : Exception("txMetadat
 // The outer stage is assigned by the native caller. A put, even with the same nested
 // diagnostic, starts with "Failed to put document to platform". Revalidate on SDK upgrades.
 internal fun DashSdkError.isRetryableUnsentCreate(
-    contract: Identifier, sdkVersion: String = BuildConfig.DASH_SDK_VERSION
+    contract: String, sdkVersion: String = BuildConfig.DASH_SDK_VERSION
 ): Boolean {
     if (delivery == PaymentDelivery.NOT_SENT) return isRetryable
     if (sdkVersion != "5.2.0-int05-20261214.014846-1" || delivery == PaymentDelivery.LOCK_HELD) return false
@@ -65,36 +61,32 @@ internal fun DashSdkError.isRetryableUnsentCreate(
 }
 
 class SdkTxMetadataPublisher @Inject constructor(
-    private val service: DashSdkService,
-    private val contractIds: SystemContractIds
+    private val service: DashSdkService
 ) {
-    internal suspend fun hasPublished(owner: Identifier, ciphertextHash: String): Boolean {
+    internal suspend fun hasPublished(owner: String, ciphertextHash: String): Boolean {
         val manager = service.startedWalletManager()
-        val contract = checkNotNull(contractIds.contractId(SystemContractIds.WALLET_UTILS))
+        val contract = WALLET_UTILS_ID
         return manager.sdk.fetchTxMetadataDocuments(contract, owner, 0)
             .any { Sha256Hash.of(it.encryptedMetadata).toString() == ciphertextHash }
     }
 
     internal suspend fun publish(
-        identity: BlockchainIdentity,
+        owner: String,
         items: List<TxMetadataItem>,
         shouldStop: () -> Boolean,
         beforeSubmit: suspend (IntRange, ByteArray) -> Unit = { _, _ -> },
         onNotSent: suspend () -> Unit = {},
-        onConfirmed: suspend (documentId: Identifier, itemRange: IntRange) -> Unit
+        onConfirmed: suspend (documentId: String, itemRange: IntRange) -> Unit
     ) = withContext(Dispatchers.IO) {
         val batches = txMetadataBatches(items)
         if (batches.isEmpty()) return@withContext
         checkTxMetadataPublishActive(shouldStop)
-        val owner = identity.uniqueIdentifier
-        val keys = checkNotNull(identity.identity)
-        val keyIndex = (keys.getFirstPublicKey(Purpose.ENCRYPTION, SecurityLevel.MEDIUM)
-            ?: keys.getFirstPublicKey(Purpose.AUTHENTICATION, SecurityLevel.HIGH)
-            ?: error("No txMetadata derivation slot for identity")).id
         val manager = service.startedWalletManager()
         val wallet = checkNotNull(manager.wallets.value.values.singleOrNull()) { "No single SDK wallet is bound" }
-        check(service.isIdentityManaged(wallet.walletIdHex, owner.toBuffer())) { "SDK wallet does not manage this identity" }
-        val contract = checkNotNull(contractIds.contractId(SystemContractIds.WALLET_UTILS))
+        val identity = wallet.txMetadataIdentity(owner)
+        val keyIndex = service.txMetadataRootIndex(identity)
+        val contract = WALLET_UTILS_ID
+        val contractBytes = txMetadataIdBytes(contract)
         val used = manager.sdk.fetchTxMetadataDocuments(contract, owner, 0)
             .filter { it.keyIndex == keyIndex }.mapTo(mutableSetOf()) { it.encryptionKeyIndex }
         val random = SecureRandom()
@@ -105,7 +97,7 @@ class SdkTxMetadataPublisher @Inject constructor(
                 checkTxMetadataPublishActive(shouldStop)
                 var index: Int
                 do { index = random.nextInt(Int.MAX_VALUE) } while (!used.add(index))
-                val envelope = SdkTxMetadataKeys.withKey(resolver, wallet.walletId, manager.network, identity.index, keyIndex, index) { key ->
+                val envelope = SdkTxMetadataKeys.withKey(resolver, wallet.walletId, manager.network, identity.registrationIndex, keyIndex, index) { key ->
                     encryptTxMetadata(batch, key)
                 }
                 val properties = txMetadataProperties(keyIndex, index, envelope)
@@ -117,7 +109,7 @@ class SdkTxMetadataPublisher @Inject constructor(
                     beforeSubmit(range, envelope)
                     val json = try {
                         manager.documentTransactions.create(
-                            wallet.handle, owner.toBuffer(), contract.toBuffer(), "txMetadata",
+                            wallet.handle, identity.identityId, contractBytes, "txMetadata",
                             properties.toString(), manager.signerHandle
                         )
                     } catch (e: DashSdkError) {
@@ -135,8 +127,10 @@ class SdkTxMetadataPublisher @Inject constructor(
                         throw e
                     }
                     val confirmed = JSONObject(json)
-                    check(confirmed.getLong("\$revision") == 1L && confirmed.getString("\$ownerId") == owner.toString())
-                    onConfirmed(Identifier.from(confirmed.getString("\$id")), range)
+                    check(confirmed.getLong("\$revision") == 1L && confirmed.getString("\$ownerId") == owner)
+                    val id = confirmed.getString("\$id")
+                    txMetadataIdBytes(id)
+                    onConfirmed(id, range)
                 }
                 offset = end
             }

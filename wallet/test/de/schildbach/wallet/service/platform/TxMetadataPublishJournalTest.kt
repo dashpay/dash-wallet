@@ -30,7 +30,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Sha256Hash
-import org.dashj.platform.dpp.identifier.Identifier
+import org.bitcoinj.core.Base58
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -68,7 +68,7 @@ class TxMetadataPublishJournalTest {
     fun ambiguousCreateWaitsForMatchingCiphertextBeforeAcknowledgingOriginalSnapshot() = runBlocking {
         val config = mockk<DashPayConfig>(relaxed = true)
         val dao = mockk<TransactionMetadataChangeCacheDao>(relaxed = true)
-        val owner = Identifier.from(ByteArray(32))
+        val owner = Base58.encode(ByteArray(32))
         val key = stringPreferencesKey("pending_txmetadata_create_$owner")
         val saved = slot<String>()
         coEvery { config.set(key, capture(saved)) } returns Unit

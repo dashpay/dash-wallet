@@ -19,31 +19,28 @@ package de.schildbach.wallet.service.platform.sdk
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
-import de.schildbach.wallet.service.platform.SystemContractIds
+import de.schildbach.wallet.service.platform.WALLET_UTILS_ID
 import io.mockk.coEvery
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.runBlocking
-import org.bitcoinj.params.TestNet3Params
 import org.dashfoundation.dashsdk.Sdk
 import org.dashfoundation.dashsdk.queries.DataContractRef
-import org.dashj.platform.dpp.identifier.Identifier
+import org.bitcoinj.core.Base58
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Test
 import java.util.Base64
 
 class SdkTxMetadataQueriesTest {
-    private val network = TestNet3Params.get()
-    private val owner = Identifier.from(ByteArray(32) { 42 })
-    private val ids = SystemContractIds(network)
-    private val contractId = checkNotNull(ids.contractId(SystemContractIds.WALLET_UTILS))
+    private val owner = Base58.encode(ByteArray(32) { 42 })
+    private val contractId = WALLET_UTILS_ID
     private val contract = mockk<DataContractRef>(relaxed = true)
     private val sdk = mockk<Sdk> { coEvery { contracts.fetch(contractId.toString()) } returns contract }
     private val where = """[{"field":"${'$'}ownerId","operator":"=","value":"$owner"},{"field":"${'$'}updatedAt","operator":">=","value":$TIME}]"""
     private val order = """[{"field":"${'$'}updatedAt","ascending":true}]"""
 
-    private fun id(index: Int) = Identifier.from(ByteArray(32).apply { this[lastIndex] = index.toByte() })
+    private fun id(index: Int) = Base58.encode(ByteArray(32).apply { this[lastIndex] = index.toByte() })
 
     private fun page(docs: List<JsonObject>): String = JsonObject().apply {
         add("documents", JsonArray().also { array -> docs.forEach { array.add(it) } })
@@ -52,7 +49,7 @@ class SdkTxMetadataQueriesTest {
 
     private fun document(index: Int, ciphertext: ByteArray) = JsonObject().apply {
         addProperty("\$id", id(index).toString())
-        addProperty("\$ownerId", owner.toString())
+        addProperty("\$ownerId", owner)
         addProperty("\$updatedAt", TIME)
         addProperty("keyIndex", 4)
         addProperty("encryptionKeyIndex", 7)

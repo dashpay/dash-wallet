@@ -4,13 +4,13 @@ import io.mockk.every
 import io.mockk.mockk
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.errors.PaymentDelivery
-import org.dashj.platform.dpp.identifier.Identifier
+import org.bitcoinj.core.Base58
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TxMetadataCreateRetryTest {
-    private val contract = Identifier.from(ByteArray(32))
+    private val contract = Base58.encode(ByteArray(32))
     private val preflight = "Invalid identity data: Failed to fetch contract $contract for document create: " +
         "Dapi client error: transport error: grpc error"
 

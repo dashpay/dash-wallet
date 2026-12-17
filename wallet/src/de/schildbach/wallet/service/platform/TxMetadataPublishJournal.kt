@@ -31,7 +31,6 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import org.bitcoinj.core.Sha256Hash
-import org.dashj.platform.dpp.identifier.Identifier
 
 /** Null status means the active identity has no outstanding submission. */
 enum class TxMetadataPublishStatus { PENDING, RETRY_QUEUED, CHECKING }
@@ -61,8 +60,8 @@ internal fun observeTxMetadataPublishStatus(
 }.distinctUntilChanged()
 
 /** One in-flight create per owner. int05 chooses the document ID on submission. */
-internal class TxMetadataPublishJournal(private val config: DashPayConfig, owner: Identifier) {
-    private val key = journalKey(owner.toString())
+internal class TxMetadataPublishJournal(private val config: DashPayConfig, owner: String) {
+    private val key = journalKey(owner)
 
     suspend fun record(envelope: ByteArray, rows: List<TransactionMetadataCacheItem>) {
         val ids = JsonObject()

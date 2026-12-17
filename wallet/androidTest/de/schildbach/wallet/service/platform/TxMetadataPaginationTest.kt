@@ -41,7 +41,7 @@ class TxMetadataPaginationTest {
             if (since != null) {
                 assertEquals("Choose a window that splits a timestamp across pages", expected[99].second, expected[100].second)
             }
-            val actual = sdk.fetchTxMetadataDocuments(Identifier.from(WALLET_UTILS_CONTRACT), owner, since ?: 0)
+            val actual = sdk.fetchTxMetadataDocuments(WALLET_UTILS_ID, owner.toString(), since ?: 0)
             assertEquals(expected, actual.map { it.id to it.updatedAt })
         }
     }

@@ -63,6 +63,7 @@ import de.schildbach.wallet.service.platform.sdk.TxMetadataAwaitingConfirmation
 import de.schildbach.wallet.service.platform.sdk.TxMetadataCreateRetry
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataPublisher
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataQueries
+import de.schildbach.wallet.service.platform.sdk.ownIdentityIdOrThrow
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
 import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
@@ -99,6 +100,7 @@ import org.dash.wallet.common.transactions.TransactionCategory
 import de.schildbach.wallet.transactions.WalletTransactionFilter
 import org.dash.wallet.common.util.TickerFlow
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.dashj.platform.dashpay.ContactRequest
@@ -934,10 +936,9 @@ class PlatformSynchronizationService @Inject constructor(
             }
             platformSyncJob = null
         }
-        if (txMetadataJob != null && identityRepository.hasIdentity()) {
+        if (txMetadataJob != null) {
             if (txMetadataJob!!.isActive) {
-                log.info("Shutting down the txmetdata publish job")
-                syncScope.coroutineContext.cancelChildren(CancellationException("shutdown the platform sync"))
+                log.info("Shutting down the txMetadata publish job")
                 txMetadataJob!!.cancel(null)
             }
             txMetadataJob = null
@@ -1028,7 +1029,13 @@ class PlatformSynchronizationService @Inject constructor(
      * This method should not use blockchainIdentity because in some cases
      * when the app starts, it has not yet been initialized
      */
-    override suspend fun updateContactRequests(initialSync: Boolean) {
+    override suspend fun updateContactRequests(initialSync: Boolean) = coroutineScope {
+        // A registered SDK owner can restore even while the legacy contact wrapper is absent.
+        val metadata = async { refreshMetadataIfDue() }
+        updateDashPayContacts(initialSync, metadata)
+    }
+
+    private suspend fun updateDashPayContacts(initialSync: Boolean, metadata: Deferred<Boolean>) {
 
         // Restore safety net: a registration-time SDK identity discovery
         // that failed (signer not attached yet — "External signable wallet
@@ -1346,22 +1353,9 @@ class PlatformSynchronizationService @Inject constructor(
                                     updateSyncStatus(PreBlockStage.GetInvites)
                                 }
                             },
-                            // fetch updated transaction metadata
                             async {
-                                val shouldUpdate = System.currentTimeMillis() - lastMetadataUpdateTime >= NON_CONTACTS_UPDATE_PERIOD
-                                if (shouldUpdate) {
-                                    try {
-                                        updateTransactionMetadata()
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        // The parent sync logs child failures, including their causes.
-                                        throw IllegalStateException("Metadata restore failed (${e.javaClass.simpleName})")
-                                    }
-                                    updateSyncStatus(PreBlockStage.TransactionMetadata)
-                                    lastMetadataUpdateTime = System.currentTimeMillis()
-                                }
-                            }, // TODO: this is skipped in VOTING state, but shouldn't be
+                                if (metadata.await()) updateSyncStatus(PreBlockStage.TransactionMetadata)
+                            },
                             // fetch updated profiles from the network
                             async {
                                 updateContactProfiles(userId, min(lastContactRequestTimeToMe, lastContactRequestTimeFromMe))
@@ -1954,11 +1948,30 @@ class PlatformSynchronizationService @Inject constructor(
     override val txMetadataRestoreStatus: StateFlow<TxMetadataRestoreStatus>
         get() = txMetadataRestore.status
 
-    private suspend fun updateTransactionMetadata() {
-        val identity = checkNotNull(identityRepository.blockchainIdentity)
-        val owner = identity.uniqueIdentifier
-        txMetadataRestore.restore(owner.toString(), dashPayConfig) { since, progress ->
-            sdkTxMetadataQueries.fetch(owner, identity.index, since, progress)
+    private val metadataRefresh = Mutex()
+
+    private suspend fun refreshMetadataIfDue(): Boolean {
+        if (!Constants.SUPPORTS_TXMETADATA || !metadataRefresh.tryLock()) return false
+        try {
+            if (System.currentTimeMillis() - lastMetadataUpdateTime < NON_CONTACTS_UPDATE_PERIOD) return false
+            val owner = identityConfig.ownIdentityIdOrThrow() ?: return false
+            updateTransactionMetadata(owner)
+            lastMetadataUpdateTime = System.currentTimeMillis()
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Restore has its own failure state. A failed sweep stays due for the next tick.
+            log.warn("Metadata restore failed ({})", e.javaClass.simpleName)
+            return false
+        } finally {
+            metadataRefresh.unlock()
+        }
+    }
+
+    private suspend fun updateTransactionMetadata(owner: String) {
+        txMetadataRestore.restore(owner, dashPayConfig) { since, progress ->
+            sdkTxMetadataQueries.fetch(owner, since, progress)
         }
     }
 
@@ -2150,9 +2163,8 @@ class PlatformSynchronizationService @Inject constructor(
         progressListener: suspend (Int) -> Unit
     ): TxMetadataSaveInfo {
         // Persisted WorkManager requests can resume before the asynchronous wallet startup finishes.
-        // Load the local identity and bind the SDK before reading history or reconciling an in-flight create.
-        if (identityRepository.blockchainIdentity == null) identityRepository.init()
-        if (identityRepository.blockchainIdentity != null && !sdkWalletBinder.bindEstablished.value) {
+        // Use the persisted registration even when no in-memory legacy identity exists.
+        if (identityConfig.ownIdentityIdOrThrow() != null && !sdkWalletBinder.bindEstablished.value) {
             sdkWalletBinder.bindIfEnabled(nonInteractiveWalletUnlock::unlockOrNull)
         }
         checkTxMetadataPublishActive(shouldStop)
@@ -2222,14 +2234,14 @@ class PlatformSynchronizationService @Inject constructor(
         }
         log.info("publishing updates to tx metadata items before $before")
         val itemsToPublish = linkedMapOf<org.dash.wallet.common.data.TxId, TransactionMetadataCacheItem>()
-        val identity = identityRepository.blockchainIdentity ?: return@withLock TxMetadataSaveInfo(
+        val owner = identityConfig.ownIdentityIdOrThrow() ?: return@withLock TxMetadataSaveInfo(
             0, transactionMetadataChangeCacheDao.getCachedItemsBefore(before).size
         )
-        val journal = TxMetadataPublishJournal(dashPayConfig, identity.uniqueIdentifier)
+        val journal = TxMetadataPublishJournal(dashPayConfig, owner)
         val reconciled = journal.reconcile(transactionMetadataChangeCacheDao) { hash ->
-            checkingMetadataOwner.value = identity.uniqueIdentifier.toString()
+            checkingMetadataOwner.value = owner
             try {
-                sdkTxMetadataPublisher.hasPublished(identity.uniqueIdentifier, hash)
+                sdkTxMetadataPublisher.hasPublished(owner, hash)
             } catch (e: DashSdkError) {
                 if (e.isRetryable) throw TxMetadataAwaitingConfirmation(e)
                 throw e
@@ -2326,7 +2338,7 @@ class PlatformSynchronizationService @Inject constructor(
             }
             fun rows(range: IntRange) = range.flatMap { i -> rowsByTx.getValue(eligible[i].txId) }
             sdkTxMetadataPublisher.publish(
-                identity, eligible.map(::toPlatformMetadata), shouldStop,
+                owner, eligible.map(::toPlatformMetadata), shouldStop,
                 beforeSubmit = { range, ciphertext -> journal.record(ciphertext, rows(range)) },
                 onNotSent = journal::clear
             ) { _, range ->
@@ -2341,7 +2353,7 @@ class PlatformSynchronizationService @Inject constructor(
             config.set(DashPayConfig.LAST_METADATA_PUSH, System.currentTimeMillis())
             itemsSaved = changedItems.size
 
-            updateTransactionMetadata()
+            updateTransactionMetadata(owner)
         } catch (e: TxMetadataAwaitingConfirmation) {
             throw e
         } catch (e: TxMetadataCreateRetry) {

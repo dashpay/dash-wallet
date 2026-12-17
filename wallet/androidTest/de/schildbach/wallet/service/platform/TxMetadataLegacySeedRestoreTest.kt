@@ -87,7 +87,7 @@ class TxMetadataLegacySeedRestoreTest {
             check(found.any { it.contentEquals(owner.toBuffer()) })
             check(service.isIdentityManaged(walletId, owner.toBuffer()))
             Log.i(tag, "Fresh int05 seed bind and identity discovery passed pid=" + Process.myPid())
-            val reader = SdkTxMetadataQueries(service, contracts)
+            val reader = SdkTxMetadataQueries(service)
             verifyImport(app, reader, owner, id, index, run, item)
             return@runBlocking
         }
@@ -101,7 +101,7 @@ class TxMetadataLegacySeedRestoreTest {
         val legacy = repo.platform.platform
         val quorumKeys = parseQuorumThresholdKeys(checkNotNull(manager.sdk.system.currentQuorumsInfo()))
         legacy.setMasternodeListManager(SdkSourcedMasternodeListManager(Context.getOrCreate(params)) { quorumKeys })
-        suspend fun matches() = manager.sdk.fetchTxMetadataDocuments(contract, owner, 0)
+        suspend fun matches() = manager.sdk.fetchTxMetadataDocuments(WALLET_UTILS_ID, owner.toString(), 0)
             .filter { it.encryptionKeyIndex == index }
 
         if (phase == "publish") {
@@ -155,7 +155,7 @@ class TxMetadataLegacySeedRestoreTest {
             assertEquals(0, documents.countAllRequests())
             restore.restore(key, config) { since, progress ->
                 assertEquals(0L, since)
-                val decoded = reader.fetch(owner, 0, since, progress)
+                val decoded = reader.fetch(owner.toString(), since, progress)
                 val (doc, items) = decoded.entries.single { it.key.id == id }
                 assertEquals(index, doc.encryptionKeyIndex)
                 assertEquals(TxMetadataDocument.VERSION_PROTOBUF, doc.encryptedMetadata.first().toInt())

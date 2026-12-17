@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Process
 import android.util.Log
+import de.schildbach.wallet.service.platform.sdk.ownIdentityIdOrThrow
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -85,19 +86,14 @@ class TxMetadataQueueRecoveryTest {
             Log.i(TAG, "Resumed work=$workId reached SUCCEEDED and cleared its queue and journal")
         }
 
-        val identities = app.identityRepository()
-        if (identities.blockchainIdentity == null) identities.init()
-        val identity = checkNotNull(identities.blockchainIdentity)
-        check(identity.uniqueIdentifier.toString() == owner)
+        check(app.identityConfig().ownIdentityIdOrThrow() == owner)
         val sdk = app.sdkService()
         sdk.ensureStarted()
         val manager = checkNotNull(sdk.walletManagerOrNull())
         check(manager.network == Network.TESTNET)
-        val contracts = SystemContractIds(params)
-        val contract = checkNotNull(contracts.contractId(SystemContractIds.WALLET_UTILS))
-        val allIds = manager.sdk.fetchTxMetadataDocuments(contract, identity.uniqueIdentifier, 0).map { it.id }.toSet()
-        val reader = SdkTxMetadataQueries(sdk, contracts)
-        val documents = reader.fetch(identity.uniqueIdentifier, identity.index, 0)
+        val allIds = manager.sdk.fetchTxMetadataDocuments(WALLET_UTILS_ID, owner, 0).map { it.id }.toSet()
+        val reader = SdkTxMetadataQueries(sdk)
+        val documents = reader.fetch(owner, 0)
         if (phase == "absent") {
             assertEquals(checkNotNull(evidence.getStringSet("baseline", null)), allIds)
             assertTrue(documents.values.flatten().none { item -> fixtures.any { it.txId.contentEquals(item.txId) } })
@@ -163,7 +159,7 @@ class TxMetadataQueueRecoveryTest {
                     assertEquals(saved, config.getPreservingErrors(pending))
                     assertEquals(rows, queue.load())
                     assertEquals(rows.map { it.id }, queue.load().map { it.id })
-                    val ids = manager.sdk.fetchTxMetadataDocuments(contract, identity.uniqueIdentifier, 0).map { it.id }.toSet()
+                    val ids = manager.sdk.fetchTxMetadataDocuments(WALLET_UTILS_ID, owner, 0).map { it.id }.toSet()
                     assertEquals(allIds, ids)
                     Log.i(TAG, "Unconfirmed after reconnect run=$run: four rows held, same journal, no new document")
                     return@runBlocking

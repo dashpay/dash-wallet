@@ -167,7 +167,7 @@ class TxMetadataTiedRestoreTest {
     fun restores101EncryptedDocumentsWithTheSameTimestamp() = runBlocking {
         withEncryptedFixtures { app, identity, docs, resolver ->
             val cursors = mutableListOf<String?>()
-            val documents = readTxMetadataPages(owner, TIME) { filter, sort, limit, startAfter ->
+            val documents = readTxMetadataPages(owner.toString(), TIME) { filter, sort, limit, startAfter ->
                 assertEquals(where, filter)
                 assertEquals(order, sort)
                 assertEquals(100, limit)
@@ -265,7 +265,7 @@ class TxMetadataTiedRestoreTest {
             restore = TxMetadataRestore(provider, db.transactionMetadataCacheDao(), documents)
             suspend fun sweep(fail: Boolean) = restore.restore(run, config) { since, progress ->
                 assertEquals(0L, since)
-                val fetched = readTxMetadataPages(owner, since, progress) { _, _, limit, cursor ->
+                val fetched = readTxMetadataPages(owner.toString(), since, progress) { _, _, limit, cursor ->
                     if (cursor == null) {
                         assertEquals(0, restore.status.value.fetched)
                         page(docs.take(limit).map(::row))
@@ -354,7 +354,7 @@ class TxMetadataTiedRestoreTest {
                     val expected = listOf(0L, latest, latest + 1, latest + 1)[step]
                     restore.restore(run, config) { since, progress ->
                         assertEquals(expected, since)
-                        val rows = readTxMetadataPages(owner, since, progress, fetchById = { id ->
+                        val rows = readTxMetadataPages(owner.toString(), since, progress, fetchById = { id ->
                             reads += id
                             when (id) {
                                 permanent -> broken.toString()

@@ -1,10 +1,10 @@
 # txMetadata migration plan for `feat/kotlin-sdk-phase-2`
 
-**Updated:** 2026-12-16
+**Updated:** 2026-12-17
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
-**Status:** The migration branch includes wallet PR #1834 at `61f0a6f2724c`. Production restore uses int05 generic search and passes the last document ID to `startAfter` on each full page. The wallet derives each document’s AES key with the bound int05 wallet, decodes version 0 CBOR and version 1 protobuf, and commits each document in one Room transaction. The Android compatibility fixture compares 101 documents sharing one timestamp with the legacy wallet. The production publisher now uses the same key helper and int05 generic create. Testnet checks passed in both directions. The legacy wallet decrypted an int05 upload, and a [fresh int05 seed restore](#legacy-testnet-write-and-fresh-int05-seed-restore-2026-12-16) recovered all 19 fields of a legacy upload. [Wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834)
+**Status:** The migration branch includes wallet PR #1834 at `61f0a6f2724c`. Production restore uses int05 generic search and passes the last document ID to `startAfter` on each full page. The wallet derives each document’s AES key with the bound int05 wallet, decodes version 0 CBOR and version 1 protobuf, and commits each document in one Room transaction. The Android compatibility fixture compares 101 documents sharing one timestamp with the legacy wallet. The production publisher now uses the same key helper and int05 generic create. Both paths resolve the [managed SDK identity](#sdk-identity-and-key-selection-2026-12-17) independently of the legacy contact identity. Testnet checks passed in both directions. The legacy wallet decrypted an int05 upload, and a [fresh int05 seed restore](#legacy-testnet-write-and-fresh-int05-seed-restore-2026-12-16) recovered all 19 fields of a legacy upload. [Wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834)
 
 ## Current state and decisions
 
@@ -105,7 +105,7 @@ adb -s "$SERIAL" shell am instrument -w \
   hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-For a new fixture, run the same class with only `-e txMetadataPreflight true` to check the wallet binding, encryption and testnet balance. Then pass only `-e txMetadataWriteOwner "$OWNER_ID"` to spend testnet identity credits and submit one new document. The `TxMetadataRoundTrip` log reports the confirmed ID before the independent legacy read.
+For a new fixture, choose a fresh UUID and pass `-e txMetadataRun "$RUN" -e txMetadataWriteOwner "$OWNER_ID" -e txMetadataPreflight true`. This checks the SDK wallet binding, key selection, testnet balance and existing history without spending credits. Remove the preflight flag to publish once. Keep the UUID. To read the result again, use `-e txMetadataRun "$RUN" -e txMetadataDocumentId "$DOCUMENT_ID"`. The `TxMetadataRoundTrip` log reports the confirmed ID before the independent legacy read.
 
 ## Int05 metadata key derivation, 2026-12-15
 
@@ -409,6 +409,28 @@ The [codec module](../wallet/txmetadata-codec) builds without either Platform SD
 - The legacy wallet also decrypted a three-item version 1 batch encrypted by the new writer. Version 0 coverage uses controlled fixtures. The wallet continues to publish only version 1.
 - The new codec passed both version 1 testnet readbacks without publishing again. Both readers agreed on the [int05 upload](#production-publisher-and-legacy-testnet-readback-2026-12-15). The [fresh seed restore](#legacy-testnet-write-and-fresh-int05-seed-restore-2026-12-16) matched all 19 fields of the legacy upload and imported 14 documents with zero skips. The Room checks cover the fields Android persists. The codec preserves `otherData` in memory, but the Room schema has no column for that map.
 
+## SDK identity and key selection, 2026-12-17
+
+Restore and publish take the registered Base58 owner from wallet preferences. The [identity resolver](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataIdentity.kt) matches that owner to exactly one managed, non-watched identity in the bound int05 wallet. It uses the SDK registration index and rejects an invalid slot. Even an empty search must pass this check. Journal keys and restore checkpoints still use the same owner string.
+
+- Restore runs alongside contact sync even if the legacy contact identity is unavailable. A failed sweep stays due. Decryption uses the two indices recorded in each document, regardless of the owner’s current public keys.
+- The [publisher](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataPublisher.kt) checks the registration index against the SDK key snapshot. It selects the lowest enabled encryption key ID at medium security, falling back to high-security authentication. This ID selects the encryption derivation path. Int05 `DocumentTransactions.create` and the SDK wallet signer select the signing key.
+- The [Android test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataGenericCreateTest.kt) publishes, restores and checks the ciphertext hash before consulting the legacy reader. It compares the identity index, key selection, ciphertext and decoded fields with the legacy wallet.
+
+On testnet the registered owner had 14 documents before the run. Both wallets agreed on identity index 0 and encryption root 4. The SDK rejected an unrelated owner, then published one synthetic document at revision 1. After starting with an empty SDK store, the same seed rediscovered the identity and restored 15 documents with no skips. The legacy-published fixture matched all 19 fields. A separate process read the new document again, verified its ciphertext hash and found the synthetic transaction exactly once.
+
+Repeat the read without spending testnet credits on a debug wallet bound to the same owner.
+
+```sh
+adb -s "$SERIAL" shell am instrument -w \
+  -e class de.schildbach.wallet.service.platform.TxMetadataGenericCreateTest \
+  -e txMetadataRun 107a5370-200d-49ae-88ed-6cee3a405554 \
+  -e txMetadataDocumentId E7nfPtJyR1KcWiYeVfj2dwLC47z8RFfvKuR5maQEtoCw \
+  hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+The focused JVM run passed 384 tests, including [owner and key selection](../wallet/test/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataIdentityTest.kt), [restore without a legacy contact identity](../wallet/test/de/schildbach/wallet/service/platform/PlatformSyncIntegrityPassTest.kt), binder, pagination, codec and journal checks. The Android suite also passed the 101-document timestamp tie, publish status and diagnostic privacy checks.
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
@@ -470,7 +492,8 @@ The [codec module](../wallet/txmetadata-codec) builds without either Platform SD
 - [ ] For automatic completion when the first broadcast never arrived, expose entropy on generic wallet-managed create and persist a replayable signed transition (including its nonce) before dispatch. Repeat both disconnect cases against the published SDK on the supported protocol versions. Verify the owner gains exactly one document per batch even if both attempts reach a node.
 - [ ] On the next SDK upgrade, check whether Rust reports a retryable `NOT_SENT` for a transport failure during the initial document-create contract fetch. Remove the wallet’s version-specific match when the published AAR provides this signal.
 - [x] Remove legacy txMetadata model and codec dependencies from production read and write paths. See [codec verification](#wallet-owned-metadata-codec-2026-12-16).
-- [ ] Complete the wider #1540/#1541 dependency removal, including shared identity, identifier and signing-key selection types.
+- [x] Remove legacy identity, identifier and key selection dependencies from txMetadata restore and publishing. See [SDK identity and key selection](#sdk-identity-and-key-selection-2026-12-17).
+- [ ] Complete the wider #1540/#1541 dependency removal for other wallet features.
 
 ### 8. Verification and rollout gate
 
