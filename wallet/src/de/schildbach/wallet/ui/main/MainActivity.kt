@@ -250,9 +250,9 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
         initViewModel()
 
-        if (savedInstanceState == null) {
-            pendingCrashReport = CrashReporter.hasSavedCrashTrace()
-        }
+        // On every creation, not only a fresh one: a screen recreated under the PIN screen
+        // still has the trace to offer. Showing the sheet deletes it, so this never offers twice.
+        pendingCrashReport = CrashReporter.hasSavedCrashTrace()
         config.touchLastUsed()
 
         handleIntent(intent)
@@ -831,9 +831,15 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             pendingCutoverUpgradeNotice = !CutoverSyncNoticeDialogFragment.showOnce(this)
         }
 
-        // Not gated on lockScreenDisplayed: the unlock calls this before it swaps the content in.
+        // Posted: the unlock calls this before it either swaps the content in or leaves for the
+        // backup reminder and finishes, and showing the sheet deletes the trace. Left for the
+        // next launch if this screen is going away.
         if (pendingCrashReport) {
-            showPendingCrashReport()
+            window.decorView.post {
+                if (pendingCrashReport && !isFinishing && !isDestroyed && !lockScreenDisplayed) {
+                    showPendingCrashReport()
+                }
+            }
         }
 
         retrySdkBindPendingSheet()
