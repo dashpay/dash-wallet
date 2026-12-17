@@ -1837,9 +1837,37 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
+    fun reviewShieldedTip_aRuntimeNotYetReady_isUnknown_andIsNeverBroughtUp() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+
+        assertNull(service.reviewShieldedTip("bob", ownIdentityBase58))
+        assertEquals("no bind from a review", 0, source.bindCalls)
+        assertEquals("no sync loop from a review", 0, source.startCalls)
+        assertEquals(ShieldedSyncStatus.NOT_READY, service.shieldedSyncStatus.value)
+        assertTrue(source.tipReviews.isEmpty())
+    }
+
+    @Test
+    fun reviewShieldedTip_afterAStop_isUnknown_andDoesNotRestartTheRuntime() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+        service.stop()
+
+        assertNull(service.reviewShieldedTip("bob", ownIdentityBase58))
+        assertEquals(1, source.bindCalls)
+        assertEquals(1, source.startCalls)
+        assertEquals(ShieldedSyncStatus.NOT_READY, service.shieldedSyncStatus.value)
+        assertTrue(source.tipReviews.isEmpty())
+    }
+
+    @Test
     fun reviewShieldedTip_passesTheReadyWalletAndTheContactId_andReturnsTheReview() = runBlocking {
         val source = readySource()
         val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+        val bindsBefore = source.bindCalls
 
         val result = service.reviewShieldedTip("bob", ownIdentityBase58)
 
@@ -1850,6 +1878,7 @@ class ShieldedBalanceServiceTest {
         assertArrayEquals(ByteArray(32) { 0xab.toByte() }, walletId)
         assertEquals("bob", username)
         assertArrayEquals(org.bitcoinj.core.Base58.decode(ownIdentityBase58), contactId)
+        assertEquals("the review binds nothing", bindsBefore, source.bindCalls)
     }
 
     @Test
@@ -1857,6 +1886,7 @@ class ShieldedBalanceServiceTest {
         val source = readySource()
         source.tipReview = { throw DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch("moved") }
         val service = service(source)
+        assertTrue(service.ensureShieldedReady())
 
         val thrown = try {
             service.reviewShieldedTip("bob", ownIdentityBase58)

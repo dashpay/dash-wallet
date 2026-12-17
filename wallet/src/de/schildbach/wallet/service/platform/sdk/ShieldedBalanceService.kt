@@ -433,8 +433,11 @@ interface ShieldedBalanceService {
      * from the bound wallet (`reviewShieldedTip`, MO-1244): the SDK resolves the name and the
      * shielded address its profile publishes, with proof, and refuses with
      * `DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch` when the name now belongs to
-     * another identity. Changes nothing and moves no funds. Null when the shielded runtime is not
-     * ready (flag off, no bound wallet): unknown, never "no address". Throws what the SDK throws.
+     * another identity. Changes nothing and moves no funds, and never brings the shielded runtime
+     * up: it uses the wallet of a runtime already ready ([ensureShieldedReady] ran), and returns
+     * null otherwise (flag off, not bound, stopped): unknown, never "no address". So a review left
+     * running after its caller gave up cannot start or restart the runtime. Throws what the SDK
+     * throws.
      */
     suspend fun reviewShieldedTip(username: String, contactIdentityIdBase58: String): ContactTipReview? = null
 
