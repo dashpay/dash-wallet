@@ -297,8 +297,9 @@ class WalletTransactionMetadataProvider @Inject constructor(
     /**
      * Corrects a row stored with dashj's misreading of an SDK send (see [SdkDirection]):
      * a 12.1 wallet wrote one for every SDK send whose dashj copy got a row first. Also a
-     * placeholder row (type Invalid, no value) that a platform sync stored while the SDK
-     * store could not serve the transaction. Only the value and the send/receive direction
+     * row whose amount differs from the SDK store's in the same direction, and a placeholder
+     * row (type Invalid, no value) that a platform sync stored while the SDK store could not
+     * serve the transaction. Only the value and the send/receive direction
      * change; a tax category the user chose stays. Before the cutover, or while the SDK
      * store cannot serve the row, nothing changes.
      */
@@ -306,7 +307,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
         if (existing.type !in REPAIRABLE_TYPES) return
         if (!cutoverCommittedOrUnknown()) return
         val sdkRow = sdkTxMetadataSource.defaultMetadataFor(existing.txId) ?: return
-        if (sdkRow.type == existing.type && sdkRow.value.isPositive == existing.value.isPositive) return
+        if (sdkRow.type == existing.type && sdkRow.value == existing.value) return
         transactionMetadataDao.updateValueAndType(existing.txId, sdkRow.value, sdkRow.type)
         log.info(
             "txmetadata for {} was stored as {}, corrected to the SDK store's {}",

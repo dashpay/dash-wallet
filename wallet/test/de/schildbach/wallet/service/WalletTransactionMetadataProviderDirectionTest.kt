@@ -257,11 +257,23 @@ class WalletTransactionMetadataProviderDirectionTest {
 
     @Test
     fun `a stored row that agrees with the SDK is not rewritten`() = runTest {
-        table[sdkSendId] = sdkRow.copy(value = Coin.valueOf(-1_000_000))
+        table[sdkSendId] = sdkRow.copy(memo = "rent")
 
         provider.importTransactionMetadata(sdkSendId)
 
         coVerify(exactly = 0) { metadataDao.updateValueAndType(any(), any(), any()) }
+    }
+
+    @Test
+    fun `a stored send with a stale amount takes the SDK's amount`() = runTest {
+        table[sdkSendId] = sdkRow.copy(value = Coin.valueOf(-1_000_000), memo = "rent")
+
+        provider.importTransactionMetadata(sdkSendId)
+
+        val row = table[sdkSendId]!!
+        assertEquals(Coin.valueOf(-1_000_226), row.value)
+        assertEquals(TransactionCategory.Sent, row.type)
+        assertEquals("rent", row.memo)
     }
 
     @Test
