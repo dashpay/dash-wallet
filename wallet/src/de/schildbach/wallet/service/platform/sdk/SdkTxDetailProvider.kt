@@ -73,6 +73,11 @@ data class SdkTxDetail(
     val inputAddresses: List<String>,
     /** Destination addresses to show ("Sent to" / "Received at"), direction-filtered. */
     val outputAddresses: List<String>,
+    /**
+     * Every standard output address, unfiltered: the facts an address mark is matched
+     * against ([SdkTxMetadataSource.addressesOf]), where [outputAddresses] may withhold them.
+     */
+    val allOutputAddresses: List<String> = emptyList(),
     /** True when the decoded transaction carries at least one OP_RETURN output. */
     val hasOpReturn: Boolean,
     /**
@@ -274,6 +279,7 @@ internal fun buildSdkTxDetail(
         direction = record.direction,
         inputAddresses = inputAddresses,
         outputAddresses = outputAddresses,
+        allOutputAddresses = allOutputAddresses,
         hasOpReturn = outputs.any { it.scriptPubkey.firstOrNull() == OP_RETURN },
         decodeFailed = decoded == null,
         assetLockKind = assetLockKind,
@@ -745,7 +751,7 @@ class SdkTxDetailProvider internal constructor(
     override suspend fun addressesOf(txId: TxId): SdkTxAddresses? = try {
         load(txId.toString().lowercase())
             ?.takeUnless { it.decodeFailed }
-            ?.let { SdkTxAddresses(it.inputAddresses, it.outputAddresses) }
+            ?.let { SdkTxAddresses(it.inputAddresses, it.allOutputAddresses) }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {

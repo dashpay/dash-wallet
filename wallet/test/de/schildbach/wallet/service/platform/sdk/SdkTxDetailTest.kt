@@ -305,6 +305,32 @@ class SdkTxDetailTest {
     }
 
     @Test
+    fun `an address mark sees every standard output, even where the shown recipients are withheld`() {
+        // A deposit to a marked exchange address next to a P2PK-like output: the sheet withholds
+        // its recipients, but the mark (Transfer Out) is matched against every standard output.
+        val mixed = DecodedTransaction(
+            txid = decoded.txid,
+            inputs = decoded.inputs,
+            outputs = listOf(
+                decoded.outputs[0],
+                DecodedTransaction.Output(null, 1_000L, decoded.outputs[0].scriptPubkey),
+                decoded.outputs[1]
+            )
+        )
+
+        val detail = buildSdkTxDetail(
+            record = record(netAmountDuffs = -71_247, directionCode = 1),
+            decoded = mixed,
+            myOutputAddresses = setOf(changeAddress),
+            inputTxoAddresses = listOf(null),
+            inputTxoValues = listOf(null)
+        )
+
+        assertEquals(emptyList<String>(), detail.outputAddresses)
+        assertEquals(listOf(recipientAddress, changeAddress), detail.allOutputAddresses)
+    }
+
+    @Test
     fun `one resolved and one unresolved external recipient never shows only the resolved one`() {
         // Two external recipients — one standard, one P2PK-like (no decoded address) —
         // plus change. A naive `external.isNotEmpty()` check short-circuits on the
