@@ -34,6 +34,7 @@ import kotlinx.coroutines.*
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.withLock
 import okhttp3.*
 import org.bitcoinj.coinjoin.utils.CoinJoinTransactionType
 import org.bitcoinj.core.*
@@ -81,6 +82,12 @@ class WalletTransactionMetadataProvider @Inject constructor(
 ) : TransactionMetadataProvider {
     companion object {
         private val log = LoggerFactory.getLogger(WalletTransactionMetadataProvider::class.java)
+
+        /**
+         * Serializes [correctDirectionFromSdk] across every instance (the provider is not scoped:
+         * each injection site holds its own).
+         */
+        private val directionRepairMutex = kotlinx.coroutines.sync.Mutex()
 
         /** Row types whose value and direction come from counting the inputs (or from nothing). */
         private val REPAIRABLE_TYPES = setOf(
@@ -306,15 +313,21 @@ class WalletTransactionMetadataProvider @Inject constructor(
     private suspend fun correctDirectionFromSdk(existing: TransactionMetadata) {
         if (existing.type !in REPAIRABLE_TYPES) return
         if (!cutoverCommittedOrUnknown()) return
-        val sdkRow = sdkTxMetadataSource.defaultMetadataFor(existing.txId) ?: return
-        if (sdkRow.type == existing.type && sdkRow.value == existing.value) return
-        transactionMetadataDao.updateValueAndType(existing.txId, sdkRow.value, sdkRow.type)
-        log.info(
-            "txmetadata for {} was stored as {}, corrected to the SDK store's {}",
-            existing.txId,
-            existing.type,
-            sdkRow.type
-        )
+        // One repair at a time, each reading the stored row and the SDK store afresh: a repair
+        // that read the SDK earlier must not finish last and put back what a later one fixed.
+        directionRepairMutex.withLock {
+            val stored = transactionMetadataDao.load(existing.txId) ?: return
+            if (stored.type !in REPAIRABLE_TYPES) return
+            val sdkRow = sdkTxMetadataSource.defaultMetadataFor(stored.txId) ?: return
+            if (sdkRow.type == stored.type && sdkRow.value == stored.value) return
+            transactionMetadataDao.updateValueAndType(stored.txId, sdkRow.value, sdkRow.type)
+            log.info(
+                "txmetadata for {} was stored as {}, corrected to the SDK store's {}",
+                stored.txId,
+                stored.type,
+                sdkRow.type
+            )
+        }
     }
 
     /**

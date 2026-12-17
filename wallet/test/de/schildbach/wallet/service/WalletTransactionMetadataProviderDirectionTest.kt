@@ -28,6 +28,9 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.bitcoinj.core.Address
 import org.bitcoinj.core.Context
@@ -74,6 +77,8 @@ class WalletTransactionMetadataProviderDirectionTest {
     private var sdkPresence = SdkTxPresence.HELD
     private var sdkRowServed = true
     private val batchLookups = mutableListOf<Set<TxId>>()
+    /** When set, answers the SDK store's single-row lookups in place of [sdkRow]. */
+    private var sdkLookup: (suspend (TxId) -> TransactionMetadata?)? = null
     private lateinit var metadataDao: TransactionMetadataDao
     private val addressDao = mockk<de.schildbach.wallet.database.dao.AddressMetadataDao>(relaxed = true)
     private lateinit var provider: WalletTransactionMetadataProvider
@@ -140,7 +145,7 @@ class WalletTransactionMetadataProviderDirectionTest {
 
         val sdkStore = object : SdkTxMetadataSource {
             override suspend fun defaultMetadataFor(txId: TxId): TransactionMetadata? =
-                sdkRow.takeIf { txId == sdkSendId && sdkPresence == SdkTxPresence.HELD && sdkRowServed }?.copy()
+                sdkLookup?.invoke(txId) ?: sdkRow.takeIf { txId == sdkSendId && sdkPresence == SdkTxPresence.HELD && sdkRowServed }?.copy()
 
             override suspend fun defaultMetadataFor(txIds: Collection<TxId>): Map<TxId, TransactionMetadata> {
                 batchLookups.add(txIds.toSet())
@@ -253,6 +258,35 @@ class WalletTransactionMetadataProviderDirectionTest {
         assertEquals(TaxCategory.Income, row.taxCategory)
         assertEquals("rent", row.memo)
         assertEquals("30.1", row.rate)
+    }
+
+    @Test
+    fun `a repair that read the SDK store earlier never puts back what a later one fixed`() = runTest {
+        // Two imports of one row: the first reads the store while it still says received, the
+        // second after it says sent. Whatever order their writes would land in, sent stays.
+        table[sdkSendId] = dashjMisreadRow()
+        val firstRead = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var lookups = 0
+        sdkLookup = {
+            if (++lookups == 1) {
+                firstRead.complete(Unit)
+                release.await()
+                dashjMisreadRow().copy(value = Coin.valueOf(1))
+            } else {
+                sdkRow.copy()
+            }
+        }
+
+        val first = launch { provider.importTransactionMetadata(sdkSendId) }
+        firstRead.await()
+        val second = launch { provider.importTransactionMetadata(sdkSendId) }
+        testScheduler.advanceUntilIdle()
+        release.complete(Unit)
+        joinAll(first, second)
+
+        assertEquals(TransactionCategory.Sent, table[sdkSendId]!!.type)
+        assertEquals(Coin.valueOf(-1_000_226), table[sdkSendId]!!.value)
     }
 
     @Test
