@@ -247,6 +247,55 @@ class ContactPayChoiceViewModelTest {
     }
 
     @Test
+    fun checkAgain_afterAFailedContactRead_withShieldedAvailable_makesCorePayable() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        var contactReads = 0
+        val contact = established()
+        coEvery { repository.localContact(contactId) } coAnswers {
+            contactReads++
+            if (contactReads == 1) throw IllegalStateException("db") else contact
+        }
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceUntilIdle()
+        assertEquals(CoreAvailability.CouldNotCheck, vm.uiState.value.core)
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
+
+        vm.recheck()
+        assertEquals(CoreAvailability.Checking, vm.uiState.value.core)
+        advanceUntilIdle()
+
+        assertEquals(CoreAvailability.Available, vm.uiState.value.core)
+        assertTrue("Shielded keeps its answer", vm.uiState.value.shielded is ShieldedAvailability.Available)
+        coVerify(exactly = 1) { repository.currentProfile(contactId) }
+        coVerify(exactly = 1) { repository.reviewShieldedTip(any(), any()) }
+    }
+
+    @Test
+    fun checkAgain_reReadsOnlyThePartThatCouldNotBeChecked() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        var profileReads = 0
+        coEvery { repository.currentProfile(contactId) } coAnswers {
+            profileReads++
+            if (profileReads == 1) throw IllegalStateException("down") else profileRead()
+        }
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceUntilIdle()
+        assertEquals(CoreAvailability.Available, vm.uiState.value.core)
+        assertEquals(ShieldedAvailability.CouldNotCheck, vm.uiState.value.shielded)
+
+        vm.recheck()
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
+        coVerify(exactly = 1) { repository.localContact(contactId) }
+        assertEquals(2, profileReads)
+    }
+
+    @Test
     fun core_notEstablished_orAFailedContactRead_isNotOffered() = runTest(mainRule.testDispatcher) {
         givenReads(contact = null)
         val gone = viewModel()

@@ -51,14 +51,15 @@ data class ContactPayChoiceUIState(
  * The Core / Shielded choice for a contact (MO-1244), before any amount is entered.
  *
  * One read per opening ([open]; a recreated view of the same sheet reads nothing) and one per
- * Check again ([recheck], offered only after a read that could not be checked):
+ * Check again ([recheck], offered on each part that could not be checked, re-reading only those):
  * - Core: offered while the wallet holds the contact's request ([coreAvailabilityOf]).
  * - Shielded: the contact's profile is read from Platform for its published shielded address
  *   (nothing is stored or shown), then, when an address is published, the SDK's tip review
  *   decides. Both run within [READ_DEADLINE_MS].
  *   A failed or late read is "could not be checked", never "has not published".
  *
- * Each read carries a generation: a read replaced by a newer one publishes nothing.
+ * Each read (Core and Shielded apart) carries a generation: a read replaced by a newer one
+ * publishes nothing.
  */
 @HiltViewModel
 class ContactPayChoiceViewModel @Inject constructor(
@@ -78,6 +79,7 @@ class ContactPayChoiceViewModel @Inject constructor(
 
     private var opened = false
     private var generation = 0L
+    private var coreGeneration = 0L
     private var shieldedJob: Job? = null
     private var coreJob: Job? = null
 
@@ -93,16 +95,21 @@ class ContactPayChoiceViewModel @Inject constructor(
         readShielded()
     }
 
-    /** One more read, only after a read that could not be checked. */
+    /**
+     * Check again: re-reads only the part(s) that could not be checked (Core, Shielded or both);
+     * a part that answered keeps its answer. Nothing while either part is still being read.
+     */
     fun recheck() {
         val state = _uiState.value
-        if (!opened || state.shielded != ShieldedAvailability.CouldNotCheck) return
+        if (!opened) return
+        if (state.core == CoreAvailability.Checking || state.shielded == ShieldedAvailability.Checking) return
         if (state.core == CoreAvailability.CouldNotCheck) readCore()
-        readShielded()
+        if (state.shielded == ShieldedAvailability.CouldNotCheck) readShielded()
     }
 
     private fun readCore() {
         val userId = _uiState.value.contactUserId
+        val readGeneration = ++coreGeneration
         coreJob?.cancel()
         _uiState.update { it.copy(core = CoreAvailability.Checking) }
         coreJob = viewModelScope.launch {
@@ -114,7 +121,9 @@ class ContactPayChoiceViewModel @Inject constructor(
                 log.warn("pay choice: contact read failed: {}", e.javaClass.simpleName)
                 CoreAvailability.CouldNotCheck
             }
-            _uiState.update { it.copy(core = core) }
+            if (readGeneration == coreGeneration) {
+                _uiState.update { it.copy(core = core) }
+            }
         }
     }
 
