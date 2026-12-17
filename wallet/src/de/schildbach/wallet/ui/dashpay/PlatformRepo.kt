@@ -440,9 +440,18 @@ class PlatformRepo @Inject constructor(
 
 
 
+    /**
+     * Store [dashPayProfile] as it is, unversioned: only for this wallet's OWN profile as the
+     * wallet itself wrote it (an edit shown ahead of its broadcast, the row after a profile write
+     * or its reconcile). A profile fetched from Platform goes through [addOrUpdateDashPayProfile].
+     */
     suspend fun updateDashPayProfile(dashPayProfile: DashPayProfile) {
         dashPayProfileDao.insert(dashPayProfile)
     }
+
+    /** Observe the stored profile of [userId] (null while none is held). */
+    fun observeDashPayProfile(userId: String): Flow<DashPayProfile?> =
+        dashPayProfileDao.observeByUserId(userId)
 
     /**
      * Updates the dashpay.profile in the database by making a query to Platform
@@ -486,7 +495,8 @@ class PlatformRepo @Inject constructor(
                 val username = DomainDocument(nameDocuments[0]).label
 
                 val profile = DashPayProfile.fromDocument(profileDocument, username)
-                dashPayProfileDao.insert(profile)
+                // Fetched with its name just now: versioned, so a stale fetch never wins.
+                dashPayProfileDao.insertIfNewer(profile, usernameIsCurrent = true)
                 return true
             }
             return false
@@ -728,14 +738,13 @@ class PlatformRepo @Inject constructor(
     }
 
     /**
-     * adds a dash pay profile to the database if it is not present
-     * or updates it the dashPayProfile is newer
-     *
-     * @param dashPayProfile
+     * Store a profile read from Platform, versioned ([DashPayProfileDao.insertIfNewer]): kept when
+     * the held row is newer. [usernameIsCurrent] says whether its username comes from a current
+     * DPNS read; by default it is a snapshot (a profile opened from a list), and the held
+     * username is kept.
      */
-    suspend fun addOrUpdateDashPayProfile(dashPayProfile: DashPayProfile) {
-        // One transaction: a newer row written between the read and the write is kept.
-        dashPayProfileDao.insertIfNewer(dashPayProfile)
+    suspend fun addOrUpdateDashPayProfile(dashPayProfile: DashPayProfile, usernameIsCurrent: Boolean = false) {
+        dashPayProfileDao.insertIfNewer(dashPayProfile, usernameIsCurrent)
     }
 
     //

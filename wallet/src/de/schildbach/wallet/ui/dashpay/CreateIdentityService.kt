@@ -1506,7 +1506,8 @@ class CreateIdentityService : LifecycleService() {
         //         a display name, public message (bio) or an avatarUrl
         //         However, a default empty profile will be saved to the local database.
         val emptyProfile = DashPayProfile(blockchainIdentity.uniqueIdString, blockchainIdentity.currentUsername!!)
-        platformRepo.updateDashPayProfile(emptyProfile)
+        // A blank row (version 0) under the new name: never replaces a profile already held.
+        platformRepo.addOrUpdateDashPayProfile(emptyProfile, usernameIsCurrent = true)
         analytics.logEvent(
             if (blockchainIdentityData.usingInvite) {
                 AnalyticsConstants.UsersContacts.CREATE_USERNAME_INVITE_SUCCESS
