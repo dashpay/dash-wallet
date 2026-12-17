@@ -99,8 +99,7 @@ class WalletTransactionMetadataProviderGiftCardTest {
                     txId in sdkStoreRows -> SdkTxPresence.HELD
                     else -> SdkTxPresence.ABSENT
                 }
-            },
-            walletDataProvider = dagger.Lazy { mockk(relaxed = true) }
+            }
         )
     }
 

@@ -24,6 +24,7 @@ import org.dash.wallet.common.data.PresentableTxMetadata
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.data.entity.GiftCard
+import org.dash.wallet.common.data.entity.AddressMetadata
 import org.dash.wallet.common.data.entity.TransactionMetadata
 
 interface TransactionMetadataProvider {
@@ -115,7 +116,15 @@ interface TransactionMetadataProvider {
      */
     suspend fun forgetTransaction(txId: TxId): Boolean
 
+    /**
+     * Every stored metadata row as stored. An address mark's default category is not applied
+     * here: a caller resolving many transactions reads [getAddressMarks] once and applies them
+     * (see [org.dash.wallet.common.data.AddressMarks]).
+     */
     suspend fun getAllTransactionMetadata(): List<TransactionMetadata>
+
+    /** Every address mark (the address_metadata table): a few rows. */
+    suspend fun getAddressMarks(): List<AddressMetadata>
 
     fun observePresentableMetadata(): Flow<Map<TxId, PresentableTxMetadata>>
     suspend fun getIcon(iconId: TxId): Bitmap?

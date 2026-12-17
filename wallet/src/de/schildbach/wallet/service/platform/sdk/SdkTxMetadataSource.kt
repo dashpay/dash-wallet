@@ -53,7 +53,17 @@ interface SdkTxMetadataSource {
      * the SDK.
      */
     suspend fun presenceOf(txId: TxId): SdkTxPresence
+
+    /**
+     * The addresses [txId] spends from and pays to as its detail shows them (the wallet's
+     * addresses of the spent inputs; the destinations, or the wallet's receiving addresses),
+     * or null when the SDK store cannot serve the transaction.
+     */
+    suspend fun addressesOf(txId: TxId): SdkTxAddresses? = null
 }
+
+/** Answer of [SdkTxMetadataSource.addressesOf]. */
+data class SdkTxAddresses(val inputAddresses: List<String>, val outputAddresses: List<String>)
 
 /** Answer of [SdkTxMetadataSource.presenceOf]. */
 enum class SdkTxPresence {

@@ -75,6 +75,7 @@ class WalletTransactionMetadataProviderDirectionTest {
     private var sdkRowServed = true
     private val batchLookups = mutableListOf<Set<TxId>>()
     private lateinit var metadataDao: TransactionMetadataDao
+    private val addressDao = mockk<de.schildbach.wallet.database.dao.AddressMetadataDao>(relaxed = true)
     private lateinit var provider: WalletTransactionMetadataProvider
 
     @Before
@@ -115,6 +116,8 @@ class WalletTransactionMetadataProviderDirectionTest {
 
         val walletData = mockk<WalletData>(relaxed = true)
         every { walletData.wallet } returns wallet
+        every { walletData.transactionBag } returns wallet
+        every { walletData.networkParameters } returns params
         val dashPayConfig = mockk<DashPayConfig>(relaxed = true)
         every { dashPayConfig.observePreservingErrors(DashPayConfig.CUTOVER_STATE) } answers {
             flow { emit(cutoverState()) }
@@ -150,7 +153,7 @@ class WalletTransactionMetadataProviderDirectionTest {
 
         provider = WalletTransactionMetadataProvider(
             transactionMetadataDao = metadataDao,
-            addressMetadataDao = mockk(relaxed = true),
+            addressMetadataDao = addressDao,
             iconBitmapDao = mockk(relaxed = true),
             walletData = walletData,
             giftCardDao = mockk(relaxed = true),
@@ -159,8 +162,7 @@ class WalletTransactionMetadataProviderDirectionTest {
             transactionMetadataChangeCacheDao = mockk(relaxed = true),
             transactionMetadataDocumentDao = documentDao,
             dashPayConfig = dashPayConfig,
-            sdkTxMetadataSource = sdkStore,
-            walletDataProvider = dagger.Lazy { mockk(relaxed = true) }
+            sdkTxMetadataSource = sdkStore
         )
     }
 
@@ -298,5 +300,47 @@ class WalletTransactionMetadataProviderDirectionTest {
         provider.withBatchedImport(listOf(sdkSendId)) { }
 
         assertEquals(emptyList<Set<TxId>>(), batchLookups)
+    }
+
+    @Test
+    fun `a placeholder row a platform sync stored is corrected when its sheet opens`() = runTest {
+        // What syncPlatformMetadata inserts while the SDK store cannot serve the transaction.
+        table[sdkSendId] = TransactionMetadata(sdkSendId, 0L, Coin.ZERO, TransactionCategory.Invalid, memo = "rent")
+
+        provider.importTransactionMetadata(sdkSendId)
+
+        assertEquals(Coin.valueOf(-1_000_226), table[sdkSendId]?.value)
+        assertEquals(TransactionCategory.Sent, table[sdkSendId]?.type)
+        assertEquals("rent", table[sdkSendId]?.memo)
+    }
+
+    @Test
+    fun `a platform merge and a gift card mark never write the value or the direction`() = runTest {
+        table[sdkSendId] = sdkRow.copy()
+        val platformRow = TransactionMetadata(sdkSendId, 0L, Coin.ZERO, TransactionCategory.Invalid, memo = "rent")
+
+        provider.syncPlatformMetadata(sdkSendId, platformRow, null, null)
+        provider.markGiftCardTransaction(sdkSendId, "piggycards", null)
+
+        // Whole-row writes of a row read earlier would put back a value corrected meanwhile.
+        coVerify(exactly = 0) { metadataDao.update(any()) }
+        coVerify { metadataDao.mergePlatformFields(sdkSendId, null, null, null, null, "rent", null, 0L) }
+        coVerify { metadataDao.updateService(sdkSendId, "piggycards") }
+        coVerify { metadataDao.updateTaxCategory(sdkSendId, TaxCategory.Expense) }
+    }
+
+    @Test
+    fun `an address mark of a transaction dashj holds is read from dashj when the SDK store cannot serve it`() = runTest {
+        coEvery { addressDao.loadAll() } returns listOf(
+            org.dash.wallet.common.data.entity.AddressMetadata(
+                externalAddress.toBase58(),
+                false,
+                TaxCategory.TransferOut,
+                "coinbase"
+            )
+        )
+        table[sdkSendId] = sdkRow.copy()
+
+        assertEquals(TaxCategory.TransferOut, provider.getTransactionMetadata(sdkSendId)?.taxCategory)
     }
 }

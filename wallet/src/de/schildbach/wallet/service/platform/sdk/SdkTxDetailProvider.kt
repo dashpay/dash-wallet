@@ -741,6 +741,18 @@ class SdkTxDetailProvider internal constructor(
         }
     }
 
+    /** [SdkTxMetadataSource.addressesOf]: from the transaction's detail ([load]). */
+    override suspend fun addressesOf(txId: TxId): SdkTxAddresses? = try {
+        load(txId.toString().lowercase())
+            ?.takeUnless { it.decodeFailed }
+            ?.let { SdkTxAddresses(it.inputAddresses, it.outputAddresses) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("SDK store address lookup for {} failed", txId, e)
+        null
+    }
+
     /** [SdkTxMetadataSource.presenceOf]: one indexed store read, no record correction. */
     override suspend fun presenceOf(txId: TxId): SdkTxPresence {
         val txIdDisplayHex = txId.toString().lowercase()

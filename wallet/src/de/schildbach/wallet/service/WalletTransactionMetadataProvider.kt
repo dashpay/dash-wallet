@@ -47,9 +47,9 @@ import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.IconBitmap
 import org.dash.wallet.common.data.entity.TransactionMetadata
-import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.services.TransactionMetadataProvider
-import org.dash.wallet.common.transactions.TxInfo
+import org.dash.wallet.common.data.AddressMarks
+import de.schildbach.wallet.transactions.toTxInfo
 import org.dash.wallet.common.transactions.TransactionCategory
 import de.schildbach.wallet.transactions.TransactionUtils.isEntirelySelf
 import org.dash.wallet.common.util.Constants
@@ -77,12 +77,17 @@ class WalletTransactionMetadataProvider @Inject constructor(
     private val transactionMetadataChangeCacheDao: TransactionMetadataChangeCacheDao,
     private val transactionMetadataDocumentDao: TransactionMetadataDocumentDao,
     private val dashPayConfig: DashPayConfig,
-    private val sdkTxMetadataSource: SdkTxMetadataSource,
-    // Lazy: the wallet's transaction view is reached only to read address marks.
-    private val walletDataProvider: dagger.Lazy<WalletDataProvider>
+    private val sdkTxMetadataSource: SdkTxMetadataSource
 ) : TransactionMetadataProvider {
     companion object {
         private val log = LoggerFactory.getLogger(WalletTransactionMetadataProvider::class.java)
+
+        /** Row types whose value and direction come from counting the inputs (or from nothing). */
+        private val REPAIRABLE_TYPES = setOf(
+            TransactionCategory.Sent,
+            TransactionCategory.Received,
+            TransactionCategory.Invalid
+        )
     }
 
     /**
@@ -291,12 +296,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
     /**
      * Corrects a row stored with dashj's misreading of an SDK send (see [SdkDirection]):
-     * a 12.1 wallet wrote one for every SDK send whose dashj copy got a row first. Only
-     * the value and the send/receive direction change; a tax category the user chose stays.
-     * Before the cutover, or while the SDK store cannot serve the row, nothing changes.
+     * a 12.1 wallet wrote one for every SDK send whose dashj copy got a row first. Also a
+     * placeholder row (type Invalid, no value) that a platform sync stored while the SDK
+     * store could not serve the transaction. Only the value and the send/receive direction
+     * change; a tax category the user chose stays. Before the cutover, or while the SDK
+     * store cannot serve the row, nothing changes.
      */
     private suspend fun correctDirectionFromSdk(existing: TransactionMetadata) {
-        if (existing.type != TransactionCategory.Sent && existing.type != TransactionCategory.Received) return
+        if (existing.type !in REPAIRABLE_TYPES) return
         if (!cutoverCommittedOrUnknown()) return
         val sdkRow = sdkTxMetadataSource.defaultMetadataFor(existing.txId) ?: return
         if (sdkRow.type == existing.type && sdkRow.value.isPositive == existing.value.isPositive) return
@@ -507,7 +514,19 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 timestamp = metadata.timestamp.takeIf { it != 0L } ?: existing.timestamp
             )
 
-            transactionMetadataDao.update(updated)
+            // One statement over the fields platform supplies, never the value: a whole-row
+            // write of `existing` would put back a value and direction corrected since it was
+            // read (correctDirectionFromSdk). `updated` is what the statement leaves, for the log.
+            transactionMetadataDao.mergePlatformFields(
+                txId,
+                type = metadata.type.takeIf { it != TransactionCategory.Invalid },
+                taxCategory = metadata.taxCategory,
+                currencyCode = metadata.currencyCode,
+                rate = metadata.rate,
+                memo = metadata.memo,
+                service = metadata.service,
+                timestamp = metadata.timestamp
+            )
             // What actually landed in the UI-visible table, per field. This is
             // the boundary where fetched platform metadata becomes displayable,
             // so a memo that is on the network but absent on screen is either
@@ -590,13 +609,11 @@ class WalletTransactionMetadataProvider @Inject constructor(
         iconUrl: String?,
         fallbackMetadata: TransactionMetadata?
     ) {
-        var transactionMetadata: TransactionMetadata
         updateAndInsertIfNotExist(txId, false, fallbackMetadata) {
-            transactionMetadata = it.copy(
-                service = service,
-                taxCategory = TaxCategory.Expense
-            )
-            transactionMetadataDao.update(transactionMetadata)
+            // Only these two fields: a whole-row write of the row read before would put back a
+            // value and direction corrected since (correctDirectionFromSdk).
+            transactionMetadataDao.updateService(txId, service)
+            transactionMetadataDao.updateTaxCategory(txId, TaxCategory.Expense)
             transactionMetadataChangeCacheDao.markGiftCardTx(
                 txId,
                 service,
@@ -824,76 +841,24 @@ class WalletTransactionMetadataProvider @Inject constructor(
     private suspend fun getDefaultTaxCategory(txId: TxId): TaxCategory? = getAddressMetadata(txId)?.taxCategory
 
     /**
-     * The address mark for [txId]: a spent input's address marked as a sender, else an
-     * output's address marked as a recipient. The transaction comes from [walletDataProvider]:
-     * the SDK store after the cutover, the dashj wallet before. Read from dashj alone, a
+     * The address mark for [txId] ([AddressMarks.markOf]). The addresses come from the SDK
+     * store's detail of the transaction, else from the dashj wallet. Read from dashj alone, a
      * transaction only the SDK holds lost its mark, so a deposit to an exchange read as an
      * Expense and a withdrawal from one as Income instead of Transfer Out and Transfer In.
      */
     private suspend fun getAddressMetadata(txId: TxId): AddressMetadata? {
-        val tx = transactionOf(txId) ?: return null
-        return addressMetadataOf(
-            tx,
-            checkInputs = true,
-            sender = { addressMetadataDao.loadSender(it) },
-            recipient = { addressMetadataDao.loadRecipient(it) }
-        )
+        val marks = AddressMarks(addressMetadataDao.loadAll())
+        if (marks.isEmpty) return null
+        sdkTxMetadataSource.addressesOf(txId)?.let { sdk ->
+            return marks.markOf({ sdk.inputAddresses }, { sdk.outputAddresses })
+        }
+        val tx = walletData.wallet?.getTransaction(txId.toSha256Hash()) ?: return null
+        return marks.markOf(tx.toTxInfo(walletData.transactionBag, walletData.networkParameters))
     }
 
-    /** [txId] as the wallet's transaction view serves it, or null when no source holds it. */
-    private suspend fun transactionOf(txId: TxId): TxInfo? = withContext(Dispatchers.IO) {
-        try {
-            walletDataProvider.get().getTransaction(txId.toString())
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            log.warn("could not read transaction {} for its address marks", txId, e)
-            null
-        }
-    }
+    override suspend fun getAddressMarks(): List<AddressMetadata> = addressMetadataDao.loadAll()
 
-    /**
-     * The first address mark of [tx]: its inputs' addresses as senders (only when
-     * [checkInputs]: reading them decodes each spent output's transaction), then its
-     * outputs' addresses as recipients.
-     */
-    private suspend fun addressMetadataOf(
-        tx: TxInfo,
-        checkInputs: Boolean,
-        sender: suspend (String) -> AddressMetadata?,
-        recipient: suspend (String) -> AddressMetadata?
-    ): AddressMetadata? {
-        if (checkInputs) {
-            for (input in tx.inputs) {
-                input.connectedAddress?.let { sender(it) }?.let { return it }
-            }
-        }
-        for (output in tx.outputs) {
-            output.address?.let { recipient(it) }?.let { return it }
-        }
-        return null
-    }
-
-    override suspend fun getAllTransactionMetadata(): List<TransactionMetadata> {
-        val metadataList = transactionMetadataDao.load()
-        val marks = addressMetadataDao.loadAll()
-        if (marks.isEmpty()) return metadataList
-        // Every mark, read once: the export reads this for each transaction of the wallet.
-        val senders = marks.filter { it.isInput }.associateBy { it.address }
-        val recipients = marks.filterNot { it.isInput }.associateBy { it.address }
-        for (metadata in metadataList) {
-            // A tax category the user chose stands; otherwise an address mark sets the default.
-            if (metadata.taxCategory != null) continue
-            val tx = transactionOf(metadata.txId) ?: continue
-            addressMetadataOf(
-                tx,
-                checkInputs = senders.isNotEmpty(),
-                sender = { senders[it] },
-                recipient = { recipients[it] }
-            )?.let { metadata.taxCategory = it.taxCategory }
-        }
-        return metadataList
-    }
+    override suspend fun getAllTransactionMetadata(): List<TransactionMetadata> = transactionMetadataDao.load()
     
     override fun observePresentableMetadata(): Flow<Map<TxId, PresentableTxMetadata>> {
         return iconBitmapDao.observeBitmaps()
