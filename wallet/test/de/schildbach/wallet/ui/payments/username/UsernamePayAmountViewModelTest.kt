@@ -56,6 +56,10 @@ class UsernamePayAmountViewModelTest {
     private val identity = MutableStateFlow<IdentityShieldedBalance>(IdentityShieldedBalance.Known(Dash(20_000_000)))
     private val hasUsername = MutableStateFlow<Boolean?>(true)
     private val rate = MutableStateFlow<ExchangeRate?>(null)
+    private val currency = MutableStateFlow("USD")
+
+    /** The EUR rate, which answers only once set (a currency change's rate query still running). */
+    private val eurRate = kotlinx.coroutines.flow.MutableSharedFlow<ExchangeRate?>(replay = 1)
 
     private val reads = object : UsernamePayAmountReads {
         override fun observeShieldedBalance(): Flow<Dash?> = shielded
@@ -90,11 +94,12 @@ class UsernamePayAmountViewModelTest {
         savedState: SavedStateHandle = savedStateFor(displayName)
     ): UsernamePayAmountViewModel {
         val walletUIConfig = mockk<WalletUIConfig> {
-            every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns flowOf("USD")
+            every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns currency
             every { observePreservingErrors(WalletUIConfig.AUTO_HIDE_BALANCE) } returns flowOf(false)
         }
         val rates = mockk<ExchangeRatesProvider> {
-            every { observeExchangeRate(any()) } returns rate
+            every { observeExchangeRate("USD") } returns rate
+            every { observeExchangeRate("EUR") } returns eurRate
         }
         return UsernamePayAmountViewModel(reads, planner, walletUIConfig, rates, savedState)
     }
@@ -362,6 +367,33 @@ class UsernamePayAmountViewModelTest {
         rate.value = ExchangeRate("USD", "40")
         assertEquals(Dash(1_000_000), vm.state.amount)
         assertEquals("0.40", vm.state.amountText)
+    }
+
+    @Test
+    fun aDashAmountWithNoFiatValueThatFits_showsNoFiat_andStaysInDash() = runTest {
+        rate.value = ExchangeRate("USD", "30")
+        val vm = viewModel()
+        vm.type("4000000000") // $120 billion: more fiat units than a Long holds
+        assertNull(vm.state.secondaryAmountText)
+        vm.onCurrencySelected(dashMode = false)
+        assertTrue(vm.state.dashMode)
+    }
+
+    @Test
+    fun aCurrencyChange_publishesTheCodeOnlyWithItsOwnRate() = runTest {
+        rate.value = ExchangeRate("USD", "30")
+        val vm = viewModel()
+        vm.onCurrencySelected(dashMode = false)
+        vm.type("0.3") // typed in fiat: $0.30 = 0.01 DASH
+        assertEquals(Dash(1_000_000), vm.state.amount)
+
+        currency.value = "EUR" // its rate is not known yet
+        assertEquals("USD", vm.state.fiatCode)
+        assertEquals(Dash(1_000_000), vm.state.amount)
+
+        eurRate.emit(ExchangeRate("EUR", "20"))
+        assertEquals("EUR", vm.state.fiatCode)
+        assertEquals(Dash(1_500_000), vm.state.amount) // €0.30 at €20
     }
 
     // ── Process death ───────────────────────────────────────────────────────

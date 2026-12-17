@@ -346,9 +346,10 @@ private fun ShieldedSendConfirmSheet(
                 style = MyTheme.Typography.HeadlineLargeMedium,
                 color = LocalDashColors.current.textPrimary
             )
-            rate?.let {
+            // No line when there is no rate, or no fiat value fits the amount.
+            rate?.let { amount.toFiatAt(it) }?.let { fiat ->
                 Text(
-                    text = "~ ${amount.toFiatAt(it)?.toDisplay()}",
+                    text = "~ ${fiat.toDisplay()}",
                     style = MyTheme.Typography.BodyMedium,
                     color = LocalDashColors.current.textSecondary,
                     modifier = Modifier.padding(top = 4.dp)
