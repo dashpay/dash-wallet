@@ -1494,19 +1494,32 @@ class SendCoinsViewModel @Inject constructor(
     }
 
     private suspend fun checkIdentity(paymentIntent: PaymentIntent): ResolvedPayee {
-        var isDashUserOrNotMe = identityRepository.hasIdentity()
+        if (!paymentIntent.isIdentityPaymentRequest) {
+            return ResolvedPayee(paymentIntent, contactPayment = null)
+        }
+        // Not hasIdentity, which reads a stored id it cannot read as absent: that would pay the
+        // link's address instead of the contact's. An unreadable one resolves nothing, so
+        // nothing can be sent (the screen says the identity could not be loaded).
+        val hasIdentity = try {
+            identityRepository.hasIdentityPreservingErrors()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.error("could not read our identity to resolve the payee", e)
+            throw SendException("could not read our identity to resolve the payee", e)
+        }
+        var isDashUserOrNotMe = hasIdentity
 
         // make sure that this payment intent is not to me
-        if (paymentIntent.isIdentityPaymentRequest &&
-            paymentIntent.payeeUsername != null &&
-            identityRepository.hasIdentity() &&
+        if (paymentIntent.payeeUsername != null &&
+            hasIdentity &&
             identityRepository.hasUsername() &&
             paymentIntent.payeeUsername == identityRepository.getUsername()
         ) {
             isDashUserOrNotMe = false
         }
 
-        if (isDashUserOrNotMe && paymentIntent.isIdentityPaymentRequest) {
+        if (isDashUserOrNotMe) {
             if (paymentIntent.payeeUsername != null) {
                 val searchResult = loadUserDataByUsername(paymentIntent.payeeUsername!!)
 

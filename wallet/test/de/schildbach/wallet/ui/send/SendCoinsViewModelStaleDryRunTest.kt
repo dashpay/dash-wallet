@@ -189,6 +189,7 @@ class SendCoinsViewModelStaleDryRunTest {
         // No identity: a plain address payment, no contact lookup.
         val identityRepository = mockk<IdentityRepository>(relaxed = true) {
             coEvery { hasIdentity() } returns false
+            coEvery { hasIdentityPreservingErrors() } returns false
         }
         val provider = ContactPaymentAddressProvider(
             cutoverCommitted = { false },
