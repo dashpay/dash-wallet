@@ -833,10 +833,13 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
         // Posted: the unlock calls this before it either swaps the content in or leaves for the
         // backup reminder and finishes, and showing the sheet deletes the trace. Left for the
-        // next launch if this screen is going away.
+        // next launch if this screen is going away, and for onResume if the app went to the
+        // background meanwhile (the sheet would wait for a resume that can lock first).
         if (pendingCrashReport) {
             window.decorView.post {
-                if (pendingCrashReport && !isFinishing && !isDestroyed && !lockScreenDisplayed) {
+                if (pendingCrashReport && !isFinishing && !isDestroyed && !lockScreenDisplayed &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                ) {
                     showPendingCrashReport()
                 }
             }
