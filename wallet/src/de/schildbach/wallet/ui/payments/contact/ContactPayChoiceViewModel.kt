@@ -170,6 +170,10 @@ class ContactPayChoiceViewModel @Inject constructor(
             } catch (e: Exception) {
                 log.warn("pay choice: tip review refused: {}", e.javaClass.simpleName)
                 return shieldedAvailabilityOf(e)
+            } catch (e: LinkageError) {
+                // The SDK's native library could not load (an Error, not an Exception).
+                log.warn("pay choice: SDK native library unavailable for the review")
+                return ShieldedAvailability.CouldNotCheck
             }
             if (contactId == null && review != null && resolved != null &&
                 !reviewMatchesRecipient(review, resolved.identityId)
@@ -181,6 +185,10 @@ class ContactPayChoiceViewModel @Inject constructor(
             throw e
         } catch (e: Exception) {
             log.warn("pay choice: recipient read failed: {}", e.javaClass.simpleName)
+            ShieldedAvailability.CouldNotCheck
+        } catch (e: LinkageError) {
+            // The SDK's native library could not load (an Error, not an Exception): unknown.
+            log.warn("pay choice: SDK native library unavailable")
             ShieldedAvailability.CouldNotCheck
         }
     }

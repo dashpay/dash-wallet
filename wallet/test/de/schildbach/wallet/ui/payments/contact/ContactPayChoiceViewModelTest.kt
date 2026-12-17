@@ -382,6 +382,23 @@ class ContactPayChoiceViewModelTest {
         }
 
     @Test
+    fun aNativeLibraryThatCannotLoad_couldNotBeChecked_notACrash() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        coEvery { repository.resolveUsername("bob") } throws UnsatisfiedLinkError("dlopen failed: libdash_sdk.so")
+        val lookup = viewModel()
+        lookup.open(cached)
+        advanceUntilIdle()
+        assertEquals(ShieldedAvailability.CouldNotCheck, lookup.uiState.value.shielded)
+
+        givenReads()
+        coEvery { repository.reviewShieldedTip("bob", contactId) } throws UnsatisfiedLinkError("dlopen failed")
+        val review = viewModel()
+        review.open(cached)
+        advanceUntilIdle()
+        assertEquals(ShieldedAvailability.CouldNotCheck, review.uiState.value.shielded)
+    }
+
+    @Test
     fun core_notEstablished_orAFailedContactRead_isNotOffered() = runTest(mainRule.testDispatcher) {
         givenReads(contact = null)
         val gone = viewModel()

@@ -215,5 +215,26 @@ class SendToUsernameViewModelTest {
         assertEquals(emptyMap<String, DashPayProfile>(), repository.profiles(listOf(carolId)))
     }
 
+    @Test
+    fun aNativeLibraryThatCannotLoad_isASearchError_notACrash() = runTest(mainRule.testDispatcher) {
+        given()
+        coEvery { repository.searchUsernames("car") } throws UnsatisfiedLinkError("dlopen failed: libdash_sdk.so")
+        val vm = SendToUsernameViewModel(repository)
+
+        vm.onQueryChanged("car")
+        advanceUntilIdle()
+
+        assertEquals(NetworkResults.Error, vm.uiState.value.network)
+    }
+
+    @Test
+    fun theRepository_turnsANativeLibraryFailureInTheEnrichment_intoNoProfiles() = runTest(mainRule.testDispatcher) {
+        val profiles = mockk<SdkProfileQueries>()
+        coEvery { profiles.getProfileDocumentsOrNull(any()) } throws UnsatisfiedLinkError("dlopen failed")
+        val repository = SendToUsernameRepository(mockk(), mockk(), mockk(), profiles)
+
+        assertEquals(emptyMap<String, DashPayProfile>(), repository.profiles(listOf(carolId)))
+    }
+
     private val carolId = org.dashj.platform.dpp.identifier.Identifier.from(ByteArray(32) { 3 }).toString()
 }
