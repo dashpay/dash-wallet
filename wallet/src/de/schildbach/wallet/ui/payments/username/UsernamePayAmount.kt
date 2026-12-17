@@ -26,7 +26,10 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedSpendAmount
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
 import de.schildbach.wallet.service.platform.sdk.ceilCreditsToDuffs
 import de.schildbach.wallet.service.platform.sdk.creditsToDash
+import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
+import de.schildbach.wallet.ui.shielded.toDashAt
 import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.money.Fiat
 import java.util.Locale
 
 // Pure model of the username payment's amount screen (MO-1246). No Android but Bundle, no I/O.
@@ -133,6 +136,21 @@ internal val DEFAULT_USERNAME_PAY_SOURCE = ShieldedPaySource.SHIELDED
 
 /** Credits of [amount] (8 decimals, so a multiple of 1000 credits); exact, never floating point. */
 internal fun creditsOf(amount: Dash): Long = Math.multiplyExact(amount.duffs, CREDITS_PER_DUFF)
+
+/**
+ * Typed fiat [text] in [fiatCode] as Dash at [rate]: null when it does not parse, without a
+ * rate, or when it is more than a `Long` holds (in fiat units or in duffs). Exact: a huge amount
+ * is never wrapped into another one.
+ */
+internal fun fiatTextToDashOrNull(text: String, fiatCode: String, rate: Fiat?): Dash? {
+    val value = parseDecimalOrNull(text) ?: return null
+    val units = try {
+        value.scaleByPowerOfTen(Fiat.SMALLEST_UNIT_EXPONENT).toBigInteger().longValueExact()
+    } catch (e: ArithmeticException) {
+        return null
+    }
+    return Fiat.valueOf(fiatCode, units).toDashAt(rate)
+}
 
 /** [credits] as [Dash] for an amount the user sends (floored to the 8 decimals the keypad holds). */
 internal fun dashOfCredits(credits: Long): Dash = creditsToDash(credits)
