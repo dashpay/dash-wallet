@@ -34,6 +34,7 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import javax.inject.Inject;
 
@@ -49,9 +50,13 @@ public class UpholdClient {
 
     private static UpholdClient instance;
     final UpholdService service;
-    final SharedPreferences prefs;
+    private final Supplier<SharedPreferences> prefsFactory;
+    private final Object prefsLock = new Object();
+    // Guarded by prefsLock; built on first use by getPrefs().
+    private SharedPreferences prefs;
     private final String encryptionKey;
-    String accessToken;
+    // Loaded from prefs together with them; read through getAccessToken().
+    private volatile String accessToken;
     private String otpToken;
     UpholdCard dashCard;
     final Map<String, List<String>> requirements = new HashMap<>();
@@ -69,6 +74,7 @@ public class UpholdClient {
 
         @Override
         public okhttp3.Response intercept(Interceptor.Chain chain) throws IOException {
+            String accessToken = getAccessToken();
             if (accessToken != null) {
                 Request.Builder requestBuilder = chain.request().newBuilder();
                 requestBuilder.addHeader("Authorization", "Bearer " + accessToken);
@@ -82,9 +88,12 @@ public class UpholdClient {
     };
 
     private UpholdClient(Context context, String prefsEncryptionKey, UpholdConfig config) {
+        this(prefsEncryptionKey, config, () -> new SecurePreferences(context, prefsEncryptionKey, UPHOLD_PREFS));
+    }
+
+    UpholdClient(String prefsEncryptionKey, UpholdConfig config, Supplier<SharedPreferences> prefsFactory) {
+        this.prefsFactory = prefsFactory;
         this.encryptionKey = prefsEncryptionKey;
-        this.prefs = new SecurePreferences(context, prefsEncryptionKey, UPHOLD_PREFS);
-        this.accessToken = UpholdClientExtKt.getStoredAccessToken(this);
 
         String baseUrl = UpholdConstants.CLIENT_BASE_URL;
         HttpLoggingInterceptor loggingIntercepter = new HttpLoggingInterceptor(message -> log.info(message));
@@ -99,9 +108,49 @@ public class UpholdClient {
         this.config = config;
     }
 
+    /**
+     * Cheap: builds the HTTP client only. The encrypted prefs, whose key is a
+     * 10,000-round PBKDF2 derivation, are built on first use by
+     * {@link #getPrefs()}, so this is safe to call on the main thread.
+     */
     public static UpholdClient init(Context context, String prefsEncryptionKey, UpholdConfig config) {
         instance = new UpholdClient(context, prefsEncryptionKey, config);
         return instance;
+    }
+
+    /**
+     * The encrypted Uphold prefs, built on the first call. That call derives
+     * the key (PBKDF2), which can take seconds on a slow device, so make it
+     * from a background thread first (see the app's startup warm-up). A
+     * caller that arrives while another thread is building them waits for
+     * that build instead of deriving the key again.
+     */
+    SharedPreferences getPrefs() {
+        synchronized (prefsLock) {
+            if (prefs == null) {
+                SharedPreferences built = prefsFactory.get();
+                accessToken = built.getString(UPHOLD_ACCESS_TOKEN, null);
+                prefs = built;
+            }
+            return prefs;
+        }
+    }
+
+    /** Builds the encrypted prefs now. Call it off the main thread. */
+    public void warmUpPrefs() {
+        getPrefs();
+    }
+
+    String getAccessToken() {
+        getPrefs();
+        return accessToken;
+    }
+
+    void setAccessToken(String accessToken) {
+        // Load first, or a later first load would overwrite this token with
+        // the stored one.
+        getPrefs();
+        this.accessToken = accessToken;
     }
 
     @Deprecated(message = "Inject instead")
