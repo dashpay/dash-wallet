@@ -364,11 +364,11 @@ class TransactionResultViewModelSourceTest {
         coEvery { sdkTopUpRecoveryService.isTopUpPending(txId.toString()) } returns false
         val vm = newViewModel(cutOver = true)
 
-        // The marker an SDK top-up records once credited, stamped from this version on
+        // A stamped row is credited
         every { topUpsDao.observe(txId) } returns flowOf(TopUp(txId, "identity", creditedAt = 1L))
         assertEquals(true, runBlocking { vm.topUpCredited(txId) })
 
-        // ...and unstamped by 12.0.2 to 12.1.1: the SDK holds its lock, so the SDK decides
+        // The marker an SDK top-up records, never stamped: the SDK holds its lock, so it decides
         every { topUpsDao.observe(txId) } returns flowOf(TopUp(txId, "identity"))
         coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } returns 3
         assertEquals(true, runBlocking { vm.topUpCredited(txId) })

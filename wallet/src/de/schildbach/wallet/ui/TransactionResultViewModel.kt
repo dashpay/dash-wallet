@@ -674,10 +674,10 @@ class TransactionResultViewModel @Inject constructor(
     /**
      * Credited state of a top-up: a `topups` row stamped as credited says so. A row with no
      * stamp is either a legacy top-up still waiting for its credit, which the row decides as
-     * on the dashj path, or the marker an SDK top-up recorded once credited (unstamped before
-     * this version), which the SDK decides ([sdkTopUpCredited]); only the SDK's own top-ups
-     * have an SDK asset-lock row. A top-up with no row is the SDK's too. Null when it is not a
-     * top-up or the state cannot be told.
+     * on the dashj path, or the marker an SDK top-up records (never stamped: it can follow a
+     * node's "already used" answer, which proves nothing), which the SDK decides
+     * ([sdkTopUpCredited]); only the SDK's own top-ups have an SDK asset-lock row. A top-up with
+     * no row is the SDK's too. Null when it is not a top-up or the state cannot be told.
      */
     suspend fun topUpCredited(txId: Sha256Hash): Boolean? {
         val row = topUpsDao.observe(txId).first() ?: return sdkTopUpCredited(txId)
