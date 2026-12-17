@@ -245,6 +245,38 @@
             android:defaultValue="false" />
     </fragment>
 
+    <!-- MO-1246: amount and source of a private payment to a username, opened by the pay choice's Shielded
+         (ShieldedPayRecipient.toArgs: the recipient the choice checked). -->
+    <fragment
+        android:id="@+id/usernamePayAmountFragment"
+        android:name="de.schildbach.wallet.ui.payments.username.UsernamePayAmountFragment"
+        android:label="Send to username amount">
+
+        <argument
+            android:name="username"
+            app:argType="string" />
+
+        <argument
+            android:name="identityId"
+            app:argType="string" />
+
+        <argument
+            android:name="displayName"
+            android:defaultValue="@null"
+            app:argType="string"
+            app:nullable="true" />
+
+        <argument
+            android:name="contactUserId"
+            android:defaultValue="@null"
+            app:argType="string"
+            app:nullable="true" />
+
+        <argument
+            android:name="ShowNavBar"
+            android:defaultValue="false" />
+    </fragment>
+
     <!-- Advanced mode external send (MO-1121); prefill = an already-validated scanned destination. -->
     <fragment
         android:id="@+id/externalSendFragment"

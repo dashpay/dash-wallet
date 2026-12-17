@@ -163,7 +163,8 @@ class ContactPayChoiceViewModel @Inject constructor(
             } else if (resolved == null) {
                 return ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_NOT_FOUND)
             }
-            shieldedPrecheck(repository.currentProfile(userId))?.let { return it }
+            val profile = repository.currentProfile(userId)
+            shieldedPrecheck(profile)?.let { return it }
             val review = try {
                 repository.reviewShieldedTip(username, contactId)
             } catch (e: CancellationException) {
@@ -181,7 +182,7 @@ class ContactPayChoiceViewModel @Inject constructor(
             ) {
                 return ShieldedAvailability.CouldNotCheck
             }
-            shieldedAvailabilityOf(review, userId)
+            shieldedAvailabilityOf(review, userId, profile?.displayName, contactId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

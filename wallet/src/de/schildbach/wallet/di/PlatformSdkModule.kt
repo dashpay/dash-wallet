@@ -36,6 +36,8 @@ import de.schildbach.wallet.service.platform.sdk.SdkMessageSigner
 import de.schildbach.wallet.service.platform.sdk.SecurityGuardMnemonicProvider
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceServiceImpl
+import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlanner
+import de.schildbach.wallet.service.platform.sdk.UnavailableShieldedSpendPlanner
 import javax.inject.Singleton
 
 /**
@@ -89,6 +91,13 @@ abstract class PlatformSdkModule {
     @Singleton
     @Binds
     abstract fun bindInternalTransferService(service: InternalTransferServiceImpl): InternalTransferService
+
+    /**
+     * The shielded spend planner of a username payment (MO-1246). No SDK build has
+     * `shieldedPlanSpend` (dashpay/platform#7094) yet: bind its implementation here once one does.
+     */
+    @Binds
+    abstract fun bindShieldedSpendPlanner(planner: UnavailableShieldedSpendPlanner): ShieldedSpendPlanner
 
     /**
      * The SDK message-signing seam behind

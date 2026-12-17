@@ -931,4 +931,18 @@
     <string name="send_to_username_error">Could not search usernames</string>
     <string name="send_to_username_retry">Try again</string>
     <string name="send_to_username_back">Back</string>
+
+    <!-- MO-1246: amount and source of a private payment to a username (Figma 7418:54322) -->
+    <string name="username_pay_title">Send</string>
+    <string name="username_pay_source_identity_shielded">Identity Shielded</string>
+    <string name="username_pay_balance_loading">Loading…</string>
+    <string name="username_pay_balance_unavailable">Unavailable</string>
+    <string name="username_pay_balance_dash">%s DASH</string>
+    <string name="username_pay_change_recipient">Change the recipient</string>
+    <string name="username_pay_problem_balance_unavailable">This balance isn\'t available right now</string>
+    <string name="username_pay_problem_insufficient">Insufficient funds to pay the amount and its fee</string>
+    <string name="username_pay_problem_not_above_fee">The amount must be more than the fee of %s DASH</string>
+    <string name="username_pay_problem_fee_unavailable">The fee can\'t be calculated yet</string>
+    <string name="username_pay_problem_fee_failed">The fee couldn\'t be calculated. Change the amount to try again</string>
+    <string name="username_pay_confirm_coming_soon">Confirming private payments is coming soon</string>
 </resources>
