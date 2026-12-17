@@ -552,6 +552,7 @@ internal class AppConnectSession(
         val encryptionKeys = decodeKeys(record).filter { it.purpose == Purpose.ENCRYPTION || it.purpose == Purpose.DECRYPTION }
         if (encryptionKeys.isNotEmpty()) {
             val current = readIdentity()
+            check(current.id == identity.id) { "Identity changed. Response was not published." }
             val time = platform.client.getPlatformTime(current.id)
             encryptionKeys.forEach { key ->
                 val indexedId = platform.client.getCurrentContractKeyId(identity.id, key.contractBounds!!.identifier, key.purpose)
