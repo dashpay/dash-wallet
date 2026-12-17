@@ -452,7 +452,7 @@ class SdkProfileQueries internal constructor(
      * @return the (possibly empty) synthetic profile-document list, or
      *   **null** when the caller must fall back to dashj.
      */
-    suspend fun getProfileDocumentsOrNull(userIds: List<Identifier>, bounded: Boolean = true): List<Document>? {
+    suspend fun getProfileDocumentsOrNull(userIds: List<Identifier>): List<Document>? {
         if (!isEnabled()) return null
         if (userIds.isEmpty()) return emptyList()
         return try {
@@ -462,21 +462,13 @@ class SdkProfileQueries internal constructor(
             for (chunk in userIds.chunked(GET_LIST_CHUNK_SIZE)) {
                 // Bounded PER CHUNK, not per batch, so a healthy multi-chunk
                 // list is never truncated by the budget.
-                val query: suspend () -> String? = {
+                val payload = boundedSdkPlatformQuery("profiles.getList[${chunk.size}]") {
                     source.searchProfiles(
                         whereJson = SdkProfileMapping.whereOwnerIdIn(chunk),
                         orderByJson = SdkProfileMapping.ORDER_BY_OWNER_ID,
                         limit = chunk.size
                     )
-                }
-                // [bounded] false: the caller bounds its own wait and tracks the native call's
-                // whole lifetime (the Send to username screen's single-flight search).
-                val payload = if (bounded) {
-                    boundedSdkPlatformQuery("profiles.getList[${chunk.size}]", block = query)
-                        ?: return null // timed out → dashj fallback for the whole batch
-                } else {
-                    Optional.ofNullable(query())
-                }
+                } ?: return null // timed out → dashj fallback for the whole batch
                 val json = payload.orElse(null) ?: continue // no payload = no documents for this chunk
                 val mapped = SdkProfileMapping.profileDocumentsFromJson(json, contract)
                 if (mapped == null) {

@@ -21,11 +21,11 @@ import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.sdk.ResolvedUsername
+import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.util.viewModels.MainCoroutineRule
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -73,9 +73,9 @@ class SendToUsernameViewModelTest {
                 ResolvedUsername("carol2", "car0l2", "carol-id")
             )
         )
-        val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
+        val vm = SendToUsernameViewModel(repository)
 
-        vm.onQueryChanged("b")
+        vm.onQueryChanged("bob")
         advanceUntilIdle()
 
         val state = vm.uiState.value
@@ -90,7 +90,7 @@ class SendToUsernameViewModelTest {
     @Test
     fun withoutAnIdentity_onlyOtherUsernamesShow() = runTest(mainRule.testDispatcher) {
         given(own = null, found = listOf(ResolvedUsername("carol", "car0l", "carol-id")))
-        val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
+        val vm = SendToUsernameViewModel(repository)
 
         vm.onQueryChanged("car")
         advanceUntilIdle()
@@ -103,7 +103,7 @@ class SendToUsernameViewModelTest {
     fun aFailedSearch_isAnError_notAnEmptyResult_andRetrySearchesAgain() = runTest(mainRule.testDispatcher) {
         given()
         coEvery { repository.searchUsernames("car") } throws IllegalStateException("username search timed out")
-        val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
+        val vm = SendToUsernameViewModel(repository)
 
         vm.onQueryChanged("car")
         advanceUntilIdle()
@@ -119,7 +119,7 @@ class SendToUsernameViewModelTest {
     @Test
     fun anEmptyQuery_listsTheContacts_andSearchesNoNetwork() = runTest(mainRule.testDispatcher) {
         given(contacts = listOf(contact("bob-id", "bob")))
-        val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
+        val vm = SendToUsernameViewModel(repository)
 
         advanceUntilIdle()
 
@@ -131,7 +131,7 @@ class SendToUsernameViewModelTest {
     @Test
     fun typingQuickly_searchesOnlyTheLastQuery() = runTest(mainRule.testDispatcher) {
         given()
-        val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
+        val vm = SendToUsernameViewModel(repository)
 
         vm.onQueryChanged("c")
         vm.onQueryChanged("ca")
@@ -146,7 +146,7 @@ class SendToUsernameViewModelTest {
     fun anUnreadableIdentityRecord_isAnError_neverASearchAsAWalletWithoutOne() = runTest(mainRule.testDispatcher) {
         given()
         coEvery { repository.ownIdentityId() } throws java.io.IOException("identity record unreadable")
-        val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
+        val vm = SendToUsernameViewModel(repository)
 
         vm.onQueryChanged("car")
         advanceUntilIdle()
@@ -157,30 +157,63 @@ class SendToUsernameViewModelTest {
     }
 
     @Test
-    fun quickQueriesWhileANativeSearchIsBlocked_runOnlyTheFirstAndTheLatest_andShowOnlyTheLatest() =
-        runTest(mainRule.testDispatcher) {
-            given()
-            val nativeCall = CompletableDeferred<Unit>()
-            val searched = mutableListOf<String>()
-            coEvery { repository.searchUsernames(any()) } coAnswers {
-                val query = firstArg<String>()
-                searched += query
-                if (query == "a") nativeCall.await() // the first native call is blocked
-                listOf(ResolvedUsername(query, query, "$query-id"))
-            }
-            val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
+    fun underThreeCharacters_onlyContactsShow_withNoNetworkSearchAndNoError() = runTest(mainRule.testDispatcher) {
+        given(contacts = listOf(contact("bob-id", "bob")))
+        val vm = SendToUsernameViewModel(repository)
 
-            listOf("a", "ab", "abc").forEach { query ->
-                vm.onQueryChanged(query)
-                advanceTimeBy(SendToUsernameViewModel.DEBOUNCE_MS + 1)
-                runCurrent()
-            }
-            assertEquals("one native call while the first is blocked", listOf("a"), searched)
+        vm.onQueryChanged("bo")
+        advanceUntilIdle()
 
-            nativeCall.complete(Unit)
-            advanceUntilIdle()
+        assertEquals(listOf("bob-id"), vm.uiState.value.contacts.map { it.userId })
+        assertEquals(NetworkResults.Idle, vm.uiState.value.network)
+        coVerify(exactly = 0) { repository.searchUsernames(any()) }
+    }
 
-            assertEquals("the first and the latest only", listOf("a", "abc"), searched)
-            assertEquals(listOf("abc-id"), (vm.uiState.value.network as NetworkResults.Loaded).rows.map { it.userId })
-        }
+    @Test
+    fun theNetworkIsSearched500msAfterTheLastKeystroke_onlyForTheLastQuery() = runTest(mainRule.testDispatcher) {
+        given()
+        val vm = SendToUsernameViewModel(repository)
+
+        vm.onQueryChanged("car")
+        advanceTimeBy(SendToUsernameViewModel.DEBOUNCE_MS - 100)
+        runCurrent()
+        vm.onQueryChanged("carl")
+        advanceTimeBy(SendToUsernameViewModel.DEBOUNCE_MS - 1)
+        runCurrent()
+        coVerify(exactly = 0) { repository.searchUsernames(any()) }
+
+        advanceTimeBy(2)
+        runCurrent()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { repository.searchUsernames(any()) }
+        coVerify { repository.searchUsernames("carl") }
+    }
+
+    @Test
+    fun anUnreadableEnrichment_stillShowsTheNamesFound_nameOnly() = runTest(mainRule.testDispatcher) {
+        given(found = listOf(ResolvedUsername("carol", "car0l", "carol-id")))
+        coEvery { repository.profiles(any()) } returns emptyMap() // the repository's fallback on a failed read
+        val vm = SendToUsernameViewModel(repository)
+
+        vm.onQueryChanged("car")
+        advanceUntilIdle()
+
+        val row = (vm.uiState.value.network as NetworkResults.Loaded).rows.single()
+        assertEquals("carol", row.username)
+        assertEquals("", row.displayName)
+    }
+
+    @Test
+    fun theRepository_turnsAFailedOrTimedOutEnrichment_intoNoProfiles_neverAnError() = runTest(mainRule.testDispatcher) {
+        val profiles = mockk<SdkProfileQueries>()
+        val repository = SendToUsernameRepository(mockk(), mockk(), mockk(), profiles)
+
+        coEvery { profiles.getProfileDocumentsOrNull(any()) } throws IllegalStateException("down")
+        assertEquals(emptyMap<String, DashPayProfile>(), repository.profiles(listOf(carolId)))
+
+        coEvery { profiles.getProfileDocumentsOrNull(any()) } returns null // timed out, or unreadable
+        assertEquals(emptyMap<String, DashPayProfile>(), repository.profiles(listOf(carolId)))
+    }
+
+    private val carolId = org.dashj.platform.dpp.identifier.Identifier.from(ByteArray(32) { 3 }).toString()
 }

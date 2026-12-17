@@ -21,6 +21,7 @@ import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import de.schildbach.wallet.Constants
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.data.UsernameSortOrderBy
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
@@ -29,13 +30,8 @@ import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.ResolvedUsername
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
-import de.schildbach.wallet.service.platform.sdk.SDK_PLATFORM_QUERY_TIMEOUT_MS
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.async
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -110,23 +106,19 @@ class SendToUsernameRepository @Inject constructor(
         return resource.data.orEmpty()
     }
 
-    /**
-     * Usernames starting with [query] on Platform ([SdkUsernameQueries.searchUsernames]); throws
-     * on failure. Unbounded: it returns when the native call does, so the caller can bound its
-     * wait and still know when the call is over ([SendToUsernameViewModel]'s single flight).
-     */
+    /** Usernames starting with [query] on Platform ([SdkUsernameQueries.searchUsernames]); throws on failure. */
     suspend fun searchUsernames(query: String): List<ResolvedUsername> =
-        withContext(Dispatchers.IO) { sdkUsernameQueries.searchUsernames(query, NETWORK_LIMIT, bounded = false) }
+        withContext(Dispatchers.IO) { sdkUsernameQueries.searchUsernames(query, NETWORK_LIMIT) }
 
     /**
      * The profiles of [identityIds], for the rows' display names and avatars; empty when they
-     * cannot be read (the rows then show the username only). Unbounded, as [searchUsernames].
+     * cannot be read or time out (the rows then show the username only, never an error).
      */
     suspend fun profiles(identityIds: List<String>): Map<String, DashPayProfile> {
         if (identityIds.isEmpty()) return emptyMap()
         return try {
             val documents = withContext(Dispatchers.IO) {
-                sdkProfileQueries.getProfileDocumentsOrNull(identityIds.map { Identifier.from(it) }, bounded = false)
+                sdkProfileQueries.getProfileDocumentsOrNull(identityIds.map { Identifier.from(it) })
             } ?: return emptyMap()
             documents.associate { it.ownerId.toString() to DashPayProfile.fromDocument(it, "") }
         } catch (e: CancellationException) {
@@ -170,21 +162,18 @@ internal fun networkRows(
  * error with a retry, never an empty result.
  */
 @HiltViewModel
-class SendToUsernameViewModel internal constructor(
-    private val repository: SendToUsernameRepository,
-    private val attemptDispatcher: CoroutineDispatcher
+class SendToUsernameViewModel @Inject constructor(
+    private val repository: SendToUsernameRepository
 ) : ViewModel() {
 
-    @Inject
-    constructor(repository: SendToUsernameRepository) : this(repository, Dispatchers.IO)
-
     companion object {
+        /** As the username search ([de.schildbach.wallet.ui.SearchUserFragment]): 500 ms after the last keystroke. */
         @VisibleForTesting
-        internal const val DEBOUNCE_MS = 300L
+        internal const val DEBOUNCE_MS = 500L
 
-        /** How long one search waits for Platform, as any other bounded SDK Platform read. */
+        /** As the username search: Platform is searched from this many characters on. */
         @VisibleForTesting
-        internal const val SEARCH_WAIT_MS = SDK_PLATFORM_QUERY_TIMEOUT_MS
+        internal val MIN_NETWORK_QUERY_LENGTH: Int get() = Constants.USERNAME_MIN_LENGTH
 
         private val log = LoggerFactory.getLogger(SendToUsernameViewModel::class.java)
     }
@@ -194,17 +183,6 @@ class SendToUsernameViewModel internal constructor(
 
     private val queries = MutableStateFlow("")
     private val retries = MutableStateFlow(0)
-
-    /**
-     * The one network search running now (the username search and its profile enrichment), for
-     * the native calls' whole lifetime. A new query never starts another while it runs: it waits
-     * for it to end, then runs. The attempt is not a child of the waiting query, so a query
-     * replaced by a newer one (mapLatest) stops waiting without ending the call, and its result
-     * is dropped. Read and written on the main thread only.
-     */
-    private var networkAttempt: Deferred<NetworkFound>? = null
-
-    private class NetworkFound(val names: List<ResolvedUsername>, val profiles: Map<String, DashPayProfile>)
 
     init {
         @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
@@ -223,25 +201,30 @@ class SendToUsernameViewModel internal constructor(
         if (_uiState.value.network == NetworkResults.Error) retries.value++
     }
 
+    /**
+     * The rules of the username search ([de.schildbach.wallet.ui.SearchUserFragment]): local
+     * contact matches at once; Platform only from [MIN_NETWORK_QUERY_LENGTH] characters, 500 ms
+     * after the last keystroke, a newer query cancelling the older (mapLatest). Shorter queries
+     * show the contacts only, with no search and no error.
+     */
     private suspend fun search(query: String) {
         val text = query.trim()
-        if (text.isNotEmpty()) {
-            _uiState.update { it.copy(network = NetworkResults.Loading) }
-            delay(DEBOUNCE_MS) // cancelled by the next key press (mapLatest)
-        }
+        val searchesNetwork = text.length >= MIN_NETWORK_QUERY_LENGTH
         try {
             val ownId = repository.ownIdentityId()
             val contacts = repository.contacts(text)
                 .filter { it.dashPayProfile.userId != ownId }
                 .map(::UsernameRow)
-            _uiState.update { it.copy(contacts = contacts) }
-            if (text.isEmpty()) {
-                _uiState.update { it.copy(network = NetworkResults.Idle) }
-                return
+            _uiState.update {
+                it.copy(contacts = contacts, network = if (searchesNetwork) NetworkResults.Loading else NetworkResults.Idle)
             }
+            if (!searchesNetwork) return
+            delay(DEBOUNCE_MS) // cancelled by the next keystroke (mapLatest)
+            val found = repository.searchUsernames(text)
             val contactIds = contacts.map { it.userId }.toSet()
-            val found = searchNetwork(text, ownId, contactIds)
-            val rows = networkRows(found.names, ownId, contactIds, found.profiles)
+            val candidates = found.map { it.identityId }.filter { it != ownId && it !in contactIds }.distinct()
+            // Display names are optional: an unreadable enrichment leaves name-only rows.
+            val rows = networkRows(found, ownId, contactIds, repository.profiles(candidates))
             _uiState.update { it.copy(network = NetworkResults.Loaded(rows)) }
         } catch (e: CancellationException) {
             throw e
@@ -249,25 +232,5 @@ class SendToUsernameViewModel internal constructor(
             log.warn("send to username: search failed: {}", e.javaClass.simpleName)
             _uiState.update { it.copy(network = NetworkResults.Error) }
         }
-    }
-
-    /**
-     * Single flight: waits (bounded) for a running attempt to end, then starts this query's own
-     * and waits (bounded) for it. Throws when a wait reaches [SEARCH_WAIT_MS]; the attempt keeps
-     * running and the next query waits for it.
-     */
-    private suspend fun searchNetwork(text: String, ownId: String?, contactIds: Set<String>): NetworkFound {
-        networkAttempt?.let { running ->
-            withTimeoutOrNull(SEARCH_WAIT_MS) { running.join() }
-                ?: throw IllegalStateException("an earlier username search is still running")
-        }
-        val attempt = viewModelScope.async(attemptDispatcher) {
-            val names = repository.searchUsernames(text)
-            val candidates = names.map { it.identityId }.filter { it != ownId && it !in contactIds }.distinct()
-            NetworkFound(names, repository.profiles(candidates))
-        }
-        networkAttempt = attempt
-        return withTimeoutOrNull(SEARCH_WAIT_MS) { attempt.await() }
-            ?: throw IllegalStateException("username search timed out")
     }
 }
