@@ -495,8 +495,8 @@ class SdkProfileQueries internal constructor(
 
     /**
      * The profile of any identity [userId] as Platform has it now, read through the SDK alone
-     * (no dashj fallback, no flag), for the contact pay choice (MO-1244): its display name,
-     * avatar and published shielded address. Null only when Platform has no profile; throws on
+     * (no dashj fallback, no flag), for the contact pay choice (MO-1244): whether it publishes
+     * a shielded address. Null only when Platform has no profile; throws on
      * every failure (SDK down, timeout, malformed payload), so a failed read is never "no
      * profile" or "no shielded address".
      */
