@@ -24,6 +24,7 @@ import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.database.dao.TopUpsDao
+import de.schildbach.wallet.database.entity.TopUp
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.platform.sdk.AssetLockKind
 import de.schildbach.wallet.service.platform.sdk.AssetLockKindResolver
@@ -330,6 +331,63 @@ class TransactionResultViewModelSourceTest {
         row.value = displayRow(statusText = "Sent")
 
         runBlocking { withTimeout(5_000) { vm.sdkTxSheet.first { it?.topUpCredited == true } } }
+    }
+
+    @Test
+    fun `an SDK top-up's marker row reads as credited, a legacy row as its own state`() {
+        coEvery { assetLockKindResolver.kindFor(txId.toString()) } returns AssetLockKind.TOPUP
+        coEvery { sdkTopUpRecoveryService.isTopUpPending(txId.toString()) } returns false
+        val vm = newViewModel(cutOver = true)
+
+        // The marker an SDK top-up records once credited, stamped from this version on
+        every { topUpsDao.observe(txId) } returns flowOf(TopUp(txId, "identity", creditedAt = 1L))
+        assertEquals(true, runBlocking { vm.topUpCredited(txId) })
+
+        // ...and unstamped by 12.0.2 to 12.1.1: the SDK holds its lock, so the SDK decides
+        every { topUpsDao.observe(txId) } returns flowOf(TopUp(txId, "identity"))
+        coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } returns 3
+        assertEquals(true, runBlocking { vm.topUpCredited(txId) })
+
+        // A legacy top-up still waiting for its credit: no SDK lock, its row decides
+        coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } returns null
+        assertEquals(false, runBlocking { vm.topUpCredited(txId) })
+
+        // An unreadable SDK store leaves the row's own state
+        coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } throws IllegalStateException("not up")
+        assertEquals(false, runBlocking { vm.topUpCredited(txId) })
+    }
+
+    @Test
+    fun `a legacy top-up credited while its sheet is open shows as credited`() {
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail().copy(assetLockKind = AssetLockKind.TOPUP)
+        val topUpRow = MutableStateFlow<TopUp?>(TopUp(txId, "identity"))
+        every { topUpsDao.observe(txId) } returns topUpRow
+        coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } returns null
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, awaitSdkRow = true)
+        runBlocking { withTimeout(5_000) { vm.sdkTxSheet.first { it?.topUpCredited == false } } }
+
+        topUpRow.value = TopUp(txId, "identity", creditedAt = 1L) // TopUpRepository stamps it
+
+        runBlocking { withTimeout(5_000) { vm.sdkTxSheet.first { it?.topUpCredited == true } } }
+    }
+
+    @Test
+    fun `after the cutover a sweep is shown from dashj while the SDK store cannot be read`() {
+        // A paper-wallet sweep is signed into dashj: there is no SDK copy to wait for.
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns null
+        coEvery { sdkTxDetailProvider.presenceOf(txId.toTxId()) } returns SdkTxPresence.UNAVAILABLE
+        val tx = mockk<Transaction>(relaxed = true)
+        every { tx.txId } returns txId
+        val wallet = mockk<Wallet>()
+        every { wallet.getTransaction(txId) } returns tx
+        every { walletData.wallet } returns wallet
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, dashjAuthored = true)
+
+        assertEquals(tx, vm.transaction.awaitValue())
     }
 
     @Test

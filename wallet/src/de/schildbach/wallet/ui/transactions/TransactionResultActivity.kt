@@ -210,8 +210,9 @@ class TransactionResultActivity : LockScreenActivity() {
         }
 
         // A send's result: after the cutover the SDK made it, so the sheet waits for the SDK row.
-        // A sweep is dashj's, and is shown from dashj when the SDK does not hold it.
-        viewModel.init(txId, awaitSdkRow = !intent.getBooleanExtra(EXTRA_SWEEP, false))
+        // A sweep is dashj's, and is shown from dashj when the SDK does not hold it or cannot be read.
+        val sweep = intent.getBooleanExtra(EXTRA_SWEEP, false)
+        viewModel.init(txId, awaitSdkRow = !sweep, dashjAuthored = sweep)
         // Whichever source serves the sheet, and before it has: closing never waits for it.
         binding.transactionCloseBtn.setOnClickListener { onTransactionDetailsDismiss() }
         contentBinding.reportIssueCard.setOnClickListener { showReportIssue() }
@@ -255,13 +256,11 @@ class TransactionResultActivity : LockScreenActivity() {
             }
         }
 
-        viewModel.topUpStatus(txId).observe(this) { topUp ->
+        viewModel.topUpStatus(txId).observe(this) { _ ->
             lifecycleScope.launch {
-                // Legacy top-ups have a `topups` row; SDK top-ups don't —
-                // their credited state comes from the SDK's recovery queue
-                // (lock still queued = pending, gone = credited).
-                viewModel.topUpComplete = topUp?.used() == true ||
-                    (topUp == null && viewModel.sdkTopUpCredited(txId) == true)
+                // A legacy top-up's `topups` row, or the SDK's recovery queue for an SDK top-up
+                // (lock still queued = pending, gone = credited): see topUpCredited.
+                viewModel.topUpComplete = viewModel.topUpCredited(txId) == true
                 // The SDK sheet's Platform-credits row, now or when the sheet is bound: a legacy
                 // top-up's own row decides it, as on the dashj path.
                 transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, viewModel.topUpComplete)

@@ -370,9 +370,10 @@ class TransactionResultViewModel @Inject constructor(
      * place). With [awaitSdkRow] (the result screen of a send the SDK just made) nothing else is
      * read: the sheet fills in when the SDK row lands. Without it (the history sheet) a
      * transaction the SDK store does not hold, but the dashj wallet does, is shown from dashj,
-     * as before the cutover.
+     * as before the cutover. A [dashjAuthored] transaction (a paper-wallet sweep, signed into
+     * dashj) is also shown from dashj while the SDK store cannot be read.
      */
-    fun init(txId: Sha256Hash?, awaitSdkRow: Boolean = false) {
+    fun init(txId: Sha256Hash?, awaitSdkRow: Boolean = false, dashjAuthored: Boolean = false) {
         if (txId == null || _txId.value != null) return
         _txId.value = txId
         removalTxId = txId
@@ -388,7 +389,7 @@ class TransactionResultViewModel @Inject constructor(
                 loadPreCutover(txId)
                 return@launch
             }
-            if (!awaitSdkRow && withContext(Dispatchers.IO) { resolveFromDashj(txId) }) {
+            if (!awaitSdkRow && withContext(Dispatchers.IO) { resolveFromDashj(txId, dashjAuthored) }) {
                 return@launch
             }
             followSdkDetail(txId)
@@ -400,10 +401,11 @@ class TransactionResultViewModel @Inject constructor(
      * it (published here), dashj only when the store answers that it does not hold the
      * transaction and dashj does. A store that cannot be read is asked again, with backoff,
      * until it answers: neither its silence nor a failed read may select the frozen dashj copy,
-     * and a dashj-only transaction must not stay blank once the store recovers. True when the
-     * dashj transaction is shown.
+     * and a dashj-only transaction must not stay blank once the store recovers. A
+     * [dashjAuthored] transaction is dashj's own, with no SDK copy to wait for: an unreadable
+     * store shows it from dashj. True when the dashj transaction is shown.
      */
-    private suspend fun resolveFromDashj(txId: Sha256Hash): Boolean {
+    private suspend fun resolveFromDashj(txId: Sha256Hash, dashjAuthored: Boolean): Boolean {
         var poll = SOURCE_FIRST_RETRY
         while (true) {
             val detail = loadSdkDetailOrNull(txId)
@@ -420,6 +422,12 @@ class TransactionResultViewModel @Inject constructor(
                 // Only its stub so far: the transaction itself is the SDK's to deliver.
                 SdkTxPresence.HELD -> return false
                 SdkTxPresence.UNAVAILABLE -> {
+                    if (dashjAuthored) {
+                        walletData.wallet?.getTransaction(txId)?.let {
+                            showDashjTransaction(it)
+                            return true
+                        }
+                    }
                     delay(poll)
                     poll = minOf(poll * 2, SOURCE_MAX_RETRY)
                 }
@@ -486,8 +494,13 @@ class TransactionResultViewModel @Inject constructor(
         }
         viewModelScope.launch(Dispatchers.IO) {
             // A top-up's credits land after its lock: re-read on every refresh, not only when the
-            // detail changes (the detail carries no credited state).
-            merge(_sdkTxDetail.filterNotNull().take(1).map { }, refreshes).collect {
+            // detail changes (the detail carries no credited state), and when its `topups` row is
+            // stamped (a legacy top-up credited while the sheet is open).
+            merge(
+                _sdkTxDetail.filterNotNull().take(1).map { },
+                refreshes,
+                topUpsDao.observe(txId).drop(1).map { }
+            ).collect {
                 if (_sdkTxDetail.value?.assetLockKind == AssetLockKind.TOPUP) {
                     _sdkTopUpCredited.value = topUpCredited(txId)
                 }
@@ -656,13 +669,25 @@ class TransactionResultViewModel @Inject constructor(
     fun topUpStatus(txId: Sha256Hash): Flow<TopUp?> = topUpsDao.observe(txId)
 
     /**
-     * Credited state of a top-up for the SDK sheet: a legacy top-up's own `topups` row decides
-     * it, as on the dashj path; one without a row is an SDK top-up ([sdkTopUpCredited]). Null
-     * when it is not a top-up or the state cannot be told.
+     * Credited state of a top-up: a `topups` row stamped as credited says so. A row with no
+     * stamp is either a legacy top-up still waiting for its credit, which the row decides as
+     * on the dashj path, or the marker an SDK top-up recorded once credited (unstamped before
+     * this version), which the SDK decides ([sdkTopUpCredited]); only the SDK's own top-ups
+     * have an SDK asset-lock row. A top-up with no row is the SDK's too. Null when it is not a
+     * top-up or the state cannot be told.
      */
     suspend fun topUpCredited(txId: Sha256Hash): Boolean? {
-        val legacy = topUpsDao.observe(txId).first()
-        return if (legacy != null) legacy.used() else sdkTopUpCredited(txId)
+        val row = topUpsDao.observe(txId).first() ?: return sdkTopUpCredited(txId)
+        if (row.used()) return true
+        val sdkLockStatus = try {
+            assetLockKindResolver.lockStatusFor(txId.toString())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("could not read the SDK asset lock of top-up {}", txId, e)
+            return false
+        }
+        return if (sdkLockStatus == null) false else sdkTopUpCredited(txId) ?: false
     }
 
     /**

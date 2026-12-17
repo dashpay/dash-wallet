@@ -251,17 +251,24 @@ class TransactionResultViewBinder(
      * A payment request's payee and who verified it, shown in place of the addresses (tapping
      * it shows them). Nothing changes when [payeeName] is null.
      */
+    /**
+     * Whether the user has revealed a payment request's addresses ([setPaymentMemo]): an SDK
+     * sheet rebinds on every live update, and the reveal survives it.
+     */
+    private var paymentAddressesShown = false
+
     fun setPaymentMemo(payeeName: String?, payeeSecuredBy: String?) {
         if (payeeName == null) return
         binding.paymentMemo.text = payeeName
         binding.paymentMemoContainer.visibility = View.VISIBLE
         binding.payeeSecuredBy.text = payeeSecuredBy
         binding.payeeVerifiedByContainer.visibility = View.VISIBLE
-        binding.outputsContainer.visibility = View.GONE
-        binding.inputsContainer.visibility = View.GONE
+        binding.outputsContainer.isVisible = paymentAddressesShown
+        binding.inputsContainer.isVisible = paymentAddressesShown
         binding.paymentMemoContainer.setOnClickListener {
-            binding.outputsContainer.isVisible = !binding.outputsContainer.isVisible
-            binding.inputsContainer.isVisible = binding.outputsContainer.isVisible
+            paymentAddressesShown = !paymentAddressesShown
+            binding.outputsContainer.isVisible = paymentAddressesShown
+            binding.inputsContainer.isVisible = paymentAddressesShown
         }
     }
 

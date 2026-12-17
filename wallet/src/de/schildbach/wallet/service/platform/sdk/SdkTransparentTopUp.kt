@@ -368,7 +368,8 @@ class SdkTransparentTopUp internal constructor(
         source = DashSdkTransparentTopUpSource(sdkService),
         cutoverCommitted = { sdkL1SendService.cutoverCommitted() },
         recordTopUp = { txDisplayHex, toUserId ->
-            topUpsDao.insert(TopUp(Sha256Hash.wrap(txDisplayHex), toUserId))
+            // Recorded once the credit has landed, so stamped as credited.
+            topUpsDao.insert(TopUp(Sha256Hash.wrap(txDisplayHex), toUserId, creditedAt = System.currentTimeMillis()))
         },
         seedAssetLockKind = { displayHex, kind ->
             assetLockKindResolver.seed(displayHex, kind)
