@@ -19,10 +19,13 @@ package org.dash.wallet.integrations.uphold.api
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.dash.wallet.integrations.uphold.data.UpholdConstants
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -32,6 +35,7 @@ import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyNoInteractions
 import org.mockito.kotlin.whenever
+import java.net.HttpURLConnection
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -143,30 +147,56 @@ class UpholdClientPrefsTest {
     }
 
     @Test
-    fun `a stored token that cannot be decrypted is removed when the prefs load`() {
-        val editor = mock<SharedPreferences.Editor>()
-        whenever(editor.remove(UpholdClient.UPHOLD_ACCESS_TOKEN)).thenReturn(editor)
+    fun `once the prefs are built a token that cannot be decrypted does not count`() {
         val undecryptable = mock<SharedPreferences> {
             on { getString(UpholdClient.UPHOLD_ACCESS_TOKEN, null) } doReturn null
-            on { contains(UpholdClient.UPHOLD_ACCESS_TOKEN) } doReturn true
-            on { edit() } doReturn editor
         }
         val client = client { undecryptable }
+        assertTrue(client.isAuthenticated)
 
         client.warmUpPrefs()
 
-        assertNull(client.accessToken)
-        verify(editor).remove(UpholdClient.UPHOLD_ACCESS_TOKEN)
-        verify(editor).apply()
+        assertFalse(client.isAuthenticated)
+        // Nothing is deleted: the file is shared with any later client (a
+        // replacement wallet's) that may have stored a token of its own.
+        verify(undecryptable, never()).edit()
     }
 
     @Test
-    fun `a decryptable stored token is kept when the prefs load`() {
+    fun `once the prefs are built a decryptable token counts`() {
+        whenever(rawPrefs.contains(HASHED_TOKEN_KEY)).thenReturn(false)
         val client = client { storedPrefs }
 
         client.warmUpPrefs()
 
-        verify(storedPrefs, never()).edit()
+        assertTrue(client.isAuthenticated)
+    }
+
+    @Test
+    fun `revoking loads the prefs off the caller's thread`() {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(HttpURLConnection.HTTP_INTERNAL_ERROR))
+        server.start()
+        try {
+            UpholdConstants.CLIENT_BASE_URL = server.url("/").toString()
+            val buildThread = AtomicReference<Thread>()
+            val client = client {
+                buildThread.set(Thread.currentThread())
+                storedPrefs
+            }
+
+            runBlocking {
+                try {
+                    client.revokeAccessToken()
+                } catch (expected: Exception) {
+                    // The server refuses; only where the prefs were built matters.
+                }
+            }
+
+            assertNotEquals(Thread.currentThread(), buildThread.get())
+        } finally {
+            server.shutdown()
+        }
     }
 
     private companion object {

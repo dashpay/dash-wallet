@@ -56,8 +56,9 @@ public class UpholdClient {
     private final Supplier<SharedPreferences> rawPrefsFactory;
     private final Supplier<String> accessTokenPrefKey;
     private final Object prefsLock = new Object();
-    // Guarded by prefsLock; built on first use by getPrefs().
-    private SharedPreferences prefs;
+    // Written under prefsLock, once, by getPrefs(); volatile so that
+    // hasStoredAccessToken() can see it without waiting for the lock.
+    private volatile SharedPreferences prefs;
     private final String encryptionKey;
     // Loaded from prefs together with them; read through getAccessToken().
     private volatile String accessToken;
@@ -149,12 +150,6 @@ public class UpholdClient {
             if (prefs == null) {
                 SharedPreferences built = prefsFactory.get();
                 accessToken = built.getString(UPHOLD_ACCESS_TOKEN, null);
-                if (accessToken == null && built.contains(UPHOLD_ACCESS_TOKEN)) {
-                    // Stored but not decryptable: the key it was encrypted
-                    // with is gone, so it can never be used. Remove it, so
-                    // that hasStoredAccessToken() agrees with the token.
-                    built.edit().remove(UPHOLD_ACCESS_TOKEN).apply();
-                }
                 prefs = built;
             }
             return prefs;
@@ -162,12 +157,16 @@ public class UpholdClient {
     }
 
     /**
-     * Whether an access token is stored, read without building the encrypted
-     * prefs, so no key derivation: safe on the main thread. A token that
-     * cannot be decrypted counts until the encrypted prefs are first built,
-     * which removes it.
+     * Whether an access token is stored. Never derives the key, so it is safe
+     * on the main thread. Before the encrypted prefs are built it can only
+     * see that a token is present; once they are built it decrypts it, so a
+     * token that cannot be decrypted (its key is gone) does not count.
      */
     public boolean hasStoredAccessToken() {
+        SharedPreferences loaded = prefs;
+        if (loaded != null) {
+            return loaded.getString(UPHOLD_ACCESS_TOKEN, null) != null;
+        }
         return rawPrefsFactory.get().contains(accessTokenPrefKey.get());
     }
 
