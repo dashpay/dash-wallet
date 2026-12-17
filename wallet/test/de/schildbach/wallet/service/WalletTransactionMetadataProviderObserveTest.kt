@@ -130,7 +130,8 @@ class WalletTransactionMetadataProviderObserveTest {
                 ): Map<org.dash.wallet.common.data.TxId, TransactionMetadata> = emptyMap()
                 override suspend fun presenceOf(txId: org.dash.wallet.common.data.TxId): SdkTxPresence =
                     SdkTxPresence.ABSENT
-            }
+            },
+            walletDataProvider = dagger.Lazy { mockk(relaxed = true) }
         )
     }
 

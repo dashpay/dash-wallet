@@ -141,7 +141,8 @@ class WalletTransactionMetadataProviderSdkStoreTest {
             transactionMetadataChangeCacheDao = changeCacheDao,
             transactionMetadataDocumentDao = documentDao,
             dashPayConfig = mockk(relaxed = true),
-            sdkTxMetadataSource = sdkStore
+            sdkTxMetadataSource = sdkStore,
+            walletDataProvider = dagger.Lazy { mockk(relaxed = true) }
         )
     }
 

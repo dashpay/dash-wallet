@@ -269,7 +269,8 @@ class TransactionResultViewBinder(
         binding.paymentMemo.text = payeeName
         binding.paymentMemoContainer.visibility = View.VISIBLE
         binding.payeeSecuredBy.text = payeeSecuredBy
-        binding.payeeVerifiedByContainer.visibility = View.VISIBLE
+        // No issuer: an unsecured request, so no padlock and no dangling "Secured by".
+        binding.payeeVerifiedByContainer.isVisible = !payeeSecuredBy.isNullOrBlank()
         applyPaymentAddressVisibility()
         binding.paymentMemoContainer.setOnClickListener {
             paymentAddressesShown = !paymentAddressesShown

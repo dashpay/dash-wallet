@@ -28,6 +28,7 @@ import de.schildbach.wallet.database.dao.TransactionRecordsDao
 import de.schildbach.wallet.database.entity.TransactionMetadataCacheItem
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataSource
 import de.schildbach.wallet.service.platform.sdk.SdkTxPresence
+import de.schildbach.wallet.service.platform.sdk.cutoverCommittedOrThrow
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.*
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -36,8 +37,6 @@ import kotlinx.coroutines.flow.*
 import okhttp3.*
 import org.bitcoinj.coinjoin.utils.CoinJoinTransactionType
 import org.bitcoinj.core.*
-import org.bitcoinj.core.Address
-import org.bitcoinj.script.ScriptPattern
 import org.bitcoinj.utils.Fiat
 import org.dash.wallet.common.money.MonetaryFormat
 import de.schildbach.wallet.util.toSha256Hash
@@ -48,7 +47,9 @@ import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.IconBitmap
 import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.services.TransactionMetadataProvider
+import org.dash.wallet.common.transactions.TxInfo
 import org.dash.wallet.common.transactions.TransactionCategory
 import de.schildbach.wallet.transactions.TransactionUtils.isEntirelySelf
 import org.dash.wallet.common.util.Constants
@@ -76,7 +77,9 @@ class WalletTransactionMetadataProvider @Inject constructor(
     private val transactionMetadataChangeCacheDao: TransactionMetadataChangeCacheDao,
     private val transactionMetadataDocumentDao: TransactionMetadataDocumentDao,
     private val dashPayConfig: DashPayConfig,
-    private val sdkTxMetadataSource: SdkTxMetadataSource
+    private val sdkTxMetadataSource: SdkTxMetadataSource,
+    // Lazy: the wallet's transaction view is reached only to read address marks.
+    private val walletDataProvider: dagger.Lazy<WalletDataProvider>
 ) : TransactionMetadataProvider {
     companion object {
         private val log = LoggerFactory.getLogger(WalletTransactionMetadataProvider::class.java)
@@ -106,9 +109,18 @@ class WalletTransactionMetadataProvider @Inject constructor(
      * documents fill memo, rate, service, tax category and sent time. Null when
      * neither holds the tx. [isSyncingPlatform] keeps a platform sync from
      * queueing values for upload back to platform.
+     *
+     * After the cutover a row for a tx dashj holds takes its value and direction
+     * from the SDK store ([sdkDirectionOf]); null while the store holds the tx but
+     * cannot serve its row.
      */
     private suspend fun insertTransactionMetadata(txId: TxId, isSyncingPlatform: Boolean): TransactionMetadata? {
         val walletTx = walletData.wallet!!.getTransaction(txId.toSha256Hash())
+        val sdkDirection = if (walletTx != null) sdkDirectionOf(txId) else SdkDirection.DashjStands
+        if (sdkDirection is SdkDirection.Unresolved) {
+            log.info("txmetadata for {} not inserted: the SDK store holds it but cannot serve its row yet", txId)
+            return null
+        }
         Context.propagate(walletData.wallet!!.context)
         walletTx?.run {
             val txValue = getValue(walletData.wallet!!) ?: Coin.ZERO
@@ -154,7 +166,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 else -> ""
             }
 
-            val metadata = TransactionMetadata(
+            val dashjMetadata = TransactionMetadata(
                 txId,
                 updateTime,
                 txValue.toNeutralCoin(),
@@ -165,6 +177,8 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 memo = myMemo,
                 service = platformService
             )
+            val metadata = (sdkDirection as? SdkDirection.Row)?.let { dashjMetadata.withSdkDirection(it.row) }
+                ?: dashjMetadata
             transactionMetadataDao.insert(metadata)
             // only add to the change cache if some metadata exists and this is not a CoinJoin tx
             val isCoinJoinTx = when (CoinJoinTransactionType.fromTx(this, walletData.wallet!!)) {
@@ -226,6 +240,86 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
         importPlatformIconAndGiftCard(txId)
         return metadata
+    }
+
+    /**
+     * What decides the value and direction of a metadata row for a tx the dashj wallet holds.
+     *
+     * After the cutover dashj misreads an SDK send. It does not know the inputs the
+     * SDK spent, so it values the send at the change it got back: a positive
+     * "Received" row, which the sheet then files as Income.
+     */
+    private sealed interface SdkDirection {
+        /** Before the cutover, or a tx the SDK store does not hold: dashj's view stands. */
+        object DashjStands : SdkDirection
+
+        /** The SDK store holds the tx but cannot serve its row yet (a stub, or a failed read). */
+        object Unresolved : SdkDirection
+
+        /** The SDK store's row for the tx. */
+        class Row(val row: TransactionMetadata) : SdkDirection
+    }
+
+    /** [SdkDirection] for [txId], a tx the dashj wallet holds. */
+    private suspend fun sdkDirectionOf(txId: TxId): SdkDirection {
+        if (!cutoverCommittedOrUnknown()) return SdkDirection.DashjStands
+        val prepared = currentCoroutineContext()[PreparedSdkRows]
+        val row = if (prepared != null && txId in prepared.requested) {
+            prepared.rows[txId]
+        } else {
+            sdkTxMetadataSource.defaultMetadataFor(txId)
+        }
+        if (row != null) return SdkDirection.Row(row)
+        // No row tells "not held" apart from a stub or a failed read only through presenceOf.
+        return when (sdkTxMetadataSource.presenceOf(txId)) {
+            SdkTxPresence.ABSENT -> SdkDirection.DashjStands
+            else -> SdkDirection.Unresolved
+        }
+    }
+
+    /**
+     * This dashj-built row with the SDK store's value and, for a plain send or receive,
+     * its direction. Other categories (a mining reward, a masternode transaction, an
+     * internal transfer) do not depend on which side counted the inputs.
+     */
+    private fun TransactionMetadata.withSdkDirection(sdkRow: TransactionMetadata): TransactionMetadata =
+        if (type == TransactionCategory.Sent || type == TransactionCategory.Received) {
+            copy(value = sdkRow.value, type = sdkRow.type)
+        } else {
+            copy(value = sdkRow.value)
+        }
+
+    /**
+     * Corrects a row stored with dashj's misreading of an SDK send (see [SdkDirection]):
+     * a 12.1 wallet wrote one for every SDK send whose dashj copy got a row first. Only
+     * the value and the send/receive direction change; a tax category the user chose stays.
+     * Before the cutover, or while the SDK store cannot serve the row, nothing changes.
+     */
+    private suspend fun correctDirectionFromSdk(existing: TransactionMetadata) {
+        if (existing.type != TransactionCategory.Sent && existing.type != TransactionCategory.Received) return
+        if (!cutoverCommittedOrUnknown()) return
+        val sdkRow = sdkTxMetadataSource.defaultMetadataFor(existing.txId) ?: return
+        if (sdkRow.type == existing.type && sdkRow.value.isPositive == existing.value.isPositive) return
+        transactionMetadataDao.updateValueAndType(existing.txId, sdkRow.value, sdkRow.type)
+        log.info(
+            "txmetadata for {} was stored as {}, corrected to the SDK store's {}",
+            existing.txId,
+            existing.type,
+            sdkRow.type
+        )
+    }
+
+    /**
+     * Whether the SDK owns L1. A state that cannot be read counts as committed: dashj's
+     * view of an SDK send is the one known to be wrong.
+     */
+    private suspend fun cutoverCommittedOrUnknown(): Boolean = try {
+        dashPayConfig.cutoverCommittedOrThrow()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("could not read the cutover state; treating it as committed", e)
+        true
     }
 
     /** The icon and gift card parts of the platform metadata documents for [txId]. */
@@ -322,12 +416,16 @@ class WalletTransactionMetadataProvider @Inject constructor(
      * Prefetches, in one SDK batch, the store rows for the txids in [txIds] that
      * have no metadata row and are not in the dashj wallet — the ones whose import
      * would otherwise each run the SDK lookup and its wallet-wide walker work.
+     * After the cutover that includes the ones dashj holds: their value and
+     * direction come from the SDK store too ([sdkDirectionOf]).
      * [block] then reads them from the coroutine context ([PreparedSdkRows]).
      */
     override suspend fun <T> withBatchedImport(txIds: Collection<TxId>, block: suspend () -> T): T {
         val wallet = walletData.wallet
+        val sdkOwnsL1 = cutoverCommittedOrUnknown()
         val needSdk = txIds.toSet().filter { txId ->
-            wallet?.getTransaction(txId.toSha256Hash()) == null && !transactionMetadataDao.exists(txId)
+            (sdkOwnsL1 || wallet?.getTransaction(txId.toSha256Hash()) == null) &&
+                !transactionMetadataDao.exists(txId)
         }
         if (needSdk.isEmpty()) return block()
         val rows = sdkTxMetadataSource.defaultMetadataFor(needSdk)
@@ -335,8 +433,18 @@ class WalletTransactionMetadataProvider @Inject constructor(
         return withContext(PreparedSdkRows(needSdk.toSet(), rows)) { block() }
     }
 
+    /**
+     * Creates the row for [txId] when there is none. A row there already is checked
+     * against the SDK store ([correctDirectionFromSdk]): the transaction sheet calls
+     * this on open, before it reads the row.
+     */
     override suspend fun importTransactionMetadata(txId: TxId) {
-        updateAndInsertIfNotExist(txId, false) { }
+        val existing = transactionMetadataDao.load(txId)
+        if (existing != null) {
+            correctDirectionFromSdk(existing)
+        } else {
+            updateAndInsertIfNotExist(txId, false) { }
+        }
     }
 
     override suspend fun setTransactionMetadata(transactionMetadata: TransactionMetadata) {
@@ -710,78 +818,79 @@ class WalletTransactionMetadataProvider @Inject constructor(
     }
 
     /**
-     * obtains the default tax category for transfers
+     * The tax category an address mark gives [txId] (a transfer to or from an exchange, a
+     * swap's receive address), or null. See [getAddressMetadata].
      */
-    private suspend fun getDefaultTaxCategory(txId: TxId): TaxCategory? {
-        val addressMetadata = getAddressMetadata(txId)
-        return addressMetadata?.taxCategory
+    private suspend fun getDefaultTaxCategory(txId: TxId): TaxCategory? = getAddressMetadata(txId)?.taxCategory
+
+    /**
+     * The address mark for [txId]: a spent input's address marked as a sender, else an
+     * output's address marked as a recipient. The transaction comes from [walletDataProvider]:
+     * the SDK store after the cutover, the dashj wallet before. Read from dashj alone, a
+     * transaction only the SDK holds lost its mark, so a deposit to an exchange read as an
+     * Expense and a withdrawal from one as Income instead of Transfer Out and Transfer In.
+     */
+    private suspend fun getAddressMetadata(txId: TxId): AddressMetadata? {
+        val tx = transactionOf(txId) ?: return null
+        return addressMetadataOf(
+            tx,
+            checkInputs = true,
+            sender = { addressMetadataDao.loadSender(it) },
+            recipient = { addressMetadataDao.loadRecipient(it) }
+        )
     }
 
-    private suspend fun getAddressMetadata(txId: TxId): AddressMetadata? {
-        val tx = walletData.wallet!!.getTransaction(txId.toSha256Hash())
-        tx?.run {
-            // outgoing transaction, check inputs
-            for (input in inputs) {
-                if (input.connectedOutput != null) {
-                    val output = input.connectedOutput!!
-                    val address = when {
-                        ScriptPattern.isP2PKH(output.scriptPubKey) ->
-                            Address.fromPubKeyHash(
-                                walletData.networkParameters,
-                                ScriptPattern.extractHashFromP2PKH(output.scriptPubKey)
-                            )
-                        else -> null // there shouldn't be other output types on our tx's
-                    }
-                    if (address != null) {
-                        val metadata =
-                            addressMetadataDao.loadSender(address.toBase58())
-                        if (metadata != null) {
-                            return metadata
-                        }
-                    }
-                }
+    /** [txId] as the wallet's transaction view serves it, or null when no source holds it. */
+    private suspend fun transactionOf(txId: TxId): TxInfo? = withContext(Dispatchers.IO) {
+        try {
+            walletDataProvider.get().getTransaction(txId.toString())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("could not read transaction {} for its address marks", txId, e)
+            null
+        }
+    }
+
+    /**
+     * The first address mark of [tx]: its inputs' addresses as senders (only when
+     * [checkInputs]: reading them decodes each spent output's transaction), then its
+     * outputs' addresses as recipients.
+     */
+    private suspend fun addressMetadataOf(
+        tx: TxInfo,
+        checkInputs: Boolean,
+        sender: suspend (String) -> AddressMetadata?,
+        recipient: suspend (String) -> AddressMetadata?
+    ): AddressMetadata? {
+        if (checkInputs) {
+            for (input in tx.inputs) {
+                input.connectedAddress?.let { sender(it) }?.let { return it }
             }
-            // incoming transaction, checkout outputs
-            for (output in outputs) {
-                log.info("metadata: $output")
-                val address = when {
-                    ScriptPattern.isP2PKH(output.scriptPubKey) ->
-                        Address.fromPubKeyHash(
-                            walletData.networkParameters,
-                            ScriptPattern.extractHashFromP2PKH(output.scriptPubKey)
-                        )
-                    ScriptPattern.isP2SH(output.scriptPubKey) ->
-                        Address.fromScriptHash(
-                            walletData.networkParameters,
-                            ScriptPattern.extractHashFromP2SH(output.scriptPubKey)
-                        )
-                    else -> null // for now ignore OP_RETURN (DashPay Expense?)
-                }
-                if (address != null) {
-                    val metadata =
-                        addressMetadataDao.loadRecipient(address.toBase58())
-                    if (metadata != null) {
-                        return metadata
-                    }
-                }
-            }
+        }
+        for (output in tx.outputs) {
+            output.address?.let { recipient(it) }?.let { return it }
         }
         return null
     }
 
     override suspend fun getAllTransactionMetadata(): List<TransactionMetadata> {
         val metadataList = transactionMetadataDao.load()
-        val hasAddressMetadata = addressMetadataDao.count() != 0
-        // look up the transaction metadata and merge with address metadata
+        val marks = addressMetadataDao.loadAll()
+        if (marks.isEmpty()) return metadataList
+        // Every mark, read once: the export reads this for each transaction of the wallet.
+        val senders = marks.filter { it.isInput }.associateBy { it.address }
+        val recipients = marks.filterNot { it.isInput }.associateBy { it.address }
         for (metadata in metadataList) {
-            if (metadata.taxCategory == null && hasAddressMetadata) {
-                // if there is no user specified tax category, then look at address_metadata
-                val taxCategory = getDefaultTaxCategory(metadata.txId)
-
-                if (taxCategory != null) {
-                    metadata.taxCategory = taxCategory
-                }
-            }
+            // A tax category the user chose stands; otherwise an address mark sets the default.
+            if (metadata.taxCategory != null) continue
+            val tx = transactionOf(metadata.txId) ?: continue
+            addressMetadataOf(
+                tx,
+                checkInputs = senders.isNotEmpty(),
+                sender = { senders[it] },
+                recipient = { recipients[it] }
+            )?.let { metadata.taxCategory = it.taxCategory }
         }
         return metadataList
     }

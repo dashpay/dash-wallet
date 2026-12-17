@@ -23,6 +23,8 @@ import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.PresentableTxMetadata
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.money.Coin
+import org.dash.wallet.common.transactions.TransactionCategory
 
 /**
  * @author Eric Britten
@@ -78,6 +80,9 @@ interface TransactionMetadataDao {
 
     @Query("UPDATE transaction_metadata SET taxCategory = :taxCategory WHERE txid = :txId")
     suspend fun updateTaxCategory(txId: TxId, taxCategory: TaxCategory)
+
+    @Query("UPDATE transaction_metadata SET value = :value, type = :type WHERE txid = :txId")
+    suspend fun updateValueAndType(txId: TxId, value: Coin, type: TransactionCategory)
 
     @Query("UPDATE transaction_metadata SET timestamp = :timestamp WHERE txid = :txId")
     suspend fun updateSentTime(txId: TxId, timestamp: Long)
