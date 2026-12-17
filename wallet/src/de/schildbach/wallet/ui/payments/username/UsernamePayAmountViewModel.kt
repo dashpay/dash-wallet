@@ -57,7 +57,7 @@ import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.ui.enter_amount.processAmountKeyInput
-import org.dash.wallet.common.util.toFiat
+import org.dash.wallet.common.util.retryReadErrors
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 
@@ -83,18 +83,19 @@ class UsernamePayAmountRepository @Inject constructor(
 
     override fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance> =
         shieldedBalanceService.observeIdentityShieldedBalance()
-            .catch { e ->
-                log.warn("identity shielded balance read failed: {}", e.javaClass.simpleName)
-                emit(IdentityShieldedBalance.Unknown)
+            // A failed read is unknown while it is retried, never "no identity account".
+            .retryReadErrors(IdentityShieldedBalance.Unknown) { e, attempt ->
+                log.warn("identity shielded balance read failed (attempt {}): {}", attempt, e.javaClass.simpleName)
             }
 
     override fun observeHasUsername(): Flow<Boolean?> =
         identityConfig.observePreservingErrors()
             .map<_, Boolean?> { it.hasUsername }
-            .catch { e ->
-                log.warn("identity read failed: {}", e.javaClass.simpleName)
-                emit(null)
+            // A failed read is unknown (null) while it is retried, never "no username".
+            .retryReadErrors(null) { e, attempt ->
+                log.warn("identity read failed (attempt {}): {}", attempt, e.javaClass.simpleName)
             }
+            .distinctUntilChanged()
 
     companion object {
         private val log = LoggerFactory.getLogger(UsernamePayAmountRepository::class.java)
@@ -126,12 +127,24 @@ data class UsernamePayAmountUIState(
     val amountPlan: PlanReading? = null,
     val maxPlan: PlanReading? = null
 ) {
+    /**
+     * The sources the picker lists ([usernamePaySources]), and the selected one while it is only
+     * not known to be offered (the username read failing, or not read yet after a restore): an
+     * unknown is never "no username", so the selection is kept, and blocked ([balanceOf]).
+     */
     val sources: List<ShieldedPaySource>
-        get() = usernamePaySources(hasUsername, identityShieldedBalance != null)
+        get() = usernamePaySources(hasUsername, identityShieldedBalance != null).let { offered ->
+            if (source in offered) offered else ShieldedPaySource.entries.filter { it in offered || it == source }
+        }
 
+    /** Identity Shielded's balance is unavailable while the username is not known to exist. */
     fun balanceOf(source: ShieldedPaySource): SourceBalance = when (source) {
         ShieldedPaySource.SHIELDED -> shieldedBalance
-        ShieldedPaySource.IDENTITY_SHIELDED -> identityShieldedBalance ?: SourceBalance.Unavailable
+        ShieldedPaySource.IDENTITY_SHIELDED -> when (hasUsername) {
+            true -> identityShieldedBalance ?: SourceBalance.Unavailable
+            false -> SourceBalance.Unavailable
+            null -> if (identityShieldedBalance == SourceBalance.Loading) SourceBalance.Loading else SourceBalance.Unavailable
+        }
     }
 
     val balance: SourceBalance
@@ -160,7 +173,8 @@ data class UsernamePayAmountUIState(
             isMax -> maxAmount ?: Dash.ZERO
             pinnedAmount != null -> pinnedAmount
             dashMode -> parseDashOrNull(amountText) ?: Dash.ZERO
-            else -> fiatCode?.let { code -> parseDecimalOrNull(amountText)?.toFiat(code)?.toDashAt(rate) } ?: Dash.ZERO
+            // An amount no Long holds converts to nothing: zero, Continue disabled, never a crash.
+            else -> fiatCode?.let { code -> fiatTextToDashOrNull(amountText, code, rate) } ?: Dash.ZERO
         }
 
     /** The amount in the other currency, for the amount page; null without a rate. */
@@ -233,7 +247,7 @@ class UsernamePayAmountViewModel internal constructor(
     private val planner: ShieldedSpendPlanner,
     walletUIConfig: WalletUIConfig,
     exchangeRates: ExchangeRatesProvider,
-    savedState: SavedStateHandle
+    private val savedState: SavedStateHandle
 ) : ViewModel() {
 
     @Inject
@@ -249,11 +263,37 @@ class UsernamePayAmountViewModel internal constructor(
         private const val DASH_DECIMALS = 8
         private const val FIAT_DECIMALS = 2
 
+        // The draft, kept across process death as the External Send keeps its amount
+        // (`saveAmount` / `restoreOrSeed`). Balances and plans are read again, never saved.
+        internal const val KEY_AMOUNT = "username_pay_amount"
+        internal const val KEY_DASH_MODE = "username_pay_dash_mode"
+        internal const val KEY_PINNED_DUFFS = "username_pay_pinned_duffs"
+        internal const val KEY_MAX = "username_pay_max"
+        internal const val KEY_SOURCE = "username_pay_source"
+
+        /** The draft [savedState] holds, on [base] (the recipient); [base] itself when there is none. */
+        internal fun restoredState(base: UsernamePayAmountUIState, savedState: SavedStateHandle): UsernamePayAmountUIState {
+            val amountText = savedState.get<String>(KEY_AMOUNT) ?: return base
+            val source = savedState.get<String>(KEY_SOURCE)
+                ?.let { name -> ShieldedPaySource.entries.firstOrNull { it.name == name } }
+                ?: DEFAULT_USERNAME_PAY_SOURCE
+            return base.copy(
+                amountText = amountText,
+                dashMode = savedState.get<Boolean>(KEY_DASH_MODE) ?: true,
+                pinnedAmount = savedState.get<Long>(KEY_PINNED_DUFFS)?.takeIf { it > 0 }?.let { Dash(it) },
+                isMax = savedState.get<Boolean>(KEY_MAX) == true,
+                source = source
+            )
+        }
+
         private val log = LoggerFactory.getLogger(UsernamePayAmountViewModel::class.java)
     }
 
     private val _uiState = MutableStateFlow(
-        UsernamePayAmountUIState(recipient = ShieldedPayRecipient.fromArgs { savedState.get<String>(it) })
+        restoredState(
+            UsernamePayAmountUIState(recipient = ShieldedPayRecipient.fromArgs { savedState.get<String>(it) }),
+            savedState
+        )
     )
     val uiState: StateFlow<UsernamePayAmountUIState> = _uiState.asStateFlow()
 
@@ -287,7 +327,7 @@ class UsernamePayAmountViewModel internal constructor(
             .filterNotNull()
             .onEach { code -> _uiState.update { it.copy(fiatCode = code) } }
             .flatMapLatest(exchangeRates::observeExchangeRate)
-            .onEach { rate -> _uiState.update { it.copy(rate = rate?.fiat) } }
+            .onEach { rate -> onRateChanged(rate?.fiat) }
             .launchIn(viewModelScope)
 
         // One plan per key: a new key cancels the plan being made for the old one.
@@ -329,6 +369,32 @@ class UsernamePayAmountViewModel internal constructor(
         ShieldedSpendPlan.Failed
     }
 
+    /**
+     * As the Internal Transfer: a typed fiat amount stays authoritative (its Dash value follows
+     * the rate). A Max or pinned amount is authoritative in Dash: in fiat mode its text is only a
+     * rendering, so it is re-rendered at the new rate.
+     */
+    private fun onRateChanged(rate: Fiat?) {
+        _uiState.update {
+            val coinAuthoritative = it.isMax || it.pinnedAmount != null
+            if (!it.dashMode && coinAuthoritative && rate != null) {
+                it.copy(rate = rate, amountText = displayTextFor(it.amount, dashMode = false, rate = rate))
+            } else {
+                it.copy(rate = rate)
+            }
+        }
+        saveDraft()
+    }
+
+    private fun saveDraft() {
+        val state = _uiState.value
+        savedState[KEY_AMOUNT] = state.amountText
+        savedState[KEY_DASH_MODE] = state.dashMode
+        savedState[KEY_PINNED_DUFFS] = state.pinnedAmount?.duffs
+        savedState[KEY_MAX] = state.isMax
+        savedState[KEY_SOURCE] = state.source.name
+    }
+
     /** A Max on show follows its new plan: the amount shown is what the plan sends. */
     private fun onMaxPlanned() {
         _uiState.update { state ->
@@ -338,13 +404,18 @@ class UsernamePayAmountViewModel internal constructor(
                 state.copy(amountText = displayTextFor(state.amount, state.dashMode, state.rate))
             }
         }
+        saveDraft()
     }
 
     /** A source no longer offered (the username or identity account went away) falls back to the default. */
     private fun keepSourceOffered() {
         _uiState.update { state ->
-            if (state.source in state.sources) state else state.copy(source = DEFAULT_USERNAME_PAY_SOURCE, isMax = false)
+            // Only a known absence moves the payment: an unknown keeps the selection (blocked meanwhile).
+            val gone = state.source == ShieldedPaySource.IDENTITY_SHIELDED &&
+                (state.hasUsername == false || state.identityShieldedBalance == null)
+            if (gone) state.copy(source = DEFAULT_USERNAME_PAY_SOURCE, isMax = false) else state
         }
+        saveDraft()
     }
 
     fun onKeyInput(key: String) {
@@ -355,6 +426,7 @@ class UsernamePayAmountViewModel internal constructor(
         val text = processAmountKeyInput(base, key, decimals)
         if (text == state.amountText && !state.isMax) return
         _uiState.update { it.copy(amountText = text, isMax = false, pinnedAmount = null) }
+        saveDraft()
     }
 
     fun onCurrencySelected(dashMode: Boolean) {
@@ -371,6 +443,7 @@ class UsernamePayAmountViewModel internal constructor(
                 pinnedAmount = if (amount.isZero || state.isMax) null else amount
             )
         }
+        saveDraft()
     }
 
     /** Max: the current Max plan's amount; nothing while there is none ([UsernamePayAmountUIState.offersMax]). */
@@ -379,6 +452,7 @@ class UsernamePayAmountViewModel internal constructor(
         if (!state.offersMax) return
         _uiState.update { it.copy(isMax = true, pinnedAmount = null) }
         _uiState.update { it.copy(amountText = displayTextFor(it.amount, it.dashMode, it.rate)) }
+        saveDraft()
     }
 
     fun onShowSourceSheet() {
@@ -411,6 +485,7 @@ class UsernamePayAmountViewModel internal constructor(
                 )
             }
         }
+        saveDraft()
     }
 
     private fun displayTextFor(amount: Dash, dashMode: Boolean, rate: Fiat?): String =

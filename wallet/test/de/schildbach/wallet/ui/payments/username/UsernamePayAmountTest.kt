@@ -117,6 +117,15 @@ class UsernamePayAmountTest {
     }
 
     @Test
+    fun fiat_thatNoLongHolds_convertsToNothing() {
+        val rate = org.dash.wallet.common.money.Fiat.valueOf("USD", 30L * 100_000_000)
+        assertEquals(Dash(100_000_000), fiatTextToDashOrNull("30", "USD", rate))
+        assertNull(fiatTextToDashOrNull("10000000000000", "USD", rate)) // too many duffs
+        assertNull(fiatTextToDashOrNull("1000000000000000000000", "USD", rate)) // too many fiat units
+        assertNull(fiatTextToDashOrNull("30", "USD", null))
+    }
+
+    @Test
     fun recipient_fromArgs_needsAUsernameAndAnIdentity() {
         val args = mapOf(
             ShieldedPayRecipient.ARG_USERNAME to "bob",

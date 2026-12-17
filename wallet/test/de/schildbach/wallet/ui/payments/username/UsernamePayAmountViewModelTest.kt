@@ -32,7 +32,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.data.entity.ExchangeRate
@@ -53,6 +55,7 @@ class UsernamePayAmountViewModelTest {
     private val shielded = MutableStateFlow<Dash?>(Dash(10_000_000)) // 0.1 DASH
     private val identity = MutableStateFlow<IdentityShieldedBalance>(IdentityShieldedBalance.Known(Dash(20_000_000)))
     private val hasUsername = MutableStateFlow<Boolean?>(true)
+    private val rate = MutableStateFlow<ExchangeRate?>(null)
 
     private val reads = object : UsernamePayAmountReads {
         override fun observeShieldedBalance(): Flow<Dash?> = shielded
@@ -83,24 +86,26 @@ class UsernamePayAmountViewModelTest {
 
     private fun viewModel(
         planner: ShieldedSpendPlanner = FakePlanner(),
-        displayName: String? = "Bob Lee"
+        displayName: String? = "Bob Lee",
+        savedState: SavedStateHandle = savedStateFor(displayName)
     ): UsernamePayAmountViewModel {
         val walletUIConfig = mockk<WalletUIConfig> {
             every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns flowOf("USD")
             every { observePreservingErrors(WalletUIConfig.AUTO_HIDE_BALANCE) } returns flowOf(false)
         }
         val rates = mockk<ExchangeRatesProvider> {
-            every { observeExchangeRate(any()) } returns flowOf<ExchangeRate?>(null)
+            every { observeExchangeRate(any()) } returns rate
         }
-        val savedState = SavedStateHandle(
-            mapOf(
-                ShieldedPayRecipient.ARG_USERNAME to "bob",
-                ShieldedPayRecipient.ARG_IDENTITY_ID to "identity",
-                ShieldedPayRecipient.ARG_DISPLAY_NAME to displayName
-            )
-        )
         return UsernamePayAmountViewModel(reads, planner, walletUIConfig, rates, savedState)
     }
+
+    private fun savedStateFor(displayName: String? = "Bob Lee") = SavedStateHandle(
+        mapOf(
+            ShieldedPayRecipient.ARG_USERNAME to "bob",
+            ShieldedPayRecipient.ARG_IDENTITY_ID to "identity",
+            ShieldedPayRecipient.ARG_DISPLAY_NAME to displayName
+        )
+    )
 
     private fun UsernamePayAmountViewModel.type(text: String) = text.forEach { onKeyInput(it.toString()) }
 
@@ -134,9 +139,43 @@ class UsernamePayAmountViewModelTest {
     fun losingTheUsername_movesBackToShielded() = runTest {
         val vm = viewModel()
         vm.onSourceSelected(ShieldedPaySource.IDENTITY_SHIELDED)
-        hasUsername.value = null
+        hasUsername.value = false
         assertEquals(ShieldedPaySource.SHIELDED, vm.state.source)
         assertEquals(listOf(ShieldedPaySource.SHIELDED), vm.state.sources)
+    }
+
+    @Test
+    fun anUnreadableUsername_isUnknown_keepsTheSource_blocked_andComesBackWhenReadable() = runTest {
+        val vm = viewModel()
+        vm.onSourceSelected(ShieldedPaySource.IDENTITY_SHIELDED)
+        vm.type("0.01")
+        assertTrue(vm.state.canContinue)
+
+        hasUsername.value = null // the read failing: unknown, not "no username"
+        assertEquals(ShieldedPaySource.IDENTITY_SHIELDED, vm.state.source)
+        assertEquals(SourceBalance.Unavailable, vm.state.balance)
+        assertFalse(vm.state.canContinue)
+
+        hasUsername.value = true
+        assertTrue(vm.state.canContinue)
+    }
+
+    @Test
+    fun theRepository_retriesAFailedUsernameRead_asUnknown() = runTest {
+        var reads = 0
+        val identityConfig = mockk<de.schildbach.wallet.database.entity.BlockchainIdentityConfig> {
+            every { observePreservingErrors() } returns kotlinx.coroutines.flow.flow {
+                reads++
+                if (reads == 1) throw java.io.IOException("store")
+                emit(mockk<de.schildbach.wallet.database.entity.BlockchainIdentityData> { every { hasUsername } returns true })
+            }
+        }
+        val repository = UsernamePayAmountRepository(mockk(), mockk(), identityConfig)
+        val values = mutableListOf<Boolean?>()
+        val job = launch { repository.observeHasUsername().collect { values += it } }
+        advanceUntilIdle()
+        job.cancel()
+        assertEquals(listOf(null, true), values)
     }
 
     // ── Balances ────────────────────────────────────────────────────────────
@@ -296,6 +335,67 @@ class UsernamePayAmountViewModelTest {
         vm.type("0.01")
         assertEquals(UsernamePayProblem.FeeUnavailable, vm.state.problem)
         assertFalse(vm.state.canContinue)
+    }
+
+    // ── Fiat ────────────────────────────────────────────────────────────────
+
+    @Test
+    fun aFiatAmountNoLongHolds_isNoAmount_notACrash() = runTest {
+        rate.value = ExchangeRate("USD", "30")
+        val vm = viewModel()
+        vm.onCurrencySelected(dashMode = false)
+        vm.type("10000000000000") // more Dash than a Long of duffs at $30
+        assertEquals(Dash.ZERO, vm.state.amount)
+        assertFalse(vm.state.canContinue)
+        vm.type("000000000") // more than a Long of fiat units
+        assertEquals(Dash.ZERO, vm.state.amount)
+        assertFalse(vm.state.canContinue)
+    }
+
+    @Test
+    fun aPinnedAmount_isReRenderedInFiat_atANewRate() = runTest {
+        rate.value = ExchangeRate("USD", "30")
+        val vm = viewModel()
+        vm.type("0.01")
+        vm.onCurrencySelected(dashMode = false)
+        assertEquals("0.30", vm.state.amountText)
+        rate.value = ExchangeRate("USD", "40")
+        assertEquals(Dash(1_000_000), vm.state.amount)
+        assertEquals("0.40", vm.state.amountText)
+    }
+
+    // ── Process death ───────────────────────────────────────────────────────
+
+    @Test
+    fun theDraft_survivesProcessDeath_andIsPlannedAgain() = runTest {
+        val savedState = savedStateFor()
+        val first = viewModel(savedState = savedState)
+        first.onSourceSelected(ShieldedPaySource.IDENTITY_SHIELDED)
+        first.type("0.012")
+
+        // A new process: only the SavedStateHandle survives, and the username is not read yet.
+        hasUsername.value = null
+        val planner = FakePlanner()
+        val restored = viewModel(planner, savedState = savedState)
+        assertEquals(ShieldedPaySource.IDENTITY_SHIELDED, restored.state.source)
+        assertEquals("0.012", restored.state.amountText)
+        assertFalse(restored.state.canContinue)
+
+        hasUsername.value = true
+        assertEquals(ShieldedPaySource.IDENTITY_SHIELDED to ShieldedSpendAmount.Exact(1_200_000_000L), planner.calls.last())
+        assertTrue(restored.state.canContinue)
+    }
+
+    @Test
+    fun aRestoredMax_isPlannedAgain() = runTest {
+        val savedState = savedStateFor()
+        viewModel(savedState = savedState).onMaxClick()
+        val planner = FakePlanner()
+        planner.maxRecipientCredits = 3_000_000_000L
+        val restored = viewModel(planner, savedState = savedState)
+        assertTrue(restored.state.isMax)
+        assertEquals(Dash(3_000_000), restored.state.amount)
+        assertEquals("0.03", restored.state.amountText)
     }
 
     // ── To ──────────────────────────────────────────────────────────────────

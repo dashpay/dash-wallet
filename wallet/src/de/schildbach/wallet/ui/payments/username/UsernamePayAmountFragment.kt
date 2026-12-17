@@ -21,6 +21,7 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
@@ -58,6 +59,7 @@ import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.findNavController
 import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
@@ -97,12 +99,25 @@ class UsernamePayAmountFragment : Fragment() {
 
     companion object {
         /**
-         * Open the amount screen for [recipient] from any host of the pay choice (a contacts
-         * list, a profile sheet over any screen): through [MainActivity]'s `nav_home`, as the
-         * Core payment opens the External Send.
+         * Open the amount screen for [recipient] from a host of the pay choice (a contacts list,
+         * a profile sheet). Inside [MainActivity] it is pushed on that activity's `nav_home`
+         * directly, so no navigation request is left on the activity's intent to be replayed
+         * when it is recreated. Elsewhere (a profile sheet over another activity, such as the
+         * transaction result) it goes through [MainActivity.createIntent], as the Core payment does.
          */
         fun open(activity: FragmentActivity, recipient: ShieldedPayRecipient) {
-            activity.startActivity(MainActivity.createIntent(activity, R.id.usernamePayAmountFragment, recipient.toArgs()))
+            val navController = try {
+                (activity as? MainActivity)?.findNavController(R.id.nav_host_fragment)
+            } catch (e: IllegalStateException) {
+                null // its nav host is not set up yet
+            }
+            if (navController != null && navController.graph.findNode(R.id.usernamePayAmountFragment) != null) {
+                navController.navigate(R.id.usernamePayAmountFragment, recipient.toArgs())
+            } else {
+                activity.startActivity(
+                    MainActivity.createIntent(activity, R.id.usernamePayAmountFragment, recipient.toArgs())
+                )
+            }
         }
     }
 
@@ -114,6 +129,8 @@ class UsernamePayAmountFragment : Fragment() {
             setContent {
                 DashWalletTheme {
                     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                    // As the Internal Transfer: Back closes an open sheet before it leaves the screen.
+                    BackHandler(enabled = uiState.showSourceSheet) { viewModel.onDismissSourceSheet() }
                     UsernamePayAmountScreen(
                         uiState = uiState,
                         actions = UsernamePayAmountActions(

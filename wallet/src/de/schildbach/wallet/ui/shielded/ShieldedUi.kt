@@ -167,9 +167,16 @@ fun Dash.toFiatAt(rate: Fiat?): Fiat? = rate?.let {
     org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).coinToFiat(Coin.valueOf(duffs)).toNeutralFiat()
 }
 
-/** Fiat → Dash at [rate] (fiat value of 1 DASH); null when no rate. */
+/**
+ * Fiat → Dash at [rate] (fiat value of 1 DASH); null when no rate, or when the amount is more
+ * Dash than a `Long` of duffs holds (a huge typed fiat amount): never a crash.
+ */
 fun Fiat.toDashAt(rate: Fiat?): Dash? = rate?.let {
-    Dash(org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).fiatToCoin(this.toDashjFiat()).value)
+    try {
+        Dash(org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).fiatToCoin(this.toDashjFiat()).value)
+    } catch (e: ArithmeticException) {
+        null
+    }
 }
 
 /** "$50.00"-style formatted fiat string. */
