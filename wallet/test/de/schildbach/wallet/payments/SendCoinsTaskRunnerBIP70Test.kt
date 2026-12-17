@@ -182,6 +182,8 @@ class SendCoinsTaskRunnerBIP70Test {
         coEvery { sdkL1SendService.cutoverCommitted() } returns false
         // A readable state: the strict read agrees with whatever a test stubs for the lenient one.
         coEvery { sdkL1SendService.cutoverCommittedOrUnknown() } coAnswers { sdkL1SendService.cutoverCommitted() }
+        // The routing decisions read the strict state; the tests set it through cutoverCommitted.
+        coEvery { sdkL1SendService.cutoverCommittedOrThrow() } coAnswers { sdkL1SendService.cutoverCommitted() }
         // The real engine for broadcast/release/bridge, so those reach the mocked SDK services the
         // tests verify; observation answers from the mocked probe, with the engine treated as live.
         val sdkEngine = SdkPendingPaymentEngine(

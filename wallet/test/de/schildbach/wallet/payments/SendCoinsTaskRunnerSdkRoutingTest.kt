@@ -47,6 +47,7 @@ import org.dash.wallet.common.services.PaymentSubmissionPendingException
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertSame
 import org.junit.Assert.fail
 import org.junit.Before
@@ -103,6 +104,8 @@ class SendCoinsTaskRunnerSdkRoutingTest {
         // route decision, the neutral overload's NotBroadcast fall-through,
         // and the SendRequest-funnel backstop all read it.
         coEvery { sdkL1SendService.cutoverCommitted() } returns false
+        // The routing decisions read the strict state; the tests set it through cutoverCommitted.
+        coEvery { sdkL1SendService.cutoverCommittedOrThrow() } coAnswers { sdkL1SendService.cutoverCommitted() }
 
         runner = spyk(
             SendCoinsTaskRunner(
@@ -156,6 +159,24 @@ class SendCoinsTaskRunnerSdkRoutingTest {
         }
         // its send analytics, as every other SDK send's
         verify(exactly = 1) { bridgeFactory.logSendInBackground(sdkTxid) }
+    }
+
+    @Test
+    fun sdkNotBroadcast_withTheCutoverStateUnreadable_neverFallsThroughToDashj() = runTest {
+        // After the cutover dashj still shows the SDK's spent inputs as unspent: an unreadable
+        // state refuses the payment rather than funding it from dashj.
+        stubDashjSend()
+        coEvery {
+            sdkL1SendService.sendToAddress(recipientAddress, amount, false, any())
+        } returns SdkWriteResult.NotBroadcast("refused")
+        coEvery { sdkL1SendService.cutoverCommittedOrThrow() } throws IllegalStateException("unreadable")
+
+        val thrown = runCatching { runner.sendCoins(recipientAddress, amount) }.exceptionOrNull()
+
+        assertTrue("refused, not sent: $thrown", thrown is IllegalStateException)
+        coVerify(exactly = 0) {
+            runner.sendCoins(any<Address>(), any<Coin>(), any(), any(), any(), any())
+        }
     }
 
     @Test

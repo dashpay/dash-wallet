@@ -553,7 +553,7 @@ class SendCoinsTaskRunner @Inject constructor(
         // below is byte-identical to today.
         when (
             cutoverSendRoute(
-                cutoverCommitted = sdkL1SendService.cutoverCommitted(),
+                cutoverCommitted = cutoverCommittedForRouting(),
                 hasCustomSelector = coinSelector != null,
                 hasLockedOutputPredicate = canSendLockedOutput != null,
                 emptyWallet = emptyWallet
@@ -817,7 +817,7 @@ class SendCoinsTaskRunner @Inject constructor(
                 // Phase 5d: post-cutover there is no dashj fallback — the held
                 // engine would queue-not-send (see cutoverSendRoute). Pre-cutover
                 // this is the unchanged fall-through to the dashj path below.
-                if (sdkL1SendService.cutoverCommitted()) {
+                if (cutoverCommittedForRouting()) {
                     throw sdkSendNotAttemptedException(sdkResult.reason)
                 }
         }
@@ -934,6 +934,14 @@ class SendCoinsTaskRunner @Inject constructor(
      * false and the dry-run keeps its unchanged dashj `completeTx` path.
      */
     suspend fun isCutoverCommitted(): Boolean = sdkL1SendService.cutoverCommitted()
+
+    /**
+     * Whether the SDK owns L1, for a decision that would otherwise build, commit or broadcast a
+     * send through dashj. A state that cannot be read is never "not committed": the read failure
+     * is thrown and the payment refused before anything is built, rather than funded from the
+     * dashj wallet, which after the cutover still shows the inputs of the SDK's sends as unspent.
+     */
+    private suspend fun cutoverCommittedForRouting(): Boolean = sdkL1SendService.cutoverCommittedOrThrow()
 
     /**
      * The fee reserve of a fixed payment the SDK sends: what the send screen's dry run holds
@@ -1110,7 +1118,7 @@ class SendCoinsTaskRunner @Inject constructor(
             return directPayViaSdk(wallet, paymentIntent, serviceName, recovery, onTransactionCreated)
         } else {
             ensureStillOwned(wallet, "selecting coins")
-            if (sdkL1SendService.cutoverCommitted()) {
+            if (cutoverCommittedForRouting()) {
                 return payPlainIntentViaSdk(wallet, basePaymentIntent, serviceName, recovery, onTransactionCreated)
             }
             val sendRequest = createRequestFromPaymentIntent(basePaymentIntent)
@@ -2251,7 +2259,7 @@ class SendCoinsTaskRunner @Inject constructor(
         // the ONE send-all route allowed post-cutover), and FAIL CLOSED on
         // anything the SDK can't reproduce (BIP70 multi-output, CrowdNode
         // selectors/locked outputs).
-        if (sdkL1SendService.cutoverCommitted()) {
+        if (cutoverCommittedForRouting()) {
             if (recordedForDashjRoute) {
                 // The cutover committed after this transaction was finalized and recorded. The held
                 // dashj engine can no longer broadcast it, and rebuilding through the SDK would

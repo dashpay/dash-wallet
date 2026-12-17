@@ -122,6 +122,8 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
         every { securityFunctions.deriveKey(any(), any()) } returns mockk(relaxed = true)
 
         sdkL1SendService = mockk()
+        // The routing decisions read the strict state; the tests set it through cutoverCommitted.
+        coEvery { sdkL1SendService.cutoverCommittedOrThrow() } coAnswers { sdkL1SendService.cutoverCommitted() }
         bridgeFactory = mockk()
 
         runner = spyk(
