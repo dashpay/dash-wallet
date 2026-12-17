@@ -2259,7 +2259,16 @@ class SendCoinsTaskRunner @Inject constructor(
         // the ONE send-all route allowed post-cutover), and FAIL CLOSED on
         // anything the SDK can't reproduce (BIP70 multi-output, CrowdNode
         // selectors/locked outputs).
-        if (cutoverCommittedForRouting()) {
+        val sdkOwnsL1 = try {
+            cutoverCommittedForRouting()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Refused before anything was built: a contact address claimed for it is released.
+            notifyNotBroadcast(onNotBroadcast)
+            throw e
+        }
+        if (sdkOwnsL1) {
             if (recordedForDashjRoute) {
                 // The cutover committed after this transaction was finalized and recorded. The held
                 // dashj engine can no longer broadcast it, and rebuilding through the SDK would

@@ -215,6 +215,24 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
     }
 
     @Test
+    fun unreadableCutoverState_refusesTheSend_andSignalsNotBroadcast() = runTest {
+        // Refused before anything is built or funded from dashj: a contact address claimed for
+        // the payment must be released, not recorded as paid.
+        coEvery { sdkL1SendService.cutoverCommittedOrThrow() } throws IllegalStateException("unreadable")
+        val signals = mutableListOf<String?>()
+
+        try {
+            sendCollecting(signals)
+            fail("expected the refusal")
+        } catch (expected: IllegalStateException) {
+            // nothing built or broadcast
+        }
+
+        assertEquals(listOf<String?>(NOT_BROADCAST), signals)
+        verify(exactly = 0) { wallet.sendCoinsOffline(any()) }
+    }
+
+    @Test
     fun postCutover_notSdkRoutable_signalsNotBroadcast() = runTest {
         coEvery { sdkL1SendService.cutoverCommitted() } returns true
         val signals = mutableListOf<String?>()
