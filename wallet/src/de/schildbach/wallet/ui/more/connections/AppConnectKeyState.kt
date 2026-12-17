@@ -1,10 +1,13 @@
 /* Copyright 2026 Dash Core Group. SPDX-License-Identifier: GPL-3.0-or-later */
 package de.schildbach.wallet.ui.more.connections
 
+import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.identity.IdentityPublicKey
+import org.dashj.platform.dpp.identity.SingleContractBounds
 import org.dashj.platform.sdk.Purpose
 import org.dashj.platform.sdk.KeyType
 import org.dashj.platform.sdk.SecurityLevel
+import java.nio.ByteBuffer
 
 internal object AppConnectKeyState {
     enum class Presence { MISSING, CONFLICTING, LIVE, EXPIRED, DISABLED }
@@ -52,6 +55,8 @@ internal object AppConnectKeyState {
             it.type == KeyType.ECDSA_SECP256K1 && it.securityLevel == SecurityLevel.MEDIUM &&
             it.totalBudget == null && it.expiresAt == null }
 
+    class DerivedEncryptionKey(val secret: ByteArray, val publicKey: ByteArray)
+
     // Rotation 0', later rotations while on the identity, then (testnet/devnet) the pre-rotation path older wallets registered.
     fun derivableEncryptionKeys(
         purpose: Purpose,
@@ -60,33 +65,50 @@ internal object AppConnectKeyState {
         publicKey: (ByteArray) -> ByteArray,
         rotation: (Long) -> ByteArray,
         legacy: () -> ByteArray
-    ): List<ByteArray> {
-        fun onIdentity(secret: ByteArray) = publicKey(secret).let { data ->
-            identityKeys.any { it.purpose == purpose && it.data.contentEquals(data) }
+    ): List<DerivedEncryptionKey> {
+        val sameKind = identityKeys.filter { it.purpose == purpose }
+        val onIdentity = sameKind.mapTo(HashSet()) { ByteBuffer.wrap(it.data) }
+        val maxRotations = maxOf(1, sameKind.size)
+        val keys = mutableListOf<DerivedEncryptionKey>()
+        fun derive(secret: ByteArray) = try {
+            DerivedEncryptionKey(secret, publicKey(secret))
+        } catch (e: Throwable) {
+            secret.fill(0)
+            throw e
         }
-        val maxRotations = maxOf(1, identityKeys.count { it.purpose == purpose })
-        val keys = mutableListOf(rotation(0))
         try {
-            while (keys.size < maxRotations && onIdentity(keys.last())) {
-                keys.add(rotation(keys.size.toLong()))
-                if (!onIdentity(keys.last())) {
-                    keys.removeAt(keys.lastIndex).fill(0)
+            keys.add(derive(rotation(0)))
+            while (keys.size < maxRotations && ByteBuffer.wrap(keys.last().publicKey) in onIdentity) {
+                val next = derive(rotation(keys.size.toLong()))
+                if (ByteBuffer.wrap(next.publicKey) !in onIdentity) {
+                    next.secret.fill(0)
                     break
                 }
+                keys.add(next)
             }
-            if (includeLegacy) keys.add(legacy())
+            if (includeLegacy) keys.add(derive(legacy()))
             return keys
         } catch (e: Throwable) {
-            keys.forEach { it.fill(0) }
+            keys.forEach { it.secret.fill(0) }
             throw e
         }
     }
 
     fun currentDerivedEncryptionKey(
-        indexedId: Int?, candidates: List<IdentityPublicKey>, derivedData: List<ByteArray>, time: Long
-    ): IndexedValue<IdentityPublicKey>? = derivedData.withIndex().firstNotNullOfOrNull { (index, data) ->
-        currentEncryptionKey(indexedId, candidates, data, time)?.let { IndexedValue(index, it) }
+        indexedId: Int?, candidates: List<IdentityPublicKey>, derived: List<DerivedEncryptionKey>, time: Long
+    ): IndexedValue<IdentityPublicKey>? = derived.withIndex().firstNotNullOfOrNull { (index, key) ->
+        currentEncryptionKey(indexedId, candidates, key.publicKey, time)?.let { IndexedValue(index, it) }
     }
+
+    // The proved index can still name a key that was disabled after the grant was confirmed.
+    fun stillCurrentEncryptionKey(indexedId: Int?, key: IdentityPublicKey, identityKeys: List<IdentityPublicKey>, time: Long) =
+        indexedId == key.id && identityKeys.any { sameKeyIdentity(it, key) && live(it, time) }
+
+    // A retried approval keeps the encryption slots its saved response was prepared with.
+    fun recordsEncryptionBinding(recorded: List<IdentityPublicKey>?, contractId: Identifier, purpose: Purpose) =
+        recorded == null || recorded.any {
+            it.purpose == purpose && (it.contractBounds as? SingleContractBounds)?.identifier == contractId
+        }
 
     fun unrecordedKeys(actual: List<IdentityPublicKey>, recorded: List<IdentityPublicKey>,
                        belongsToApp: (IdentityPublicKey) -> Boolean): List<Int> = actual.filter { key ->
