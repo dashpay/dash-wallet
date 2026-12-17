@@ -75,4 +75,12 @@ class DashPayUserPayVisibilityTest {
         assertEquals(ShieldedAddressRead.PUBLISHED, states.last())
         collecting.cancel()
     }
+
+    @Test
+    fun aNativeLibraryThatCannotLoad_isAFailedRead_notACrash() = runBlocking {
+        val read = shieldedAddressReadOf { throw UnsatisfiedLinkError("dlopen failed: libdash_sdk.so") }
+        assertEquals(ShieldedAddressRead.FAILED, read)
+        assertEquals(ShieldedAddressRead.FAILED, shieldedAddressReadOf { throw IllegalStateException("down") })
+        assertEquals(ShieldedAddressRead.NOT_PUBLISHED, shieldedAddressReadOf { null })
+    }
 }

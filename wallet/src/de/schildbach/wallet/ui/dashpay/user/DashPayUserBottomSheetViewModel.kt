@@ -37,6 +37,7 @@ import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
@@ -306,15 +307,8 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
             .collect { read -> _uiState.update { it.copy(shieldedAddressRead = read) } }
     }
 
-    private suspend fun readShieldedAddress(userId: String): ShieldedAddressRead = try {
-        val profile = withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) }
-        if (shieldedPrecheck(profile) == null) ShieldedAddressRead.PUBLISHED else ShieldedAddressRead.NOT_PUBLISHED
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        log.warn("profile read for Pay failed: {}", e.javaClass.simpleName)
-        ShieldedAddressRead.FAILED
-    }
+    private suspend fun readShieldedAddress(userId: String): ShieldedAddressRead =
+        shieldedAddressReadOf { withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) } }
 
     fun sendContactRequest() {
         val userData = _uiState.value.userData ?: throw IllegalStateException("No user data")
@@ -563,4 +557,24 @@ internal fun shieldedAddressReads(
             emit(answer ?: read().also { answer = it })
         }
     }
+}
+
+/**
+ * What a profile [read] says about a shielded address: PUBLISHED or NOT_PUBLISHED when Platform
+ * answered, FAILED on any failure — an exception, or a [LinkageError] when the SDK's native
+ * library cannot load (as `DashSdkServiceImpl.protocolVersionOrUnknown` handles it), which would
+ * otherwise escape and crash. Cancellation is rethrown.
+ */
+internal suspend fun shieldedAddressReadOf(read: suspend () -> OwnProfileRead?): ShieldedAddressRead = try {
+    if (shieldedPrecheck(read()) == null) ShieldedAddressRead.PUBLISHED else ShieldedAddressRead.NOT_PUBLISHED
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    LoggerFactory.getLogger(DashPayUserBottomSheetViewModel::class.java)
+        .warn("profile read for Pay failed: {}", e.javaClass.simpleName)
+    ShieldedAddressRead.FAILED
+} catch (e: LinkageError) {
+    LoggerFactory.getLogger(DashPayUserBottomSheetViewModel::class.java)
+        .warn("profile read for Pay: SDK native library unavailable")
+    ShieldedAddressRead.FAILED
 }

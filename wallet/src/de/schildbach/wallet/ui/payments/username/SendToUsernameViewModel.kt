@@ -126,6 +126,9 @@ class SendToUsernameRepository @Inject constructor(
         } catch (e: Exception) {
             log.warn("send to username: profiles unreadable: {}", e.javaClass.simpleName)
             emptyMap()
+        } catch (e: LinkageError) {
+            log.warn("send to username: SDK native library unavailable for profiles")
+            emptyMap()
         }
     }
 
@@ -230,6 +233,10 @@ class SendToUsernameViewModel @Inject constructor(
             throw e
         } catch (e: Exception) {
             log.warn("send to username: search failed: {}", e.javaClass.simpleName)
+            _uiState.update { it.copy(network = NetworkResults.Error) }
+        } catch (e: LinkageError) {
+            // The SDK's native library could not load (an Error, not an Exception): a search error.
+            log.warn("send to username: SDK native library unavailable")
             _uiState.update { it.copy(network = NetworkResults.Error) }
         }
     }
