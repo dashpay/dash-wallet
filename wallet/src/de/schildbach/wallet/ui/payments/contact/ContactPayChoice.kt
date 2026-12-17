@@ -19,7 +19,6 @@ package de.schildbach.wallet.ui.payments.contact
 
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.data.UsernameSearchResult
-import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.sdk.ContactTipReview
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
@@ -211,10 +210,6 @@ class ContactPayChoiceRepository internal constructor(
     /** The contact's profile as Platform has it now ([SdkProfileQueries.currentProfile]); throws on failure. */
     suspend fun currentProfile(userId: String): OwnProfileRead? =
         withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) }
-
-    /** Store [profile] when it is newer than the held one, so the contact list shows it too. */
-    suspend fun saveProfileIfNewer(profile: DashPayProfile) =
-        withContext(Dispatchers.IO) { platformRepo.addOrUpdateDashPayProfile(profile) }
 
     /**
      * [ShieldedBalanceService.reviewShieldedTip]; null when the shielded runtime is not ready, or

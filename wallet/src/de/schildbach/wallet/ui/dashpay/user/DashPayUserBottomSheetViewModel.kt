@@ -37,10 +37,8 @@ import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
-import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.work.SendContactRequestOperation
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -90,8 +88,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     private val walletData: WalletData,
     private val blockchainStateDao: BlockchainStateDao,
     private val txDisplayCacheDao: TxDisplayCacheDao,
-    private val displayCacheRefreshBus: DisplayCacheRefreshBus,
-    private val sdkProfileQueries: SdkProfileQueries
+    private val displayCacheRefreshBus: DisplayCacheRefreshBus
 ) : ViewModel() {
 
     companion object {
@@ -114,10 +111,6 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
 
     private var contactRequestStatusJob: Job? = null
     private var initialized = false
-
-    /** The user's profile row as Room holds it ([observeProfileRow]): the header's only profile source. */
-    @Volatile
-    private var profileRow: DashPayProfile? = null
 
     private val _uiState = MutableStateFlow(DashPayUserBottomSheetUIState())
     val uiState: StateFlow<DashPayUserBottomSheetUIState> = _uiState.asStateFlow()
@@ -209,19 +202,17 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
         initialized = true
 
         _uiState.update { it.copy(userData = userData) }
-        observeProfileRow(userData.dashPayProfile.userId)
         observeContactNotifications(userData.dashPayProfile)
 
         viewModelScope.launch {
             platformRepo.addOrUpdateDashPayProfile(userData.dashPayProfile)
-            refreshFromPlatform(userData.dashPayProfile.userId)
             val username = userData.dashPayProfile.username
 
             if (userData.toContactRequest == null && userData.fromContactRequest == null) {
                 try {
                     platformRepo.getLocalUserDataByUsername(username)?.let { fresh ->
                         log.info("obtained local user data for $username")
-                        _uiState.update { state -> state.copy(userData = withHeaderProfile(state.userData, fresh)) }
+                        _uiState.update { state -> state.copy(userData = mergePreservingProfileFields(state.userData, fresh)) }
                     }
                 } catch (ex: Exception) {
                     log.error("failed to obtain local user data for $username", ex)
@@ -230,7 +221,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
 
             try {
                 identityRepository.getUser(username).firstOrNull()?.let { fresh ->
-                    _uiState.update { state -> state.copy(userData = withHeaderProfile(state.userData, fresh)) }
+                    _uiState.update { state -> state.copy(userData = mergePreservingProfileFields(state.userData, fresh)) }
                 }
             } catch (ex: Exception) {
                 log.error("Failed to load Profile", ex)
@@ -351,50 +342,26 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     }
 
     /**
-     * The header's profile follows the user's row in Room, the one place every profile write
-     * lands (versioned, [PlatformRepo.addOrUpdateDashPayProfile]): a changed name, avatar or
-     * username shows as soon as it is stored, and a field the user cleared shows cleared.
+     * Platform sometimes returns a partial DashPayProfile (e.g. with an empty avatarUrl) even
+     * though the local DB and contact-request flow have richer data. Wholesale replacing
+     * `_uiState.userData` with such a partial profile makes the header avatar revert to the
+     * placeholder mid-session. Preserve non-empty fields from the current profile.
      */
-    private fun observeProfileRow(userId: String) {
-        platformRepo.observeDashPayProfile(userId)
-            .distinctUntilChanged()
-            .onEach { row ->
-                profileRow = row
-                if (row != null) {
-                    _uiState.update { state ->
-                        state.copy(userData = state.userData?.let { headerWithProfileRow(it, row) })
-                    }
-                }
-            }
-            .catch { ex -> log.error("error observing the profile row", ex) }
-            .launchIn(viewModelScope)
-    }
-
-    /**
-     * The contact's profile as Platform has it now (MO-1244 AC3), read on every opening through
-     * the SDK alone and stored, versioned; the header shows it through [observeProfileRow] once
-     * stored. A failed read keeps what is shown; no profile on Platform changes nothing.
-     */
-    private suspend fun refreshFromPlatform(userId: String) {
-        try {
-            val read = withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) } ?: return
-            val username = profileRow?.username ?: _uiState.value.userData?.dashPayProfile?.username ?: return
-            // The username is not on the profile document: the stored row keeps its own.
-            platformRepo.addOrUpdateDashPayProfile(DashPayProfile.fromDocument(read.document, username))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            log.warn("fresh profile read failed: {}", e.javaClass.simpleName)
-        }
-    }
-
-    /**
-     * [relationship] (contact requests) with the header profile: the stored row once Room has
-     * one, until then the profile already shown (the one the sheet opened with).
-     */
-    private fun withHeaderProfile(shown: UsernameSearchResult?, relationship: UsernameSearchResult): UsernameSearchResult {
-        val profile = profileRow ?: shown?.dashPayProfile ?: return relationship
-        return headerWithProfileRow(relationship, profile)
+    private fun mergePreservingProfileFields(
+        current: UsernameSearchResult?,
+        fresh: UsernameSearchResult
+    ): UsernameSearchResult {
+        if (current == null) return fresh
+        val currentProfile = current.dashPayProfile
+        val freshProfile = fresh.dashPayProfile
+        val mergedProfile = freshProfile.copy(
+            displayName = freshProfile.displayName.ifEmpty { currentProfile.displayName },
+            publicMessage = freshProfile.publicMessage.ifEmpty { currentProfile.publicMessage },
+            avatarUrl = freshProfile.avatarUrl.ifEmpty { currentProfile.avatarUrl },
+            avatarHash = freshProfile.avatarHash ?: currentProfile.avatarHash,
+            avatarFingerprint = freshProfile.avatarFingerprint ?: currentProfile.avatarFingerprint
+        )
+        return fresh.copy(dashPayProfile = mergedProfile)
     }
 
     suspend fun toNotificationItems(
@@ -409,10 +376,15 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
                 cr.dashPayProfile.userId == userId
             }.forEach {
                 val current = _uiState.value.userData
-                // Refresh the relationship when it changes; the header's profile stays the
-                // stored row ([observeProfileRow]).
-                if (current == null || it.type != current.type) {
-                    _uiState.update { state -> state.copy(userData = withHeaderProfile(state.userData, it)) }
+                // Refresh _userData when type changes OR when the profile differs (e.g. the
+                // initial search result had no avatarUrl but the DB now does). Without the
+                // profile-diff check, the header stays on the stale initial profile while
+                // the notification rows render the fresh DB-backed one. Merge rather than
+                // replace so a partial DB profile (e.g. empty avatarUrl) can't revert the
+                // header avatar that initUserData already resolved — same guarantee as the
+                // platform/identity refreshes above.
+                if (current == null || it.type != current.type || it.dashPayProfile != current.dashPayProfile) {
+                    _uiState.update { state -> state.copy(userData = mergePreservingProfileFields(state.userData, it)) }
                 }
 
                 if (it.type == UsernameSearchResult.Type.REQUEST_RECEIVED) {
@@ -473,10 +445,3 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
         }
     }
 }
-
-/**
- * The header for [relationship] (its contact requests) with the user's profile [row] as stored:
- * the row's username and profile fields as they are, a cleared field included.
- */
-internal fun headerWithProfileRow(relationship: UsernameSearchResult, row: DashPayProfile): UsernameSearchResult =
-    relationship.copy(username = row.username, dashPayProfile = row)

@@ -26,10 +26,7 @@ import de.schildbach.wallet.util.viewModels.MainCoroutineRule
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
-import io.mockk.just
 import io.mockk.mockk
-import io.mockk.runs
-import io.mockk.slot
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
@@ -90,7 +87,6 @@ class ContactPayChoiceViewModelTest {
     ) {
         coEvery { repository.localContact(contactId) } returns contact
         coEvery { repository.currentProfile(contactId) } returns profile
-        coEvery { repository.saveProfileIfNewer(any()) } just runs
         coEvery { repository.reviewShieldedTip("bob", contactId) } returns tip
     }
 
@@ -110,23 +106,6 @@ class ContactPayChoiceViewModelTest {
         val state = vm.uiState.value
         assertEquals(CoreAvailability.Available, state.core)
         assertEquals(ShieldedAvailability.Available(tip, contactId), state.shielded)
-    }
-
-    @Test
-    fun theFreshProfile_replacesTheShownNameAndAvatar_clearedFieldsIncluded_andIsStored() = runTest(mainRule.testDispatcher) {
-        givenReads(profile = profileRead(displayName = null))
-        val stored = slot<DashPayProfile>()
-        coEvery { repository.saveProfileIfNewer(capture(stored)) } just runs
-        val vm = viewModel()
-
-        vm.open(cached)
-        assertEquals("Old Bob", vm.uiState.value.displayName)
-        advanceUntilIdle()
-
-        assertEquals("a cleared display name shows cleared", "", vm.uiState.value.displayName)
-        assertEquals("a cleared avatar shows cleared", "", vm.uiState.value.avatarUrl)
-        assertEquals(1700000005000, stored.captured.updatedAt)
-        assertEquals("bob", stored.captured.username)
     }
 
     @Test
@@ -154,7 +133,6 @@ class ContactPayChoiceViewModelTest {
         advanceUntilIdle()
 
         assertEquals(ShieldedAvailability.CouldNotCheck, vm.uiState.value.shielded)
-        assertEquals("the cached name stays", "Old Bob", vm.uiState.value.displayName)
         coVerify(exactly = 0) { repository.reviewShieldedTip(any(), any()) }
     }
 
