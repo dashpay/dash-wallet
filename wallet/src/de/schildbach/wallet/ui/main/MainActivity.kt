@@ -181,6 +181,14 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     private var pendingCutoverUpgradeNotice = false
 
     /**
+     * Same deferral for the crash report offered at launch. Shown over the PIN screen, its
+     * modal sheet covers the keypad and its report is never delivered while locked, so the
+     * only way on is to close it. The trace is read (and its file deleted) only when the sheet
+     * is shown, so a launch that never unlocks keeps it for the next one.
+     */
+    private var pendingCrashReport = false
+
+    /**
      * Same deferral for the "SDK setup pending" sheet, and it needs one more
      * than the others do.
      *
@@ -243,7 +251,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         initViewModel()
 
         if (savedInstanceState == null) {
-            checkAlerts()
+            pendingCrashReport = CrashReporter.hasSavedCrashTrace()
         }
         config.touchLastUsed()
 
@@ -463,6 +471,9 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         if (pendingCutoverUpgradeNotice && !lockScreenDisplayed) {
             pendingCutoverUpgradeNotice = !CutoverSyncNoticeDialogFragment.showOnce(this)
         }
+        if (pendingCrashReport && !lockScreenDisplayed) {
+            showPendingCrashReport()
+        }
         retrySdkBindPendingSheet()
         // The periodic contact-request poll is scoped to the blockchain service
         // and can stall across service teardown/restart; force a throttled
@@ -631,6 +642,11 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         } else if (extras != null && extras.containsKey(MainActivityExt.NOTIFICATION_ACTION_KEY)) {
             handleFirebaseAction(extras)
         }
+    }
+
+    private fun showPendingCrashReport() {
+        pendingCrashReport = false
+        checkAlerts()
     }
 
     private fun checkAlerts() {
@@ -813,6 +829,11 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             // manager has saved state, and clearing first lost the one-time
             // explainer outright (2026-09-16 emulator upgrade test).
             pendingCutoverUpgradeNotice = !CutoverSyncNoticeDialogFragment.showOnce(this)
+        }
+
+        // Not gated on lockScreenDisplayed: the unlock calls this before it swaps the content in.
+        if (pendingCrashReport) {
+            showPendingCrashReport()
         }
 
         retrySdkBindPendingSheet()
