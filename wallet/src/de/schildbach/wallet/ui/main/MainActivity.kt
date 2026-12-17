@@ -604,6 +604,11 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
                 val destination = intent.extras!!.getInt(EXTRA_NAVIGATION_DESTINATION)
                 val navController = findNavController(R.id.nav_host_fragment)
                 navController.navigate(destination, intent.getBundleExtra(EXTRA_NAVIGATION_ARGS))
+                // Consumed only once navigated, as EXTRA_INVITE is: a recreated activity
+                // (getIntent() replayed) would otherwise push the destination again over the
+                // restored back stack, or reopen a screen the user already left.
+                intent.removeExtra(EXTRA_NAVIGATION_DESTINATION)
+                intent.removeExtra(EXTRA_NAVIGATION_ARGS)
             } catch (e: IllegalStateException) {
                 // swallow for now, this happens when the MainActivity is first created?
             }
