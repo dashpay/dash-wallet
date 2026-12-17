@@ -50,6 +50,8 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
 ) : BaseWorker(context, parameters) {
     companion object {
         private val log = LoggerFactory.getLogger(PublishTransactionMetadataWorker::class.java)
+        internal fun failureMessage(ex: Exception) = "Transaction metadata upload failed (" + ex.javaClass.simpleName + ")"
+
         private const val WALLET_RESET = "wallet reset in progress"
 
         /**
@@ -130,7 +132,9 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
             // cancelled, e.g. by Reset Wallet — not a failure to report
             throw ex
         } catch (ex: Exception) {
-            analytics.logError(ex, ": failed to txmetadata identity")
+            // WorkManager persists its output. Neither it nor Crashlytics should receive raw input or causes.
+            val failure = failureMessage(ex)
+            analytics.logError(IllegalStateException(failure))
             val args = when (ex) {
                 is InsufficientMoneyException -> arrayOf(ex.missing.toString())
                 else -> arrayOf()
@@ -138,7 +142,7 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
             Result.failure(
                 workDataOf(
                     KEY_EXCEPTION to ex.javaClass.simpleName,
-                    KEY_ERROR_MESSAGE to formatExceptionMessage("publish txmetadata exception:", ex),
+                    KEY_ERROR_MESSAGE to failure,
                     KEY_EXCEPTION_ARGS to args
                 )
             )

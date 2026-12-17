@@ -563,15 +563,11 @@ class TxDisplayCacheService @Inject constructor(
                             }
                         }
                         _currentPagingSource.value?.invalidate()
-                        log.info(
-                            "metadata re-decorated {} wrapperless row(s): {}",
-                            decorated.size,
-                            decorated.take(8).joinToString { "${it.rowId.take(8)} memo=${it.comment.length} chars" }
-                        )
+                        log.info("Metadata updated on {} wrapperless rows", decorated.size)
                     }
                 }
             }
-            .catch { e -> log.error("metadata flow error", e) }
+            .catch { e -> log.error("Metadata flow error ({})", e.javaClass.simpleName) }
             .launchIn(serviceScope)
 
         identityRepo.observeContacts(

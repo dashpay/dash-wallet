@@ -53,4 +53,6 @@ data class OrderGiftCard(
     val cardStatus: String,
     val claimLink: String? = null,
     val answer: String? = null
-)
+) {
+    override fun toString(): String = "OrderGiftCard(redacted)"
+}

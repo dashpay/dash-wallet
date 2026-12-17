@@ -95,19 +95,19 @@ internal suspend fun List<SdkTxMetadataDocument>.decryptTxMetadata(
         val items = SdkTxMetadataKeys.withKey(
             resolver, walletId, network, identityIndex, doc.keyIndex, doc.encryptionKeyIndex
         ) { key ->
-            readDocumentOrNull(doc.id) { decodeTxMetadata(doc.encryptedMetadata, key) }
+            readDocumentOrNull { decodeTxMetadata(doc.encryptedMetadata, key) }
         }
         if (items != null) put(doc, items) else progress?.unreadableIds?.add(doc.id)
         progress?.documentChecked(items != null)
     }
 }
 
-private inline fun <T> readDocumentOrNull(id: String, read: () -> T): T? = try {
+private inline fun <T> readDocumentOrNull(read: () -> T): T? = try {
     read()
 } catch (e: CancellationException) {
     throw e
 } catch (e: Exception) {
-    log.warn("Skipping unreadable txMetadata document {}", id)
+    log.warn("Skipping unreadable txMetadata document ({})", e.javaClass.simpleName)
     null
 }
 
@@ -143,7 +143,7 @@ internal suspend fun readTxMetadataPages(
             val id = row.get("\$id").asString
             check(row.get("\$ownerId").asString == owner.toString()) { "txMetadata search returned an unexpected owner" }
             check(seen.add(id)) { "txMetadata search repeated a document" }
-            val doc = readDocumentOrNull(id) {
+            val doc = readDocumentOrNull {
                 val updated = row.get("\$updatedAt").asBigDecimal.longValueExact()
                 progress?.observeTimestamp(updated)
                 row.toMetadataDocument(id, updated)
@@ -162,7 +162,7 @@ internal suspend fun readTxMetadataPages(
         val pagedDocuments = fetched.size
         for (id in progress.retryIds - seen) {
             currentCoroutineContext().ensureActive()
-            val doc = readDocumentOrNull(id) {
+            val doc = readDocumentOrNull {
                 val row = JsonParser.parseString(checkNotNull(lookup(id))).asJsonObject
                 check(row.get("\$id").asString == id && row.get("\$ownerId").asString == owner.toString())
                 row.toMetadataDocument(id, row.get("\$updatedAt").asBigDecimal.longValueExact())

@@ -382,6 +382,24 @@ for PHASE in queue resume; do
 done
 ```
 
+## Diagnostic privacy, 2026-12-16
+
+The [Android privacy test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataDiagnosticsAndroidTest.kt) uses synthetic metadata, the production publisher’s encoder and document properties, an isolated Room database and the production importer. It checks that the saved memo, card number and PIN remain usable. No document is submitted and no gift card is purchased.
+
+- The only create properties were `keyIndex`, `encryptionKeyIndex` and `encryptedMetadata`. The journal retained the ciphertext hash and queue references. The diagnostic test also supplied a malformed rate, an invalid icon URL, a base64-encoded plaintext probe result and a nested exception containing the payload.
+- The test captured formatted Logback output including exception traces at debug level for the provider. An independent scan of 680 logcat lines and 507 wallet log lines found no synthetic private values. Five expected messages in each confirmed that the merge, restore summary, rate error, probe success and probe failure ran.
+- The generated support report and its six attachments passed the fixture scan. No debug metadata table was attached. Wallet logs now use `files/log/v2/`. FileProvider rejected the previous wallet log path. This change leaves older local files untouched and cannot recall previously shared reports.
+- [JVM tests](../wallet/test/de/schildbach/wallet/service/platform/TxMetadataDiagnosticsTest.kt) check row and card formatting, persisted worker failure messages and the DashSpend support email body. Gift card HTTP clients no longer log URLs and response bodies. Transaction icon requests bypass HTTP logging.
+- The focused wallet and Explore Dash JVM suites passed 234 tests. Five Android tests passed, including unreadable document recovery, the 101-document timestamp tie and pending publication status.
+
+To repeat the report check locally, use the focused APKs on a disposable testnet installation. Report generation can collect saved crash traces. This invocation creates the report locally without sending it.
+
+```sh
+adb -s "$SERIAL" shell am instrument -w -e checkSupportReport true \
+  -e class de.schildbach.wallet.service.platform.TxMetadataDiagnosticsAndroidTest \
+  hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+```
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
@@ -446,7 +464,7 @@ done
 ### 8. Verification and rollout gate
 
 - [x] Verify [legacy Android write → int05 seed restore](#legacy-testnet-write-and-fresh-int05-seed-restore-2026-12-16) and [int05 write → legacy Android read](#production-publisher-and-legacy-testnet-readback-2026-12-15) on testnet. Exercise restart, offline recovery and 101 documents sharing one timestamp. Replay of unresolved broadcasts remains a separate rollout gate.
-- [ ] Test no plaintext metadata appears in Platform document properties, logs, or persisted query/debug output. Verify decryption failures do not prevent later pages from being fetched.
+- [x] Verify encrypted document properties, the pending journal and [diagnostic privacy](#diagnostic-privacy-2026-12-16). Confirm that a damaged document does not prevent [later documents and pages](#restore-field-parity-2026-12-15) from being read.
 - [ ] Check Swift generic `documentList` with 101+ documents if this work changes the shared query FFI. Separately confirm any iOS txMetadata consumer can read documents written by the new Android codec before declaring cross-client write compatibility.
 - [ ] Gate production cutover on a complete restore, decryption/field parity, safe partial-publish recovery, and a verified pinned SDK build. Open and track a Platform PR only for a demonstrated SDK gap; keep the Android work on the canonical `dashpay/dash-wallet` branch.
 

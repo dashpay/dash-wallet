@@ -27,7 +27,6 @@ import com.google.common.base.Stopwatch
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.WalletApplication
-import de.schildbach.wallet.database.dao.TransactionMetadataDocumentDao
 import de.schildbach.wallet.service.DashjDiagnosticSyncState
 import de.schildbach.wallet.service.PackageInfoProvider
 import de.schildbach.wallet.service.platform.sdk.DashSdkService
@@ -52,7 +51,6 @@ import org.bitcoinj.core.Transaction
 import org.bitcoinj.script.ScriptException
 import org.bitcoinj.wallet.Wallet
 import org.bitcoinj.wallet.WalletTransaction
-import org.dash.wallet.common.BuildConfig
 import org.dash.wallet.common.Configuration
 import org.slf4j.LoggerFactory
 import java.io.File
@@ -221,7 +219,6 @@ class ContactSupportViewModel @Inject constructor(
     private val configuration: Configuration,
     private val application: WalletApplication,
     private val packageInfoProvider: PackageInfoProvider,
-    private val transactionMetadataDocumentDao: TransactionMetadataDocumentDao,
     private val dashPayConfig: DashPayConfig,
     private val dashjDiagnosticSyncState: DashjDiagnosticSyncState,
     private val l1ShadowSyncService: L1ShadowSyncService,
@@ -394,7 +391,6 @@ class ContactSupportViewModel @Inject constructor(
         // Every section runs under reportSection: a failure costs that section,
         // never the report (see its KDoc).
         val noteFailure = { name: String -> { e: Throwable -> text.append(reportSectionFailureLine(name, e)); Unit } }
-        val ignoreFailure = { _: Throwable -> }
 
         reportSection("contextual data", noteFailure("contextual data")) {
             _status.value = ReportGenerationStatus.ContextualInfo
@@ -458,7 +454,7 @@ class ContactSupportViewModel @Inject constructor(
             // Blocking is fine here (Dispatchers.IO) and it never throws.
             reportSection("application logs", noteFailure("application logs")) {
                 NativeLogBridge.drainNow()
-                val logDir = File(application.filesDir, "log")
+                val logDir = File(application.filesDir, WalletApplication.LOG_DIRECTORY)
                 var totalLogsSize = 0L
                 if (logDir.exists()) {
                     val sortedLogFiles = logDir.listFiles()
@@ -594,34 +590,6 @@ class ContactSupportViewModel @Inject constructor(
             }
             savedBackgroundTraces.deleteOnExit()
         }
-        // only for development
-        if (BuildConfig.DEBUG) {
-            reportSection("transaction metadata", ignoreFailure) {
-                val txMetadataEntries = File.createTempFile("tx-metadata-documents.", ".txt", reportDir)
-                val listDocs = transactionMetadataDocumentDao.load()
-                try {
-                    FileWriter(txMetadataEntries).use { writer ->
-                        writer.write("Transaction Metadata Documents\n")
-                        listDocs.forEach {
-                            writer.write("${it.id}, ${it.txId}, memo=${it.memo}, rate=${it.rate} ${it.currencyCode}, taxCat=${it.taxCategory}, service=${it.service}")
-                            writer.write("\n")
-                        }
-                    }
-                } catch (e: IOException) {
-                    log.info("io error: ", e)
-                }
-                if (listDocs.isNotEmpty()) {
-                    attachments.add(
-                        FileProvider.getUriForFile(
-                            application, application.packageName + ".file_attachment",
-                            txMetadataEntries
-                        )
-                    )
-                }
-                txMetadataEntries.deleteOnExit()
-            }
-        }
-
         // dashJ ↔ Kotlin SDK parity diagnostic: attach only when the Tools
         // "dashj sync (diagnostic)" toggle is on, or the diagnostic ran at
         // some point this launch (parity history exists). Fully additive —

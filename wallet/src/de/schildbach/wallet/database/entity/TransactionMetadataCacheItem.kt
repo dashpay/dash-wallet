@@ -46,6 +46,8 @@ data class TransactionMetadataCacheItem(
     var giftCardChallenge: String? = null,
     var index: Int? = null
 ) {
+    override fun toString(): String = "TransactionMetadataCacheItem(redacted)"
+
     @PrimaryKey(autoGenerate = true)
     var id: Long = 0
 

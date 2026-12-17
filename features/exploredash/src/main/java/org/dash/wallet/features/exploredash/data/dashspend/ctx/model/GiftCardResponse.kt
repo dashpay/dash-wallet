@@ -43,6 +43,8 @@ data class GiftCardResponse(
     @SerializedName("paymentFiatCurrency") val fiatCurrency: String? = "",
     @SerializedName("paymentUrls") val paymentUrls: Map<String, String>? = buildMap { }
 ) {
+    override fun toString(): String = "GiftCardResponse(redacted)"
+
     fun barcodeFormat(): BarcodeFormat? = when (barcodeType) {
         "code39" -> BarcodeFormat.CODE_39
         "code93" -> BarcodeFormat.CODE_93

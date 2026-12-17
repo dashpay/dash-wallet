@@ -168,22 +168,6 @@ class SdkTxMetadataDecryptProbeTest {
         )
     }
 
-    @Test
-    fun docLine_flagsDecryptAndParseOutcomes() {
-        assertEquals(
-            "doc ${docIdA.take(8)}… decrypt=ok parse=ok items=3",
-            SdkTxMetadataDecryptMapping.docLine(
-                SdkTxMetadataDecryptMapping.DocProofResult(docIdA, decryptOk = true, parseOk = true, itemCount = 3)
-            )
-        )
-        assertEquals(
-            "doc ${docIdB.take(8)}… decrypt=ok parse=FAIL items=0",
-            SdkTxMetadataDecryptMapping.docLine(
-                SdkTxMetadataDecryptMapping.DocProofResult(docIdB, decryptOk = true, parseOk = false, itemCount = 0)
-            )
-        )
-    }
-
     // ── The probe orchestration ───────────────────────────────────────
 
     private class FakeSource(

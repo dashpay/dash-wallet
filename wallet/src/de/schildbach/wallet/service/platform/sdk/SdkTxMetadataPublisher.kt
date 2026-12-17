@@ -65,6 +65,21 @@ internal fun txMetadataBatches(items: List<TxMetadataItem>): List<TxMetadataBatc
     if (size > 0) add(batch.build())
 }
 
+internal fun encryptTxMetadata(batch: TxMetadataBatch, key: ByteArray): ByteArray {
+    val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"))
+    val plaintext = batch.toByteArray()
+    return try {
+        byteArrayOf(1) + cipher.iv + cipher.doFinal(plaintext)
+    } finally {
+        plaintext.fill(0)
+    }
+}
+
+internal fun txMetadataProperties(keyIndex: Int, index: Int, envelope: ByteArray): JSONObject =
+    JSONObject().put("keyIndex", keyIndex).put("encryptionKeyIndex", index)
+        .put("encryptedMetadata", Utils.HEX.encode(envelope))
+
 internal class TxMetadataAwaitingConfirmation(cause: Throwable? = null) :
     Exception("Previous txMetadata submission is awaiting Platform confirmation", cause)
 
@@ -127,17 +142,9 @@ class SdkTxMetadataPublisher @Inject constructor(
                 var index: Int
                 do { index = random.nextInt(Int.MAX_VALUE) } while (!used.add(index))
                 val envelope = SdkTxMetadataKeys.withKey(resolver, wallet.walletId, manager.network, identity.index, keyIndex, index) { key ->
-                    val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-                    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"))
-                    val plaintext = batch.toByteArray()
-                    try {
-                        byteArrayOf(1) + cipher.iv + cipher.doFinal(plaintext)
-                    } finally {
-                        plaintext.fill(0)
-                    }
+                    encryptTxMetadata(batch, key)
                 }
-                val properties = JSONObject().put("keyIndex", keyIndex).put("encryptionKeyIndex", index)
-                    .put("encryptedMetadata", Utils.HEX.encode(envelope))
+                val properties = txMetadataProperties(keyIndex, index, envelope)
                 checkTxMetadataPublishActive(shouldStop)
                 val end = offset + batch.itemsCount
                 val range = offset until end

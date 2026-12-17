@@ -773,7 +773,7 @@ class PlatformSynchronizationService @Inject constructor(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    log.warn("Could not finish the scheduled txMetadata publish", e)
+                    log.warn("Could not finish the scheduled txMetadata publish ({})", e.javaClass.simpleName)
                 }
             }
             .launchIn(syncScope)
@@ -799,7 +799,7 @@ class PlatformSynchronizationService @Inject constructor(
                     transactionMetadataDocumentDao.countAllRequests()
                 )
             } catch (e: Exception) {
-                log.info("TxMetadata settings: unavailable ({})", e.message)
+                log.info("TxMetadata settings: unavailable ({})", e.javaClass.simpleName)
             }
         }
     }
@@ -1350,7 +1350,14 @@ class PlatformSynchronizationService @Inject constructor(
                             async {
                                 val shouldUpdate = System.currentTimeMillis() - lastMetadataUpdateTime >= NON_CONTACTS_UPDATE_PERIOD
                                 if (shouldUpdate) {
-                                    updateTransactionMetadata()
+                                    try {
+                                        updateTransactionMetadata()
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        // The parent sync logs child failures, including their causes.
+                                        throw IllegalStateException("Metadata restore failed (${e.javaClass.simpleName})")
+                                    }
                                     updateSyncStatus(PreBlockStage.TransactionMetadata)
                                     lastMetadataUpdateTime = System.currentTimeMillis()
                                 }
@@ -2058,7 +2065,7 @@ class PlatformSynchronizationService @Inject constructor(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        log.info("TxMetadata re-merge: skipped {} ({})", txId, e.message)
+                        log.info("TxMetadata re-merge skipped a row ({})", e.javaClass.simpleName)
                     }
                 }
             }
@@ -2071,7 +2078,7 @@ class PlatformSynchronizationService @Inject constructor(
             throw e
         } catch (e: Exception) {
             // Flag deliberately left unset — retry on the next launch.
-            log.warn("TxMetadata re-merge failed; will retry next launch", e)
+            log.warn("TxMetadata re-merge failed; will retry next launch ({})", e.javaClass.simpleName)
         }
     }
 
@@ -2344,7 +2351,7 @@ class PlatformSynchronizationService @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.error("publishing exception caught", e)
+            log.error("publishing exception caught ({})", e.javaClass.simpleName)
         }
 
         log.info("publishing updates to tx metadata items complete")
@@ -2925,7 +2932,7 @@ class PlatformSynchronizationService @Inject constructor(
                 }
             } catch (e: Exception) {
                 if (e is CancellationException && e !is TimeoutCancellationException) throw e
-                log.warn("pre-reset metadata publish failed/timed out; continuing with the clears", e)
+                log.warn("pre-reset metadata publish failed/timed out; continuing with the clears ({})", e.javaClass.simpleName)
             }
         }
         transactionMetadataChangeCacheDao.clear()

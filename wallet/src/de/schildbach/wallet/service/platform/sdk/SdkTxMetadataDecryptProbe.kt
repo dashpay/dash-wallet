@@ -101,19 +101,6 @@ internal class DashSdkTxMetadataDecryptSource(
         documentType: String,
         sinceMs: Long
     ): String {
-        val manager = manager()
-        val loadedIds = manager.wallets.value.keys
-        log.info(
-            "source: loaded SDK wallet ids = {} (resolving {})",
-            loadedIds.map { it.take(8) + "…" }, walletIdHex.take(8) + "…"
-        )
-        val wallet = checkNotNull(manager.wallets.value[walletIdHex]) { "SDK wallet not loaded" }
-        log.info(
-            "source: resolved wallet {}… handle={} (nonzero={}) resolverHandle={} (nonzero={}) — " +
-                "calling documentTransactions.fetchEncryptedDocuments",
-            walletIdHex.take(8), wallet.handle, wallet.handle != 0L,
-            manager.mnemonicResolverHandle, manager.mnemonicResolverHandle != 0L
-        )
         // `documentTransactions.fetchEncryptedDocuments` is a qa5-only SDK
         // surface that never merged upstream (the v4.2-dev DocumentTransactions
         // exposes only purchase/create/replace/…). This is a DEBUG-only
@@ -209,13 +196,6 @@ object SdkTxMetadataDecryptMapping {
         "sdkFetched=$sdkFetched sdkDecrypted=$sdkDecrypted sdkParsed=$sdkParsed " +
             "legacyExpected=${legacyExpected ?: "unknown"} " +
             "verdict=${verdict(sdkParsed, legacyExpected)}"
-
-    /** The per-document log line. */
-    fun docLine(result: DocProofResult): String =
-        "doc ${result.docId.take(8)}… " +
-            "decrypt=${if (result.decryptOk) "ok" else "FAIL"} " +
-            "parse=${if (result.parseOk) "ok" else "FAIL"} " +
-            "items=${result.itemCount}"
 
     private fun decodedPayloadOrNull(obj: JsonObject): ByteArray? {
         val payload = (obj.get("payload") as? JsonPrimitive)?.takeIf { it.isString }?.asString
@@ -326,16 +306,7 @@ class SdkTxMetadataDecryptProbe internal constructor(
             return notRun("identity-managed preflight failed", t)
         }
 
-        // The SDK fetch+decrypt under proof. Forensic stage logging: args →
-        // raw JSON (or the exact throwable) → parsed element count, so an
-        // on-device failure pins the exact stage from logcat alone.
-        log.info(
-            "fetch args: walletId={} ownerId={} (hex {}) contractId={} (hex {}) documentType={} sinceMs={}",
-            walletId,
-            ownerId.toString(), hex(ownerId.toBuffer()),
-            contract.toString(), hex(contract.toBuffer()),
-            SdkTxMetadataDecryptMapping.DOCUMENT_TYPE, 0L
-        )
+        // The payload is base64-encoded plaintext. Only emit aggregate outcomes, even in debug.
         val docs = try {
             val fetchJson = source.fetchEncryptedDocuments(
                 walletIdHex = walletId,
@@ -344,22 +315,12 @@ class SdkTxMetadataDecryptProbe internal constructor(
                 documentType = SdkTxMetadataDecryptMapping.DOCUMENT_TYPE,
                 sinceMs = 0
             )
-            log.info("fetch returned raw JSON ({} chars): {}", fetchJson.length, fetchJson)
-            val parsed = SdkTxMetadataDecryptMapping.docResults(fetchJson)
-            if (parsed == null) {
-                log.error("parse stage: fetch JSON root is not an array (see raw JSON above)")
-                return failed("SDK fetch returned a malformed payload", null)
-            }
-            log.info("parse stage: fetch JSON parsed, {} element(s) in array", parsed.size)
-            parsed
+            SdkTxMetadataDecryptMapping.docResults(fetchJson)
+                ?: return failed("SDK fetch returned a malformed payload", null)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            // Log the throwable EXPLICITLY (class + message + full stack
-            // trace) — the contained status line alone hides the cause.
-            log.error("fetch stage threw ${t.javaClass.name}: ${t.message}", t)
             return failed("SDK fetch failed", t)
         }
-        docs.forEach { log.info(SdkTxMetadataDecryptMapping.docLine(it)) }
 
         // The legacy expected count — contained: an unreachable legacy path
         // downgrades the verdict to PARTIAL/FAILED instead of aborting.
@@ -367,7 +328,7 @@ class SdkTxMetadataDecryptProbe internal constructor(
             legacyDocumentCount(ownerId)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            log.warn("legacy txMetadata fetch failed; expected count unknown", t)
+            log.warn("Legacy metadata count unavailable ({})", t.javaClass.simpleName)
             null
         }
 
@@ -382,30 +343,17 @@ class SdkTxMetadataDecryptProbe internal constructor(
     }
 
     private fun notRun(reason: String, cause: Throwable?): String {
-        // Explicit throwable overload — never rely on slf4j's trailing-
-        // throwable heuristic to surface the stack trace.
-        if (cause == null) {
-            log.info("decrypt proof not run ($reason)")
-        } else {
-            log.info("decrypt proof not run ($reason) — cause ${cause.javaClass.name}: ${cause.message}", cause)
-        }
+        log.info("Decrypt proof skipped ({}, {})", reason, cause?.javaClass?.simpleName ?: "preflight")
         return "not run: $reason"
     }
 
     private fun failed(reason: String, cause: Throwable?): String {
-        if (cause == null) {
-            log.error("decrypt proof failed ($reason)")
-        } else {
-            log.error("decrypt proof failed ($reason) — cause ${cause.javaClass.name}: ${cause.message}", cause)
-        }
+        log.error("Decrypt proof failed ({}, {})", reason, cause?.javaClass?.simpleName ?: "invalid payload")
         return "failed: $reason"
     }
 
     companion object {
         /** Distinctive tag: `adb logcat`-greppable proof trail. */
         private val log = LoggerFactory.getLogger("TxMetaDecryptProof")
-
-        private fun hex(bytes: ByteArray): String =
-            bytes.joinToString("") { "%02x".format(it) }
     }
 }

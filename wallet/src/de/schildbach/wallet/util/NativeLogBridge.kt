@@ -31,7 +31,7 @@ import java.io.IOException
  * `Config::default().with_max_level(Info).with_tag("DashSDK")`. That forwards
  * the whole Rust `log` facade to **logcat and nowhere else**. The app's own
  * pipeline is a separate logback [ch.qos.logback.core.rolling.RollingFileAppender]
- * writing `files/log/wallet.log` (see `WalletApplication.initLogging`), and
+ * writing `files/log/v2/wallet.log` (see `WalletApplication.initLogging`), and
  * `wallet.log` is what the support report attaches. Net effect before this
  * bridge: a remote tester's uploaded report contained ZERO Rust lines, so the
  * SDK's runtime behaviour was invisible for anyone we cannot run `adb logcat`

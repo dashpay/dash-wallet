@@ -92,7 +92,7 @@ class PrivateMemoViewModel @Inject constructor(
     } catch (e: CancellationException) {
         throw e
     } catch (t: Throwable) {
-        log.error("failed to load SDK detail for memo fallback {}", txId, t)
+        log.error("Failed to load SDK detail for memo fallback ({})", t.javaClass.simpleName)
         null
     }
 

@@ -728,7 +728,7 @@ class SdkTxDetailProvider internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn("SDK store lookup for metadata of {} failed", txIdDisplayHex, e)
+            log.warn("SDK store metadata lookup failed ({})", e.javaClass.simpleName)
             null
         }
     }
@@ -786,7 +786,7 @@ class SdkTxDetailProvider internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn("SDK store batch lookup for metadata of {} txid(s) failed", txIds.size, e)
+            log.warn("SDK store batch metadata lookup failed for {} rows ({})", txIds.size, e.javaClass.simpleName)
             emptyMap()
         }
     }
