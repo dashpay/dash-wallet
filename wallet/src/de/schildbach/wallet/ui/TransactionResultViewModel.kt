@@ -416,6 +416,9 @@ class TransactionResultViewModel @Inject constructor(
             when (sdkPresenceOf(txId)) {
                 SdkTxPresence.ABSENT -> {
                     val tx = walletData.wallet?.getTransaction(txId) ?: return false
+                    // The dashj read can wait behind its wallet lock, and the SDK may have recorded
+                    // the transaction meanwhile: its copy, not the frozen dashj one, if so.
+                    if (sdkPresenceOf(txId) != SdkTxPresence.ABSENT) continue
                     showDashjTransaction(tx)
                     return true
                 }

@@ -294,6 +294,31 @@ class TransactionResultViewModelSourceTest {
     }
 
     @Test
+    fun `after the cutover a transaction the SDK records while dashj is read shows the SDK's copy`() {
+        // Reading dashj can wait behind its wallet lock; the SDK may record the transaction then.
+        var stored: SdkTxDetail? = null
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } answers { stored }
+        var answers = 0
+        coEvery { sdkTxDetailProvider.presenceOf(txId.toTxId()) } answers {
+            if (++answers == 1) SdkTxPresence.ABSENT else SdkTxPresence.HELD
+        }
+        val tx = mockk<Transaction>(relaxed = true)
+        every { tx.txId } returns txId
+        val wallet = mockk<Wallet>()
+        every { wallet.getTransaction(txId) } answers {
+            stored = detail() // recorded while dashj was read
+            tx
+        }
+        every { walletData.wallet } returns wallet
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId)
+
+        assertEquals(detail(), vm.sdkTxDetail.awaitValue())
+        assertNull(vm.transaction.value)
+    }
+
+    @Test
     fun `the display cache's refresh signal re-reads a row whose change Room did not report`() {
         var stored = detail(L1TxUiStatus.PENDING)
         coEvery { sdkTxDetailProvider.load(txId.toString()) } answers { stored }

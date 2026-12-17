@@ -1,0 +1,90 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+package de.schildbach.wallet.ui.dashpay.transactions
+
+import androidx.arch.core.executor.testing.InstantTaskExecutorRule
+import de.schildbach.wallet.util.toTxId
+import io.mockk.coEvery
+import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import org.bitcoinj.core.Sha256Hash
+import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.services.TransactionMetadataProvider
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TestRule
+
+/** The private-note dialog's model: its reads and writes can wait behind the dashj wallet lock. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class PrivateMemoViewModelTest {
+    @get:Rule
+    val instantTaskExecutorRule: TestRule = InstantTaskExecutorRule()
+
+    private val txId = Sha256Hash.wrap("ab".repeat(32))
+    private val metadataProvider = mockk<TransactionMetadataProvider>(relaxed = true)
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    @Test
+    fun `a note typed while the stored one loads is kept`() = runBlocking {
+        val stored = CompletableDeferred<TransactionMetadata?>()
+        coEvery { metadataProvider.getTransactionMetadata(txId.toTxId()) } coAnswers { stored.await() }
+        val viewModel = PrivateMemoViewModel(metadataProvider, mockk(relaxed = true))
+        viewModel.init(txId)
+
+        viewModel.memo.value = "rent"
+        stored.complete(TransactionMetadata(txId.toTxId(), 0L, org.dash.wallet.common.money.Coin.ZERO, org.dash.wallet.common.transactions.TransactionCategory.Sent, memo = "old"))
+        withTimeout(5_000) { while (viewModel.canSave.value != true) kotlinx.coroutines.delay(10) }
+
+        assertEquals("rent", viewModel.memo.value)
+        assertTrue(viewModel.canSave.value == true)
+    }
+
+    @Test
+    fun `a note is saved off the main thread`() = runBlocking {
+        coEvery { metadataProvider.getTransactionMetadata(txId.toTxId()) } returns null
+        var savedOn: Thread? = null
+        coEvery { metadataProvider.setTransactionMemo(any(), any(), any()) } answers { savedOn = Thread.currentThread() }
+        val viewModel = PrivateMemoViewModel(metadataProvider, mockk(relaxed = true))
+        viewModel.init(txId)
+
+        viewModel.memo.value = "rent"
+        viewModel.saveMemo()
+
+        assertNotEquals(Thread.currentThread(), savedOn)
+    }
+}

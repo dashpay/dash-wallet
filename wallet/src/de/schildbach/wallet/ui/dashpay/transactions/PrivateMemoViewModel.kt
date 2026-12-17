@@ -80,7 +80,13 @@ class PrivateMemoViewModel @Inject constructor(
             val existing = withContext(Dispatchers.IO) { metadataProvider.getTransactionMetadata(txId.toTxId()) }
             if (existing != null) {
                 initialMemo = existing.memo
-                memo.value = initialMemo
+                // The dialog is editable while this read waits: a note typed meanwhile stays.
+                val typed = memo.value
+                if (typed.isNullOrEmpty()) {
+                    memo.value = initialMemo
+                } else {
+                    canSave.value = isMemoChanged && typed.length <= MAX_MEMO_CHARS
+                }
             } else {
                 // No dashj-derived row: this is an SDK-only tx (or one with no
                 // metadata yet). Prepare an SDK fallback row so a saved memo has
@@ -105,7 +111,10 @@ class PrivateMemoViewModel @Inject constructor(
             val memo = memo.value
 
             if (txId != null && memo != null && memo.length <= MAX_MEMO_CHARS) {
-                metadataProvider.setTransactionMemo(txId.toTxId(), memo, fallbackMetadata = sdkFallback)
+                // Off the main thread: making a missing row reads the dashj wallet, under its lock.
+                withContext(Dispatchers.IO) {
+                    metadataProvider.setTransactionMemo(txId.toTxId(), memo, fallbackMetadata = sdkFallback)
+                }
             }
         }
     }
