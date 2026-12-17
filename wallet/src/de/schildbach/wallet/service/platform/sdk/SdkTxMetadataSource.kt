@@ -57,7 +57,7 @@ interface SdkTxMetadataSource {
     /**
      * The addresses [txId] spends from and pays to: the wallet's addresses of the spent
      * inputs and every standard output address, or null when the SDK store cannot serve
-     * the transaction.
+     * the transaction. Never starts the SDK.
      */
     suspend fun addressesOf(txId: TxId): SdkTxAddresses? = null
 }

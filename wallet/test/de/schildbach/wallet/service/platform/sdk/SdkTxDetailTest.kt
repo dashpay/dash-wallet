@@ -305,9 +305,10 @@ class SdkTxDetailTest {
     }
 
     @Test
-    fun `an address mark sees every standard output, even where the shown recipients are withheld`() {
+    fun `an address mark sees every standard output, read without starting the SDK`() {
         // A deposit to a marked exchange address next to a P2PK-like output: the sheet withholds
         // its recipients, but the mark (Transfer Out) is matched against every standard output.
+        // A metadata read can run once per transaction, so it never starts the SDK.
         val mixed = DecodedTransaction(
             txid = decoded.txid,
             inputs = decoded.inputs,
@@ -317,17 +318,36 @@ class SdkTxDetailTest {
                 decoded.outputs[1]
             )
         )
+        val entity = mockk<TransactionEntity> {
+            every { txid } returns decoded.txid
+            every { transactionData } returns rawTxBytes
+            every { netAmount } returns -71_247L
+            every { fee } returns 247L
+            every { context } returns 1
+            every { direction } returns 1 // outgoing
+            every { firstSeen } returns 1_770_000_000L
+            every { blockTimestamp } returns 0
+        }
+        val db = mockk<DashDatabase> {
+            every { transactionDao() } returns mockk<TransactionDao> { coEvery { getByTxid(any()) } returns entity }
+            every { txoDao() } returns mockk { coEvery { getByOutpoint(any()) } returns null }
+        }
+        val sdkService = mockk<DashSdkService> { every { databaseOrNull() } returns db }
+        val provider = SdkTxDetailProvider(sdkService, mockk(), mockk(relaxed = true)) { _, _ -> null }
+        val txId = org.dash.wallet.common.data.TxId.wrap(org.bitcoinj.core.Sha256Hash.wrap(decoded.txidDisplayHex).bytes)
 
-        val detail = buildSdkTxDetail(
-            record = record(netAmountDuffs = -71_247, directionCode = 1),
-            decoded = mixed,
-            myOutputAddresses = setOf(changeAddress),
-            inputTxoAddresses = listOf(null),
-            inputTxoValues = listOf(null)
-        )
+        mockkObject(TransactionDecoder)
+        try {
+            every { TransactionDecoder.decode(any(), any()) } returns mixed
 
-        assertEquals(emptyList<String>(), detail.outputAddresses)
-        assertEquals(listOf(recipientAddress, changeAddress), detail.allOutputAddresses)
+            val addresses = runBlocking { provider.addressesOf(txId) }
+
+            assertNotNull(addresses)
+            assertEquals(listOf(recipientAddress, changeAddress), addresses!!.outputAddresses)
+            coVerify(exactly = 0) { sdkService.ensureStarted() }
+        } finally {
+            unmockkObject(TransactionDecoder)
+        }
     }
 
     @Test
