@@ -4,7 +4,7 @@
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
-**Status:** The migration branch includes wallet PR #1834 at `61f0a6f2724c`. Production restore uses int05 generic search and passes the last document ID to `startAfter` on each full page. The wallet derives each document’s AES key with the bound int05 wallet, decodes version 0 CBOR and version 1 protobuf, and commits each document in one Room transaction. The Android compatibility fixture compares 101 documents sharing one timestamp with the legacy wallet. The production publisher now uses the same key helper and int05 generic create. The legacy wallet fetched and decrypted a document written by this publisher on testnet. [Wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834)
+**Status:** The migration branch includes wallet PR #1834 at `61f0a6f2724c`. Production restore uses int05 generic search and passes the last document ID to `startAfter` on each full page. The wallet derives each document’s AES key with the bound int05 wallet, decodes version 0 CBOR and version 1 protobuf, and commits each document in one Room transaction. The Android compatibility fixture compares 101 documents sharing one timestamp with the legacy wallet. The production publisher now uses the same key helper and int05 generic create. Testnet checks passed in both directions. The legacy wallet decrypted an int05 upload, and a [fresh int05 seed restore](#legacy-testnet-write-and-fresh-int05-seed-restore-2026-12-16) recovered all 19 fields of a legacy upload. [Wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834)
 
 ## Current state and decisions
 
@@ -140,6 +140,37 @@ The production reader checks the bound SDK wallet manages the document owner. It
 | Controlled legacy-format documents | The int05 restore decoded 50 CBOR and 51 protobuf documents with identical timestamps, across pages of 100 and 1. All 105 items matched `BlockchainIdentity.decryptTxMetadata` in document and item order. Documents 100 and 101 each contained all 19 fields in one item plus sparse items. Checks include transaction ID byte order, timestamp, exchange rate, currency, gift-card fields, the nested map, and absent versus explicitly empty values. For an explicitly encoded timestamp of zero, both readers report an absent timestamp in CBOR and a present zero in protobuf. [Fixture](../wallet/androidTest/de/schildbach/wallet/service/platform/sdk/TxMetadataTiedRestoreTest.kt) |
 | Existing testnet protobuf document | The production restore query and the legacy reader independently fetched and decoded `HfNSs3JmrqZwna9QDoa2EbhmL7jtC7aybsRx8xaLEJ6s`. The complete item matched, including the known memo and transaction ID. The readback command above uses the confirmed document ID. [Live comparison](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataGenericCreateTest.kt) |
 | Failure handling | A truncated envelope left the following valid document readable. An unavailable wallet key propagated as a restore failure. A malformed final row on a full page still supplied the exclusive ID cursor for the next page. [Paging tests](../wallet/test/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueriesTest.kt) |
+
+## Legacy testnet write and fresh int05 seed restore, 2026-12-16
+
+The [Android integration test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataLegacySeedRestoreTest.kt) called the legacy 5.1.0 `BlockchainIdentity.publishTxMetaData` with one synthetic version 1 protobuf item. Int05 found the document by its unused encryption index. The legacy client fetched it by ID, checked the owner, contract, revision, key indices and identical encrypted bytes, then decrypted it. A later read-only lookup found the same single document.
+
+| Testnet evidence | Value |
+| --- | --- |
+| Document | `8HGEhourcqUXEtPskpWKFtZtVbXvzV1wPh7vH8XjHoaG` |
+| Owner | `HAJUwRRJhr2DFPD1Z4FhqatzAjJhdRpTVFiwh7GiwxyT` |
+| Fixture run | `1d862603-48dc-467b-9612-aeb916d6476b` |
+| Identity, root key and encryption indices | 0, 4 and 964630417 |
+| SDK | `5.2.0-int05-20261214.014846-1` |
+
+On a disposable read-only emulator copy, the test ran in a new process with the previous SDK database and encrypted SDK store set aside inside the app sandbox. The legacy wallet stayed intact. The test required zero loaded SDK wallets, bound the legacy seed locally and verified that the identity was absent before int05 discovered it from index zero. No mnemonic or private key was passed through ADB. The production reader started at timestamp zero, and the production importer and metadata provider used an empty, isolated Room database. The test suppressed icon downloads.
+
+We published the fixture once. Two fresh restores in separate app processes each applied 14 documents, skipped none and left the outgoing queue empty. All 132 focused JVM tests and four Android regression tests passed, including the 101-document timestamp tie case.
+
+Both readers matched the complete expected protobuf, including presence bits. The 19 fields cover the transaction ID, sent timestamp, memo, rate, currency, tax category, service, icon URL, card number, PIN, merchant name, original price, barcode value and format, merchant URL, `otherData` map, order, challenge and index. The test also checked transaction ID byte order, the full document row, the UI transaction fields, the gift card and an empty outgoing queue. Android decodes `otherData` but has no Room column for it. The test verified that map before import.
+
+To repeat the restore, use a disposable testnet installation with the same legacy wallet and empty int05 stores. The test fails if an SDK wallet is already loaded. With the focused test APK installed, use the recorded fixture to avoid spending credits.
+
+```sh
+adb -s "$SERIAL" shell am instrument -w \
+  -e class de.schildbach.wallet.service.platform.TxMetadataLegacySeedRestoreTest \
+  -e legacyPhase restore -e legacyRun 1d862603-48dc-467b-9612-aeb916d6476b \
+  -e legacyOwner HAJUwRRJhr2DFPD1Z4FhqatzAjJhdRpTVFiwh7GiwxyT \
+  -e legacyDocument 8HGEhourcqUXEtPskpWKFtZtVbXvzV1wPh7vH8XjHoaG \
+  hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+For a new fixture, use `legacyPhase publish` with a fresh UUID and the funded testnet owner at identity index zero. Only that phase submits a document. If the outcome is ambiguous, use `legacyPhase lookup` with the same UUID and owner to look up the original submission. Use the returned document ID for the restore phase.
 
 ## Atomic restore after process death, 2026-12-16
 
@@ -357,7 +388,8 @@ done
 
 - [ ] Verify the legacy wallet-utils system contract (`7CSFGeF4WNzgDmx94zwvHkYaG3Dx4XEe5LFsFgJswLbm` on testnet and mainnet) on each supported network and its `keyIndex`, `encryptionKeyIndex`, `encryptedMetadata` fields, 32–4096-byte encrypted payload bound, and `($ownerId, $updatedAt)` index. Confirm that no contract change is needed for existing documents.
 - [x] Compare legacy-encoded version 0 CBOR and version 1 protobuf fixtures, multiple-item batches, nondefault key indices, key bytes, envelope layout and transaction ID byte order with the legacy implementation. [Restore field parity](#restore-field-parity-2026-12-15)
-- [ ] Capture archived documents originally published by the legacy client with known plaintext and repeat the comparison after a fresh seed restore.
+- [x] Record a legacy-published testnet fixture with known plaintext and compare it after a [fresh seed restore](#legacy-testnet-write-and-fresh-int05-seed-restore-2026-12-16).
+- [ ] Repeat the seed restore comparison with archived legacy documents that have known plaintext. The new live fixture covers version 1 protobuf. Version 0 CBOR has controlled fixture coverage.
 - [x] Define the restore acceptance case: more than 100 documents, including more than 100 with the same `$updatedAt`, must all be fetched exactly once per sweep. A restart and a later update must not lose or duplicate metadata.
 
 ### 2. Prove the generic document route with the pinned SDK
@@ -413,7 +445,7 @@ done
 
 ### 8. Verification and rollout gate
 
-- [ ] Cross-version tests: legacy Android write → new Android restore; new Android write → legacy Android read; app restart, seed restore, offline/retry, and >100-document pagination with timestamp ties. Include a live testnet document created by the old client.
+- [x] Verify [legacy Android write → int05 seed restore](#legacy-testnet-write-and-fresh-int05-seed-restore-2026-12-16) and [int05 write → legacy Android read](#production-publisher-and-legacy-testnet-readback-2026-12-15) on testnet. Exercise restart, offline recovery and 101 documents sharing one timestamp. Replay of unresolved broadcasts remains a separate rollout gate.
 - [ ] Test no plaintext metadata appears in Platform document properties, logs, or persisted query/debug output. Verify decryption failures do not prevent later pages from being fetched.
 - [ ] Check Swift generic `documentList` with 101+ documents if this work changes the shared query FFI. Separately confirm any iOS txMetadata consumer can read documents written by the new Android codec before declaring cross-client write compatibility.
 - [ ] Gate production cutover on a complete restore, decryption/field parity, safe partial-publish recovery, and a verified pinned SDK build. Open and track a Platform PR only for a demonstrated SDK gap; keep the Android work on the canonical `dashpay/dash-wallet` branch.

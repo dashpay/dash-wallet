@@ -6,6 +6,7 @@ import dagger.hilt.components.SingletonComponent
 import de.schildbach.wallet.database.AppDatabase
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.service.platform.sdk.DashSdkService
+import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataSource
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import org.dash.wallet.common.services.TransactionMetadataProvider
 
@@ -17,6 +18,7 @@ interface TxMetadataTestEntryPoint {
     fun metadataProvider(): TransactionMetadataProvider
     fun config(): DashPayConfig
     fun sdkService(): DashSdkService
+    fun metadataSource(): SdkTxMetadataSource
     fun identityRepository(): IdentityRepository
     fun platformRepo(): PlatformRepo
 }
