@@ -86,6 +86,7 @@ import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceOpening
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceSheet
+import de.schildbach.wallet.ui.payments.username.UsernamePayAmountFragment
 import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet.ui.transactions.TransactionDetailsDialogFragment
@@ -157,7 +158,11 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
             val contactUserId = bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USER_ID)
             when (bundle.getString(ContactPayChoiceSheet.KEY_CHOICE)) {
                 ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) startPayActivity(contactUserId)
-                ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.showShieldedComingSoon(requireActivity())
+                ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.shieldedRecipientOf(bundle)?.let {
+                    // As Core's startPayActivity: through MainActivity's nav_home, whichever screen showed this sheet.
+                    UsernamePayAmountFragment.open(requireActivity(), it)
+                    dismiss()
+                }
             }
         }
     }

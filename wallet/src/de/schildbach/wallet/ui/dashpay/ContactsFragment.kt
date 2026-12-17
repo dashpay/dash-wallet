@@ -45,6 +45,7 @@ import de.schildbach.wallet.ui.payments.PaymentsFragment.Companion.ARG_SOURCE
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceOpening
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceSheet
+import de.schildbach.wallet.ui.payments.username.UsernamePayAmountFragment
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet.ui.util.InputParser
 import de.schildbach.wallet_test.R
@@ -155,7 +156,9 @@ class ContactsFragment : Fragment(),
             val contactUserId = bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USER_ID)
             when (bundle.getString(ContactPayChoiceSheet.KEY_CHOICE)) {
                 ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) payOnCore(contactUserId)
-                ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.showShieldedComingSoon(requireActivity())
+                ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.shieldedRecipientOf(bundle)?.let {
+                    UsernamePayAmountFragment.open(requireActivity(), it)
+                }
             }
         }
         // blockchainIdentity LiveData is populated asynchronously from DataStore.
