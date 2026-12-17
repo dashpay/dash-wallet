@@ -9,7 +9,7 @@
 ## Current state and decisions
 
 - Restore fetches all matching `wallet-utils.txMetadata` documents before importing any of them. A failed page propagates to the caller, so that attempt cannot advance the stored timestamp. A later incremental sweep keeps the existing inclusive lower bound and recent-update overlap. Fresh restores start at zero.
-- Restore uses `SdkTxMetadataKeys.withKey` and the wallet envelope decoder. The decoder reuses the existing CBOR parser, protobuf schema and item mappings. The separate `SdkTxMetadataSource` supplies local transaction rows for the importer. [Restore reader](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueries.kt)
+- Restore uses `SdkTxMetadataKeys.withKey` and the wallet envelope decoder. The wallet owns the metadata model, version 0 CBOR mapping and version 1 protobuf schema in the [codec module](../wallet/txmetadata-codec). The separate `SdkTxMetadataSource` supplies local transaction rows for the importer. [Restore reader](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueries.kt)
 - Contact requests use a dedicated Rust query that pages with `Start::StartAfter(document_id)`. Kotlin generic search now exposes that cursor in int05. The merged Kotlin PR leaves Swift’s generic `documentList` binding to separate work.
 - **Test the pinned SDK's generic document read and create route first.** Record an end-to-end failure before requesting any SDK change. If complete restore cannot be built with that route, request only the missing query capability; if legacy key derivation cannot be reproduced with the current wallet APIs, request only the missing derivation capability. Keep the txMetadata codec and sync orchestration in the Android wallet. The earlier encrypted-document work in [Platform #4277](https://github.com/dashpay/platform/pull/4277) was reverted by [#4279](https://github.com/dashpay/platform/pull/4279); [#4243](https://github.com/dashpay/platform/pull/4243) did not merge. Do not assume those APIs exist in the pinned AAR.
 
@@ -133,7 +133,7 @@ adb -s "$SERIAL" shell am instrument -w \
 
 ## Restore field parity, 2026-12-15
 
-The production reader checks the bound SDK wallet manages the document owner. It uses the document’s key indices to derive the key and reads the clear version byte, 16-byte IV and AES-CBC ciphertext. Version 0 decodes a CBOR list and version 1 decodes a protobuf batch. A malformed document is skipped by ID. A wallet binding or key resolver failure aborts the sweep before the caller imports any rows or advances its checkpoint. [Restore reader](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueries.kt) · [Envelope decoder](../wallet/src/de/schildbach/wallet/service/platform/sdk/TxMetadataDecoder.kt)
+The production reader checks the bound SDK wallet manages the document owner. It uses the document’s key indices to derive the key and reads the clear version byte, 16-byte IV and AES-CBC ciphertext. Version 0 decodes a CBOR list and version 1 decodes a protobuf batch. A malformed document is skipped by ID. A wallet binding or key resolver failure aborts the sweep before the caller imports any rows or advances its checkpoint. [Restore reader](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueries.kt) · [Envelope decoder](../wallet/txmetadata-codec/src/main/kotlin/org/dash/wallet/txmetadata/TxMetadataCodec.kt)
 
 | Android check | Result |
 | --- | --- |
@@ -400,6 +400,15 @@ adb -s "$SERIAL" shell am instrument -w -e checkSupportReport true \
   hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
+## Wallet-owned metadata codec, 2026-12-16
+
+The [codec module](../wallet/txmetadata-codec) builds without either Platform SDK. It owns the 19-field item model, the read-only CBOR mapping, the [protobuf schema](../wallet/txmetadata-codec/src/main/proto/tx_metadata.proto), batching and the AES envelope. Int05 still handles Platform queries, key derivation and document creation. Only the Android compatibility tests use the legacy txMetadata models and codec.
+
+- Run `./gradlew :wallet:txmetadata-codec:test` for independent wire samples, optional field presence, unknown protobuf fields, malformed batches, IV renewal and document size limits.
+- The [Android comparison](../wallet/androidTest/de/schildbach/wallet/service/platform/sdk/TxMetadataTiedRestoreTest.kt) restored 50 version 0 and 51 version 1 legacy-encrypted documents with the same timestamp. The two three-item documents straddled the page boundary. All 105 items matched the legacy reader [field by field](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataCompatibility.kt), including transaction ID bytes, timestamp, Unicode, map entries, omitted fields and explicit defaults.
+- The legacy wallet also decrypted a three-item version 1 batch encrypted by the new writer. Version 0 coverage uses controlled fixtures. The wallet continues to publish only version 1.
+- The new codec passed both version 1 testnet readbacks without publishing again. Both readers agreed on the [int05 upload](#production-publisher-and-legacy-testnet-readback-2026-12-15). The [fresh seed restore](#legacy-testnet-write-and-fresh-int05-seed-restore-2026-12-16) matched all 19 fields of the legacy upload and imported 14 documents with zero skips. The Room checks cover the fields Android persists. The codec preserves `otherData` in memory, but the Room schema has no column for that map.
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
@@ -438,7 +447,8 @@ adb -s "$SERIAL" shell am instrument -w -e checkSupportReport true \
 - [x] Use the bound wallet and `SdkTxMetadataKeys.withKey` in the wallet codec to decrypt and decode version 0 CBOR and version 1 protobuf documents. Preserve all present metadata fields, especially memos, fiat exchange rates, tax/payment categories, service, sent time, and gift-card fields. Reject/record malformed or undecryptable documents without losing the rest of the page.
 - [x] Implement version 1 protobuf encoding, legacy AES-256-CBC envelope construction with a fresh IV, correct key indices, and document splitting so `encryptedMetadata` stays within the 4096-byte contract maximum. Keep encrypted content opaque to the Platform document API.
 - [x] Use generic create for the wallet-utils contract, parse the confirmed ID and verify the owner and revision. Allocate a random derivation index outside the observed indices for that root and the current batch set. Concurrent devices can choose the same index before either write is visible. Each encryption also generates an independent IV.
-- [ ] Put SDK fetch/create and the codec behind a narrow wallet-side source so the sync logic can be tested without native code. Replace the debug probe's unsupported fetch with a real read-only compatibility check once the generic route has passed its tests.
+- [x] Isolate the codec in a JVM module. The read-only diagnostic now uses the same paged SDK reader as restore and reports only counts and status.
+- [ ] Finish isolating SDK fetch and create so the complete sync flow can be tested without native code.
 
 ### 6. Replace metadata restore and incremental sync in the wallet
 
@@ -459,7 +469,8 @@ adb -s "$SERIAL" shell am instrument -w -e checkSupportReport true \
 - [x] Display pending upload confirmation, queued retries and active checks for `MAYBE_SENT`. Verify the status after a force-stop. [Restart test](#pending-publish-confirmation-2026-12-16)
 - [ ] For automatic completion when the first broadcast never arrived, expose entropy on generic wallet-managed create and persist a replayable signed transition (including its nonce) before dispatch. Repeat both disconnect cases against the published SDK on the supported protocol versions. Verify the owner gains exactly one document per batch even if both attempts reach a node.
 - [ ] On the next SDK upgrade, check whether Rust reports a retryable `NOT_SENT` for a transport failure during the initial document-create contract fetch. Remove the wallet’s version-specific match when the published AAR provides this signal.
-- [ ] After read/write parity is proven, remove the legacy metadata calls and related `org.dashj.platform` types from these paths. Then complete the wider #1540/#1541 dependency-removal checks; txMetadata alone is one blocker, not the whole cutover.
+- [x] Remove legacy txMetadata model and codec dependencies from production read and write paths. See [codec verification](#wallet-owned-metadata-codec-2026-12-16).
+- [ ] Complete the wider #1540/#1541 dependency removal, including shared identity, identifier and signing-key selection types.
 
 ### 8. Verification and rollout gate
 

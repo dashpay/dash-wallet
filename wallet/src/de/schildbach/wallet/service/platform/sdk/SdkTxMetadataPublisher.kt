@@ -17,7 +17,6 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
-import com.google.protobuf.CodedOutputStream
 import de.schildbach.wallet_test.BuildConfig
 import de.schildbach.wallet.service.platform.SystemContractIds
 import de.schildbach.wallet.service.platform.checkTxMetadataPublishActive
@@ -33,48 +32,13 @@ import org.dashj.platform.dashpay.BlockchainIdentity
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.sdk.Purpose
 import org.dashj.platform.sdk.SecurityLevel
-import org.dashj.platform.wallet.TxMetadataItem
-import org.dashj.platform.wallet.WalletUtils.TxMetadataBatch
+import org.dash.wallet.txmetadata.TxMetadataItem
+import org.dash.wallet.txmetadata.encryptTxMetadata
+import org.dash.wallet.txmetadata.txMetadataBatches
 import org.json.JSONObject
 import org.slf4j.LoggerFactory
 import java.security.SecureRandom
-import javax.crypto.Cipher
-import javax.crypto.spec.SecretKeySpec
 import javax.inject.Inject
-
-// A 4063-byte protobuf pads to 4064 bytes. The next block would overflow the
-// contract's 4096-byte limit once the clear version and 16-byte IV are added.
-private const val MAX_PROTOBUF_BYTES = 4063
-
-internal fun txMetadataBatches(items: List<TxMetadataItem>): List<TxMetadataBatch> = buildList {
-    var batch = TxMetadataBatch.newBuilder()
-    var size = 0
-    for (item in items) {
-        require(item.txId.size == 32)
-        val proto = item.toProtobuf()
-        val bytes = CodedOutputStream.computeMessageSize(TxMetadataBatch.ITEMS_FIELD_NUMBER, proto)
-        require(bytes <= MAX_PROTOBUF_BYTES) { "A txMetadata item exceeds the document size limit" }
-        if (size + bytes > MAX_PROTOBUF_BYTES) {
-            add(batch.build())
-            batch = TxMetadataBatch.newBuilder()
-            size = 0
-        }
-        batch.addItems(proto)
-        size += bytes
-    }
-    if (size > 0) add(batch.build())
-}
-
-internal fun encryptTxMetadata(batch: TxMetadataBatch, key: ByteArray): ByteArray {
-    val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"))
-    val plaintext = batch.toByteArray()
-    return try {
-        byteArrayOf(1) + cipher.iv + cipher.doFinal(plaintext)
-    } finally {
-        plaintext.fill(0)
-    }
-}
 
 internal fun txMetadataProperties(keyIndex: Int, index: Int, envelope: ByteArray): JSONObject =
     JSONObject().put("keyIndex", keyIndex).put("encryptionKeyIndex", index)

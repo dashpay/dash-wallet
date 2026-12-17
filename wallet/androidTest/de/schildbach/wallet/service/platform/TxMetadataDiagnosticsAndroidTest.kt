@@ -18,10 +18,9 @@ import de.schildbach.wallet.database.entity.TransactionMetadataCacheItem
 import de.schildbach.wallet.service.WalletTransactionMetadataProvider
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataDecryptProbe
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataDocument
-import de.schildbach.wallet.service.platform.sdk.TxMetadataDecryptProbeSource
-import de.schildbach.wallet.service.platform.sdk.decodeTxMetadata
-import de.schildbach.wallet.service.platform.sdk.encryptTxMetadata
-import de.schildbach.wallet.service.platform.sdk.txMetadataBatches
+import org.dash.wallet.txmetadata.decodeTxMetadata
+import org.dash.wallet.txmetadata.encryptTxMetadata
+import org.dash.wallet.txmetadata.txMetadataBatches
 import de.schildbach.wallet.service.platform.sdk.txMetadataProperties
 import de.schildbach.wallet.ui.more.ContactSupportViewModel
 import java.io.File
@@ -40,7 +39,7 @@ import org.dash.wallet.common.money.Coin
 import org.dash.wallet.common.transactions.TransactionCategory
 import org.dash.wallet.common.util.Constants
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.wallet.TxMetadataItem
+import org.dash.wallet.txmetadata.TxMetadataItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -128,22 +127,15 @@ class TxMetadataDiagnosticsAndroidTest {
             provider.syncTransaction(tx)
             assertTrue(Constants.PRIVATE_HTTP_CLIENT.interceptors.isEmpty())
 
-            // Probe payloads are plaintext in base64. Failures may contain raw JSON in nested causes.
+            // Exercise both probe outcomes without sending anything to Platform.
             var fail = false
-            val source = object : TxMetadataDecryptProbeSource {
-                override suspend fun boundWalletIdOrNull() = "txpriv-wallet"
-                override suspend fun isIdentityManaged(walletIdHex: String, identityId: ByteArray) = true
-                override suspend fun fetchEncryptedDocuments(
-                    walletIdHex: String, ownerId: ByteArray, contractId: ByteArray, documentType: String, sinceMs: Long
-                ): String {
-                    if (fail) throw IllegalArgumentException("txpriv-error", Exception(payload))
-                    return """[{"id":"txpriv-doc","payload":"$payload"}]"""
-                }
+            val probe = SdkTxMetadataDecryptProbe {
+                if (fail) throw IllegalArgumentException("txpriv-error", Exception(payload))
+                decodeTxMetadata(envelope, key).size
             }
-            val probe = SdkTxMetadataDecryptProbe(source, { owner.toString() }, { owner }, { 1 })
             assertTrue(probe.runProof().contains("verdict=PROVEN"))
             fail = true
-            assertTrue(probe.runProof().startsWith("failed:"))
+            assertTrue(probe.runProof().startsWith("SDK fetch failed"))
             val logged = output.toString()
             assertTrue(logged.contains("Platform metadata merged"))
             assertTrue(logged.contains("Failed to parse metadata exchange rate"))

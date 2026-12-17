@@ -60,10 +60,14 @@ import org.dashj.platform.sdk.KeyType
 import org.dashj.platform.sdk.platform.Platform
 import org.dashj.platform.wallet.TxMetadata
 import org.dashj.platform.wallet.TxMetadataItem
+import org.dash.wallet.txmetadata.encryptTxMetadata
+import org.dash.wallet.txmetadata.txMetadataBatches
+import de.schildbach.wallet.service.platform.assertMatchesLegacy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.Base64
@@ -182,12 +186,12 @@ class TxMetadataTiedRestoreTest {
             assertEquals(setOf(TIME), restored.keys.map { it.updatedAt }.toSet())
             for ((doc, actual) in docs.zip(restored.values)) {
                 val expected = identity.decryptTxMetadata(doc, null)
-                // TxMetadataItem.equals omits timestamp. Compare every protobuf field and presence bit.
-                assertEquals(expected.map { it.toProtobuf() }, actual.map { it.toProtobuf() })
+                assertEquals(expected.size, actual.size)
+                expected.zip(actual).forEach { (legacy, wallet) -> assertMatchesLegacy(legacy, wallet) }
             }
             for (index in listOf(100, 101)) {
                 val batch = restored.getValue(documents[index - 1])
-                assertEquals(fullItem(index).toProtobuf(), batch.first().toProtobuf())
+                assertMatchesLegacy(fullItem(index), batch.first())
                 assertEquals(null, batch[1].memo)
                 assertEquals("", batch[2].memo)
                 assertEquals(0, batch[2].index)
@@ -197,6 +201,32 @@ class TxMetadataTiedRestoreTest {
             val good = documents.last()
             val bad = SdkTxMetadataDocument("truncated", null, TIME, good.keyIndex, good.encryptionKeyIndex, byteArrayOf(1))
             assertEquals(listOf(good), listOf(bad, good).decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0).keys.toList())
+        }
+    }
+
+    @Test
+    fun legacyWalletDecryptsWalletEncodedBatchWithAllFields() = runBlocking {
+        withEncryptedFixtures { _, identity, docs, resolver ->
+            val original = docs.last()
+            val source = SdkTxMetadataDocument(
+                original.id, null, TIME, original.keyIndex, original.encryptionKeyIndex, original.encryptedMetadata
+            )
+            val items = listOf(source).decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0).values.single()
+            val batch = txMetadataBatches(items).single()
+            val envelope = SdkTxMetadataKeys.withKey(
+                resolver, WALLET_ID, Network.TESTNET, 0, original.keyIndex, original.encryptionKeyIndex
+            ) { key -> encryptTxMetadata(batch, key) }
+            assertEquals(TxMetadataDocument.VERSION_PROTOBUF, envelope.first().toInt())
+            assertFalse(original.encryptedMetadata.contentEquals(envelope))
+            val contract = DataContract(mapOf("\$id" to contractId, "ownerId" to ByteArray(32), "documents" to hashMapOf<String, Any?>()))
+            val fields = mapOf(
+                "\$id" to id(102), "\$ownerId" to owner, "\$type" to "txMetadata", "\$dataContractId" to contractId,
+                "\$updatedAt" to TIME, "keyIndex" to original.keyIndex.toLong(),
+                "encryptionKeyIndex" to original.encryptionKeyIndex.toLong(), "encryptedMetadata" to envelope
+            )
+            val result = identity.decryptTxMetadata(TxMetadataDocument(Document(fields, contract)), null)
+            assertEquals(3, result.size)
+            result.zip(items).forEach { (legacy, wallet) -> assertMatchesLegacy(legacy, wallet) }
         }
     }
 

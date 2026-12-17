@@ -45,7 +45,7 @@ import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.money.Coin
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dash.wallet.common.transactions.TransactionCategory
-import org.dashj.platform.wallet.TxMetadataItem
+import org.dash.wallet.txmetadata.TxMetadataItem
 import org.slf4j.LoggerFactory
 
 /** Use the same pending items for SDK prefetch and import, including gaps left by older wallets. */

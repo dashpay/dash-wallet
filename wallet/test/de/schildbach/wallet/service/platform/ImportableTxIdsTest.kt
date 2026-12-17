@@ -19,7 +19,7 @@ package de.schildbach.wallet.service.platform
 import de.schildbach.wallet.util.toTxId
 import kotlinx.coroutines.test.runTest
 import org.bitcoinj.core.Sha256Hash
-import org.dashj.platform.wallet.TxMetadataItem
+import org.dash.wallet.txmetadata.TxMetadataItem
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

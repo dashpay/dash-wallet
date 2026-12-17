@@ -25,7 +25,7 @@ import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
-import org.dashj.platform.wallet.TxMetadataItem
+import org.dash.wallet.txmetadata.TxMetadataItem
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith

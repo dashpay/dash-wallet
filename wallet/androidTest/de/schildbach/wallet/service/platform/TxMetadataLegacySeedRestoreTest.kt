@@ -159,7 +159,7 @@ class TxMetadataLegacySeedRestoreTest {
                 val (doc, items) = decoded.entries.single { it.key.id == id }
                 assertEquals(index, doc.encryptionKeyIndex)
                 assertEquals(TxMetadataDocument.VERSION_PROTOBUF, doc.encryptedMetadata.first().toInt())
-                assertEquals(item.toProtobuf(), items.single().toProtobuf())
+                assertMatchesLegacy(item, items.single())
                 updated = doc.updatedAt
                 Log.i(tag, "int05 decoded all 19 fields document=$id")
                 decoded

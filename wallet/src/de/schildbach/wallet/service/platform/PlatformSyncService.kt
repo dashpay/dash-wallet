@@ -110,7 +110,7 @@ import org.dashj.platform.dpp.voting.ContestedDocumentResourceVotePoll
 import org.dashj.platform.sdk.platform.DomainDocument
 import org.dashj.platform.sdk.platform.Names
 import org.dashj.platform.wallet.IdentityVerify
-import org.dashj.platform.wallet.TxMetadataItem
+import org.dash.wallet.txmetadata.TxMetadataItem
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import java.util.Date

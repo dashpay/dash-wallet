@@ -17,7 +17,7 @@ import org.dashfoundation.dashsdk.Network
 import org.dashj.platform.contracts.wallet.TxMetadataDocument
 import org.dashj.platform.dapiclient.model.DocumentQuery
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.wallet.TxMetadataItem
+import org.dash.wallet.txmetadata.TxMetadataItem
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -98,7 +98,7 @@ class TxMetadataGenericCreateTest {
         val item = identity.decryptTxMetadata(fetched, encryptionKey).single()
         // The earlier legacy-encrypted fixture contains just the transaction ID and memo.
         if (id.toString() != "HfNSs3JmrqZwna9QDoa2EbhmL7jtC7aybsRx8xaLEJ6s") {
-            assertEquals(fixture.toProtobuf(), item.toProtobuf())
+            assertMatchesLegacy(item, fixture)
         }
         assertTrue(publisher.hasPublished(owner, Sha256Hash.of(fetched.encryptedMetadata).toString()))
         assertArrayEquals(txId, item.txId)
@@ -106,7 +106,7 @@ class TxMetadataGenericCreateTest {
         val restored = SdkTxMetadataQueries(service, SystemContractIds(params))
             .fetch(owner, identity.index, checkNotNull(fetched.updatedAt))
             .entries.single { it.key.id == fetched.id }
-        assertEquals(item.toProtobuf(), restored.value.single().toProtobuf())
+        assertMatchesLegacy(item, restored.value.single())
         Log.i(TAG, "SDK restore and legacy wallet decoded the same fields for document=$id")
     }
 

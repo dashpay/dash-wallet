@@ -30,7 +30,8 @@ import org.dashfoundation.dashsdk.Sdk
 import org.dashfoundation.dashsdk.ffi.NativeMnemonicBridge
 import org.dashfoundation.dashsdk.security.MnemonicResolverAndPersister
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.wallet.TxMetadataItem
+import org.dash.wallet.txmetadata.TxMetadataItem
+import org.dash.wallet.txmetadata.decodeTxMetadata
 import org.slf4j.LoggerFactory
 import java.util.Base64
 import javax.inject.Inject

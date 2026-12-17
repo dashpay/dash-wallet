@@ -29,7 +29,7 @@ import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.money.Coin
 import org.dash.wallet.common.transactions.TransactionCategory
 import org.dashfoundation.dashsdk.Network
-import org.dashj.platform.wallet.TxMetadataItem
+import org.dash.wallet.txmetadata.TxMetadataItem
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
