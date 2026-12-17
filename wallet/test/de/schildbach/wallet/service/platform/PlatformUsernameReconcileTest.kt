@@ -168,7 +168,7 @@ class PlatformUsernameReconcileTest {
         coVerify(exactly = 1) { identityRepository.updateBlockchainIdentityDataIfUnchanged(data, any()) }
         // The local profile row picks up the confirmed name.
         coVerify(exactly = 1) {
-            dashPayProfileDao.insert(match<DashPayProfile> { it.username == "test12345" })
+            dashPayProfileDao.updateUsernameIfEmpty(myUserId, "test12345")
         }
     }
 
@@ -390,7 +390,7 @@ class PlatformUsernameReconcileTest {
 
         service().checkUsernameVotingStatus()
         store.awaitWriteAttempt()
-        coVerify(timeout = 5_000) { dashPayProfileDao.insert(match { it.username == "alice" }) }
+        coVerify(timeout = 5_000) { dashPayProfileDao.updateUsername(myUserId, "alice") }
 
         assertEquals(UsernameRequestStatus.APPROVED, store.record.usernameRequested)
         assertEquals(IdentityCreationState.DONE, store.record.creationState)

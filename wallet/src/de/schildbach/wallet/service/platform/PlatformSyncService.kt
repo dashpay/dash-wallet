@@ -1807,11 +1807,13 @@ class PlatformSynchronizationService @Inject constructor(
                         if (nameDocument != null) {
                             val username = nameDocument.label
                             val identityIdForName = platformRepo.getIdentityForName(nameDocument)
-                            dashPayProfileDao.insert(
+                            // A blank row (version 0): never replaces a profile already held.
+                            dashPayProfileDao.insertIfNewer(
                                 DashPayProfile(
                                     identityIdForName.toString(),
                                     username
-                                )
+                                ),
+                                usernameIsCurrent = true
                             )
                         } else {
                             log.info("no username found for $identityId")
@@ -1867,7 +1869,8 @@ class PlatformSynchronizationService @Inject constructor(
             DashPayProfile(identityId.toString(), username)
         }
 
-        dashPayProfileDao.insert(profile)
+        // Fetched in this pass with its name: versioned, so a stale fetch never overwrites a newer row.
+        dashPayProfileDao.insertIfNewer(profile, usernameIsCurrent = true)
         if (checkingIntegrity) {
             log.info("check database integrity: adding missing profile $username:$id")
         }
@@ -3129,7 +3132,7 @@ class PlatformSynchronizationService @Inject constructor(
         confirmedName?.let { name ->
             identityRepository.getLocalUserProfile()?.let { profile ->
                 if (profile.username.isEmpty()) {
-                    dashPayProfileDao.insert(profile.copy(username = name))
+                    dashPayProfileDao.updateUsernameIfEmpty(profile.userId, name)
                 }
             }
         }
@@ -3219,7 +3222,7 @@ class PlatformSynchronizationService @Inject constructor(
                 if (!changed || !updateIfUnchanged(loaded, identityData)) return
                 if (won) {
                     identityRepository.getLocalUserProfile()?.let {
-                        dashPayProfileDao.insert(it.copy(username = identityData.username!!))
+                        dashPayProfileDao.updateUsername(it.userId, identityData.username!!)
                     }
                 }
             }

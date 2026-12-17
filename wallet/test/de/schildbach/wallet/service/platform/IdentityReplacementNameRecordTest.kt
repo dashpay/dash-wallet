@@ -309,7 +309,7 @@ class IdentityReplacementNameRecordTest {
 
         io.mockk.coVerify {
             // DashPayProfile.equals ignores the username: match it explicitly
-            profileDao.insert(match { it.userId == identityId && it.username == "replacement22" })
+            profileDao.insertIfNewer(match { it.userId == identityId && it.username == "replacement22" }, true)
         }
     }
 }

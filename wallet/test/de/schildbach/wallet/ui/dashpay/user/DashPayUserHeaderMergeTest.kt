@@ -18,72 +18,55 @@
 package de.schildbach.wallet.ui.dashpay.user
 
 import de.schildbach.wallet.data.UsernameSearchResult
+import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
+import io.mockk.mockk
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Test
 
-/** MO-1244 AC3: the profile sheet's header after its fresh Platform read ([mergeProfileForHeader]). */
+/** MO-1244 AC3: the profile sheet's header follows the stored profile row ([headerWithProfileRow]). */
 class DashPayUserHeaderMergeTest {
     private val userId = "contact"
+    private val theirRequest = mockk<DashPayContactRequest>(relaxed = true)
 
-    private fun result(profile: DashPayProfile) = UsernameSearchResult("bob", profile, null, null)
-
-    private val stale = DashPayProfile(userId, "bob", "Old Bob", "old message", "https://old/avatar.png", updatedAt = 100)
+    private val opened = UsernameSearchResult(
+        "bob",
+        DashPayProfile(userId, "bob", "Old Bob", "old message", "https://old/avatar.png", updatedAt = 100),
+        null,
+        theirRequest
+    )
 
     @Test
-    fun thePlatformRead_winsOverHeldDataNotNewerThanIt_soClearedFieldsStayCleared() {
-        val platform = DashPayProfile(userId, "bob", "", "", "", updatedAt = 200)
+    fun theHeader_showsTheStoredRow_keepingTheRelationship() {
+        val row = DashPayProfile(userId, "bob", "Robert", "hi", "https://new/avatar.png", updatedAt = 300)
 
-        val merged = mergeProfileForHeader(result(platform), result(stale), platform)
+        val header = headerWithProfileRow(opened, row)
 
-        assertEquals("", merged.dashPayProfile.displayName)
-        assertEquals("", merged.dashPayProfile.avatarUrl)
-        assertEquals("", merged.dashPayProfile.publicMessage)
+        assertEquals(row, header.dashPayProfile)
+        assertEquals("Robert", header.dashPayProfile.displayName)
+        assertSame("the contact requests stay", theirRequest, header.fromContactRequest)
+        assertEquals(UsernameSearchResult.Type.REQUEST_RECEIVED, header.type)
     }
 
     @Test
-    fun heldDataNewerThanThePlatformRead_mergesAsBefore() {
-        val platform = DashPayProfile(userId, "bob", "Bob", "", "", updatedAt = 50)
-        val current = result(stale)
-        val newer = DashPayProfile(userId, "bob", "Robert", "", "", updatedAt = 300)
+    fun aFieldClearedInTheStoredRow_showsCleared() {
+        val cleared = DashPayProfile(userId, "bob", "", "", "", updatedAt = 400)
 
-        val merged = mergeProfileForHeader(current, result(newer), platform)
+        val header = headerWithProfileRow(opened, cleared)
 
-        assertEquals("Robert", merged.dashPayProfile.displayName)
-        assertEquals("a partial newer profile keeps the shown avatar", "https://old/avatar.png", merged.dashPayProfile.avatarUrl)
+        assertEquals("", header.dashPayProfile.displayName)
+        assertEquals("", header.dashPayProfile.publicMessage)
+        assertEquals("", header.dashPayProfile.avatarUrl)
     }
 
     @Test
-    fun withoutAPlatformRead_partialProfilesKeepTheShownFields() {
-        val partial = DashPayProfile(userId, "bob", "", "", "", updatedAt = 150)
+    fun theUsername_comesFromTheStoredRow_notFromWhatTheSheetOpenedWith() {
+        val renamed = DashPayProfile(userId, "bob2", "Old Bob", "old message", "https://old/avatar.png", updatedAt = 100)
 
-        val merged = mergeProfileForHeader(result(stale), result(partial), platformProfile = null)
+        val header = headerWithProfileRow(opened, renamed)
 
-        assertEquals("Old Bob", merged.dashPayProfile.displayName)
-        assertEquals("https://old/avatar.png", merged.dashPayProfile.avatarUrl)
-    }
-
-    @Test
-    fun aPlatformReadOlderThanTheShownProfile_doesNotReplaceIt() {
-        val shownNewer = result(DashPayProfile(userId, "bob", "Robert", "", "https://new/avatar.png", updatedAt = 300))
-        val staleRead = DashPayProfile(userId, "bob", "Old Bob", "", "", updatedAt = 200)
-
-        assertNull(headerWithPlatformProfile(shownNewer, staleRead))
-        val replaced = headerWithPlatformProfile(result(stale), staleRead)
-        assertEquals("a read not older than the shown profile replaces it", "Old Bob", replaced?.dashPayProfile?.displayName)
-        assertEquals("", replaced?.dashPayProfile?.avatarUrl)
-    }
-
-    @Test
-    fun merge_aPlatformReadOlderThanTheShownProfile_doesNotWin() {
-        val shownNewer = result(DashPayProfile(userId, "bob", "Robert", "", "https://new/avatar.png", updatedAt = 300))
-        val staleRead = DashPayProfile(userId, "bob", "", "", "", updatedAt = 200)
-        val incoming = result(DashPayProfile(userId, "bob", "", "", "", updatedAt = 100))
-
-        val merged = mergeProfileForHeader(shownNewer, incoming, staleRead)
-
-        assertEquals("Robert", merged.dashPayProfile.displayName)
-        assertEquals("https://new/avatar.png", merged.dashPayProfile.avatarUrl)
+        assertEquals("bob2", header.username)
+        assertEquals("bob2", header.dashPayProfile.username)
     }
 }

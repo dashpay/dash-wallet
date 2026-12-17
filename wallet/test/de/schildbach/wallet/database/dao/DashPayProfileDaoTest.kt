@@ -53,18 +53,63 @@ class DashPayProfileDaoTest {
         db.close()
     }
 
-    private fun profile(name: String, updatedAt: Long) = DashPayProfile("contact", "bob", name, updatedAt = updatedAt)
+    private fun profile(name: String, updatedAt: Long, username: String = "bob") =
+        DashPayProfile("contact", username, name, updatedAt = updatedAt)
 
     @Test
-    fun storesAnAbsentOrNewerProfile_andKeepsANewerOrEqualHeldOne() = runBlocking {
-        assertTrue(dao.insertIfNewer(profile("first", 100)))
-        assertEquals("first", dao.loadByUserId("contact")?.displayName)
-
-        assertTrue(dao.insertIfNewer(profile("newer", 200)))
+    fun aStaleFetch_neverOverwritesANewerRow() = runBlocking {
+        assertTrue(dao.insertIfNewer(profile("first", 100), usernameIsCurrent = true))
+        assertTrue(dao.insertIfNewer(profile("newer", 200), usernameIsCurrent = true))
         assertEquals("newer", dao.loadByUserId("contact")?.displayName)
 
-        assertFalse("an older profile never overwrites a newer one", dao.insertIfNewer(profile("older", 150)))
-        assertFalse("an equal one changes nothing", dao.insertIfNewer(profile("same", 200)))
+        assertFalse("an older fetch never overwrites a newer row", dao.insertIfNewer(profile("older", 150), true))
+        assertFalse("the same document changes nothing", dao.insertIfNewer(profile("newer", 200), true))
         assertEquals("newer", dao.loadByUserId("contact")?.displayName)
+    }
+
+    @Test
+    fun aRename_appliesAtAnEqualProfileVersion_andWithAStaleOne() = runBlocking {
+        dao.insertIfNewer(profile("Bob", 200), usernameIsCurrent = true)
+
+        assertTrue(dao.insertIfNewer(profile("Bob", 200, username = "bob2"), usernameIsCurrent = true))
+        assertEquals("bob2", dao.loadByUserId("contact")?.username)
+
+        assertTrue(dao.insertIfNewer(profile("stale", 100, username = "bob3"), usernameIsCurrent = true))
+        val row = dao.loadByUserId("contact")
+        assertEquals("a current name applies", "bob3", row?.username)
+        assertEquals("the stale fields do not", "Bob", row?.displayName)
+    }
+
+    @Test
+    fun aSnapshotUsername_neverRevertsTheStoredName_butItsNewerFieldsApply() = runBlocking {
+        dao.insertIfNewer(profile("Bob", 200, username = "bob2"), usernameIsCurrent = true)
+
+        assertTrue(dao.insertIfNewer(profile("Robert", 300, username = "bob"), usernameIsCurrent = false))
+        val row = dao.loadByUserId("contact")
+        assertEquals("bob2", row?.username)
+        assertEquals("Robert", row?.displayName)
+    }
+
+    @Test
+    fun aBlankRow_neverReplacesAHeldProfile() = runBlocking {
+        dao.insertIfNewer(profile("Bob", 200), usernameIsCurrent = true)
+
+        assertFalse(dao.insertIfNewer(DashPayProfile("contact", "bob"), usernameIsCurrent = true))
+        assertEquals("Bob", dao.loadByUserId("contact")?.displayName)
+    }
+
+    @Test
+    fun usernameUpdates_touchOnlyTheUsername() = runBlocking {
+        dao.insert(DashPayProfile("contact", "", "Bob", updatedAt = 200))
+
+        dao.updateUsernameIfEmpty("contact", "bob")
+        dao.updateUsernameIfEmpty("contact", "other")
+        assertEquals("bob", dao.loadByUserId("contact")?.username)
+
+        dao.updateUsername("contact", "bob2")
+        val row = dao.loadByUserId("contact")
+        assertEquals("bob2", row?.username)
+        assertEquals("Bob", row?.displayName)
+        assertEquals(200L, row?.updatedAt)
     }
 }

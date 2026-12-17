@@ -1343,7 +1343,8 @@ class IdentityRepositoryImpl @Inject constructor(
                         DashPayProfile.fromDocument(profile, username)
                     else
                         DashPayProfile(blockchainIdentity.uniqueIdString, username)
-                    updateDashPayProfile(dashPayProfile)
+                    // Recovered from Platform: versioned, so it never overwrites a newer row.
+                    dashPayProfileDao.insertIfNewer(dashPayProfile, usernameIsCurrent = true)
                 }
             }
         }
