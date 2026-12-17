@@ -247,7 +247,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         }
         config.touchLastUsed()
 
-        handleIntent(intent)
+        // A restored activity (a process death or a configuration change) was handed its launch
+        // intent again: the nav host has already restored the back stack that intent's
+        // navigation built, so only an intent delivered while it waited for the wallet is new.
+        handleIntent(intent, replayedLaunch = savedInstanceState != null && !intentDeliveredWhileWaiting)
 
         // Prevent showing dialog twice or more when activity is recreated (e.g: rotating device, etc)
         if (savedInstanceState == null) {
@@ -565,7 +568,11 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         }
     }
 
-    private fun handleIntent(intent: Intent) {
+    /**
+     * @param replayedLaunch the intent is the launch intent of a restored activity: its
+     *   navigation request already ran (the restored back stack holds it), and is skipped.
+     */
+    private fun handleIntent(intent: Intent, replayedLaunch: Boolean = false) {
         if (intent.hasExtra(EXTRA_RESET_BLOCKCHAIN)) {
             goBack(true)
             recreate()
@@ -598,6 +605,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             // is re-armed on each of those and re-runs validation.
             intent.removeExtra(EXTRA_INVITE)
             handleInvite(invite)
+        }
+        if (replayedLaunch && intent.hasExtra(EXTRA_NAVIGATION_DESTINATION)) {
+            intent.removeExtra(EXTRA_NAVIGATION_DESTINATION)
+            intent.removeExtra(EXTRA_NAVIGATION_ARGS)
         }
         if (intent.hasExtra(EXTRA_NAVIGATION_DESTINATION)) {
             try {

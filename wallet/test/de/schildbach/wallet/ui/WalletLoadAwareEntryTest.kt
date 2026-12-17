@@ -82,6 +82,7 @@ class WalletLoadAwareEntryTest {
         private val wait = LaunchWalletLoadWait()
         var setupRan = false
         var createdWith: Bundle? = null
+        var intentWasDelivered: Boolean? = null
         var recreateRequests = 0
         val results = mutableListOf<Triple<Int, Int, Intent?>>()
 
@@ -93,7 +94,7 @@ class WalletLoadAwareEntryTest {
                 wait.hold(this)
                 return
             }
-            wait.restoreDeliveredIntent(this)
+            intentWasDelivered = wait.restoreDeliveredIntent(this)
             setupRan = true
             createdWith = state
             wait.redeliverResults { requestCode, resultCode, data -> onActivityResult(requestCode, resultCode, data) }
@@ -250,6 +251,8 @@ class WalletLoadAwareEntryTest {
         app.loading = false
         val recreated = Robolectric.buildActivity(WaitingActivity::class.java, first).create(held).get()
         assertEquals(second.data, recreated.intent.data)
+        // A new request, not the launch intent replayed (MainActivity acts on its navigation).
+        assertEquals(true, recreated.intentWasDelivered)
         assertNull("first created fresh: nothing to restore, and none of the wait's own entries", recreated.createdWith)
     }
 
@@ -266,6 +269,7 @@ class WalletLoadAwareEntryTest {
         val recreated = Robolectric.buildActivity(WaitingActivity::class.java).create(held).get()
         assertTrue(recreated.setupRan)
         assertNull(recreated.createdWith)
+        assertEquals(false, recreated.intentWasDelivered)
     }
 
     @Test

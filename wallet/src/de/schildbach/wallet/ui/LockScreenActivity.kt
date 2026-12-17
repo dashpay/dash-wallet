@@ -137,6 +137,14 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
     protected var skippedWalletSetup: Boolean = false
         private set
 
+    /**
+     * The intent was delivered while this screen waited for the wallet load
+     * ([LaunchWalletLoadWait.onNewIntent]): a new request, even when the
+     * screen itself was restored, never the launch intent Android redelivers.
+     */
+    protected var intentDeliveredWhileWaiting: Boolean = false
+        private set
+
     private val launchWalletLoadWait = LaunchWalletLoadWait()
 
     /**
@@ -246,7 +254,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
             launchWalletLoadWait.hold(this, R.drawable.splash_background)
             return
         }
-        launchWalletLoadWait.restoreDeliveredIntent(this)
+        intentDeliveredWhileWaiting = launchWalletLoadWait.restoreDeliveredIntent(this)
 
         // Degraded FIRST, and the wallet only after it: during a safe-mode
         // retry isWalletLoadDegraded answers at once, while reading the wallet

@@ -180,7 +180,8 @@ data class UsernamePayAmountUIState(
     /** The amount in the other currency, for the amount page; null without a rate. */
     val secondaryAmountText: String?
         get() = if (dashMode) {
-            amount.toFiatAt(rate)?.toKeypadStringTwoDecimals() ?: if (rate == null) null else "0"
+            // None without a rate, or for an amount whose fiat value does not fit.
+            amount.toFiatAt(rate)?.toKeypadStringTwoDecimals()
         } else {
             amount.toKeypadString()
         }
@@ -195,7 +196,12 @@ data class UsernamePayAmountUIState(
             val known = knownBalance ?: return null
             val amount = amount
             if (!amount.isPositive || amount.isGreaterThan(known)) return null
-            return PlanKey(source, ShieldedSpendAmount.Exact(creditsOf(amount)), known)
+            val credits = try {
+                creditsOf(amount)
+            } catch (e: ArithmeticException) {
+                return null // more credits than a Long holds: never planned
+            }
+            return PlanKey(source, ShieldedSpendAmount.Exact(credits), known)
         }
 
     /** The plan of what Continue would pay: the Max plan for a Max, else the typed amount's. */
@@ -325,9 +331,10 @@ class UsernamePayAmountViewModel internal constructor(
 
         walletUIConfig.observe(WalletUIConfig.SELECTED_CURRENCY)
             .filterNotNull()
-            .onEach { code -> _uiState.update { it.copy(fiatCode = code) } }
-            .flatMapLatest(exchangeRates::observeExchangeRate)
-            .onEach { rate -> onRateChanged(rate?.fiat) }
+            // The code is published with the rate of that same currency, never before it: a fiat
+            // amount in a new currency is never converted at the old currency's rate.
+            .flatMapLatest { code -> exchangeRates.observeExchangeRate(code).map { code to it?.fiat } }
+            .onEach { (code, rate) -> onRateChanged(code, rate) }
             .launchIn(viewModelScope)
 
         // One plan per key: a new key cancels the plan being made for the old one.
@@ -374,13 +381,19 @@ class UsernamePayAmountViewModel internal constructor(
      * the rate). A Max or pinned amount is authoritative in Dash: in fiat mode its text is only a
      * rendering, so it is re-rendered at the new rate.
      */
-    private fun onRateChanged(rate: Fiat?) {
+    private fun onRateChanged(code: String, rate: Fiat?) {
         _uiState.update {
             val coinAuthoritative = it.isMax || it.pinnedAmount != null
             if (!it.dashMode && coinAuthoritative && rate != null) {
-                it.copy(rate = rate, amountText = displayTextFor(it.amount, dashMode = false, rate = rate))
+                val fiat = it.amount.toFiatAt(rate)
+                if (fiat == null) {
+                    // No fiat value fits this amount at the new rate: it is no amount any more.
+                    it.copy(fiatCode = code, rate = rate, amountText = "0", pinnedAmount = null, isMax = false)
+                } else {
+                    it.copy(fiatCode = code, rate = rate, amountText = fiat.toKeypadStringTwoDecimals())
+                }
             } else {
-                it.copy(rate = rate)
+                it.copy(fiatCode = code, rate = rate)
             }
         }
         saveDraft()
@@ -434,6 +447,8 @@ class UsernamePayAmountViewModel internal constructor(
         if (state.dashMode == dashMode) return
         if (!dashMode && state.rate == null) return
         val amount = state.amount
+        // An amount with no fiat value that fits (a huge one) is not shown in fiat.
+        if (!dashMode && !amount.isZero && amount.toFiatAt(state.rate) == null) return
         val text = if (amount.isZero) "0" else displayTextFor(amount, dashMode, state.rate)
         _uiState.update {
             it.copy(
