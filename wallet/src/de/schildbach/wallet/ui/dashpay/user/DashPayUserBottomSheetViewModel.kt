@@ -45,6 +45,8 @@ import de.schildbach.wallet.ui.dashpay.work.SendContactRequestOperation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -285,8 +287,11 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     /**
      * Whether a non-contact can be paid privately (MO-1245): their profile, read from Platform
      * through the SDK alone (bounded), publishes a valid shielded address. Read only — nothing is
-     * stored. Off leaves [DashPayUserBottomSheetUIState.shieldedAddressRead] NOT_READ; a failed
-     * read is FAILED (Pay shows, and the choice re-checks), never NOT_PUBLISHED.
+     * stored. The read follows the pay-choice gate ([ContactPayChoiceGate.observeEnabled]) through
+     * [shieldedAddressReads]: it runs once pay choices are on, even if they turn on (or a failed
+     * flag read recovers) while the sheet is open. Off leaves
+     * [DashPayUserBottomSheetUIState.shieldedAddressRead] NOT_READ; a failed read is FAILED (Pay
+     * shows, and the choice re-checks), never NOT_PUBLISHED.
      */
     private suspend fun readShieldedPay(userId: String) {
         val hasIdentity = try {
@@ -297,17 +302,18 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
             true // unknown: keep today's contact-request button
         }
         _uiState.update { it.copy(hasIdentity = hasIdentity) }
-        if (!contactPayChoiceGate.isEnabled()) return
-        val read = try {
-            val profile = withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) }
-            if (shieldedPrecheck(profile) == null) ShieldedAddressRead.PUBLISHED else ShieldedAddressRead.NOT_PUBLISHED
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            log.warn("profile read for Pay failed: {}", e.javaClass.simpleName)
-            ShieldedAddressRead.FAILED
-        }
-        _uiState.update { it.copy(shieldedAddressRead = read) }
+        shieldedAddressReads(contactPayChoiceGate.observeEnabled()) { readShieldedAddress(userId) }
+            .collect { read -> _uiState.update { it.copy(shieldedAddressRead = read) } }
+    }
+
+    private suspend fun readShieldedAddress(userId: String): ShieldedAddressRead = try {
+        val profile = withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) }
+        if (shieldedPrecheck(profile) == null) ShieldedAddressRead.PUBLISHED else ShieldedAddressRead.NOT_PUBLISHED
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("profile read for Pay failed: {}", e.javaClass.simpleName)
+        ShieldedAddressRead.FAILED
     }
 
     fun sendContactRequest() {
@@ -539,3 +545,22 @@ internal fun pinnedRefresh(
     merge: (UsernameSearchResult?, UsernameSearchResult) -> UsernameSearchResult
 ): UsernameSearchResult? =
     if (pinnedUserId != null && fresh.dashPayProfile.userId != pinnedUserId) current else merge(current, fresh)
+
+/**
+ * The profile sheet's shielded-address state as the pay-choice gate [enabled] changes: NOT_READ
+ * while it is off; when it turns on, the [read] (run once, the first time) and then its answer
+ * whenever it is on again.
+ */
+internal fun shieldedAddressReads(
+    enabled: Flow<Boolean>,
+    read: suspend () -> ShieldedAddressRead
+): Flow<ShieldedAddressRead> = flow {
+    var answer: ShieldedAddressRead? = null
+    enabled.distinctUntilChanged().collect { on ->
+        if (!on) {
+            emit(ShieldedAddressRead.NOT_READ)
+        } else {
+            emit(answer ?: read().also { answer = it })
+        }
+    }
+}

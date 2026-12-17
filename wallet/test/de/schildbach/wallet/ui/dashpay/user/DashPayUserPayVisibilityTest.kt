@@ -21,6 +21,11 @@ import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import io.mockk.mockk
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -43,5 +48,31 @@ class DashPayUserPayVisibilityTest {
         assertFalse("definitively no address", showsPay(nonContact, ShieldedAddressRead.NOT_PUBLISHED))
         assertFalse("still reading, or pay choices off", showsPay(nonContact, ShieldedAddressRead.NOT_READ))
         assertFalse(showsPay(UsernameSearchResult("bob", profile, null, null), ShieldedAddressRead.NOT_READ))
+    }
+
+    @Test
+    fun theGateTurningOn_startsTheRead_andThenPayShowsForAPublishedAddress() = runBlocking {
+        val gate = MutableStateFlow(false)
+        var reads = 0
+        val states = mutableListOf<ShieldedAddressRead>()
+        val collecting = launch(Dispatchers.Unconfined) {
+            shieldedAddressReads(gate) { reads++; ShieldedAddressRead.PUBLISHED }.collect { states += it }
+        }
+
+        assertEquals(listOf(ShieldedAddressRead.NOT_READ), states)
+        assertEquals("no read while pay choices are off", 0, reads)
+        assertFalse(showsPay(nonContact, states.last()))
+
+        gate.value = true
+        assertEquals(1, reads)
+        assertEquals(ShieldedAddressRead.PUBLISHED, states.last())
+        assertTrue(showsPay(nonContact, states.last()))
+
+        gate.value = false
+        assertEquals(ShieldedAddressRead.NOT_READ, states.last())
+        gate.value = true
+        assertEquals("the read runs once", 1, reads)
+        assertEquals(ShieldedAddressRead.PUBLISHED, states.last())
+        collecting.cancel()
     }
 }
