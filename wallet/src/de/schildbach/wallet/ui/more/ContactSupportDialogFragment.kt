@@ -34,6 +34,7 @@ import de.schildbach.wallet_test.databinding.DialogContactSupportBinding
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.SecureActivity
 import org.dash.wallet.common.ui.LockScreenAware
+import org.dash.wallet.common.ui.LockScreenHost
 import org.dash.wallet.common.ui.dialogs.OffsetDialogFragment
 import org.dash.wallet.common.ui.viewBinding
 import org.dash.wallet.common.util.observe
@@ -133,6 +134,13 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
         autoLogoutHold?.abandon()
     }
 
+    // Every way the sheet goes away, not only dismiss(): a configuration change recreates it
+    // without one, and the recreated sheet can start a report while this one's still collects.
+    override fun onDestroyView() {
+        autoLogoutHold?.release()
+        super.onDestroyView()
+    }
+
     private fun imitateUserInteraction() {
         requireActivity().onUserInteraction()
     }
@@ -161,6 +169,7 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
             deliverReportWhenResumed(
                 lifecycle = owner.lifecycle,
                 autoLogoutHold = hold,
+                isLocked = { (activity as? LockScreenHost)?.lockScreenDisplayed == true },
                 build = {
                     // The sections keep their own failures (reportSection); this is the
                     // backstop for anything outside them. An exception escaping this
@@ -248,10 +257,15 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
  * off for the wait would let a user who comes back after the timeout in without the PIN. If the
  * timeout passes while the user is away, the logout finishes the activity and the report is not
  * delivered.
+ *
+ * Nor is it delivered if [isLocked] at handoff: the lock screen covers the activity, which stays
+ * RESUMED, and removes the sheet in a posted transaction, so a report that finishes just before
+ * would open the chooser over the PIN screen.
  */
 internal suspend fun <R> deliverReportWhenResumed(
     lifecycle: Lifecycle,
     autoLogoutHold: AutoLogoutHold,
+    isLocked: () -> Boolean,
     build: suspend () -> R,
     deliver: (R) -> Unit
 ) {
@@ -262,7 +276,9 @@ internal suspend fun <R> deliverReportWhenResumed(
         autoLogoutHold.release()
     }
     lifecycle.withResumed {
-        deliver(report)
+        if (!isLocked()) {
+            deliver(report)
+        }
     }
 }
 

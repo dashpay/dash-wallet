@@ -86,6 +86,7 @@ class ContactSupportReportDeliveryTest {
             deliverReportWhenResumed(
                 lifecycle = owner.lifecycle,
                 autoLogoutHold = timer.hold(),
+                isLocked = { false },
                 build = { built.await() },
                 deliver = { delivered += it }
             )
@@ -115,6 +116,7 @@ class ContactSupportReportDeliveryTest {
         deliverReportWhenResumed(
             lifecycle = owner.lifecycle,
             autoLogoutHold = timer.hold(),
+            isLocked = { false },
             build = { "report" },
             deliver = { delivered += it }
         )
@@ -135,6 +137,7 @@ class ContactSupportReportDeliveryTest {
                 deliverReportWhenResumed(
                     lifecycle = owner.lifecycle,
                     autoLogoutHold = timer.hold(),
+                    isLocked = { false },
                     build = { "report" },
                     deliver = { delivered += it }
                 )
@@ -158,6 +161,7 @@ class ContactSupportReportDeliveryTest {
                 deliverReportWhenResumed(
                     lifecycle = owner.lifecycle,
                     autoLogoutHold = timer.hold(),
+                    isLocked = { false },
                     build = { built.await() },
                     deliver = { delivered += it }
                 )
@@ -178,6 +182,7 @@ class ContactSupportReportDeliveryTest {
             deliverReportWhenResumed<String>(
                 lifecycle = owner.lifecycle,
                 autoLogoutHold = timer.hold(),
+                isLocked = { false },
                 build = { throw IllegalStateException("collection failed") },
                 deliver = { delivered += it }
             )
@@ -200,6 +205,7 @@ class ContactSupportReportDeliveryTest {
             deliverReportWhenResumed(
                 lifecycle = owner.lifecycle,
                 autoLogoutHold = timer.hold(),
+                isLocked = { false },
                 build = { "report" },
                 deliver = { throw IllegalStateException("dismiss failed") }
             )
@@ -224,6 +230,7 @@ class ContactSupportReportDeliveryTest {
             deliverReportWhenResumed(
                 lifecycle = owner.lifecycle,
                 autoLogoutHold = hold,
+                isLocked = { false },
                 build = { built.await() },
                 deliver = { }
             )
@@ -248,11 +255,13 @@ class ContactSupportReportDeliveryTest {
                 deliverReportWhenResumed(
                     lifecycle = ownerA.lifecycle,
                     autoLogoutHold = holdA,
+                    isLocked = { false },
                     build = { withContext(NonCancellable) { buildA.await() } },
                     deliver = { }
                 )
             }
-            // The user closes sheet A: dismiss() releases its hold, and the scope is cancelled.
+            // Sheet A goes away (closed, or recreated by a configuration change): dismiss() or
+            // onDestroyView() releases its hold, and the scope is cancelled.
             holdA.release()
             jobA.cancel()
             assertTrue(timer.running)
@@ -264,6 +273,7 @@ class ContactSupportReportDeliveryTest {
                 deliverReportWhenResumed(
                     lifecycle = ownerB.lifecycle,
                     autoLogoutHold = timer.hold(),
+                    isLocked = { false },
                     build = { buildB.await() },
                     deliver = { }
                 )
@@ -302,5 +312,30 @@ class ContactSupportReportDeliveryTest {
         hold.acquire()
 
         assertTrue(timer.running)
+    }
+
+    @Test
+    fun `a report that finishes once the lock screen is up is not delivered over it`() = runTest(dispatcher) {
+        // The lock screen covers the activity without stopping it, and removes the sheet later.
+        val owner = Owner().apply { registry.currentState = Lifecycle.State.RESUMED }
+        val timer = Timer()
+        val built = CompletableDeferred<String>()
+        val delivered = mutableListOf<String>()
+        var locked = false
+
+        val job = launch {
+            deliverReportWhenResumed(
+                lifecycle = owner.lifecycle,
+                autoLogoutHold = timer.hold(),
+                isLocked = { locked },
+                build = { built.await() },
+                deliver = { delivered += it }
+            )
+        }
+        locked = true
+        built.complete("report")
+
+        assertTrue("no chooser over the PIN screen", delivered.isEmpty())
+        assertTrue(job.isCompleted)
     }
 }
