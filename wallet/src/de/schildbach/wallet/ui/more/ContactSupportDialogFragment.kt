@@ -47,11 +47,8 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
     private val binding by viewBinding(DialogContactSupportBinding::bind)
     private val viewModel: ContactSupportViewModel by viewModels()
 
-    /**
-     * Set when the lock screen takes over: it stops the auto-logout timer and dismisses this
-     * sheet, and restarts the timer itself once the user unlocks.
-     */
-    private var lockScreenOwnsAutoLogout = false
+    /** The report's hold on the auto-logout timer, once one is started. */
+    private var autoLogoutHold: AutoLogoutHold? = null
 
     override val forceExpand = false
 
@@ -130,8 +127,10 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
         }
     }
 
+    // The lock screen stops the timer and dismisses this sheet, and restarts the timer itself
+    // once the user unlocks.
     override fun onLockScreenActivated() {
-        lockScreenOwnsAutoLogout = true
+        autoLogoutHold?.abandon()
     }
 
     private fun imitateUserInteraction() {
@@ -147,6 +146,11 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
         // Captured now: the activity may be gone by the time the report is
         // built, and the timer it restores lives in the application.
         val secureActivity = requireActivity() as? SecureActivity
+        val hold = AutoLogoutHold(
+            stopTimer = { secureActivity?.turnOffAutoLogout() },
+            startTimer = { secureActivity?.turnOnAutoLogout() }
+        )
+        autoLogoutHold = hold
         owner.lifecycleScope.launch {
             binding.reportGenerationProgressContainer.isVisible = true
             val description = binding.reportIssueDialogDescription.text.toString()
@@ -156,8 +160,8 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
             val collectWalletDump = binding.reportIssueDialogCollectWalletDump.isChecked
             deliverReportWhenResumed(
                 lifecycle = owner.lifecycle,
+                autoLogoutHold = hold,
                 build = {
-                    secureActivity?.turnOffAutoLogout()
                     // The sections keep their own failures (reportSection); this is the
                     // backstop for anything outside them. An exception escaping this
                     // coroutine crashed the app, which relaunched to the home screen
@@ -175,16 +179,22 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
                     startSend(viewModel.subject(), reportText, attachments)
                     binding.reportGenerationProgressContainer.isVisible = false
                     dismiss()
-                },
-                restoreAutoLogout = { secureActivity?.turnOnAutoLogout() },
-                lockScreenOwnsAutoLogout = { lockScreenOwnsAutoLogout }
+                }
             )
         }
     }
 
     // must call this function when the dialog is dismissed
     override fun dismiss() {
-        (requireActivity() as? SecureActivity)?.turnOnAutoLogout()
+        // A report still being built keeps running after the sheet closes; releasing its hold
+        // now means its own release later is a no-op, so it cannot restart the timer while the
+        // next sheet's report holds it.
+        val hold = autoLogoutHold
+        if (hold != null) {
+            hold.release()
+        } else {
+            (requireActivity() as? SecureActivity)?.turnOnAutoLogout()
+        }
         super.dismiss()
     }
 
@@ -233,31 +243,68 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
  * the chooser at all. So [deliver] (open the chooser, close the sheet) runs only when the user
  * is back, which is at once if they never left.
  *
- * Auto-logout is off only while the report is built: [restoreAutoLogout] runs as soon as
+ * Auto-logout is off only while the report is built: [autoLogoutHold] is released as soon as
  * [build] returns or fails, before the wait. Its timer advances only while it runs, so leaving it
  * off for the wait would let a user who comes back after the timeout in without the PIN. If the
  * timeout passes while the user is away, the logout finishes the activity and the report is not
  * delivered.
- *
- * Unless [lockScreenOwnsAutoLogout]: the lock screen stopped the timer and dismissed the sheet,
- * which cancels [build]. It restarts the timer on unlock, and restarting it under the PIN screen
- * would log out again on the next tick, clearing a PIN being typed.
  */
 internal suspend fun <R> deliverReportWhenResumed(
     lifecycle: Lifecycle,
+    autoLogoutHold: AutoLogoutHold,
     build: suspend () -> R,
-    deliver: (R) -> Unit,
-    restoreAutoLogout: () -> Unit,
-    lockScreenOwnsAutoLogout: () -> Boolean
+    deliver: (R) -> Unit
 ) {
     val report = try {
+        autoLogoutHold.acquire()
         build()
     } finally {
-        if (!lockScreenOwnsAutoLogout()) {
-            restoreAutoLogout()
-        }
+        autoLogoutHold.release()
     }
     lifecycle.withResumed {
         deliver(report)
+    }
+}
+
+/**
+ * One report's hold on the application-wide auto-logout timer, which keeps no count of who
+ * stopped it: whoever starts it last wins. So each report starts the timer again at most once,
+ * and only if it stopped it.
+ *
+ * A closed sheet's report can still be running (blocking reads do not stop when cancelled), and
+ * the user can open another sheet and start a second report meanwhile. The sheet releases its
+ * hold when it closes, so the first report's late release cannot restart the timer under the
+ * second one.
+ */
+internal class AutoLogoutHold(
+    private val stopTimer: () -> Unit,
+    private val startTimer: () -> Unit
+) {
+    private enum class State { IDLE, HELD, DONE }
+
+    private var state = State.IDLE
+
+    /** Stops the timer, unless this hold was already released or abandoned. */
+    fun acquire() {
+        if (state == State.IDLE) {
+            state = State.HELD
+            stopTimer()
+        }
+    }
+
+    /** Starts the timer again if this hold stopped it; later calls do nothing. */
+    fun release() {
+        if (state == State.HELD) {
+            state = State.DONE
+            startTimer()
+        }
+    }
+
+    /**
+     * The lock screen owns the timer now: it stopped it and restarts it on unlock. Starting it
+     * under the PIN screen would log out again on the next tick, clearing a PIN being typed.
+     */
+    fun abandon() {
+        state = State.DONE
     }
 }
