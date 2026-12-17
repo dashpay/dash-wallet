@@ -212,11 +212,11 @@ class ContactPayChoiceRepository internal constructor(
         withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) }
 
     /**
-     * [ShieldedBalanceService.reviewShieldedTip]; null when the shielded runtime is not ready, or
-     * when no answer came within [reviewTimeoutMs]. The bring-up (`bindShielded`) and the review
-     * end in blocking native calls that cancellation cannot interrupt, so the call runs outside
+     * [ShieldedBalanceService.reviewShieldedTip]; null when the shielded runtime is not already
+     * ready (the review never brings it up), or when no answer came within [reviewTimeoutMs]. The
+     * review ends in a blocking native call that cancellation cannot interrupt, so it runs outside
      * the caller's job ([boundedSdkPlatformQuery]): the caller stops waiting at the deadline, or
-     * when it is cancelled, and a late answer is dropped.
+     * when it is cancelled, and a late answer is dropped. The abandoned call only reads.
      */
     suspend fun reviewShieldedTip(username: String, contactUserId: String): ContactTipReview? =
         boundedSdkPlatformQuery("payChoice.reviewShieldedTip", reviewTimeoutMs) {
