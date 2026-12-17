@@ -38,7 +38,7 @@ class ContactPayChoiceRepositoryTest {
     private val shielded = mockk<ShieldedBalanceService>()
 
     private fun repository(timeoutMs: Long) =
-        ContactPayChoiceRepository(mockk(relaxed = true), mockk(relaxed = true), shielded, timeoutMs)
+        ContactPayChoiceRepository(mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true), shielded, timeoutMs)
 
     private val review = ContactTipReview(
         "ab".repeat(32),

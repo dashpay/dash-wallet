@@ -149,6 +149,7 @@ private fun shieldedStatus(shielded: ShieldedAvailability): String = stringResou
             ShieldedUnavailableReason.USERNAME_MOVED -> R.string.contact_pay_choice_username_moved
             ShieldedUnavailableReason.EARLIER_PAYMENT_PENDING -> R.string.contact_pay_choice_payment_pending
             ShieldedUnavailableReason.USERNAME_UNKNOWN -> R.string.contact_pay_choice_username_unknown
+            ShieldedUnavailableReason.USERNAME_NOT_FOUND -> R.string.contact_pay_choice_username_not_found
         }
     }
 )
@@ -184,21 +185,24 @@ internal fun ContactPayChoiceContent(
         Menu {
             val coreAvailable = state.core == CoreAvailability.Available
             val coreCouldNotCheck = state.core == CoreAvailability.CouldNotCheck
-            ActionItem(
-                title = stringResource(R.string.contact_pay_choice_core),
-                icon = org.dash.wallet.common.R.drawable.ic_dash_blue_filled,
-                // Could not be checked keeps the row live for its Check again button only.
-                enabled = coreAvailable || coreCouldNotCheck,
-                subtitle = if (coreCouldNotCheck) {
-                    stringResource(R.string.contact_pay_choice_could_not_check)
-                } else {
-                    null
-                },
-                trailingButtonText = if (coreCouldNotCheck) stringResource(R.string.contact_pay_choice_check_again) else null,
-                trailingButtonStyle = Style.TintedBlue,
-                onTrailingButtonClick = if (coreCouldNotCheck) onCheckAgain else null,
-                onClick = if (coreAvailable) onCore else null
-            )
+            // Never offered to a non-contact (MO-1245): the row is not shown at all.
+            if (state.core != CoreAvailability.NotOffered) {
+                ActionItem(
+                    title = stringResource(R.string.contact_pay_choice_core),
+                    icon = org.dash.wallet.common.R.drawable.ic_dash_blue_filled,
+                    // Could not be checked keeps the row live for its Check again button only.
+                    enabled = coreAvailable || coreCouldNotCheck,
+                    subtitle = if (coreCouldNotCheck) {
+                        stringResource(R.string.contact_pay_choice_could_not_check)
+                    } else {
+                        null
+                    },
+                    trailingButtonText = if (coreCouldNotCheck) stringResource(R.string.contact_pay_choice_check_again) else null,
+                    trailingButtonStyle = Style.TintedBlue,
+                    onTrailingButtonClick = if (coreCouldNotCheck) onCheckAgain else null,
+                    onClick = if (coreAvailable) onCore else null
+                )
+            }
             val shielded = state.shielded
             val couldNotCheck = shielded == ShieldedAvailability.CouldNotCheck
             ActionItem(

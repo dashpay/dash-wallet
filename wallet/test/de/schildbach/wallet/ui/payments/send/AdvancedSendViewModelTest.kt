@@ -18,7 +18,9 @@
 package de.schildbach.wallet.ui.payments.send
 
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
+import io.mockk.coEvery
 import io.mockk.every
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -63,7 +65,8 @@ class AdvancedSendViewModelTest {
         val walletUIConfig = mockk<WalletUIConfig> {
             every { observeAdvancedMode() } returns stored
         }
-        return AdvancedSendViewModel(service, walletUIConfig, mockk<AnalyticsService>(relaxed = true))
+        val gate = mockk<ContactPayChoiceGate> { coEvery { isEnabled() } returns false }
+        return AdvancedSendViewModel(service, walletUIConfig, mockk<AnalyticsService>(relaxed = true), gate)
     }
 
     @Test
@@ -76,5 +79,14 @@ class AdvancedSendViewModelTest {
         assertFalse(read.isCompleted)
         stored.emit(true)
         assertTrue(read.await())
+    }
+
+    @Test
+    fun `send to username shows with an identity, or whenever any username can be paid`() {
+        assertTrue(AdvancedSendUIState.showsSendToUsername(hasIdentity = true, payAnyUsername = false))
+        assertTrue("no identity, but any username can be paid", AdvancedSendUIState.showsSendToUsername(false, true))
+        assertTrue(AdvancedSendUIState.showsSendToUsername(null, true))
+        assertFalse(AdvancedSendUIState.showsSendToUsername(hasIdentity = false, payAnyUsername = false))
+        assertFalse("an unread identity is not one", AdvancedSendUIState.showsSendToUsername(null, false))
     }
 }
