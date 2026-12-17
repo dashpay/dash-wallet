@@ -1065,7 +1065,7 @@ interface ShieldedSource {
      * and starts nothing (throws when it is not running). Default throws: only the production
      * source (and fakes that exercise it) need it.
      */
-    suspend fun reviewShieldedTip(walletId: ByteArray, username: String, contactIdentityId: ByteArray): ShieldedTipReview =
+    suspend fun reviewShieldedTip(walletId: ByteArray, username: String, contactIdentityId: ByteArray?): ShieldedTipReview =
         throw UnsupportedOperationException("shielded tip reviews not supported by this source")
 
     /**
@@ -1318,7 +1318,7 @@ internal class DashSdkShieldedSource(
     override suspend fun reviewShieldedTip(
         walletId: ByteArray,
         username: String,
-        contactIdentityId: ByteArray
+        contactIdentityId: ByteArray?
     ): ShieldedTipReview {
         // The running manager only, never ensureStarted(): a review is no reason to start the SDK.
         val manager = checkNotNull(service.walletManagerOrNull()) { "SDK wallet manager is not running" }
@@ -2902,7 +2902,7 @@ class ShieldedBalanceServiceImpl internal constructor(
         return PreparedIdentityShieldedAddress(walletIdHex, address)
     }
 
-    override suspend fun reviewShieldedTip(username: String, contactIdentityIdBase58: String): ContactTipReview? {
+    override suspend fun reviewShieldedTip(username: String, contactIdentityIdBase58: String?): ContactTipReview? {
         // Never a bring-up: a review the pay choice abandoned at its deadline keeps running, and
         // must not start (or restart after a stop) the shielded runtime. Only a runtime already
         // published is used, the same predicate as a forced pass ([forcedShieldedSync]).
@@ -2910,7 +2910,9 @@ class ShieldedBalanceServiceImpl internal constructor(
             readyWalletIdHex.value?.takeIf { readyGeneration.get() != NO_GENERATION }
         } ?: return null
         val walletId = walletIdFromHex(walletIdHex) ?: return null
-        val contactId = requireNotNull(decodeIdentityId(contactIdentityIdBase58)) { "malformed contact identity id" }
+        val contactId = contactIdentityIdBase58?.let {
+            requireNotNull(decodeIdentityId(it)) { "malformed contact identity id" }
+        }
         val review = withContext(Dispatchers.IO) { source.reviewShieldedTip(walletId, username, contactId) }
         return ContactTipReview(walletIdHex, review)
     }

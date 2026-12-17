@@ -454,4 +454,46 @@ class SdkUsernameQueriesTest {
         assertTrue(documents!!.isEmpty())
         assertEquals(0, source.calls)
     }
+
+    // ── MO-1245: SDK-only search and exact resolve (no flag, no fallback, throws on failure) ──
+
+    private val ownerA = Identifier.from(ByteArray(32) { 1 }).toString()
+    private val ownerB = Identifier.from(ByteArray(32) { 2 }).toString()
+
+    private fun name(label: String, owner: String) =
+        """{"label":"$label","normalizedLabel":"${org.dashj.platform.sdk.platform.Names.normalizeString(label)}","ownerId":"$owner"}"""
+
+    @Test
+    fun resolveUsername_exactMatch_resolvesItsIdentity_evenWithTheReadFlagOff() = runBlocking {
+        val source = FakeSource(searchResult = { "[${name("bob", ownerA)},${name("bobby", ownerB)}]" })
+        val resolved = queries(source, enabled = false).resolveUsername("Bob")
+        assertEquals(ownerA, resolved?.identityId)
+        assertEquals("searched under the normalized label", org.dashj.platform.sdk.platform.Names.normalizeString("bob"), source.searchedPrefix)
+    }
+
+    @Test
+    fun resolveUsername_aPrefixOnlyMatch_orAnEmptyAnswer_isNotFound() = runBlocking {
+        assertNull(queries(FakeSource(searchResult = { "[${name("bobby", ownerB)}]" })).resolveUsername("bob"))
+        assertNull(queries(FakeSource(searchResult = { "[]" })).resolveUsername("bob"))
+    }
+
+    @Test
+    fun resolveUsername_aFailedSearch_throws_neverNotFound() {
+        listOf<() -> String?>(
+            { throw org.dashfoundation.dashsdk.errors.DashSdkError.NetworkError("down") },
+            { null },
+            { "not json" }
+        ).forEach { answer ->
+            val thrown = runCatching { runBlocking { queries(FakeSource(searchResult = answer)).resolveUsername("bob") } }
+                .exceptionOrNull()
+            assertNotNull("a failed search is not a missing name", thrown)
+        }
+    }
+
+    @Test
+    fun searchUsernames_mapsEveryName_byItsResolvingIdentity() = runBlocking {
+        val json = """[{"label":"bob","normalizedLabel":"b0b","ownerId":"$ownerA","recordsIdentityId":"$ownerB"}]"""
+        val found = queries(FakeSource(searchResult = { json })).searchUsernames("bo", 50)
+        assertEquals(listOf(ResolvedUsername("bob", "b0b", ownerB)), found)
+    }
 }

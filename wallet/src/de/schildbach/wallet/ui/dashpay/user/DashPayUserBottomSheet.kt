@@ -212,7 +212,7 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
             },
             onIgnoreClick = { /* Ignore is disabled until the backend flow exists; see RequestReceivedCard. */ },
             onPayClick = {
-                state.userData?.let { userData -> onPay(userData.dashPayProfile) }
+                state.userData?.let { userData -> onPay(userData) }
             },
             onNotificationClick = { item ->
                 // txId resolves from the dashj tx when present and from the display-cache rowId
@@ -317,14 +317,16 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
      * Pay: with the shielded runtime on, the Core / Shielded choice first (MO-1244); otherwise
      * (or when the flag cannot be read) Core straight away, as before.
      */
-    private fun onPay(profile: DashPayProfile) {
+    private fun onPay(userData: UsernameSearchResult) {
+        val profile = userData.dashPayProfile
         // Claimed before suspending: a second tap while the gate is read does nothing.
         if (!payChoiceOpening.tryClaim()) return
         viewLifecycleOwner.lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 if (contactPayChoiceGate.isEnabled()) {
                     ContactPayChoiceSheet.show(childFragmentManager, profile)
-                } else {
+                } else if (userData.requestReceived) {
+                    // Core only ever pays someone whose request the wallet holds (MO-1245).
                     startPayActivity(profile.userId)
                 }
             } finally {
@@ -484,7 +486,9 @@ private fun UserInfoCard(
             isNetworkError = state.networkError,
             onSendOrAcceptClick = onSendOrAcceptClick,
             onPayClick = onPayClick,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth(),
+            showShieldedPay = !userData.requestReceived && showsPay(userData, state.publishesShieldedAddress),
+            canSendContactRequest = state.hasIdentity
         )
     }
 }

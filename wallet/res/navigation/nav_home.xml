@@ -224,6 +224,25 @@
             app:enterAnim="@anim/slide_in_right"
             app:exitAnim="@anim/activity_stay"
             app:popExitAnim="@anim/slide_out_left" />
+
+        <!-- MO-1245: Send to username for any username (with or without an identity). -->
+        <action
+            android:id="@+id/payments_to_sendToUsername"
+            app:destination="@id/sendToUsernameFragment"
+            app:enterAnim="@anim/slide_in_right"
+            app:exitAnim="@anim/activity_stay"
+            app:popExitAnim="@anim/slide_out_left" />
+    </fragment>
+
+    <!-- Send to username (MO-1245, Figma 7352:51013): contacts and other usernames; a row opens the profile sheet. -->
+    <fragment
+        android:id="@+id/sendToUsernameFragment"
+        android:name="de.schildbach.wallet.ui.payments.username.SendToUsernameFragment"
+        android:label="Send to username">
+
+        <argument
+            android:name="ShowNavBar"
+            android:defaultValue="false" />
     </fragment>
 
     <!-- Advanced mode external send (MO-1121); prefill = an already-validated scanned destination. -->

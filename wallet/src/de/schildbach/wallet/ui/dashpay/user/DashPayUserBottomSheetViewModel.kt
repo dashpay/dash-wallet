@@ -37,8 +37,12 @@ import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
+import de.schildbach.wallet.ui.payments.contact.shieldedPrecheck
 import de.schildbach.wallet.ui.dashpay.work.SendContactRequestOperation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -74,8 +78,25 @@ data class DashPayUserBottomSheetUIState(
     val notifications: List<NotificationItem> = emptyList(),
     val filter: NotificationFilter = NotificationFilter.ALL,
     val networkError: Boolean = false,
-    val creditCheck: DashPayUserBottomSheetViewModel.CreditCheckResult? = null
+    val creditCheck: DashPayUserBottomSheetViewModel.CreditCheckResult? = null,
+    /**
+     * MO-1245: whether this user's profile on Platform publishes a shielded address, read when
+     * the sheet opens and only while pay choices are on ([ContactPayChoiceGate]); null while
+     * unread, unreadable or off — never "no address" on a failure. Nothing is stored.
+     */
+    val publishesShieldedAddress: Boolean? = null,
+    /** Whether this wallet has an identity; a payer without one cannot send a contact request. */
+    val hasIdentity: Boolean = true
 )
+
+/**
+ * Whether the profile sheet shows Pay (MO-1245): for a contact — the wallet holds their request,
+ * the Core payment's rule — as before; for anyone else only while pay choices are on and their
+ * profile is known to publish a shielded address ([publishesShieldedAddress] true). Unknown is
+ * never enough.
+ */
+internal fun showsPay(userData: UsernameSearchResult, publishesShieldedAddress: Boolean?): Boolean =
+    userData.requestReceived || publishesShieldedAddress == true
 
 @HiltViewModel
 class DashPayUserBottomSheetViewModel @Inject constructor(
@@ -88,7 +109,9 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     private val walletData: WalletData,
     private val blockchainStateDao: BlockchainStateDao,
     private val txDisplayCacheDao: TxDisplayCacheDao,
-    private val displayCacheRefreshBus: DisplayCacheRefreshBus
+    private val displayCacheRefreshBus: DisplayCacheRefreshBus,
+    private val contactPayChoiceGate: ContactPayChoiceGate,
+    private val sdkProfileQueries: SdkProfileQueries
 ) : ViewModel() {
 
     companion object {
@@ -203,6 +226,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
 
         _uiState.update { it.copy(userData = userData) }
         observeContactNotifications(userData.dashPayProfile)
+        viewModelScope.launch { readShieldedPay(userData.dashPayProfile.userId) }
 
         viewModelScope.launch {
             platformRepo.addOrUpdateDashPayProfile(userData.dashPayProfile)
@@ -231,6 +255,34 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
                 initContactRequestStatusObservation(userData.dashPayProfile.userId)
             }
         }
+    }
+
+    /**
+     * Whether a non-contact can be paid privately (MO-1245): their profile, read from Platform
+     * through the SDK alone (bounded), publishes a valid shielded address. Read only — nothing is
+     * stored. Off, unreadable or failed leaves [DashPayUserBottomSheetUIState.publishesShieldedAddress]
+     * null, so Pay stays hidden for a non-contact rather than claiming "no address".
+     */
+    private suspend fun readShieldedPay(userId: String) {
+        val hasIdentity = try {
+            identityRepository.hasIdentity()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            true // unknown: keep today's contact-request button
+        }
+        _uiState.update { it.copy(hasIdentity = hasIdentity) }
+        if (!contactPayChoiceGate.isEnabled()) return
+        val published = try {
+            val profile = withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) }
+            shieldedPrecheck(profile) == null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("profile read for Pay failed: {}", e.javaClass.simpleName)
+            null
+        }
+        _uiState.update { it.copy(publishesShieldedAddress = published) }
     }
 
     fun sendContactRequest() {
