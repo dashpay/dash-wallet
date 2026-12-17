@@ -146,9 +146,9 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
     }
 
     private fun sendReport() {
-        // One report per sheet: the sheet always closes once it is generated,
-        // and a second tap would race the first over the same files in the
-        // report directory (a failed collection deletes its partial output).
+        // One report at a time: a second tap would race the first over the same
+        // files in the report directory (a failed collection deletes its partial
+        // output). Send comes back only if the report is built but not delivered.
         binding.submitReport.isEnabled = false
         val owner = viewLifecycleOwner
         // Captured now: the activity may be gone by the time the report is
@@ -166,7 +166,7 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
             val collectInstalledPackages = binding.reportIssueDialogCollectInstalledPackages.isChecked
             val collectApplicationLog = binding.reportIssueDialogCollectApplicationLog.isChecked
             val collectWalletDump = binding.reportIssueDialogCollectWalletDump.isChecked
-            deliverReportWhenResumed(
+            val delivered = deliverReportWhenResumed(
                 lifecycle = owner.lifecycle,
                 autoLogoutHold = hold,
                 isLocked = { (activity as? LockScreenHost)?.lockScreenDisplayed == true },
@@ -190,6 +190,13 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
                     dismiss()
                 }
             )
+            if (!delivered) {
+                // Locked at handoff: this sheet can be above the PIN screen (a crash sheet
+                // shown at launch is added after the lock screen's dismissal sweep), so let
+                // the user send it again once unlocked.
+                binding.reportGenerationProgressContainer.isVisible = false
+                binding.submitReport.isEnabled = true
+            }
         }
     }
 
@@ -261,6 +268,8 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
  * Nor is it delivered if [isLocked] at handoff: the lock screen covers the activity, which stays
  * RESUMED, and removes the sheet in a posted transaction, so a report that finishes just before
  * would open the chooser over the PIN screen.
+ *
+ * @return whether the report was delivered: false if it was built while locked.
  */
 internal suspend fun <R> deliverReportWhenResumed(
     lifecycle: Lifecycle,
@@ -268,16 +277,19 @@ internal suspend fun <R> deliverReportWhenResumed(
     isLocked: () -> Boolean,
     build: suspend () -> R,
     deliver: (R) -> Unit
-) {
+): Boolean {
     val report = try {
         autoLogoutHold.acquire()
         build()
     } finally {
         autoLogoutHold.release()
     }
-    lifecycle.withResumed {
-        if (!isLocked()) {
+    return lifecycle.withResumed {
+        if (isLocked()) {
+            false
+        } else {
             deliver(report)
+            true
         }
     }
 }

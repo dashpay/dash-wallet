@@ -336,9 +336,10 @@ class ContactSupportReportDeliveryTest {
         val built = CompletableDeferred<String>()
         val delivered = mutableListOf<String>()
         var locked = false
+        var result: Boolean? = null
 
         val job = launch {
-            deliverReportWhenResumed(
+            result = deliverReportWhenResumed(
                 lifecycle = owner.lifecycle,
                 autoLogoutHold = timer.hold(),
                 isLocked = { locked },
@@ -350,6 +351,40 @@ class ContactSupportReportDeliveryTest {
         built.complete("report")
 
         assertTrue("no chooser over the PIN screen", delivered.isEmpty())
+        assertEquals("the caller is told, so Send can come back", false, result)
+        assertTrue(timer.running)
         assertTrue(job.isCompleted)
+    }
+
+    @Test
+    fun `a report sent again after unlocking is delivered`() = runTest(dispatcher) {
+        // A crash sheet shown at launch sits above the PIN screen; the user sends it, then
+        // unlocks and sends it again.
+        val owner = Owner().apply { registry.currentState = Lifecycle.State.RESUMED }
+        val timer = Timer()
+        val delivered = mutableListOf<String>()
+        var locked = true
+
+        val first = deliverReportWhenResumed(
+            lifecycle = owner.lifecycle,
+            autoLogoutHold = timer.hold(),
+            isLocked = { locked },
+            build = { "report" },
+            deliver = { delivered += it }
+        )
+        locked = false
+        val second = deliverReportWhenResumed(
+            lifecycle = owner.lifecycle,
+            autoLogoutHold = timer.hold(),
+            isLocked = { locked },
+            build = { "report" },
+            deliver = { delivered += it }
+        )
+
+        assertFalse(first)
+        assertTrue(second)
+        assertEquals(listOf("report"), delivered)
+        assertTrue(timer.running)
+        assertEquals(2, timer.starts)
     }
 }
