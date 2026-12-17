@@ -21,11 +21,17 @@ import android.content.Context
 import android.content.SharedPreferences
 import org.dash.wallet.integrations.uphold.data.UpholdConstants
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.never
+import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyNoInteractions
+import org.mockito.kotlin.whenever
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -38,7 +44,14 @@ import java.util.concurrent.atomic.AtomicReference
 class UpholdClientPrefsTest {
     private val storedPrefs = mock<SharedPreferences> {
         on { getString(UpholdClient.UPHOLD_ACCESS_TOKEN, null) } doReturn "stored-token"
+        on { contains(UpholdClient.UPHOLD_ACCESS_TOKEN) } doReturn true
     }
+    private val rawPrefs = mock<SharedPreferences> {
+        on { contains(HASHED_TOKEN_KEY) } doReturn true
+    }
+
+    private fun client(prefsFactory: () -> SharedPreferences) =
+        UpholdClient("key", null, { prefsFactory() }, { rawPrefs }, { HASHED_TOKEN_KEY })
 
     @Before
     fun setUp() {
@@ -58,7 +71,7 @@ class UpholdClientPrefsTest {
     @Test
     fun `the stored token is loaded on first read and the prefs are built once`() {
         val builds = AtomicInteger()
-        val client = UpholdClient("key", null) {
+        val client = client {
             builds.incrementAndGet()
             storedPrefs
         }
@@ -72,7 +85,7 @@ class UpholdClientPrefsTest {
 
     @Test
     fun `a token set before the first load is not replaced by the stored one`() {
-        val client = UpholdClient("key", null) { storedPrefs }
+        val client = client { storedPrefs }
 
         client.accessToken = "new-token"
 
@@ -84,7 +97,7 @@ class UpholdClientPrefsTest {
         val builds = AtomicInteger()
         val buildEntered = CountDownLatch(1)
         val releaseBuild = CountDownLatch(1)
-        val client = UpholdClient("key", null) {
+        val client = client {
             builds.incrementAndGet()
             buildEntered.countDown()
             releaseBuild.await(10, TimeUnit.SECONDS)
@@ -112,5 +125,51 @@ class UpholdClientPrefsTest {
 
         assertEquals(1, builds.get())
         assertEquals("stored-token", readerToken.get())
+    }
+
+    @Test
+    fun `the logged-in check does not build the encrypted prefs`() {
+        val builds = AtomicInteger()
+        val client = client {
+            builds.incrementAndGet()
+            storedPrefs
+        }
+
+        assertTrue(client.isAuthenticated)
+        whenever(rawPrefs.contains(HASHED_TOKEN_KEY)).thenReturn(false)
+        assertFalse(client.isAuthenticated)
+
+        assertEquals(0, builds.get())
+    }
+
+    @Test
+    fun `a stored token that cannot be decrypted is removed when the prefs load`() {
+        val editor = mock<SharedPreferences.Editor>()
+        whenever(editor.remove(UpholdClient.UPHOLD_ACCESS_TOKEN)).thenReturn(editor)
+        val undecryptable = mock<SharedPreferences> {
+            on { getString(UpholdClient.UPHOLD_ACCESS_TOKEN, null) } doReturn null
+            on { contains(UpholdClient.UPHOLD_ACCESS_TOKEN) } doReturn true
+            on { edit() } doReturn editor
+        }
+        val client = client { undecryptable }
+
+        client.warmUpPrefs()
+
+        assertNull(client.accessToken)
+        verify(editor).remove(UpholdClient.UPHOLD_ACCESS_TOKEN)
+        verify(editor).apply()
+    }
+
+    @Test
+    fun `a decryptable stored token is kept when the prefs load`() {
+        val client = client { storedPrefs }
+
+        client.warmUpPrefs()
+
+        verify(storedPrefs, never()).edit()
+    }
+
+    private companion object {
+        const val HASHED_TOKEN_KEY = "hashed-access-token"
     }
 }

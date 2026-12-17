@@ -51,6 +51,10 @@ public class UpholdClient {
     private static UpholdClient instance;
     final UpholdService service;
     private final Supplier<SharedPreferences> prefsFactory;
+    // The same file read without decryption: enough to see which keys are
+    // set, and no key derivation.
+    private final Supplier<SharedPreferences> rawPrefsFactory;
+    private final Supplier<String> accessTokenPrefKey;
     private final Object prefsLock = new Object();
     // Guarded by prefsLock; built on first use by getPrefs().
     private SharedPreferences prefs;
@@ -88,11 +92,26 @@ public class UpholdClient {
     };
 
     private UpholdClient(Context context, String prefsEncryptionKey, UpholdConfig config) {
-        this(prefsEncryptionKey, config, () -> new SecurePreferences(context, prefsEncryptionKey, UPHOLD_PREFS));
+        this(
+                prefsEncryptionKey,
+                config,
+                () -> new SecurePreferences(context, prefsEncryptionKey, UPHOLD_PREFS),
+                () -> context.getSharedPreferences(UPHOLD_PREFS, Context.MODE_PRIVATE),
+                // SecurePreferences stores each value under this hash of its key.
+                () -> SecurePreferences.hashPrefKey(UPHOLD_ACCESS_TOKEN)
+        );
     }
 
-    UpholdClient(String prefsEncryptionKey, UpholdConfig config, Supplier<SharedPreferences> prefsFactory) {
+    UpholdClient(
+            String prefsEncryptionKey,
+            UpholdConfig config,
+            Supplier<SharedPreferences> prefsFactory,
+            Supplier<SharedPreferences> rawPrefsFactory,
+            Supplier<String> accessTokenPrefKey
+    ) {
         this.prefsFactory = prefsFactory;
+        this.rawPrefsFactory = rawPrefsFactory;
+        this.accessTokenPrefKey = accessTokenPrefKey;
         this.encryptionKey = prefsEncryptionKey;
 
         String baseUrl = UpholdConstants.CLIENT_BASE_URL;
@@ -130,10 +149,34 @@ public class UpholdClient {
             if (prefs == null) {
                 SharedPreferences built = prefsFactory.get();
                 accessToken = built.getString(UPHOLD_ACCESS_TOKEN, null);
+                if (accessToken == null && built.contains(UPHOLD_ACCESS_TOKEN)) {
+                    // Stored but not decryptable: the key it was encrypted
+                    // with is gone, so it can never be used. Remove it, so
+                    // that hasStoredAccessToken() agrees with the token.
+                    built.edit().remove(UPHOLD_ACCESS_TOKEN).apply();
+                }
                 prefs = built;
             }
             return prefs;
         }
+    }
+
+    /**
+     * Whether an access token is stored, read without building the encrypted
+     * prefs, so no key derivation: safe on the main thread. A token that
+     * cannot be decrypted counts until the encrypted prefs are first built,
+     * which removes it.
+     */
+    public boolean hasStoredAccessToken() {
+        return rawPrefsFactory.get().contains(accessTokenPrefKey.get());
+    }
+
+    /**
+     * The prefs file without decryption, for change listeners. Keys are
+     * hashed ({@link SecurePreferences#hashPrefKey}) and values encrypted.
+     */
+    public SharedPreferences getRawPreferences() {
+        return rawPrefsFactory.get();
     }
 
     /** Builds the encrypted prefs now. Call it off the main thread. */

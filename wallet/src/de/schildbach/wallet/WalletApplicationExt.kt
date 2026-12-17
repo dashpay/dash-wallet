@@ -616,9 +616,10 @@ object WalletApplicationExt {
      * Fire-and-forget: builds Uphold's encrypted prefs, whose key is a
      * 10,000-round PBKDF2 derivation, on a background thread. It used to run
      * on the MAIN thread in the integrations stage, which can take seconds
-     * on a slow device. A screen that reads the prefs before this finishes
-     * waits for it rather than deriving the key again. Never throws: on
-     * failure the first reader builds the prefs itself.
+     * on a slow device. The screens' "logged in?" checks never wait for it
+     * (UpholdClient.hasStoredAccessToken reads no encrypted value); a reader
+     * of the token itself waits for it rather than deriving the key again.
+     * Never throws: on failure the first such reader builds the prefs.
      */
     fun warmUpUpholdPrefs(upholdClient: UpholdClient) {
         startupHousekeepingScope.launch {

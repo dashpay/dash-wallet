@@ -17,7 +17,6 @@
 
 package org.dash.wallet.integrations.uphold.api
 
-import android.content.SharedPreferences
 import org.dash.wallet.common.util.ensureSuccessful
 import org.dash.wallet.integrations.uphold.data.UpholdAddress
 import org.dash.wallet.integrations.uphold.data.UpholdCard
@@ -258,12 +257,6 @@ fun UpholdClient.storeAccessToken() {
     prefs.edit().putString(UpholdClient.UPHOLD_ACCESS_TOKEN, accessToken).apply()
 }
 
-fun UpholdClient.getStoredAccessToken(): String? {
-    return prefs.getString(UpholdClient.UPHOLD_ACCESS_TOKEN, null)
-}
-
+/** Reads no encrypted value, so it is safe on the main thread. */
 val UpholdClient.isAuthenticated: Boolean
-    get() = getStoredAccessToken() != null
-
-val UpholdClient.preferences: SharedPreferences
-    get() = prefs
+    get() = hasStoredAccessToken()

@@ -51,7 +51,6 @@ import org.dash.wallet.integrations.uphold.api.checkCapabilities
 import org.dash.wallet.integrations.uphold.api.getAccessToken
 import org.dash.wallet.integrations.uphold.api.getDashBalance
 import org.dash.wallet.integrations.uphold.api.isAuthenticated
-import org.dash.wallet.integrations.uphold.api.preferences
 import org.dash.wallet.integrations.uphold.api.revokeAccessToken
 import org.dash.wallet.integrations.uphold.data.UpholdConstants
 import org.dash.wallet.integrations.uphold.data.UpholdException
@@ -105,7 +104,7 @@ class UpholdViewModel @Inject constructor(
             }
             .launchIn(viewModelScope)
 
-        upholdClient.preferences.registerOnSharedPreferenceChangeListener { _, prefName ->
+        upholdClient.rawPreferences.registerOnSharedPreferenceChangeListener { _, prefName ->
             if (prefName == SecurePreferences.hashPrefKey(UpholdClient.UPHOLD_ACCESS_TOKEN)) {
                 _uiState.update { it.copy(isUserLoggedIn = upholdClient.isAuthenticated) }
             }
