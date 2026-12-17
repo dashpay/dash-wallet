@@ -31,6 +31,7 @@ import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
+import java.util.Optional
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -497,11 +498,17 @@ class SdkUsernameQueries internal constructor(
      * no flag and no dashj fallback: it throws on every failure (SDK down, timeout, malformed or
      * missing payload), so a failed search is never "no results".
      */
-    suspend fun searchUsernames(prefix: String, limit: Int): List<ResolvedUsername> {
+    suspend fun searchUsernames(prefix: String, limit: Int, bounded: Boolean = true): List<ResolvedUsername> {
         val normalized = Names.normalizeString(prefix.trim())
         if (normalized.isEmpty()) return emptyList()
-        val payload = boundedSdkPlatformQuery("dpns.search") { source.search(normalized, limit) }
-            ?: throw IllegalStateException("username search timed out")
+        // [bounded] false: the caller bounds its own wait and tracks the native call's whole
+        // lifetime (the Send to username screen's single-flight search).
+        val payload = if (bounded) {
+            boundedSdkPlatformQuery("dpns.search") { source.search(normalized, limit) }
+                ?: throw IllegalStateException("username search timed out")
+        } else {
+            Optional.ofNullable(source.search(normalized, limit))
+        }
         val json = payload.orElse(null) ?: throw IllegalStateException("username search returned no payload")
         return SdkDpnsMapping.resolvedUsernamesFromSearchJson(json)
             ?: throw IllegalStateException("malformed username search payload")

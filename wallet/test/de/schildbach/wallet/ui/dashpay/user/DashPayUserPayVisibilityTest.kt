@@ -33,15 +33,15 @@ class DashPayUserPayVisibilityTest {
 
     @Test
     fun aContact_alwaysShowsPay() {
-        assertTrue(showsPay(contact, publishesShieldedAddress = null))
-        assertTrue(showsPay(contact, publishesShieldedAddress = false))
+        ShieldedAddressRead.values().forEach { assertTrue(it.name, showsPay(contact, it)) }
     }
 
     @Test
-    fun aNonContact_showsPay_onlyWhenTheirProfileIsKnownToPublishAnAddress() {
-        assertTrue(showsPay(nonContact, publishesShieldedAddress = true))
-        assertFalse("no address published", showsPay(nonContact, publishesShieldedAddress = false))
-        assertFalse("still reading, or the read failed: never shown", showsPay(nonContact, publishesShieldedAddress = null))
-        assertFalse(showsPay(UsernameSearchResult("bob", profile, null, null), publishesShieldedAddress = null))
+    fun aNonContact_showsPay_unlessTheReadDefinitivelyFoundNoAddress() {
+        assertTrue(showsPay(nonContact, ShieldedAddressRead.PUBLISHED))
+        assertTrue("a failed read: Pay shows, the choice re-checks", showsPay(nonContact, ShieldedAddressRead.FAILED))
+        assertFalse("definitively no address", showsPay(nonContact, ShieldedAddressRead.NOT_PUBLISHED))
+        assertFalse("still reading, or pay choices off", showsPay(nonContact, ShieldedAddressRead.NOT_READ))
+        assertFalse(showsPay(UsernameSearchResult("bob", profile, null, null), ShieldedAddressRead.NOT_READ))
     }
 }

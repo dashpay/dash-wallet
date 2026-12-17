@@ -80,23 +80,39 @@ data class DashPayUserBottomSheetUIState(
     val networkError: Boolean = false,
     val creditCheck: DashPayUserBottomSheetViewModel.CreditCheckResult? = null,
     /**
-     * MO-1245: whether this user's profile on Platform publishes a shielded address, read when
-     * the sheet opens and only while pay choices are on ([ContactPayChoiceGate]); null while
-     * unread, unreadable or off — never "no address" on a failure. Nothing is stored.
+     * MO-1245: what the read of this user's profile on Platform found about a shielded address,
+     * made when the sheet opens and only while pay choices are on ([ContactPayChoiceGate]).
+     * Nothing is stored.
      */
-    val publishesShieldedAddress: Boolean? = null,
+    val shieldedAddressRead: ShieldedAddressRead = ShieldedAddressRead.NOT_READ,
     /** Whether this wallet has an identity; a payer without one cannot send a contact request. */
     val hasIdentity: Boolean = true
 )
 
+/** What the profile sheet's read of a user's profile found about a shielded address (MO-1245). */
+enum class ShieldedAddressRead {
+    /** Pay choices are off, or the read has not answered yet. */
+    NOT_READ,
+
+    /** The profile publishes a valid shielded address. */
+    PUBLISHED,
+
+    /** Platform answered: no profile, or no valid shielded address. */
+    NOT_PUBLISHED,
+
+    /** The read failed or timed out: unknown, never "no address". */
+    FAILED
+}
+
 /**
  * Whether the profile sheet shows Pay (MO-1245): for a contact — the wallet holds their request,
- * the Core payment's rule — as before; for anyone else only while pay choices are on and their
- * profile is known to publish a shielded address ([publishesShieldedAddress] true). Unknown is
- * never enough.
+ * the Core payment's rule — as before. For anyone else, once the read answered, unless it
+ * definitively found no valid shielded address: a failed read shows Pay too, since the choice
+ * re-checks when it opens and offers Check again, and never claims "no address" on a failure.
+ * Hidden while the read is in flight (or pay choices are off).
  */
-internal fun showsPay(userData: UsernameSearchResult, publishesShieldedAddress: Boolean?): Boolean =
-    userData.requestReceived || publishesShieldedAddress == true
+internal fun showsPay(userData: UsernameSearchResult, read: ShieldedAddressRead): Boolean =
+    userData.requestReceived || read == ShieldedAddressRead.PUBLISHED || read == ShieldedAddressRead.FAILED
 
 @HiltViewModel
 class DashPayUserBottomSheetViewModel @Inject constructor(
@@ -269,8 +285,8 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     /**
      * Whether a non-contact can be paid privately (MO-1245): their profile, read from Platform
      * through the SDK alone (bounded), publishes a valid shielded address. Read only — nothing is
-     * stored. Off, unreadable or failed leaves [DashPayUserBottomSheetUIState.publishesShieldedAddress]
-     * null, so Pay stays hidden for a non-contact rather than claiming "no address".
+     * stored. Off leaves [DashPayUserBottomSheetUIState.shieldedAddressRead] NOT_READ; a failed
+     * read is FAILED (Pay shows, and the choice re-checks), never NOT_PUBLISHED.
      */
     private suspend fun readShieldedPay(userId: String) {
         val hasIdentity = try {
@@ -282,16 +298,16 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
         }
         _uiState.update { it.copy(hasIdentity = hasIdentity) }
         if (!contactPayChoiceGate.isEnabled()) return
-        val published = try {
+        val read = try {
             val profile = withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) }
-            shieldedPrecheck(profile) == null
+            if (shieldedPrecheck(profile) == null) ShieldedAddressRead.PUBLISHED else ShieldedAddressRead.NOT_PUBLISHED
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             log.warn("profile read for Pay failed: {}", e.javaClass.simpleName)
-            null
+            ShieldedAddressRead.FAILED
         }
-        _uiState.update { it.copy(publishesShieldedAddress = published) }
+        _uiState.update { it.copy(shieldedAddressRead = read) }
     }
 
     fun sendContactRequest() {

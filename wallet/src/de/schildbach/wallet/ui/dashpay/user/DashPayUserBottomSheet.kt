@@ -487,7 +487,7 @@ private fun UserInfoCard(
             onSendOrAcceptClick = onSendOrAcceptClick,
             onPayClick = onPayClick,
             modifier = Modifier.fillMaxWidth(),
-            showShieldedPay = !userData.requestReceived && showsPay(userData, state.publishesShieldedAddress),
+            showShieldedPay = !userData.requestReceived && showsPay(userData, state.shieldedAddressRead),
             canSendContactRequest = state.hasIdentity
         )
     }

@@ -25,9 +25,12 @@ import de.schildbach.wallet.util.viewModels.MainCoroutineRule
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -70,7 +73,7 @@ class SendToUsernameViewModelTest {
                 ResolvedUsername("carol2", "car0l2", "carol-id")
             )
         )
-        val vm = SendToUsernameViewModel(repository)
+        val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
 
         vm.onQueryChanged("b")
         advanceUntilIdle()
@@ -87,7 +90,7 @@ class SendToUsernameViewModelTest {
     @Test
     fun withoutAnIdentity_onlyOtherUsernamesShow() = runTest(mainRule.testDispatcher) {
         given(own = null, found = listOf(ResolvedUsername("carol", "car0l", "carol-id")))
-        val vm = SendToUsernameViewModel(repository)
+        val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
 
         vm.onQueryChanged("car")
         advanceUntilIdle()
@@ -100,7 +103,7 @@ class SendToUsernameViewModelTest {
     fun aFailedSearch_isAnError_notAnEmptyResult_andRetrySearchesAgain() = runTest(mainRule.testDispatcher) {
         given()
         coEvery { repository.searchUsernames("car") } throws IllegalStateException("username search timed out")
-        val vm = SendToUsernameViewModel(repository)
+        val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
 
         vm.onQueryChanged("car")
         advanceUntilIdle()
@@ -116,7 +119,7 @@ class SendToUsernameViewModelTest {
     @Test
     fun anEmptyQuery_listsTheContacts_andSearchesNoNetwork() = runTest(mainRule.testDispatcher) {
         given(contacts = listOf(contact("bob-id", "bob")))
-        val vm = SendToUsernameViewModel(repository)
+        val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
 
         advanceUntilIdle()
 
@@ -128,7 +131,7 @@ class SendToUsernameViewModelTest {
     @Test
     fun typingQuickly_searchesOnlyTheLastQuery() = runTest(mainRule.testDispatcher) {
         given()
-        val vm = SendToUsernameViewModel(repository)
+        val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
 
         vm.onQueryChanged("c")
         vm.onQueryChanged("ca")
@@ -143,7 +146,7 @@ class SendToUsernameViewModelTest {
     fun anUnreadableIdentityRecord_isAnError_neverASearchAsAWalletWithoutOne() = runTest(mainRule.testDispatcher) {
         given()
         coEvery { repository.ownIdentityId() } throws java.io.IOException("identity record unreadable")
-        val vm = SendToUsernameViewModel(repository)
+        val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
 
         vm.onQueryChanged("car")
         advanceUntilIdle()
@@ -152,4 +155,32 @@ class SendToUsernameViewModelTest {
         assertTrue(vm.uiState.value.contacts.isEmpty())
         coVerify(exactly = 0) { repository.searchUsernames(any()) }
     }
+
+    @Test
+    fun quickQueriesWhileANativeSearchIsBlocked_runOnlyTheFirstAndTheLatest_andShowOnlyTheLatest() =
+        runTest(mainRule.testDispatcher) {
+            given()
+            val nativeCall = CompletableDeferred<Unit>()
+            val searched = mutableListOf<String>()
+            coEvery { repository.searchUsernames(any()) } coAnswers {
+                val query = firstArg<String>()
+                searched += query
+                if (query == "a") nativeCall.await() // the first native call is blocked
+                listOf(ResolvedUsername(query, query, "$query-id"))
+            }
+            val vm = SendToUsernameViewModel(repository, mainRule.testDispatcher)
+
+            listOf("a", "ab", "abc").forEach { query ->
+                vm.onQueryChanged(query)
+                advanceTimeBy(SendToUsernameViewModel.DEBOUNCE_MS + 1)
+                runCurrent()
+            }
+            assertEquals("one native call while the first is blocked", listOf("a"), searched)
+
+            nativeCall.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals("the first and the latest only", listOf("a", "abc"), searched)
+            assertEquals(listOf("abc-id"), (vm.uiState.value.network as NetworkResults.Loaded).rows.map { it.userId })
+        }
 }
