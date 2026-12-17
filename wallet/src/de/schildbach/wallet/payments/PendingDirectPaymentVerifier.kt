@@ -1496,8 +1496,6 @@ class PendingDirectPaymentVerifier @Inject constructor(
         var bridged = false
         if (sdkOwnsL1) {
             log.info("possibly-sent tx {} was seen on the network; the SDK owns L1, not committing it to dashj", tx.txId)
-            // The send analytics the bridge's tail logs before the cutover.
-            engine.logSend(tx)
         } else if (existing == null) {
             // Through the same bridge every SDK send is committed by, so a recovered payment
             // carries the same stamps and arms the same self-spend grace; plain maybeCommitTx,
@@ -1536,6 +1534,11 @@ class PendingDirectPaymentVerifier @Inject constructor(
             // record is the only durable copy of the service until then: it stays, and the watch
             // tries again on its next round.
             throw IllegalStateException("payment ${tx.txId} is on the network but not attributed yet; keeping its record")
+        }
+        if (sdkOwnsL1) {
+            // The send analytics the bridge's tail logs before the cutover: once attributed, so a
+            // payment kept for attribution is not logged again on every round of the watch.
+            engine.logSend(tx)
         }
         val walletTx = if (sdkOwnsL1) tx else wallet.getTransaction(tx.txId) ?: tx
         // harmless if the merchant already broadcast it; makes sure the network has it otherwise.

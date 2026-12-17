@@ -27,6 +27,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
+import io.mockk.verify
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.data.ResponseResource
 import org.dash.wallet.common.services.PaymentSubmissionPendingException
@@ -201,6 +202,8 @@ class MayaBlockchainApiImplWalletSessionTest {
 
         coVerify(exactly = 1) { lockMirror.setLocks(payment, locked = false) }
         coVerify(exactly = 0) { bridgeFactory.bridge(any(), any(), any(), any(), any()) }
+        // the send analytics the bridge logs before the cutover
+        verify(exactly = 1) { bridgeFactory.logSendInBackground("cd".repeat(32)) }
     }
 
     @Test

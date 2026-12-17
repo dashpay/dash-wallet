@@ -1138,10 +1138,13 @@ class PendingDirectPaymentVerifierTest {
         delay(300)
         assertFalse("settled before its attribution was recorded", result.isCompleted)
         coVerify(exactly = 0) { config.remove(tx.txId) }
+        // logged once, when settled: not on every round the attribution is missing
+        coVerify(exactly = 0) { engine.logSend(tx) }
 
         recorded = true // the SDK recorded it; the next attempt's attribution lands
         assertSame(tx, withTimeout(5_000) { result.await() })
         coVerify { config.remove(tx.txId) }
+        coVerify(exactly = 1) { engine.logSend(tx) }
     }
 
     @Test

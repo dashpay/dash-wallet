@@ -498,6 +498,8 @@ class MayaBlockchainApiImpl @Inject constructor(
                     } else if (sdkL1SendService.cutoverCommittedOrUnknown() != false) {
                         runCatching { reservationLockMirror.setLocks(payment, locked = false) }
                             .onFailure { log.warn("failed to clear the mirrored maya reservation locks", it) }
+                        // The send analytics the bridge logs before the cutover.
+                        bridgedTransactionFactory.logSendInBackground(result.value)
                     } else {
                         when (val bridged = bridgedTransactionFactory.bridge(result.value, originWallet = origin)) {
                             is BridgedTxResult.Bridged -> Unit

@@ -1112,6 +1112,40 @@ class SendCoinsTaskRunnerBIP70Test {
             assertEquals(-(Coin.COIN.value + 1000L), fallback.captured.value.value)
             assertEquals(org.dash.wallet.common.transactions.TransactionCategory.Sent, fallback.captured.type)
             assertFalse(pendingPaymentVerifier.isTracked(deferredTx.txId))
+            io.mockk.coVerify(exactly = 1) { sendCoinsTaskRunner.logSendTxEvent(any()) }
+        }
+
+    @Test
+    fun `after the cutover an acknowledged payment not attributed yet is left for its watch to log`() =
+        runTest {
+            // Kept for attribution, the pending-payment watch settles it and logs it then: logging
+            // here as well would count it twice.
+            coEvery { sdkL1SendService.cutoverCommitted() } returns true
+            coEvery { metadataProvider.markGiftCardTransaction(any(), any(), any(), any()) } throws
+                IllegalStateException("not recorded yet")
+            val testAddress = Address.fromString(networkParams, "yWdXnYxGbouNoo8yMvcbZmZ3Gdp6BpySxL")
+            val paymentIntent =
+                bip70PaymentIntent(testAddress, Coin.parseCoin("1.0"), mockWebServer.url("/payment").toString())
+            val payment = deferredPayment()
+            coEvery { sdkL1SendService.broadcastDeferredPayment(payment, any()) } returns
+                de.schildbach.wallet.service.platform.sdk.SdkWriteResult.Broadcast(deferredTxidHex)
+            mockWebServer.enqueue(
+                MockResponse()
+                    .setResponseCode(HttpURLConnection.HTTP_OK)
+                    .setHeader("Content-Type", PaymentProtocol.MIMETYPE_PAYMENTACK)
+                    .setBody(okio.Buffer().write(createPaymentAck()))
+            )
+
+            sendCoinsTaskRunner.sendPrebuiltDirectPayment(
+                payment,
+                paymentIntent,
+                wallet,
+                "CTXSpend",
+                PaymentRecoveryMetadata(isGiftCardPurchase = true, merchantIconUrl = "https://icon")
+            )
+
+            assertTrue("its record is kept", pendingPaymentVerifier.isTracked(deferredTx.txId))
+            io.mockk.coVerify(exactly = 0) { sendCoinsTaskRunner.logSendTxEvent(any()) }
         }
 
     @Test

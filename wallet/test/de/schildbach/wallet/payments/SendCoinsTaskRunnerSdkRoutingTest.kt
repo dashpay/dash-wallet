@@ -32,6 +32,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.spyk
+import io.mockk.verify
 import kotlinx.coroutines.test.runTest
 import org.bitcoinj.core.Address
 import org.bitcoinj.core.Coin
@@ -78,6 +79,7 @@ class SendCoinsTaskRunnerSdkRoutingTest {
 
     private lateinit var walletDataProvider: WalletData
     private lateinit var sdkL1SendService: SdkL1SendService
+    private lateinit var bridgeFactory: de.schildbach.wallet.service.platform.sdk.SdkBridgedTransactionFactory
     private lateinit var runner: SendCoinsTaskRunner
     private lateinit var wallet: Wallet
     private lateinit var recipientAddress: String
@@ -96,6 +98,7 @@ class SendCoinsTaskRunnerSdkRoutingTest {
         every { walletDataProvider.networkParameters } returns networkParams
 
         sdkL1SendService = mockk()
+        bridgeFactory = mockk(relaxed = true)
         // Phase 5d: pre-cutover in every routing test — the typed overload's
         // route decision, the neutral overload's NotBroadcast fall-through,
         // and the SendRequest-funnel backstop all read it.
@@ -117,9 +120,8 @@ class SendCoinsTaskRunnerSdkRoutingTest {
                 // 5c.0/5c.1 debug probes: relaxed — fire-and-forget observation
                 // that must never affect routing.
                 mockk(relaxed = true),
-                // Phase 5d bridge factory: only reached under a committed
-                // cutover (SDK route), which these tests never take.
-                mockk(relaxed = true),
+                // The bridge factory: here only the send analytics of an SDK send.
+                bridgeFactory,
                 // Pending-payment barrier: relaxed, so awaitRestored() passes straight through;
                 // the installed wallet is still the one each send resolved.
                 mockk<PendingDirectPaymentVerifier>(relaxed = true) {
@@ -152,6 +154,8 @@ class SendCoinsTaskRunnerSdkRoutingTest {
         coVerify(exactly = 0) {
             runner.sendCoins(any<Address>(), any<Coin>(), any(), any(), any(), any())
         }
+        // its send analytics, as every other SDK send's
+        verify(exactly = 1) { bridgeFactory.logSendInBackground(sdkTxid) }
     }
 
     @Test

@@ -808,6 +808,7 @@ class SendCoinsTaskRunner @Inject constructor(
                         emptyWallet = emptyWallet
                     ) { dashjDryRunFeeDuffs(address, amount, emptyWallet) }
                 }
+                bridgedTransactionFactory.logSendInBackground(sdkResult.value)
                 return sdkResult.value
             }
             is SdkWriteResult.Ambiguous ->
@@ -1462,10 +1463,12 @@ class SendCoinsTaskRunner @Inject constructor(
             sdkTail.ensureNotWiped(wallet)
             // Only reached once the cutover is committed: the SDK owns L1, so nothing is
             // committed into the dashj wallet. The signed transaction is the result.
-            logSendTxEventContained(tx)
             try {
                 applyGiftCardRecoveryMetadata(tx.txId, serviceName, recovery, metadataFallback)
                 pendingPaymentVerifier.cancelQuarantine(tx, wallet)
+                // Logged once attributed: a payment kept for attribution is logged when the
+                // pending-payment watch settles it.
+                logSendTxEventContained(tx)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1738,7 +1741,8 @@ class SendCoinsTaskRunner @Inject constructor(
             sdkTail.reached(payment.txidHex)
             // completeAckedPayment throws Bip70AckedDisplayException when the bridge fails; the
             // quarantine then stays, holding what is needed to commit and attribute it later.
-            val sent = completeAckedPayment(payment, tx, wallet, sdkTail)
+            val acked = completeAckedPayment(payment, tx, wallet, sdkTail)
+            val sent = acked.transaction
 
             // Committed, so the outcome is certain. Apply the recovery metadata first: the
             // quarantine record is the only durable copy of it, and cancelling first would leave a
@@ -1755,6 +1759,9 @@ class SendCoinsTaskRunner @Inject constructor(
                     sentPaymentMetadata(tx, payment, finalPaymentIntent)
                 )
                 pendingPaymentVerifier.cancelQuarantine(tx, wallet)
+                // Logged once attributed: a payment kept for attribution is logged when the
+                // pending-payment watch settles it.
+                if (acked.logSendOnceAttributed) logSendTxEventContained(tx)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2053,6 +2060,9 @@ class SendCoinsTaskRunner @Inject constructor(
      * its record, its watch and its input locks - and reports it pending (review 4306185713), the
      * same rule [PendingDirectPaymentVerifier.commitAcknowledged] applies to a resubmission.
      *
+     * After the cutover the send analytics are left to the caller, once the payment is attributed
+     * ([AckedPayment.logSendOnceAttributed]); before it the bridge logs them.
+     *
      * @throws PaymentSubmissionPendingException after the cutover when the broadcast did not go out
      */
     private suspend fun completeAckedPayment(
@@ -2060,7 +2070,7 @@ class SendCoinsTaskRunner @Inject constructor(
         tx: Transaction,
         origin: Wallet,
         sdkTail: SdkSendTail
-    ): Transaction {
+    ): AckedPayment {
         // Broadcast ourselves too (identical bytes/txid; a payee broadcast makes this a harmless
         // duplicate announce), but never release.
         // Ownership asked again inside the SDK's funding hold, which a wipe drains first.
@@ -2077,7 +2087,7 @@ class SendCoinsTaskRunner @Inject constructor(
             )
             // The resubmission's rule: with the SDK owning L1 this keeps (or starts) the watch and
             // reports the payment pending. Returns only if the watch has settled it meanwhile.
-            return pendingPaymentVerifier.commitAcknowledged(tx, origin)
+            return AckedPayment(pendingPaymentVerifier.commitAcknowledged(tx, origin), logSendOnceAttributed = false)
         }
 
         // Delivered (or, before the cutover, relayed by the dashj announcement below): the
@@ -2110,10 +2120,9 @@ class SendCoinsTaskRunner @Inject constructor(
         sdkTail.ensureNotWiped(origin)
         if (sdkOwnsL1) {
             // The SDK owns L1: nothing is committed into the dashj wallet.
-            logSendTxEventContained(tx)
-            return tx
+            return AckedPayment(tx, logSendOnceAttributed = true)
         }
-        return when (
+        val committed = when (
             val bridged = bridgedTransactionFactory.bridge(
                 payment.txidHex,
                 payment.rawTxBytes,
@@ -2129,7 +2138,15 @@ class SendCoinsTaskRunner @Inject constructor(
                     "after the next sync"
             )
         }
+        return AckedPayment(committed, logSendOnceAttributed = false)
     }
+
+    /**
+     * [completeAckedPayment]'s result: the [transaction], and whether its send analytics are
+     * still to be logged once it is attributed (after the cutover; the bridge logs them before
+     * it, and the pending-payment watch when it settles the payment).
+     */
+    private class AckedPayment(val transaction: Transaction, val logSendOnceAttributed: Boolean)
 
     fun createSendRequest(
         mayEditAmount: Boolean,
