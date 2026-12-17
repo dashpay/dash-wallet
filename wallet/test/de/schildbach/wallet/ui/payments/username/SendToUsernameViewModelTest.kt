@@ -138,4 +138,18 @@ class SendToUsernameViewModelTest {
         coVerify(exactly = 1) { repository.searchUsernames(any()) }
         coVerify { repository.searchUsernames("car") }
     }
+
+    @Test
+    fun anUnreadableIdentityRecord_isAnError_neverASearchAsAWalletWithoutOne() = runTest(mainRule.testDispatcher) {
+        given()
+        coEvery { repository.ownIdentityId() } throws java.io.IOException("identity record unreadable")
+        val vm = SendToUsernameViewModel(repository)
+
+        vm.onQueryChanged("car")
+        advanceUntilIdle()
+
+        assertEquals(NetworkResults.Error, vm.uiState.value.network)
+        assertTrue(vm.uiState.value.contacts.isEmpty())
+        coVerify(exactly = 0) { repository.searchUsernames(any()) }
+    }
 }

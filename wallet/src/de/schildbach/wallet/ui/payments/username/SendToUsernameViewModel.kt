@@ -23,6 +23,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.data.UsernameSortOrderBy
+import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.service.platform.IdentityRepository
@@ -81,12 +82,17 @@ data class SendToUsernameUIState(
 /** What the Send to username screen reads: the wallet's contacts and Platform's usernames. */
 class SendToUsernameRepository @Inject constructor(
     private val identityRepository: IdentityRepository,
+    private val identityConfig: BlockchainIdentityConfig,
     private val sdkUsernameQueries: SdkUsernameQueries,
     private val sdkProfileQueries: SdkProfileQueries
 ) {
-    /** This wallet's identity id, or null without one. */
+    /**
+     * This wallet's identity id, or null without one. An unreadable identity record THROWS
+     * ([BlockchainIdentityConfig.getPreservingErrors]) instead of reading as "no identity", so a
+     * failed read is never searched as a wallet without one.
+     */
     suspend fun ownIdentityId(): String? = withContext(Dispatchers.IO) {
-        identityRepository.loadBlockchainIdentityBaseData().userId
+        identityConfig.getPreservingErrors(BlockchainIdentityConfig.IDENTITY_ID)
     }
 
     /**

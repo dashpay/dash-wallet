@@ -183,21 +183,27 @@ object SdkDpnsMapping {
 
     /**
      * The names in a `dpns.search` payload (JSON array) as [ResolvedUsername]s, or null when the
-     * payload is not an array (malformed: the caller fails closed). Entries missing a label or
-     * an owner are skipped.
+     * payload is malformed: not an array, or ANY entry that is not an object with a `label`, a
+     * `normalizedLabel` and a 32-byte base58 `ownerId` (and, when present, `recordsIdentityId`).
+     * One bad entry fails the whole payload — skipping it could turn a name that exists into
+     * "no results" / "not found". The caller fails closed on null.
      */
     fun resolvedUsernamesFromSearchJson(json: String): List<ResolvedUsername>? {
         val array = parseOrNull(json)?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
-        return array.mapNotNull { element ->
-            val obj = (element as? JsonObject) ?: return@mapNotNull null
-            val label = obj.stringOrNull("label") ?: return@mapNotNull null
-            val ownerId = obj.stringOrNull("ownerId") ?: return@mapNotNull null
-            ResolvedUsername(
-                label = label,
-                normalizedLabel = obj.stringOrNull("normalizedLabel") ?: Names.normalizeString(label),
-                identityId = obj.stringOrNull("recordsIdentityId") ?: ownerId
-            )
+        val names = ArrayList<ResolvedUsername>(array.size())
+        for (element in array) {
+            val obj = (element as? JsonObject) ?: return null
+            val label = obj.stringOrNull("label")?.takeIf { it.isNotEmpty() } ?: return null
+            val normalizedLabel = obj.stringOrNull("normalizedLabel")?.takeIf { it.isNotEmpty() } ?: return null
+            val ownerId = obj.stringOrNull("ownerId")?.takeIf { decodeIdentityId(it) != null } ?: return null
+            val identityId = if (obj.has("recordsIdentityId")) {
+                obj.stringOrNull("recordsIdentityId")?.takeIf { decodeIdentityId(it) != null } ?: return null
+            } else {
+                ownerId
+            }
+            names += ResolvedUsername(label, normalizedLabel, identityId)
         }
+        return names
     }
 
     private fun domainDocument(

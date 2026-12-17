@@ -135,6 +135,14 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     private var contactRequestStatusJob: Job? = null
     private var initialized = false
 
+    /**
+     * The identity the sheet opened with (MO-1245). A username can move to another identity while
+     * the sheet is open; every refresh for another identity is ignored, so the header, the
+     * shielded-address read and Pay all stay on the user that was picked.
+     */
+    @Volatile
+    private var pinnedUserId: String? = null
+
     private val _uiState = MutableStateFlow(DashPayUserBottomSheetUIState())
     val uiState: StateFlow<DashPayUserBottomSheetUIState> = _uiState.asStateFlow()
 
@@ -223,6 +231,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     fun initUserData(userData: UsernameSearchResult) {
         if (initialized) return
         initialized = true
+        pinnedUserId = userData.dashPayProfile.userId
 
         _uiState.update { it.copy(userData = userData) }
         observeContactNotifications(userData.dashPayProfile)
@@ -236,7 +245,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
                 try {
                     platformRepo.getLocalUserDataByUsername(username)?.let { fresh ->
                         log.info("obtained local user data for $username")
-                        _uiState.update { state -> state.copy(userData = mergePreservingProfileFields(state.userData, fresh)) }
+                        _uiState.update { state -> state.copy(userData = refreshPinned(state.userData, fresh)) }
                     }
                 } catch (ex: Exception) {
                     log.error("failed to obtain local user data for $username", ex)
@@ -245,7 +254,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
 
             try {
                 identityRepository.getUser(username).firstOrNull()?.let { fresh ->
-                    _uiState.update { state -> state.copy(userData = mergePreservingProfileFields(state.userData, fresh)) }
+                    _uiState.update { state -> state.copy(userData = refreshPinned(state.userData, fresh)) }
                 }
             } catch (ex: Exception) {
                 log.error("Failed to load Profile", ex)
@@ -399,6 +408,9 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
      * `_uiState.userData` with such a partial profile makes the header avatar revert to the
      * placeholder mid-session. Preserve non-empty fields from the current profile.
      */
+    private fun refreshPinned(current: UsernameSearchResult?, fresh: UsernameSearchResult): UsernameSearchResult? =
+        pinnedRefresh(pinnedUserId, current, fresh, ::mergePreservingProfileFields)
+
     private fun mergePreservingProfileFields(
         current: UsernameSearchResult?,
         fresh: UsernameSearchResult
@@ -436,7 +448,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
                 // header avatar that initUserData already resolved — same guarantee as the
                 // platform/identity refreshes above.
                 if (current == null || it.type != current.type || it.dashPayProfile != current.dashPayProfile) {
-                    _uiState.update { state -> state.copy(userData = mergePreservingProfileFields(state.userData, it)) }
+                    _uiState.update { state -> state.copy(userData = refreshPinned(state.userData, it)) }
                 }
 
                 if (it.type == UsernameSearchResult.Type.REQUEST_RECEIVED) {
@@ -497,3 +509,17 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
         }
     }
 }
+
+/**
+ * The header after a refresh [fresh] (a local or network lookup by username, a contact-list
+ * emission): merged into [current] only when it is the [pinnedUserId] identity the sheet opened
+ * with. A username that moved to another identity meanwhile returns someone else's data, which
+ * is ignored, so the header and Pay never switch to a different identity.
+ */
+internal fun pinnedRefresh(
+    pinnedUserId: String?,
+    current: UsernameSearchResult?,
+    fresh: UsernameSearchResult,
+    merge: (UsernameSearchResult?, UsernameSearchResult) -> UsernameSearchResult
+): UsernameSearchResult? =
+    if (pinnedUserId != null && fresh.dashPayProfile.userId != pinnedUserId) current else merge(current, fresh)

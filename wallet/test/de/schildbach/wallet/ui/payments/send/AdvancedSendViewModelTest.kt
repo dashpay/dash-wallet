@@ -18,7 +18,6 @@
 package de.schildbach.wallet.ui.payments.send
 
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
-import io.mockk.coEvery
 import io.mockk.every
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
 import io.mockk.mockk
@@ -26,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -47,6 +47,7 @@ import org.junit.Test
 class AdvancedSendViewModelTest {
     private val dispatcher = UnconfinedTestDispatcher()
     private val stored = MutableSharedFlow<Boolean>()
+    private val payAny = MutableStateFlow(false)
 
     @Before
     fun setUp() {
@@ -65,7 +66,7 @@ class AdvancedSendViewModelTest {
         val walletUIConfig = mockk<WalletUIConfig> {
             every { observeAdvancedMode() } returns stored
         }
-        val gate = mockk<ContactPayChoiceGate> { coEvery { isEnabled() } returns false }
+        val gate = mockk<ContactPayChoiceGate> { every { observeEnabled() } returns payAny }
         return AdvancedSendViewModel(service, walletUIConfig, mockk<AnalyticsService>(relaxed = true), gate)
     }
 
@@ -88,5 +89,16 @@ class AdvancedSendViewModelTest {
         assertTrue(AdvancedSendUIState.showsSendToUsername(null, true))
         assertFalse(AdvancedSendUIState.showsSendToUsername(hasIdentity = false, payAnyUsername = false))
         assertFalse("an unread identity is not one", AdvancedSendUIState.showsSendToUsername(null, false))
+    }
+
+    @Test
+    fun `send to username appears when the shielded flag turns on after the first read`() = runTest(dispatcher) {
+        val vm = viewModel()
+        assertFalse(vm.uiState.value.showSendToUsername)
+
+        payAny.value = true
+
+        assertTrue(vm.uiState.value.showSendToUsername)
+        assertTrue(vm.uiState.value.payAnyUsername)
     }
 }
