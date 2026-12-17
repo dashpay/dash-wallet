@@ -31,7 +31,12 @@ import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import org.dash.wallet.common.util.retryReadErrors
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -219,6 +224,21 @@ class ContactPayChoiceGate @Inject constructor(private val dashPayConfig: DashPa
             null
         }
         return contactPayChoiceEnabled(supportsPlatform = true, shieldedFlag = flag)
+    }
+
+    /**
+     * [isEnabled] as it changes: follows the shielded flag, so a flag turned on (or a first read
+     * that failed) is picked up without reopening the screen. A failed read emits false (pay
+     * choices off, everything as before) and the read is retried.
+     */
+    fun observeEnabled(): Flow<Boolean> {
+        if (!Constants.SUPPORTS_PLATFORM) return flowOf(false)
+        return dashPayConfig.observePreservingErrors(DashPayConfig.USE_KOTLIN_SDK_SHIELDED)
+            .map { flag -> contactPayChoiceEnabled(supportsPlatform = true, shieldedFlag = flag) }
+            .retryReadErrors(false) { e, _ ->
+                log.warn("failed to read the shielded flag; paying contacts on Core: {}", e.javaClass.simpleName)
+            }
+            .distinctUntilChanged()
     }
 
     companion object {

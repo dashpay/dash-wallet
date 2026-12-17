@@ -28,7 +28,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
@@ -148,7 +147,7 @@ class AdvancedSendViewModel @Inject constructor(
     val uiState: StateFlow<AdvancedSendUIState> = _uiState.asStateFlow()
 
     init {
-        combine(service.observeHasIdentity(), flow { emit(contactPayChoiceGate.isEnabled()) }) { has, payAny ->
+        combine(service.observeHasIdentity(), contactPayChoiceGate.observeEnabled()) { has, payAny ->
             has to payAny
         }
             .onEach { (has, payAny) ->

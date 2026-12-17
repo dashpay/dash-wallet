@@ -496,4 +496,20 @@ class SdkUsernameQueriesTest {
         val found = queries(FakeSource(searchResult = { json })).searchUsernames("bo", 50)
         assertEquals(listOf(ResolvedUsername("bob", "b0b", ownerB)), found)
     }
+
+    @Test
+    fun aMalformedEntry_failsTheWholeSearch_neverReadAsAbsence() {
+        listOf(
+            """[${name("bob", ownerA)},{"label":"bobby","normalizedLabel":"b0bby"}]""", // no ownerId
+            """[${name("bob", ownerA)},{"label":"bobby","normalizedLabel":"b0bby","ownerId":"not-an-id"}]""",
+            """[{"normalizedLabel":"b0b","ownerId":"$ownerA"}]""", // no label
+            """[{"label":"bob","ownerId":"$ownerA"}]""", // no normalizedLabel
+            """[{"label":"bob","normalizedLabel":"b0b","ownerId":"$ownerA","recordsIdentityId":"x"}]""",
+            """[42]"""
+        ).forEach { json ->
+            val source = FakeSource(searchResult = { json })
+            assertNotNull(json, runCatching { runBlocking { queries(source).searchUsernames("bo", 50) } }.exceptionOrNull())
+            assertNotNull(json, runCatching { runBlocking { queries(source).resolveUsername("bob") } }.exceptionOrNull())
+        }
+    }
 }
