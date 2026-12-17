@@ -315,6 +315,20 @@ class ContactSupportReportDeliveryTest {
     }
 
     @Test
+    fun `a hold released before it is taken never stops the timer`() {
+        val timer = Timer()
+        val hold = timer.hold()
+
+        // The sheet goes before its report's coroutine takes the hold.
+        hold.release()
+        hold.acquire()
+        hold.release()
+
+        assertTrue(timer.running)
+        assertEquals(0, timer.starts)
+    }
+
+    @Test
     fun `a report that finishes once the lock screen is up is not delivered over it`() = runTest(dispatcher) {
         // The lock screen covers the activity without stopping it, and removes the sheet later.
         val owner = Owner().apply { registry.currentState = Lifecycle.State.RESUMED }

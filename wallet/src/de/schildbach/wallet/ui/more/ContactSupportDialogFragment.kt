@@ -308,11 +308,19 @@ internal class AutoLogoutHold(
         }
     }
 
-    /** Starts the timer again if this hold stopped it; later calls do nothing. */
+    /**
+     * Starts the timer again if this hold stopped it; later calls do nothing. A release before
+     * [acquire] (the sheet went before its report started) ends the hold too, so the report can
+     * no longer stop the timer.
+     */
     fun release() {
-        if (state == State.HELD) {
-            state = State.DONE
-            startTimer()
+        when (state) {
+            State.HELD -> {
+                state = State.DONE
+                startTimer()
+            }
+            State.IDLE -> state = State.DONE
+            State.DONE -> Unit
         }
     }
 
