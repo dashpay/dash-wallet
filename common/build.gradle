@@ -5,6 +5,15 @@ apply plugin: 'kotlin-parcelize'
 apply plugin: 'dagger.hilt.android.plugin'
 apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 
+// A developer's local switch for full-body HTTP logging (docs/code-knowledge 6.10):
+// httpBodyLogging=true in local.properties, which is never committed. Read for
+// debug builds only; release builds hard-code false, so it can never ship.
+def commonLocalProps = new Properties()
+if (rootProject.file("local.properties").exists()) {
+    rootProject.file("local.properties").withInputStream { commonLocalProps.load(it) }
+}
+def httpBodyLogging = commonLocalProps.getProperty("httpBodyLogging", "false").trim().toBoolean()
+
 android {
 
     compileSdk 36
@@ -28,9 +37,11 @@ android {
             // "no such table"). Matches exploredash/coinbase/crowdnode/maya.
             minifyEnabled false
             consumerProguardFiles 'proguard-rules.pro'
+            buildConfigField "boolean", "HTTP_BODY_LOGGING", "false"
         }
         debug {
             multiDexEnabled true
+            buildConfigField "boolean", "HTTP_BODY_LOGGING", "${httpBodyLogging}"
         }
     }
 

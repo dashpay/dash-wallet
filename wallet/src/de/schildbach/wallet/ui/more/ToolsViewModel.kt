@@ -231,15 +231,17 @@ class ToolsViewModel @Inject constructor(
                     val exporter = TaxBitExporter(transactionMetadataProvider, transactions)
                     exporter.initMetadataMap()
                     val csvContent = exporter.exportString()
-                    val reportDir = File(cacheDir, "report").also { it.mkdirs() }
+                    // Its own directory per export, like a support report: an app
+                    // that received an earlier export keeps its grant to that URI,
+                    // and must not read a later export through it. newReportDir
+                    // removes directories older than a day, so the cache cannot fill.
+                    val reportDir = newReportDir(File(cacheDir, "report"))
                     // Deterministic, human-readable name ENDING in .csv. The old
                     // createTempFile put random digits before the suffix
                     // (`transaction-history.867…4894.csv`), and share-sheet
                     // receivers that rename by display title dropped everything
                     // after the first dot — delivering an extensionless file
-                    // (QA field report, 11.10.98). One canonical file per day,
-                    // overwritten on re-export, so the cache dir cannot fill
-                    // with abandoned temp files either.
+                    // (QA field report, 11.10.98).
                     val stamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
                     val f = File(reportDir, "dash-wallet-transactions-$stamp.csv")
                     OutputStreamWriter(FileOutputStream(f), Charsets.UTF_8).use { it.write(csvContent) }
