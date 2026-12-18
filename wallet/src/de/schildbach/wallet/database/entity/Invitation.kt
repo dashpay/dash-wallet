@@ -87,4 +87,12 @@ data class Invitation(
     fun hasTransaction(): Boolean {
         return txid != null
     }
+
+    /**
+     * Never prints [dynamicLink] or [shortDynamicLink]: the first carries the
+     * key that spends the invite, and the second resolves to it.
+     */
+    override fun toString(): String =
+        "Invitation(fundingAddress=$fundingAddress, userId=$userId, txid=$txid, createdAt=$createdAt, " +
+            "sentAt=$sentAt, acceptedAt=$acceptedAt, hasLink=${dynamicLink != null || shortDynamicLink != null})"
 }

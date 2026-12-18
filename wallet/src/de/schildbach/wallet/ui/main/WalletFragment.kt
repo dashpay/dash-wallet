@@ -406,7 +406,7 @@ class WalletFragment : Fragment(R.layout.home_content) {
             }
 
             override fun cannotClassify(input: String) {
-                log.info("cannot classify: '{}'", input)
+                log.info("cannot classify: input of {} chars", input.length)
                 error(null, cannotClassifyCustomMessageResId, input)
             }
         }.parse()

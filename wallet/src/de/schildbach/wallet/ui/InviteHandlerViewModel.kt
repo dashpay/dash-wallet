@@ -120,28 +120,29 @@ class InviteHandlerViewModel @Inject constructor(
 
     suspend fun handleInvite(intent: Intent): InvitationLinkData? = withContext(Dispatchers.IO) {
         val data = intent.data
-        log.info("Processing intent data: $data")
+        // Never the link itself: its query carries the invite's key.
+        log.info("Processing intent data: {}", InvitationLinkData.describeForLog(data))
 
         if (data != null) {
             // Check for AppsFlyer deep link parameter
             val deepLinkValue = data.getQueryParameter("af_dp")
-            log.info("AppsFlyer deep_link_value: $deepLinkValue")
+            log.info("AppsFlyer deep link present: {}", deepLinkValue != null)
 
             if (deepLinkValue != null) {
                 val link = Uri.parse(deepLinkValue)
                 if (InvitationLinkData.isValid(link)) {
-                    log.info("received valid invite from AppsFlyer: $link")
+                    log.info("received valid invite from AppsFlyer: {}", InvitationLinkData.describeForLog(link))
                     return@withContext InvitationLinkData(link)
                 } else {
-                    log.warn("Invalid invitation link from AppsFlyer: $link")
+                    log.warn("Invalid invitation link from AppsFlyer: {}", InvitationLinkData.describeForLog(link))
                 }
             } else {
                 // Check if the intent data itself is a valid invitation link
                 if (InvitationLinkData.isValid(data)) {
-                    log.info("received direct invite link: $data")
+                    log.info("received direct invite link: {}", InvitationLinkData.describeForLog(data))
                     return@withContext InvitationLinkData(data)
                 } else {
-                    log.warn("Intent data is not a valid invitation link: $data")
+                    log.warn("Intent data is not a valid invitation link: {}", InvitationLinkData.describeForLog(data))
                 }
             }
         } else {

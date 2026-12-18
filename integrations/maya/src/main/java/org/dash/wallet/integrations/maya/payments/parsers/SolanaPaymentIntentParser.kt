@@ -48,7 +48,7 @@ open class SolanaPaymentIntentParser(
                 require(addressParser.exactMatch(address)) { "not a valid SOL address: '$address'" }
                 return@withContext createPaymentIntent(address)
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got invalid uri of {} chars: {}", input.length, ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(R.string.error, listOf(input))
@@ -58,16 +58,16 @@ open class SolanaPaymentIntentParser(
             try {
                 return@withContext createPaymentIntent(input)
             } catch (ex: AddressFormatException) {
-                log.info("got invalid address", ex)
+                log.info("got invalid address: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(R.string.error, listOf())
                 )
             }
         }
-        log.info("cannot classify as SOL address: '{}'", input)
+        log.info("cannot classify as SOL address: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(R.string.error, listOf(input))
         )
     }
