@@ -3813,7 +3813,16 @@ class CutoverUiDataService internal constructor(
      * established — off-main callers only, which every caller of this already is.
      */
     @JvmOverloads
-    fun cutoverOwnershipCommittedBlocking(timeoutMs: Long = OWNERSHIP_WAIT_MS): Boolean {
+    fun cutoverOwnershipCommittedBlocking(timeoutMs: Long = OWNERSHIP_WAIT_MS): Boolean =
+        cutoverOwnershipCommittedOrNullBlocking(timeoutMs) ?: true
+
+    /**
+     * [cutoverOwnershipCommittedBlocking] for a caller that can wait and ask again: null, not
+     * "committed", when the persisted state cannot be read or is not resolved within
+     * [timeoutMs]. BLOCKS likewise; off-main callers only.
+     */
+    @JvmOverloads
+    fun cutoverOwnershipCommittedOrNullBlocking(timeoutMs: Long = OWNERSHIP_WAIT_MS): Boolean? {
         if (_cutoverActive.value) return true
         if (observedCutoverOwnership == true) return true
         return try {
@@ -3822,14 +3831,12 @@ class CutoverUiDataService internal constructor(
             }
             if (resolved == null) {
                 log.warn("cutover ownership unresolved after {}ms; failing closed", timeoutMs)
-                true
-            } else {
-                resolved
             }
+            resolved
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("the persisted cutover state could not be read; failing closed", t)
-            true
+            null
         }
     }
 

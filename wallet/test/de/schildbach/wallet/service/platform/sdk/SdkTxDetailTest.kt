@@ -516,6 +516,40 @@ class SdkTxDetailTest {
         }
     }
 
+    @Test
+    fun `the SDK's TXO-parent stub is no detail yet, not a received zero`() {
+        // When an output lands before its transaction the SDK writes an empty parent row: net 0,
+        // direction 0 (incoming), both timestamps 0. A sheet following the SDK must keep waiting
+        // for the real transaction instead of showing "Received +0".
+        val stub = mockk<TransactionEntity> {
+            every { txid } returns decoded.txid
+            every { transactionData } returns ByteArray(0)
+            every { netAmount } returns 0L
+            every { fee } returns null
+            every { context } returns 0
+            every { direction } returns 0
+            every { firstSeen } returns 0L
+            every { blockTimestamp } returns 0
+        }
+        val db = mockk<DashDatabase> {
+            every { transactionDao() } returns mockk<TransactionDao> { coEvery { getByTxid(any()) } returns stub }
+            every { txoDao() } returns mockk()
+        }
+        val sdkService = mockk<DashSdkService> {
+            coEvery { ensureStarted() } returns Unit
+            every { databaseOrNull() } returns db
+        }
+        val displayCacheDao = mockk<de.schildbach.wallet.database.dao.TxDisplayCacheDao> {
+            coEvery { getEntriesByIds(any()) } returns emptyList()
+        }
+
+        val detail = runBlocking {
+            SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)).load(decoded.txidDisplayHex)
+        }
+
+        assertNull(detail)
+    }
+
     // ── Foreign-contact TXO exclusion (MO-1108 round-3 regression) ────
 
     @Test

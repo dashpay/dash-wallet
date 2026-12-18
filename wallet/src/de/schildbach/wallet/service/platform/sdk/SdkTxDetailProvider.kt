@@ -508,7 +508,8 @@ class SdkTxDetailProvider internal constructor(
     /**
      * Load the detail for [txIdDisplayHex] (display-order hex, i.e.
      * `Sha256Hash.toString()`), or null when the SDK holds no such
-     * transaction (or the SDK store is unavailable).
+     * transaction, holds only its TXO-parent stub so far, or the SDK store
+     * is unavailable ([presenceOf] tells these apart).
      */
     suspend fun load(txIdDisplayHex: String): SdkTxDetail? {
         val wireTxid = displayTxIdToWireBytes(txIdDisplayHex.lowercase()) ?: return null
@@ -528,6 +529,9 @@ class SdkTxDetailProvider internal constructor(
         }
 
         val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
+        // The SDK's TXO-parent stub is not the transaction yet ([L1TxUiRecord.isStoreStub]): no
+        // detail rather than a fabricated "Received +0", as the history list skips it.
+        if (storeRecordOf(entity).isStoreStub) return null
 
         val decoded = try {
             TransactionDecoder.decode(
