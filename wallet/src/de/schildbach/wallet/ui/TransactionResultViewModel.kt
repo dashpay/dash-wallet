@@ -496,15 +496,17 @@ class TransactionResultViewModel @Inject constructor(
 
     /**
      * Keeps [topUpCreditedState] current for [txId] while [isTopUp] says the sheet shows a
-     * top-up: read at once, again on every [triggers] tick and whenever the `topups` row changes
-     * (a legacy top-up stamped while the sheet is open). A read that cannot tell is retried with
-     * backoff, a few times per trigger, and leaves the state as it was; a newer trigger replaces
-     * a read still waiting. Started once per ViewModel.
+     * top-up: read at once (on the `topups` row's first value), again on every [triggers] tick
+     * and whenever that row changes (a legacy top-up stamped while the sheet is open). A read
+     * that cannot tell is retried with backoff, a few times per trigger, and leaves the state as
+     * it was; a newer trigger replaces a read still waiting. Started once per ViewModel.
      */
     private fun followTopUpCredited(txId: Sha256Hash, triggers: Flow<Unit>, isTopUp: () -> Boolean) {
         if (topUpFollow != null) return
         topUpFollow = viewModelScope.launch(Dispatchers.IO) {
-            merge(flowOf(Unit), triggers, topUpsDao.observe(txId).drop(1).map { }).collectLatest {
+            // The `topups` row's first value is the first read: a stamp landing between a separate
+            // first read and the observer's subscription would otherwise be missed.
+            merge(topUpsDao.observe(txId).map { }, triggers).collectLatest {
                 var poll = SOURCE_FIRST_RETRY
                 repeat(TOP_UP_READ_ATTEMPTS) { attempt ->
                     if (!isTopUp()) return@collectLatest
