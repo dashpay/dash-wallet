@@ -757,6 +757,19 @@ class ShieldedHistoryRowSyncTest {
         assertEquals(listOf("shielded:0:$a"), forAlice.map { it.rowId })
         assertEquals(-1_000_000L, forAlice.single().valueSatoshis)
 
+        // A payment to another identity publishing the same address: the rows of that address
+        // can no longer be told apart, so none is named or listed on a profile (fail closed).
+        db.shieldedHistoryMetaDao().upsertTipRecipient(
+            de.schildbach.wallet.database.entity.ShieldedTipRecipient("07".repeat(43), "BobId", "bob", null, 2L)
+        )
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(tip(a, aliceAddress), tip(b, ByteArray(43) { 8 }))))
+        assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_sent}", shieldedRow(a)?.title)
+        assertTrue(dao.getByContactUserId("AliceId").isEmpty())
+        assertTrue(dao.getByContactUserId("BobId").isEmpty())
+        db.shieldedHistoryMetaDao().deleteTipRecipient("07".repeat(43), "BobId")
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(tip(a, aliceAddress), tip(b, ByteArray(43) { 8 }))))
+        assertEquals("Sent to Alice", shieldedRow(a)?.title)
+
         // The SDK retires the row (platform#6886) and writes a corrected one under another id:
         // the old row goes, the new one is named by the same address.
         val c = "0c".repeat(32)

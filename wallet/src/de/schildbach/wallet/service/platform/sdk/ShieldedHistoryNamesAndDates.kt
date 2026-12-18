@@ -30,8 +30,8 @@ import de.schildbach.wallet.database.entity.ShieldedTipRecipient
 // Names: the SDK's Sent (3) row of a private payment to a username names only the 43-byte
 // Orchard address it paid. The app records whom it paid there before sending
 // ([ShieldedTipRecipient], written by [ShieldedBalanceServiceImpl.sendShieldedTip]); a Sent row
-// to a recorded address is "Sent to <name>", any other keeps the generic "Sent". Only sends are
-// named: a receipt carries no payer, and nothing here suggests one.
+// to an address recorded for exactly one identity is "Sent to <name>", any other keeps the
+// generic "Sent". Only sends are named: a receipt carries no payer, and nothing here suggests one.
 //
 // Dates: the SDK records every scan-found receipt undated (time 0). The app dates a receipt by
 // when it first saw the receipt's note, and only for notes that arrived after the wallet's first
@@ -60,15 +60,18 @@ internal fun isNameableTipSend(entry: ShieldedActivityEntry): Boolean =
     entry.kindTag == ShieldedActivityKindTag.SENT && entry.counterparty.size == TIP_ADDRESS_BYTES
 
 /**
- * The recorded recipient of [entry] among [recipientsByAddressHex] (keyed by
- * [ShieldedTipRecipient.addressHex]), or null: not a nameable send, or no record for its address.
+ * The recorded recipient of [entry] among [recipientsByAddressHex] (every record, grouped by
+ * [ShieldedTipRecipient.addressHex]), or null: not a nameable send, no record for its address,
+ * or records of more than one identity for it. Two identities can publish one address, and the
+ * Sent row does not say which was paid: it is then named after neither (fail closed).
  */
 internal fun tipRecipientFor(
     entry: ShieldedActivityEntry,
-    recipientsByAddressHex: Map<String, ShieldedTipRecipient>
+    recipientsByAddressHex: Map<String, List<ShieldedTipRecipient>>
 ): ShieldedTipRecipient? {
     if (!isNameableTipSend(entry)) return null
-    return tipAddressHexOf(entry.counterparty)?.let(recipientsByAddressHex::get)
+    val records = tipAddressHexOf(entry.counterparty)?.let(recipientsByAddressHex::get) ?: return null
+    return records.singleOrNull()
 }
 
 /**

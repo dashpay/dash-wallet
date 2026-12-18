@@ -29,8 +29,10 @@ import androidx.room.PrimaryKey
  * Whom this wallet paid at one shielded (Orchard) address with a private payment to a username:
  * the SDK's Sent activity row names only the 43-byte [addressHex], and `sendShieldedTip`
  * returns no activity id, so History and the recipient's profile match Sent rows to this by
- * address. Written durably BEFORE the payment is handed to the SDK; the latest snapshot per
- * address wins ([updatedAtMs]).
+ * address. Written durably BEFORE the payment is handed to the SDK, and dropped again when that
+ * attempt created it and provably sent nothing; the latest snapshot per address and identity
+ * wins ([updatedAtMs]). Two identities can publish one address: keyed by both, and a Sent row
+ * to an address recorded for more than one identity is named after none of them.
  *
  * @property addressHex the raw 43-byte Orchard address the payment went to, lowercase hex.
  * @property identityId the recipient identity's id, Base58 (as `tx_display_cache.contactUserId`).
@@ -39,9 +41,9 @@ import androidx.room.PrimaryKey
  *
  * Recipient data: [toString] is redacted, and nothing here is ever logged.
  */
-@Entity(tableName = "shielded_tip_recipients")
+@Entity(tableName = "shielded_tip_recipients", primaryKeys = ["addressHex", "identityId"])
 data class ShieldedTipRecipient(
-    @PrimaryKey val addressHex: String,
+    val addressHex: String,
     val identityId: String,
     val username: String,
     val displayName: String?,

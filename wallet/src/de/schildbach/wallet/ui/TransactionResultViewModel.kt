@@ -145,20 +145,6 @@ class TransactionResultViewModel @Inject constructor(
     private val _platformActivityDetail = MutableStateFlow<PlatformActivityDetail?>(null)
     val platformActivityDetail: StateFlow<PlatformActivityDetail?> = _platformActivityDetail.asStateFlow()
 
-    /** The latest detail as the feed built it, before [platformActivityRowTime] dates it. */
-    @Volatile
-    private var platformActivityFeedDetail: PlatformActivityDetail? = null
-
-    /**
-     * The time of the Home row [loadPlatformActivity] follows: for a receipt the SDK records
-     * undated, when the wallet first saw it (MO-1248), so the sheet shows the row's date.
-     */
-    @Volatile
-    private var platformActivityRowTime: Long? = null
-
-    private fun publishPlatformActivityDetail() {
-        _platformActivityDetail.value = platformActivityFeedDetail?.datedBy(platformActivityRowTime)
-    }
 
     /**
      * True once the detail can no longer be shown (malformed id, no ready
@@ -186,41 +172,37 @@ class TransactionResultViewModel @Inject constructor(
      */
     fun loadPlatformActivity(rowId: String) {
         if (platformActivityLoad != null) return
+        // The rate lives on the display row (stamped by ShieldedHistoryRowSync), not in the
+        // activity entry, and so does an undated receipt's first-seen date (MO-1248). A failed
+        // read only leaves the fiat value hidden and the date unknown.
+        val rowFacts = txDisplayCacheDao.observeEntryById(rowId)
+            .map { it?.exchangeRateOrNull() to it?.time }
+            .catch { t ->
+                if (t is CancellationException) throw t
+                log.warn("shielded activity detail: rate read failed ({})", t.javaClass.simpleName)
+            }
         platformActivityLoad = viewModelScope.launch(Dispatchers.IO) {
-            platformActivityDetailFeed(
-                shieldedBalanceService,
-                rowId,
-                // L1 display writes: an own withdrawal's Core payout closes its sheet.
-                refreshSignals = displayCacheRefreshBus.changes
-            ).collect { state ->
-                when (state) {
-                    is PlatformActivityDetailState.Shown -> {
-                        platformActivityFeedDetail = state.detail
-                        publishPlatformActivityDetail()
-                    }
+            platformActivityViews(
+                platformActivityDetailFeed(
+                    shieldedBalanceService,
+                    rowId,
+                    // L1 display writes: an own withdrawal's Core payout closes its sheet.
+                    refreshSignals = displayCacheRefreshBus.changes
+                ),
+                rowFacts
+            ).collect { view ->
+                // One collector: each publish is of the latest feed state and row together.
+                _platformActivityRate.value = view.rate
+                when (val state = view.state) {
+                    is PlatformActivityDetailState.Shown -> _platformActivityDetail.value = state.detail
                     PlatformActivityDetailState.Unavailable -> {
                         // Value-free: no id, amount or memo.
                         log.warn("shielded activity detail unavailable")
                         _platformActivityLoadFailed.value = true
                     }
+                    null -> Unit
                 }
             }
-        }
-        // The rate lives on the display row (stamped by ShieldedHistoryRowSync), not
-        // in the activity entry. A failed read only leaves the fiat value hidden.
-        viewModelScope.launch(Dispatchers.IO) {
-            txDisplayCacheDao.observeEntryById(rowId)
-                .map { it?.exchangeRateOrNull() to it?.time }
-                .distinctUntilChanged()
-                .catch { t ->
-                    if (t is CancellationException) throw t
-                    log.warn("shielded activity detail: rate read failed ({})", t.javaClass.simpleName)
-                }
-                .collect { (rate, time) ->
-                    _platformActivityRate.value = rate
-                    platformActivityRowTime = time
-                    publishPlatformActivityDetail()
-                }
         }
     }
 
@@ -518,3 +500,32 @@ class TransactionResultViewModel @Inject constructor(
         return !pending
     }
 }
+
+/** What the Platform activity sheet shows at one moment: the feed's [state] (null until it has one) and the row's [rate]. */
+internal data class PlatformActivityView(
+    val state: PlatformActivityDetailState?,
+    val rate: org.bitcoinj.utils.ExchangeRate?
+)
+
+/**
+ * The Platform activity sheet's state from the latest of both inputs, through one stream: the
+ * [feed]'s detail, dated by its Home row's time when the entry is undated
+ * ([PlatformActivityDetail.datedBy]), with the row's rate ([rowFacts]: rate and time). Every
+ * emission is of the newest value of each input, so a slower input can never republish an older
+ * state over a newer one. A row that cannot be read counts as none (no rate, no date).
+ */
+internal fun platformActivityViews(
+    feed: Flow<PlatformActivityDetailState>,
+    rowFacts: Flow<Pair<org.bitcoinj.utils.ExchangeRate?, Long?>>
+): Flow<PlatformActivityView> =
+    combine(
+        feed.map<PlatformActivityDetailState, PlatformActivityDetailState?> { it }.onStart { emit(null) },
+        rowFacts.onStart { emit(null to null) }
+    ) { state, (rate, time) ->
+        val dated = if (state is PlatformActivityDetailState.Shown) {
+            PlatformActivityDetailState.Shown(state.detail.datedBy(time))
+        } else {
+            state
+        }
+        PlatformActivityView(dated, rate)
+    }.distinctUntilChanged()

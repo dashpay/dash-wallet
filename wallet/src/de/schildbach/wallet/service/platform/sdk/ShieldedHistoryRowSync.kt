@@ -336,7 +336,7 @@ class ShieldedHistoryRowSync internal constructor(
         // receipt's note was first seen. Both survive the SDK replacing a row (they key off the
         // address and the note, never the entry id).
         val recipientsByAddress = if (meta != null && snapshot.entries.any(::isNameableTipSend)) {
-            meta.getTipRecipients().associateBy { it.addressHex }
+            meta.getTipRecipients().groupBy { it.addressHex }
         } else {
             emptyMap()
         }

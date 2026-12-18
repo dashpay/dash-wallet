@@ -1900,7 +1900,13 @@ class ShieldedBalanceServiceImpl internal constructor(
         onPlatformBalanceChanged = { platformAddressSyncService.get().schedulePlatformResync() },
         coreScriptToAddress = { script -> decodeCoreScriptAddress(script, Constants.NETWORK_PARAMETERS) },
         ownIdentityId = { identityConfig.get().observeOwnRegisteredIdentityId() },
-        tipRecipients = ShieldedTipRecipientRecorder { shieldedHistoryMetaDao.upsertTipRecipient(it) }
+        tipRecipients = object : ShieldedTipRecipientRecorder {
+            override suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) =
+                shieldedHistoryMetaDao.recordTipRecipient(recipient)
+
+            override suspend fun forget(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) =
+                shieldedHistoryMetaDao.deleteTipRecipient(recipient.addressHex, recipient.identityId)
+        }
     )
 
     /**
@@ -3095,7 +3101,6 @@ class ShieldedBalanceServiceImpl internal constructor(
                 ShieldedTipSource.Identity(identityId)
             }
         }
-        val sdkPlan = request.plan.sdkPlan
         // Under the wallet-wipe barrier every SDK submission holds shared
         // ([FundingSelectionLock.withSharedSubmission], as the External Send's
         // `submitUnderWipeBarrier` and [shieldFromWalletInternal]): a Reset Wallet either refuses
@@ -3140,7 +3145,7 @@ class ShieldedBalanceServiceImpl internal constructor(
             // before it clears the table. A record that cannot be made: nothing is sent.
             val recipientRecord = shieldedTipRecipientOf(request, clock())
                 ?: return@withSharedSubmission notSent(ShieldedTipNotSentReason.GENERIC, "malformed reviewed recipient")
-            try {
+            val recordCreated = try {
                 withContext(Dispatchers.IO) { tipRecipients.record(recipientRecord) }
             } catch (e: CancellationException) {
                 throw e
@@ -3148,13 +3153,45 @@ class ShieldedBalanceServiceImpl internal constructor(
                 log.warn("shielded {}: could not record the recipient ({})", operation, safeErrorSummary(e))
                 return@withSharedSubmission notSent(ShieldedTipNotSentReason.GENERIC, "could not record the recipient")
             }
-            // The pending reconciliation is durable before anything is submitted; any outcome
-            // after that leaves it to settlement (as [runShieldedWrite]).
-            val spendStartedAtMs = clock()
-            if (!beginLocalSpend(spendStartedAtMs)) {
-                return@withSharedSubmission notSent(ShieldedTipNotSentReason.GENERIC, "could not record the pending spend")
+            val outcome = submitRecordedTip(operation, mark, walletId, tipSource, request, contactId)
+            // Provably nothing sent: a record this attempt created names nothing, so it goes
+            // again (one an earlier payment to the same recipient wrote is kept). A failed
+            // delete leaves it: at worst an address shared by two recipients stays unnamed.
+            if (recordCreated && outcome is ShieldedTipSendResult.NotSent) {
+                try {
+                    withContext(Dispatchers.IO) { tipRecipients.forget(recipientRecord) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("shielded {}: could not drop the unused recipient record ({})", operation, safeErrorSummary(e))
+                }
             }
-            try {
+            outcome
+        }
+    }
+
+    /**
+     * The submission half of [sendShieldedTip], inside its wipe-barrier hold and after the
+     * recipient was recorded: the pending reconciliation, then the plan-bound SDK call.
+     */
+    @Suppress("LongParameterList")
+    private suspend fun submitRecordedTip(
+        operation: String,
+        mark: de.schildbach.wallet.payments.SubmissionMark,
+        walletId: ByteArray,
+        tipSource: ShieldedTipSource,
+        request: ShieldedTipSendRequest,
+        contactId: ByteArray?
+    ): ShieldedTipSendResult {
+        val sdkPlan = request.plan.sdkPlan
+        // The pending reconciliation is durable before anything is submitted; any outcome
+        // after that leaves it to settlement (as [runShieldedWrite]).
+        val spendStartedAtMs = clock()
+        if (!beginLocalSpend(spendStartedAtMs)) {
+            log.info("shielded {} not attempted ({})", operation, "could not record the pending spend")
+            return ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC)
+        }
+        return try {
                 mark.submitting()
                 withContext(Dispatchers.IO) {
                     source.sendShieldedTip(
@@ -3191,7 +3228,6 @@ class ShieldedBalanceServiceImpl internal constructor(
             } finally {
                 endLocalSpend(spendStartedAtMs)
             }
-        }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

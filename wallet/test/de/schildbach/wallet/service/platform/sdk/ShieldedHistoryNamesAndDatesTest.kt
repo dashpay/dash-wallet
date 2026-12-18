@@ -82,7 +82,7 @@ class ShieldedHistoryNamesAndDatesTest {
     @Test
     fun aSentRow_isNamedFromTheRecord_byItsAddress_andCarriesTheRecipientForTheirProfile() {
         val entry = sent("01".repeat(32))
-        val recipient = tipRecipientFor(entry, mapOf(aliceAddressHex to alice))
+        val recipient = tipRecipientFor(entry, mapOf(aliceAddressHex to listOf(alice)))
         assertEquals(alice, recipient)
 
         val row = row(planShieldedHistoryRowOrSkip(entry, CounterpartyOwnership.UNKNOWN, resolve, tipRecipient = recipient))
@@ -105,9 +105,27 @@ class ShieldedHistoryNamesAndDatesTest {
     @Test
     fun anUnknownAddress_keepsTheGenericSent_andNoRecipient() {
         val entry = sent("01".repeat(32), counterparty = ByteArray(43) { 9 })
-        assertNull(tipRecipientFor(entry, mapOf(aliceAddressHex to alice)))
+        assertNull(tipRecipientFor(entry, mapOf(aliceAddressHex to listOf(alice))))
 
         val row = row(planShieldedHistoryRowOrSkip(entry, CounterpartyOwnership.UNKNOWN, resolve, tipRecipient = null))
+        assertEquals("res:${R.string.transaction_row_status_sent}", row.title)
+        assertNull(row.contactUserId)
+    }
+
+    @Test
+    fun anAddressRecordedForTwoIdentities_namesNeither_andListsForNeitherProfile() {
+        // Two profiles can publish one Orchard address: the Sent row does not say which was paid.
+        val bob = ShieldedTipRecipient(aliceAddressHex, "BobIdentityBase58", "bob", null, 2L)
+        val entry = sent("01".repeat(32))
+        assertNull(tipRecipientFor(entry, mapOf(aliceAddressHex to listOf(alice, bob))))
+
+        val records = listOf(alice, bob).groupBy { it.addressHex }
+        val row = planShieldedHistoryRows(
+            listOf(entry),
+            { CounterpartyOwnership.UNKNOWN },
+            resolve,
+            tipRecipient = { tipRecipientFor(it, records) }
+        ).rows.single()
         assertEquals("res:${R.string.transaction_row_status_sent}", row.title)
         assertNull(row.contactUserId)
     }
@@ -121,7 +139,7 @@ class ShieldedHistoryNamesAndDatesTest {
             timestampMs = 1L,
             counterparty = aliceAddress
         )
-        assertNull(tipRecipientFor(receipt, mapOf(aliceAddressHex to alice)))
+        assertNull(tipRecipientFor(receipt, mapOf(aliceAddressHex to listOf(alice))))
         // Even handed a record, the planner does not name a receipt.
         val row = row(planShieldedHistoryRowOrSkip(receipt, CounterpartyOwnership.UNKNOWN, resolve, tipRecipient = alice))
         assertEquals("res:${R.string.transaction_row_status_received}", row.title)
@@ -131,7 +149,7 @@ class ShieldedHistoryNamesAndDatesTest {
     @Test
     fun aReplacedSentRow_underAnotherEntryId_isStillNamed_byItsAddress() {
         // platform#6886 may retire a send row and write a corrected one under another id.
-        val records = mapOf(aliceAddressHex to alice)
+        val records = mapOf(aliceAddressHex to listOf(alice))
         val plan = planShieldedHistoryRows(
             listOf(sent("0a".repeat(32))),
             { CounterpartyOwnership.UNKNOWN },
