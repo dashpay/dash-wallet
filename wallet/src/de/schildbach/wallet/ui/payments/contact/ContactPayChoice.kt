@@ -140,13 +140,19 @@ internal fun shieldedAvailabilityOf(
 }
 
 /**
- * A refused review. Only the name-moved refusal is typed in this SDK build; every other failure
- * (a `WalletOperation` with Rust's reason, recovery errors, network and proof failures) could not
- * be checked. Never maps a failure to "not published".
+ * A refused review. The SDK (5.2.0-int07) types three refusals, each Rust's proven reading of
+ * Platform: the name moved to another identity than the contact's, the name does not exist, and
+ * the profile publishes no valid shielded address. Every other failure (a `WalletOperation` with
+ * Rust's reason, an unbound wallet, recovery errors, network and proof failures) could not be
+ * checked: an untyped failure is never read as "not found" or "not published".
  */
 internal fun shieldedAvailabilityOf(error: Throwable): ShieldedAvailability = when (error) {
     is DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch ->
         ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_MOVED)
+    is DashSdkError.PlatformWallet.ShieldedTipNameNotFound ->
+        ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_NOT_FOUND)
+    is DashSdkError.PlatformWallet.ShieldedTipNoShieldedAddress ->
+        ShieldedAvailability.Unavailable(ShieldedUnavailableReason.NOT_PUBLISHED)
     else -> ShieldedAvailability.CouldNotCheck
 }
 

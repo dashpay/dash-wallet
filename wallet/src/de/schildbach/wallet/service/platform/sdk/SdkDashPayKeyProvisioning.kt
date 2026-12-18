@@ -129,9 +129,11 @@ enum class DashPayKeyState {
     /**
      * Undecidable or unsupported: the SDK has not persisted this identity's
      * keys yet, the key ids are not contiguous from 0, a key's type, purpose
-     * or security level is one this build does not know, or an enabled ECDSA
-     * DECRYPTION key exists without an ENCRYPTION one (half a pair already
-     * on chain). Never provisioned — the caller keeps its existing behaviour.
+     * or security level is one this build does not know, or an enabled
+     * DECRYPTION key of any type exists without an ECDSA ENCRYPTION one (half
+     * a pair already on chain, or the key exchange keys a protocol version 16
+     * identity registers). Never provisioned — the caller keeps its existing
+     * behaviour.
      */
     UNKNOWN
 }
@@ -149,9 +151,13 @@ enum class DashPayKeyState {
  *    (purpose ENCRYPTION, key type ECDSA_SECP256K1, `disabled_at` null), so
  *    PRESENT means the contact-request build will not raise "Identity has no
  *    enabled ECDSA_SECP256K1 encryption key".
- * 3. an ENABLED ECDSA_SECP256K1 DECRYPTION key with no such ENCRYPTION key
- *    → [DashPayKeyState.UNKNOWN]: half a DashPay pair is already on chain,
- *    and adding another pair could put a second DECRYPTION key beside it.
+ * 3. an ENABLED DECRYPTION key of any type with no such ENCRYPTION key
+ *    → [DashPayKeyState.UNKNOWN]: an ECDSA one is half a DashPay pair already
+ *    on chain, and adding another pair could put a second DECRYPTION key
+ *    beside it; any other type is a key for key exchanges (SDK 5.2.0-int07:
+ *    from protocol version 16 a new identity registers an
+ *    `ML_KEM_768_ECDH_P384` DECRYPTION key, and no classical pair, among its
+ *    own keys), which the classical pair must not be appended to on a guess.
  * 4. otherwise the key ids must be EXACTLY {0..n-1} for the identity's n
  *    keys, each key's discriminants known to this build, to be
  *    [DashPayKeyState.MISSING] (the pair then goes at n / n+1, where
@@ -170,9 +176,7 @@ internal fun classifyDashPayKeyState(snapshot: IdentityKeySnapshot?): DashPayKey
         it.purposeRaw == encryptionPurpose && it.keyTypeRaw == ecdsaType && !it.disabled
     }
     if (hasEncryptionKey) return DashPayKeyState.PRESENT
-    val hasDecryptionKey = keys.any {
-        it.purposeRaw == decryptionPurpose && it.keyTypeRaw == ecdsaType && !it.disabled
-    }
+    val hasDecryptionKey = keys.any { it.purposeRaw == decryptionPurpose && !it.disabled }
     if (hasDecryptionKey) return DashPayKeyState.UNKNOWN
     if (keys.map { it.keyId }.sorted() != (0 until keys.size).toList()) return DashPayKeyState.UNKNOWN
     if (keys.any { it.toIdentityPubkeyOrNull() == null }) return DashPayKeyState.UNKNOWN

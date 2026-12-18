@@ -24,7 +24,7 @@ buildscript {
         // Its dash-sdk.db moves to Room schema 22 (MIGRATION_21_22 adds per-key repair
         // columns to public_keys). The upgrade is one-way: an int04 build cannot open
         // a database that int05 has upgraded.
-        dashSdkVersion = '5.2.0-int05-20261214.014846-1'
+        dashSdkVersion = '5.2.0-int07-20261217.231134-1'
         // Legacy dashj-platform SDK (org.dashj.platform). The 5.1.0 release on
         // Maven Central, for Platform 5.1; it replaces the 5.1.0-dev.3 snapshot.
         // It keeps the 5.0.1 client calls DashConnect needs (getProtocolVersion,
