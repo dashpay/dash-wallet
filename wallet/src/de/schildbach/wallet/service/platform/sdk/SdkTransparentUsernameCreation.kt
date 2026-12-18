@@ -41,9 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.dashfoundation.dashsdk.identity.IdentityKeyPreview
 import org.dashfoundation.dashsdk.identity.IdentityPubkey
-import org.dashfoundation.dashsdk.identity.RegistrationKeys
 import org.dashfoundation.dashsdk.identity.RegistrationKeySet
 import org.dashfoundation.dashsdk.wallet.TrackedAssetLock
 import org.dashj.platform.dpp.identifier.Identifier
@@ -74,26 +72,6 @@ internal suspend fun transparentUsernameFeeDuffs(contested: Boolean, sdkService:
 
 // ── Shared registration-row plumbing ──────────────────────────────────
 
-/**
- * Stamp the canonical DPP roles onto a DERIVED preview key set, producing
- * the rich [IdentityPubkey] registration rows every SDK funding/claim FFI
- * takes. Delegates to the SDK's own [RegistrationKeys.buildRegistrationRows]
- * — the single source of truth for the role table (keyId 0 AUTH/MASTER, 1
- * AUTH/CRITICAL, 2 AUTH/HIGH, 3 TRANSFER/CRITICAL, and — when the DashPay
- * pair is present — 4 ENCRYPTION, 5 DECRYPTION bound to the DashPay
- * `contactRequest` document type) — so every wallet path stays byte-for-byte
- * identical to the SDK's own paths.
- *
- * The DashPay choice is DERIVED from the size of the set the caller actually
- * derived ([RegistrationKeys.keyCount]) rather than passed in a second time:
- * [RegistrationKeys.buildRegistrationRows] validates the count EXACTLY, so a
- * flag that disagreed with the preview count would throw. Deriving it here
- * makes that drift structurally impossible — the ONE decision each call path
- * makes is how many keys to preview.
- *
- * Shared by [DashSdkTransparentUsernameSource], [DashSdkL1InviteSource] and
- * [DashSdkShieldedUsernameSource]; no private material is touched.
- */
 /**
  * True when [identityIdBase58] already owns [label] or contends for it (a contested name in
  * voting). Throws when Platform cannot be read: callers fail closed.
@@ -134,12 +112,6 @@ internal fun verifyObligationRecorder(config: BlockchainIdentityConfig): suspend
         }
     }
 
-internal fun registrationRowsFor(keys: List<IdentityKeyPreview>): List<IdentityPubkey> =
-    RegistrationKeys.buildRegistrationRows(
-        publicKeys = keys.map { it.publicKey },
-        includeDashPayKeys = keys.size == RegistrationKeys.keyCount(includeDashPayKeys = true)
-    )
-
 // ── Source seam ───────────────────────────────────────────────────────
 
 /**
@@ -171,31 +143,63 @@ interface TransparentUsernameSource {
     suspend fun managedIdentityCount(walletIdHex: String): Int
 
     /**
-     * Derive the full canonical registration key SET (keyId 0 MASTER/AUTH,
-     * 1 CRITICAL/AUTH, 2 HIGH/AUTH, 3 TRANSFER/CRITICAL — plus, when
-     * [includeDashPayKeys], 4 ENCRYPTION and 5 DECRYPTION bound to DashPay's
-     * `contactRequest` document type) for [identityIndex]. Pure compute — no
-     * Platform RPCs, nothing persisted.
-     *
-     * [includeDashPayKeys] is the ONE per-call-path decision (see
-     * [registrationRowsFor]): true for a FRESH-FUNDING registration, which
-     * commits its key set for the first time and must carry the DashPay pair
-     * so the identity can send contact requests without falling back to
-     * dashj; false for an ASSET-LOCK RESUME, which must never grow past the
-     * key set the killed attempt already committed to.
+     * The keys a FRESH registration at [identityIndex] commits:
+     * `IdentityRegistration.newIdentityKeys` (Rust's own keys for the network's
+     * protocol version) plus the DashPay ENCRYPTION/DECRYPTION pair at the next
+     * free key id, every private key passed to [store] before this returns
+     * (see [deriveNewRegistrationKeys]). Only a fresh build commits a key set for
+     * the first time, so only it carries the pair: without an ECDSA
+     * ENCRYPTION key the identity cannot send contact requests through the
+     * SDK. Nothing is sent.
      */
-    suspend fun previewRegistrationKeySet(
+    suspend fun newRegistrationKeys(
         walletIdHex: String,
         identityIndex: Int,
-        includeDashPayKeys: Boolean
-    ): List<IdentityKeyPreview>
+        store: IdentityKeyStore
+    ): PreparedRegistrationKeys
+
+    /**
+     * Durably records [ownRows] as the rows the asset lock about to be built
+     * for [identityIndex] is funded for ([RegistrationKeyCommitments.record]).
+     * Runs before the lock is built; throws on failure.
+     */
+    suspend fun recordCommittedRows(walletIdHex: String, identityIndex: Int, ownRows: List<IdentityPubkey>)
+
+    /**
+     * The own rows recorded for [identityIndex] ([recordCommittedRows]), or
+     * null when none was recorded (a lock a build before SDK 5.2.0-int05
+     * built). Throws when the record cannot be read or decoded.
+     */
+    suspend fun committedRows(walletIdHex: String, identityIndex: Int): List<IdentityPubkey>?
+
+    /**
+     * Re-derives each of [rows]' private keys by its own key type at
+     * `(identityIndex, keyId)`, checked against the row's data, and passes
+     * it to [store] ([rederiveRegistrationKeys]). Throws when a row cannot be
+     * reproduced from this wallet's seed.
+     */
+    suspend fun restoreRegistrationKeys(
+        walletIdHex: String,
+        identityIndex: Int,
+        rows: List<IdentityPubkey>,
+        store: IdentityKeyStore
+    )
+
+    /**
+     * The own rows every build before SDK 5.2.0-int05 committed at
+     * [identityIndex] (four ECDSA keys, [legacyOwnRegistrationRows]), each
+     * private key passed to [store]. Only for resuming a lock such a build
+     * left tracked.
+     */
+    suspend fun legacyRegistrationKeys(walletIdHex: String, identityIndex: Int, store: IdentityKeyStore): List<IdentityPubkey>
 
     /**
      * Persist the private [privateKey] scalar of ONE registration key
      * (whose compressed public half is [pubkeyHex]) into the SDK's
      * Keystore-backed `WalletStorage`, owned by [walletIdHex]. This is the
      * precondition the FFI identity signer requires before
-     * [registerWithWalletFunding] / [resumeRegistrationFromAssetLock]: the
+     * [registerWithWalletFunding] / [resumeRegistrationFromAssetLock] (the
+     * [IdentityKeyStore] the key calls above are handed): the
      * signer resolves each registration key's private half by LOOKUP
      * (`retrievePrivateKey(pubkeyHex)`) — identity keys are never derived by
      * the signer — so an unstored key throws `SigningKeyUnavailable`. A
@@ -237,17 +241,20 @@ interface TransparentUsernameSource {
      * consults existing tracked locks — the caller MUST run the resume gate
      * first. Returns the new 32-byte identity id.
      *
-     * FRESH FUNDING, so [keys] is the SIX-key set (previewed with
-     * `includeDashPayKeys = true`): this transition commits the identity's
-     * key set for the first time, and the DashPay ENCRYPTION/DECRYPTION pair
-     * can only ever be committed here.
+     * FRESH FUNDING, so [rows] are [PreparedRegistrationKeys.rows] of
+     * [newRegistrationKeys]: Rust's own keys plus the DashPay pair. This
+     * transition commits the identity's key set for the first time, and the
+     * pair can only ever be committed here. Rust refuses an [amountDuffs]
+     * below its estimate for [rows] with
+     * `DashSdkError.PlatformWallet.IdentityFundingBelowMinimum`, before any
+     * asset lock is built.
      */
     suspend fun registerWithWalletFunding(
         walletIdHex: String,
         amountDuffs: Long,
         accountIndex: Int,
         identityIndex: Int,
-        keys: List<IdentityKeyPreview>
+        rows: List<IdentityPubkey>
     ): ByteArray
 
     /**
@@ -256,18 +263,18 @@ interface TransparentUsernameSource {
      * selection — the only re-entry that cannot double-pay). Returns the new
      * 32-byte identity id.
      *
-     * RESUME, so [keys] is the BASE FOUR-key set (previewed with
-     * `includeDashPayKeys = false`): a resume re-drives the registration the
-     * killed attempt already committed to and must never grow past that key
-     * set (`RegistrationKeys`' KDoc rule). An identity resumed this way has
-     * no DashPay ENCRYPTION key, so its contact requests keep taking the
-     * dashj fallback — the pre-existing behaviour, not a new regression.
+     * RESUME, so [ownRows] are the own rows the killed attempt committed to
+     * ([committedRows], or [legacyRegistrationKeys] for a pre-int05 lock),
+     * WITHOUT the DashPay pair: an already-spent asset lock funds the key
+     * count it was built for (`IdentityRegistration.resumeWithExistingAssetLock`'s
+     * KDoc). An identity resumed this way has no DashPay ENCRYPTION key until
+     * [SdkDashPayKeyProvisioning] adds one.
      */
     suspend fun resumeRegistrationFromAssetLock(
         walletIdHex: String,
         lock: TrackedAssetLock,
         identityIndex: Int,
-        keys: List<IdentityKeyPreview>
+        ownRows: List<IdentityPubkey>
     ): ByteArray
 
     /**
@@ -288,8 +295,9 @@ interface TransparentUsernameSource {
     suspend fun registrationAssetLockAmountDuffs(walletIdHex: String, identityIndex: Int): Long?
 
     /**
-     * FEE-LEDGER read: [identityIdBase58]'s current Platform credit balance,
-     * or null when the identity is not found. One DAPI round trip that may
+     * FEE-LEDGER read: [identityIdBase58]'s current Platform credit balance
+     * ([fetchIdentityCreditBalance]: an unknown identity throws, null only when
+     * the SDK returns no number). One DAPI round trip that may
      * lag a just-applied transition (see [IdentityFeeLedger]); diagnostics
      * only — callers bound it and ignore failures.
      */
@@ -298,7 +306,8 @@ interface TransparentUsernameSource {
 
 /** Production [TransparentUsernameSource]: boots the SDK on demand. */
 internal class DashSdkTransparentUsernameSource(
-    private val service: DashSdkService
+    private val service: DashSdkService,
+    private val commitments: RegistrationKeyCommitments
 ) : TransparentUsernameSource {
 
     private suspend fun manager(): org.dashfoundation.dashsdk.wallet.PlatformWalletManager {
@@ -320,21 +329,34 @@ internal class DashSdkTransparentUsernameSource(
     override suspend fun managedIdentityCount(walletIdHex: String): Int =
         wallet(walletIdHex).inMemoryIdentityIds().size
 
-    override suspend fun previewRegistrationKeySet(
+    override suspend fun newRegistrationKeys(
         walletIdHex: String,
         identityIndex: Int,
-        includeDashPayKeys: Boolean
-    ): List<IdentityKeyPreview> {
-        val manager = manager()
-        return manager.identityRegistration.previewRegistrationKeySet(
-            walletHandle = wallet(walletIdHex).handle,
-            mnemonicResolverHandle = manager.mnemonicResolverHandle,
-            identityIndex = identityIndex,
-            // The SDK default (-1) derives only the base four; ask for the
-            // exact count the rows will be built for.
-            count = RegistrationKeys.keyCount(includeDashPayKeys)
-        )
+        store: IdentityKeyStore
+    ): PreparedRegistrationKeys =
+        deriveNewRegistrationKeys(manager(), wallet(walletIdHex).handle, identityIndex, includeDashPayKeys = true, store)
+
+    override suspend fun recordCommittedRows(walletIdHex: String, identityIndex: Int, ownRows: List<IdentityPubkey>) {
+        commitments.record(walletIdHex, identityIndex, ownRows)
     }
+
+    override suspend fun committedRows(walletIdHex: String, identityIndex: Int): List<IdentityPubkey>? =
+        commitments.committedOrThrow(walletIdHex, identityIndex)
+
+    override suspend fun restoreRegistrationKeys(
+        walletIdHex: String,
+        identityIndex: Int,
+        rows: List<IdentityPubkey>,
+        store: IdentityKeyStore
+    ) {
+        rederiveRegistrationKeys(manager(), walletId(walletIdHex), identityIndex, rows, store)
+    }
+
+    override suspend fun legacyRegistrationKeys(
+        walletIdHex: String,
+        identityIndex: Int,
+        store: IdentityKeyStore
+    ): List<IdentityPubkey> = deriveLegacyRegistrationKeys(manager(), wallet(walletIdHex).handle, identityIndex, store)
 
     override suspend fun storeIdentityPrivateKey(
         walletIdHex: String,
@@ -371,7 +393,7 @@ internal class DashSdkTransparentUsernameSource(
         amountDuffs: Long,
         accountIndex: Int,
         identityIndex: Int,
-        keys: List<IdentityKeyPreview>
+        rows: List<IdentityPubkey>
     ): ByteArray {
         val manager = manager()
         return manager.identityRegistration.registerWithWalletFunding(
@@ -379,7 +401,7 @@ internal class DashSdkTransparentUsernameSource(
             amountDuffs,
             accountIndex,
             identityIndex,
-            registrationRowsFor(keys),
+            rows,
             manager.signerHandle,
             manager.mnemonicResolverHandle
         )
@@ -389,14 +411,14 @@ internal class DashSdkTransparentUsernameSource(
         walletIdHex: String,
         lock: TrackedAssetLock,
         identityIndex: Int,
-        keys: List<IdentityKeyPreview>
+        ownRows: List<IdentityPubkey>
     ): ByteArray {
         val manager = manager()
         return manager.identityRegistration.resumeWithExistingAssetLock(
             wallet(walletIdHex).handle,
             lock,
             identityIndex,
-            RegistrationKeySet(identityIndex, registrationRowsFor(keys)),
+            RegistrationKeySet(identityIndex, ownRows),
             manager.signerHandle,
             manager.mnemonicResolverHandle
         )
@@ -425,11 +447,8 @@ internal class DashSdkTransparentUsernameSource(
             }
             ?.amountDuffs
 
-    override suspend fun identityCreditBalance(identityIdBase58: String): Long? {
-        service.ensureStarted()
-        val sdk = checkNotNull(service.sdkOrNull()) { "SDK runtime missing after ensureStarted()" }
-        return sdk.identities.fetchBalance(identityIdBase58)
-    }
+    override suspend fun identityCreditBalance(identityIdBase58: String): Long? =
+        fetchIdentityCreditBalance(service, identityIdBase58)
 }
 
 // ── Service ───────────────────────────────────────────────────────────
@@ -601,9 +620,10 @@ class SdkTransparentUsernameCreation internal constructor(
         dpnsLock: DpnsRegistrationLock,
         // A Provider: only a name-only retry reads it, and it pulls in the platform services.
         platformRepo: javax.inject.Provider<de.schildbach.wallet.ui.dashpay.PlatformRepo>,
-        verifyLinkReconciler: javax.inject.Provider<VerifyLinkReconciler>
+        verifyLinkReconciler: javax.inject.Provider<VerifyLinkReconciler>,
+        registrationKeyCommitments: RegistrationKeyCommitmentConfig
     ) : this(
-        source = DashSdkTransparentUsernameSource(sdkService),
+        source = DashSdkTransparentUsernameSource(sdkService, registrationKeyCommitments),
         cutoverCommitted = { sdkL1SendService.cutoverCommitted() },
         cutoverCommittedOrUnknown = { sdkL1SendService.cutoverCommittedOrUnknown() },
         // Lazy: Constants untouched at construction (inert-until-called).
@@ -883,9 +903,9 @@ class SdkTransparentUsernameCreation internal constructor(
         // (re-consumes the SAME UTXOs); otherwise build fresh. Calling the plain
         // path while an unresolved lock exists would select DIFFERENT UTXOs =
         // DOUBLE-PAY. It runs first because it also picks the KEY SET: a fresh
-        // build commits its keys for the first time and takes the six-key set
-        // (with the DashPay ENCRYPTION/DECRYPTION pair), while a resume must not
-        // grow past the four keys the killed attempt committed to.
+        // build commits its keys for the first time and takes Rust's new key set
+        // plus the DashPay ENCRYPTION/DECRYPTION pair, while a resume registers
+        // exactly the own rows the killed attempt committed to.
         val existingLock = try {
             source.unresolvedRegistrationAssetLock(walletId, identityIndex)
         } catch (t: Throwable) {
@@ -900,7 +920,6 @@ class SdkTransparentUsernameCreation internal constructor(
         if (existingLock == null && isFreshFundingBlockedSafe()) {
             return SdkWriteResult.NotBroadcast(L1_PENDING_PAYMENT_UNPROTECTED_REASON)
         }
-        val includeDashPayKeys = existingLock == null
 
         // The funding quote is needed ONLY to build fresh funding. Resolving it before the
         // recovery lookup made a transient protocol-version failure block the resume of an
@@ -920,60 +939,79 @@ class SdkTransparentUsernameCreation internal constructor(
             }
         }
 
-        // The canonical key set for that choice. previewRegistrationKeySet
-        // returns the private scalars in hand (IdentityKeyPreview.privateKey)
-        // precisely so the caller can store them for the signer — see the
-        // persist step below.
-        val keys = try {
-            source.previewRegistrationKeySet(walletId, identityIndex, includeDashPayKeys)
-                .also { check(it.isNotEmpty()) { "empty registration key set" } }
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            return notBroadcast("registration key derivation failed", t)
-        }
-
         // MANDATORY KEY PERSIST — each registration row's OWN private key into
         // the SDK's Keystore-backed WalletStorage BEFORE the funding call.
         // IdentityRegistration.registerWithWalletFunding signs the identity
         // create state transition with the KeystoreSigner, which resolves each
         // registration key's private half by LOOKUP (retrievePrivateKey by
-        // pubkey hex) — identity keys are NEVER derived by the signer (only
-        // 0xFF platform-address keys are). If a row's private key is not
-        // already stored, the signer throws SigningKeyUnavailable ("no private
-        // key stored for <pubkeyHex>"): the on-device create crash this path
-        // hit. The SDK's own auto-persist deriver only fires during
-        // post-create changeset commit (too late) and for sync/restore
-        // discovery, not this create flow, so the caller must store the
-        // preview's scalars here. Idempotent before BOTH the fresh-register and
-        // the resume paths (the resume re-derives the SAME DIP-9 keys at the
-        // same index). The DashPay ENCRYPTION/DECRYPTION rows of a fresh
-        // six-key set go through the identical persist + zeroization — the
-        // signer resolves them by the same lookup as every other row.
-        // Zero the in-memory scalar right after — storePrivateKey has already
-        // encrypted it into the same keystore the signer reads.
+        // the hex of the key's data) — identity keys are NEVER derived by the
+        // signer. If a row's private key is not already stored, the signer
+        // throws SigningKeyUnavailable ("no private key stored for <pubkeyHex>").
+        // The key calls hand every private key to [store] while they hold it
+        // (a fresh set inside NewIdentityKeySet's use {}, which zeroes it).
         //
         // WIPE FENCE: the persist AND the funding (whose SDK commit persists
         // keys too) run under one permit, so a Reset Wallet either refuses
         // them up front or waits for them before it verifies/erases the SDK
         // secrets store — no old-wallet key can land after that erase.
         if (!secretWriteFence.tryAcquire("transparent identity key persist + funding")) {
-            keys.forEach { it.privateKey.fill(0) }
             return SdkWriteResult.NotBroadcast(REASON_WALLET_WIPE_IN_PROGRESS)
+        }
+        // A wipe raised while the keys are being prepared stops the next store:
+        // no old-wallet key lands once the wipe has begun.
+        val store: IdentityKeyStore = { pubkeyHex, privateKey ->
+            if (secretWriteFence.isRaised) throw WalletWipeInProgressException("transparent identity key persist")
+            source.storeIdentityPrivateKey(walletId, pubkeyHex, privateKey)
         }
         // [fundingLock] is the lock the identity was finally funded from
         // (null = the fresh build's own).
         var fundingLock = existingLock
         val identityId = try {
-            try {
-                keys.forEach { key ->
-                    source.storeIdentityPrivateKey(walletId, key.publicKeyHex, key.privateKey)
-                    key.privateKey.fill(0)
+            // The rows this attempt registers. FRESH: Rust's new key set plus the
+            // DashPay pair, its own rows durably recorded BEFORE the lock is built
+            // so a resume registers exactly them. RESUME: the recorded rows (or
+            // a pre-int05 build's layout), never a set asked for again — the
+            // network's protocol version, and so Rust's set, may have changed.
+            // Nothing is spent in this block, so every failure is provably
+            // pre-broadcast and retry-safe (the resume gate re-consumes any lock
+            // a retry finds).
+            val rows: List<IdentityPubkey> = if (existingLock != null) {
+                try {
+                    resumeOwnRows(walletId, identityIndex, store)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    if (t is WalletWipeInProgressException) return SdkWriteResult.NotBroadcast(REASON_WALLET_WIPE_IN_PROGRESS)
+                    return notBroadcast("registration key derivation/persist failed", t)
                 }
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                // Nothing was spent — a persist failure is provably pre-broadcast
-                // and retry-safe (the resume gate re-consumes any lock a retry finds).
-                return notBroadcast("registration key persist failed", t)
+            } else {
+                val prepared = try {
+                    source.newRegistrationKeys(walletId, identityIndex, store)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    if (t is WalletWipeInProgressException) return SdkWriteResult.NotBroadcast(REASON_WALLET_WIPE_IN_PROGRESS)
+                    return notBroadcast("registration key derivation/persist failed", t)
+                }
+                // Set whenever existingLock is null (see above).
+                val freshDuffs = checkNotNull(amountDuffs) { "fresh funding amount not resolved" }
+                // Fail closed below Rust's own estimate for the identity's keys (the
+                // SDK re-checks the full rows, DashPay pair included, before it
+                // builds the lock).
+                if (!duffsCoverMinimumCredits(freshDuffs, prepared.fundingMinimumCredits)) {
+                    log.warn(
+                        "transparent identity funding of {} duffs is below the {} credits Rust needs for the " +
+                            "new identity's keys; nothing built",
+                        freshDuffs,
+                        prepared.fundingMinimumCredits
+                    )
+                    return SdkWriteResult.NotBroadcast(REASON_IDENTITY_FUNDING_BELOW_MINIMUM)
+                }
+                try {
+                    source.recordCommittedRows(walletId, identityIndex, prepared.ownRows)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    return notBroadcast("registration key record failed", t)
+                }
+                prepared.rows
             }
 
             // A wipe raised the fence while the keys were persisted: spend
@@ -989,7 +1027,7 @@ class SdkTransparentUsernameCreation internal constructor(
                         identityIndex,
                         existingLock.status
                     )
-                    source.resumeRegistrationFromAssetLock(walletId, existingLock, identityIndex, keys)
+                    source.resumeRegistrationFromAssetLock(walletId, existingLock, identityIndex, rows)
                 } else {
                     // Asked again under the shared selection lock and held through the build
                     // (review 4309551218): a resubmission's reactivation cannot slip in between.
@@ -1000,7 +1038,7 @@ class SdkTransparentUsernameCreation internal constructor(
                             amountDuffs = checkNotNull(amountDuffs) { "fresh funding amount not resolved" },
                             accountIndex = ACCOUNT_INDEX,
                             identityIndex = identityIndex,
-                            keys = keys
+                            rows = rows
                         )
                     }?.value ?: return SdkWriteResult.NotBroadcast(L1_PENDING_PAYMENT_UNPROTECTED_REASON)
                 }
@@ -1439,16 +1477,13 @@ class SdkTransparentUsernameCreation internal constructor(
                 identityIndex,
                 lock.status
             )
-            // Re-persist with the RESUME key set (4 keys — a resume must never
-            // grow past the set the original attempt committed to). Now that
-            // the SDK recorded the defect, these land under the unbound alias.
-            val keys = try {
-                source.previewRegistrationKeySet(walletId, identityIndex, includeDashPayKeys = false)
-                    .also { check(it.isNotEmpty()) { "empty registration key set" } }
-                    .onEach { key ->
-                        source.storeIdentityPrivateKey(walletId, key.publicKeyHex, key.privateKey)
-                        key.privateKey.fill(0)
-                    }
+            // Re-persist the RESUME rows (the own rows the original attempt
+            // committed to — a resume must never grow past them). Now that the
+            // SDK recorded the defect, these land under the unbound alias.
+            val rows = try {
+                resumeOwnRows(walletId, identityIndex) { pubkeyHex, privateKey ->
+                    source.storeIdentityPrivateKey(walletId, pubkeyHex, privateKey)
+                }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 // Nothing new was submitted — the lock simply stays tracked.
@@ -1457,7 +1492,7 @@ class SdkTransparentUsernameCreation internal constructor(
             }
             stopResumeForWipe(attempt, identityIndex)?.let { return it }
             try {
-                val identityId = source.resumeRegistrationFromAssetLock(walletId, lock, identityIndex, keys)
+                val identityId = source.resumeRegistrationFromAssetLock(walletId, lock, identityIndex, rows)
                 log.info("auto-resume {} at index {} succeeded", attempt + 1, identityIndex)
                 return KeystoreRefusalRecovery.Resumed(identityId, lock)
             } catch (t: Throwable) {
@@ -1487,6 +1522,31 @@ class SdkTransparentUsernameCreation internal constructor(
             lock.status
         )
         return KeystoreRefusalRecovery.Failed(lockedResumable(lastFailure))
+    }
+
+    /**
+     * The own rows the asset lock tracked for [identityIndex] was funded for,
+     * each private key re-derived and passed to [store]: the rows this
+     * wallet recorded before it built the lock
+     * ([TransparentUsernameSource.committedRows]), or, when no record exists,
+     * the four-key layout every build before SDK 5.2.0-int05 committed
+     * ([TransparentUsernameSource.legacyRegistrationKeys]) — such a build
+     * built the lock without writing a record. Never a set asked of Rust
+     * again. Throws when the record cannot be read (an unreadable record is
+     * not an absent one) or a row cannot be reproduced.
+     */
+    private suspend fun resumeOwnRows(walletId: String, identityIndex: Int, store: IdentityKeyStore): List<IdentityPubkey> {
+        val committed = source.committedRows(walletId, identityIndex)
+        if (committed != null) {
+            source.restoreRegistrationKeys(walletId, identityIndex, committed, store)
+            return committed
+        }
+        log.info(
+            "no committed-rows record for the asset lock at index {}: it was built before SDK 5.2.0-int05; " +
+                "resuming with that build's four-key layout",
+            identityIndex
+        )
+        return source.legacyRegistrationKeys(walletId, identityIndex, store)
     }
 
     private fun stopResumeForWipe(attempt: Int, identityIndex: Int): KeystoreRefusalRecovery.Failed? {

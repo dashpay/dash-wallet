@@ -25,7 +25,6 @@ import io.mockk.just
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.dashfoundation.dashsdk.errors.DashSdkError
-import org.dashfoundation.dashsdk.identity.IdentityKeyPreview
 import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
@@ -62,24 +61,26 @@ class SdkL1InviteCreationTest {
             "time: isDeviceLocked=true isKeyguardLocked=true (genuinely locked — retry after unlock)"
     )
 
-    /** A FRESH six-key list per call: the pipeline zeroes each scalar after storing it. */
-    private fun keys() = List(6) { index ->
-        IdentityKeyPreview(
-            identityIndex = 0,
-            derivationPath = "m/9'/1'/5'/0'/0'/0'/$index'",
-            publicKey = ByteArray(33) { (index + 2).toByte() },
-            privateKey = ByteArray(32) { (index + 1).toByte() }
-        )
-    }
+    /** The invitee's new identity's keys: four own keys plus the DashPay pair. */
+    private val ownKeys = fakeOwnKeys()
+    private val pairKeys = fakeDashPayKeys(ownKeys.size)
 
-    private val pubHexes = keys().map { it.publicKeyHex }
+    private val pubHexes = (ownKeys + pairKeys).map { it.publicKeyHex }
+    private val registrationRows = ownKeys.map { it.row() }.let { own ->
+        own + dashPayPairRows(own, pairKeys.map { it.publicKey })
+    }
 
     private val pauses = mutableListOf<Long>()
 
     private fun source() = mockk<L1InviteSource> {
         coEvery { boundWalletIdOrNull() } returns walletIdHex
         coEvery { managedIdentityCount(walletIdHex) } returns 0
-        coEvery { previewRegistrationKeySet(walletIdHex, 0) } answers { keys() }
+        coEvery { newRegistrationKeys(walletIdHex, 0, any()) } coAnswers {
+            fakePreparedKeys(0, ownKeys, pairKeys, thirdArg())
+        }
+        coEvery { restoreRegistrationKeys(walletIdHex, 0, any(), any()) } coAnswers {
+            fakeRestore(ownKeys + pairKeys, arg(3))
+        }
         coEvery { storeIdentityPrivateKey(walletIdHex, any(), any()) } just Runs
     }
 
@@ -114,8 +115,12 @@ class SdkL1InviteCreationTest {
         assertEquals(SdkWriteResult.Broadcast(identityIdBase58), result)
         coVerify(exactly = 2) { source.claimInvitation(walletIdHex, uri, 0, any(), 1_000L) }
         // Persisted once before the first claim and again before the retry —
-        // the re-store is what moves the keys off the lock-bound alias.
-        coVerify(exactly = 2) { source.previewRegistrationKeySet(walletIdHex, 0) }
+        // the re-store is what moves the keys off the lock-bound alias. The
+        // retry re-derives the FIRST attempt's rows; no new set is asked for.
+        coVerify(exactly = 1) { source.newRegistrationKeys(walletIdHex, 0, any()) }
+        coVerify(exactly = 1) {
+            source.restoreRegistrationKeys(walletIdHex, 0, registrationRows, any())
+        }
         pubHexes.forEach { hex ->
             coVerify(exactly = 2) { source.storeIdentityPrivateKey(walletIdHex, hex, any()) }
         }
@@ -173,7 +178,8 @@ class SdkL1InviteCreationTest {
         val result = creation(source, deviceLockedNow = { true }).claimL1Invite(uri, "alice")
 
         coVerify(exactly = 1) { source.claimInvitation(any(), any(), any(), any(), any()) }
-        coVerify(exactly = 1) { source.previewRegistrationKeySet(walletIdHex, 0) }
+        coVerify(exactly = 1) { source.newRegistrationKeys(walletIdHex, 0, any()) }
+        coVerify(exactly = 0) { source.restoreRegistrationKeys(any(), any(), any(), any()) }
         assertTrue("must be NotBroadcast, got $result", result is SdkWriteResult.NotBroadcast)
         assertSame(falseLocked, (result as SdkWriteResult.NotBroadcast).cause)
     }

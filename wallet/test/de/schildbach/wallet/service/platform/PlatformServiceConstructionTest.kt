@@ -53,7 +53,7 @@ class PlatformServiceConstructionTest {
 
     @Test
     fun construction_loadsNoNativeCode_firstUseDoes() {
-        val service = PlatformServiceImplementation(mockk<WalletData>(relaxed = true))
+        val service = PlatformServiceImplementation(mockk<WalletData>(relaxed = true), SystemContractIds())
 
         // The native load happens on first use, and only there.
         assertThrows(UnsatisfiedLinkError::class.java) { service.platform }
