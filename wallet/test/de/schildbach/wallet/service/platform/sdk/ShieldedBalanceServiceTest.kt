@@ -738,7 +738,8 @@ class ShieldedBalanceServiceTest {
         ownIdentityId: () -> Flow<String?> = { flowOf(null) },
         sweepScope: CoroutineScope? = null,
         fundingSelection: de.schildbach.wallet.payments.FundingSelectionLock =
-            de.schildbach.wallet.payments.FundingSelectionLock()
+            de.schildbach.wallet.payments.FundingSelectionLock(),
+        tipRecipients: ShieldedTipRecipientRecorder = ShieldedTipRecipientRecorder.NONE
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = config(enabled, l1ShadowEnabled, lastBalanceDuffs, consumed),
@@ -760,7 +761,8 @@ class ShieldedBalanceServiceTest {
         ownIdentityId = ownIdentityId,
         sweepScope = sweepScope,
         identityBalanceBusyRetryMs = 10L,
-        identityBalanceRetryDelayMs = { 10L }
+        identityBalanceRetryDelayMs = { 10L },
+        tipRecipients = tipRecipients
     )
 
     /** In-memory [PlatformFundingStore]: a pending record, a completion-unconfirmed set, or a read failure. */
@@ -2161,6 +2163,54 @@ class ShieldedBalanceServiceTest {
             service.sendShieldedTip(tipRequest(service))
         )
         assertTrue(source.sentTips.isEmpty())
+    }
+
+    // ── The recipient record (MO-1248) ───────────────────────────────────────
+
+    @Test
+    fun sendShieldedTip_recordsWhomItPays_beforeTheSdkIsCalled() = runBlocking {
+        val source = readySource()
+        val recorded = mutableListOf<de.schildbach.wallet.database.entity.ShieldedTipRecipient>()
+        var sentWhenRecorded: Int? = null
+        val service = service(
+            source,
+            tipRecipients = ShieldedTipRecipientRecorder {
+                sentWhenRecorded = source.sentTips.size
+                recorded += it
+            }
+        )
+        assertTrue(service.ensureShieldedReady())
+        val review = checkNotNull(service.reviewShieldedTip("bob", null))
+        val plan = ShieldedSpendPlan.Planned(sdkTransferPlan(feeCredits = 1_000, recipientCredits = 5_000_000), walletIdHex)
+        val request = ShieldedTipSendRequest(ShieldedPaySource.SHIELDED, "bob", null, review, plan, displayName = "Bob B")
+
+        assertEquals(ShieldedTipSendResult.Sent, service.sendShieldedTip(request))
+
+        assertEquals("recorded before the SDK call", 0, sentWhenRecorded)
+        val record = recorded.single()
+        assertEquals(tipAddressHexOf(review.review.recipient.address), record.addressHex)
+        assertEquals(org.bitcoinj.core.Base58.encode(review.review.recipient.identityId), record.identityId)
+        assertEquals("bob", record.username)
+        assertEquals("Bob B", record.displayName)
+        assertEquals(1, source.sentTips.size)
+    }
+
+    @Test
+    fun sendShieldedTip_whoseRecipientCannotBeRecorded_isNotSent_andNeverReachesTheSdk() = runBlocking {
+        val source = readySource()
+        val service = service(
+            source,
+            tipRecipients = ShieldedTipRecipientRecorder { throw java.io.IOException("disk full") }
+        )
+        assertTrue(service.ensureShieldedReady())
+
+        assertEquals(
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC),
+            service.sendShieldedTip(tipRequest(service))
+        )
+        assertTrue(source.sentTips.isEmpty())
+        // Nothing was submitted: no pending reconciliation was left behind either.
+        assertFalse(service.shieldedSpendReconciling.value)
     }
 
     @Test

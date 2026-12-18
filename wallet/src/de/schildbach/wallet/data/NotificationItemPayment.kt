@@ -1,6 +1,7 @@
 package de.schildbach.wallet.data
 
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
+import de.schildbach.wallet.service.platform.sdk.isShieldedActivityRowId
 import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.core.Transaction
 
@@ -25,15 +26,24 @@ data class NotificationItemPayment(
 ) : NotificationItem() {
 
     /**
+     * The shielded-activity row id (`shielded:<account>:<entry>`) when this row is a shielded
+     * payment (a private payment to a username, MO-1248): it has no Core transaction and its id
+     * is never a txid. Null for every Core payment.
+     */
+    val activityRowId: String?
+        get() = if (tx == null) correctedDisplay?.rowId?.takeIf(::isShieldedActivityRowId) else null
+
+    /**
      * The txid this row represents: the dashj [tx]'s id when present, otherwise parsed from
      * the SDK-only [correctedDisplay]'s rowId (lowercase display-hex, the same convention
      * [Sha256Hash.toString] uses). Lets the row open the transaction-detail dialog without
-     * needing a dashj [Transaction].
+     * needing a dashj [Transaction]. Null for a shielded payment ([activityRowId]), which has
+     * none: it opens the Platform activity detail instead.
      */
-    val txId: Sha256Hash
-        get() = tx?.txId ?: Sha256Hash.wrap(correctedDisplay!!.rowId)
+    val txId: Sha256Hash?
+        get() = tx?.txId ?: correctedDisplay?.rowId?.takeUnless(::isShieldedActivityRowId)?.let(Sha256Hash::wrap)
 
-    override fun getId() = txId.toString()
+    override fun getId() = activityRowId ?: txId.toString()
 
     // Both sources are ALREADY epoch milliseconds — dashj's `updateTime.time` and the cache
     // entry's `time` — and every other NotificationItem returns millis too, so returning them

@@ -340,7 +340,11 @@ class DashPayUserActivity : LockScreenActivity() {
             is NotificationItemPayment -> {
                 // txId resolves from the dashj tx when present, otherwise from the SDK-only
                 // cache entry's rowId — so an un-bridged received contact payment still opens.
-                val transactionDetailsDialogFragment = TransactionDetailsDialogFragment.newInstance(notificationItem.txId)
+                // A shielded payment (no txid) opens its Platform activity detail.
+                val transactionDetailsDialogFragment = TransactionDetailsDialogFragment.newInstance(
+                    notificationItem.txId,
+                    notificationItem.activityRowId
+                )
                 transactionDetailsDialogFragment.show(supportFragmentManager, null)
             }
         }

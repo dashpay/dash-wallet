@@ -49,8 +49,15 @@ sealed interface UsernamePayExecution {
 
     data class Sending(val request: ShieldedTipSendRequest) : UsernamePayExecution
 
-    /** Terminal until the screen [UsernamePayExecutor.acknowledge]s it. */
-    data class Finished(val request: ShieldedTipSendRequest, val result: ShieldedTipSendResult) : UsernamePayExecution
+    /**
+     * Terminal until the screen [UsernamePayExecutor.acknowledge]s it. [finishedAtMs]: when the
+     * SDK answered (the success screen's date for a Sent outcome).
+     */
+    data class Finished(
+        val request: ShieldedTipSendRequest,
+        val result: ShieldedTipSendResult,
+        val finishedAtMs: Long = 0L
+    ) : UsernamePayExecution
 
     /**
      * A previous process died with a payment possibly submitted, or its outcome unacknowledged,
@@ -89,7 +96,8 @@ sealed interface UsernamePayExecution {
 class UsernamePayExecutor internal constructor(
     private val send: suspend (ShieldedTipSendRequest) -> ShieldedTipSendResult,
     private val marker: ExternalSendInFlightMarker,
-    private val applicationScope: CoroutineScope
+    private val applicationScope: CoroutineScope,
+    private val clock: () -> Long = System::currentTimeMillis
 ) {
     @Inject
     constructor(
@@ -203,7 +211,10 @@ class UsernamePayExecutor internal constructor(
                         withContext(NonCancellable) { clearMarker() }
                     }
                     val outcome = result
-                    _state.update { if (isCurrent()) UsernamePayExecution.Finished(request, outcome) else it }
+                    val finishedAtMs = clock()
+                    _state.update {
+                        if (isCurrent()) UsernamePayExecution.Finished(request, outcome, finishedAtMs) else it
+                    }
                 }
             }
         }

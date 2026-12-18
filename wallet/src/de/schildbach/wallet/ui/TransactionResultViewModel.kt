@@ -38,6 +38,7 @@ import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetail
 import de.schildbach.wallet.service.platform.sdk.SdkTopUpRecoveryService
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetailState
+import de.schildbach.wallet.service.platform.sdk.datedBy
 import de.schildbach.wallet.service.platform.sdk.platformActivityDetailFeed
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetailProvider
@@ -144,6 +145,21 @@ class TransactionResultViewModel @Inject constructor(
     private val _platformActivityDetail = MutableStateFlow<PlatformActivityDetail?>(null)
     val platformActivityDetail: StateFlow<PlatformActivityDetail?> = _platformActivityDetail.asStateFlow()
 
+    /** The latest detail as the feed built it, before [platformActivityRowTime] dates it. */
+    @Volatile
+    private var platformActivityFeedDetail: PlatformActivityDetail? = null
+
+    /**
+     * The time of the Home row [loadPlatformActivity] follows: for a receipt the SDK records
+     * undated, when the wallet first saw it (MO-1248), so the sheet shows the row's date.
+     */
+    @Volatile
+    private var platformActivityRowTime: Long? = null
+
+    private fun publishPlatformActivityDetail() {
+        _platformActivityDetail.value = platformActivityFeedDetail?.datedBy(platformActivityRowTime)
+    }
+
     /**
      * True once the detail can no longer be shown (malformed id, no ready
      * wallet, the entry failed / disappeared, the wallet changed, the read
@@ -178,7 +194,10 @@ class TransactionResultViewModel @Inject constructor(
                 refreshSignals = displayCacheRefreshBus.changes
             ).collect { state ->
                 when (state) {
-                    is PlatformActivityDetailState.Shown -> _platformActivityDetail.value = state.detail
+                    is PlatformActivityDetailState.Shown -> {
+                        platformActivityFeedDetail = state.detail
+                        publishPlatformActivityDetail()
+                    }
                     PlatformActivityDetailState.Unavailable -> {
                         // Value-free: no id, amount or memo.
                         log.warn("shielded activity detail unavailable")
@@ -191,13 +210,17 @@ class TransactionResultViewModel @Inject constructor(
         // in the activity entry. A failed read only leaves the fiat value hidden.
         viewModelScope.launch(Dispatchers.IO) {
             txDisplayCacheDao.observeEntryById(rowId)
-                .map { it?.exchangeRateOrNull() }
+                .map { it?.exchangeRateOrNull() to it?.time }
                 .distinctUntilChanged()
                 .catch { t ->
                     if (t is CancellationException) throw t
                     log.warn("shielded activity detail: rate read failed ({})", t.javaClass.simpleName)
                 }
-                .collect { _platformActivityRate.value = it }
+                .collect { (rate, time) ->
+                    _platformActivityRate.value = rate
+                    platformActivityRowTime = time
+                    publishPlatformActivityDetail()
+                }
         }
     }
 
