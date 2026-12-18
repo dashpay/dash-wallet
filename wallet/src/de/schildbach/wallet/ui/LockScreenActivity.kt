@@ -140,6 +140,14 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
     private val launchWalletLoadWait = LaunchWalletLoadWait()
 
     /**
+     * This screen's intent was delivered while it waited for the launch's
+     * wallet load ([handlesNewIntents]), after its saved state: new to it
+     * even when that state is restored, so not one it already handled.
+     */
+    protected var intentDeliveredWhileWaiting: Boolean = false
+        private set
+
+    /**
      * Without the lock-screen UI (see [lockScreenUiReady]) nothing is
      * unlocked, so this reports locked: callers then skip the work meant for
      * an unlocked wallet screen.
@@ -246,7 +254,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
             launchWalletLoadWait.hold(this, R.drawable.splash_background)
             return
         }
-        launchWalletLoadWait.restoreDeliveredIntent(this)
+        intentDeliveredWhileWaiting = launchWalletLoadWait.restoreDeliveredIntent(this)
 
         // Degraded FIRST, and the wallet only after it: during a safe-mode
         // retry isWalletLoadDegraded answers at once, while reading the wallet

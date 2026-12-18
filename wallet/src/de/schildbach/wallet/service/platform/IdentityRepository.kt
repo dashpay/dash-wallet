@@ -144,6 +144,12 @@ interface IdentityRepository {
     suspend fun getIdentityBalance(): CreditBalanceInfo?
     val hasBlockchainIdentity: Boolean
     suspend fun hasIdentity(): Boolean
+
+    /**
+     * As [hasIdentity], but a stored id that cannot be read throws instead of reading as absent:
+     * for a payment, where "no identity" pays a link's address instead of the contact's.
+     */
+    suspend fun hasIdentityPreservingErrors(): Boolean
     suspend fun hasUsername(): Boolean
     suspend fun getUsername(): String?
     suspend fun loadBlockchainIdentityBaseData(): BlockchainIdentityBaseData
@@ -348,6 +354,9 @@ class IdentityRepositoryImpl @Inject constructor(
 
     override suspend fun hasIdentity(): Boolean = _blockchainIdentity != null ||
             blockchainIdentityDataStorage.get(BlockchainIdentityConfig.IDENTITY_ID) != null
+
+    override suspend fun hasIdentityPreservingErrors(): Boolean = _blockchainIdentity != null ||
+            blockchainIdentityDataStorage.getPreservingErrors(BlockchainIdentityConfig.IDENTITY_ID) != null
 
     override suspend fun hasUsername(): Boolean = (_blockchainIdentity?.currentUsername != null) ||
             blockchainIdentityDataStorage.get(BlockchainIdentityConfig.USERNAME) != null

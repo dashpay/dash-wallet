@@ -71,13 +71,13 @@ class CutoverSendRouteTest {
 
     @Test
     fun committed_simplePayToAddressRoutesThroughTheSdkBridge() {
-        assertEquals(CutoverSendRoute.SDK_BRIDGED, route(true))
+        assertEquals(CutoverSendRoute.SDK, route(true))
     }
 
     @Test
     fun committed_typedSendAll_failsClosed_neverTheDrain() {
         // FUNDS-CRITICAL (deposit-all atomicity): the typed overloads'
-        // emptyWallet must FAIL CLOSED, never SDK_BRIDGED — CrowdNode's
+        // emptyWallet must FAIL CLOSED, never SDK — CrowdNode's
         // deposit-all is topUp(no selector, emptyWallet) then
         // deposit(ByAddress selector → always FAIL_CLOSED); draining step 1
         // and failing step 2 would wedge the full balance at the account

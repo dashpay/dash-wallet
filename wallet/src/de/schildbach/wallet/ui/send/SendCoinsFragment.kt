@@ -42,7 +42,7 @@ import de.schildbach.wallet_test.databinding.SendCoinsFragmentBinding
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.InsufficientMoneyException
-import org.bitcoinj.core.Transaction
+import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.crypto.KeyCrypterException
 import org.bitcoinj.utils.ExchangeRate
 import org.dash.wallet.common.money.MonetaryFormat
@@ -302,7 +302,7 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
     ): Boolean {
         when (outcome) {
             is SendCoinsViewModel.SendOutcome.Sent ->
-                onSignAndSendPaymentSuccess(outcome.transaction, outcome.autoAcceptContactRequest)
+                onSignAndSendPaymentSuccess(outcome.txId, outcome.autoAcceptContactRequest)
             is SendCoinsViewModel.SendOutcome.Failed -> {
                 val ex = outcome.exception
                 // Reported once: a failure is not shown again after a recreation or the lock,
@@ -383,7 +383,7 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         }
     }
 
-    private fun onSignAndSendPaymentSuccess(transaction: Transaction, autoAcceptContactRequest: Boolean) {
+    private fun onSignAndSendPaymentSuccess(txId: Sha256Hash, autoAcceptContactRequest: Boolean) {
         viewModel.logSendSuccess(enterAmountViewModel.dashToFiatDirection.value ?: true, args.paymentIntent.source)
         val callingActivity = requireActivity().callingActivity
 
@@ -392,17 +392,17 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
             val resultIntent = Intent()
             BitcoinIntegration.transactionHashToResult(
                 resultIntent,
-                transaction.txId.toString()
+                txId.toString()
             )
             requireActivity().setResult(Activity.RESULT_OK, resultIntent)
         }
 
-        showTransactionResult(transaction, autoAcceptContactRequest)
+        showTransactionResult(txId, autoAcceptContactRequest)
         playSentSound()
         requireActivity().finish()
     }
 
-    protected fun showTransactionResult(transaction: Transaction, autoAcceptContactRequest: Boolean) {
+    protected fun showTransactionResult(txId: Sha256Hash, autoAcceptContactRequest: Boolean) {
         if (!isAdded) {
             return
         }
@@ -416,7 +416,7 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         val transactionResultIntent = TransactionResultActivity.createIntent(
             requireActivity(),
             requireActivity().intent.action,
-            transaction,
+            txId,
             false,
             contactData
         )

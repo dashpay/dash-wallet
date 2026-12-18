@@ -41,7 +41,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -93,10 +97,13 @@ class ExternalSendActions(
     val onKeyInput: (String) -> Unit,
     val onCurrencySelected: (dashMode: Boolean) -> Unit,
     val onMaxClick: () -> Unit,
+    /** The quick send's "Show balance": authenticate, then show the balances. */
+    val onRevealBalance: () -> Unit,
     val onShowSourceSheet: () -> Unit,
     val onDismissSourceSheet: () -> Unit,
     val onSourceSelected: (SendBalance) -> Unit,
     val onRetryIdentity: () -> Unit,
+    val onRetryPayee: () -> Unit,
     val onAmountContinue: () -> Unit,
     val onDismissConfirm: () -> Unit,
     val onConfirm: () -> Unit,
@@ -113,14 +120,23 @@ class ExternalSendActions(
 @Composable
 fun ExternalSendScreen(uiState: ExternalSendUIState, actions: ExternalSendActions) {
     val colors = LocalDashColors.current
+    // The user's own show / hide of the balance (null: as the Autohide Balance setting says),
+    // held here so it lasts the whole payment: the amount page is left for the address page
+    // when the recipient is edited, and comes back with the balance as the user left it.
+    var balanceToggled by rememberSaveable { mutableStateOf<Boolean?>(null) }
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.backgroundPrimary)
     ) {
         when (uiState.step) {
-            ExternalSendStep.ADDRESS -> AddressPage(uiState, actions)
-            ExternalSendStep.AMOUNT -> AmountPage(uiState, actions)
+            // A chosen contact has no address page: it opens on the amount once resolved.
+            ExternalSendStep.ADDRESS -> if (uiState.contactUserId != null) {
+                ContactLookupPage(uiState, actions)
+            } else {
+                AddressPage(uiState, actions)
+            }
+            ExternalSendStep.AMOUNT -> AmountPage(uiState, actions, balanceToggled) { balanceToggled = it }
         }
 
         if (uiState.showSourceSheet && uiState.step == ExternalSendStep.AMOUNT) {
@@ -140,6 +156,65 @@ fun ExternalSendScreen(uiState: ExternalSendUIState, actions: ExternalSendAction
             }
             ExternalSendStatus.Idle, ExternalSendStatus.Restoring -> {}
         }
+    }
+}
+
+// ── Contact lookup (the profile sheet's Pay) ─────────────────────────────────
+
+/** While a chosen contact's address is resolved: checking, a retry, or why they cannot be paid. */
+@Composable
+private fun ContactLookupPage(uiState: ExternalSendUIState, actions: ExternalSendActions) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        TopNavBase(
+            leadingIcon = MyImages.MenuChevron,
+            leadingContentDescription = stringResource(R.string.external_send_back),
+            onLeadingClick = actions.onBack,
+            trailingPart = false,
+            title = stringResource(R.string.external_send_address_title)
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            ContactStatus(uiState, actions.onRetryPayee)
+        }
+    }
+}
+
+/**
+ * A chosen contact's ([ExternalSendUIState.contactUserId]) address lookup: checking, a retry
+ * when it could not be read, or why they cannot be paid; nothing once resolved. Shown on the
+ * lookup page, and on the amount page when a contact address turned out paid and the next one
+ * is looked up there ([ExternalSendViewModel.onResultAcknowledged]).
+ */
+@Composable
+private fun ContactStatus(uiState: ExternalSendUIState, onRetry: () -> Unit) {
+    val colors = LocalDashColors.current
+    when (val payee = uiState.payee) {
+        null -> StatusText(stringResource(R.string.external_send_contact_resolving), colors.textSecondary)
+        PayeeLookup.Unavailable -> Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            StatusText(stringResource(R.string.external_send_contact_resolve_failed), colors.red)
+            DashButton(
+                text = stringResource(R.string.button_retry),
+                style = Style.TintedBlue,
+                size = Size.Small,
+                stretch = false,
+                onClick = onRetry
+            )
+        }
+        is PayeeLookup.NotContact -> StatusText(
+            stringResource(
+                R.string.external_send_contact_not_contact,
+                payee.userData?.dashPayProfile?.username ?: stringResource(R.string.external_send_contact_this_user)
+            ),
+            colors.red
+        )
+        is PayeeLookup.Contact -> {}
     }
 }
 
@@ -169,13 +244,7 @@ private fun AddressPage(uiState: ExternalSendUIState, actions: ExternalSendActio
                     .background(colors.backgroundSecondary, RoundedCornerShape(20.dp))
                     .padding(20.dp)
             ) {
-                val errorRes = when (uiState.addressParse) {
-                    de.schildbach.wallet.service.platform.sdk.DestinationParse.WrongNetwork ->
-                        R.string.external_send_wrong_network
-                    de.schildbach.wallet.service.platform.sdk.DestinationParse.Invalid ->
-                        R.string.external_send_invalid_address
-                    else -> null
-                }
+                val errorRes = addressErrorMessage(uiState)
                 AddressField(
                     value = uiState.addressInput,
                     onValueChange = actions.onAddressChanged,
@@ -183,6 +252,8 @@ private fun AddressPage(uiState: ExternalSendUIState, actions: ExternalSendActio
                     placeholder = stringResource(R.string.external_send_address_placeholder),
                     message = errorRes?.let { stringResource(it) },
                     isError = errorRes != null,
+                    // Until the mode is read the flow takes no input (a scan result is held).
+                    enabled = uiState.acceptsInput,
                     onScanClick = actions.onScanClick
                 )
 
@@ -194,13 +265,18 @@ private fun AddressPage(uiState: ExternalSendUIState, actions: ExternalSendActio
                         style = Style.TintedBlue,
                         size = Size.Medium,
                         stretch = false,
+                        isEnabled = uiState.acceptsInput,
                         onClick = actions.onShowClipboard
                     )
                 }
 
                 if (uiState.clipboardShown) {
                     Spacer(modifier = Modifier.height(20.dp))
-                    ClipboardEntries(uiState.clipboardEntries, actions.onClipboardEntrySelected)
+                    ClipboardEntries(
+                        uiState.clipboardEntries,
+                        uiState.clipboardNeedsAdvancedMode,
+                        actions.onClipboardEntrySelected
+                    )
                 }
             }
         }
@@ -218,17 +294,25 @@ private fun AddressPage(uiState: ExternalSendUIState, actions: ExternalSendActio
     }
 }
 
-/** Figma 7062:48946: a hint, then each clipboard address as a tappable blue line. */
+/**
+ * Figma 7062:48946: a hint, then each clipboard address as a tappable blue line. With none, why:
+ * [needsAdvancedMode] (only Platform addresses or identities, which Basic mode does not send to)
+ * says to turn Advanced mode on, as the address page does for a typed one; otherwise, empty.
+ */
 @Composable
-private fun ClipboardEntries(entries: List<String>, onSelected: (String) -> Unit) {
+private fun ClipboardEntries(entries: List<String>, needsAdvancedMode: Boolean, onSelected: (String) -> Unit) {
     val colors = LocalDashColors.current
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = stringResource(
-                if (entries.isEmpty()) R.string.external_send_clipboard_empty else R.string.external_send_clipboard_hint
+                when {
+                    entries.isNotEmpty() -> R.string.external_send_clipboard_hint
+                    needsAdvancedMode -> R.string.external_send_needs_advanced_mode
+                    else -> R.string.external_send_clipboard_empty
+                }
             ),
             style = MyTheme.Typography.BodySmall,
-            color = colors.textPrimary
+            color = if (entries.isEmpty() && needsAdvancedMode) colors.red else colors.textPrimary
         )
         if (entries.isNotEmpty()) {
             Spacer(modifier = Modifier.height(4.dp))
@@ -251,7 +335,12 @@ private fun ClipboardEntries(entries: List<String>, onSelected: (String) -> Unit
 // ── Amount page ─────────────────────────────────────────────────────────────
 
 @Composable
-private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendActions) {
+private fun AmountPage(
+    uiState: ExternalSendUIState,
+    actions: ExternalSendActions,
+    balanceToggled: Boolean?,
+    onBalanceToggled: (Boolean) -> Unit
+) {
     val fiatCode = uiState.fiatCode
     val codes = remember(fiatCode) { currencyCodesFor(fiatCode) }
     Column(modifier = Modifier.fillMaxSize()) {
@@ -273,19 +362,23 @@ private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendAction
                 .weight(1f),
             secondaryAmount = uiState.secondaryAmountText,
             showPrimaryChevron = false,
+            // Figma DashPay - Android 40209:28833: both currencies listed, and the amount row hugs
+            // its content (10dp under the top bar; 20dp more to the cards, below).
+            currencyPickerShowsAll = true,
+            amountMinHeight = 0.dp,
             keypadEnabled = uiState.formEditable,
             onCurrencySelected = if (fiatCode != null && uiState.rate != null) {
                 { index -> actions.onCurrencySelected(index == 0) }
             } else {
                 null
             },
-            // Max is offered only when the service knows the max sendable.
-            onMaxClick = if (uiState.maxSendable != null) actions.onMaxClick else null,
+            onMaxClick = if (uiState.offersMax) actions.onMaxClick else null,
             belowAmount = {
                 Spacer(modifier = Modifier.height(20.dp))
-                FromToCards(uiState, actions)
-                AmountProblemText(uiState.amountProblem)
+                FromToCards(uiState, actions, balanceToggled, onBalanceToggled)
+                AmountProblemText(uiState.shownAmountProblem)
                 IdentityStatus(uiState, actions.onRetryIdentity)
+                PayeeStatus(uiState, actions.onRetryPayee)
             },
             primaryButton = {
                 AmountEntryPrimaryButton(
@@ -298,11 +391,49 @@ private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendAction
     }
 }
 
+/** What the Send screen's header shows for a masked balance (PaymentHeaderView). */
+private const val HIDDEN_BALANCE = "**********"
+
+/** The show / hide balance button, with PaymentHeaderView's icons and descriptions. */
+@Composable
+private fun BalanceRevealToggle(revealed: Boolean, onToggle: () -> Unit) {
+    val description = stringResource(
+        if (revealed) org.dash.wallet.common.R.string.hide_balance else org.dash.wallet.common.R.string.show_balance
+    )
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .clickable(role = Role.Button, onClick = onToggle)
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            painter = painterResource(
+                if (revealed) org.dash.wallet.common.R.drawable.ic_show else org.dash.wallet.common.R.drawable.ic_hide
+            ),
+            contentDescription = null,
+            tint = LocalDashColors.current.textTertiary,
+            modifier = Modifier.size(20.dp)
+        )
+    }
+}
+
 /** Figma 7059:48453: the From card over the To card, a small down-arrow badge between them. */
 @Composable
-private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActions) {
+private fun FromToCards(
+    uiState: ExternalSendUIState,
+    actions: ExternalSendActions,
+    balanceToggled: Boolean?,
+    onBalanceToggled: (Boolean) -> Unit
+) {
     val colors = LocalDashColors.current
     val destination = uiState.destination ?: return
+    // Opens as the Autohide Balance setting says (masked until it is read, and when it cannot
+    // be); the user's own show / hide ([balanceToggled]) then wins for the rest of the payment.
+    // The quick send shows it only after the PIN ([ExternalSendUIState.balanceHidden]).
+    val balanceRevealed = balanceToggled ?: (uiState.autoHideBalance == false)
+    val balanceShown = balanceRevealed && !uiState.balanceHidden
     Box(modifier = Modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             SendCard {
@@ -321,18 +452,37 @@ private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActio
                         .semantics { contentDescription = changeDescription },
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            // Masked until the user reveals it, as the Send screen's header
+                            // does: a payment opened in public (a scan) does not show the
+                            // balance or its fiat value to a bystander. The quick send
+                            // ([ExternalSendUIState.balanceHidden]) reveals it only after the PIN.
+                            BalanceRevealToggle(
+                                revealed = balanceShown,
+                                onToggle = {
+                                    if (uiState.balanceHidden) {
+                                        onBalanceToggled(true)
+                                        actions.onRevealBalance()
+                                    } else {
+                                        onBalanceToggled(!balanceRevealed)
+                                    }
+                                }
+                            )
+                            Spacer(modifier = Modifier.size(8.dp))
                             Column(horizontalAlignment = Alignment.End) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Text(
-                                        text = balance?.toDisplayString()
-                                            ?: stringResource(R.string.external_send_value_unknown),
+                                        text = when {
+                                            !balanceShown -> HIDDEN_BALANCE
+                                            else -> balance?.toDisplayString()
+                                                ?: stringResource(R.string.external_send_value_unknown)
+                                        },
                                         style = MyTheme.Typography.SubheadMedium,
                                         color = colors.textPrimary
                                     )
-                                    if (balance != null) {
+                                    if (balanceShown && balance != null) {
                                         Icon(
                                             painter = painterResource(org.dash.wallet.common.R.drawable.ic_dash_d_black),
                                             contentDescription = null,
@@ -341,12 +491,14 @@ private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActio
                                         )
                                     }
                                 }
-                                balance?.toFiatAt(uiState.rate)?.let { fiat ->
-                                    Text(
-                                        text = fiat.toDisplay(),
-                                        style = MyTheme.Typography.BodySmall,
-                                        color = colors.textSecondary
-                                    )
+                                if (balanceShown) {
+                                    balance?.toFiatAt(uiState.rate)?.let { fiat ->
+                                        Text(
+                                            text = fiat.toDisplay(),
+                                            style = MyTheme.Typography.BodySmall,
+                                            color = colors.textSecondary
+                                        )
+                                    }
                                 }
                             }
                             Spacer(modifier = Modifier.size(10.dp))
@@ -367,7 +519,9 @@ private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActio
                     title = stringResource(titleFor(destination)),
                     trailing = {
                         Text(
-                            text = ExternalSendViewModel.shorten(destination.display),
+                            // A contact is named, never shown by an address: they are paid at
+                            // their contact address, not the one in the link.
+                            text = uiState.payeeName ?: ExternalSendViewModel.shorten(destination.display),
                             style = MyTheme.Typography.BodyMedium,
                             color = colors.textPrimary,
                             maxLines = 1,
@@ -444,6 +598,37 @@ private fun DirectionRow(
             Text(text = title, style = MyTheme.Typography.SubheadMedium, color = colors.textPrimary)
         }
         trailing()
+    }
+}
+
+/**
+ * The payee lookup under the cards: a chosen contact's ([ContactStatus]), or a link's DashPay
+ * user: checking, or a retry when it could not be read.
+ */
+@Composable
+private fun PayeeStatus(uiState: ExternalSendUIState, onRetry: () -> Unit) {
+    if (uiState.contactUserId != null) {
+        ContactStatus(uiState, onRetry)
+        return
+    }
+    val username = uiState.payeeUsername ?: return
+    val colors = LocalDashColors.current
+    when (uiState.payee) {
+        null -> StatusText(stringResource(R.string.external_send_contact_checking, username), colors.textSecondary)
+        PayeeLookup.Unavailable -> Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            StatusText(stringResource(R.string.external_send_contact_unavailable, username), colors.red)
+            DashButton(
+                text = stringResource(R.string.button_retry),
+                style = Style.TintedBlue,
+                size = Size.Small,
+                stretch = false,
+                onClick = onRetry
+            )
+        }
+        else -> {}
     }
 }
 
@@ -537,6 +722,9 @@ private fun ConfirmSheet(uiState: ExternalSendUIState, confirm: ExternalSendConf
     val request = confirm.request
     val destination = request.destination
     val toValue = when (destination) {
+        // A contact payment's destination is their contact address: the contact is named instead.
+        is SendDestination.Core -> request.contactPayment?.let { uiState.payeeName }
+            ?: ExternalSendViewModel.shorten(destination.display)
         is SendDestination.Identity ->
             (uiState.identityResolution as? IdentityResolution.Found)?.username
                 ?: ExternalSendViewModel.shorten(destination.display)
@@ -681,7 +869,29 @@ private fun ConfirmPreview(destination: SendDestination) {
 
 private fun previewActions() = ExternalSendActions(
     onBack = {}, onAddressChanged = {}, onScanClick = {}, onShowClipboard = {}, onClipboardEntrySelected = {},
-    onAddressContinue = {}, onKeyInput = {}, onCurrencySelected = {}, onMaxClick = {}, onShowSourceSheet = {},
-    onDismissSourceSheet = {}, onSourceSelected = {}, onRetryIdentity = {}, onAmountContinue = {},
+    onAddressContinue = {}, onKeyInput = {}, onCurrencySelected = {}, onMaxClick = {}, onRevealBalance = {},
+    onShowSourceSheet = {}, onDismissSourceSheet = {}, onSourceSelected = {}, onRetryIdentity = {}, onRetryPayee = {},
+    onAmountContinue = {},
     onDismissConfirm = {}, onConfirm = {}, onLeave = {}, onResultClosed = {}
 )
+
+/**
+ * The message under the address field, or null: the wrong network, an input that is no
+ * destination, or a destination only Advanced mode sends to. A payment request the older Send
+ * screen owns ([ExternalSendUIState.addressIsPaymentRequest]: an invoice, a Bluetooth link) or a
+ * DashConnect link ([ExternalSendUIState.addressIsConnectLink]) is no error: Continue opens it. Basic mode does not send to identities, so its invalid
+ * message names addresses only.
+ */
+internal fun addressErrorMessage(uiState: ExternalSendUIState): Int? = when {
+    uiState.addressParse == de.schildbach.wallet.service.platform.sdk.DestinationParse.WrongNetwork ->
+        R.string.external_send_wrong_network
+    uiState.addressParse == de.schildbach.wallet.service.platform.sdk.DestinationParse.Invalid &&
+        !uiState.addressIsPaymentRequest && !uiState.addressIsConnectLink ->
+        if (uiState.advancedMode == true) {
+            R.string.external_send_invalid_address
+        } else {
+            R.string.external_send_invalid_address_basic
+        }
+    uiState.destinationNeedsAdvancedMode -> R.string.external_send_needs_advanced_mode
+    else -> null
+}

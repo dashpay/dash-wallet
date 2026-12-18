@@ -278,7 +278,8 @@ private fun AddressFieldContent(
                             modifier = Modifier
                                 .size(40.dp)
                                 .clip(CircleShape)
-                                .clickable(onClick = trailing.second),
+                                // A disabled field takes no input: no scan, no clear.
+                                .clickable(enabled = enabled, onClick = trailing.second),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(

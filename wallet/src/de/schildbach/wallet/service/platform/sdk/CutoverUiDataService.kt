@@ -2880,11 +2880,11 @@ private fun <T> Flow<T>.sampleLatest(periodMs: Long): Flow<T> =
  *
  * ## Self-authored sends
  *
- * [de.schildbach.wallet.payments.SendCoinsTaskRunner] still commits
- * self-authored SDK sends into the dashj wallet synchronously (rollback
- * coherence). That commit produces the initial "Sending" display row via
- * the dashj pipeline; THIS service flips it to "Sent" when the SDK
- * records the IS-lock — the UI no longer depends on dashj confidence.
+ * Nothing commits a self-authored SDK send into the dashj wallet once the
+ * cutover is committed: the engine's `TransactionDetected` for the send
+ * inserts its "Sending" display row here, and THIS service flips it to
+ * "Sent" when the SDK records the IS-lock — the UI does not depend on
+ * dashj confidence.
  */
 @Singleton
 class CutoverUiDataService internal constructor(
@@ -3184,6 +3184,18 @@ class CutoverUiDataService internal constructor(
      * The live read ([sdkReceiveAddressLiveOrNull]) keeps its own IO hop: it
      * blocks waiting for the binding and must never run on the caller's thread.
      */
+    /**
+     * Called after a balance is saved as the last-known one: it is the installed wallet's, so
+     * a mark left by a failed removal on install ([Configuration.markStoredBalanceUntrusted])
+     * is cleared. Default no-op for the snapshot tests.
+     */
+    private val onLastKnownBalanceSaved: () -> Unit = {},
+    /**
+     * False while the stored last-known balance may be the previous wallet's: it could not be
+     * removed when this wallet was installed ([Configuration.isStoredBalanceUntrusted]). It is
+     * then not read as this wallet's. Default trusted for the snapshot tests.
+     */
+    private val lastKnownBalanceTrusted: () -> Boolean = { true },
     private val receiveRefreshDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO
 ) {
     @Inject
@@ -3290,6 +3302,8 @@ class CutoverUiDataService internal constructor(
             txids.chunked(500).flatMapTo(mutableSetOf()) { instantSendLockDao.getLockedTxIds(it) }
         },
         resolveString = { resId -> context.getString(resId) },
+        onLastKnownBalanceSaved = { configuration.clearStoredBalanceUntrusted() },
+        lastKnownBalanceTrusted = { !configuration.isStoredBalanceUntrusted },
         notifyCoinsReceived = { duffs ->
             notificationService.showNotification(
                 "sdk_coins_received",
@@ -3799,7 +3813,16 @@ class CutoverUiDataService internal constructor(
      * established — off-main callers only, which every caller of this already is.
      */
     @JvmOverloads
-    fun cutoverOwnershipCommittedBlocking(timeoutMs: Long = OWNERSHIP_WAIT_MS): Boolean {
+    fun cutoverOwnershipCommittedBlocking(timeoutMs: Long = OWNERSHIP_WAIT_MS): Boolean =
+        cutoverOwnershipCommittedOrNullBlocking(timeoutMs) ?: true
+
+    /**
+     * [cutoverOwnershipCommittedBlocking] for a caller that can wait and ask again: null, not
+     * "committed", when the persisted state cannot be read or is not resolved within
+     * [timeoutMs]. BLOCKS likewise; off-main callers only.
+     */
+    @JvmOverloads
+    fun cutoverOwnershipCommittedOrNullBlocking(timeoutMs: Long = OWNERSHIP_WAIT_MS): Boolean? {
         if (_cutoverActive.value) return true
         if (observedCutoverOwnership == true) return true
         return try {
@@ -3808,14 +3831,12 @@ class CutoverUiDataService internal constructor(
             }
             if (resolved == null) {
                 log.warn("cutover ownership unresolved after {}ms; failing closed", timeoutMs)
-                true
-            } else {
-                resolved
             }
+            resolved
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("the persisted cutover state could not be read; failing closed", t)
-            true
+            null
         }
     }
 
@@ -5131,7 +5152,12 @@ class CutoverUiDataService internal constructor(
         // degrades to the pre-fix behaviour (the live figure) rather than
         // freezing the header on a value we could not read.
         _lastKnownTotalBalance.value = runCatching {
-            walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE)?.let(Coin::valueOf)
+            if (!lastKnownBalanceTrusted()) {
+                log.info("the stored last-known balance may be the previous wallet's; not using it")
+                null
+            } else {
+                walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE)?.let(Coin::valueOf)
+            }
         }.onFailure { log.warn("failed to read LAST_TOTAL_BALANCE", it) }.getOrNull()
 
         // BEFORE the first figure is published: whether the wallet still has
@@ -5547,6 +5573,7 @@ class CutoverUiDataService internal constructor(
             log.warn("failed to persist LAST_TOTAL_BALANCE", t)
             return
         }
+        onLastKnownBalanceSaved()
         // The figure just saved as the last-known balance is also what the
         // header must fall back to for the rest of THIS process; see
         // [_lastKnownTotalBalance]. Only after the write succeeded, so the
