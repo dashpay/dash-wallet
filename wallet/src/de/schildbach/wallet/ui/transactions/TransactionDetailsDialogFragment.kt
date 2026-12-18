@@ -220,8 +220,8 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
             topUpLookup = lifecycleScope.launch {
                 // A legacy top-up's `topups` row, or the SDK's recovery queue for an SDK top-up
                 // (lock still queued = pending, gone = credited): see topUpCredited.
-                // A state that cannot be told keeps the one shown.
-                viewModel.topUpCredited(txId)?.let { viewModel.topUpComplete = it }
+                // A state that cannot be told repaints nothing: the one shown stays.
+                viewModel.topUpComplete = viewModel.topUpCredited(txId) ?: return@launch
                 val tx = viewModel.transaction.value
                 if (tx != null) {
                     transactionResultViewBinder.setSentToReturn(
