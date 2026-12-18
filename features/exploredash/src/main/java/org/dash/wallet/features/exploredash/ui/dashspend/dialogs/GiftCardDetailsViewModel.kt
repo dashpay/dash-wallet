@@ -53,11 +53,12 @@ import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
+import org.dash.wallet.features.exploredash.repository.CardsRelayOrderLookupError
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
-import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
+import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.slf4j.LoggerFactory
 import java.time.Instant
 import java.time.LocalDateTime
@@ -77,7 +78,14 @@ data class GiftCardUIState(
     val status: GiftCardStatus? = null,
     val queries: Int = 0,
     /** Information about the order shown under its cards (CardsRelay: cards being refunded). */
-    val notice: ResourceString? = null
+    val notice: ResourceString? = null,
+    /**
+     * CardsRelay: the order can't be looked up until the user signs in to the account that placed it
+     * (signed out, or signed in with another email). The card is not shown as on its way, and [notice]
+     * says what to do. Signed out, the poll keeps checking the sign-in and looks the order up once it
+     * reads one; another account's order stops polling. The next answer from the service clears it.
+     */
+    val accountRequired: Boolean = false
 ) {
     private val position: Int get() = giftCards.indexOfFirst { it.index == index }
     val giftCard: GiftCard? get() = position.takeIf { it >= 0 }?.let { giftCards[it] }
@@ -403,10 +411,21 @@ class GiftCardDetailsViewModel @Inject constructor(
                     log.error("not logged in to DashSpend ($providerName) while attempting to fetch gift card info")
                     _uiState.update {
                         it.copy(
-                            error = CTXSpendException(ResourceString(R.string.log_in_to_ctxspend_account))
+                            error = CTXSpendException(ResourceString(R.string.log_in_to_ctxspend_account)),
+                            // CardsRelay shows an order only to the email that placed it
+                            notice = if (isCardsRelay) {
+                                ResourceString(R.string.gift_card_sign_in_to_see_order, listOf(providerName))
+                            } else {
+                                it.notice
+                            },
+                            accountRequired = isCardsRelay || it.accountRequired
                         )
                     }
-                    cancelTicker()
+                    // CardsRelay keeps polling: the check is a local read, and an encrypted store that was
+                    // unreadable for a moment, or a sign-in on another screen, is picked up by the next poll
+                    if (!isCardsRelay) {
+                        cancelTicker()
+                    }
                     return@withContext
                 }
 
@@ -626,8 +645,40 @@ class GiftCardDetailsViewModel @Inject constructor(
                         )
                     }
 
-                    _uiState.update { newState }
+                    // the service answered for this account: an account notice left from an earlier poll no
+                    // longer applies (a notice this answer set itself is kept)
+                    _uiState.update {
+                        newState.copy(
+                            accountRequired = false,
+                            notice = newState.notice.takeUnless { notice -> it.accountRequired && notice == it.notice }
+                        )
+                    }
+                } catch (ex: CancellationException) {
+                    throw ex
                 } catch (ex: Exception) {
+                    when (if (isCardsRelay) CardsRelayOrderLookupError.of(ex) else null) {
+                        // keep polling; a session the refresh dropped is caught by the next poll's sign-in check
+                        CardsRelayOrderLookupError.TEMPORARY -> {
+                            log.warn("CardsRelay order lookup failed for now: {}", ex.message)
+                            return@withContext
+                        }
+                        CardsRelayOrderLookupError.OTHER_ACCOUNT -> {
+                            cancelTicker()
+                            log.error("CardsRelay did not find the order for the signed-in email")
+                            _uiState.update {
+                                it.copy(
+                                    error = ex,
+                                    notice = ResourceString(
+                                        R.string.gift_card_order_other_account,
+                                        listOf(providerName)
+                                    ),
+                                    accountRequired = true
+                                )
+                            }
+                            return@withContext
+                        }
+                        null -> {}
+                    }
                     if (retries > 0) {
                         retries--
                         return@withContext
