@@ -429,4 +429,21 @@ class SdkProfileQueriesTest {
         val thrown = runCatching { failing.currentOwnProfile(identityId) }.exceptionOrNull()
         assertTrue(generateSequence(thrown) { it.cause }.any { it is DashSdkError.NetworkError })
     }
+
+    /** MO-1244: the pay choice reads a contact's profile — any owner — by its id, with no flag and no fallback. */
+    @Test
+    fun currentProfile_readsAnyOwnerById_ignoresTheReadFlag_andPropagatesFailures() = runBlocking {
+        val contactJson = """[{"${'$'}id":"$identityId","${'$'}ownerId":"$otherIdentityId","${'$'}revision":1,
+            "${'$'}createdAt":1700000000000,"${'$'}updatedAt":1700000002000,
+            "displayName":"Bob","shieldedAddress":"$shieldedBase64"}]"""
+        val source = FakeSource(result = { contactJson })
+        val read = queries(source, enabled = false).currentProfile(otherIdentityId)
+        assertArrayEquals(shieldedBytes, read?.shieldedAddress)
+        assertEquals("Bob", read?.displayName)
+        assertTrue(source.whereJsons.single().contains(otherIdentityId))
+
+        val failing = queries(FakeSource(result = { "not json" }))
+        val thrown = runCatching { failing.currentProfile(otherIdentityId) }.exceptionOrNull()
+        assertTrue("a malformed payload is a failure, never no profile", thrown is IllegalStateException)
+    }
 }

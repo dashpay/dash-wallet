@@ -19,6 +19,7 @@ package de.schildbach.wallet.ui.dashpay.user
 
 import android.os.Bundle
 import android.text.format.DateUtils
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.compose.foundation.background
@@ -82,10 +83,14 @@ import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.ui.compose_views.ProfileAvatar
 import de.schildbach.wallet.ui.dashpay.widget.ContactRequestPaneCompose
 import de.schildbach.wallet.ui.main.MainActivity
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceOpening
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceSheet
 import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet.ui.transactions.TransactionDetailsDialogFragment
 import de.schildbach.wallet_test.R
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.Transaction
@@ -102,6 +107,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import javax.inject.Inject
 
 @AndroidEntryPoint
 class DashPayUserBottomSheet : ComposeBottomSheet() {
@@ -137,6 +143,24 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
     }
 
     override val backgroundStyle: Int = R.style.PrimaryBackground
+
+    @Inject lateinit var contactPayChoiceGate: ContactPayChoiceGate
+    private val payChoiceOpening = ContactPayChoiceOpening()
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        // Pay's Core / Shielded choice (MO-1244), shown over this sheet on its child FragmentManager.
+        childFragmentManager.setFragmentResultListener(
+            ContactPayChoiceSheet.REQUEST_KEY,
+            viewLifecycleOwner
+        ) { _, bundle ->
+            val contactUserId = bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USER_ID)
+            when (bundle.getString(ContactPayChoiceSheet.KEY_CHOICE)) {
+                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) startPayActivity(contactUserId)
+                ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.showShieldedComingSoon(requireActivity())
+            }
+        }
+    }
 
     // Auto-expand is a one-shot decision; once we've expanded for content fit, leave the
     // sheet alone so a user-initiated drag isn't overridden by later state updates. Backed
@@ -188,7 +212,7 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
             },
             onIgnoreClick = { /* Ignore is disabled until the backend flow exists; see RequestReceivedCard. */ },
             onPayClick = {
-                state.userData?.let { startPayActivity(it) }
+                state.userData?.let { userData -> onPay(userData.dashPayProfile) }
             },
             onNotificationClick = { item ->
                 // txId resolves from the dashj tx when present and from the display-cache rowId
@@ -290,16 +314,36 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
     }
 
     /**
+     * Pay: with the shielded runtime on, the Core / Shielded choice first (MO-1244); otherwise
+     * (or when the flag cannot be read) Core straight away, as before.
+     */
+    private fun onPay(profile: DashPayProfile) {
+        // Claimed before suspending: a second tap while the gate is read does nothing.
+        if (!payChoiceOpening.tryClaim()) return
+        viewLifecycleOwner.lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                if (contactPayChoiceGate.isEnabled()) {
+                    ContactPayChoiceSheet.show(childFragmentManager, profile)
+                } else {
+                    startPayActivity(profile.userId)
+                }
+            } finally {
+                payChoiceOpening.release()
+            }
+        }
+    }
+
+    /**
      * Pay this contact in External Send (from Core, at their contact address), wherever the
      * sheet is shown: MainActivity hosts that screen, and brings it up over its current page.
      */
-    private fun startPayActivity(userData: UsernameSearchResult) {
+    private fun startPayActivity(contactUserId: String) {
         val activity = requireActivity()
         startActivity(
             MainActivity.createIntent(
                 activity,
                 R.id.externalSendFragment,
-                bundleOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to userData.dashPayProfile.userId)
+                bundleOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to contactUserId)
             )
         )
         dismiss()
