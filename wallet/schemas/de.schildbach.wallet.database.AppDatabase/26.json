@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 26,
-    "identityHash": "b331cbf57cabd7525841d3b321288d58",
+    "identityHash": "e827028d7184feddffc1d3a558fb0ba5",
     "entities": [
       {
         "tableName": "exchange_rates",
@@ -1373,7 +1373,7 @@
       },
       {
         "tableName": "shielded_tip_recipients",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`addressHex` TEXT NOT NULL, `identityId` TEXT NOT NULL, `username` TEXT NOT NULL, `displayName` TEXT, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`addressHex`, `identityId`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`addressHex` TEXT NOT NULL, `identityId` TEXT NOT NULL, `username` TEXT NOT NULL, `displayName` TEXT, `updatedAtMs` INTEGER NOT NULL, `firstRecordedAtMs` INTEGER NOT NULL, PRIMARY KEY(`addressHex`, `identityId`))",
         "fields": [
           {
             "fieldPath": "addressHex",
@@ -1402,6 +1402,12 @@
           {
             "fieldPath": "updatedAtMs",
             "columnName": "updatedAtMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "firstRecordedAtMs",
+            "columnName": "firstRecordedAtMs",
             "affinity": "INTEGER",
             "notNull": true
           }
@@ -1478,7 +1484,7 @@
     "views": [],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'b331cbf57cabd7525841d3b321288d58')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'e827028d7184feddffc1d3a558fb0ba5')"
     ]
   }
 }

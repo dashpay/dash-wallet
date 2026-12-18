@@ -381,7 +381,7 @@ class AppDatabaseMigrations {
         internal const val SQL_25_TO_26_TIP_RECIPIENTS =
             "CREATE TABLE IF NOT EXISTS `shielded_tip_recipients` (`addressHex` TEXT NOT NULL, " +
                 "`identityId` TEXT NOT NULL, `username` TEXT NOT NULL, `displayName` TEXT, " +
-                "`updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`addressHex`, `identityId`))"
+                "`updatedAtMs` INTEGER NOT NULL, `firstRecordedAtMs` INTEGER NOT NULL, PRIMARY KEY(`addressHex`, `identityId`))"
 
         /** Schema 26: when a shielded note was first seen, the date of an undated receipt (MO-1248). */
         internal const val SQL_25_TO_26_NOTE_FIRST_SEEN =
