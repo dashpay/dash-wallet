@@ -494,6 +494,19 @@ internal suspend fun BlockchainIdentityConfig.ownIdentityIdOrThrow(): String? = 
     getPreservingErrors(BlockchainIdentityConfig.CREATION_STATE)
 )
 
+/**
+ * [ownRegisteredIdentity] of the stored identity record, live and error-preserving: the flow
+ * throws while the record is unreadable, and on an unknown creation state (unknown, not "no
+ * identity"). The identity a payment to the user's username pays (the Identity Shielded
+ * balance, MO-1242). Keyed on registration alone, not on the username: the identity's notes
+ * leave the ordinary balance as soon as it is registered, and the username is recovered later
+ * (or not at all), so waiting for it would leave them out of every total.
+ */
+internal fun BlockchainIdentityConfig.observeOwnRegisteredIdentityId(): Flow<String?> = combine(
+    observePreservingErrors(BlockchainIdentityConfig.IDENTITY_ID),
+    observePreservingErrors(BlockchainIdentityConfig.CREATION_STATE)
+) { id, state -> ownRegisteredIdentity(id, state) }.distinctUntilChanged()
+
 /** `USE_KOTLIN_SDK_SHIELDED`, error-preserving (absent = off): throws when unreadable. */
 internal suspend fun DashPayConfig.shieldedEnabledOrThrow(): Boolean =
     getPreservingErrors(DashPayConfig.USE_KOTLIN_SDK_SHIELDED) == true

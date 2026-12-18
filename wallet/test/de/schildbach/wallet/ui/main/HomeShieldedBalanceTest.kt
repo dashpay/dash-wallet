@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.ui.main
 
+import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -40,22 +41,23 @@ import org.junit.Test
 class HomeShieldedBalanceTest {
 
     private val live = Dash.parse("2.5")
+    private val none = IdentityShieldedBalance.None
 
     @Test
     fun `READY uses the live balance`() {
-        assertEquals(live, homeShieldedBalance(ShieldedSyncStatus.READY, live, false))
+        assertEquals(live, homeShieldedBalance(ShieldedSyncStatus.READY, live, false, none))
     }
 
     @Test
     fun `READY with nothing shielded is zero`() {
-        assertEquals(Dash.ZERO, homeShieldedBalance(ShieldedSyncStatus.READY, Dash.ZERO, false))
+        assertEquals(Dash.ZERO, homeShieldedBalance(ShieldedSyncStatus.READY, Dash.ZERO, false, none))
     }
 
     @Test
     fun `a funded READY wallet counts regardless of platform identity`() {
         // identity-free wallets bind when the shielded flag is on (fund → shield → create identity);
         // the selector has no identity input at all
-        assertEquals(live, homeShieldedBalance(ShieldedSyncStatus.READY, live, false))
+        assertEquals(live, homeShieldedBalance(ShieldedSyncStatus.READY, live, false, none))
     }
 
     /**
@@ -66,8 +68,8 @@ class HomeShieldedBalanceTest {
      */
     @Test
     fun `reconciling and READY is pending`() {
-        assertNull(homeShieldedBalance(ShieldedSyncStatus.READY, live, true))
-        assertNull(homeShieldedBalance(ShieldedSyncStatus.SYNCING, live, true))
+        assertNull(homeShieldedBalance(ShieldedSyncStatus.READY, live, true, none))
+        assertNull(homeShieldedBalance(ShieldedSyncStatus.SYNCING, live, true, none))
     }
 
     @Test
@@ -80,6 +82,7 @@ class HomeShieldedBalanceTest {
                 live = { flowOf(live) },
                 status = { flowOf(ShieldedSyncStatus.READY) },
                 reconciling = { reconciling },
+                identity = { flowOf(none) },
                 onError = { _, _ -> },
                 retryDelayMs = { 0L }
             ).collect { values += it }
@@ -93,8 +96,58 @@ class HomeShieldedBalanceTest {
 
     @Test
     fun `not ready is unknown, never the transient zero`() {
-        assertNull(homeShieldedBalance(ShieldedSyncStatus.NOT_READY, Dash.ZERO, false))
-        assertNull(homeShieldedBalance(ShieldedSyncStatus.SYNCING, Dash.ZERO, false))
+        assertNull(homeShieldedBalance(ShieldedSyncStatus.NOT_READY, Dash.ZERO, false, none))
+        assertNull(homeShieldedBalance(ShieldedSyncStatus.SYNCING, Dash.ZERO, false, none))
+    }
+
+    // ── Identity Shielded balance (MO-1242) ───────────────────────────────
+
+    @Test
+    fun `a known Identity Shielded balance is added to the wallet's`() {
+        val identity = IdentityShieldedBalance.Known(Dash.parse("0.5"))
+        assertEquals(Dash.parse("3"), homeShieldedBalance(ShieldedSyncStatus.READY, live, false, identity))
+    }
+
+    @Test
+    fun `an unknown Identity Shielded balance makes the shielded part unknown, never zero`() {
+        assertNull(homeShieldedBalance(ShieldedSyncStatus.READY, live, false, IdentityShieldedBalance.Unknown))
+    }
+
+    @Test
+    fun `a known Identity Shielded balance does not make a not-ready or reconciling wallet known`() {
+        val identity = IdentityShieldedBalance.Known(Dash.parse("0.5"))
+        assertNull(homeShieldedBalance(ShieldedSyncStatus.SYNCING, live, false, identity))
+        assertNull(homeShieldedBalance(ShieldedSyncStatus.READY, live, true, identity))
+    }
+
+    @Test
+    fun `the flow is pending while the Identity Shielded balance is unknown`() = runBlocking {
+        val result = homeShieldedBalanceFlow(
+            enabledFlag = flowOf(true),
+            live = { flowOf(live) },
+            status = { flowOf(ShieldedSyncStatus.READY) },
+            reconciling = { flowOf(false) },
+            identity = {
+                flowOf(IdentityShieldedBalance.Unknown, IdentityShieldedBalance.Known(Dash.parse("0.5")))
+            },
+            onError = { _, _ -> },
+            retryDelayMs = { 0L }
+        ).take(2).toList()
+        assertEquals(listOf(null, Dash.parse("3")), result)
+    }
+
+    @Test
+    fun `the flag read as disabled is zero whatever the Identity Shielded balance`() = runBlocking {
+        val result = homeShieldedBalanceFlow(
+            enabledFlag = flowOf(false),
+            live = { flowOf(live) },
+            status = { flowOf(ShieldedSyncStatus.READY) },
+            reconciling = { flowOf(false) },
+            identity = { flowOf(IdentityShieldedBalance.Unknown) },
+            onError = { _, _ -> },
+            retryDelayMs = { 0L }
+        ).take(1).toList()
+        assertEquals(listOf(Dash.ZERO), result)
     }
 
     // ── homeShieldedBalanceFlow: fail closed on read errors ──────────────
@@ -104,6 +157,7 @@ class HomeShieldedBalanceTest {
         live = { flowOf(Dash(500L)) },
         status = { flowOf(ShieldedSyncStatus.READY) },
         reconciling = { flowOf(false) },
+        identity = { flowOf(none) },
         onError = { _, _ -> },
         retryDelayMs = { 0L }
     )
@@ -141,6 +195,7 @@ class HomeShieldedBalanceTest {
             },
             status = { flowOf(ShieldedSyncStatus.READY) },
             reconciling = { flowOf(false) },
+            identity = { flowOf(none) },
             onError = { _, _ -> },
             retryDelayMs = { 0L }
         ).take(2).toList()
