@@ -83,6 +83,8 @@ import org.junit.Test
 /** The shielded account of the wallet's first identity (Rust's `SHIELDED_IDENTITY_ACCOUNT_BASE` + 0). */
 private const val IDENTITY_ACCOUNT = 0x4000_0000
 
+private val SdkSweepAll = org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount.SweepAll
+
 class ShieldedBalanceServiceTest {
     @Before
     fun installSdkWithdrawalCoreFeeRate() {
@@ -331,6 +333,20 @@ class ShieldedBalanceServiceTest {
         ): ShieldedTipReview {
             tipReviews += Triple(walletId, username, contactIdentityId)
             return tipReview()
+        }
+
+        /** Every transfer plan the service asked for: wallet id, account, amount. */
+        val transferPlans = java.util.Collections.synchronizedList(
+            mutableListOf<Triple<ByteArray, Int, org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount>>()
+        )
+
+        override suspend fun planShieldedTransfer(
+            walletId: ByteArray,
+            account: Int,
+            amount: org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount
+        ): org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan {
+            transferPlans += Triple(walletId, account, amount)
+            return sdkTransferPlan(feeCredits = 1_000, recipientCredits = 5_000)
         }
 
         /** Suspending hook inside the prover warm-up — the last suspend before ready (review 2026-09-27). */
@@ -1879,6 +1895,67 @@ class ShieldedBalanceServiceTest {
         assertEquals("bob", username)
         assertArrayEquals(org.bitcoinj.core.Base58.decode(ownIdentityBase58), contactId)
         assertEquals("the review binds nothing", bindsBefore, source.bindCalls)
+    }
+
+    @Test
+    fun planShieldedTransfer_runtimeNotReady_isNothingToPlan_andNeverBringsItUp() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+
+        assertNull(service.planShieldedTransfer(ShieldedPaySource.SHIELDED, SdkSweepAll))
+        assertEquals("no bind from a plan", 0, source.bindCalls)
+        assertEquals("no sync loop from a plan", 0, source.startCalls)
+        assertTrue(source.transferPlans.isEmpty())
+    }
+
+    @Test
+    fun planShieldedTransfer_shielded_plansAccountZeroOfTheReadyWallet() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+
+        val planned = service.planShieldedTransfer(ShieldedPaySource.SHIELDED, SdkSweepAll)
+
+        assertEquals(walletIdHex, planned?.walletIdHex)
+        assertEquals(0, planned?.account)
+        val (walletId, account, amount) = source.transferPlans.single()
+        assertArrayEquals(ByteArray(32) { 0xab.toByte() }, walletId)
+        assertEquals(0, account)
+        assertEquals(SdkSweepAll, amount)
+    }
+
+    @Test
+    fun planShieldedTransfer_identity_plansTheAccountTheSdkReportsForTheIdentity() = runBlocking {
+        val source = readySource()
+        source.identityBalance = { ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT + 2, 9_000L) }
+        val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        val exact = org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount.Exact(5_000)
+        val planned = service.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, exact)
+
+        assertEquals(IDENTITY_ACCOUNT + 2, planned?.account)
+        assertEquals(IDENTITY_ACCOUNT + 2 to exact, source.transferPlans.single().let { it.second to it.third })
+    }
+
+    @Test
+    fun planShieldedTransfer_identity_withoutAnEstablishedAccount_isNothingToPlan() = runBlocking {
+        val source = readySource()
+        val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        // Not proved in this session: never a guessed account, and a plan proves nothing.
+        source.identityBalance = { ShieldedIdentityBalance.Unverified }
+        assertNull(service.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
+        assertEquals(0, source.prepareAttempts.get())
+        // Proved, but its ledger is not established: its notes may be incomplete.
+        source.identityBalance = { ShieldedIdentityBalance.Unavailable(IDENTITY_ACCOUNT) }
+        assertNull(service.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
+        assertTrue(source.transferPlans.isEmpty())
+
+        val noIdentity = service(readySource())
+        assertTrue(noIdentity.ensureShieldedReady())
+        assertNull(noIdentity.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
     }
 
     @Test

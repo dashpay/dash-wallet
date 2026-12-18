@@ -443,6 +443,23 @@ interface ShieldedBalanceService {
     suspend fun reviewShieldedTip(username: String, contactIdentityIdBase58: String?): ContactTipReview? = null
 
     /**
+     * Plan a shielded transfer of [amount] from [paySource]'s account on the bound wallet
+     * (`shieldedPlanSpend`, [org.dashfoundation.dashsdk.wallet.ShieldedSpendKind.Transfer]): the
+     * notes the SDK would select now and their exact fee (MO-1246). [ShieldedPaySource.SHIELDED]
+     * is Orchard account [ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT];
+     * [ShieldedPaySource.IDENTITY_SHIELDED] is the registered identity's own account as the SDK
+     * reports it for that identity (`shieldedIdentityBalance`), the account a tip paid from the
+     * identity spends. Reserves and sends nothing, and never brings the shielded runtime up, as
+     * [reviewShieldedTip]. Null when there is nothing to plan from now: the runtime is not ready,
+     * or for [ShieldedPaySource.IDENTITY_SHIELDED] there is no registered identity, or its account
+     * is not proved in this session or its ledger not established. Throws what the SDK throws.
+     */
+    suspend fun planShieldedTransfer(
+        paySource: ShieldedPaySource,
+        amount: org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount
+    ): PlannedShieldedTransfer? = null
+
+    /**
      * Live shielded activity timeline, newest first. Emits an empty list
      * until [ensureShieldedReady] succeeds. Entries with an unrecognized
      * status or direction are not surfaced; failed ones are, as
