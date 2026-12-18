@@ -167,8 +167,6 @@ class TransactionResultActivity : LockScreenActivity() {
     private var pendingFinishOnSheetDismiss = false
     /** The SDK sheet has been bound in this activity instance ([bindSdkSheet]). */
     private var sdkSheetBound = false
-    /** The top-up credited-state lookup in flight, superseded by the next `topups` change. */
-    private var topUpLookup: kotlinx.coroutines.Job? = null
     private lateinit var binding: ActivitySuccessfulTransactionBinding
     private lateinit var contentBinding: TransactionResultContentBinding
     @Inject
@@ -258,28 +256,9 @@ class TransactionResultActivity : LockScreenActivity() {
             }
         }
 
-        viewModel.topUpStatus(txId).observe(this) { _ ->
-            // One lookup at a time: an older one finishing last must not put back a stale state.
-            topUpLookup?.cancel()
-            topUpLookup = lifecycleScope.launch {
-                // A legacy top-up's `topups` row, or the SDK's recovery queue for an SDK top-up
-                // (lock still queued = pending, gone = credited): see topUpCredited.
-                // A state that cannot be told repaints nothing: the one shown stays.
-                viewModel.topUpComplete = viewModel.topUpCredited(txId) ?: return@launch
-                // The SDK sheet's Platform-credits row, now or when the sheet is bound: a legacy
-                // top-up's own row decides it, as on the dashj path.
-                transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, viewModel.topUpComplete)
-                // The SDK sheet keeps its own outputs; only the dashj sheet is rebuilt here.
-                if (viewModel.sdkTxDetail.value == null) {
-                    transactionResultViewBinder.setSentToReturn(
-                        viewModel.transaction.value?.versionShort ?: Transaction.SPECIAL_VERSION,
-                        viewModel.transaction.value?.type ?: Transaction.Type.TRANSACTION_ASSET_LOCK,
-                        viewModel.topUpError,
-                        viewModel.topUpComplete
-                    )
-                }
-            }
-        }
+        // A top-up's Platform-credits row on the dashj sheet, from the view model's one state
+        // (the SDK sheet's comes with its sheet).
+        viewModel.topUpCreditedState.observe(this) { paintDashjTopUpState() }
     }
 
     private fun bindSdkSheet(txId: Sha256Hash, sheet: TransactionResultViewModel.SdkTxSheet) {
@@ -330,10 +309,25 @@ class TransactionResultActivity : LockScreenActivity() {
         }.show(this)
     }
 
+    /**
+     * The dashj sheet's Platform-credits row: pending until the view model's state says credited,
+     * so a state that cannot be read never shows credits that may not have landed.
+     */
+    private fun paintDashjTopUpState() {
+        val tx = viewModel.transaction.value ?: return
+        transactionResultViewBinder.setSentToReturn(
+            tx.versionShort,
+            tx.type,
+            viewModel.topUpError,
+            viewModel.topUpCreditedState.value == true
+        )
+    }
+
     private fun initiateTransactionBinder(tx: Transaction, dashPayProfile: DashPayProfile?) {
         val payeeName = intent.getStringExtra(EXTRA_PAYMENT_MEMO)
         val payeeVerifiedBy = intent.getStringExtra(EXTRA_PAYEE_VERIFIED_BY)
         transactionResultViewBinder.bind(tx, dashPayProfile, payeeName, payeeVerifiedBy)
+        paintDashjTopUpState()
         binding.transactionCloseBtn.setOnClickListener {
             onTransactionDetailsDismiss()
         }

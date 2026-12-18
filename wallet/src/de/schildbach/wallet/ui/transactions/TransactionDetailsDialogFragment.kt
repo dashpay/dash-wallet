@@ -76,8 +76,6 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
     private val binding by viewBinding(TransactionDetailsDialogBinding::bind)
     private lateinit var contentBinding: TransactionResultContentBinding
     private lateinit var transactionResultViewBinder: TransactionResultViewBinder
-    /** The top-up credited-state lookup in flight, superseded by the next `topups` change. */
-    private var topUpLookup: kotlinx.coroutines.Job? = null
     private val viewModel: TransactionResultViewModel by viewModels()
 
     @Inject lateinit var configuration: Configuration
@@ -214,29 +212,9 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
             }
         }
 
-        viewModel.topUpStatus(txId).observe(this) { _ ->
-            // One lookup at a time: an older one finishing last must not put back a stale state.
-            topUpLookup?.cancel()
-            topUpLookup = lifecycleScope.launch {
-                // A legacy top-up's `topups` row, or the SDK's recovery queue for an SDK top-up
-                // (lock still queued = pending, gone = credited): see topUpCredited.
-                // A state that cannot be told repaints nothing: the one shown stays.
-                viewModel.topUpComplete = viewModel.topUpCredited(txId) ?: return@launch
-                val tx = viewModel.transaction.value
-                if (tx != null) {
-                    transactionResultViewBinder.setSentToReturn(
-                        tx.versionShort,
-                        tx.type,
-                        viewModel.topUpError,
-                        viewModel.topUpComplete
-                    )
-                } else {
-                    // The SDK sheet's Platform-credits row (applied when it is bound): a legacy
-                    // top-up's own row decides it, as on the dashj path.
-                    transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, viewModel.topUpComplete)
-                }
-            }
-        }
+        // A top-up's Platform-credits row on the dashj sheet, from the view model's one state
+        // (the SDK sheet's comes with its sheet).
+        viewModel.topUpCreditedState.observe(this) { paintDashjTopUpState() }
     }
 
     private fun bindSdkSheet(sheet: TransactionResultViewModel.SdkTxSheet) {
@@ -286,9 +264,25 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
         tx.confidence.addEventListener(mainThreadExecutor, transactionResultViewBinder)
     }
 
+    /**
+     * The dashj sheet's Platform-credits row: pending until the view model's state says credited,
+     * so a state that cannot be read never shows credits that may not have landed.
+     */
+    private fun paintDashjTopUpState() {
+        if (!::transactionResultViewBinder.isInitialized) return
+        val tx = viewModel.transaction.value ?: return
+        transactionResultViewBinder.setSentToReturn(
+            tx.versionShort,
+            tx.type,
+            viewModel.topUpError,
+            viewModel.topUpCreditedState.value == true
+        )
+    }
+
     private fun initiateTransactionBinder(tx: Transaction, dashPayProfile: DashPayProfile?) {
         contentBinding = TransactionResultContentBinding.bind(binding.transactionResultContainer)
         transactionResultViewBinder.bind(tx, dashPayProfile)
+        paintDashjTopUpState()
         contentBinding.openExplorerCard.setOnClickListener { viewOnBlockExplorer() }
         contentBinding.reportIssueCard.setOnClickListener { showReportIssue() }
         contentBinding.taxCategoryLayout.setOnClickListener { viewOnTaxCategory() }

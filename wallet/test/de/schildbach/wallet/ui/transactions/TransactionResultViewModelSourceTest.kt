@@ -426,6 +426,42 @@ class TransactionResultViewModelSourceTest {
     }
 
     @Test
+    fun `a top-up state that cannot be read yet is asked again without another change`() {
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail().copy(assetLockKind = AssetLockKind.TOPUP)
+        every { topUpsDao.observe(txId) } returns flowOf(null)
+        coEvery { assetLockKindResolver.kindFor(txId.toString()) } returns AssetLockKind.TOPUP
+        var reads = 0
+        coEvery { sdkTopUpRecoveryService.isTopUpPending(txId.toString()) } answers {
+            if (++reads == 1) null else false // the SDK was down for the first read
+        }
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, awaitSdkRow = true)
+
+        runBlocking { withTimeout(5_000) { vm.topUpCreditedState.first { it == true } } }
+    }
+
+    @Test
+    fun `a legacy top-up on the dashj sheet is pending, never credited, while the SDK cannot be read`() {
+        val tx = mockk<Transaction>(relaxed = true)
+        every { tx.txId } returns txId
+        every { tx.type } returns Transaction.Type.TRANSACTION_ASSET_LOCK
+        val wallet = mockk<Wallet>()
+        every { wallet.getTransaction(txId) } returns tx
+        every { walletData.wallet } returns wallet
+        every { topUpsDao.observe(txId) } returns flowOf(TopUp(txId, "identity"))
+        coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } throws IllegalStateException("not up")
+
+        val vm = newViewModel(cutOver = false)
+        vm.init(txId)
+        assertEquals(tx, vm.transaction.awaitValue())
+        runBlocking { kotlinx.coroutines.delay(300) }
+
+        // unknown: the sheet paints `== true`, so pending
+        assertEquals(null, vm.topUpCreditedState.value)
+    }
+
+    @Test
     fun `a credited top-up stays credited when a later read cannot tell`() {
         coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail().copy(assetLockKind = AssetLockKind.TOPUP)
         every { topUpsDao.observe(txId) } returns flowOf(TopUp(txId, "identity"))

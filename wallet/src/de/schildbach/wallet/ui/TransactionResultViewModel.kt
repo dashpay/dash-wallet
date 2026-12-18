@@ -26,7 +26,6 @@ import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.dao.TopUpsDao
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
-import de.schildbach.wallet.database.entity.TopUp
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.BlockchainService
@@ -113,6 +112,9 @@ class TransactionResultViewModel @Inject constructor(
 
         /** Debounce of the display cache's refresh signal (it fires on every cache write). */
         private val CACHE_REFRESH_DEBOUNCE = 2.seconds
+
+        /** Reads of a top-up's credited state per trigger, with backoff, while it cannot be told. */
+        private const val TOP_UP_READ_ATTEMPTS = 6
     }
 
     val dashFormat: MonetaryFormat = configuration.format.noCode()
@@ -155,14 +157,22 @@ class TransactionResultViewModel @Inject constructor(
         val topUpCredited: Boolean? = null
     )
 
-    /** [SdkTxSheet.topUpCredited], read again whenever the transaction's row or the cache changes. */
-    private val _sdkTopUpCredited = MutableStateFlow<Boolean?>(null)
+    /**
+     * A top-up's credited state ([topUpCredited]) for whichever sheet shows the transaction: the
+     * one owner both sheets paint from. Null until it is known (or for a transaction that is not
+     * a top-up); once known, a later read that cannot tell leaves it as it is.
+     */
+    private val _topUpCredited = MutableStateFlow<Boolean?>(null)
+    val topUpCreditedState: StateFlow<Boolean?> = _topUpCredited.asStateFlow()
+
+    /** The [followTopUpCredited] collector, started once per ViewModel. */
+    private var topUpFollow: Job? = null
 
     val sdkTxSheet: StateFlow<SdkTxSheet?> =
         combine(
             combine(_sdkTxDetail, _sdkRowRate, _sdkContact, ::Triple),
             _transactionMetadata,
-            _sdkTopUpCredited
+            _topUpCredited
         ) { (detail, rowRate, contact), metadata, credited ->
             detail?.let { SdkTxSheet(it, rowRate ?: metadata?.storedExchangeRateOrNull(), contact, credited) }
         }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -358,7 +368,6 @@ class TransactionResultViewModel @Inject constructor(
     }
 
     var topUpError: Boolean = false
-    var topUpComplete: Boolean = false
     /**
      * Load the transaction [txId] for the sheet, once per ViewModel.
      *
@@ -470,6 +479,7 @@ class TransactionResultViewModel @Inject constructor(
                 _sdkTxDetail.value = detail
                 _shownTxId.value = txId
                 monitorTransactionMetadata(txId)
+                followTopUpCredited(txId, emptyFlow()) { _sdkTxDetail.value?.assetLockKind == AssetLockKind.TOPUP }
             }
         }
     }
@@ -479,6 +489,36 @@ class TransactionResultViewModel @Inject constructor(
         _shownTxId.value = tx.txId
         monitorTransactionMetadata(tx.txId)
         findContact(tx)
+        if (tx.type == Transaction.Type.TRANSACTION_ASSET_LOCK) {
+            followTopUpCredited(tx.txId, emptyFlow()) { true }
+        }
+    }
+
+    /**
+     * Keeps [topUpCreditedState] current for [txId] while [isTopUp] says the sheet shows a
+     * top-up: read at once, again on every [triggers] tick and whenever the `topups` row changes
+     * (a legacy top-up stamped while the sheet is open). A read that cannot tell is retried with
+     * backoff, a few times per trigger, and leaves the state as it was; a newer trigger replaces
+     * a read still waiting. Started once per ViewModel.
+     */
+    private fun followTopUpCredited(txId: Sha256Hash, triggers: Flow<Unit>, isTopUp: () -> Boolean) {
+        if (topUpFollow != null) return
+        topUpFollow = viewModelScope.launch(Dispatchers.IO) {
+            merge(flowOf(Unit), triggers, topUpsDao.observe(txId).drop(1).map { }).collectLatest {
+                var poll = SOURCE_FIRST_RETRY
+                repeat(TOP_UP_READ_ATTEMPTS) { attempt ->
+                    if (!isTopUp()) return@collectLatest
+                    topUpCredited(txId)?.let {
+                        _topUpCredited.value = it
+                        return@collectLatest
+                    }
+                    if (attempt < TOP_UP_READ_ATTEMPTS - 1) {
+                        delay(poll)
+                        poll = minOf(poll * 2, SOURCE_MAX_RETRY)
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -517,20 +557,10 @@ class TransactionResultViewModel @Inject constructor(
                 refreshSignals = refreshes
             ).collect { detail -> publishSdkDetail(txId, detail) }
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            // A top-up's credits land after its lock: re-read on every refresh, not only when the
-            // detail changes (the detail carries no credited state), and when its `topups` row is
-            // stamped (a legacy top-up credited while the sheet is open).
-            merge(
-                _sdkTxDetail.filterNotNull().take(1).map { },
-                refreshes,
-                topUpsDao.observe(txId).drop(1).map { }
-            ).collect {
-                if (_sdkTxDetail.value?.assetLockKind == AssetLockKind.TOPUP) {
-                    // A state that cannot be told keeps the one shown; the next refresh asks again.
-                    topUpCredited(txId)?.let { _sdkTopUpCredited.value = it }
-                }
-            }
+        // A top-up's credits land after its lock: re-read on every refresh, not only when the
+        // detail changes (the detail carries no credited state).
+        followTopUpCredited(txId, merge(_sdkTxDetail.filterNotNull().take(1).map { }, refreshes)) {
+            _sdkTxDetail.value?.assetLockKind == AssetLockKind.TOPUP
         }
         viewModelScope.launch(Dispatchers.IO) {
             row.map { it?.exchangeRateOrNull() }.collect { _sdkRowRate.value = it }
@@ -698,7 +728,6 @@ class TransactionResultViewModel @Inject constructor(
         analytics.logEvent(eventName, mapOf())
     }
 
-    fun topUpStatus(txId: Sha256Hash): Flow<TopUp?> = topUpsDao.observe(txId)
 
     /**
      * Credited state of a top-up: a `topups` row stamped as credited says so. A row with no
