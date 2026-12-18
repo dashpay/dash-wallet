@@ -665,12 +665,12 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             return
         }
         if (Intent.ACTION_VIEW == intent.action &&
-            (intent.data?.scheme in setOf("dash-key", "dash-st") ||
-                intent.data?.toString()?.let { DashConnectUri.isDashPayVerbUri(it) } == true)
+            intent.data?.toString()?.let { DashConnectUri.isConnectUri(it) } == true
         ) {
-            // DashConnect login or operation URI (dash-key:, dash-st: or dashpay://connect) opened
-            // from a scanner or browser, handled by the Connections screen. dashpay://invite is
-            // routed to InviteHandlerActivity by the manifest and never gets here.
+            // DashConnect URI opened from a scanner or browser, handled by the Connections screen:
+            // dashpay://connect is a login request, and a dash-key: or dash-st: link of an older app
+            // gets that screen's refusal. dashpay://invite is routed to InviteHandlerActivity by the
+            // manifest and never gets here.
             val uri = intent.data.toString()
             intent.data = null // consume, so recreation doesn't navigate again
             navigateToConnections(intent, uri, openedFromUrl = true)

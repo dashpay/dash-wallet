@@ -18,6 +18,7 @@
 package de.schildbach.wallet.ui.more.connections
 
 import android.content.Context
+import androidx.annotation.VisibleForTesting
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.flow.Flow
@@ -147,18 +148,13 @@ open class DashConnectConfig @Inject constructor(
         }
     }
 
-    suspend fun purchaseWasSubmitted(id: String, canonicalTerms: JSONObject? = null): Boolean {
-        val records = purchaseReceipts()
-        return (0 until records.length()).any {
-            val record = records.getJSONObject(it)
-            record.getString("id") == id || (canonicalTerms != null && !record.optBoolean("canonicalPurchase", false) &&
-                listOf("scope", "ownerId", "contractId", "tokenId", "amount", "maximumCredits").all { field ->
-                    record.getString(field) == canonicalTerms.getString(field)
-                })
-        }
-    }
-
-    suspend fun savePurchase(receipt: JSONObject) {
+    /**
+     * Stores a `dash-st:` purchase receipt. This wallet no longer accepts `dash-st:` codes, so nothing
+     * writes one now; receipts written by earlier versions stay retained and count in
+     * [observeRetainedRecords]. Kept for tests that seed such a receipt.
+     */
+    @VisibleForTesting
+    internal suspend fun savePurchase(receipt: JSONObject) {
         configContext.dataStore.edit { preferences ->
             val records = JSONArray(preferences[PURCHASES] ?: "[]")
             val updated = (0 until records.length()).map { records.getJSONObject(it) }
@@ -166,18 +162,6 @@ open class DashConnectConfig @Inject constructor(
             preferences[PURCHASES] = JSONArray(updated).toString()
         }
     }
-
-    internal suspend fun removeUnsubmittedPurchase(id: String) {
-        configContext.dataStore.edit { preferences ->
-            val records = JSONArray(preferences[PURCHASES] ?: "[]")
-            preferences[PURCHASES] = JSONArray((0 until records.length()).map { records.getJSONObject(it) }
-                .filter { it.getString("id") != id }).toString()
-        }
-    }
-
-    // Unlike ordinary preferences, unreadable debit receipts must never look like an empty store.
-    private suspend fun purchaseReceipts() =
-        JSONArray(configContext.dataStore.data.first()[PURCHASES] ?: "[]")
 
     /** Inserts or replaces the stored connection keyed by [StoredConnection.contractId]. */
     /** Unlinked DashPay profile keys the user chose not to be warned about, as "scope:keyId". */

@@ -78,7 +78,7 @@ class PlatformDashConnectRepositoryTest {
     private fun appPublicKey(): ByteArray =
         ECKey.fromPrivate(BigInteger(1, ByteArray(32) { 0x01 }), true).pubKey
 
-    private fun testnetKeyUri(): String {
+    private fun requestBody(): ByteArray {
         val payload = ByteArray(67)
         payload[0] = 0x02
         System.arraycopy(appPublicKey(), 0, payload, 1, 33)
@@ -86,21 +86,30 @@ class PlatformDashConnectRepositoryTest {
         payload[66] = 0 // empty label
         val grant = byteArrayOf(0, 2) + ByteArray(32) { 0xcd.toByte() } + ByteArray(16)
         val createdAt = java.nio.ByteBuffer.allocate(8).putLong(System.currentTimeMillis()).array()
-        val v2 = payload + byteArrayOf(2, grant.size.toByte()) + grant + byteArrayOf(6, 8) + createdAt
-        return "dash-key:${Base58.encode(v2)}?n=t&v=2"
-    }
-
-    @Test
-    fun parseQr_classifiesKeyUriAsLogin_onTestnet() = runBlocking {
-        assumeTrue("testnet-only feature", Constants.IS_TESTNET_BUILD)
-        val result = repository.parseQr(testnetKeyUri())
-        assertEquals("cd".repeat(32), org.bitcoinj.core.Utils.HEX.encode(result.request.contractId))
+        return payload + byteArrayOf(2, grant.size.toByte()) + grant + byteArrayOf(6, 8) + createdAt
     }
 
     private fun testnetConnectUri(network: String = "t"): String {
-        val body = Base58.decode(testnetKeyUri().substringAfter("dash-key:").substringBefore('?'))
-        val r = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(body)
+        val r = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(requestBody())
         return "dashpay://connect?v=2&n=$network&r=$r"
+    }
+
+    /** The same request as an older app's `dash-key:` code, which the App Connect DIP forbids on mainnet. */
+    private fun keyUri(network: String = "t", version: String = "2") =
+        "dash-key:${Base58.encode(requestBody())}?n=$network&v=$version"
+
+    private fun assertRefusedAsLegacy(uri: String) {
+        val error = assertThrows(DashConnectUriException::class.java) { runBlocking { repository.parseQr(uri) } }
+        assertEquals(DashConnectUri.LEGACY_CODE_ERROR, error.message)
+    }
+
+    @Test
+    fun parseQr_refusesDashKeyAndDashSt_onTestnet() {
+        assumeTrue("testnet-only feature", Constants.IS_TESTNET_BUILD)
+        // A valid v2 login request for this wallet's own network is still refused by its scheme.
+        assertRefusedAsLegacy(keyUri())
+        assertRefusedAsLegacy("DASH-KEY:" + keyUri().substringAfter(':'))
+        assertRefusedAsLegacy("dash-st:2?n=t&v=1")
     }
 
     @Test
@@ -131,9 +140,8 @@ class PlatformDashConnectRepositoryTest {
     @Test
     fun parseQr_rejectsMainnetQrOnTestnet() = runBlocking {
         assumeTrue("testnet-only feature", Constants.IS_TESTNET_BUILD)
-        val mainnetUri = testnetKeyUri().replace("?n=t", "?n=m")
         val error = assertThrows(DashConnectUriException::class.java) {
-            runBlocking { repository.parseQr(mainnetUri) }
+            runBlocking { repository.parseQr(testnetConnectUri("m")) }
         }
         assertEquals("QR network does not match wallet network", error.message)
         Unit
@@ -145,12 +153,14 @@ class PlatformDashConnectRepositoryTest {
         val original = network.id
         org.robolectric.util.ReflectionHelpers.setField(network, "id", org.bitcoinj.core.NetworkParameters.ID_MAINNET)
         try {
-            val result = repository.parseQr(testnetKeyUri().replace("?n=t", "?n=m"))
+            val result = repository.parseQr(testnetConnectUri("m"))
             assertEquals("cd".repeat(32), org.bitcoinj.core.Utils.HEX.encode(result.request.contractId))
             val error = assertThrows(DashConnectUriException::class.java) {
-                runBlocking { repository.parseQr(testnetKeyUri()) }
+                runBlocking { repository.parseQr(testnetConnectUri()) }
             }
             assertEquals("QR network does not match wallet network", error.message)
+            assertRefusedAsLegacy(keyUri("m"))
+            assertRefusedAsLegacy("dash-st:2?n=m&v=1")
         } finally {
             org.robolectric.util.ReflectionHelpers.setField(network, "id", original)
         }
@@ -189,7 +199,7 @@ class PlatformDashConnectRepositoryTest {
         assumeTrue("testnet-only feature", Constants.IS_TESTNET_BUILD)
         coEvery { platformRepo.readProtocolVersion() } returns 13
         val error = assertThrows(IllegalStateException::class.java) {
-            runBlocking { repository.parseQr(testnetKeyUri()) }
+            runBlocking { repository.parseQr(testnetConnectUri()) }
         }
         assertEquals("DashConnect requires Platform protocol version 14", error.message)
     }
@@ -200,19 +210,15 @@ class PlatformDashConnectRepositoryTest {
         // The network did not answer, so the SDK's starting version was never confirmed.
         coEvery { platformRepo.readProtocolVersion() } returns null
         val error = assertThrows(IllegalStateException::class.java) {
-            runBlocking { repository.parseQr(testnetKeyUri()) }
+            runBlocking { repository.parseQr(testnetConnectUri()) }
         }
         assertEquals(ConnectAvailability.VERSION_UNKNOWN_ERROR, error.message)
     }
 
     @Test
-    fun parseQr_rejectsLegacyLoginInsteadOfClassifyingItAsUsable() {
+    fun parseQr_refusesAV1DashKeyLoginAsAnOlderCode() {
         assumeTrue("testnet-only feature", Constants.IS_TESTNET_BUILD)
-        val legacy = testnetKeyUri().replace("&v=2", "&v=1")
-        val error = assertThrows(DashConnectUriException::class.java) {
-            runBlocking { repository.parseQr(legacy) }
-        }
-        assertEquals(DashConnectUri.LEGACY_KEY_REQUEST_ERROR, error.message)
+        assertRefusedAsLegacy(keyUri(version = "1"))
     }
 
     @Test

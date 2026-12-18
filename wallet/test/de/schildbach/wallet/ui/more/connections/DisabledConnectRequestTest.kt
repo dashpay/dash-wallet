@@ -44,13 +44,13 @@ class DisabledConnectRequestTest {
         Dispatchers.resetMain()
     }
 
-    private fun rejectsBeforeInitialization(openedFromUrl: Boolean, purchase: Boolean) {
+    private fun rejectsBeforeInitialization(openedFromUrl: Boolean) {
         // A network still below Platform protocol version 14, on any network or flavour.
         coEvery { repository.isAvailable() } returns false
         val current = ConnectionsViewModel(repository, identities, applicationScope, mockk(relaxed = true))
         model = current
         current.bindWalletUnlockCheck { true }
-        val uri = if (purchase) "dash-st:2?n=d&v=1" else "dash-key:2?n=d&v=2"
+        val uri = "dashpay://connect?v=2&n=d&r=AgAA"
         repeat(2) {
             current.resetScanOutcome()
             if (openedFromUrl) current.onUrlOpened(uri) else current.onQrScanned(uri)
@@ -58,25 +58,17 @@ class DisabledConnectRequestTest {
             assertTrue(current.uiState.value.featureUnavailable)
             assertFalse(current.uiState.value.isLoading)
             assertNull(current.uiState.value.pendingRequest)
-            assertNull(current.uiState.value.pendingPurchase)
             assertEquals("DashConnect requires Platform protocol version 14",
                 (current.scanOutcome.value as ConnectionsViewModel.ScanOutcome.Error).message)
         }
         verify(exactly = 0) { identities.initializationResult }
         coVerify(exactly = 0) { repository.parseQr(any()) }
         coVerify(exactly = 0) { repository.prepareLogin(any()) }
-        coVerify(exactly = 0) { repository.prepareTokenPurchase(any()) }
     }
 
     @Test fun `network below protocol 14 rejects scanned login before identity initialization`() =
-        rejectsBeforeInitialization(openedFromUrl = false, purchase = false)
+        rejectsBeforeInitialization(openedFromUrl = false)
 
     @Test fun `network below protocol 14 rejects login URL before identity initialization`() =
-        rejectsBeforeInitialization(openedFromUrl = true, purchase = false)
-
-    @Test fun `network below protocol 14 rejects scanned purchase before identity initialization`() =
-        rejectsBeforeInitialization(openedFromUrl = false, purchase = true)
-
-    @Test fun `network below protocol 14 rejects purchase URL before identity initialization`() =
-        rejectsBeforeInitialization(openedFromUrl = true, purchase = true)
+        rejectsBeforeInitialization(openedFromUrl = true)
 }

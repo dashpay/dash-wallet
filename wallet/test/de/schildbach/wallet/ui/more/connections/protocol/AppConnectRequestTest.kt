@@ -12,14 +12,14 @@ class AppConnectRequestTest {
     private val vector = JsonParser.parseReader(javaClass.getResourceAsStream("/app-connect-vectors.json")!!.reader()).asJsonObject
     private val request get() = vector.getAsJsonObject("request")
     private fun bytes(hex: String) = Utils.HEX.decode(hex)
-    private fun uri(body: ByteArray) = "dash-key:${Base58.encode(body)}?n=d&v=2"
+    private fun uri(body: ByteArray) = connectUri(body)
     private fun body() = bytes(request["bytes"].asString)
     private fun rejects(value: String) {
-        assertThrows(DashConnectUriException::class.java) { DashConnectUri.parseKeyRequest(value) }
+        assertThrows(DashConnectUriException::class.java) { DashConnectUri.parseRequest(value) }
     }
 
     @Test fun `published request and renew vectors decode`() {
-        val parsed = DashConnectUri.parseKeyRequest(request["uri"].asString)
+        val parsed = parseVectorRequest(request["uri"].asString)
         assertEquals(DashConnectNetwork.DEVNET, parsed.network)
         assertEquals("Yappr", parsed.label)
         assertEquals(2, parsed.appConnect!!.auth.size)
@@ -30,14 +30,14 @@ class AppConnectRequestTest {
         assertEquals(1, parsed.appConnect.encryption.size)
         assertEquals("yap.pr", parsed.appConnect.callback!!.host)
         assertArrayEquals(bytes(request["appEphemeralPubKeyHash"].asString), KeyExchangeCrypto.hash160(parsed.appEphemeralPubKey))
-        val renewed = DashConnectUri.parseKeyRequest(vector.getAsJsonObject("renewRequest")["uri"].asString)
+        val renewed = parseVectorRequest(vector.getAsJsonObject("renewRequest")["uri"].asString)
         assertTrue(renewed.appConnect!!.renew)
         assertNotNull(renewed.appConnect.identityHint)
     }
 
     @Test fun `published encrypted payload matches byte for byte`() {
         val inputs = vector.getAsJsonObject("inputs")
-        val parsed = DashConnectUri.parseKeyRequest(request["uri"].asString)
+        val parsed = parseVectorRequest(request["uri"].asString)
         val slots = inputs.getAsJsonArray("slotPrivateKeys").map { bytes(it.asString) }
         val encrypted = KeyExchangeCrypto.encryptAppConnect(slots,
             bytes(inputs["walletEphemeralPrivateKey"].asString), parsed.appEphemeralPubKey,
@@ -50,7 +50,7 @@ class AppConnectRequestTest {
     }
 
     @Test fun `reject malformed TLVs duplicate params and unsafe callbacks`() {
-        val original = request["uri"].asString
+        val original = connectUriFor(request["uri"].asString)
         rejects("$original&v=2")
         rejects("$original&%6e=d")
         rejects(uri(body() + byteArrayOf(6, 8) + ByteArray(8)))
@@ -58,33 +58,31 @@ class AppConnectRequestTest {
         rejects(uri(body()) + "&cb=http%3A%2F%2Fevil.test")
         rejects(uri(body()) + "&cb=https%3A%2F%2Fuser%40evil.test")
         rejects(uri(body() + byteArrayOf(8, 0)))
-        assertNotNull(DashConnectUri.parseKeyRequest(uri(body() + byteArrayOf(7, 0, 7, 0))).appConnect)
+        assertNotNull(DashConnectUri.parseRequest(uri(body() + byteArrayOf(7, 0, 7, 0))).appConnect)
     }
 
     @Test fun `parse errors never retain scanned query values or sensitive parser causes`() {
         val secret = "private-token-sensitive"
-        val base = "dash-key:${Base58.encode(body())}"
+        val base = connectUri(body()).substringBefore("?") + "?r=" + connectUri(body()).substringAfter("&r=")
         val invalidCallback = java.net.URLEncoder.encode("https://example.org/$secret bad", "UTF-8")
         for (input in listOf(
-            "$base?n=d&v=$secret",
-            "$base?n=$secret&v=1",
-            "$base?n=d&v=2&cb=$invalidCallback",
-            "$base?n=d&v=2&cb=%$secret",
+            "$base&n=d&v=$secret",
+            "$base&n=$secret&v=2",
+            "$base&n=d&v=2&cb=$invalidCallback",
+            "$base&n=d&v=2&cb=%$secret",
+            "dashpay://connect?v=2&n=d&r=$secret",
             "dash-key:$secret?n=d&v=2",
             "dash-st:2?n=d&v=1&cb=%$secret",
             "dash-st:$secret?n=d&v=1"
         )) {
-            val error = assertThrows(DashConnectUriException::class.java) {
-                if (DashConnectUri.isStUri(input)) DashConnectUri.parseStRequest(input)
-                else DashConnectUri.parseKeyRequest(input)
-            }
+            val error = assertThrows(DashConnectUriException::class.java) { DashConnectUri.parseRequest(input) }
             assertFalse(error.stackTraceToString().contains(secret))
             assertNull(error.cause)
         }
     }
 
     @Test fun `timestamp freshness permits clock skew but not old requests`() {
-        val parsed = DashConnectUri.parseKeyRequest(request["uri"].asString).appConnect!!
+        val parsed = parseVectorRequest(request["uri"].asString).appConnect!!
         parsed.requireFresh(parsed.createdAt + 600_000)
         parsed.requireFresh(parsed.createdAt - 120_000)
         assertThrows(IllegalArgumentException::class.java) { parsed.requireFresh(parsed.createdAt + 600_001) }
@@ -111,14 +109,14 @@ class AppConnectRequestTest {
             if (Character.getType(codePoint) != Character.FORMAT.toInt() && codePoint !in 0x2028..0x2029) continue
             val label = "Yap" + String(Character.toChars(codePoint)) + "pr"
             assertThrows("Accepted U+${codePoint.toString(16)}", DashConnectUriException::class.java) {
-                DashConnectUri.parseKeyRequest(uri(withLabel(label)))
+                DashConnectUri.parseRequest(uri(withLabel(label)))
             }
         }
     }
 
     @Test fun `ordinary international and supplementary app labels remain valid`() {
         for (label in listOf("Yappr", "Caf\u00e9", "\u65e5\u672c\u8a9e", "Wallet \ud83d\udcb3")) {
-            assertEquals(label, DashConnectUri.parseKeyRequest(uri(withLabel(label))).label)
+            assertEquals(label, DashConnectUri.parseRequest(uri(withLabel(label))).label)
         }
     }
 
@@ -140,7 +138,7 @@ class AppConnectRequestTest {
     }
 
     @Test fun `unsigned budget is not truncated and unsafe timestamps fail`() {
-        val parsed = DashConnectUri.parseKeyRequest(uri(prefix() + tlv(2, grant(budget = ByteArray(8) { -1 })) + created()))
+        val parsed = DashConnectUri.parseRequest(uri(prefix() + tlv(2, grant(budget = ByteArray(8) { -1 })) + created()))
         assertEquals(BigInteger("18446744073709551615"), parsed.appConnect!!.auth.single().totalBudget)
         rejects(uri(prefix() + tlv(2, grant()) + tlv(6, ByteArray(8) { -1 })))
         rejects(uri(prefix() + tlv(2, grant()) + tlv(6, ByteArray(8))))

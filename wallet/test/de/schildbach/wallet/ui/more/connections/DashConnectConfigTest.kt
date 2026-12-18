@@ -50,8 +50,8 @@ class DashConnectConfigTest {
         assertFalse(ordinary.exists())
         assertTrue(File(files, "datastore/${DashConnectConfig.AUDIT_FILE_NAME}").isFile)
         assertEquals("same-seed:grant", config.getGrants().single().getString("id"))
-        assertTrue(config.purchaseWasSubmitted("same-seed:purchase"))
-        assertFalse(config.purchaseWasSubmitted("different-seed:purchase"))
+        // the grant and the purchase receipt (written by an earlier version) are both still retained
+        assertEquals(listOf("same-seed", "same-seed"), config.observeRetainedRecords().first().scopes)
         assertTrue(config.getConnections().isEmpty())
     }
 

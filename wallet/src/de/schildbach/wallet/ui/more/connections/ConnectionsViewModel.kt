@@ -23,6 +23,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.hasInitializedIdentityScope
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.more.connections.protocol.DashKeyRequest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,7 +43,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.withContext
 import org.bitcoinj.core.Base58
 import java.math.BigInteger
 import javax.inject.Inject
@@ -84,9 +84,6 @@ data class ConnectionsUIState(
     val featureUnavailable: Boolean = !ConnectAvailability.isSupported,
     val isLoading: Boolean = false,
     val requiresRevocation: Boolean = false,
-    val pendingPurchase: TokenPurchaseApproval? = null,
-    val purchaseStatus: TokenPurchaseStatus = TokenPurchaseStatus.READY,
-    val purchaseError: String? = null,
     val error: String? = null,
     val selectedTab: ConnectionsTab = ConnectionsTab.ACTIVE,
     val selectedConnection: ConnectionDetailsState? = null,
@@ -197,13 +194,6 @@ class ConnectionsViewModel @Inject constructor(
             } catch (cancelled: CancellationException) {
                 val message = "Operation interrupted. Review its status before continuing. Any recovery records have been retained."
                 if (_approveResult.value == ApproveResult.Loading) _approveResult.value = ApproveResult.Error(message)
-                _uiState.update { state ->
-                    when (state.purchaseStatus) {
-                        TokenPurchaseStatus.SUBMITTING -> state.copy(purchaseStatus = TokenPurchaseStatus.OUTCOME_UNKNOWN, purchaseError = message)
-                        TokenPurchaseStatus.SETTING_UP_KEY -> state.copy(purchaseStatus = TokenPurchaseStatus.FAILED, purchaseError = message)
-                        else -> state
-                    }
-                }
                 throw cancelled
             }
         }.also { job -> job.invokeOnCompletion { if (singleFlight) operationInProgress = false } }
@@ -286,15 +276,22 @@ class ConnectionsViewModel @Inject constructor(
     }
 
     /**
-     * Decodes a scanned DashConnect QR code. A `dash-key:` login request builds the pending request
-     * for the approve sheet with the wallet's own verified identity for display.
+     * Decodes a scanned DashConnect QR code. A `dashpay://connect` login request builds the pending
+     * request for the approve sheet with the wallet's own verified identity for display.
      */
     fun onQrScanned(qrContent: String) = prepareRequest(qrContent, openedFromUrl = false)
 
     fun onUrlOpened(uri: String) = prepareRequest(uri, openedFromUrl = true)
 
     private fun prepareRequest(qrContent: String, openedFromUrl: Boolean) {
-        if (operationInProgress || pendingLoginRequest != null || _uiState.value.pendingPurchase != null) return
+        // A dash-key: or dash-st: code is refused on every network by its scheme alone. It is answered
+        // before the busy and username checks, and without touching a request already on screen, so
+        // the message also shows over an open sheet and in a wallet without a username.
+        if (DashConnectUri.isLegacyUri(qrContent.trim())) {
+            _scanOutcome.value = ScanOutcome.Error(DashConnectUri.LEGACY_CODE_ERROR)
+            return
+        }
+        if (operationInProgress || pendingLoginRequest != null) return
         operationInProgress = true
         _uiState.update { it.copy(isLoading = true, error = null) }
         viewModelScope.launch {
@@ -315,13 +312,6 @@ class ConnectionsViewModel @Inject constructor(
                 // A completed load with no identity is handled by the normal preparation error.
                 identityRepository.initializationResult.filterNotNull().first().getOrThrow()
                 requireConnectionRecords()
-                if (de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri.isStUri(qrContent.trim())) {
-                    val purchase = repository.prepareTokenPurchase(
-                        de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri.parseStRequest(qrContent.trim()))
-                    _uiState.update { it.copy(pendingPurchase = purchase,
-                        purchaseStatus = TokenPurchaseStatus.READY, purchaseError = null) }
-                    return@launch
-                }
                 val payload = repository.parseQr(qrContent)
                 val plan = repository.prepareLogin(payload.request)
                 // Resolve BEFORE update {}: that is a compare-and-set retry loop, and
@@ -375,64 +365,6 @@ class ConnectionsViewModel @Inject constructor(
 
     fun resetScanOutcome() {
         _scanOutcome.value = ScanOutcome.Idle
-    }
-
-    fun approveTokenPurchase() {
-        if (!isWalletUnlocked) return
-        if (operationInProgress || _uiState.value.purchaseStatus !in setOf(TokenPurchaseStatus.READY, TokenPurchaseStatus.FAILED)) return
-        val purchase = _uiState.value.pendingPurchase ?: return
-        operationInProgress = true
-        val submission = TokenPurchaseSubmission()
-        launchAuthorizedOperation(singleFlight = true) {
-            try {
-                if (!isWalletUnlocked) return@launchAuthorizedOperation
-                requireConnectionRecords()
-                check(!purchase.requiresSigningKey) { "Set up the wallet purchase signing key before approving a purchase" }
-                _uiState.update { it.copy(purchaseStatus = TokenPurchaseStatus.SUBMITTING, purchaseError = null) }
-                withContext(submission) { repository.approveTokenPurchase(purchase) }
-                coroutineContext.connectionAuthorization()()
-                _uiState.update { it.copy(purchaseStatus = TokenPurchaseStatus.SUBMITTED) }
-            } catch (error: Exception) {
-                if (error is CancellationException) {
-                    _uiState.update { it.copy(purchaseStatus = if (submission.started)
-                        TokenPurchaseStatus.OUTCOME_UNKNOWN else TokenPurchaseStatus.FAILED,
-                        purchaseError = if (submission.started) "Purchase may have been submitted. Check your balances; do not retry."
-                            else "Purchase interrupted before submission. Unlock and approve again.") }
-                    throw error
-                }
-                log.error("failed to submit DashConnect token purchase", error)
-                _uiState.update { it.copy(purchaseStatus = if (error is TokenPurchaseOutcomeUnknown)
-                    TokenPurchaseStatus.OUTCOME_UNKNOWN else TokenPurchaseStatus.FAILED, purchaseError = error.message) }
-            } finally { operationInProgress = false }
-        }
-    }
-
-    fun setupPurchaseSigningKey() {
-        if (!isWalletUnlocked || operationInProgress) return
-        if (_uiState.value.purchaseStatus !in setOf(TokenPurchaseStatus.READY, TokenPurchaseStatus.FAILED)) return
-        val purchase = _uiState.value.pendingPurchase ?: return
-        if (!purchase.requiresSigningKey) return
-        operationInProgress = true
-        launchAuthorizedOperation(singleFlight = true) {
-            try {
-                if (!isWalletUnlocked) return@launchAuthorizedOperation
-                requireConnectionRecords()
-                _uiState.update { it.copy(purchaseStatus = TokenPurchaseStatus.SETTING_UP_KEY, purchaseError = null) }
-                repository.setupPurchaseSigningKey(purchase)
-                val refreshed = repository.prepareTokenPurchase(purchase.request)
-                coroutineContext.connectionAuthorization()()
-                _uiState.update { it.copy(pendingPurchase = refreshed, purchaseStatus = TokenPurchaseStatus.READY) }
-            } catch (error: Exception) {
-                if (error is CancellationException) throw error
-                _uiState.update { it.copy(purchaseStatus = TokenPurchaseStatus.FAILED, purchaseError = error.message) }
-            } finally { operationInProgress = false }
-        }
-    }
-
-    fun dismissTokenPurchase() {
-        if (!isWalletUnlocked) return
-        if (operationInProgress) return
-        _uiState.update { it.copy(pendingPurchase = null, purchaseStatus = TokenPurchaseStatus.READY, purchaseError = null) }
     }
 
     fun selectGrant(index: Int, encryption: Boolean, selected: Boolean) {
