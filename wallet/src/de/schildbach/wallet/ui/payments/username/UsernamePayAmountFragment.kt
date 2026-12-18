@@ -229,12 +229,8 @@ class UsernamePayAmountFragment : Fragment() {
         val request = viewModel.confirmedRequest() ?: return
         val pinOnly = externalSendRequiresPin(request.amount, config.biometricLimit)
         viewLifecycleOwner.lifecycleScope.launch {
-            try {
-                val activity = activity ?: return@launch
-                if (authManager.authenticate(activity, pinOnly) == null) return@launch
-                viewModel.submit(request)
-            } finally {
-                viewModel.onAuthorizationEnded(request)
+            viewModel.authorizeAndSubmit(request) {
+                activity?.let { authManager.authenticate(it, pinOnly) }
             }
         }
     }
@@ -311,10 +307,10 @@ fun UsernamePayAmountScreen(uiState: UsernamePayAmountUIState, actions: Username
         }
         uiState.confirm?.let { UsernamePayConfirmSheet(it, actions.onDismissConfirm, actions.onConfirm) }
         when (val status = uiState.status) {
-            UsernamePayStatus.Idle -> Unit
+            UsernamePayStatus.Idle, UsernamePayStatus.Busy -> Unit
             UsernamePayStatus.Sending -> SendingOverlay(shieldedLeg = true, onLeave = actions.onLeave)
             is UsernamePayStatus.Done ->
-                ResultOverlay(usernamePayResultContentOf(status.result), onClose = actions.onResultClosed)
+                ResultOverlay(usernamePayResultContentOf(status.result, status.afterRestart), onClose = actions.onResultClosed)
         }
     }
 }

@@ -776,6 +776,21 @@ class UsernamePayAmountViewModel internal constructor(
         }
     }
 
+    /**
+     * Confirm's authorization of [request] (from [confirmedRequest]): [authenticate] (the
+     * PIN/biometric; null = cancelled, failed or dismissed) and, once it answers with a PIN,
+     * [submit]. Whatever happens, the sheet is released afterwards ([onAuthorizationEnded]),
+     * also when the caller is cancelled. Returns whether the send was accepted.
+     */
+    suspend fun authorizeAndSubmit(request: ShieldedTipSendRequest, authenticate: suspend () -> String?): Boolean {
+        try {
+            if (authenticate() == null) return false
+            return submit(request)
+        } finally {
+            onAuthorizationEnded(request)
+        }
+    }
+
     private fun isRequestOf(confirm: UsernamePayConfirm, request: ShieldedTipSendRequest): Boolean {
         val review = (confirm.review as? UsernamePayReview.Ready)?.review ?: return false
         return request.plan === confirm.plan && request.review === review && request.source == confirm.source
