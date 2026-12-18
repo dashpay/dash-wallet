@@ -111,7 +111,8 @@ interface ShieldedSpendPlanner {
 /**
  * [plan] as a [ShieldedSpendPlan.Planned] when it is the plan asked for: a
  * [ShieldedSpendKind.Transfer] whose recipient gets its whole [SdkShieldedSpendPlan.amount]
- * (positive), whose fee is not negative and whose debit is that amount plus the fee; for
+ * (positive), whose fee is not negative, whose debit is that amount plus the fee and whose selected
+ * notes cover that debit (so the plan proves the source can pay it); for
  * [ShieldedSpendAmount.Exact] its amount is exactly the one asked for. Anything else is
  * [ShieldedSpendPlan.Failed]: a plan that does not add up is never shown as a fee.
  */
@@ -126,6 +127,8 @@ internal fun plannedShieldedSpendOf(
         plan.recipientAmount == plan.amount &&
         plan.amount <= Long.MAX_VALUE - plan.fee &&
         plan.totalDebited == plan.amount + plan.fee &&
+        plan.noteCount > 0 &&
+        plan.totalInput >= plan.totalDebited &&
         (requested !is ShieldedSpendAmount.Exact || plan.amount == requested.credits)
     return if (consistent) ShieldedSpendPlan.Planned(plan, walletIdHex) else ShieldedSpendPlan.Failed
 }

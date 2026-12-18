@@ -31,6 +31,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -58,6 +59,9 @@ class UsernamePayAmountViewModelTest {
     private val rate = MutableStateFlow<ExchangeRate?>(null)
     private val currency = MutableStateFlow("USD")
 
+    /** What the USD rate query answers; a never-answering flow models a query still running. */
+    private var usdRate: Flow<ExchangeRate?> = rate
+
     /** The EUR rate, which answers only once set (a currency change's rate query still running). */
     private val eurRate = kotlinx.coroutines.flow.MutableSharedFlow<ExchangeRate?>(replay = 1)
 
@@ -76,9 +80,13 @@ class UsernamePayAmountViewModelTest {
         var maxRecipientCredits = 9_000_000_000L
         var gate: CompletableDeferred<Unit>? = null
 
+        /** When set, what a Max plan answers instead of a plan. */
+        var maxAnswer: ShieldedSpendPlan? = null
+
         override suspend fun plan(source: ShieldedPaySource, amount: ShieldedSpendAmount): ShieldedSpendPlan {
             calls += source to amount
             gate?.await()
+            if (amount == ShieldedSpendAmount.SweepAll) maxAnswer?.let { return it }
             return when (amount) {
                 is ShieldedSpendAmount.Exact ->
                     plannedForTest(feeCredits, amount.credits, amount.credits + feeCredits)
@@ -98,7 +106,7 @@ class UsernamePayAmountViewModelTest {
             every { observePreservingErrors(WalletUIConfig.AUTO_HIDE_BALANCE) } returns flowOf(false)
         }
         val rates = mockk<ExchangeRatesProvider> {
-            every { observeExchangeRate("USD") } returns rate
+            every { observeExchangeRate("USD") } answers { usdRate }
             every { observeExchangeRate("EUR") } returns eurRate
         }
         return UsernamePayAmountViewModel(reads, planner, walletUIConfig, rates, savedState)
@@ -276,6 +284,56 @@ class UsernamePayAmountViewModelTest {
         assertEquals("0.04", vm.state.amountText)
     }
 
+    @Test
+    fun aFailedMax_staysOffered_andTappingItPlansAgain_withTheFailureShownMeanwhile() = runTest {
+        val planner = FakePlanner()
+        planner.maxAnswer = ShieldedSpendPlan.Failed
+        val vm = viewModel(planner)
+        // Same balance throughout: only the tap can plan Max again.
+        assertTrue(vm.state.offersMax)
+
+        vm.onMaxClick()
+        assertTrue(vm.state.isMax)
+        assertEquals(2, planner.calls.count { it.second == ShieldedSpendAmount.SweepAll })
+        assertEquals(UsernamePayProblem.FeeFailed, vm.state.problem) // a Max with no amount says why
+        assertFalse(vm.state.canContinue)
+
+        planner.maxAnswer = null
+        vm.onMaxClick()
+        assertEquals(3, planner.calls.count { it.second == ShieldedSpendAmount.SweepAll })
+        assertEquals(Dash(9_000_000), vm.state.amount)
+        assertEquals("0.09", vm.state.amountText)
+        assertTrue(vm.state.canContinue)
+    }
+
+    @Test
+    fun aFailedMax_isPlannedAgain_whenTheSourceIsPickedAgain() = runTest {
+        val planner = FakePlanner()
+        planner.maxAnswer = ShieldedSpendPlan.Failed
+        val vm = viewModel(planner)
+        planner.maxAnswer = null
+
+        vm.onSourceSelected(ShieldedPaySource.SHIELDED)
+
+        assertEquals(2, planner.calls.count { it.second == ShieldedSpendAmount.SweepAll })
+        assertTrue(vm.state.currentMaxPlan is ShieldedSpendPlan.Planned)
+        // A plan that did not fail is not asked again.
+        vm.onSourceSelected(ShieldedPaySource.SHIELDED)
+        assertEquals(2, planner.calls.count { it.second == ShieldedSpendAmount.SweepAll })
+    }
+
+    @Test
+    fun aMaxWithNothingToSend_saysSo() = runTest {
+        val planner = FakePlanner()
+        val vm = viewModel(planner)
+        vm.onMaxClick()
+        planner.maxAnswer = ShieldedSpendPlan.InsufficientFunds
+        shielded.value = Dash(10_000_001) // a new balance plans Max again
+        assertTrue(vm.state.isMax)
+        assertEquals(UsernamePayProblem.InsufficientFunds, vm.state.problem)
+        assertFalse(vm.state.offersMax)
+    }
+
     // ── Stale plans ─────────────────────────────────────────────────────────
 
     @Test
@@ -324,7 +382,9 @@ class UsernamePayAmountViewModelTest {
         vm.type("0.01")
         assertEquals(UsernamePayProblem.FeeFailed, vm.state.problem)
         assertFalse(vm.state.canContinue)
-        assertFalse(vm.state.offersMax)
+        // Max offers no amount, only a new attempt (aFailedMax_staysOffered_…).
+        assertTrue(vm.state.offersMax)
+        assertNull((vm.state.currentMaxPlan as? ShieldedSpendPlan.Planned))
     }
 
     // ── Nothing to plan from (the runtime or the account is not ready) ──────
@@ -433,6 +493,65 @@ class UsernamePayAmountViewModelTest {
         assertTrue(restored.state.isMax)
         assertEquals(Dash(3_000_000), restored.state.amount)
         assertEquals("0.03", restored.state.amountText)
+    }
+
+    @Test
+    fun aRestoredFiatDraft_keepsItsCurrency_andWaitsForTheRateBeforeContinuing() = runTest {
+        rate.value = ExchangeRate("USD", "30")
+        val savedState = savedStateFor()
+        val first = viewModel(savedState = savedState)
+        first.type("0.01")
+        first.onCurrencySelected(dashMode = false)
+        assertEquals("0.30", first.state.amountText)
+
+        // A new process whose rate query has not answered yet.
+        usdRate = kotlinx.coroutines.flow.flow { kotlinx.coroutines.awaitCancellation() }
+        val restored = viewModel(savedState = savedState)
+        assertFalse(restored.state.dashMode)
+        assertEquals("USD", restored.state.fiatCode) // the number is shown as dollars, never as DASH
+        assertEquals("0.30", restored.state.amountText)
+        assertEquals(Dash(1_000_000), restored.state.amount) // the pinned amount is what is paid
+        assertFalse(restored.state.canContinue)
+    }
+
+    @Test
+    fun aRestoredFiatDraft_paysOnlyOnceTheRateIsBack() = runTest {
+        rate.value = ExchangeRate("USD", "30")
+        val savedState = savedStateFor()
+        val first = viewModel(savedState = savedState)
+        first.onCurrencySelected(dashMode = false)
+        first.type("0.3") // typed in fiat
+
+        val pending = MutableStateFlow<ExchangeRate?>(null)
+        usdRate = pending.filterNotNull()
+        val restored = viewModel(savedState = savedState)
+        assertEquals("USD", restored.state.fiatCode)
+        assertEquals(Dash.ZERO, restored.state.amount)
+        assertFalse(restored.state.canContinue)
+
+        pending.value = ExchangeRate("USD", "30")
+        assertEquals(Dash(1_000_000), restored.state.amount)
+        assertTrue(restored.state.canContinue)
+    }
+
+    @Test
+    fun aFiatDraftWithoutItsCurrency_comesBackInDash() {
+        val saved = SavedStateHandle(
+            mapOf(
+                UsernamePayAmountViewModel.KEY_AMOUNT to "30.00",
+                UsernamePayAmountViewModel.KEY_DASH_MODE to false,
+                UsernamePayAmountViewModel.KEY_PINNED_DUFFS to 100_000_000L
+            )
+        )
+        val restored = UsernamePayAmountViewModel.restoredState(UsernamePayAmountUIState(), saved)
+        assertTrue(restored.dashMode)
+        assertEquals("1", restored.amountText)
+        assertEquals(Dash(100_000_000), restored.amount)
+
+        saved[UsernamePayAmountViewModel.KEY_PINNED_DUFFS] = null
+        val typed = UsernamePayAmountViewModel.restoredState(UsernamePayAmountUIState(), saved)
+        assertTrue(typed.dashMode)
+        assertEquals(Dash.ZERO, typed.amount)
     }
 
     // ── To ──────────────────────────────────────────────────────────────────

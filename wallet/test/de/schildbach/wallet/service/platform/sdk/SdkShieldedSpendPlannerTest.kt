@@ -132,6 +132,9 @@ class SdkShieldedSpendPlannerTest {
             sdkTransferPlan(feeCredits = -1, recipientCredits = 50_000) to exact,
             sdkTransferPlan(feeCredits = 2_000, recipientCredits = 40_000, amount = 50_000) to exact,
             sdkTransferPlan(feeCredits = 0, recipientCredits = 0) to ShieldedSpendAmount.SweepAll,
+            // Notes that do not cover the debit prove nothing.
+            sdkTransferPlan(feeCredits = 2_000, recipientCredits = 50_000, totalInput = 51_999) to exact,
+            sdkTransferPlan(feeCredits = 2_000, recipientCredits = 50_000, noteCount = 0) to exact,
             sdkTransferPlan(feeCredits = 2, recipientCredits = Long.MAX_VALUE, totalDebitedCredits = 1) to
                 ShieldedSpendAmount.SweepAll
         ).forEach { (sdkPlan, requested) ->

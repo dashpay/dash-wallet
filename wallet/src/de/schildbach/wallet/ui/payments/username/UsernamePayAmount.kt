@@ -138,6 +138,20 @@ internal val DEFAULT_USERNAME_PAY_SOURCE = ShieldedPaySource.SHIELDED
 internal fun creditsOf(amount: Dash): Long = Math.multiplyExact(amount.duffs, CREDITS_PER_DUFF)
 
 /**
+ * The most credits a source balance [shown] in Dash can hold: the balance readers floor credits
+ * to whole duffs ([creditsToDash]), so a source shown as `n` duffs holds `n * 1000` to
+ * `n * 1000 + 999` credits. A plan debiting more than that is more than the source holds. One
+ * debiting within it is not refused for credits the duff rendering dropped: a Max sweeps them,
+ * and the plan itself proves its notes cover the debit ([plannedShieldedSpendOf]). Saturates
+ * instead of overflowing.
+ */
+internal fun maxCreditsOf(shown: Dash): Long = try {
+    Math.addExact(creditsOf(shown), CREDITS_PER_DUFF - 1)
+} catch (e: ArithmeticException) {
+    Long.MAX_VALUE
+}
+
+/**
  * Typed fiat [text] in [fiatCode] as Dash at [rate]: null when it does not parse, without a
  * rate, or when it is more than a `Long` holds (in fiat units or in duffs). Exact: a huge amount
  * is never wrapped into another one.
@@ -160,10 +174,16 @@ internal fun feeDashOf(credits: Long): Dash = Dash(ceilCreditsToDuffs(credits))
 
 /**
  * What a plan was asked for: the [source], the [amount] and the source's [balance] at the
- * time. A plan answers only the key it was asked for; once any of them changes it is stale and
- * never used.
+ * time, and which [attempt] it is (a retry of a failed plan asks again for the same figures).
+ * A plan answers only the key it was asked for; once any of them changes it is stale and never
+ * used.
  */
-data class PlanKey(val source: ShieldedPaySource, val amount: ShieldedSpendAmount, val balance: Dash) {
+data class PlanKey(
+    val source: ShieldedPaySource,
+    val amount: ShieldedSpendAmount,
+    val balance: Dash,
+    val attempt: Int = 0
+) {
     override fun toString(): String = "PlanKey($source, $amount)"
 }
 
@@ -214,7 +234,7 @@ internal fun usernamePayProblem(amount: Dash, balance: SourceBalance, plan: Shie
         ShieldedSpendPlan.InsufficientFunds -> UsernamePayProblem.InsufficientFunds
         is ShieldedSpendPlan.Planned -> when {
             plan.recipientCredits <= plan.feeCredits -> UsernamePayProblem.NotAboveFee(feeDashOf(plan.feeCredits))
-            plan.totalDebitedCredits > creditsOf(known) -> UsernamePayProblem.InsufficientFunds
+            plan.totalDebitedCredits > maxCreditsOf(known) -> UsernamePayProblem.InsufficientFunds
             else -> null
         }
     }

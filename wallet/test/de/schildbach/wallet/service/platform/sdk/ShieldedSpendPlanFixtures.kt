@@ -29,16 +29,18 @@ internal fun sdkTransferPlan(
     recipientCredits: Long,
     totalDebitedCredits: Long = recipientCredits + feeCredits,
     kind: ShieldedSpendKind = ShieldedSpendKind.Transfer,
-    amount: Long = recipientCredits
+    amount: Long = recipientCredits,
+    totalInput: Long = totalDebitedCredits,
+    noteCount: Int = 1
 ): SdkShieldedSpendPlan = SdkShieldedSpendPlan(
     kind = kind,
     coreFeePerByte = 0,
     amount = amount,
     recipientAmount = recipientCredits,
     fee = feeCredits,
-    totalInput = totalDebitedCredits,
+    totalInput = totalInput,
     totalDebited = totalDebitedCredits,
-    noteCount = 1,
+    noteCount = noteCount,
     digest = ByteArray(32) { 7 }
 )
 

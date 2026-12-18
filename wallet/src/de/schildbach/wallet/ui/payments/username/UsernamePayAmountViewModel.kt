@@ -125,7 +125,9 @@ data class UsernamePayAmountUIState(
     val autoHideBalance: Boolean? = null,
     val showSourceSheet: Boolean = false,
     val amountPlan: PlanReading? = null,
-    val maxPlan: PlanReading? = null
+    val maxPlan: PlanReading? = null,
+    /** Bumped to plan Max again after its plan failed ([UsernamePayAmountViewModel.onMaxClick]). */
+    val maxAttempt: Int = 0
 ) {
     /**
      * The sources the picker lists ([usernamePaySources]), and the selected one while it is only
@@ -158,7 +160,7 @@ data class UsernamePayAmountUIState(
 
     /** What Max is planned for now: null while the balance is not known. */
     val maxPlanKey: PlanKey?
-        get() = knownBalance?.let { PlanKey(source, ShieldedSpendAmount.SweepAll, it) }
+        get() = knownBalance?.let { PlanKey(source, ShieldedSpendAmount.SweepAll, it, maxAttempt) }
 
     val currentMaxPlan: ShieldedSpendPlan?
         get() = maxPlan?.takeIf { it.key == maxPlanKey }?.plan
@@ -210,25 +212,36 @@ data class UsernamePayAmountUIState(
 
     /**
      * Why Continue is disabled. With no amount yet, an unavailable planner is said up front: Max
-     * and Continue cannot be used whatever is typed.
+     * and Continue cannot be used whatever is typed. A Max whose plan failed or found nothing
+     * to send has no amount, and says why.
      */
     val problem: UsernamePayProblem?
         get() = if (!amount.isPositive) {
             when (currentMaxPlan) {
                 ShieldedSpendPlan.Unavailable -> UsernamePayProblem.FeeUnavailable
-                else -> if (balance == SourceBalance.Unavailable) UsernamePayProblem.BalanceUnavailable else null
-            }
+                ShieldedSpendPlan.Failed -> if (isMax) UsernamePayProblem.FeeFailed else null
+                ShieldedSpendPlan.InsufficientFunds -> if (isMax) UsernamePayProblem.InsufficientFunds else null
+                else -> null
+            } ?: if (balance == SourceBalance.Unavailable) UsernamePayProblem.BalanceUnavailable else null
         } else {
             usernamePayProblem(amount, balance, currentPlan)
         }
 
-    /** Max fills in the current Max plan's amount: offered only once there is one. */
+    /**
+     * Max fills in the current Max plan's amount: offered once there is one, and after its plan
+     * failed, to plan it again ([UsernamePayAmountViewModel.onMaxClick]).
+     */
     val offersMax: Boolean
-        get() = currentMaxPlan is ShieldedSpendPlan.Planned
+        get() = currentMaxPlan is ShieldedSpendPlan.Planned || currentMaxPlan == ShieldedSpendPlan.Failed
 
-    /** Continue: a recipient, a positive amount, a plan for exactly it, and nothing against it. */
+    /**
+     * Continue: a recipient, a positive amount, a plan for exactly it, and nothing against it.
+     * In fiat only once the rate is read: until then the fiat number on show (a restored draft's)
+     * is not known to be the amount paid.
+     */
     val canContinue: Boolean
-        get() = recipient != null && amount.isPositive && currentPlan is ShieldedSpendPlan.Planned && problem == null
+        get() = recipient != null && amount.isPositive && currentPlan is ShieldedSpendPlan.Planned && problem == null &&
+            (dashMode || rate != null)
 
     /** The plan's fee, once planned, for the confirm step (MO-1247). */
     val plannedFee: Dash?
@@ -276,20 +289,37 @@ class UsernamePayAmountViewModel internal constructor(
         internal const val KEY_PINNED_DUFFS = "username_pay_pinned_duffs"
         internal const val KEY_MAX = "username_pay_max"
         internal const val KEY_SOURCE = "username_pay_source"
+        internal const val KEY_FIAT_CODE = "username_pay_fiat_code"
 
-        /** The draft [savedState] holds, on [base] (the recipient); [base] itself when there is none. */
+        /**
+         * The draft [savedState] holds, on [base] (the recipient); [base] itself when there is
+         * none. A fiat draft comes back with the currency its number is in ([KEY_FIAT_CODE]), so
+         * the number is never shown as Dash while the rate is read again; without one it comes
+         * back in Dash: its exact amount when that was pinned or a Max, else nothing.
+         */
         internal fun restoredState(base: UsernamePayAmountUIState, savedState: SavedStateHandle): UsernamePayAmountUIState {
             val amountText = savedState.get<String>(KEY_AMOUNT) ?: return base
             val source = savedState.get<String>(KEY_SOURCE)
                 ?.let { name -> ShieldedPaySource.entries.firstOrNull { it.name == name } }
                 ?: DEFAULT_USERNAME_PAY_SOURCE
-            return base.copy(
+            val dashMode = savedState.get<Boolean>(KEY_DASH_MODE) ?: true
+            val fiatCode = savedState.get<String>(KEY_FIAT_CODE)?.takeIf { it.isNotBlank() }
+            val pinnedAmount = savedState.get<Long>(KEY_PINNED_DUFFS)?.takeIf { it > 0 }?.let { Dash(it) }
+            val isMax = savedState.get<Boolean>(KEY_MAX) == true
+            val restored = base.copy(
                 amountText = amountText,
-                dashMode = savedState.get<Boolean>(KEY_DASH_MODE) ?: true,
-                pinnedAmount = savedState.get<Long>(KEY_PINNED_DUFFS)?.takeIf { it > 0 }?.let { Dash(it) },
-                isMax = savedState.get<Boolean>(KEY_MAX) == true,
-                source = source
+                dashMode = dashMode,
+                pinnedAmount = pinnedAmount,
+                isMax = isMax,
+                source = source,
+                fiatCode = if (dashMode) null else fiatCode
             )
+            return if (dashMode || fiatCode != null) {
+                restored
+            } else {
+                // A fiat number with no currency known: shown in Dash, its exact amount if any.
+                restored.copy(dashMode = true, amountText = if (isMax) "0" else pinnedAmount?.toKeypadString() ?: "0")
+            }
         }
 
         private val log = LoggerFactory.getLogger(UsernamePayAmountViewModel::class.java)
@@ -406,6 +436,8 @@ class UsernamePayAmountViewModel internal constructor(
         savedState[KEY_PINNED_DUFFS] = state.pinnedAmount?.duffs
         savedState[KEY_MAX] = state.isMax
         savedState[KEY_SOURCE] = state.source.name
+        // The currency the amount text is in, for a fiat draft ([restoredState]).
+        savedState[KEY_FIAT_CODE] = if (state.dashMode) null else state.fiatCode
     }
 
     /** A Max on show follows its new plan: the amount shown is what the plan sends. */
@@ -461,10 +493,20 @@ class UsernamePayAmountViewModel internal constructor(
         saveDraft()
     }
 
-    /** Max: the current Max plan's amount; nothing while there is none ([UsernamePayAmountUIState.offersMax]). */
+    /**
+     * Max: the current Max plan's amount; nothing while there is none
+     * ([UsernamePayAmountUIState.offersMax]). After the plan failed it plans Max again, the
+     * amount following once the new plan answers ([onMaxPlanned]); a new failure stays shown.
+     */
     fun onMaxClick() {
         val state = _uiState.value
         if (!state.offersMax) return
+        if (state.currentMaxPlan == ShieldedSpendPlan.Failed) {
+            _uiState.update { it.copy(isMax = true, pinnedAmount = null, maxAttempt = it.maxAttempt + 1) }
+            _uiState.update { it.copy(amountText = displayTextFor(it.amount, it.dashMode, it.rate)) }
+            saveDraft()
+            return
+        }
         _uiState.update { it.copy(isMax = true, pinnedAmount = null) }
         _uiState.update { it.copy(amountText = displayTextFor(it.amount, it.dashMode, it.rate)) }
         saveDraft()
@@ -478,13 +520,20 @@ class UsernamePayAmountViewModel internal constructor(
         _uiState.update { it.copy(showSourceSheet = false) }
     }
 
-    /** Pick [source] (when offered); a Max was all of the old source, so it is cleared. */
+    /**
+     * Pick [source] (when offered); a Max was all of the old source, so it is cleared. Picking
+     * the selected source again plans its Max again when that plan failed.
+     */
     fun onSourceSelected(source: ShieldedPaySource) {
         _uiState.update { state ->
             if (source !in state.sources) {
                 state.copy(showSourceSheet = false)
             } else if (source == state.source) {
-                state.copy(showSourceSheet = false)
+                if (state.currentMaxPlan == ShieldedSpendPlan.Failed) {
+                    state.copy(showSourceSheet = false, maxAttempt = state.maxAttempt + 1)
+                } else {
+                    state.copy(showSourceSheet = false)
+                }
             } else {
                 val amount = state.amount
                 state.copy(
