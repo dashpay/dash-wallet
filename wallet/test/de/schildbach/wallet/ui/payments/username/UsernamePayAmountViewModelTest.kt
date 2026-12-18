@@ -23,7 +23,7 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendAmount
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlanner
-import de.schildbach.wallet.service.platform.sdk.UnavailableShieldedSpendPlanner
+import de.schildbach.wallet.service.platform.sdk.plannedForTest
 import de.schildbach.wallet.util.viewModels.MainCoroutineRule
 import io.mockk.every
 import io.mockk.mockk
@@ -81,9 +81,9 @@ class UsernamePayAmountViewModelTest {
             gate?.await()
             return when (amount) {
                 is ShieldedSpendAmount.Exact ->
-                    ShieldedSpendPlan.Planned(feeCredits, amount.credits, amount.credits + feeCredits)
+                    plannedForTest(feeCredits, amount.credits, amount.credits + feeCredits)
                 ShieldedSpendAmount.SweepAll ->
-                    ShieldedSpendPlan.Planned(feeCredits, maxRecipientCredits, maxRecipientCredits + feeCredits)
+                    plannedForTest(feeCredits, maxRecipientCredits, maxRecipientCredits + feeCredits)
             }
         }
     }
@@ -327,11 +327,16 @@ class UsernamePayAmountViewModelTest {
         assertFalse(vm.state.offersMax)
     }
 
-    // ── No planner (today's SDK) ────────────────────────────────────────────
+    // ── Nothing to plan from (the runtime or the account is not ready) ──────
 
     @Test
-    fun withoutAPlanner_continueAndMaxAreDisabled_withTheReason() = runTest {
-        val vm = viewModel(UnavailableShieldedSpendPlanner())
+    fun whenThePlannerIsUnavailable_continueAndMaxAreDisabled_withTheReason() = runTest {
+        val vm = viewModel(
+            object : ShieldedSpendPlanner {
+                override suspend fun plan(source: ShieldedPaySource, amount: ShieldedSpendAmount): ShieldedSpendPlan =
+                    ShieldedSpendPlan.Unavailable
+            }
+        )
         assertFalse(vm.state.offersMax)
         assertEquals(UsernamePayProblem.FeeUnavailable, vm.state.problem)
         vm.onMaxClick()

@@ -20,6 +20,7 @@ package de.schildbach.wallet.ui.payments.username
 import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
+import de.schildbach.wallet.service.platform.sdk.plannedForTest
 import org.dash.wallet.common.money.Dash
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -88,9 +89,9 @@ class UsernamePayAmountTest {
     fun problem_feeBoundary_equalIsRefused_aboveIsAccepted() {
         val balance = SourceBalance.Known(Dash(1_000_000))
         val fee = 1_000_000L
-        val atFee = ShieldedSpendPlan.Planned(feeCredits = fee, recipientCredits = fee, totalDebitedCredits = 2 * fee)
+        val atFee = plannedForTest(feeCredits = fee, recipientCredits = fee, totalDebitedCredits = 2 * fee)
         assertEquals(UsernamePayProblem.NotAboveFee(Dash(1_000)), usernamePayProblem(Dash(1_000), balance, atFee))
-        val above = ShieldedSpendPlan.Planned(fee, fee + 1_000, 2 * fee + 1_000)
+        val above = plannedForTest(fee, fee + 1_000, 2 * fee + 1_000)
         assertNull(usernamePayProblem(Dash(1_001), balance, above))
     }
 
@@ -98,7 +99,7 @@ class UsernamePayAmountTest {
     fun problem_insufficient_whenTheAmountOrTheAmountAndFeeExceedTheBalance() {
         val balance = SourceBalance.Known(Dash(10_000))
         assertEquals(UsernamePayProblem.InsufficientFunds, usernamePayProblem(Dash(10_001), balance, null))
-        val overByFee = ShieldedSpendPlan.Planned(5_000_000, 10_000_000, 15_000_000)
+        val overByFee = plannedForTest(5_000_000, 10_000_000, 15_000_000)
         assertEquals(UsernamePayProblem.InsufficientFunds, usernamePayProblem(Dash(10_000), balance, overByFee))
         assertEquals(
             UsernamePayProblem.InsufficientFunds,

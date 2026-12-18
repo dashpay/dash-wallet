@@ -183,7 +183,10 @@ sealed interface UsernamePayProblem {
         override fun toString(): String = "NotAboveFee(<redacted>)"
     }
 
-    /** This build cannot calculate the fee (no spend planner yet). */
+    /**
+     * The fee cannot be calculated yet: there is nothing to plan from now (the shielded runtime
+     * or the source account is not ready).
+     */
     data object FeeUnavailable : UsernamePayProblem
 
     /** The fee calculation failed. */

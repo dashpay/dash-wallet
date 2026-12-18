@@ -75,7 +75,10 @@ import org.dashfoundation.dashsdk.persistence.entities.ShieldedNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.TxoEntity
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
 import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount as SdkShieldedSpendAmount
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan as SdkShieldedSpendPlan
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.nio.ByteBuffer
@@ -1078,6 +1081,20 @@ interface ShieldedSource {
         throw UnsupportedOperationException("identity shielded accounts not supported by this source")
 
     /**
+     * The SDK's plan of a shielded transfer of [amount] from [account]'s notes on [walletId]
+     * (`shieldedPlanSpend` with [ShieldedSpendKind.Transfer]): the notes it would select now and
+     * their exact fee. Reserves and sends nothing. Requires a prior bind; uses the running SDK
+     * only and starts nothing (throws when it is not running). Default throws: only the
+     * production source (and fakes that exercise it) need it.
+     */
+    suspend fun planShieldedTransfer(
+        walletId: ByteArray,
+        account: Int,
+        amount: SdkShieldedSpendAmount
+    ): SdkShieldedSpendPlan =
+        throw UnsupportedOperationException("shielded spend plans not supported by this source")
+
+    /**
      * An own DIP-17 Platform address (bech32m) for self-payments — the
      * unshield-to-self target and the internal transfers' Platform
      * destination — that is never the one Receive advertises
@@ -1327,6 +1344,16 @@ internal class DashSdkShieldedSource(
 
     override suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
         manager().shieldedIdentityBalance(walletId, identityId)
+
+    override suspend fun planShieldedTransfer(
+        walletId: ByteArray,
+        account: Int,
+        amount: SdkShieldedSpendAmount
+    ): SdkShieldedSpendPlan {
+        // The running manager only, never ensureStarted(): a plan is no reason to start the SDK.
+        val manager = checkNotNull(service.walletManagerOrNull()) { "SDK wallet manager is not running" }
+        return manager.shieldedPlanSpend(walletId, ShieldedSpendKind.Transfer, amount, account)
+    }
 
     override suspend fun ownPlatformAddressOrNull(
         walletId: ByteArray,
@@ -2915,6 +2942,36 @@ class ShieldedBalanceServiceImpl internal constructor(
         }
         val review = withContext(Dispatchers.IO) { source.reviewShieldedTip(walletId, username, contactId) }
         return ContactTipReview(walletIdHex, review)
+    }
+
+    override suspend fun planShieldedTransfer(
+        paySource: ShieldedPaySource,
+        amount: SdkShieldedSpendAmount
+    ): PlannedShieldedTransfer? {
+        // Never a bring-up, as [reviewShieldedTip]: a plan the amount screen abandoned keeps
+        // running, and must not start (or restart after a stop) the shielded runtime.
+        val walletIdHex = synchronized(readyMonitor) {
+            readyWalletIdHex.value?.takeIf { readyGeneration.get() != NO_GENERATION }
+        } ?: return null
+        val walletId = walletIdFromHex(walletIdHex) ?: return null
+        val account = when (paySource) {
+            ShieldedPaySource.SHIELDED -> DEFAULT_SHIELDED_ACCOUNT
+            // The identity's own account as the SDK reports it for the identity
+            // ([observeIdentityShieldedBalance]'s read): the account a tip paid from the
+            // identity spends, so the plan is one the tip accepts. Not proved in this session
+            // or its ledger not established: nothing to plan from yet (the balance reader
+            // proves it), never a guessed account.
+            ShieldedPaySource.IDENTITY_SHIELDED -> {
+                val identityId = ownIdentityId().first()?.let(::decodeIdentityId) ?: return null
+                when (val read = withContext(Dispatchers.IO) { source.identityShieldedBalance(walletId, identityId) }) {
+                    is ShieldedIdentityBalance.Available -> read.account
+                    is ShieldedIdentityBalance.Unavailable -> return null
+                    ShieldedIdentityBalance.Unverified -> return null
+                }
+            }
+        }
+        val plan = withContext(Dispatchers.IO) { source.planShieldedTransfer(walletId, account, amount) }
+        return PlannedShieldedTransfer(walletIdHex, account, plan)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
