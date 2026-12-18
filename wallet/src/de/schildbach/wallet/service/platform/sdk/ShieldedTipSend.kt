@@ -133,12 +133,21 @@ private fun notSent(reason: ShieldedTipNotSentReason) = ShieldedTipSendResult.No
  * ([shieldedTipRecipientOf]), durably, BEFORE handing it to the SDK (MO-1248): the SDK's Sent
  * row names only the address, so a crash after the send still leaves the row nameable.
  */
-fun interface ShieldedTipRecipientRecorder {
-    /** Returns once [recipient] is durable; throws otherwise, and the payment is then not sent. */
-    suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient)
+interface ShieldedTipRecipientRecorder {
+    /**
+     * Returns once [recipient] is durable: true when this created its (address, identity) record,
+     * false when one existed (it is refreshed). Throws otherwise, and the payment is then not sent.
+     */
+    suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient): Boolean
+
+    /** Drop the (address, identity) record of [recipient]: the attempt that created it sent nothing. */
+    suspend fun forget(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient)
 
     companion object {
         /** Records nothing: for constructions that never send a tip (tests). */
-        val NONE = ShieldedTipRecipientRecorder { }
+        val NONE = object : ShieldedTipRecipientRecorder {
+            override suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) = false
+            override suspend fun forget(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) = Unit
+        }
     }
 }

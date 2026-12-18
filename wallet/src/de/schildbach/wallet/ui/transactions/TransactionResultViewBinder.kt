@@ -710,6 +710,9 @@ class TransactionResultViewBinder(
             iconRes!!
         } else if (platformDetail != null) {
             TxDisplayCacheEntry.iconResFor(platformDetail.iconType)
+        } else if (shieldedSuccess != null) {
+            // A private payment to a username: always a send, and no Core transaction to read.
+            R.drawable.ic_transaction_sent
         } else if (sdkDetail != null) {
             when {
                 !sdkDetail.isSent -> R.drawable.ic_transaction_received

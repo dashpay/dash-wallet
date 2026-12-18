@@ -21,6 +21,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Upsert
 import de.schildbach.wallet.database.entity.ShieldedHistoryBaseline
 import de.schildbach.wallet.database.entity.ShieldedNoteFirstSeen
@@ -35,9 +36,26 @@ import kotlinx.coroutines.flow.Flow
  */
 @Dao
 interface ShieldedHistoryMetaDao {
-    /** Record (or refresh: the latest snapshot per address wins) whom a payment to an address paid. */
+    /** Record (or refresh: the latest snapshot per address and identity wins) whom a payment to an address paid. */
     @Upsert
     suspend fun upsertTipRecipient(recipient: ShieldedTipRecipient)
+
+    @Query("SELECT COUNT(*) FROM shielded_tip_recipients WHERE addressHex = :addressHex AND identityId = :identityId")
+    suspend fun countTipRecipient(addressHex: String, identityId: String): Int
+
+    /**
+     * [upsertTipRecipient], in one transaction with the check whether it existed: true when this
+     * created the (address, identity) record, false when it refreshed one.
+     */
+    @Transaction
+    suspend fun recordTipRecipient(recipient: ShieldedTipRecipient): Boolean {
+        val existed = countTipRecipient(recipient.addressHex, recipient.identityId) > 0
+        upsertTipRecipient(recipient)
+        return !existed
+    }
+
+    @Query("DELETE FROM shielded_tip_recipients WHERE addressHex = :addressHex AND identityId = :identityId")
+    suspend fun deleteTipRecipient(addressHex: String, identityId: String)
 
     @Query("SELECT * FROM shielded_tip_recipients")
     suspend fun getTipRecipients(): List<ShieldedTipRecipient>

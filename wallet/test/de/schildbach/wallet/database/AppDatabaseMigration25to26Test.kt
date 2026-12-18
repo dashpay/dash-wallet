@@ -28,6 +28,7 @@ import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -109,10 +110,15 @@ class AppDatabaseMigration25to26Test {
             assertTrue(meta.getTipRecipients().isEmpty())
             assertNull(meta.getBaseline("aa"))
 
-            meta.upsertTipRecipient(ShieldedTipRecipient("07".repeat(43), "id", "alice", null, 1L))
-            // The latest snapshot per address wins.
-            meta.upsertTipRecipient(ShieldedTipRecipient("07".repeat(43), "id", "alice", "Alice", 2L))
+            // Created, then refreshed: the latest snapshot per address and identity wins.
+            assertTrue(meta.recordTipRecipient(ShieldedTipRecipient("07".repeat(43), "id", "alice", null, 1L)))
+            assertFalse(meta.recordTipRecipient(ShieldedTipRecipient("07".repeat(43), "id", "alice", "Alice", 2L)))
             assertEquals("Alice", meta.getTipRecipients().single().displayName)
+            // Another identity at the same address is its own record, never an overwrite.
+            assertTrue(meta.recordTipRecipient(ShieldedTipRecipient("07".repeat(43), "other", "bob", null, 3L)))
+            assertEquals(setOf("id", "other"), meta.getTipRecipients().map { it.identityId }.toSet())
+            meta.deleteTipRecipient("07".repeat(43), "other")
+            assertEquals(listOf("id"), meta.getTipRecipients().map { it.identityId })
             meta.insertFirstSeen(listOf(ShieldedNoteFirstSeen("cc", 5L)))
             // A note is first seen once.
             meta.insertFirstSeen(listOf(ShieldedNoteFirstSeen("cc", 9L)))
