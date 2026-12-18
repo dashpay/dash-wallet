@@ -54,7 +54,8 @@ object DatabaseModule {
                 AppDatabaseMigrations.migration21to22,
                 AppDatabaseMigrations.migration22to23,
                 AppDatabaseMigrations.migration23to24,
-                AppDatabaseMigrations.migration24to25
+                AppDatabaseMigrations.migration24to25,
+                AppDatabaseMigrations.migration25to26
             )
             .addCallback(AppDatabaseMigrations.removeCrowdNodeCacheRows)
             // destructive migrations are used from versions 1 to 11
@@ -90,6 +91,11 @@ object DatabaseModule {
     @Provides
     fun provideGiftCardDao(appDatabase: AppDatabase): GiftCardDao {
         return appDatabase.giftCardDao()
+    }
+
+    @Provides
+    fun provideShieldedHistoryMetaDao(appDatabase: AppDatabase): ShieldedHistoryMetaDao {
+        return appDatabase.shieldedHistoryMetaDao()
     }
 
     @Provides

@@ -76,7 +76,8 @@ open class DatabaseMigrationTest {
         AppDatabaseMigrations.migration21to22,
         AppDatabaseMigrations.migration22to23,
         AppDatabaseMigrations.migration23to24,
-        AppDatabaseMigrations.migration24to25
+        AppDatabaseMigrations.migration24to25,
+        AppDatabaseMigrations.migration25to26
     )
 
     @Rule

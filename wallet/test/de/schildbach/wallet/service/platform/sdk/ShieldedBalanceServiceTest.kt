@@ -738,7 +738,8 @@ class ShieldedBalanceServiceTest {
         ownIdentityId: () -> Flow<String?> = { flowOf(null) },
         sweepScope: CoroutineScope? = null,
         fundingSelection: de.schildbach.wallet.payments.FundingSelectionLock =
-            de.schildbach.wallet.payments.FundingSelectionLock()
+            de.schildbach.wallet.payments.FundingSelectionLock(),
+        tipRecipients: ShieldedTipRecipientRecorder = ShieldedTipRecipientRecorder.NONE
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = config(enabled, l1ShadowEnabled, lastBalanceDuffs, consumed),
@@ -760,7 +761,8 @@ class ShieldedBalanceServiceTest {
         ownIdentityId = ownIdentityId,
         sweepScope = sweepScope,
         identityBalanceBusyRetryMs = 10L,
-        identityBalanceRetryDelayMs = { 10L }
+        identityBalanceRetryDelayMs = { 10L },
+        tipRecipients = tipRecipients
     )
 
     /** In-memory [PlatformFundingStore]: a pending record, a completion-unconfirmed set, or a read failure. */
@@ -2161,6 +2163,104 @@ class ShieldedBalanceServiceTest {
             service.sendShieldedTip(tipRequest(service))
         )
         assertTrue(source.sentTips.isEmpty())
+    }
+
+    // ── The recipient record (MO-1248) ───────────────────────────────────────
+
+    /** In-memory [ShieldedTipRecipientRecorder] keyed by (address, identity), as the app database. */
+    private class Recipients(private val sentTips: () -> Int) : ShieldedTipRecipientRecorder {
+        val rows = java.util.Collections.synchronizedMap(
+            LinkedHashMap<Pair<String, String>, de.schildbach.wallet.database.entity.ShieldedTipRecipient>()
+        )
+        var sentWhenRecorded: Int? = null
+        var failRecord: Exception? = null
+
+        override suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient): Boolean {
+            failRecord?.let { throw it }
+            sentWhenRecorded = sentTips()
+            return rows.put(recipient.addressHex to recipient.identityId, recipient) == null
+        }
+
+        override suspend fun forget(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) {
+            rows.remove(recipient.addressHex to recipient.identityId)
+        }
+    }
+
+    @Test
+    fun sendShieldedTip_recordsWhomItPays_beforeTheSdkIsCalled() = runBlocking {
+        val source = readySource()
+        val recipients = Recipients { source.sentTips.size }
+        val service = service(source, tipRecipients = recipients)
+        assertTrue(service.ensureShieldedReady())
+        val review = checkNotNull(service.reviewShieldedTip("bob", null))
+        val plan = ShieldedSpendPlan.Planned(sdkTransferPlan(feeCredits = 1_000, recipientCredits = 5_000_000), walletIdHex)
+        val request = ShieldedTipSendRequest(ShieldedPaySource.SHIELDED, "bob", null, review, plan, displayName = "Bob B")
+
+        assertEquals(ShieldedTipSendResult.Sent, service.sendShieldedTip(request))
+
+        assertEquals("recorded before the SDK call", 0, recipients.sentWhenRecorded)
+        val record = recipients.rows.values.single()
+        assertEquals(tipAddressHexOf(review.review.recipient.address), record.addressHex)
+        assertEquals(org.bitcoinj.core.Base58.encode(review.review.recipient.identityId), record.identityId)
+        assertEquals("bob", record.username)
+        assertEquals("Bob B", record.displayName)
+        assertEquals(1, source.sentTips.size)
+    }
+
+    @Test
+    fun sendShieldedTip_whoseRecipientCannotBeRecorded_isNotSent_andNeverReachesTheSdk() = runBlocking {
+        val source = readySource()
+        val recipients = Recipients { source.sentTips.size }.apply { failRecord = java.io.IOException("disk full") }
+        val service = service(source, tipRecipients = recipients)
+        assertTrue(service.ensureShieldedReady())
+
+        assertEquals(
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC),
+            service.sendShieldedTip(tipRequest(service))
+        )
+        assertTrue(source.sentTips.isEmpty())
+        // Nothing was submitted: no pending reconciliation was left behind either.
+        assertFalse(service.shieldedSpendReconciling.value)
+    }
+
+    @Test
+    fun aRefusedTip_dropsTheRecordItCreated_butNeverOneAnEarlierPaymentWrote() = runBlocking {
+        // One store across attempts (the app database); each attempt on a fresh runtime.
+        var sent = 0
+        val recipients = Recipients { sent }
+        suspend fun attempt(sdk: () -> Unit): ShieldedTipSendResult {
+            val source = readySource()
+            source.tipSend = sdk
+            val service = service(source, tipRecipients = recipients)
+            assertTrue(service.ensureShieldedReady())
+            return service.sendShieldedTip(tipRequest(service)).also { sent += source.sentTips.size }
+        }
+
+        // Refused by the SDK with nothing sent: the record this attempt created goes again.
+        assertEquals(
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.RECIPIENT_CHANGED),
+            attempt { throw DashSdkError.PlatformWallet.ShieldedTipRecipientChanged("changed") }
+        )
+        assertTrue(recipients.rows.isEmpty())
+
+        // A payment that went through keeps its record…
+        assertEquals(ShieldedTipSendResult.Sent, attempt {})
+        assertEquals(1, recipients.rows.size)
+
+        // …and a later refused payment to the same recipient does not drop it.
+        assertEquals(
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.PLAN_CHANGED),
+            attempt { throw DashSdkError.PlatformWallet.ShieldedPlanChanged("moved") }
+        )
+        assertEquals(1, recipients.rows.size)
+
+        // An unconfirmed outcome may have paid: the record it created stays.
+        recipients.rows.clear()
+        assertEquals(
+            ShieldedTipSendResult.MayHaveGoneThrough,
+            attempt { throw DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("unknown") }
+        )
+        assertEquals(1, recipients.rows.size)
     }
 
     @Test

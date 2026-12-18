@@ -20,7 +20,9 @@ package de.schildbach.wallet.service.platform.sdk
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
 import de.schildbach.wallet.database.dao.ExchangeRatesDao
+import de.schildbach.wallet.database.dao.ShieldedHistoryMetaDao
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
+import de.schildbach.wallet.database.entity.ShieldedHistoryBaseline
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -87,6 +89,15 @@ import javax.inject.Singleton
  * other: L1 does the same for a restored transaction without a stored rate. A failed
  * rate read leaves the rate null for that pass; it never fails the pass or drops rows.
  *
+ * Names and dates (MO-1248, [historyMeta]): a Sent row to an address the app recorded a private
+ * payment to is "Sent to <name>" and carries the recipient's identity id, so their profile lists
+ * it ([tipRecipientFor]); an undated receipt is dated by when its note was first seen, once the
+ * wallet's first sync has finished ([planReceiptFirstSeen]; [syncReady] sets the wallet's
+ * baseline, a re-plan trigger too, as is a new recipient record). Both key off data that
+ * survives the SDK replacing a row (platform#6886): the address, the note. A row the SDK drops
+ * is dropped here too: every pass replaces the shielded rows with exactly the planned set. A
+ * failed metadata read or write fails the pass like any other read: nothing is written.
+ *
  * Lifecycle: [start] is idempotent and once-per-process (called beside
  * [CutoverUiDataService.start]). The wallet wipe calls [stopForWalletWipe]
  * BEFORE the display cache is cleared — it cancels AND joins the collector, so
@@ -109,7 +120,16 @@ class ShieldedHistoryRowSync internal constructor(
     /** Whether a current rate of the selected currency is loaded; a re-plan trigger only. */
     private val rateAvailability: Flow<Boolean> = flowOf(false),
     /** The network the counterparty addresses are encoded for (route pills). */
-    private val networkParameters: NetworkParameters = de.schildbach.wallet.Constants.NETWORK_PARAMETERS
+    private val networkParameters: NetworkParameters = de.schildbach.wallet.Constants.NETWORK_PARAMETERS,
+    /**
+     * The app-side names and dates (MO-1248): whom a private payment paid, when a receipt's
+     * note was first seen and where the wallet's first-seen dating began. Null: rows are
+     * planned without them (generic "Sent", undated receipts stay undated).
+     */
+    private val historyMeta: ShieldedHistoryMetaDao? = null,
+    /** Whether the shielded runtime's first sync pass of this session has finished; a re-plan trigger too. */
+    private val syncReady: Flow<Boolean> = flowOf(false),
+    private val clock: () -> Long = System::currentTimeMillis
 ) {
     @Inject
     constructor(
@@ -118,7 +138,8 @@ class ShieldedHistoryRowSync internal constructor(
         displayCacheRefreshBus: DisplayCacheRefreshBus,
         exchangeRatesDao: ExchangeRatesDao,
         walletUIConfig: WalletUIConfig,
-        @ApplicationContext context: Context
+        @ApplicationContext context: Context,
+        shieldedHistoryMetaDao: ShieldedHistoryMetaDao
     ) : this(
         shieldedBalanceService,
         txDisplayCacheDao,
@@ -138,13 +159,18 @@ class ShieldedHistoryRowSync internal constructor(
             .flatMapLatest { selected ->
                 val code = selected ?: Constants.DEFAULT_EXCHANGE_CURRENCY
                 exchangeRatesDao.observeAll().map { rates -> rates.any { it.currencyCode == code } }
-            }
+            },
+        historyMeta = shieldedHistoryMetaDao,
+        syncReady = shieldedBalanceService.shieldedSyncStatus.map { it == ShieldedSyncStatus.READY }
     )
 
     companion object {
         private val log = LoggerFactory.getLogger(ShieldedHistoryRowSync::class.java)
         private const val DEFAULT_RETRY_DELAY_MS = 30_000L
         private const val DEFAULT_REPLAN_DEBOUNCE_MS = 2_000L
+
+        /** Bound variables per first-seen read (SQLite caps them at 999 on older devices). */
+        private const val FIRST_SEEN_READ_CHUNK = 500
     }
 
     private val lock = Any()
@@ -227,13 +253,20 @@ class ShieldedHistoryRowSync internal constructor(
                     .catch { t -> log.warn("shielded history rows: rate feed failed ({})", t.javaClass.simpleName) }
                     .onStart { emit(false) }
                     .distinctUntilChanged()
+                // A recipient recorded for a payment names its row ("Sent to <name>"): the
+                // record is written before the send, but re-plan on it too.
+                val recipientChanges = historyMeta?.observeTipRecipients()?.map { } ?: flowOf(Unit)
+                // The first sync pass finishing sets the wallet's first-seen baseline.
+                val readiness = syncReady.onStart { emit(false) }.distinctUntilChanged()
                 combine(
                     shieldedBalanceService.observeShieldedActivityOrNotReady(),
                     l1Changes,
-                    rateChanges
-                ) { snapshot, _, _ -> snapshot }
+                    rateChanges,
+                    recipientChanges,
+                    readiness
+                ) { snapshot, _, _, _, ready -> snapshot to ready }
                     .conflate()
-                    .collect { snapshot -> applySnapshot(snapshot) }
+                    .collect { (snapshot, ready) -> applySnapshot(snapshot, ready) }
                 // The feed is not expected to complete; resubscribe after a pause if it does.
             } catch (e: CancellationException) {
                 throw e
@@ -262,7 +295,7 @@ class ShieldedHistoryRowSync internal constructor(
      * THROWS before anything is written (the replace is one transaction), so
      * the existing rows stay and [collectLoop] retries the pass.
      */
-    internal suspend fun applySnapshot(snapshot: ShieldedActivitySnapshot?): Boolean {
+    internal suspend fun applySnapshot(snapshot: ShieldedActivitySnapshot?, syncReady: Boolean = false): Boolean {
         if (snapshot == null) {
             heldWalletIdHex = null
             return false
@@ -282,10 +315,42 @@ class ShieldedHistoryRowSync internal constructor(
         } else {
             emptyList()
         }
-        val positionsByCmx = if (snapshot.entries.any { it.timestampMs <= 0 }) {
+        val meta = historyMeta
+        // The wallet's first-seen baseline (MO-1248), set once: by the first pass after the
+        // first sync finished. A failed read or write throws: nothing is written this pass.
+        var baselinePosition = meta?.getBaseline(snapshot.walletIdHex)?.maxNotePosition
+        val establishBaseline = meta != null && baselinePosition == null && syncReady
+        val positionsByCmx = if (establishBaseline || snapshot.entries.any { it.timestampMs <= 0 }) {
             shieldedBalanceService.notePositionsByCmx(snapshot.walletIdHex)
         } else {
             emptyMap()
+        }
+        if (establishBaseline && meta != null) {
+            // Every note the wallet holds now was found by the first sync (a restored wallet's
+            // history): only notes above it are dated by first sight.
+            val position = maxNotePositionOf(positionsByCmx)
+            meta.insertBaseline(ShieldedHistoryBaseline(snapshot.walletIdHex, position, clock()))
+            baselinePosition = meta.getBaseline(snapshot.walletIdHex)?.maxNotePosition ?: position
+        }
+        // Names: whom each recorded private payment paid, by address. Dates: when each undated
+        // receipt's note was first seen. Both survive the SDK replacing a row (they key off the
+        // address and the note, never the entry id).
+        val recipientsByAddress = if (meta != null && snapshot.entries.any(::isNameableTipSend)) {
+            meta.getTipRecipients().groupBy { it.addressHex }
+        } else {
+            emptyMap()
+        }
+        val firstSeen = if (meta != null) {
+            val cmxs = undatedReceiptCmxs(snapshot.entries, positionsByCmx)
+            val stored = if (cmxs.isEmpty()) {
+                emptyMap()
+            } else {
+                cmxs.chunked(FIRST_SEEN_READ_CHUNK).flatMap { meta.getFirstSeen(it) }
+                    .associate { it.cmxHex to it.firstSeenMs }
+            }
+            planReceiptFirstSeen(snapshot.entries, positionsByCmx, baselinePosition, stored, clock())
+        } else {
+            ReceiptFirstSeenPlan(emptyMap(), emptyList())
         }
         // Principal evidence for entries the SDK recorded no amount for (a restored
         // send, say): the values of the notes they link. Its OVK-recovered outgoing
@@ -313,7 +378,9 @@ class ShieldedHistoryRowSync internal constructor(
             { entry -> if (entry.timestampMs <= 0) minNotePositionOf(entry, positionsByCmx) else null },
             { entry -> counterpartyDisplayAddress(entry, networkParameters) },
             noteValues,
-            ownShieldedAddress
+            ownShieldedAddress,
+            { entry -> firstSeen.datesByRowId[shieldedHistoryRowId(entry.accountIndex, entry.id)] },
+            { entry -> tipRecipientFor(entry, recipientsByAddress) }
         )
         if (plan.skipped.isNotEmpty()) {
             // Counts only — never ids, amounts or memos.
@@ -321,6 +388,9 @@ class ShieldedHistoryRowSync internal constructor(
         }
         val rate = currentRateOrNull()
         currentCoroutineContext().ensureActive()
+        // The first sights before the rows that show them: a row is never dated by a sight
+        // that was not kept (a later pass would date it again, later).
+        if (meta != null && firstSeen.toRecord.isNotEmpty()) meta.insertFirstSeen(firstSeen.toRecord)
         if (!txDisplayCacheDao.replaceShieldedRows(plan.rows, rate?.fiatCode, rate?.fiatValue)) return false
         displayCacheRefreshBus.signalChanged()
         return true

@@ -377,6 +377,38 @@ class AppDatabaseMigrations {
             }
         }
 
+        /** Schema 26: whom a private payment to a username paid, by the shielded address it went to (MO-1248). */
+        internal const val SQL_25_TO_26_TIP_RECIPIENTS =
+            "CREATE TABLE IF NOT EXISTS `shielded_tip_recipients` (`addressHex` TEXT NOT NULL, " +
+                "`identityId` TEXT NOT NULL, `username` TEXT NOT NULL, `displayName` TEXT, " +
+                "`updatedAtMs` INTEGER NOT NULL, `firstRecordedAtMs` INTEGER NOT NULL, PRIMARY KEY(`addressHex`, `identityId`))"
+
+        /** Schema 26: when a shielded note was first seen, the date of an undated receipt (MO-1248). */
+        internal const val SQL_25_TO_26_NOTE_FIRST_SEEN =
+            "CREATE TABLE IF NOT EXISTS `shielded_note_first_seen` (`cmxHex` TEXT NOT NULL, " +
+                "`firstSeenMs` INTEGER NOT NULL, PRIMARY KEY(`cmxHex`))"
+
+        /** Schema 26: where a wallet's first-seen dating began (MO-1248). */
+        internal const val SQL_25_TO_26_HISTORY_BASELINE =
+            "CREATE TABLE IF NOT EXISTS `shielded_history_baseline` (`walletIdHex` TEXT NOT NULL, " +
+                "`maxNotePosition` INTEGER NOT NULL, `establishedAtMs` INTEGER NOT NULL, PRIMARY KEY(`walletIdHex`))"
+
+        /**
+         * Schema 25 → 26: three new, empty tables of app-side shielded history metadata
+         * ([de.schildbach.wallet.database.entity.ShieldedTipRecipient],
+         * [de.schildbach.wallet.database.entity.ShieldedNoteFirstSeen],
+         * [de.schildbach.wallet.database.entity.ShieldedHistoryBaseline]). No existing table
+         * changes. An upgraded wallet has no baseline yet: its first shielded sync after the
+         * upgrade sets one, so the receipts it already had stay undated, as before.
+         */
+        val migration25to26 = object : Migration(25, 26) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(SQL_25_TO_26_TIP_RECIPIENTS)
+                database.execSQL(SQL_25_TO_26_NOTE_FIRST_SEEN)
+                database.execSQL(SQL_25_TO_26_HISTORY_BASELINE)
+            }
+        }
+
         /**
          * CrowdNode was removed, so its transactions are no longer grouped. If the cache still
          * holds a "crowdnode" group, clear both caches when the database opens, before any query

@@ -143,13 +143,13 @@ class AppDatabaseMigration24to25Test {
     fun migrate24to25_backfillsWhatTheColumnsProve_andLeavesEverythingElse() = runBlocking {
         createVersion24()
         val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabaseMigrations.migration24to25)
+            .addMigrations(AppDatabaseMigrations.migration24to25, AppDatabaseMigrations.migration25to26)
             .allowMainThreadQueries()
             .build()
         try {
             val flags = db.txDisplayCacheDao().getAll().associate { it.rowId to it.filterFlags }
             assertEquals(expected, flags)
-            assertEquals(25, db.openHelper.readableDatabase.version)
+            assertEquals(26, db.openHelper.readableDatabase.version)
         } finally {
             db.close()
         }
