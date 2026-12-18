@@ -96,6 +96,8 @@ class TransactionResultViewModelSourceTest {
     fun setup() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         every { txDisplayCacheDao.observeEntryById(txId.toString()) } returns row
+        // the sheet reads the row again on each change Room reports
+        coEvery { txDisplayCacheDao.getEntriesByIds(listOf(txId.toString())) } answers { listOfNotNull(row.value) }
     }
 
     @After
@@ -136,9 +138,11 @@ class TransactionResultViewModelSourceTest {
         contactUserId = contactUserId
     )
 
-    private fun newViewModel(cutOver: Boolean): TransactionResultViewModel {
-        every { cutoverUiDataService.cutoverOwnershipCommittedBlocking(any()) } returns cutOver
-        every { cutoverUiDataService.cutoverOwnershipCommittedBlocking() } returns cutOver
+    private fun newViewModel(cutOver: Boolean?): TransactionResultViewModel {
+        every { cutoverUiDataService.cutoverOwnershipCommittedBlocking(any()) } returns (cutOver ?: true)
+        every { cutoverUiDataService.cutoverOwnershipCommittedBlocking() } returns (cutOver ?: true)
+        every { cutoverUiDataService.cutoverOwnershipCommittedOrNullBlocking(any()) } returns cutOver
+        every { cutoverUiDataService.cutoverOwnershipCommittedOrNullBlocking() } returns cutOver
         return TransactionResultViewModel(
             transactionMetadataProvider = transactionMetadataProvider,
             giftCardDao = mockk(relaxed = true),
@@ -316,6 +320,45 @@ class TransactionResultViewModelSourceTest {
 
         assertEquals(detail(), vm.sdkTxDetail.awaitValue())
         assertNull(vm.transaction.value)
+    }
+
+    @Test
+    fun `a send's result opened while the cutover state cannot be read shows dashj once it answers`() {
+        // The send may have been dashj's, before the cutover, and the SDK may never record it.
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns null
+        val tx = mockk<Transaction>(relaxed = true)
+        every { tx.txId } returns txId
+        val wallet = mockk<Wallet>()
+        every { wallet.getTransaction(txId) } returns tx
+        every { walletData.wallet } returns wallet
+        val vm = newViewModel(cutOver = null)
+        var reads = 0
+        every { cutoverUiDataService.cutoverOwnershipCommittedOrNullBlocking() } answers {
+            if (++reads == 1) null else false
+        }
+
+        vm.init(txId, awaitSdkRow = true)
+
+        assertEquals(tx, vm.transaction.awaitValue())
+    }
+
+    @Test
+    fun `a contact read that fails once is asked again`() {
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail()
+        val contact = DashPayProfile(userId = "contact-id", username = "alice", displayName = "Alice")
+        var collections = 0
+        // Room's flow queries again when collected again: the first query fails
+        every { dashPayProfileDao.observeByUserId("contact-id") } returns kotlinx.coroutines.flow.flow {
+            if (++collections == 1) throw IllegalStateException("db busy")
+            emit(contact)
+        }
+        row.value = displayRow(statusText = "Sent", contactUserId = "contact-id")
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, awaitSdkRow = true)
+
+        val sheet = runBlocking { withTimeout(15_000) { vm.sdkTxSheet.first { it?.contact != null } } }
+        assertEquals(contact, sheet?.contact)
     }
 
     @Test

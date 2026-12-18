@@ -384,8 +384,14 @@ class TransactionResultViewModel @Inject constructor(
         viewModelScope.launch {
             // Fails closed (cut over) when the persisted state cannot be read: never the frozen
             // dashj wallet for a wallet whose L1 the SDK may own.
-            val cutOver = withContext(Dispatchers.IO) { cutoverUiDataService.cutoverOwnershipCommittedBlocking() }
-            if (!cutOver) {
+            var cutOver = withContext(Dispatchers.IO) { cutoverUiDataService.cutoverOwnershipCommittedOrNullBlocking() }
+            if (cutOver == null && awaitSdkRow) {
+                // A send's result while the state cannot be read: the send may have been dashj's,
+                // before the cutover, and the SDK may never record it. Ask again until the state
+                // answers, or until the SDK holds the transaction, which settles it.
+                cutOver = withContext(Dispatchers.IO) { awaitCutoverStateOrSdkDetail(txId) }
+            }
+            if (cutOver == false) {
                 loadPreCutover(txId)
                 return@launch
             }
@@ -393,6 +399,20 @@ class TransactionResultViewModel @Inject constructor(
                 return@launch
             }
             followSdkDetail(txId)
+        }
+    }
+
+    /**
+     * The cutover state, read again with backoff until it answers; true (the SDK's) as soon as
+     * the SDK store holds [txId]'s detail. Blocks on the state read: off the main thread only.
+     */
+    private suspend fun awaitCutoverStateOrSdkDetail(txId: Sha256Hash): Boolean {
+        var poll = SOURCE_FIRST_RETRY
+        while (true) {
+            if (loadSdkDetailOrNull(txId) != null) return true
+            delay(poll)
+            poll = minOf(poll * 2, SOURCE_MAX_RETRY)
+            cutoverUiDataService.cutoverOwnershipCommittedOrNullBlocking()?.let { return it }
         }
     }
 
@@ -475,11 +495,11 @@ class TransactionResultViewModel @Inject constructor(
         val row = MutableStateFlow<TxDisplayCacheEntry?>(null)
         val cacheRefreshes = displayCacheRefreshBus.changes.debounce(CACHE_REFRESH_DEBOUNCE)
         viewModelScope.launch(Dispatchers.IO) {
-            merge(
-                txDisplayCacheDao.observeEntryById(rowId),
-                // the explicit signal re-reads the row itself
-                cacheRefreshes.map { txDisplayCacheDao.getEntriesByIds(listOf(rowId)).firstOrNull() }
-            )
+            // Room's change and the explicit signal both only trigger a read of the row, the
+            // latest trigger's read replacing any older one still running: an older snapshot can
+            // never be applied after a newer one.
+            merge(txDisplayCacheDao.observeEntryById(rowId).map { }, cacheRefreshes)
+                .mapLatest { txDisplayCacheDao.getEntriesByIds(listOf(rowId)).firstOrNull() }
                 .retryWhen { cause, _ ->
                     if (cause is CancellationException) return@retryWhen false
                     log.warn("transaction detail: display row read failed ({}); retrying", cause.javaClass.simpleName)
@@ -488,7 +508,9 @@ class TransactionResultViewModel @Inject constructor(
                 }
                 .collect { row.value = it }
         }
-        val refreshes = merge(row.drop(1).map { }, cacheRefreshes)
+        // Every row value is a tick, the one current when a collector subscribes included: a
+        // change that landed while the feed was starting is read, not dropped.
+        val refreshes = merge(row.map { }, cacheRefreshes)
         viewModelScope.launch(Dispatchers.IO) {
             sdkTxDetailFeed(
                 load = { loadSdkDetailOrNull(txId) },
@@ -515,10 +537,16 @@ class TransactionResultViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             row.map { it?.contactUserId }
                 .distinctUntilChanged()
-                .flatMapLatest { userId -> userId?.let { dashPayProfileDao.observeByUserId(it) } ?: flowOf(null) }
-                .catch { t ->
-                    if (t is CancellationException) throw t
-                    log.warn("transaction detail: contact read failed ({})", t.javaClass.simpleName)
+                .flatMapLatest { userId ->
+                    userId?.let {
+                        dashPayProfileDao.observeByUserId(it).retryWhen { cause, _ ->
+                            if (cause is CancellationException) return@retryWhen false
+                            // a failed read is asked again; the contact shown meanwhile stays
+                            log.warn("transaction detail: contact read failed ({}); retrying", cause.javaClass.simpleName)
+                            delay(ROW_READ_RETRY)
+                            true
+                        }
+                    } ?: flowOf(null)
                 }
                 .collect { _sdkContact.value = it }
         }

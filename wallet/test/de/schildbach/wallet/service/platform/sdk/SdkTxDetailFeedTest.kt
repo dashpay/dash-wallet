@@ -87,10 +87,28 @@ class SdkTxDetailFeedTest {
         advanceTimeBy(4_000)
         assertEquals(listOf(detail()), shown)
 
-        // Found: no more polling, only signals re-read it.
+        // Found: read once more after the first poll, then only signals re-read it.
         val readsWhenFound = reads
         advanceTimeBy(60_000)
-        assertEquals(readsWhenFound, reads)
+        assertEquals(readsWhenFound + 1, reads)
+        job.cancel()
+    }
+
+    @Test
+    fun `a change that lands before the signals are collected is read once more`() = runTest {
+        // A signal sent while the feed was starting is lost (the signals do not replay): the
+        // first detail found is read once more after the first poll.
+        var stored = detail(L1TxUiStatus.PENDING)
+        val shown = mutableListOf<SdkTxDetail>()
+        val job = launch {
+            sdkTxDetailFeed(load = { stored }, refreshSignals = emptyFlow(), firstPoll = 1.seconds)
+                .collect { shown += it }
+        }
+        runCurrent()
+        stored = detail(L1TxUiStatus.INSTANT_LOCKED) // its signal was missed
+        advanceTimeBy(1_001)
+
+        assertEquals(listOf(detail(L1TxUiStatus.PENDING), detail(L1TxUiStatus.INSTANT_LOCKED)), shown)
         job.cancel()
     }
 

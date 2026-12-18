@@ -65,4 +65,29 @@ class TransactionResultPaymentRequestAddressesTest {
         binding.paymentMemoContainer.performClick()
         assertEquals(View.GONE, binding.outputsContainer.visibility)
     }
+
+    @Test
+    fun `addresses drawn after the payee stay hidden, and the first tap reveals them`() {
+        val (binder, binding) = binderAndBinding()
+        binder.setPaymentMemo("Merchant", "Example CA")
+
+        // drawing the transaction's addresses sets their visibility from their content
+        binder.bindSdkDetail(
+            de.schildbach.wallet.service.platform.sdk.SdkTxDetail(
+                txIdDisplayHex = "ab".repeat(32),
+                netAmountDuffs = -100_226L,
+                feeDuffs = 226L,
+                timestampMs = 1_700_000_000_000L,
+                status = de.schildbach.wallet.service.platform.sdk.L1TxUiStatus.PENDING,
+                direction = de.schildbach.wallet.service.platform.sdk.L1TxUiDirection.OUTGOING,
+                inputAddresses = listOf("yMY5bqWcknGy5xYBHSsh2xvHZiJsRucjuy"),
+                outputAddresses = listOf("yWdXnYxGbouNoo8yMvcbZmZ3Gdp6BpySxL"),
+                hasOpReturn = false
+            )
+        )
+        assertEquals(View.GONE, binding.outputsContainer.visibility)
+
+        binding.paymentMemoContainer.performClick()
+        assertEquals(View.VISIBLE, binding.outputsContainer.visibility)
+    }
 }

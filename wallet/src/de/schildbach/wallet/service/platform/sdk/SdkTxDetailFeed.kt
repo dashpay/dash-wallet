@@ -40,7 +40,9 @@ internal val SDK_TX_DETAIL_MAX_POLL: Duration = 15.seconds
  * while its latest read found nothing, also on a timer that starts at [firstPoll] and doubles up
  * to [maxPoll]. So a sheet opened before the SDK has recorded a fresh send fills in when the row
  * lands instead of staying blank, a read that failed after a signal is retried rather than left
- * stale until the next signal, and a missed signal costs at most one poll.
+ * stale until the next signal, and a missed signal costs at most one poll. The first detail
+ * found is also read once more after [firstPoll], in case a change landed before the signals'
+ * collector subscribed.
  *
  * Emits only details [load] found, and only when one differs from the last emitted: a later
  * null (a failed read, a removed row) keeps what is shown. Never completes on its own; collect
@@ -56,6 +58,9 @@ fun sdkTxDetailFeed(
     launch { refreshSignals.collect { wake.trySend(Unit) } }
     var last: SdkTxDetail? = null
     var poll = firstPoll
+    // The signals' collector may subscribe after a change already landed: the first detail
+    // found is read once more after [firstPoll], whatever the signals say.
+    var reconciled = false
     while (true) {
         val detail = load()
         if (detail != null && detail != last) {
@@ -65,6 +70,10 @@ fun sdkTxDetailFeed(
         if (detail == null) {
             withTimeoutOrNull(poll) { wake.receive() }
             poll = minOf(poll * 2, maxPoll)
+        } else if (!reconciled) {
+            reconciled = true
+            poll = firstPoll
+            withTimeoutOrNull(firstPoll) { wake.receive() }
         } else {
             poll = firstPoll
             wake.receive()

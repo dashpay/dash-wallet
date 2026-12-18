@@ -245,6 +245,9 @@ class TransactionResultViewBinder(
         } else {
             binding.fiatValue.isVisible = false
         }
+        // The addresses drawn above set their own visibility: a payment request keeps them as
+        // the user left them.
+        applyPaymentAddressVisibility()
     }
 
     /**
@@ -257,19 +260,31 @@ class TransactionResultViewBinder(
      */
     private var paymentAddressesShown = false
 
+    /** Whether this sheet shows a payment request's payee ([setPaymentMemo]) over its addresses. */
+    private var paymentRequestShown = false
+
     fun setPaymentMemo(payeeName: String?, payeeSecuredBy: String?) {
         if (payeeName == null) return
+        paymentRequestShown = true
         binding.paymentMemo.text = payeeName
         binding.paymentMemoContainer.visibility = View.VISIBLE
         binding.payeeSecuredBy.text = payeeSecuredBy
         binding.payeeVerifiedByContainer.visibility = View.VISIBLE
-        binding.outputsContainer.isVisible = paymentAddressesShown
-        binding.inputsContainer.isVisible = paymentAddressesShown
+        applyPaymentAddressVisibility()
         binding.paymentMemoContainer.setOnClickListener {
             paymentAddressesShown = !paymentAddressesShown
-            binding.outputsContainer.isVisible = paymentAddressesShown
-            binding.inputsContainer.isVisible = paymentAddressesShown
+            applyPaymentAddressVisibility()
         }
+    }
+
+    /**
+     * A payment request's addresses as the user left them, revealed or not. Applied again after
+     * anything that draws the addresses, which sets their visibility from their content.
+     */
+    private fun applyPaymentAddressVisibility() {
+        if (!paymentRequestShown) return
+        binding.outputsContainer.isVisible = paymentAddressesShown
+        binding.inputsContainer.isVisible = paymentAddressesShown
     }
 
     /**
@@ -350,6 +365,7 @@ class TransactionResultViewBinder(
             bindSdkAddresses(detail, isSent, shieldRecipient, inflater)
         }
         sdkTopUpState?.let { (error, completed) -> setSdkTopUpState(error, completed) }
+        applyPaymentAddressVisibility()
     }
 
     private fun bindSdkAddresses(
@@ -979,6 +995,7 @@ class TransactionResultViewBinder(
     ) {
         binding.transactionOutputOpReturnsContainer.removeAllViews()
         setReturns(transactionVersion, transactionType, outputAddresses, outputAssetLocks, LayoutInflater.from(context), error, completed)
+        applyPaymentAddressVisibility()
     }
 }
 

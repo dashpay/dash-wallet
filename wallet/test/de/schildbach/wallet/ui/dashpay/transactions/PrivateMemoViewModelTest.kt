@@ -18,11 +18,15 @@ package de.schildbach.wallet.ui.dashpay.transactions
 
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule
 import de.schildbach.wallet.util.toTxId
+import androidx.lifecycle.viewModelScope
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -30,10 +34,13 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.bitcoinj.core.Sha256Hash
 import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.money.Coin
 import org.dash.wallet.common.services.TransactionMetadataProvider
+import org.dash.wallet.common.transactions.TransactionCategory
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -67,8 +74,11 @@ class PrivateMemoViewModelTest {
         viewModel.init(txId)
 
         viewModel.memo.value = "rent"
-        stored.complete(TransactionMetadata(txId.toTxId(), 0L, org.dash.wallet.common.money.Coin.ZERO, org.dash.wallet.common.transactions.TransactionCategory.Sent, memo = "old"))
-        withTimeout(5_000) { while (viewModel.canSave.value != true) kotlinx.coroutines.delay(10) }
+        stored.complete(
+            TransactionMetadata(txId.toTxId(), 0L, Coin.ZERO, TransactionCategory.Sent, memo = "old")
+        )
+        // the load has finished, its result applied
+        withTimeout(5_000) { viewModel.viewModelScope.coroutineContext.job.children.toList().joinAll() }
 
         assertEquals("rent", viewModel.memo.value)
         assertTrue(viewModel.canSave.value == true)
@@ -85,6 +95,9 @@ class PrivateMemoViewModelTest {
         viewModel.memo.value = "rent"
         viewModel.saveMemo()
 
-        assertNotEquals(Thread.currentThread(), savedOn)
+        coVerify(exactly = 1) { metadataProvider.setTransactionMemo(txId.toTxId(), "rent", any()) }
+        val thread = savedOn
+        assertNotNull("saved", thread)
+        assertNotEquals(Thread.currentThread(), thread)
     }
 }

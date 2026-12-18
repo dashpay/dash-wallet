@@ -167,6 +167,8 @@ class TransactionResultActivity : LockScreenActivity() {
     private var pendingFinishOnSheetDismiss = false
     /** The SDK sheet has been bound in this activity instance ([bindSdkSheet]). */
     private var sdkSheetBound = false
+    /** The top-up credited-state lookup in flight, superseded by the next `topups` change. */
+    private var topUpLookup: kotlinx.coroutines.Job? = null
     private lateinit var binding: ActivitySuccessfulTransactionBinding
     private lateinit var contentBinding: TransactionResultContentBinding
     @Inject
@@ -257,7 +259,9 @@ class TransactionResultActivity : LockScreenActivity() {
         }
 
         viewModel.topUpStatus(txId).observe(this) { _ ->
-            lifecycleScope.launch {
+            // One lookup at a time: an older one finishing last must not put back a stale state.
+            topUpLookup?.cancel()
+            topUpLookup = lifecycleScope.launch {
                 // A legacy top-up's `topups` row, or the SDK's recovery queue for an SDK top-up
                 // (lock still queued = pending, gone = credited): see topUpCredited.
                 viewModel.topUpComplete = viewModel.topUpCredited(txId) == true

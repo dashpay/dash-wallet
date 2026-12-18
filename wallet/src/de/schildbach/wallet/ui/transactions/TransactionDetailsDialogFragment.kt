@@ -76,6 +76,8 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
     private val binding by viewBinding(TransactionDetailsDialogBinding::bind)
     private lateinit var contentBinding: TransactionResultContentBinding
     private lateinit var transactionResultViewBinder: TransactionResultViewBinder
+    /** The top-up credited-state lookup in flight, superseded by the next `topups` change. */
+    private var topUpLookup: kotlinx.coroutines.Job? = null
     private val viewModel: TransactionResultViewModel by viewModels()
 
     @Inject lateinit var configuration: Configuration
@@ -213,7 +215,9 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
         }
 
         viewModel.topUpStatus(txId).observe(this) { _ ->
-            lifecycleScope.launch {
+            // One lookup at a time: an older one finishing last must not put back a stale state.
+            topUpLookup?.cancel()
+            topUpLookup = lifecycleScope.launch {
                 // A legacy top-up's `topups` row, or the SDK's recovery queue for an SDK top-up
                 // (lock still queued = pending, gone = credited): see topUpCredited.
                 viewModel.topUpComplete = viewModel.topUpCredited(txId) == true
