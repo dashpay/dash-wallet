@@ -248,7 +248,7 @@ class TxMetadataTiedRestoreTest {
                 override suspend fun <T> withBatchedImport(txIds: Collection<TxId>, block: suspend () -> T) = block()
                 override fun fetchPlatformIcon(txId: TxId, iconUrl: String) = Unit
                 override suspend fun syncPlatformMetadata(
-                    txId: TxId, metadata: TransactionMetadata, giftCard: GiftCard?, fillMissingOnly: Boolean
+                    txId: TxId, metadata: TransactionMetadata, giftCard: GiftCard?, fillMissingOnly: Boolean, memoPresent: Boolean
                 ) {
                     val progress = restore.status.value
                     assertEquals(Phase.IMPORTING, progress.phase)
@@ -343,7 +343,7 @@ class TxMetadataTiedRestoreTest {
                     val provider = object : TransactionMetadataProvider by app.metadataProvider() {
                         override suspend fun <T> withBatchedImport(txIds: Collection<TxId>, block: suspend () -> T) = block()
                         override suspend fun syncPlatformMetadata(
-                            txId: TxId, metadata: TransactionMetadata, giftCard: GiftCard?, fillMissingOnly: Boolean
+                            txId: TxId, metadata: TransactionMetadata, giftCard: GiftCard?, fillMissingOnly: Boolean, memoPresent: Boolean
                         ) {
                             assertEquals(metadata.memo == "memo 2", fillMissingOnly)
                             db.transactionMetadataDao().insert(metadata)

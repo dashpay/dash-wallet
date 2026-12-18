@@ -431,6 +431,46 @@ adb -s "$SERIAL" shell am instrument -w \
 
 The focused JVM run passed 384 tests, including [owner and key selection](../wallet/test/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataIdentityTest.kt), [restore without a legacy contact identity](../wallet/test/de/schildbach/wallet/service/platform/PlatformSyncIntegrityPassTest.kt), binder, pagination, codec and journal checks. The Android suite also passed the 101-document timestamp tie, publish status and diagnostic privacy checks.
 
+## Run 71 memo clear and reset, 2026-12-18
+
+[D-71S5-01](https://github.com/HashEngineering/dash-wallet-qa/blob/master/docs/defects/D-71S5-01.md)
+and [D-71S5-02](https://github.com/HashEngineering/dash-wallet-qa/blob/master/docs/defects/D-71S5-02.md)
+share a cause. Restore stored an explicit empty memo but treated it as an omitted field when
+updating the visible transaction. A later Past save could then publish the stale display value.
+
+The wallet now preserves the difference between an omitted memo and a clear. A one-time Room
+repair clears previously imported stale text only when it matches a prior Platform value, the
+latest memo is empty and no memo edit is queued. The Past scan will not infer a new note over a
+clear. An explicit new local edit still goes through the change queue. The wallet cannot distinguish
+an old note **already republished** by an affected build from an intentional new edit. Clear that
+note again on a fixed build.
+
+### Testnet regression
+
+Use [TxMetadataMemoClearTest](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataMemoClearTest.kt)
+on two disposable testnet wallets with the same funded owner, an empty queue and automatic publishing
+disabled. Pass the same `memoOwner` and fresh `memoRun` UUID throughout. Set `memoPhase` for each invocation.
+
+| Device and phase | Required result |
+| --- | --- |
+| A `seed`, B `receive` | One note is published and visible on both devices. |
+| A `clear`, B and A `verify` | Both see exactly the original and the clear, with a blank visible row and an empty queue. |
+| B `save` | A stale display value passed through the Past comparison queues no memo. The real Save data and reset wallet dialog publishes a separate service edit. The third document omits the memo. |
+| A `replay`, clean B `fresh` | The service edit is present and the memo remains blank. The fresh check requires no pre-existing transaction or document rows for the fixture. |
+
+The test uses a synthetic transaction and excludes unrelated wallet history. The committed test
+stops at the dialog's successful handoff so a routine run cannot wipe a wallet. For the December 18
+int05 run, a temporary device-only check called the production wipe on the disposable reader after
+the save and verified wallet removal and completion of the wipe marker. The writer then read back
+exactly three fixture documents. A clean emulator copy bound the same seed to an empty int05 SDK
+store, rediscovered the identity and restored all 18 owner documents with zero skipped in an
+isolated database. Replaying the three fixture documents into empty wallet rows preserved the
+service edit and the empty memo, including the transaction list projection. The original run 71
+build used int06. This check covered the sync and reset paths on the branch's int05 pin.
+
+Testnet run UUID `4c606324-ccd5-43a9-9696-96ade3087a72`. The focused checks passed with 381 wallet
+JVM tests, five codec tests and six Android regression tests in addition to the live checks.
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures

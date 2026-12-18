@@ -367,7 +367,8 @@ class WalletTransactionMetadataProvider @Inject constructor(
         txId: TxId,
         metadata: TransactionMetadata,
         giftCard: GiftCard?,
-        fillMissingOnly: Boolean
+        fillMissingOnly: Boolean,
+        memoPresent: Boolean
     ) {
         // Pass the platform row as the fallback. Without it, a transaction the
         // HELD dashj wallet does not hold — post-cutover that is essentially
@@ -386,7 +387,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 taxCategory = preferred.taxCategory ?: fallback.taxCategory,
                 currencyCode = rate.currencyCode,
                 rate = rate.rate,
-                memo = preferred.memo.ifEmpty { fallback.memo },
+                memo = when {
+                    !memoPresent -> existing.memo
+                    // A late clear can replace the previous remote note, but not a local-only edit.
+                    fillMissingOnly && existing.memo.isNotEmpty() &&
+                        (metadata.memo.isNotEmpty() || transactionMetadataDocumentDao.getTransactionMemo(txId) != existing.memo) ->
+                        existing.memo
+                    else -> metadata.memo
+                },
                 service = preferred.service ?: fallback.service,
                 timestamp = preferred.timestamp.takeIf { it != 0L } ?: fallback.timestamp
             )
@@ -639,7 +647,12 @@ class WalletTransactionMetadataProvider @Inject constructor(
             } else if (metadata.memo.isNotBlank() && tx.memo != null) {
                 log.info("Skipped memo already set on transaction")
             } else if (metadata.memo.isBlank() && tx.memo != null) {
-                setTransactionMemo(tx.txId.toTxId(), tx.memo!!)
+                // A legacy transaction can still carry the note that Platform explicitly cleared.
+                val id = tx.txId.toTxId()
+                if (transactionMetadataDocumentDao.getTransactionMemo(id) != "" &&
+                    transactionMetadataChangeCacheDao.latestQueuedMemo(id) != "") {
+                    setTransactionMemo(id, tx.memo!!)
+                }
             }
 
             // sync service name

@@ -14,6 +14,10 @@ import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus.Phase
 import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus.Result
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataDocument
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
+import de.schildbach.wallet.service.WalletTransactionMetadataProvider
+import org.dash.wallet.common.money.Coin
+import org.dash.wallet.common.transactions.TransactionCategory
+import io.mockk.every
 import io.mockk.coEvery
 import io.mockk.mockk
 import kotlinx.coroutines.CancellationException
@@ -47,6 +51,7 @@ class TxMetadataRestoreTest {
     @Test
     fun failedFetchRetriesAndConcurrentRefreshUsesTheCompletedScan() = runBlocking {
         val documents = mockk<TransactionMetadataDocumentDao>()
+        coEvery { documents.repairIgnoredMemoClears() } returns 0
         coEvery { documents.countAllRequests() } returns 1
         coEvery { documents.getLastTimestamp() } returns 100L
         val restore = TxMetadataRestore(mockk(), mockk(), documents)
@@ -97,6 +102,7 @@ class TxMetadataRestoreTest {
     fun failedIncrementalPageReplacesPriorSuccessAndKeepsTheOverlapForRetry() = runBlocking {
         prefs[checkpoint] = 0L
         val documents = mockk<TransactionMetadataDocumentDao>()
+        coEvery { documents.repairIgnoredMemoClears() } returns 0
         val latest = System.currentTimeMillis() - 1000
         coEvery { documents.countAllRequests() } returns 1
         coEvery { documents.getLastTimestamp() } returns latest
@@ -126,6 +132,7 @@ class TxMetadataRestoreTest {
     @Test
     fun incompleteDocumentsAndFailedCheckpointAreNeverSuccessful() = runBlocking {
         val documents = mockk<TransactionMetadataDocumentDao>()
+        coEvery { documents.repairIgnoredMemoClears() } returns 0
         coEvery { documents.countAllRequests() } returns 0
         val restore = TxMetadataRestore(mockk(), mockk(), documents)
         val failure = IOException("could not record completion")
@@ -151,6 +158,7 @@ class TxMetadataRestoreTest {
     @Test
     fun unreadableOnlyHistoryKeepsItsWindowAndRetryIdsAcrossRestarts() = runBlocking {
         val documents = mockk<TransactionMetadataDocumentDao>()
+        coEvery { documents.repairIgnoredMemoClears() } returns 0
         coEvery { documents.countAllRequests() } returns 0
         suspend fun sweep(owner: String, expected: Long, ids: Set<String>) {
             val restore = TxMetadataRestore(mockk(), mockk(), documents)
@@ -175,6 +183,7 @@ class TxMetadataRestoreTest {
     @Test
     fun failedJournalWritePreventsImportAndFailedCheckpointRetainsRecoveredId() = runBlocking {
         val documents = mockk<TransactionMetadataDocumentDao>()
+        coEvery { documents.repairIgnoredMemoClears() } returns 0
         coEvery { documents.countAllRequests() } returns 1
         coEvery { documents.getLastTimestamp() } returns 100L
         val restore = TxMetadataRestore(mockk(), mockk(), documents)
@@ -203,6 +212,104 @@ class TxMetadataRestoreTest {
     }
 
     @Test
+    fun clearedMemoSurvivesRefreshAndOnlyANewerEditCanReplaceIt() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
+            .allowMainThreadQueries().build()
+        try {
+            val rows = db.transactionMetadataDao()
+            val docs = db.transactionMetadataDocumentDao()
+            val queue = db.transactionMetadataCacheDao()
+            val provider = WalletTransactionMetadataProvider(
+                rows, db.addressMetadataDao(), db.iconBitmapDao(), mockk { every { wallet } returns null },
+                db.giftCardDao(), db.transactionRecordsDao(), db.swapOrderDao(), queue, docs, config, mockk()
+            )
+            val restore = TxMetadataRestore(provider, queue, docs)
+            val id = TxId.of("edited".toByteArray())
+            rows.insert(TransactionMetadata(id, 1, Coin.ZERO, TransactionCategory.Sent))
+            suspend fun receive(t: Long, value: String?) {
+                val doc = SdkTxMetadataDocument("memo-$t", t, t, 1, 1, byteArrayOf())
+                restore.restore("owner", config) { _, _ ->
+                    mapOf(doc to listOf(TxMetadataItem(id.bytes.reversedArray(), memo = value, service = "control")))
+                }
+            }
+            receive(100, "old")
+            receive(110, null)
+            assertEquals("old", rows.load(id)?.memo)
+            receive(120, "")
+            assertEquals("", docs.getTransactionMemo(id))
+            assertEquals("", rows.load(id)?.memo)
+            receive(130, null)
+            receive(115, "late old note")
+            receive(120, "")
+            assertEquals("", rows.load(id)?.memo)
+            assertEquals("control", rows.load(id)?.service)
+            val legacy = mockk<org.bitcoinj.core.Transaction> {
+                every { txId } returns org.bitcoinj.core.Sha256Hash.wrap(id.bytes)
+                every { exchangeRate } returns null
+                every { memo } returns "old"
+            }
+            provider.syncTransaction(legacy)
+            assertEquals("", rows.load(id)?.memo)
+            assertTrue(queue.load().isEmpty())
+            receive(140, "replacement")
+            assertEquals("replacement", rows.load(id)?.memo)
+            receive(200, null)
+            receive(145, "") // Point retry behind the watermark, newer than the last memo.
+            assertEquals("", rows.load(id)?.memo)
+            rows.updateMemo(id, "local")
+            queue.insertMemo(id, "local", 160L)
+            receive(150, "")
+            assertEquals("local", rows.load(id)?.memo)
+            assertEquals("local", queue.load().single().memo)
+            assertEquals("", docs.getTransactionMemo(id))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun upgradeRepairsOnlyKnownStaleMemosOnceWithoutRefetching() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
+            .allowMainThreadQueries().build()
+        try {
+            val rows = db.transactionMetadataDao()
+            val docs = db.transactionMetadataDocumentDao()
+            val queue = db.transactionMetadataCacheDao()
+            val restore = TxMetadataRestore(mockk(), queue, docs)
+            suspend fun fixture(name: String, displayed: String): TxId {
+                val id = TxId.of(name.toByteArray())
+                rows.insert(TransactionMetadata(id, 1, Coin.ZERO, TransactionCategory.Sent, memo = displayed))
+                docs.insert(TransactionMetadataDocument("note", 10, id, memo = "old"))
+                docs.insert(TransactionMetadataDocument("clear", 20, id, memo = ""))
+                docs.insert(TransactionMetadataDocument("unrelated", 30, id, service = "control"))
+                return id
+            }
+            val stale = fixture("stale", "old")
+            val local = fixture("local", "local only")
+            val queued = fixture("queued", "old")
+            val replaced = fixture("replaced", "old")
+            queue.insertMemo(queued, "old", 40)
+            docs.insert(TransactionMetadataDocument("new", 40, replaced, memo = "old"))
+            prefs[checkpoint] = 40L
+            suspend fun sweep() = restore.restore("owner", config) { since, _ ->
+                assertEquals(40L, since)
+                emptyMap()
+            }
+            sweep()
+            assertEquals("", rows.load(stale)?.memo)
+            assertEquals("local only", rows.load(local)?.memo)
+            assertEquals("old", rows.load(queued)?.memo)
+            assertEquals("old", rows.load(replaced)?.memo)
+            assertEquals(queued, queue.load().single().txId)
+            rows.updateMemo(stale, "old")
+            sweep()
+            assertEquals("old", rows.load(stale)?.memo)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun cancellationBeforeLastRecordRollsBackOnlyThatDocument() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
             .allowMainThreadQueries().build()
@@ -218,7 +325,7 @@ class TxMetadataRestoreTest {
                 }
 
                 override suspend fun syncPlatformMetadata(
-                    txId: TxId, metadata: TransactionMetadata, giftCard: GiftCard?, fillMissingOnly: Boolean
+                    txId: TxId, metadata: TransactionMetadata, giftCard: GiftCard?, fillMissingOnly: Boolean, memoPresent: Boolean
                 ) {
                     db.transactionMetadataDao().insert(metadata)
                     cards.insertGiftCard(checkNotNull(giftCard))

@@ -45,7 +45,7 @@ interface TransactionMetadataDocumentDao {
         apply(importedTxIds(id).toSet())
     }
 
-    @Query("SELECT * FROM transaction_metadata_platform ORDER BY timestamp")
+    @Query("SELECT * FROM transaction_metadata_platform ORDER BY timestamp, rowid")
     suspend fun load(): List<TransactionMetadataDocument>
 
     @Query("SELECT COUNT(*) FROM transaction_metadata_platform WHERE id = :id")
@@ -66,10 +66,33 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND memo is NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getTransactionMemo(txId: TxId): String?
+
+    @Query("SELECT MAX(timestamp) FROM transaction_metadata_platform WHERE txId = :txId AND memo IS NOT NULL")
+    suspend fun lastMemoTimestamp(txId: TxId): Long?
+
+    // Older builds recorded the clear but kept displaying the previous Platform memo.
+    // Repair only a known stale value, never an unrelated local note or a queued edit.
+    @Query("""
+        UPDATE transaction_metadata SET memo = ''
+        WHERE memo != ''
+          AND txId IN (SELECT txId FROM transaction_metadata_platform WHERE memo = '')
+          AND NOT EXISTS (
+              SELECT 1 FROM transaction_metadata_cache c
+              WHERE c.txId = transaction_metadata.txId AND c.memo IS NOT NULL
+          )
+          AND (SELECT p.memo FROM transaction_metadata_platform p
+               WHERE p.txId = transaction_metadata.txId AND p.memo IS NOT NULL
+               ORDER BY p.timestamp DESC, p.rowid DESC LIMIT 1) = ''
+          AND EXISTS (
+              SELECT 1 FROM transaction_metadata_platform old
+              WHERE old.txId = transaction_metadata.txId AND old.memo = transaction_metadata.memo
+          )
+    """)
+    suspend fun repairIgnoredMemoClears(): Int
 
     @Query("""
         SELECT service 
@@ -190,6 +213,6 @@ interface TransactionMetadataDocumentDao {
     @Query("DELETE FROM transaction_metadata_platform")
     suspend fun clear()
 
-    @Query("SELECT * FROM transaction_metadata_platform WHERE txId = :txId")
+    @Query("SELECT * FROM transaction_metadata_platform WHERE txId = :txId ORDER BY timestamp, rowid")
     suspend fun getTransactionMetadata(txId: TxId): List<TransactionMetadataDocument>
 }

@@ -54,6 +54,9 @@ interface TransactionMetadataChangeCacheDao {
     @Query("SELECT COUNT(1) FROM transaction_metadata_cache WHERE txid = :txId;")
     suspend fun exists(txId: TxId): Boolean
 
+    @Query("SELECT memo FROM transaction_metadata_cache WHERE txId = :txId AND memo IS NOT NULL ORDER BY cacheTimestamp DESC, id DESC LIMIT 1")
+    suspend fun latestQueuedMemo(txId: TxId): String?
+
     @Query("SELECT * FROM transaction_metadata_cache WHERE txid = :txId")
     suspend fun load(txId: TxId): TransactionMetadataCacheItem?
 

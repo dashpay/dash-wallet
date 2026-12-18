@@ -2176,7 +2176,6 @@ class PlatformSynchronizationService @Inject constructor(
         // for every SDK-owned wallet, so this loop had nothing to iterate and a
         // "Past" upload silently published nothing even when it was reachable.
         val txes = walletSeam.getTransactions().toList()
-        var itemsToSave = 0
         // One SDK batch for the transactions this upload reads that only the SDK
         // store holds; see TransactionMetadataProvider.withBatchedImport.
         val eligibleTxIds = txes.filter { it.updateTimeMillis >= alreadySaved }
@@ -2184,26 +2183,7 @@ class PlatformSynchronizationService @Inject constructor(
         transactionMetadataProvider.withBatchedImport(eligibleTxIds) {
             txes.forEachIndexed { i, tx ->
                 if (tx.updateTimeMillis >= alreadySaved) {
-                    val txHash = Sha256Hash.wrap(tx.txId)
-                    transactionMetadataProvider.getTransactionMetadata(txHash.toTxId())?.let { metadata ->
-                        val giftCard = giftCardDao.getCardForTransaction(txHash.bytes)
-
-                        // make sure it is not already saved?
-
-                        val previouslySaved = transactionMetadataDocumentDao.getTransactionMetadata(txHash.toTxId())
-
-                        val saved = mergeTransactionMetadataDocuments(txHash, previouslySaved)
-
-                        val metadataItem = TransactionMetadataCacheItem(
-                            metadata,
-                            giftCard.firstOrNull()
-                        )
-                        val diff = metadataItem - saved
-                        if (diff.isNotEmpty() && !transactionMetadataChangeCacheDao.has(diff)) {
-                            transactionMetadataChangeCacheDao.insert(diff)
-                        }
-                        itemsToSave++
-                    }
+                    queuePastMetadata(Sha256Hash.wrap(tx.txId))
                     progressListener.invoke(i * 100 / txes.size.coerceAtLeast(1) / 2)
                 }
             }
@@ -2213,6 +2193,20 @@ class PlatformSynchronizationService @Inject constructor(
             progressListener.invoke(50 + progress / 2)
         }
         return itemsSaved
+    }
+
+    internal suspend fun queuePastMetadata(txHash: Sha256Hash) {
+        val id = txHash.toTxId()
+        val metadata = transactionMetadataProvider.getTransactionMetadata(id) ?: return
+        val giftCard = giftCardDao.getCardForTransaction(txHash.bytes).firstOrNull()
+        val saved = mergeTransactionMetadataDocuments(txHash, transactionMetadataDocumentDao.getTransactionMetadata(id))
+        val diff = TransactionMetadataCacheItem(metadata, giftCard) - saved
+        // A new user memo has its own queue row. Never infer one from a stale display
+        // value over a known clear during Past or Save data and reset.
+        if (saved.memo == "") diff.memo = null
+        if (diff.isNotEmpty() && !transactionMetadataChangeCacheDao.has(diff)) {
+            transactionMetadataChangeCacheDao.insert(diff)
+        }
     }
 
     private val metadataPublishMutex = Mutex()

@@ -24,6 +24,7 @@ interface TxMetadataTestEntryPoint {
     fun diagnosticSyncState(): DashjDiagnosticSyncState
     fun shadowSync(): L1ShadowSyncService
     fun database(): AppDatabase
+    fun platformSync(): PlatformSyncService
     fun metadataProvider(): TransactionMetadataProvider
     fun config(): DashPayConfig
     fun sdkService(): DashSdkService

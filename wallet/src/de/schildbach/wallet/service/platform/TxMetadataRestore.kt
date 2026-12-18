@@ -18,6 +18,7 @@
 package de.schildbach.wallet.service.platform
 
 import android.text.format.DateUtils
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import com.google.common.base.Stopwatch
@@ -134,6 +135,8 @@ internal class TxMetadataRestore(
         // Discover those once. The timestamp also covers histories with no importable rows.
         val checkpoint = longPreferencesKey("tx_metadata_restore_v2_$owner")
         val retryKey = stringSetPreferencesKey("tx_metadata_unreadable_$owner")
+        val memoRepair = booleanPreferencesKey("tx_metadata_memo_clears_$owner")
+        val repairNeeded = config.getPreservingErrors(memoRepair) != true
         val scannedThrough = config.getPreservingErrors(checkpoint)
         val retryIds = config.getPreservingErrors(retryKey).orEmpty()
         val progress = readProgress(retryIds)
@@ -153,6 +156,7 @@ internal class TxMetadataRestore(
         val remaining = journal.toMutableSet()
         if (remaining.isNotEmpty()) items.keys.forEach { remaining.remove(it.id) }
         report { it.copy(phase = Phase.PREPARING, fetched = maxOf(it.fetched, items.size), skipped = remaining.size) }
+        if (repairNeeded) documents.repairIgnoredMemoClears()
         val pending = pendingTxMetadata(items) { documents.importedTxIds(it.id).toSet() }
         report { it.copy(phase = Phase.IMPORTING, pending = pending.size) }
         var applied = 0
@@ -188,9 +192,10 @@ internal class TxMetadataRestore(
         report { it.copy(phase = Phase.FINALIZING) }
         currentCoroutineContext().ensureActive()
         val through = maxOf(latest, progress.latestPageTimestamp)
-        if (through != scannedThrough || remaining != journal) {
+        if (repairNeeded || through != scannedThrough || remaining != journal) {
             config.editPreferences { prefs ->
                 prefs[checkpoint] = through
+                if (repairNeeded) prefs[memoRepair] = true
                 if (remaining.isEmpty()) prefs.remove(retryKey) else prefs[retryKey] = remaining
             }
         }
@@ -206,6 +211,10 @@ internal class TxMetadataRestore(
     ): String? {
         // findAfter already restricts both the transaction ID and the timestamp.
         val edits = changes.findAfter(txId, doc.updatedAt)
+        // Older point retries and historical gap fills must not undo a later clear (or edit).
+        val memo = item.memo?.takeIf {
+            edits.none { it.memo != null } && (documents.lastMemoTimestamp(txId) ?: Long.MIN_VALUE) <= doc.updatedAt
+        }
         val category = item.taxCategory?.let { TaxCategory.fromValue(it) }
         val hasRate = item.exchangeRate != null && item.currencyCode != null
         val applyRate = hasRate && edits.none { it.rate != null && it.currencyCode != null }
@@ -215,7 +224,7 @@ internal class TxMetadataRestore(
             taxCategory = category.takeUnless { edits.any { it.taxCategory != null } },
             currencyCode = item.currencyCode.takeIf { applyRate },
             rate = item.exchangeRate?.toString()?.takeIf { applyRate },
-            memo = item.memo.takeUnless { edits.any { it.memo != null } }.orEmpty(),
+            memo = memo.orEmpty(),
             service = item.service.takeUnless { edits.any { it.service != null } }
         )
         val card = GiftCard(
@@ -233,7 +242,7 @@ internal class TxMetadataRestore(
             index = item.index ?: 0,
             redeemUrlChallenge = item.giftCardChallenge.takeUnless { edits.any { it.giftCardChallenge != null } }
         )
-        provider.syncPlatformMetadata(txId, metadata, card, fillMissingOnly = historical)
+        provider.syncPlatformMetadata(txId, metadata, card, fillMissingOnly = historical, memoPresent = memo != null)
         documents.insert(
             TransactionMetadataDocument(
                 doc.id, doc.updatedAt, txId, sentTimestamp = item.timestamp, taxCategory = category,
