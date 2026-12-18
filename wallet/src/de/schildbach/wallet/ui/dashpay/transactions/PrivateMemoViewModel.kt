@@ -67,6 +67,9 @@ class PrivateMemoViewModel @Inject constructor(
     /** The user has edited the note ([onMemoEdited]), even back to empty: the stored one is not loaded over it. */
     private var memoEdited = false
 
+    /** The initial load ([init]), which can create the metadata row: a save waits for it. */
+    private var loadJob: kotlinx.coroutines.Job? = null
+
     private val isMemoChanged: Boolean
         get() = memo.value != initialMemo
 
@@ -80,7 +83,7 @@ class PrivateMemoViewModel @Inject constructor(
             canSave.value = isMemoChanged && it.length <= MAX_MEMO_CHARS
         }
 
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             // Off the main thread: making a missing row reads the dashj wallet, under its lock.
             val existing = withContext(Dispatchers.IO) { metadataProvider.getTransactionMetadata(txId.toTxId()) }
             if (existing != null) {
@@ -117,6 +120,8 @@ class PrivateMemoViewModel @Inject constructor(
     }
 
     suspend fun saveMemo() {
+        // The load may still be creating the row: a save that wrote first would be replaced by it.
+        loadJob?.join()
         if (isMemoChanged) {
             val txId = this.txId
             val memo = memo.value

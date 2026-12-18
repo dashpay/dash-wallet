@@ -558,8 +558,10 @@ class TransactionResultViewModel @Inject constructor(
             ).collect { detail -> publishSdkDetail(txId, detail) }
         }
         // A top-up's credits land after its lock: re-read on every refresh, not only when the
-        // detail changes (the detail carries no credited state).
-        followTopUpCredited(txId, merge(_sdkTxDetail.filterNotNull().take(1).map { }, refreshes)) {
+        // detail changes (the detail carries no credited state), and when the detail's
+        // classification changes (a top-up classified only on a later read).
+        val classified = _sdkTxDetail.filterNotNull().map { it.assetLockKind }.distinctUntilChanged().map { }
+        followTopUpCredited(txId, merge(classified, refreshes)) {
             _sdkTxDetail.value?.assetLockKind == AssetLockKind.TOPUP
         }
         viewModelScope.launch(Dispatchers.IO) {

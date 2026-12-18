@@ -27,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -100,6 +101,23 @@ class PrivateMemoViewModelTest {
 
         assertEquals("", viewModel.memo.value)
         assertTrue("clearing the stored note is a change", viewModel.canSave.value == true)
+    }
+
+    @Test
+    fun `a save waits for the initial load, which can create the row`() = runBlocking {
+        val stored = CompletableDeferred<TransactionMetadata?>()
+        coEvery { metadataProvider.getTransactionMetadata(txId.toTxId()) } coAnswers { stored.await() }
+        val viewModel = PrivateMemoViewModel(metadataProvider, mockk(relaxed = true))
+        viewModel.init(txId)
+        viewModel.onMemoEdited("rent")
+
+        val save = launch(Dispatchers.Default) { viewModel.saveMemo() }
+        kotlinx.coroutines.delay(200)
+        coVerify(exactly = 0) { metadataProvider.setTransactionMemo(any(), any(), any()) }
+
+        stored.complete(null)
+        withTimeout(5_000) { save.join() }
+        coVerify(exactly = 1) { metadataProvider.setTransactionMemo(txId.toTxId(), "rent", any()) }
     }
 
     @Test

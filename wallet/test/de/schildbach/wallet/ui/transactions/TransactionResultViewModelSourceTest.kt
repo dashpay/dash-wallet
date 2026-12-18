@@ -462,6 +462,24 @@ class TransactionResultViewModelSourceTest {
     }
 
     @Test
+    fun `a detail classified as a top-up only on a later read gets its credited state`() {
+        var stored = detail() // not classified yet
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } answers { stored }
+        every { topUpsDao.observe(txId) } returns flowOf(null)
+        coEvery { assetLockKindResolver.kindFor(txId.toString()) } returns AssetLockKind.TOPUP
+        coEvery { sdkTopUpRecoveryService.isTopUpPending(txId.toString()) } returns false
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, awaitSdkRow = true)
+        vm.sdkTxDetail.awaitValue()
+
+        stored = detail().copy(assetLockKind = AssetLockKind.TOPUP)
+        row.value = displayRow(statusText = "Sent") // the next read classifies it
+
+        runBlocking { withTimeout(5_000) { vm.topUpCreditedState.first { it == true } } }
+    }
+
+    @Test
     fun `a credited top-up stays credited when a later read cannot tell`() {
         coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail().copy(assetLockKind = AssetLockKind.TOPUP)
         every { topUpsDao.observe(txId) } returns flowOf(TopUp(txId, "identity"))
