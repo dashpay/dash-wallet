@@ -27,6 +27,7 @@ import de.schildbach.wallet.service.platform.sdk.detectSendDestination
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
@@ -35,13 +36,28 @@ import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.payments.parsers.DashPaymentIntentParser
 import org.dash.wallet.common.util.Constants
 import org.dash.wallet.common.services.analytics.AnalyticsService
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
 import javax.inject.Inject
 
 /**
- * @property showSendToUsername the user has an identity, so they can pick a contact.
+ * @property showSendToUsername Send to username is offered: the user has an identity (they can
+ *   pick a contact), or any username can be paid privately ([payAnyUsername]).
+ * @property payAnyUsername Platform is supported and the shielded runtime is on
+ *   ([ContactPayChoiceGate]): Send to username opens the username search (MO-1245), with or
+ *   without an identity; otherwise it opens the contact picker, as before.
  * @property advancedMode the Settings "Advanced mode" switch; false (Basic mode) until read.
  */
-data class AdvancedSendUIState(val showSendToUsername: Boolean = false, val advancedMode: Boolean = false)
+data class AdvancedSendUIState(
+    val showSendToUsername: Boolean = false,
+    val payAnyUsername: Boolean = false,
+    val advancedMode: Boolean = false
+) {
+    companion object {
+        /** Whether Send to username shows: with an identity, or whenever any username can be paid. */
+        internal fun showsSendToUsername(hasIdentity: Boolean?, payAnyUsername: Boolean): Boolean =
+            hasIdentity == true || payAnyUsername
+    }
+}
 
 /** What a scanned QR code leads to on the Advanced Send tab. */
 sealed class AdvancedScanAction {
@@ -77,7 +93,8 @@ sealed class AdvancedScanAction {
 class AdvancedSendViewModel @Inject constructor(
     service: ExternalSendService,
     private val walletUIConfig: WalletUIConfig,
-    private val analytics: AnalyticsService
+    private val analytics: AnalyticsService,
+    private val contactPayChoiceGate: ContactPayChoiceGate
 ) : ViewModel() {
 
     companion object {
@@ -130,8 +147,17 @@ class AdvancedSendViewModel @Inject constructor(
     val uiState: StateFlow<AdvancedSendUIState> = _uiState.asStateFlow()
 
     init {
-        service.observeHasIdentity()
-            .onEach { has -> _uiState.update { it.copy(showSendToUsername = has == true) } }
+        combine(service.observeHasIdentity(), contactPayChoiceGate.observeEnabled()) { has, payAny ->
+            has to payAny
+        }
+            .onEach { (has, payAny) ->
+                _uiState.update {
+                    it.copy(
+                        showSendToUsername = AdvancedSendUIState.showsSendToUsername(has, payAny),
+                        payAnyUsername = payAny
+                    )
+                }
+            }
             .launchIn(viewModelScope)
 
         // A failed read emits false: Basic mode.

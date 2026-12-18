@@ -913,10 +913,22 @@
     <string name="contact_pay_choice_shielded_available">Private payment. The contact won\'t see who sent it.</string>
     <string name="contact_pay_choice_not_published">This contact has not published a shielded address</string>
     <string name="contact_pay_choice_username_moved">This contact\'s username now belongs to someone else</string>
+    <string name="contact_pay_choice_username_not_found">This username doesn\'t exist</string>
     <string name="contact_pay_choice_username_unknown">This contact\'s username is not known yet</string>
     <string name="contact_pay_choice_payment_pending">An earlier private payment to this contact is still being processed</string>
     <string name="contact_pay_choice_could_not_check">Could not be checked</string>
     <string name="contact_pay_choice_check_again">Check again</string>
     <string name="contact_pay_choice_close">Close</string>
     <string name="contact_pay_choice_shielded_coming_soon">Private payments to contacts are coming soon</string>
+
+    <!-- MO-1245: Send to username, any username (Figma 7352:51013) -->
+    <string name="send_to_username_title">Contacts</string>
+    <string name="send_to_username_field_label">Username</string>
+    <string name="send_to_username_placeholder">Search username or name</string>
+    <string name="send_to_username_section_contacts">Contacts</string>
+    <string name="send_to_username_section_others">Other users</string>
+    <string name="send_to_username_no_results">No usernames found</string>
+    <string name="send_to_username_error">Could not search usernames</string>
+    <string name="send_to_username_retry">Try again</string>
+    <string name="send_to_username_back">Back</string>
 </resources>

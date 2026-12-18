@@ -35,7 +35,7 @@ import org.slf4j.LoggerFactory
 import javax.inject.Inject
 
 /**
- * The pay choice of one contact (MO-1244).
+ * The pay choice of one recipient (MO-1244 contacts, MO-1245 any username).
  *
  * @property contactUserId the contact's identity id (base58); empty until [open].
  * @property username the contact's username, as the review resolves it.
@@ -48,14 +48,16 @@ data class ContactPayChoiceUIState(
 )
 
 /**
- * The Core / Shielded choice for a contact (MO-1244), before any amount is entered.
+ * The Core / Shielded choice for a recipient (MO-1244, MO-1245), before any amount is entered.
  *
  * One read per opening ([open]; a recreated view of the same sheet reads nothing) and one per
  * Check again ([recheck], offered on each part that could not be checked, re-reading only those):
- * - Core: offered while the wallet holds the contact's request ([coreAvailabilityOf]).
- * - Shielded: the contact's profile is read from Platform for its published shielded address
- *   (nothing is stored or shown), then, when an address is published, the SDK's tip review
- *   decides. Both run within [READ_DEADLINE_MS].
+ * - Core: offered while the wallet holds the recipient's request ([coreAvailabilityOf]); hidden
+ *   for anyone else (a non-contact, or every recipient of a payer without an identity).
+ * - Shielded: the username is resolved on Platform (not found has its own reason), the
+ *   recipient's profile is read for its published shielded address (nothing is stored or shown),
+ *   then the SDK's tip review decides — with the contact id for a contact, none for anyone else,
+ *   whose review must name the identity the username resolved to. Within [READ_DEADLINE_MS].
  *   A failed or late read is "could not be checked", never "has not published".
  *
  * Each read (Core and Shielded apart) carries a generation: a read replaced by a newer one
@@ -151,23 +153,43 @@ class ContactPayChoiceViewModel @Inject constructor(
         if (username.isBlank()) {
             return ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_UNKNOWN)
         }
-        val profile = try {
-            repository.currentProfile(userId)
+        return try {
+            // A contact (we hold their request) is reviewed with its id; anyone else with none.
+            val contactId = reviewContactIdOf(userId, repository.localContact(userId))
+            val resolved = repository.resolveUsername(username)
+            if (contactId == null) {
+                nonContactNameCheck(resolved, userId)?.let { return it }
+            } else if (resolved == null) {
+                return ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_NOT_FOUND)
+            }
+            shieldedPrecheck(repository.currentProfile(userId))?.let { return it }
+            val review = try {
+                repository.reviewShieldedTip(username, contactId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("pay choice: tip review refused: {}", e.javaClass.simpleName)
+                return shieldedAvailabilityOf(e)
+            } catch (e: LinkageError) {
+                // The SDK's native library could not load (an Error, not an Exception).
+                log.warn("pay choice: SDK native library unavailable for the review")
+                return ShieldedAvailability.CouldNotCheck
+            }
+            if (contactId == null && review != null && resolved != null &&
+                !reviewMatchesRecipient(review, resolved.identityId)
+            ) {
+                return ShieldedAvailability.CouldNotCheck
+            }
+            shieldedAvailabilityOf(review, userId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn("pay choice: profile read failed: {}", e.javaClass.simpleName)
-            return ShieldedAvailability.CouldNotCheck
+            log.warn("pay choice: recipient read failed: {}", e.javaClass.simpleName)
+            ShieldedAvailability.CouldNotCheck
+        } catch (e: LinkageError) {
+            // The SDK's native library could not load (an Error, not an Exception): unknown.
+            log.warn("pay choice: SDK native library unavailable")
+            ShieldedAvailability.CouldNotCheck
         }
-        shieldedPrecheck(profile)?.let { return it }
-        val review = try {
-            repository.reviewShieldedTip(username, userId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            log.warn("pay choice: tip review refused: {}", e.javaClass.simpleName)
-            return shieldedAvailabilityOf(e)
-        }
-        return shieldedAvailabilityOf(review, userId)
     }
 }

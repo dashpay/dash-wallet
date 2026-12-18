@@ -312,7 +312,7 @@ class ShieldedBalanceServiceTest {
             identityBalance(prepareCalls.get() > 0)
 
         /** Every tip review the service asked for: wallet id, username, contact id. */
-        val tipReviews = java.util.Collections.synchronizedList(mutableListOf<Triple<ByteArray, String, ByteArray>>())
+        val tipReviews = java.util.Collections.synchronizedList(mutableListOf<Triple<ByteArray, String, ByteArray?>>())
 
         /** The SDK's tip review answer; throws to refuse. */
         @Volatile
@@ -327,7 +327,7 @@ class ShieldedBalanceServiceTest {
         override suspend fun reviewShieldedTip(
             walletId: ByteArray,
             username: String,
-            contactIdentityId: ByteArray
+            contactIdentityId: ByteArray?
         ): ShieldedTipReview {
             tipReviews += Triple(walletId, username, contactIdentityId)
             return tipReview()

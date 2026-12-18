@@ -118,9 +118,19 @@ class AdvancedSendFragment : Fragment() {
     private val source: String
         get() = arguments?.getString(ARG_SOURCE) ?: ""
 
-    /** As [de.schildbach.wallet.ui.payments.PaymentsPayFragment]: the contact picker pays on Core. */
+    /**
+     * Where any username can be paid privately ([AdvancedSendUIState.payAnyUsername]), the
+     * username search (MO-1245), with or without an identity; otherwise, as
+     * [de.schildbach.wallet.ui.payments.PaymentsPayFragment], the contact picker paying on Core.
+     */
     private fun sendToUsername() {
         val navController = findNavController()
+        if (viewModel.uiState.value.payAnyUsername) {
+            if (navController.currentDestination?.getAction(R.id.payments_to_sendToUsername) == null) return
+            viewModel.logEvent(AnalyticsConstants.UsersContacts.TAB_SEND_TO_CONTACT)
+            navController.navigate(R.id.payments_to_sendToUsername)
+            return
+        }
         if (navController.currentDestination?.getAction(R.id.payments_to_contacts) == null) return
         viewModel.logEvent(AnalyticsConstants.UsersContacts.TAB_SEND_TO_CONTACT)
         navController.navigate(

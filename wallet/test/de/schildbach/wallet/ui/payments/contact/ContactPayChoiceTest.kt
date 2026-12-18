@@ -22,6 +22,7 @@ import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.sdk.ContactTipReview
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
+import de.schildbach.wallet.service.platform.sdk.ResolvedUsername
 import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
 import io.mockk.mockk
 import org.dashfoundation.dashsdk.errors.DashSdkError
@@ -119,11 +120,11 @@ class ContactPayChoiceTest {
         )
         assertEquals(
             "only our request to them: nothing to pay them at",
-            CoreAvailability.NotEstablished,
+            CoreAvailability.NotOffered,
             coreAvailabilityOf(UsernameSearchResult("bob", profile, ours, null))
         )
-        assertEquals(CoreAvailability.NotEstablished, coreAvailabilityOf(UsernameSearchResult("bob", profile, null, null)))
-        assertEquals(CoreAvailability.NotEstablished, coreAvailabilityOf(null))
+        assertEquals(CoreAvailability.NotOffered, coreAvailabilityOf(UsernameSearchResult("bob", profile, null, null)))
+        assertEquals(CoreAvailability.NotOffered, coreAvailabilityOf(null))
     }
 
     @Test
@@ -133,5 +134,32 @@ class ContactPayChoiceTest {
         assertFalse("the second tap queues no second sheet", opening.tryClaim())
         opening.release()
         assertTrue(opening.tryClaim())
+    }
+
+    @Test
+    fun theReview_getsTheContactId_onlyForSomeoneWhoseRequestTheWalletHolds() {
+        val profile = DashPayProfile(contactId, "bob")
+        val theirs = mockk<DashPayContactRequest>(relaxed = true)
+        assertEquals(contactId, reviewContactIdOf(contactId, UsernameSearchResult("bob", profile, null, theirs)))
+        assertNull(reviewContactIdOf(contactId, UsernameSearchResult("bob", profile, theirs, null)))
+        assertNull(reviewContactIdOf(contactId, null))
+    }
+
+    @Test
+    fun aNonContactsName_notFound_movedElsewhere_orStillTheirs() {
+        assertEquals(
+            ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_NOT_FOUND),
+            nonContactNameCheck(null, contactId)
+        )
+        val other = Identifier.from(ByteArray(32) { 7 }).toString()
+        assertEquals(ShieldedAvailability.CouldNotCheck, nonContactNameCheck(ResolvedUsername("bob", "bob", other), contactId))
+        assertNull(nonContactNameCheck(ResolvedUsername("bob", "bob", contactId), contactId))
+    }
+
+    @Test
+    fun aReview_mustNameTheResolvedIdentity() {
+        assertTrue(reviewMatchesRecipient(review(unresolved = false), contactId))
+        assertFalse(reviewMatchesRecipient(review(unresolved = false), Identifier.from(ByteArray(32) { 7 }).toString()))
+        assertFalse("an undecodable id never matches", reviewMatchesRecipient(review(unresolved = false), "not base58!"))
     }
 }

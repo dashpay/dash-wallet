@@ -181,6 +181,31 @@ object SdkDpnsMapping {
         }
     }
 
+    /**
+     * The names in a `dpns.search` payload (JSON array) as [ResolvedUsername]s, or null when the
+     * payload is malformed: not an array, or ANY entry that is not an object with a `label`, a
+     * `normalizedLabel` and a 32-byte base58 `ownerId` (and, when present, `recordsIdentityId`).
+     * One bad entry fails the whole payload — skipping it could turn a name that exists into
+     * "no results" / "not found". The caller fails closed on null.
+     */
+    fun resolvedUsernamesFromSearchJson(json: String): List<ResolvedUsername>? {
+        val array = parseOrNull(json)?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+        val names = ArrayList<ResolvedUsername>(array.size())
+        for (element in array) {
+            val obj = (element as? JsonObject) ?: return null
+            val label = obj.stringOrNull("label")?.takeIf { it.isNotEmpty() } ?: return null
+            val normalizedLabel = obj.stringOrNull("normalizedLabel")?.takeIf { it.isNotEmpty() } ?: return null
+            val ownerId = obj.stringOrNull("ownerId")?.takeIf { decodeIdentityId(it) != null } ?: return null
+            val identityId = if (obj.has("recordsIdentityId")) {
+                obj.stringOrNull("recordsIdentityId")?.takeIf { decodeIdentityId(it) != null } ?: return null
+            } else {
+                ownerId
+            }
+            names += ResolvedUsername(label, normalizedLabel, identityId)
+        }
+        return names
+    }
+
     private fun domainDocument(
         label: String,
         normalizedLabel: String,
@@ -466,6 +491,34 @@ class SdkUsernameQueries internal constructor(
      * The runtime flag, re-read from DataStore on every lookup so toggling
      * (either direction) is instant. Default and error value: false.
      */
+    /**
+     * DPNS names starting with [prefix] (compared as DPNS compares them, [Names.normalizeString]),
+     * read through the SDK alone, for Send to username (MO-1245). Unlike the reads above it has
+     * no flag and no dashj fallback: it throws on every failure (SDK down, timeout, malformed or
+     * missing payload), so a failed search is never "no results".
+     */
+    suspend fun searchUsernames(prefix: String, limit: Int): List<ResolvedUsername> {
+        val normalized = Names.normalizeString(prefix.trim())
+        if (normalized.isEmpty()) return emptyList()
+        val payload = boundedSdkPlatformQuery("dpns.search") { source.search(normalized, limit) }
+            ?: throw IllegalStateException("username search timed out")
+        val json = payload.orElse(null) ?: throw IllegalStateException("username search returned no payload")
+        return SdkDpnsMapping.resolvedUsernamesFromSearchJson(json)
+            ?: throw IllegalStateException("malformed username search payload")
+    }
+
+    /**
+     * The identity [username] resolves to now, read through the SDK alone (MO-1245): the search
+     * result whose normalized label equals [username]'s. Null when Platform has no such name (the
+     * search answered and holds no exact match); throws on every failure ([searchUsernames]), so
+     * a failed lookup is never "not found". No error message is read to tell them apart.
+     */
+    suspend fun resolveUsername(username: String): ResolvedUsername? {
+        val normalized = Names.normalizeString(username.trim())
+        if (normalized.isEmpty()) return null
+        return searchUsernames(normalized, RESOLVE_SEARCH_LIMIT).firstOrNull { it.normalizedLabel == normalized }
+    }
+
     private suspend fun isEnabled(): Boolean = try {
         dashPayConfig.get(DashPayConfig.USE_KOTLIN_SDK_DPNS_READS) == true
     } catch (e: Exception) {
@@ -491,5 +544,18 @@ class SdkUsernameQueries internal constructor(
          * `getListHelper` run with the DAPI document-query cap of 100.
          */
         private const val USERNAMES_LIMIT = 100
+
+        /**
+         * Names the exact-match lookup reads: the search is by prefix and ordered by normalized
+         * label, so the exact name (the shortest) comes first; the margin covers labels that
+         * normalize alike.
+         */
+        private const val RESOLVE_SEARCH_LIMIT = 10
     }
 }
+
+/**
+ * A DPNS name as the SDK's search returns it: its [label], the [normalizedLabel] Platform indexes
+ * it under, and the [identityId] (base58) it resolves to.
+ */
+data class ResolvedUsername(val label: String, val normalizedLabel: String, val identityId: String)

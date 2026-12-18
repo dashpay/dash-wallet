@@ -37,10 +37,17 @@ import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
+import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
+import de.schildbach.wallet.ui.payments.contact.shieldedPrecheck
 import de.schildbach.wallet.ui.dashpay.work.SendContactRequestOperation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -74,8 +81,41 @@ data class DashPayUserBottomSheetUIState(
     val notifications: List<NotificationItem> = emptyList(),
     val filter: NotificationFilter = NotificationFilter.ALL,
     val networkError: Boolean = false,
-    val creditCheck: DashPayUserBottomSheetViewModel.CreditCheckResult? = null
+    val creditCheck: DashPayUserBottomSheetViewModel.CreditCheckResult? = null,
+    /**
+     * MO-1245: what the read of this user's profile on Platform found about a shielded address,
+     * made when the sheet opens and only while pay choices are on ([ContactPayChoiceGate]).
+     * Nothing is stored.
+     */
+    val shieldedAddressRead: ShieldedAddressRead = ShieldedAddressRead.NOT_READ,
+    /** Whether this wallet has an identity; a payer without one cannot send a contact request. */
+    val hasIdentity: Boolean = true
 )
+
+/** What the profile sheet's read of a user's profile found about a shielded address (MO-1245). */
+enum class ShieldedAddressRead {
+    /** Pay choices are off, or the read has not answered yet. */
+    NOT_READ,
+
+    /** The profile publishes a valid shielded address. */
+    PUBLISHED,
+
+    /** Platform answered: no profile, or no valid shielded address. */
+    NOT_PUBLISHED,
+
+    /** The read failed or timed out: unknown, never "no address". */
+    FAILED
+}
+
+/**
+ * Whether the profile sheet shows Pay (MO-1245): for a contact — the wallet holds their request,
+ * the Core payment's rule — as before. For anyone else, once the read answered, unless it
+ * definitively found no valid shielded address: a failed read shows Pay too, since the choice
+ * re-checks when it opens and offers Check again, and never claims "no address" on a failure.
+ * Hidden while the read is in flight (or pay choices are off).
+ */
+internal fun showsPay(userData: UsernameSearchResult, read: ShieldedAddressRead): Boolean =
+    userData.requestReceived || read == ShieldedAddressRead.PUBLISHED || read == ShieldedAddressRead.FAILED
 
 @HiltViewModel
 class DashPayUserBottomSheetViewModel @Inject constructor(
@@ -88,7 +128,9 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     private val walletData: WalletData,
     private val blockchainStateDao: BlockchainStateDao,
     private val txDisplayCacheDao: TxDisplayCacheDao,
-    private val displayCacheRefreshBus: DisplayCacheRefreshBus
+    private val displayCacheRefreshBus: DisplayCacheRefreshBus,
+    private val contactPayChoiceGate: ContactPayChoiceGate,
+    private val sdkProfileQueries: SdkProfileQueries
 ) : ViewModel() {
 
     companion object {
@@ -111,6 +153,14 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
 
     private var contactRequestStatusJob: Job? = null
     private var initialized = false
+
+    /**
+     * The identity the sheet opened with (MO-1245). A username can move to another identity while
+     * the sheet is open; every refresh for another identity is ignored, so the header, the
+     * shielded-address read and Pay all stay on the user that was picked.
+     */
+    @Volatile
+    private var pinnedUserId: String? = null
 
     private val _uiState = MutableStateFlow(DashPayUserBottomSheetUIState())
     val uiState: StateFlow<DashPayUserBottomSheetUIState> = _uiState.asStateFlow()
@@ -200,9 +250,11 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     fun initUserData(userData: UsernameSearchResult) {
         if (initialized) return
         initialized = true
+        pinnedUserId = userData.dashPayProfile.userId
 
         _uiState.update { it.copy(userData = userData) }
         observeContactNotifications(userData.dashPayProfile)
+        viewModelScope.launch { readShieldedPay(userData.dashPayProfile.userId) }
 
         viewModelScope.launch {
             platformRepo.addOrUpdateDashPayProfile(userData.dashPayProfile)
@@ -212,7 +264,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
                 try {
                     platformRepo.getLocalUserDataByUsername(username)?.let { fresh ->
                         log.info("obtained local user data for $username")
-                        _uiState.update { state -> state.copy(userData = mergePreservingProfileFields(state.userData, fresh)) }
+                        _uiState.update { state -> state.copy(userData = refreshPinned(state.userData, fresh)) }
                     }
                 } catch (ex: Exception) {
                     log.error("failed to obtain local user data for $username", ex)
@@ -221,7 +273,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
 
             try {
                 identityRepository.getUser(username).firstOrNull()?.let { fresh ->
-                    _uiState.update { state -> state.copy(userData = mergePreservingProfileFields(state.userData, fresh)) }
+                    _uiState.update { state -> state.copy(userData = refreshPinned(state.userData, fresh)) }
                 }
             } catch (ex: Exception) {
                 log.error("Failed to load Profile", ex)
@@ -232,6 +284,31 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
             }
         }
     }
+
+    /**
+     * Whether a non-contact can be paid privately (MO-1245): their profile, read from Platform
+     * through the SDK alone (bounded), publishes a valid shielded address. Read only — nothing is
+     * stored. The read follows the pay-choice gate ([ContactPayChoiceGate.observeEnabled]) through
+     * [shieldedAddressReads]: it runs once pay choices are on, even if they turn on (or a failed
+     * flag read recovers) while the sheet is open. Off leaves
+     * [DashPayUserBottomSheetUIState.shieldedAddressRead] NOT_READ; a failed read is FAILED (Pay
+     * shows, and the choice re-checks), never NOT_PUBLISHED.
+     */
+    private suspend fun readShieldedPay(userId: String) {
+        val hasIdentity = try {
+            identityRepository.hasIdentity()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            true // unknown: keep today's contact-request button
+        }
+        _uiState.update { it.copy(hasIdentity = hasIdentity) }
+        shieldedAddressReads(contactPayChoiceGate.observeEnabled()) { readShieldedAddress(userId) }
+            .collect { read -> _uiState.update { it.copy(shieldedAddressRead = read) } }
+    }
+
+    private suspend fun readShieldedAddress(userId: String): ShieldedAddressRead =
+        shieldedAddressReadOf { withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) } }
 
     fun sendContactRequest() {
         val userData = _uiState.value.userData ?: throw IllegalStateException("No user data")
@@ -347,6 +424,9 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
      * `_uiState.userData` with such a partial profile makes the header avatar revert to the
      * placeholder mid-session. Preserve non-empty fields from the current profile.
      */
+    private fun refreshPinned(current: UsernameSearchResult?, fresh: UsernameSearchResult): UsernameSearchResult? =
+        pinnedRefresh(pinnedUserId, current, fresh, ::mergePreservingProfileFields)
+
     private fun mergePreservingProfileFields(
         current: UsernameSearchResult?,
         fresh: UsernameSearchResult
@@ -384,7 +464,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
                 // header avatar that initUserData already resolved — same guarantee as the
                 // platform/identity refreshes above.
                 if (current == null || it.type != current.type || it.dashPayProfile != current.dashPayProfile) {
-                    _uiState.update { state -> state.copy(userData = mergePreservingProfileFields(state.userData, it)) }
+                    _uiState.update { state -> state.copy(userData = refreshPinned(state.userData, it)) }
                 }
 
                 if (it.type == UsernameSearchResult.Type.REQUEST_RECEIVED) {
@@ -444,4 +524,57 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
             return@withContext sortedResults
         }
     }
+}
+
+/**
+ * The header after a refresh [fresh] (a local or network lookup by username, a contact-list
+ * emission): merged into [current] only when it is the [pinnedUserId] identity the sheet opened
+ * with. A username that moved to another identity meanwhile returns someone else's data, which
+ * is ignored, so the header and Pay never switch to a different identity.
+ */
+internal fun pinnedRefresh(
+    pinnedUserId: String?,
+    current: UsernameSearchResult?,
+    fresh: UsernameSearchResult,
+    merge: (UsernameSearchResult?, UsernameSearchResult) -> UsernameSearchResult
+): UsernameSearchResult? =
+    if (pinnedUserId != null && fresh.dashPayProfile.userId != pinnedUserId) current else merge(current, fresh)
+
+/**
+ * The profile sheet's shielded-address state as the pay-choice gate [enabled] changes: NOT_READ
+ * while it is off; when it turns on, the [read] (run once, the first time) and then its answer
+ * whenever it is on again.
+ */
+internal fun shieldedAddressReads(
+    enabled: Flow<Boolean>,
+    read: suspend () -> ShieldedAddressRead
+): Flow<ShieldedAddressRead> = flow {
+    var answer: ShieldedAddressRead? = null
+    enabled.distinctUntilChanged().collect { on ->
+        if (!on) {
+            emit(ShieldedAddressRead.NOT_READ)
+        } else {
+            emit(answer ?: read().also { answer = it })
+        }
+    }
+}
+
+/**
+ * What a profile [read] says about a shielded address: PUBLISHED or NOT_PUBLISHED when Platform
+ * answered, FAILED on any failure — an exception, or a [LinkageError] when the SDK's native
+ * library cannot load (as `DashSdkServiceImpl.protocolVersionOrUnknown` handles it), which would
+ * otherwise escape and crash. Cancellation is rethrown.
+ */
+internal suspend fun shieldedAddressReadOf(read: suspend () -> OwnProfileRead?): ShieldedAddressRead = try {
+    if (shieldedPrecheck(read()) == null) ShieldedAddressRead.PUBLISHED else ShieldedAddressRead.NOT_PUBLISHED
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    LoggerFactory.getLogger(DashPayUserBottomSheetViewModel::class.java)
+        .warn("profile read for Pay failed: {}", e.javaClass.simpleName)
+    ShieldedAddressRead.FAILED
+} catch (e: LinkageError) {
+    LoggerFactory.getLogger(DashPayUserBottomSheetViewModel::class.java)
+        .warn("profile read for Pay: SDK native library unavailable")
+    ShieldedAddressRead.FAILED
 }

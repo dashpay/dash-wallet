@@ -21,14 +21,22 @@ import de.schildbach.wallet.Constants
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.service.platform.sdk.ContactTipReview
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
+import de.schildbach.wallet.service.platform.sdk.ResolvedUsername
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
+import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
+import de.schildbach.wallet.service.platform.sdk.decodeIdentityId
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.boundedSdkPlatformQuery
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import org.dash.wallet.common.util.retryReadErrors
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -37,25 +45,29 @@ import javax.inject.Inject
 private const val SHIELDED_ADDRESS_BYTES = 43
 
 /**
- * Whether a contact can be paid on Core from the pay choice (MO-1244): whenever the wallet holds
- * the contact's request to us, which carries the key material Core pays them with — an
- * established contact or an incoming request, as the Core payment itself decides. Read from the
- * contacts the wallet holds when the choice opens.
+ * Whether the recipient can be paid on Core from the pay choice (MO-1244): whenever the wallet
+ * holds their contact request to us, which carries the key material Core pays them with — an
+ * established contact or an incoming request, as the Core payment itself decides. Anyone else (a
+ * non-contact, or any recipient of a payer without an identity, MO-1245) is never offered Core.
+ * Read from the contacts the wallet holds when the choice opens.
  */
 sealed interface CoreAvailability {
     data object Checking : CoreAvailability
 
     data object Available : CoreAvailability
 
-    /** The wallet holds no contact request from them, so Core has nothing to pay them at. */
-    data object NotEstablished : CoreAvailability
+    /** The wallet holds no contact request from them: Core has nothing to pay them at, and its row is hidden. */
+    data object NotOffered : CoreAvailability
 
     /** The local read failed: unknown, so Core is not offered. */
     data object CouldNotCheck : CoreAvailability
 }
 
-/** Why a shielded payment to a contact cannot be chosen now. */
+/** Why a shielded payment to the recipient cannot be chosen now. */
 enum class ShieldedUnavailableReason {
+    /** Platform holds no such username (its search answered with no exact match). */
+    USERNAME_NOT_FOUND,
+
     /** The contact's profile, read from Platform, publishes no (valid) shielded address. */
     NOT_PUBLISHED,
 
@@ -136,8 +148,38 @@ internal fun coreAvailabilityOf(contact: UsernameSearchResult?): CoreAvailabilit
     if (contact?.requestReceived == true) {
         CoreAvailability.Available
     } else {
-        CoreAvailability.NotEstablished
+        CoreAvailability.NotOffered
     }
+
+/**
+ * The contact identity id the tip review gets: the recipient's own [userId] only when the wallet
+ * holds their request ([UsernameSearchResult.requestReceived], the Core rule), so the SDK refuses
+ * a name that moved to someone else; null for anyone else.
+ */
+internal fun reviewContactIdOf(userId: String, contact: UsernameSearchResult?): String? =
+    userId.takeIf { contact?.requestReceived == true }
+
+/**
+ * A non-contact's name check before the profile read: the name must still resolve to the
+ * identity that was picked ([userId]). Not found when Platform holds no such name; could not be
+ * checked when it now resolves to someone else (the profile shown was another identity's).
+ * Null when it matches.
+ */
+internal fun nonContactNameCheck(resolved: ResolvedUsername?, userId: String): ShieldedAvailability? = when {
+    resolved == null -> ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_NOT_FOUND)
+    resolved.identityId != userId -> ShieldedAvailability.CouldNotCheck
+    else -> null
+}
+
+/**
+ * The tip review's recipient must be the identity the name resolved to; otherwise the name
+ * changed hands during the check, which could not be checked. Used for non-contacts, for whom
+ * the SDK has no contact id to compare.
+ */
+internal fun reviewMatchesRecipient(review: ContactTipReview, resolvedIdentityId: String): Boolean {
+    val resolved = decodeIdentityId(resolvedIdentityId) ?: return false
+    return review.review.recipient.identityId.contentEquals(resolved)
+}
 
 /**
  * Whether picking a contact opens the pay choice: only where Platform is supported and the
@@ -184,6 +226,21 @@ class ContactPayChoiceGate @Inject constructor(private val dashPayConfig: DashPa
         return contactPayChoiceEnabled(supportsPlatform = true, shieldedFlag = flag)
     }
 
+    /**
+     * [isEnabled] as it changes: follows the shielded flag, so a flag turned on (or a first read
+     * that failed) is picked up without reopening the screen. A failed read emits false (pay
+     * choices off, everything as before) and the read is retried.
+     */
+    fun observeEnabled(): Flow<Boolean> {
+        if (!Constants.SUPPORTS_PLATFORM) return flowOf(false)
+        return dashPayConfig.observePreservingErrors(DashPayConfig.USE_KOTLIN_SDK_SHIELDED)
+            .map { flag -> contactPayChoiceEnabled(supportsPlatform = true, shieldedFlag = flag) }
+            .retryReadErrors(false) { e, _ ->
+                log.warn("failed to read the shielded flag; paying contacts on Core: {}", e.javaClass.simpleName)
+            }
+            .distinctUntilChanged()
+    }
+
     companion object {
         private val log = LoggerFactory.getLogger(ContactPayChoiceGate::class.java)
     }
@@ -193,6 +250,7 @@ class ContactPayChoiceGate @Inject constructor(private val dashPayConfig: DashPa
 class ContactPayChoiceRepository internal constructor(
     private val platformRepo: PlatformRepo,
     private val sdkProfileQueries: SdkProfileQueries,
+    private val sdkUsernameQueries: SdkUsernameQueries,
     private val shieldedBalanceService: ShieldedBalanceService,
     private val reviewTimeoutMs: Long
 ) {
@@ -200,12 +258,23 @@ class ContactPayChoiceRepository internal constructor(
     constructor(
         platformRepo: PlatformRepo,
         sdkProfileQueries: SdkProfileQueries,
+        sdkUsernameQueries: SdkUsernameQueries,
         shieldedBalanceService: ShieldedBalanceService
-    ) : this(platformRepo, sdkProfileQueries, shieldedBalanceService, ContactPayChoiceViewModel.READ_DEADLINE_MS)
+    ) : this(
+        platformRepo,
+        sdkProfileQueries,
+        sdkUsernameQueries,
+        shieldedBalanceService,
+        ContactPayChoiceViewModel.READ_DEADLINE_MS
+    )
 
     /** The contact as the wallet holds it (profile and contact requests); throws when the read fails. */
     suspend fun localContact(userId: String): UsernameSearchResult? =
         withContext(Dispatchers.IO) { platformRepo.getLocalUserDataByUserId(userId) }
+
+    /** The identity [username] resolves to now ([SdkUsernameQueries.resolveUsername]); null when not found, throws on failure. */
+    suspend fun resolveUsername(username: String): ResolvedUsername? =
+        withContext(Dispatchers.IO) { sdkUsernameQueries.resolveUsername(username) }
 
     /** The contact's profile as Platform has it now ([SdkProfileQueries.currentProfile]); throws on failure. */
     suspend fun currentProfile(userId: String): OwnProfileRead? =
@@ -218,7 +287,7 @@ class ContactPayChoiceRepository internal constructor(
      * the caller's job ([boundedSdkPlatformQuery]): the caller stops waiting at the deadline, or
      * when it is cancelled, and a late answer is dropped. The abandoned call only reads.
      */
-    suspend fun reviewShieldedTip(username: String, contactUserId: String): ContactTipReview? =
+    suspend fun reviewShieldedTip(username: String, contactUserId: String?): ContactTipReview? =
         boundedSdkPlatformQuery("payChoice.reviewShieldedTip", reviewTimeoutMs) {
             shieldedBalanceService.reviewShieldedTip(username, contactUserId)
         }?.orElse(null)
