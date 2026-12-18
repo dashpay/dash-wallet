@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
+import org.dashfoundation.dashsdk.identity.ContractBounds
 import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashfoundation.dashsdk.identity.KeyPurpose
 import org.dashfoundation.dashsdk.identity.KeyType
@@ -33,6 +34,13 @@ import org.dashfoundation.dashsdk.wallet.PlatformWalletManager
 // them). The wallet registers those rows as they come and appends only the
 // optional DashPay ENCRYPTION/DECRYPTION pair at the next free key id
 // (`RegistrationKeys.buildRegistrationRows` / `dashPayFirstKeyId`).
+//
+// From int07 that pair is the classical one, for networks without the key
+// exchange contract only: from protocol version 16 Rust's own keys already
+// include the two keys for key exchanges (contract-bound to the key exchange
+// contract's `keyExchange` type), Rust refuses a registration carrying the
+// pair (`NewIdentityClassicalDashPayKeys`), and the set says which applies
+// (`NewIdentityKeySet.takesClassicalDashPayKeys`).
 
 /**
  * Persists one registration key's private key under the hex of the key's data
@@ -44,8 +52,8 @@ typealias IdentityKeyStore = suspend (pubkeyHex: String, privateKey: ByteArray) 
 /**
  * The public half of a new identity's registration, once every private key in
  * it has been stored: [ownRows] (the identity's own keys, Rust's rows
- * unchanged), [rows] (the rows to register: [ownRows] plus the DashPay pair
- * when it was asked for) and Rust's [fundingMinimumCredits] for [ownRows]
+ * unchanged), [rows] (the rows to register: [ownRows] plus the classical
+ * DashPay pair when it was asked for and the network takes it) and Rust's [fundingMinimumCredits] for [ownRows]
  * alone ([org.dashfoundation.dashsdk.identity.NewIdentityKeySet.fundingMinimumCredits]:
  * it does not cover the DashPay pair). Holds no private key.
  */
@@ -138,44 +146,55 @@ internal fun legacyOwnRegistrationRows(publicKeys: List<ByteArray>): List<Identi
 
 /**
  * Encodes the own rows an asset-lock registration committed to, for the
- * durable record a resume reads back ([decodeCommittedRegistrationRows]):
- * `v1;` then one `keyId,keyType,purpose,securityLevel,readOnly,dataHex` entry
- * per row (discriminants as the SDK's `ffiValue`s, `readOnly` as 0/1),
- * separated by `|`. Public data only, and plain text so the codec runs on
- * the host JVM too. Refuses rows the record cannot carry (contract bounds or
- * usage limits, which Rust's own rows never have), so a row is never stored
- * in a form that reads back as a different key.
+ * durable record a resume reads back ([decodeCommittedRegistrationRows]).
+ * Rows without contract bounds are written as before int07, `v1;` then one
+ * `keyId,keyType,purpose,securityLevel,readOnly,dataHex` entry per row
+ * (discriminants as the SDK's `ffiValue`s, `readOnly` as 0/1), separated by
+ * `|`, so a record reads the same in every build. A set with a contract-bound
+ * row (from protocol version 16 Rust binds the two key exchange keys to the
+ * key exchange contract) is written as `v2;`, each entry followed by a
+ * seventh field for its bounds: `-` for none, `c:<contractIdHex>`,
+ * `d:<contractIdHex>:<utf8DocumentTypeHex>` or `g:<contractGroupIdHex>`.
+ * Public data only, and plain text so the codec runs on the host JVM too.
+ * Refuses rows with usage limits (which Rust's own rows never have), so a row
+ * is never stored in a form that reads back as a different key.
  */
 internal fun encodeCommittedRegistrationRows(rows: List<IdentityPubkey>): String {
     require(rows.isNotEmpty()) { "no committed rows to record" }
-    return COMMITTED_ROWS_PREFIX + rows.joinToString(ROW_SEPARATOR) { row ->
-        require(row.contractBounds == null && !row.hasLimits) {
-            "committed row ${row.keyId} carries bounds or limits the record cannot hold"
-        }
-        listOf(
+    val withBounds = rows.any { it.contractBounds != null }
+    val prefix = if (withBounds) COMMITTED_ROWS_PREFIX_V2 else COMMITTED_ROWS_PREFIX
+    return prefix + rows.joinToString(ROW_SEPARATOR) { row ->
+        require(!row.hasLimits) { "committed row ${row.keyId} carries limits the record cannot hold" }
+        val fields = listOf(
             row.keyId,
             row.keyType.ffiValue,
             row.purpose.ffiValue,
             row.securityLevel.ffiValue,
             if (row.readOnly) 1 else 0,
             hexOf(row.pubkeyBytes)
-        ).joinToString(FIELD_SEPARATOR)
+        ).map { it.toString() }
+        val bounds = if (withBounds) listOf(encodeContractBounds(row.contractBounds)) else emptyList()
+        (fields + bounds).joinToString(FIELD_SEPARATOR)
     }
 }
 
 /**
- * Decodes [encodeCommittedRegistrationRows]'s output. Strict: an unknown
- * version, a wrong field count, a number that does not parse, an unknown key
- * type, purpose or security level, malformed hex, duplicate key ids or no
- * rows all throw, because a record that cannot be read is not an absent one.
+ * Decodes [encodeCommittedRegistrationRows]'s output, `v1` or `v2`. Strict: an
+ * unknown version, a wrong field count, a number that does not parse, an
+ * unknown key type, purpose or security level, malformed hex, malformed
+ * bounds, duplicate key ids or no rows all throw, because a record that cannot
+ * be read is not an absent one.
  */
 internal fun decodeCommittedRegistrationRows(encoded: String): List<IdentityPubkey> {
-    require(encoded.startsWith(COMMITTED_ROWS_PREFIX)) { "unknown committed-rows version" }
-    val body = encoded.removePrefix(COMMITTED_ROWS_PREFIX)
+    val (body, fieldCount) = when {
+        encoded.startsWith(COMMITTED_ROWS_PREFIX) -> encoded.removePrefix(COMMITTED_ROWS_PREFIX) to 6
+        encoded.startsWith(COMMITTED_ROWS_PREFIX_V2) -> encoded.removePrefix(COMMITTED_ROWS_PREFIX_V2) to 7
+        else -> throw IllegalArgumentException("unknown committed-rows version")
+    }
     require(body.isNotEmpty()) { "committed-rows record holds no rows" }
     val rows = body.split(ROW_SEPARATOR).map { entry ->
         val fields = entry.split(FIELD_SEPARATOR)
-        require(fields.size == 6) { "malformed committed row" }
+        require(fields.size == fieldCount) { "malformed committed row" }
         val keyType = strictInt(fields[1]).let { value ->
             requireNotNull(KeyType.entries.firstOrNull { it.ffiValue == value }) { "unknown key type $value" }
         }
@@ -198,16 +217,63 @@ internal fun decodeCommittedRegistrationRows(encoded: String): List<IdentityPubk
             purpose = purpose,
             securityLevel = securityLevel,
             pubkeyBytes = strictHexBytes(fields[5]),
-            readOnly = readOnly
+            readOnly = readOnly,
+            contractBounds = if (fieldCount == 7) decodeContractBounds(fields[6]) else null
         )
     }
     require(rows.map { it.keyId }.toSet().size == rows.size) { "committed-rows record repeats a key id" }
     return rows
 }
 
+private fun encodeContractBounds(bounds: ContractBounds?): String = when (bounds) {
+    null -> BOUNDS_NONE
+    is ContractBounds.SingleContract -> "c$BOUNDS_SEPARATOR${hexOf(bounds.contractId)}"
+    is ContractBounds.SingleContractDocumentType ->
+        "d$BOUNDS_SEPARATOR${hexOf(bounds.contractId)}$BOUNDS_SEPARATOR" +
+            hexOf(bounds.documentTypeName.toByteArray(Charsets.UTF_8))
+    is ContractBounds.ContractGroup -> "g$BOUNDS_SEPARATOR${hexOf(bounds.contractGroupId)}"
+}
+
+private fun decodeContractBounds(field: String): ContractBounds? {
+    if (field == BOUNDS_NONE) return null
+    val parts = field.split(BOUNDS_SEPARATOR)
+    return when (parts.first()) {
+        "c" -> {
+            require(parts.size == 2) { "malformed contract bounds" }
+            ContractBounds.SingleContract(strictId(parts[1]))
+        }
+        "d" -> {
+            require(parts.size == 3) { "malformed contract bounds" }
+            ContractBounds.SingleContractDocumentType(strictId(parts[1]), strictUtf8(strictHexBytes(parts[2])))
+        }
+        "g" -> {
+            require(parts.size == 2) { "malformed contract bounds" }
+            ContractBounds.ContractGroup(strictId(parts[1]))
+        }
+        else -> throw IllegalArgumentException("unknown contract bounds kind")
+    }
+}
+
+private fun strictId(hex: String): ByteArray =
+    strictHexBytes(hex).also { require(it.size == CONTRACT_ID_SIZE) { "malformed contract bounds id" } }
+
+private fun strictUtf8(bytes: ByteArray): String = try {
+    Charsets.UTF_8.newDecoder()
+        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+        .decode(java.nio.ByteBuffer.wrap(bytes))
+        .toString()
+} catch (e: java.nio.charset.CharacterCodingException) {
+    throw IllegalArgumentException("malformed contract bounds document type", e)
+}
+
 private const val COMMITTED_ROWS_PREFIX = "v1;"
+private const val COMMITTED_ROWS_PREFIX_V2 = "v2;"
 private const val ROW_SEPARATOR = "|"
 private const val FIELD_SEPARATOR = ","
+private const val BOUNDS_SEPARATOR = ":"
+private const val BOUNDS_NONE = "-"
+private const val CONTRACT_ID_SIZE = 32
 
 private fun strictInt(field: String): Int {
     require(field.isNotEmpty() && field.all { it in '0'..'9' }) { "malformed number" }
@@ -232,7 +298,11 @@ private fun strictHexBytes(hex: String): ByteArray {
  * `IdentityRegistration.newIdentityKeys` describes it: Rust's own keys, each
  * private key passed to [store] under its `publicKeyHex` inside the set's
  * `use {}` (which zeroes them when it closes), then, when
- * [includeDashPayKeys], the DashPay ENCRYPTION/DECRYPTION pair at
+ * [includeDashPayKeys] and the set takes it
+ * ([org.dashfoundation.dashsdk.identity.NewIdentityKeySet.takesClassicalDashPayKeys],
+ * Rust's answer for the protocol version the keys were derived at: false from
+ * version 16, where the own keys already carry the key exchange keys and Rust
+ * refuses the pair), the classical DashPay ENCRYPTION/DECRYPTION pair at
  * [RegistrationKeys.dashPayFirstKeyId]: the ECDSA keys at those key ids of the
  * same slot ([RegistrationKeys.DASHPAY_KEY_TYPE] at `(identityIndex, keyId)`),
  * from `previewRegistrationKeySet`, stored the same way.
@@ -255,7 +325,9 @@ internal suspend fun deriveNewRegistrationKeys(
         check(set.size > 0) { "the SDK returned no keys for a new identity" }
         for (key in set.keys) store(key.publicKeyHex, key.privateKey)
         val ownRows = set.registrationRows()
-        val pairRows = if (includeDashPayKeys) {
+        // Rust's answer, never inferred from the keys: where it is false a
+        // registration carrying the pair is refused.
+        val pairRows = if (includeDashPayKeys && set.takesClassicalDashPayKeys) {
             val firstKeyId = RegistrationKeys.dashPayFirstKeyId(ownRows)
             val previews = registration.previewRegistrationKeySet(
                 walletHandle = walletHandle,

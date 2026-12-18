@@ -132,6 +132,21 @@ class SdkDashPayKeyProvisioningTest {
     }
 
     @Test
+    fun `a protocol version 16 own set with its key exchange keys is UNKNOWN, never given the classical pair`() {
+        // SDK 5.2.0-int07: from protocol version 16 a new identity's own keys include an
+        // ML_KEM_768_ECDH_P384 DECRYPTION key for key exchanges and no classical pair.
+        val keys = mlDsaLayout +
+            persisted(
+                3,
+                keyType = KeyType.ML_KEM_768_ECDH_P384,
+                purpose = KeyPurpose.DECRYPTION,
+                securityLevel = SecurityLevel.MEDIUM
+            ) +
+            persisted(4, keyType = KeyType.ML_DSA_65_ECDSA_P384, securityLevel = SecurityLevel.HIGH)
+        assertEquals(DashPayKeyState.UNKNOWN, classifyDashPayKeyState(snapshot(keys)))
+    }
+
+    @Test
     fun `non-contiguous key ids, an unknown key type and no rows are UNKNOWN`() {
         assertEquals(DashPayKeyState.UNKNOWN, classifyDashPayKeyState(snapshot(legacyLayout.filter { it.keyId != 2 })))
         assertEquals(
