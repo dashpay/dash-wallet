@@ -109,7 +109,8 @@ class ContactPayChoiceViewModelTest {
 
         val state = vm.uiState.value
         assertEquals(CoreAvailability.Available, state.core)
-        assertEquals(ShieldedAvailability.Available(tip, contactId), state.shielded)
+        // MO-1246: the amount screen gets the freshly read display name and the contact id.
+        assertEquals(ShieldedAvailability.Available(tip, contactId, "Bob", contactId), state.shielded)
     }
 
     @Test
@@ -310,7 +311,8 @@ class ContactPayChoiceViewModelTest {
         advanceUntilIdle()
 
         assertEquals(CoreAvailability.NotOffered, vm.uiState.value.core)
-        assertEquals(ShieldedAvailability.Available(tip, contactId), vm.uiState.value.shielded)
+        // A non-contact has no contact id.
+        assertEquals(ShieldedAvailability.Available(tip, contactId, "Bob", null), vm.uiState.value.shielded)
         coVerify(exactly = 1) { repository.reviewShieldedTip("bob", null) }
         coVerify(exactly = 0) { repository.reviewShieldedTip("bob", contactId) }
     }

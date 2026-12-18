@@ -89,10 +89,18 @@ class ContactPayChoiceTest {
     }
 
     @Test
-    fun refusals_onlyTheNameMove_isTyped_everythingElseCouldNotBeChecked() {
+    fun refusals_theTypedOnesAreUnavailable_everythingElseCouldNotBeChecked() {
         assertEquals(
             ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_MOVED),
             shieldedAvailabilityOf(DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch("moved"))
+        )
+        assertEquals(
+            ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_NOT_FOUND),
+            shieldedAvailabilityOf(DashSdkError.PlatformWallet.ShieldedTipNameNotFound("no such name"))
+        )
+        assertEquals(
+            ShieldedAvailability.Unavailable(ShieldedUnavailableReason.NOT_PUBLISHED),
+            shieldedAvailabilityOf(DashSdkError.PlatformWallet.ShieldedTipNoShieldedAddress("no address"))
         )
         listOf(
             DashSdkError.PlatformWallet.WalletOperation("profile publishes no valid shielded address"),

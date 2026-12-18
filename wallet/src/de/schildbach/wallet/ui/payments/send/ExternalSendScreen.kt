@@ -357,34 +357,6 @@ private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendAction
     }
 }
 
-/** What the Send screen's header shows for a masked balance (PaymentHeaderView). */
-private const val HIDDEN_BALANCE = "**********"
-
-/** The show / hide balance button, with PaymentHeaderView's icons and descriptions. */
-@Composable
-private fun BalanceRevealToggle(revealed: Boolean, onToggle: () -> Unit) {
-    val description = stringResource(
-        if (revealed) org.dash.wallet.common.R.string.hide_balance else org.dash.wallet.common.R.string.show_balance
-    )
-    Box(
-        modifier = Modifier
-            .size(32.dp)
-            .clip(CircleShape)
-            .clickable(role = Role.Button, onClick = onToggle)
-            .semantics { contentDescription = description },
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            painter = painterResource(
-                if (revealed) org.dash.wallet.common.R.drawable.ic_show else org.dash.wallet.common.R.drawable.ic_hide
-            ),
-            contentDescription = null,
-            tint = LocalDashColors.current.textTertiary,
-            modifier = Modifier.size(20.dp)
-        )
-    }
-}
-
 /** Figma 7059:48453: the From card over the To card, a small down-arrow badge between them. */
 @Composable
 private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActions) {
@@ -396,171 +368,66 @@ private fun FromToCards(uiState: ExternalSendUIState, actions: ExternalSendActio
     var balanceToggled by rememberSaveable { mutableStateOf<Boolean?>(null) }
     val balanceRevealed = balanceToggled ?: (uiState.autoHideBalance == false)
     val balanceShown = balanceRevealed && !uiState.balanceHidden
-    Box(modifier = Modifier.fillMaxWidth()) {
-        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            SendCard {
-                val balance = uiState.balance
-                val changeDescription = stringResource(R.string.external_send_change_source)
-                DirectionRow(
-                    icon = iconFor(uiState.source),
-                    label = stringResource(R.string.external_send_from),
-                    title = stringResource(titleFor(uiState.source)),
-                    modifier = Modifier
-                        .clickable(
-                            enabled = !uiState.finished,
-                            role = Role.Button,
-                            onClick = actions.onShowSourceSheet
-                        )
-                        .semantics { contentDescription = changeDescription },
-                    trailing = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            // Masked until the user reveals it, as the Send screen's header
-                            // does: a payment opened in public (a scan) does not show the
-                            // balance or its fiat value to a bystander. The quick send
-                            // ([ExternalSendUIState.balanceHidden]) reveals it only after the PIN.
-                            BalanceRevealToggle(
-                                revealed = balanceShown,
-                                onToggle = {
-                                    if (uiState.balanceHidden) {
-                                        balanceToggled = true
-                                        actions.onRevealBalance()
-                                    } else {
-                                        balanceToggled = !balanceRevealed
-                                    }
-                                }
-                            )
-                            Spacer(modifier = Modifier.size(8.dp))
-                            Column(horizontalAlignment = Alignment.End) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Text(
-                                        text = when {
-                                            !balanceShown -> HIDDEN_BALANCE
-                                            else -> balance?.toDisplayString()
-                                                ?: stringResource(R.string.external_send_value_unknown)
-                                        },
-                                        style = MyTheme.Typography.SubheadMedium,
-                                        color = colors.textPrimary
-                                    )
-                                    if (balanceShown && balance != null) {
-                                        Icon(
-                                            painter = painterResource(org.dash.wallet.common.R.drawable.ic_dash_d_black),
-                                            contentDescription = null,
-                                            tint = colors.textPrimary,
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                    }
-                                }
-                                if (balanceShown) {
-                                    balance?.toFiatAt(uiState.rate)?.let { fiat ->
-                                        Text(
-                                            text = fiat.toDisplay(),
-                                            style = MyTheme.Typography.BodySmall,
-                                            color = colors.textSecondary
-                                        )
-                                    }
-                                }
+    FromToCardStack(
+        from = {
+            val balance = uiState.balance
+            val changeDescription = stringResource(R.string.external_send_change_source)
+            DirectionRow(
+                icon = iconFor(uiState.source),
+                label = stringResource(R.string.external_send_from),
+                title = stringResource(titleFor(uiState.source)),
+                modifier = Modifier
+                    .clickable(
+                        enabled = !uiState.finished,
+                        role = Role.Button,
+                        onClick = actions.onShowSourceSheet
+                    )
+                    .semantics { contentDescription = changeDescription },
+                trailing = {
+                    // Masked until the user reveals it, as the Send screen's header does: a
+                    // payment opened in public (a scan) does not show the balance or its fiat
+                    // value to a bystander. The quick send ([ExternalSendUIState.balanceHidden])
+                    // reveals it only after the PIN.
+                    SourceBalanceTrailing(
+                        revealed = balanceShown,
+                        onToggle = {
+                            if (uiState.balanceHidden) {
+                                balanceToggled = true
+                                actions.onRevealBalance()
+                            } else {
+                                balanceToggled = !balanceRevealed
                             }
-                            Spacer(modifier = Modifier.size(10.dp))
-                            Icon(
-                                painter = painterResource(org.dash.wallet.common.R.drawable.ic_menu_row_arrow),
-                                contentDescription = null,
-                                tint = colors.textTertiary,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-                )
-            }
-            SendCard {
-                DirectionRow(
-                    icon = iconFor(destination),
-                    label = stringResource(R.string.external_send_to),
-                    title = stringResource(titleFor(destination)),
-                    trailing = {
-                        Text(
-                            // A contact is named, never shown by an address: they are paid at
-                            // their contact address, not the one in the link.
-                            text = uiState.payeeName ?: ExternalSendViewModel.shorten(destination.display),
-                            style = MyTheme.Typography.BodyMedium,
-                            color = colors.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                )
-            }
-        }
-        // Figma btn-s (7059:48473): 30dp, centred on the 5dp gap between the cards.
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 58.dp)
-                .size(30.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(colors.backgroundSecondary)
-                .border(2.dp, colors.backgroundPrimary, RoundedCornerShape(10.dp)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                painter = painterResource(org.dash.wallet.common.R.drawable.ic_arrow_downward_blue_24dp),
-                contentDescription = null,
-                tint = colors.dashBlue,
-                modifier = Modifier.size(14.dp)
+                        },
+                        value = when {
+                            !balanceShown -> HIDDEN_BALANCE
+                            else -> balance?.toDisplayString()
+                                ?: stringResource(R.string.external_send_value_unknown)
+                        },
+                        showDashSymbol = balanceShown && balance != null,
+                        secondary = if (balanceShown) balance?.toFiatAt(uiState.rate)?.toDisplay() else null
+                    )
+                }
+            )
+        },
+        to = {
+            DirectionRow(
+                icon = iconFor(destination),
+                label = stringResource(R.string.external_send_to),
+                title = stringResource(titleFor(destination)),
+                trailing = {
+                    Text(
+                        // A contact is named, never shown by an address: they are paid at
+                        // their contact address, not the one in the link.
+                        text = uiState.payeeName ?: ExternalSendViewModel.shorten(destination.display),
+                        style = MyTheme.Typography.BodyMedium,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             )
         }
-    }
-}
-
-/** A Figma "menu" card: secondary background, 20dp corners, 6dp padding. */
-@Composable
-private fun SendCard(content: @Composable ColumnScope.() -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(LocalDashColors.current.backgroundSecondary, RoundedCornerShape(20.dp))
-            .padding(6.dp),
-        content = content
     )
-}
-
-/** Figma "Action item / Var 6" and "list-direction": icon, label over title, trailing content. */
-@Composable
-private fun DirectionRow(
-    @DrawableRes icon: Int,
-    label: String,
-    title: String,
-    modifier: Modifier = Modifier,
-    trailing: @Composable () -> Unit
-) {
-    val colors = LocalDashColors.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .then(modifier)
-            .padding(horizontal = 10.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Image(
-            painter = painterResource(icon),
-            contentDescription = null,
-            modifier = Modifier.size(30.dp)
-        )
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(start = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(1.dp)
-        ) {
-            Text(text = label, style = MyTheme.Typography.Footnote, color = colors.textSecondary)
-            Text(text = title, style = MyTheme.Typography.SubheadMedium, color = colors.textPrimary)
-        }
-        trailing()
-    }
 }
 
 /** The lookup of a link's DashPay user under the cards: checking, or a retry when it could not be read. */
@@ -648,27 +515,13 @@ private fun SourceSheet(uiState: ExternalSendUIState, actions: ExternalSendActio
                     icon = iconFor(source),
                     enabled = supported,
                     subtitle = if (supported) null else stringResource(R.string.external_send_source_unavailable),
-                    trailingContent = { Radio(selected) },
+                    trailingContent = { SourceRadio(selected) },
                     onClick = { actions.onSourceSelected(source) }
                 )
             }
         }
         Spacer(modifier = Modifier.height(20.dp))
     }
-}
-
-@Composable
-private fun Radio(selected: Boolean) {
-    val colors = LocalDashColors.current
-    Box(
-        modifier = Modifier
-            .size(22.dp)
-            .border(
-                width = if (selected) 6.dp else 1.5.dp,
-                color = if (selected) colors.dashBlue else colors.lightGray,
-                shape = CircleShape
-            )
-    )
 }
 
 /** Figma 7076:47968 / 7107:48421, through the shared [SendConfirmSheet]. */

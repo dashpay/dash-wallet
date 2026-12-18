@@ -162,14 +162,32 @@ fun parseDecimalOrNull(text: String): BigDecimal? = try {
     null
 }
 
-/** Dash → fiat at [rate] (fiat value of 1 DASH); null when no rate. */
+/**
+ * Dash → fiat at [rate] (fiat value of 1 DASH); null when no rate, or when the fiat value is
+ * more than a `Long` of fiat units holds (a huge amount): never a crash.
+ */
 fun Dash.toFiatAt(rate: Fiat?): Fiat? = rate?.let {
-    org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).coinToFiat(Coin.valueOf(duffs)).toNeutralFiat()
+    try {
+        org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).coinToFiat(Coin.valueOf(duffs)).toNeutralFiat()
+    } catch (e: ArithmeticException) {
+        null
+    }
 }
 
-/** Fiat → Dash at [rate] (fiat value of 1 DASH); null when no rate. */
+/**
+ * Fiat → Dash at [rate] (fiat value of 1 DASH); null when no rate, when [rate] is of another
+ * currency (a rate not yet updated after the currency changed), or when the amount is more Dash
+ * than a `Long` of duffs holds (a huge typed fiat amount): never a crash.
+ */
 fun Fiat.toDashAt(rate: Fiat?): Dash? = rate?.let {
-    Dash(org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).fiatToCoin(this.toDashjFiat()).value)
+    try {
+        Dash(org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).fiatToCoin(this.toDashjFiat()).value)
+    } catch (e: ArithmeticException) {
+        null
+    } catch (e: IllegalArgumentException) {
+        // ExchangeRate.fiatToCoin refuses a fiat in another currency than the rate's.
+        null
+    }
 }
 
 /** "$50.00"-style formatted fiat string. */
