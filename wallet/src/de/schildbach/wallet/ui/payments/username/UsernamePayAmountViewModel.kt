@@ -52,6 +52,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
@@ -64,6 +65,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.data.WalletUIConfig
@@ -198,6 +200,15 @@ data class UsernamePayAmountUIState(
     /** The user closed a terminal outcome (sent, or may have gone through): the screen leaves. */
     val finished: Boolean = false
 ) {
+    /**
+     * The SDK's confirmed Sent outcome, shown by the transaction result screen a Core payment
+     * ends on (the fragment opens it once, then acknowledges) instead of the in-screen result
+     * (MO-1248). Null for every other outcome ("may have gone through" included: never success)
+     * and once acknowledged ([finished]).
+     */
+    val openSuccess: ShieldedPaymentSuccess?
+        get() = if (finished) null else usernamePaySuccessOf(status)
+
     /**
      * The sources the picker lists ([usernamePaySources]), and the selected one while it is only
      * not known to be offered (the username read failing, or not read yet after a restore): an
@@ -431,6 +442,16 @@ class UsernamePayAmountViewModel internal constructor(
         )
     )
     val uiState: StateFlow<UsernamePayAmountUIState> = _uiState.asStateFlow()
+
+    /**
+     * [UsernamePayAmountUIState.openSuccess] as its own flow, for the fragment's
+     * resumed-and-unlocked delivery. It may lag [uiState] by a dispatch; [takeSuccess] checks the
+     * live state.
+     */
+    val openSuccess: StateFlow<ShieldedPaymentSuccess?> = _uiState
+        .map { it.openSuccess }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /** The running review of the open confirm sheet. */
     private var reviewJob: Job? = null
@@ -858,6 +879,13 @@ class UsernamePayAmountViewModel internal constructor(
         }
         executor.acknowledge(status.execution)
     }
+
+    /**
+     * Whether [success] is still the outcome to open in the transaction result screen. The
+     * caller opens it and then calls [onResultAcknowledged] in the same main-thread turn, which
+     * clears it, so it is opened once.
+     */
+    fun takeSuccess(success: ShieldedPaymentSuccess): Boolean = _uiState.value.openSuccess == success
 
     private fun displayTextFor(amount: Dash, dashMode: Boolean, rate: Fiat?): String =
         if (dashMode) amount.toKeypadString() else amount.toFiatAt(rate)?.toKeypadStringTwoDecimals() ?: "0"

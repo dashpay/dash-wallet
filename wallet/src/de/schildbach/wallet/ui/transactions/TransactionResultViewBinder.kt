@@ -48,6 +48,8 @@ import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.assetLockTitleRes
 import de.schildbach.wallet.service.platform.sdk.shieldSendSheet
 import de.schildbach.wallet.ui.DashPayUserActivity
+import de.schildbach.wallet.ui.payments.username.ShieldedPaymentSuccess
+import de.schildbach.wallet.ui.payments.username.shieldedPaySourceNameRes
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.TransactionResultContentBinding
 import org.bitcoinj.core.Address
@@ -99,6 +101,9 @@ class TransactionResultViewBinder(
 
     /** Non-null after [bindPlatformActivityDetail]: a shielded-pool entry with no Core tx. */
     private var platformDetail: PlatformActivityDetail? = null
+
+    /** Non-null after [bindShieldedPaymentSuccess]: a private payment to a username, no Core tx. */
+    private var shieldedSuccess: ShieldedPaymentSuccess? = null
 
     /** The fiat rate of the shielded-activity row ([setPlatformActivityRate]); null = none recorded. */
     private var platformRate: org.bitcoinj.utils.ExchangeRate? = null
@@ -407,6 +412,59 @@ class TransactionResultViewBinder(
         binding.reportIssueCard.isVisible = false
     }
 
+    /**
+     * Bind the success of a private payment to a username (MO-1248) on the screen a Core
+     * payment ends on: "Amount Sent", the amount the recipient receives and its fiat value at
+     * the rate the user confirmed, From (the balance paid from), To (the recipient's display
+     * name and username), the plan's exact fee and the time the SDK confirmed it. All of it from
+     * the completed operation ([success]), never a balance delta. Everything txid-keyed (block
+     * explorer, tax category, private memo, report issue) is hidden: there is no Core
+     * transaction.
+     */
+    fun bindShieldedPaymentSuccess(success: ShieldedPaymentSuccess) {
+        this.shieldedSuccess = success
+        bindHeader(
+            outgoing = true,
+            title = context.getText(R.string.transaction_details_amount_sent),
+            amountDuffs = success.amountDuffs,
+            feeDuffs = success.feeDuffs,
+            timestampMs = success.completedAtMs
+        )
+        val code = success.rateFiatCode
+        val value = success.rateFiatValue
+        if (code != null && value != null && value > 0) {
+            val rate = org.bitcoinj.utils.ExchangeRate(Coin.COIN, org.bitcoinj.utils.Fiat.valueOf(code, value))
+            binding.fiatValue.setFiatAmount(
+                Coin.valueOf(success.amountDuffs),
+                rate,
+                Constants.LOCAL_FORMAT,
+                rate.fiat?.toNeutralFiat()?.currencySymbol
+            )
+            binding.fiatValue.isVisible = true
+        }
+
+        val inflater = LayoutInflater.from(context)
+        binding.transactionInputAddressesContainer.removeAllViews()
+        binding.transactionOutputAddressesContainer.removeAllViews()
+        binding.transactionOutputOpReturnsContainer.removeAllViews()
+        binding.inputAddressesLabel.setText(R.string.external_send_from)
+        binding.outputAddressesLabel.setText(R.string.transaction_details_sent_to)
+        setStringInputs(listOf(context.getString(shieldedPaySourceNameRes(success.source))), inflater)
+        setStringOutputs(listOfNotNull(success.displayName, success.username), false, inflater)
+
+        binding.platformRowsTop.isVisible = false
+        binding.platformRowsMiddle.isVisible = false
+        binding.platformRowsBottom.isVisible = false
+        binding.platformRestoreNote.isVisible = false
+        binding.paymentMemoContainer.isVisible = false
+        binding.errorContainer.isVisible = false
+        binding.openTaxCategoryCard.isVisible = false
+        binding.privateMemo.isVisible = false
+        binding.openExplorerCard.isVisible = false
+        binding.openProviderExplorerCard.isVisible = false
+        binding.reportIssueCard.isVisible = false
+    }
+
     private fun addPlatformInfoRow(
         container: android.view.ViewGroup,
         @androidx.annotation.StringRes labelRes: Int,
@@ -637,7 +695,7 @@ class TransactionResultViewBinder(
         val sdkDetail = this.sdkDetail
         val sdkOverride = this.sdkOverride
         val platformDetail = this.platformDetail
-        if (!::transaction.isInitialized && sdkDetail == null && platformDetail == null) {
+        if (!::transaction.isInitialized && sdkDetail == null && platformDetail == null && shieldedSuccess == null) {
             return
         }
 

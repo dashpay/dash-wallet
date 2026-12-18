@@ -154,6 +154,8 @@
     <string name="transaction_row_message_received_rbf">This payment was delayed because the sender used an insecure transaction type.</string>
     <string name="transaction_row_status_received">Received</string>
     <string name="transaction_row_status_sent">Sent</string>
+    <!-- History row of a private payment to a username: whom it paid (display name, else username). MO-1248 -->
+    <string name="shielded_history_sent_to">Sent to %1$s</string>
     <string name="transaction_row_status_sending">Sending</string>
     <string name="transaction_row_status_sent_internally">Internal</string>
     <string name="transaction_row_shielded">Shielded</string>

@@ -27,6 +27,9 @@ import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.ImportedMasternodeKey
 import de.schildbach.wallet.database.entity.InstantSendLockEntry
+import de.schildbach.wallet.database.entity.ShieldedHistoryBaseline
+import de.schildbach.wallet.database.entity.ShieldedNoteFirstSeen
+import de.schildbach.wallet.database.entity.ShieldedTipRecipient
 import de.schildbach.wallet.database.entity.Invitation
 import de.schildbach.wallet.database.entity.TopUp
 import de.schildbach.wallet.database.entity.TransactionMetadataCacheItem
@@ -68,9 +71,12 @@ import org.dash.wallet.integrations.maya.data.SwapOrderDao
         TxDisplayCacheEntry::class,
         TxGroupCacheEntry::class,
         SwapOrder::class,
-        InstantSendLockEntry::class
+        InstantSendLockEntry::class,
+        ShieldedTipRecipient::class,
+        ShieldedNoteFirstSeen::class,
+        ShieldedHistoryBaseline::class
     ],
-    version = 25, // if increasing version, we need migrations to preserve tx/addr metadata,
+    version = 26, // if increasing version, we need migrations to preserve tx/addr metadata,
     exportSchema = true
 )
 @TypeConverters(RoomConverters::class, BlockchainStateRoomConverters::class)
@@ -96,4 +102,5 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun swapOrderDao(): SwapOrderDao
     abstract fun instantSendLockDao(): InstantSendLockDao
     abstract fun transactionRecordsDao(): TransactionRecordsDao
+    abstract fun shieldedHistoryMetaDao(): ShieldedHistoryMetaDao
 }

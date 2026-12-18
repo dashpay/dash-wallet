@@ -118,7 +118,8 @@ class AppDatabaseMigration22to23Test {
             .addMigrations(
                 AppDatabaseMigrations.migration22to23,
                 AppDatabaseMigrations.migration23to24,
-                AppDatabaseMigrations.migration24to25
+                AppDatabaseMigrations.migration24to25,
+                AppDatabaseMigrations.migration25to26
             )
             .allowMainThreadQueries()
             .build()
@@ -127,7 +128,7 @@ class AppDatabaseMigration22to23Test {
             assertEquals(1, rows.size)
             assertEquals(TxDisplayCacheEntry.SOURCE_L1, rows.single().source)
             assertEquals(1, db.txDisplayCacheDao().getCount())
-            assertEquals(25, db.openHelper.readableDatabase.version)
+            assertEquals(26, db.openHelper.readableDatabase.version)
         } finally {
             db.close()
         }

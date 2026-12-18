@@ -1857,7 +1857,13 @@ class ShieldedBalanceServiceImpl internal constructor(
     /** Delay before re-reading a busy Identity Shielded balance; injectable for tests. */
     private val identityBalanceBusyRetryMs: Long = IDENTITY_BALANCE_BUSY_RETRY_MS,
     /** [observeIdentityShieldedBalance]'s retry delay after a failed read; injectable for tests. */
-    private val identityBalanceRetryDelayMs: (Long) -> Long = ::readRetryDelayMs
+    private val identityBalanceRetryDelayMs: (Long) -> Long = ::readRetryDelayMs,
+    /**
+     * Where [sendShieldedTip] records whom a tip pays before sending it (MO-1248). Prod wires the
+     * app database ([de.schildbach.wallet.database.dao.ShieldedHistoryMetaDao]); the default
+     * records nothing, for constructions that do not exercise the tip.
+     */
+    private val tipRecipients: ShieldedTipRecipientRecorder = ShieldedTipRecipientRecorder.NONE
 ) : ShieldedBalanceService {
 
     @Inject
@@ -1871,7 +1877,8 @@ class ShieldedBalanceServiceImpl internal constructor(
         seamOutputLockRegistry: SeamOutputLockRegistry,
         fundingGate: de.schildbach.wallet.payments.PendingPaymentFundingGate,
         platformAddressSyncService: dagger.Lazy<PlatformAddressSyncService>,
-        identityConfig: dagger.Lazy<de.schildbach.wallet.database.entity.BlockchainIdentityConfig>
+        identityConfig: dagger.Lazy<de.schildbach.wallet.database.entity.BlockchainIdentityConfig>,
+        shieldedHistoryMetaDao: de.schildbach.wallet.database.dao.ShieldedHistoryMetaDao
     ) : this(
         source = DashSdkShieldedSource(sdkService),
         dashPayConfig = dashPayConfig,
@@ -1898,7 +1905,8 @@ class ShieldedBalanceServiceImpl internal constructor(
         elapsedRealtime = SystemClock::elapsedRealtime,
         onPlatformBalanceChanged = { platformAddressSyncService.get().schedulePlatformResync() },
         coreScriptToAddress = { script -> decodeCoreScriptAddress(script, Constants.NETWORK_PARAMETERS) },
-        ownIdentityId = { identityConfig.get().observeOwnRegisteredIdentityId() }
+        ownIdentityId = { identityConfig.get().observeOwnRegisteredIdentityId() },
+        tipRecipients = ShieldedTipRecipientRecorder { shieldedHistoryMetaDao.upsertTipRecipient(it) }
     )
 
     /**
@@ -3158,6 +3166,20 @@ class ShieldedBalanceServiceImpl internal constructor(
                     ShieldedTipNotSentReason.WALLET_CHANGED,
                     "the running SDK is not bound to the plan's wallet"
                 )
+            }
+            // Whom the tip pays, durable before anything is submitted (MO-1248): the SDK's Sent
+            // row names only the address, so History names it from this record, also after a
+            // crash right after the send. Under the wipe barrier, so a Reset Wallet drains it
+            // before it clears the table. A record that cannot be made: nothing is sent.
+            val recipientRecord = shieldedTipRecipientOf(request, clock())
+                ?: return@withSharedSubmission notSent(ShieldedTipNotSentReason.GENERIC, "malformed reviewed recipient")
+            try {
+                withContext(Dispatchers.IO) { tipRecipients.record(recipientRecord) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("shielded {}: could not record the recipient ({})", operation, safeErrorSummary(e))
+                return@withSharedSubmission notSent(ShieldedTipNotSentReason.GENERIC, "could not record the recipient")
             }
             // The pending reconciliation is durable before anything is submitted; any outcome
             // after that leaves it to settlement (as [runShieldedWrite]).

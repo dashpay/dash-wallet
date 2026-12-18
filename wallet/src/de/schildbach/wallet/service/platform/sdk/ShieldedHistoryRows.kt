@@ -18,6 +18,7 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import androidx.annotation.StringRes
+import de.schildbach.wallet.database.entity.ShieldedTipRecipient
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.transactions.TxInfoConverter
 import de.schildbach.wallet_test.R
@@ -543,6 +544,31 @@ private fun kindSpec(
     entry: ShieldedActivityEntry,
     ownership: CounterpartyOwnership,
     ownShieldedAddress: ByteArray?
+): ShieldedKindSpec? = baseKindSpec(entry, ownership, ownShieldedAddress)?.let { spec ->
+    if (isIdentityShieldedReceipt(entry)) IDENTITY_SHIELDED_RECEIVED_OVERRIDE(spec) else spec
+}
+
+/**
+ * A Received (2) into an account other than the default Shielded one (account
+ * [ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT]): the wallet's other shielded account is its identity's
+ * (Identity Shielded), so the receipt says where it landed and is never mistaken for one into
+ * the Shielded balance. It names no payer: a shielded receipt carries none.
+ */
+internal fun isIdentityShieldedReceipt(entry: ShieldedActivityEntry): Boolean =
+    entry.kindTag == ShieldedActivityKindTag.RECEIVED &&
+        entry.accountIndex != ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT
+
+private val IDENTITY_SHIELDED_RECEIVED_OVERRIDE: (ShieldedKindSpec) -> ShieldedKindSpec = { spec ->
+    spec.copy(
+        routeRes = R.string.username_pay_source_identity_shielded,
+        toBalanceRes = R.string.username_pay_source_identity_shielded
+    )
+}
+
+private fun baseKindSpec(
+    entry: ShieldedActivityEntry,
+    ownership: CounterpartyOwnership,
+    ownShieldedAddress: ByteArray?
 ): ShieldedKindSpec? =
     if (isOwnShieldedAddressSpend(entry, ownShieldedAddress)) {
         null
@@ -864,7 +890,9 @@ internal fun planShieldedHistoryRowOrSkip(
     minNotePosition: Long? = null,
     destinationAddress: String? = null,
     noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY,
-    ownShieldedAddress: ByteArray? = null
+    ownShieldedAddress: ByteArray? = null,
+    firstSeenMs: Long? = null,
+    tipRecipient: ShieldedTipRecipient? = null
 ): ShieldedRowPlan {
     val spec = kindSpec(entry, ownership, ownShieldedAddress)
         ?: return ShieldedRowPlan.Skipped(
@@ -877,17 +905,24 @@ internal fun planShieldedHistoryRowOrSkip(
     val principal = principalDuffsOrNull(entry, spec.outgoing, noteValues)
         ?: return ShieldedRowPlan.Skipped(ShieldedRowSkip.AMOUNT_UNKNOWN)
     val shownAddress = shownDestinationOf(spec, entry, destinationAddress)
+    // A private payment to a username: named from the app's own record of whom it paid, by the
+    // address it went to ([tipRecipientFor]); no record, the generic "Sent".
+    val named = tipRecipient?.takeIf { isNameableTipSend(entry) }
     return ShieldedRowPlan.Row(
         TxDisplayCacheEntry(
             rowId = shieldedHistoryRowId(entry.accountIndex, entry.id),
-            title = resolveString(spec.rowTitleRes),
+            title = if (named != null) {
+                String.format(resolveString(R.string.shielded_history_sent_to), named.shownName)
+            } else {
+                resolveString(spec.rowTitleRes)
+            },
             valueSatoshis = if (spec.outgoing) -principal else principal,
             iconType = spec.iconType,
             iconBgType = spec.iconBgType,
             statusText = rowStatusRes(entry, spec)?.let(resolveString) ?: "",
             comment = "",
             transactionAmount = 1,
-            time = historyRowTime(entry, minNotePosition),
+            time = historyRowTime(entry, minNotePosition, firstSeenMs),
             hasErrors = entry.status == ShieldedActivityStatus.FAILED,
             service = null,
             swapStatus = null,
@@ -896,7 +931,10 @@ internal fun planShieldedHistoryRowOrSkip(
             contactUsername = null,
             contactDisplayName = null,
             contactAvatarUrl = null,
-            contactUserId = null,
+            // The recipient's profile lists the payments to them by this id. Never the
+            // username columns: a row with them renders as a Core contact row (the name
+            // alone), not as "Sent to <name>".
+            contactUserId = named?.identityId,
             filterFlags = shieldedRowFilterFlags(entry.direction, spec.outgoing),
             customIconId = null,
             source = TxDisplayCacheEntry.SOURCE_SHIELDED,
@@ -947,7 +985,9 @@ internal fun planShieldedHistoryRows(
     minNotePosition: (ShieldedActivityEntry) -> Long? = { null },
     destinationAddress: (ShieldedActivityEntry) -> String? = { null },
     noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY,
-    ownShieldedAddress: ByteArray? = null
+    ownShieldedAddress: ByteArray? = null,
+    firstSeenMs: (ShieldedActivityEntry) -> Long? = { null },
+    tipRecipient: (ShieldedActivityEntry) -> ShieldedTipRecipient? = { null }
 ): ShieldedHistoryPlan {
     val rows = LinkedHashMap<String, TxDisplayCacheEntry>()
     val skipped = HashMap<ShieldedRowSkip, Int>()
@@ -963,7 +1003,9 @@ internal fun planShieldedHistoryRows(
             minNotePosition(entry),
             destinationAddress(entry),
             noteValues,
-            ownShieldedAddress
+            ownShieldedAddress,
+            firstSeenMs(entry),
+            tipRecipient(entry)
         )
         when (plan) {
             is ShieldedRowPlan.Row -> rows.putIfAbsent(plan.entry.rowId, plan.entry)
@@ -1024,6 +1066,14 @@ data class PlatformActivityDetail(
     /** Value-free: a detail carries amounts, addresses, ids and a memo, which must never reach a log. */
     override fun toString(): String = "PlatformActivityDetail(titleRes=$titleRes, statusRes=$statusRes)"
 }
+
+/**
+ * This detail dated by its Home row's [rowTime] when the entry itself is undated: a receipt the
+ * app dated by when it first saw it (MO-1248). A row time that is no date (the unknown-date
+ * sentinel, or none) leaves it undated. Pure.
+ */
+fun PlatformActivityDetail.datedBy(rowTime: Long?): PlatformActivityDetail =
+    if (timestampMs <= 0 && rowTime != null && rowTime > 0) copy(timestampMs = rowTime) else this
 
 /**
  * The sheet's "Type" text: the memo when there is one, else the route, else the
@@ -1252,9 +1302,15 @@ internal fun unknownDateSortTime(entry: ShieldedActivityEntry, minNotePosition: 
     return UNKNOWN_DATE_TIME_BASE + key + account
 }
 
-/** The row time of [entry]: its record time, or [unknownDateSortTime] when that is unknown. */
-private fun historyRowTime(entry: ShieldedActivityEntry, minNotePosition: Long?): Long =
-    if (entry.timestampMs > 0) entry.timestampMs else unknownDateSortTime(entry, minNotePosition)
+/**
+ * The row time of [entry]: its record time, else when the wallet first saw it ([firstSeenMs],
+ * [planReceiptFirstSeen]), else [unknownDateSortTime].
+ */
+private fun historyRowTime(entry: ShieldedActivityEntry, minNotePosition: Long?, firstSeenMs: Long?): Long = when {
+    entry.timestampMs > 0 -> entry.timestampMs
+    firstSeenMs != null && firstSeenMs > 0 -> firstSeenMs
+    else -> unknownDateSortTime(entry, minNotePosition)
+}
 
 /**
  * Whether a Home history row's date is unknown: a shielded-activity row whose
