@@ -197,10 +197,17 @@ import de.schildbach.wallet.util.toSha256Hash
  * The whole decision, in one pure place, over the two inputs that matter:
  *
  * - [walletAuthored] — this wallet built the transaction, so it is a SEND however dashj values it.
- *   Post-cutover the SDK authors every send and
- *   [de.schildbach.wallet.service.platform.sdk.SdkBridgedTransactionFactory] commits it into the
- *   dashj wallet-of-record; dashj cannot attribute the SDK-owned inputs, values the tx by its
- *   `+change` output alone and delivers it here as if money had arrived.
+ *   An SDK send that [de.schildbach.wallet.service.platform.sdk.SdkBridgedTransactionFactory]
+ *   commits into the dashj wallet (before the cutover, and every such send already in a wallet
+ *   that was cut over later) is valued by dashj by its `+change` output alone when it cannot
+ *   attribute the SDK-owned inputs, and is delivered here as if money had arrived. After the
+ *   cutover nothing is committed into dashj; an SDK send the dashj sync diagnostic finds in a
+ *   block arrives unstamped, and [correctedNet] (its SDK display row) keeps it from being
+ *   announced.
+ * - [sdkOwnsL1] — the cutover is committed: the SDK announces every receive itself (its
+ *   `sdk_coins_received` notification), and dashj runs only as the sync diagnostic. Nothing dashj
+ *   delivers is announced then, so an SDK send it finds (unstamped, nothing commits it into dashj,
+ *   and valued by its change before the SDK's display row exists) can never read as a receive.
  * - [correctedNet] — the signed net effect on the wallet, SDK-corrected where a display row exists.
  *   Must be the SAME value the notification goes on to announce: reading it twice is what let the
  *   gate say "received" while the announced amount read "-0.0x" (MO-995).
@@ -208,8 +215,8 @@ import de.schildbach.wallet.util.toSha256Hash
  * Pre-cutover this changes nothing: a dashj-authored send is valued negative and already failed the
  * sign test, and a genuine receive is neither self-authored nor negative.
  */
-internal fun shouldAnnounceCoinsReceived(walletAuthored: Boolean, correctedNet: Coin): Boolean =
-    !walletAuthored && correctedNet.signum() > 0
+internal fun shouldAnnounceCoinsReceived(walletAuthored: Boolean, correctedNet: Coin, sdkOwnsL1: Boolean): Boolean =
+    !sdkOwnsL1 && !walletAuthored && correctedNet.signum() > 0
 
 /**
  * @author Andreas Schildbach
@@ -865,6 +872,15 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
     @Volatile
     private var dashjHeldByCutover = false
 
+    @Inject lateinit var cutoverUiDataService: de.schildbach.wallet.service.platform.sdk.CutoverUiDataService
+
+    /**
+     * Whether the SDK owns L1 and announces receives itself: held by the cutover this launch, or
+     * the cutover committed while this launch's dashj engine was already running. Non-blocking:
+     * read on the wallet-listener thread.
+     */
+    private fun sdkAnnouncesReceives(): Boolean = dashjHeldByCutover || cutoverUiDataService.isCutoverActive()
+
     /** Whether the dashj-sync diagnostic toggle was on when the gate resolved. */
     @Volatile
     private var dashjSyncDiagnostic = false
@@ -958,12 +974,12 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
      * Whether THIS wallet authored [tx] — a send, never a receive, whatever signed value dashj
      * computes for it.
      *
-     * Post-cutover the SDK builds, signs and broadcasts every send, and
-     * [de.schildbach.wallet.service.platform.sdk.SdkBridgedTransactionFactory] then commits the tx
-     * into the dashj wallet-of-record, stamping `purpose = USER_PAYMENT` and
-     * `confidence.source = SELF` exactly as dashj's own `completeTx` does. dashj cannot attribute
-     * the SDK-owned inputs, so it values the tx by its `+change` output alone and delivers it to
-     * `onCoinsReceived` as if it were money arriving.
+     * An SDK send committed into the dashj wallet by
+     * [de.schildbach.wallet.service.platform.sdk.SdkBridgedTransactionFactory] (before the cutover;
+     * after it nothing is committed) carries `purpose = USER_PAYMENT` and
+     * `confidence.source = SELF`, exactly as dashj's own `completeTx` stamps them. When dashj cannot
+     * attribute the SDK-owned inputs it values the tx by its `+change` output alone and delivers it
+     * to `onCoinsReceived` as if it were money arriving.
      *
      * Both stamps are set BEFORE the commit and travel with the tx in memory and on disk, so they
      * are available the instant the listener fires and cannot go stale — unlike the
@@ -1252,7 +1268,7 @@ class BlockchainServiceImpl : LifecycleService(), BlockchainService {
                 // [amount] is the SDK-corrected net resolved once on the wallet-listener thread
                 // (see onCoinsReceived) — the SAME number the notification announces, so the gate
                 // and the announced value can no longer disagree.
-                if (!shouldAnnounceCoinsReceived(walletAuthored, amount)) {
+                if (!shouldAnnounceCoinsReceived(walletAuthored, amount, sdkOwnsL1 = sdkAnnouncesReceives())) {
                     if (walletAuthored) {
                         log.info("tx {} was authored by this wallet — not a receive, no notification", tx.txId)
                     }

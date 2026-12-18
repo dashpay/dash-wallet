@@ -40,7 +40,7 @@ import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Address
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.ECKey
-import org.bitcoinj.core.Transaction
+import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.wallet.SendRequest
 import org.bitcoinj.wallet.Wallet
 import org.dash.wallet.common.data.PaymentIntent
@@ -58,7 +58,6 @@ import java.util.concurrent.CountDownLatch
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.function.Consumer
 import kotlin.concurrent.thread
 
 /**
@@ -77,7 +76,7 @@ class SendCoinsViewModelOutcomeUnknownTest {
     private val balance = Coin.COIN.multiply(5)
 
     /** What each send attempt reaching the runner does: return a tx or throw. */
-    private fun runner(sends: AtomicInteger, onSend: suspend () -> Transaction): SendCoinsTaskRunner {
+    private fun runner(sends: AtomicInteger, onSend: suspend () -> Sha256Hash): SendCoinsTaskRunner {
         val runner = mockk<SendCoinsTaskRunner>(relaxed = true)
         // One input and two outputs at the send fee rate.
         coEvery { runner.sdkSendFeeReserve() } returns Coin.valueOf(22_600)
@@ -92,7 +91,6 @@ class SendCoinsViewModelOutcomeUnknownTest {
             runner.sendCoins(
                 any<SendRequest>(),
                 any<Boolean>(),
-                any<Consumer<Transaction>>(),
                 any<String>(),
                 any<Address>(),
                 any<Wallet>(),
@@ -163,7 +161,7 @@ class SendCoinsViewModelOutcomeUnknownTest {
     private fun send(viewModel: SendCoinsViewModel) =
         runBlocking { viewModel.signAndSendPayment(amount, null) }
 
-    private fun outcomeUnknown(): Transaction =
+    private fun outcomeUnknown(): Sha256Hash =
         throw PaymentSubmissionPendingException("unknown", IllegalStateException("timeout"))
 
     private fun restoredFrom(savedState: SavedStateHandle) =
@@ -257,10 +255,10 @@ class SendCoinsViewModelOutcomeUnknownTest {
         val entered = CountDownLatch(1)
         val release = CompletableDeferred<Unit>()
 
-        suspend fun hold(): Transaction {
+        suspend fun hold(): Sha256Hash {
             entered.countDown()
             release.await()
-            return mockk(relaxed = true)
+            return Sha256Hash.wrap("bb".repeat(32))
         }
 
         fun awaitEntered() = check(entered.await(10, TimeUnit.SECONDS)) { "the send never reached the runner" }
@@ -340,7 +338,7 @@ class SendCoinsViewModelOutcomeUnknownTest {
     fun aSentResultHeldWhileLocked_whenTheProcessDies_isAnUnknownOutcome_onRestore() {
         val sends = AtomicInteger()
         val savedState = SavedStateHandle()
-        val viewModel = buildViewModel(runner(sends) { mockk(relaxed = true) }, savedState)
+        val viewModel = buildViewModel(runner(sends) { Sha256Hash.wrap("bb".repeat(32)) }, savedState)
         open(viewModel)
 
         // The send goes out, but its result waits for the screen (the wallet is locked).
@@ -349,7 +347,7 @@ class SendCoinsViewModelOutcomeUnknownTest {
         assertTrue(viewModel.sendOutcome.value is SendCoinsViewModel.SendOutcome.Sent)
 
         // The process is killed before the screen takes it: the same payment must not be sendable.
-        val restored = buildViewModel(runner(sends) { mockk(relaxed = true) }, restoredFrom(savedState))
+        val restored = buildViewModel(runner(sends) { Sha256Hash.wrap("bb".repeat(32)) }, restoredFrom(savedState))
         assertTrue(restored.paymentOutcomeUnknown.value)
         open(restored)
         assertFalse(restored.everythingPlausible())
@@ -361,21 +359,21 @@ class SendCoinsViewModelOutcomeUnknownTest {
     fun aSentResultTakenByTheScreen_isNotAnUnknownOutcome_onRestore() {
         val sends = AtomicInteger()
         val savedState = SavedStateHandle()
-        val viewModel = buildViewModel(runner(sends) { mockk(relaxed = true) }, savedState)
+        val viewModel = buildViewModel(runner(sends) { Sha256Hash.wrap("bb".repeat(32)) }, savedState)
         open(viewModel)
 
         assertTrue(viewModel.submitPayment(amount, null, autoAcceptContactRequest = false))
         awaitCondition("the send's outcome") { viewModel.sendOutcome.value != null }
         assertTrue(viewModel.consumeSendOutcome(requireNotNull(viewModel.sendOutcome.value)))
 
-        val restored = buildViewModel(runner(sends) { mockk(relaxed = true) }, restoredFrom(savedState))
+        val restored = buildViewModel(runner(sends) { Sha256Hash.wrap("bb".repeat(32)) }, restoredFrom(savedState))
         assertFalse(restored.paymentOutcomeUnknown.value)
     }
 
     @Test
     fun aSecondConfirmation_betweenASuccessAndItsDelivery_isRefused() {
         val sends = AtomicInteger()
-        val viewModel = buildViewModel(runner(sends) { mockk(relaxed = true) }, SavedStateHandle())
+        val viewModel = buildViewModel(runner(sends) { Sha256Hash.wrap("bb".repeat(32)) }, SavedStateHandle())
         open(viewModel)
 
         assertTrue(viewModel.submitPayment(amount, null, autoAcceptContactRequest = false))

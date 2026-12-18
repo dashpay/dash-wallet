@@ -476,9 +476,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
         }
     }
 
-    override suspend fun markGiftCardTransaction(txId: TxId, service: String, iconUrl: String?) {
+    override suspend fun markGiftCardTransaction(
+        txId: TxId,
+        service: String,
+        iconUrl: String?,
+        fallbackMetadata: TransactionMetadata?
+    ) {
         var transactionMetadata: TransactionMetadata
-        updateAndInsertIfNotExist(txId, false) {
+        updateAndInsertIfNotExist(txId, false, fallbackMetadata) {
             transactionMetadata = it.copy(
                 service = service,
                 taxCategory = TaxCategory.Expense

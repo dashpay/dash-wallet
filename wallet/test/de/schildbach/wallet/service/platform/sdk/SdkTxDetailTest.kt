@@ -543,11 +543,16 @@ class SdkTxDetailTest {
             coEvery { getEntriesByIds(any()) } returns emptyList()
         }
 
-        val detail = runBlocking {
-            SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)).load(decoded.txidDisplayHex)
-        }
+        val provider = SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
+        val detail = runBlocking { provider.load(decoded.txidDisplayHex) }
+        // nor a metadata row dated 1970 with a zero value: a caller's fallback row is used instead
+        val txId = org.dash.wallet.common.data.TxId.wrap(org.bitcoinj.core.Sha256Hash.wrap(decoded.txidDisplayHex).bytes)
+        val metadata = runBlocking { provider.defaultMetadataFor(txId) }
+        val batch = runBlocking { provider.defaultMetadataFor(listOf(txId)) }
 
         assertNull(detail)
+        assertNull(metadata)
+        assertTrue(batch.isEmpty())
     }
 
     // ── Foreign-contact TXO exclusion (MO-1108 round-3 regression) ────

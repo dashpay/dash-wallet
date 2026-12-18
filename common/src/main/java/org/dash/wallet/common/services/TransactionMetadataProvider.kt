@@ -87,9 +87,17 @@ interface TransactionMetadataProvider {
     fun observeTransactionMetadata(txId: TxId): Flow<TransactionMetadata?>
 
     /**
-     * Mark a transaction as DashSpend gift card expense with an icon
+     * Mark a transaction as DashSpend gift card expense with an icon.
+     *
+     * @param fallbackMetadata the row to create when there is none and neither the wallet nor the
+     *   SDK store holds the transaction yet (a payment the SDK has only just broadcast)
      */
-    suspend fun markGiftCardTransaction(txId: TxId, service: String, iconUrl: String?)
+    suspend fun markGiftCardTransaction(
+        txId: TxId,
+        service: String,
+        iconUrl: String?,
+        fallbackMetadata: TransactionMetadata? = null
+    )
     suspend fun updateGiftCardMetadata(giftCard: GiftCard)
     suspend fun updateGiftCardBarcode(txId: TxId, index: Int, barcodeValue: String, barcodeFormat: BarcodeFormat)
 

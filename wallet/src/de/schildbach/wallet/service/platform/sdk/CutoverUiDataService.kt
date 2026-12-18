@@ -2880,11 +2880,11 @@ private fun <T> Flow<T>.sampleLatest(periodMs: Long): Flow<T> =
  *
  * ## Self-authored sends
  *
- * [de.schildbach.wallet.payments.SendCoinsTaskRunner] still commits
- * self-authored SDK sends into the dashj wallet synchronously (rollback
- * coherence). That commit produces the initial "Sending" display row via
- * the dashj pipeline; THIS service flips it to "Sent" when the SDK
- * records the IS-lock — the UI no longer depends on dashj confidence.
+ * Nothing commits a self-authored SDK send into the dashj wallet once the
+ * cutover is committed: the engine's `TransactionDetected` for the send
+ * inserts its "Sending" display row here, and THIS service flips it to
+ * "Sent" when the SDK records the IS-lock — the UI does not depend on
+ * dashj confidence.
  */
 @Singleton
 class CutoverUiDataService internal constructor(
