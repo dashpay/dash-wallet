@@ -372,16 +372,29 @@ data class UsernamePayConfirm(
 sealed interface UsernamePayStatus {
     data object Idle : UsernamePayStatus
 
+    /** The previous process's marker is being read, or an outcome is being acknowledged: nothing can be sent yet. */
+    data object Busy : UsernamePayStatus
+
     data object Sending : UsernamePayStatus
 
-    /** Terminal until acknowledged ([UsernamePayAmountViewModel.onResultAcknowledged]). */
-    data class Done(val execution: UsernamePayExecution.Finished) : UsernamePayStatus {
-        val result: ShieldedTipSendResult get() = execution.result
-    }
+    /**
+     * Terminal until acknowledged ([UsernamePayAmountViewModel.onResultAcknowledged]): the
+     * [execution]'s [result]. [afterRestart]: the app was closed while a payment may have been
+     * in flight, or before its outcome was seen ([result] is then
+     * [ShieldedTipSendResult.MayHaveGoneThrough]).
+     */
+    data class Done(
+        val execution: UsernamePayExecution,
+        val result: ShieldedTipSendResult,
+        val afterRestart: Boolean = false
+    ) : UsernamePayStatus
 }
 
 internal fun usernamePayStatusOf(execution: UsernamePayExecution): UsernamePayStatus = when (execution) {
     UsernamePayExecution.Idle -> UsernamePayStatus.Idle
+    UsernamePayExecution.Restoring, UsernamePayExecution.Acknowledging -> UsernamePayStatus.Busy
     is UsernamePayExecution.Sending -> UsernamePayStatus.Sending
-    is UsernamePayExecution.Finished -> UsernamePayStatus.Done(execution)
+    is UsernamePayExecution.Finished -> UsernamePayStatus.Done(execution, execution.result)
+    UsernamePayExecution.InterruptedByRestart ->
+        UsernamePayStatus.Done(execution, ShieldedTipSendResult.MayHaveGoneThrough, afterRestart = true)
 }

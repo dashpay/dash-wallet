@@ -63,9 +63,11 @@ internal fun notSentMessageOf(reason: ShieldedTipNotSentReason): Int = when (rea
 /**
  * What the outcome overlay shows for [result], in the External Send's words: Sent closes the
  * flow; Not sent goes back to edit (a changed plan to review the new fee); "may have gone
- * through" closes it, and nothing offers a retry.
+ * through" closes it, and nothing offers a retry. [afterRestart]: the app was closed while the
+ * payment may have been in flight, or before its outcome was seen (the External Send's words).
  */
-internal fun usernamePayResultContentOf(result: ShieldedTipSendResult): ResultContent = when (result) {
+internal fun usernamePayResultContentOf(result: ShieldedTipSendResult, afterRestart: Boolean = false): ResultContent =
+    when (result) {
     ShieldedTipSendResult.Sent -> ResultContent(
         org.dash.wallet.common.R.drawable.ic_success_green,
         R.string.external_send_sent_title,
@@ -85,10 +87,10 @@ internal fun usernamePayResultContentOf(result: ShieldedTipSendResult): ResultCo
     ShieldedTipSendResult.MayHaveGoneThrough -> ResultContent(
         org.dash.wallet.common.R.drawable.ic_toast_info_warning,
         R.string.external_send_ambiguous_title,
-        R.string.external_send_ambiguous_message,
+        if (afterRestart) R.string.external_send_ambiguous_after_restart_message else R.string.external_send_ambiguous_message,
         R.string.external_send_close
     )
-}
+    }
 
 /**
  * The System messages under the confirm sheet's rows, in order: that the recipient won't see

@@ -29,6 +29,8 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedSpendAmount
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlanner
 import de.schildbach.wallet.service.platform.sdk.plannedForTest
+import de.schildbach.wallet.security.onBiometricErrorChoice
+import de.schildbach.wallet.ui.payments.send.ExternalSendInFlightMarker
 import de.schildbach.wallet.ui.shielded.toDisplayString
 import de.schildbach.wallet.util.viewModels.MainCoroutineRule
 import io.mockk.every
@@ -42,6 +44,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -61,6 +64,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import kotlin.coroutines.resume
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class UsernamePayAmountViewModelTest {
@@ -115,6 +119,9 @@ class UsernamePayAmountViewModelTest {
     private var sendGate: CompletableDeferred<Unit>? = null
     private var sendResult: ShieldedTipSendResult = ShieldedTipSendResult.Sent
 
+    /** The durable in-flight marker, as a previous process may have left it. */
+    private val marker = FakeInFlightMarker()
+
     private val executor by lazy {
         UsernamePayExecutor(
             send = { request ->
@@ -122,6 +129,7 @@ class UsernamePayAmountViewModelTest {
                 sendGate?.await()
                 sendResult
             },
+            marker = marker,
             applicationScope = CoroutineScope(Dispatchers.Main)
         )
     }
@@ -751,16 +759,85 @@ class UsernamePayAmountViewModelTest {
         assertTrue(vm.state.status is UsernamePayStatus.Done)
     }
 
+    /**
+     * The biometric error dialog's answer as [de.schildbach.wallet.security.SecurityFunctions]
+     * completes the authentication: through [onBiometricErrorChoice], resumed as its suspend
+     * `authenticate` is.
+     */
+    private suspend fun biometricErrorDismissed(usePin: Boolean?, pin: String? = null): String? =
+        suspendCancellableCoroutine { continuation ->
+            onBiometricErrorChoice(usePin, askPin = { onPin -> onPin(pin) }) { continuation.resume(it) }
+        }
+
     @Test
     fun cancellingTheAuthentication_sendsNothing_andConfirmCanBeTappedAgain() = runTest {
+        for (dismissal in listOf(false, null)) {
+            val vm = confirming()
+            val request = vm.confirmedRequest()!!
+            assertFalse(vm.state.confirm!!.canConfirm)
+
+            // The biometric error dialog dismissed (Dismiss, or Back/outside): authenticate
+            // completes with null, and the sheet is released.
+            assertFalse(vm.authorizeAndSubmit(request) { biometricErrorDismissed(dismissal) })
+
+            assertTrue(sends.isEmpty())
+            assertEquals(UsernamePayStatus.Idle, vm.state.status)
+            assertTrue(vm.state.confirm!!.canConfirm)
+        }
+    }
+
+    @Test
+    fun switchingToThePin_afterABiometricError_sends() = runTest {
         val vm = confirming()
         val request = vm.confirmedRequest()!!
-        assertFalse(vm.state.confirm!!.canConfirm)
-        vm.onAuthorizationEnded(request) // cancelled: submit never called
+        assertTrue(vm.authorizeAndSubmit(request) { biometricErrorDismissed(true, pin = "1234") })
+        assertSame(request, sends.single())
+    }
 
-        assertTrue(sends.isEmpty())
-        assertEquals(UsernamePayStatus.Idle, vm.state.status)
+    @Test
+    fun anAuthorizationCancelledWithTheScreen_releasesTheSheet() = runTest {
+        val vm = confirming()
+        val request = vm.confirmedRequest()!!
+        val job = launch { vm.authorizeAndSubmit(request) { CompletableDeferred<String?>().await() } }
+        advanceUntilIdle()
+        assertFalse(vm.state.confirm!!.canConfirm)
+        job.cancel()
+        advanceUntilIdle()
         assertTrue(vm.state.confirm!!.canConfirm)
+        assertTrue(sends.isEmpty())
+    }
+
+    @Test
+    fun anOutcomeTheUserNeverSaw_beforeARestart_isShown_andBlocksPayingAgain() = runTest {
+        marker.set = true // a previous process submitted a payment and died before its outcome was acknowledged
+        val vm = viewModel()
+        vm.type("0.01")
+
+        val status = vm.state.status as UsernamePayStatus.Done
+        assertTrue(status.afterRestart)
+        assertEquals(ShieldedTipSendResult.MayHaveGoneThrough, status.result)
+        assertEquals(
+            de.schildbach.wallet_test.R.string.external_send_ambiguous_after_restart_message,
+            usernamePayResultContentOf(status.result, status.afterRestart).message
+        )
+        assertFalse(vm.state.canContinue)
+        vm.onContinue()
+        assertNull(vm.state.confirm)
+
+        vm.onResultAcknowledged()
+        assertFalse("acknowledged: the marker is cleared", marker.set)
+        assertEquals(UsernamePayExecution.Idle, executor.state.value)
+        assertTrue(vm.state.finished)
+        assertTrue(sends.isEmpty())
+    }
+
+    @Test
+    fun theMarker_isKeptThroughASentOutcome_untilItIsAcknowledged() = runTest {
+        val vm = confirming()
+        assertTrue(vm.submit(vm.confirmedRequest()!!))
+        assertTrue("a process death now must warn on the next start", marker.set)
+        vm.onResultAcknowledged()
+        assertFalse(marker.set)
     }
 
     @Test
@@ -903,5 +980,29 @@ class UsernamePayAmountViewModelTest {
         vm.onDismissConfirm()
         assertFalse(vm.submit(request))
         assertTrue(sends.isEmpty())
+    }
+}
+
+/** An in-memory [ExternalSendInFlightMarker]; [failReads] models an unreadable store. */
+internal class FakeInFlightMarker : ExternalSendInFlightMarker {
+    var set = false
+    var failReads = false
+    var failWrites = false
+    val writes = mutableListOf<Boolean>()
+
+    override suspend fun isSet(): Boolean {
+        if (failReads) throw java.io.IOException("store")
+        return set
+    }
+
+    override suspend fun set() {
+        if (failWrites) throw java.io.IOException("store")
+        set = true
+        writes += true
+    }
+
+    override suspend fun clear() {
+        set = false
+        writes += false
     }
 }
