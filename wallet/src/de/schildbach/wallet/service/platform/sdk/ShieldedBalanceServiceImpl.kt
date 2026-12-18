@@ -1082,6 +1082,14 @@ interface ShieldedSource {
         throw UnsupportedOperationException("identity shielded accounts not supported by this source")
 
     /**
+     * [identityShieldedBalance] from the running SDK only: null when it is not running, never a
+     * start (a plan is no reason to start the SDK). Default throws: only the production source
+     * (and fakes that exercise it) need it.
+     */
+    suspend fun runningIdentityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance? =
+        throw UnsupportedOperationException("identity shielded accounts not supported by this source")
+
+    /**
      * The SDK's plan of a shielded transfer of [amount] from [account]'s notes on [walletId]
      * (`shieldedPlanSpend` with [ShieldedSpendKind.Transfer]): the notes it would select now and
      * their exact fee. Reserves and sends nothing. Requires a prior bind; uses the running SDK
@@ -1345,6 +1353,11 @@ internal class DashSdkShieldedSource(
 
     override suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
         manager().shieldedIdentityBalance(walletId, identityId)
+
+    override suspend fun runningIdentityShieldedBalance(
+        walletId: ByteArray,
+        identityId: ByteArray
+    ): ShieldedIdentityBalance? = service.walletManagerOrNull()?.shieldedIdentityBalance(walletId, identityId)
 
     override suspend fun planShieldedTransfer(
         walletId: ByteArray,
@@ -2961,13 +2974,16 @@ class ShieldedBalanceServiceImpl internal constructor(
             // ([observeIdentityShieldedBalance]'s read): the account a tip paid from the
             // identity spends, so the plan is one the tip accepts. Not proved in this session
             // or its ledger not established: nothing to plan from yet (the balance reader
-            // proves it), never a guessed account.
+            // proves it), never a guessed account. Read from the running SDK only: an SDK
+            // stopped meanwhile is not started again for a plan.
             ShieldedPaySource.IDENTITY_SHIELDED -> {
                 val identityId = ownIdentityId().first()?.let(::decodeIdentityId) ?: return null
-                when (val read = withContext(Dispatchers.IO) { source.identityShieldedBalance(walletId, identityId) }) {
+                val read = withContext(Dispatchers.IO) { source.runningIdentityShieldedBalance(walletId, identityId) }
+                when (read) {
                     is ShieldedIdentityBalance.Available -> read.account
                     is ShieldedIdentityBalance.Unavailable -> return null
                     ShieldedIdentityBalance.Unverified -> return null
+                    null -> return null
                 }
             }
         }

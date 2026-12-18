@@ -108,6 +108,24 @@ class UsernamePayAmountTest {
     }
 
     @Test
+    fun problem_aSweepOfSubDuffCredits_isNotRefused_forCreditsTheBalanceRenderingDropped() {
+        // 100,000,001 spendable credits read as 100,000 duffs: a sweep debits all of them.
+        val shown = SourceBalance.Known(Dash(100_000))
+        val sweep = plannedForTest(
+            feeCredits = 1_000_000,
+            recipientCredits = 99_000_001,
+            totalDebitedCredits = 100_000_001
+        )
+        assertNull(usernamePayProblem(Dash(99_000), shown, sweep))
+        val mostItCanHold = plannedForTest(1_000_000, 99_000_999, 100_000_999)
+        assertNull(usernamePayProblem(Dash(99_000), shown, mostItCanHold))
+        val more = plannedForTest(1_000_000, 99_001_000, 100_001_000)
+        assertEquals(UsernamePayProblem.InsufficientFunds, usernamePayProblem(Dash(99_001), shown, more))
+        assertEquals(100_000_999L, maxCreditsOf(Dash(100_000)))
+        assertEquals(Long.MAX_VALUE, maxCreditsOf(Dash(Long.MAX_VALUE / 1_000)))
+    }
+
+    @Test
     fun problem_unknownStatesAreNeverAFee() {
         val balance = SourceBalance.Known(Dash(10_000))
         assertEquals(UsernamePayProblem.FeeUnavailable, usernamePayProblem(Dash(1), balance, ShieldedSpendPlan.Unavailable))

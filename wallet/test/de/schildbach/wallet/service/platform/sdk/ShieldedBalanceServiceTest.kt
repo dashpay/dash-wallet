@@ -313,6 +313,21 @@ class ShieldedBalanceServiceTest {
         override suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
             identityBalance(prepareCalls.get() > 0)
 
+        /** Whether the SDK is running for [runningIdentityShieldedBalance] (it never starts it). */
+        @Volatile
+        var sdkRunning = true
+
+        /** Every non-starting identity balance read. */
+        val runningIdentityReads = java.util.concurrent.atomic.AtomicInteger()
+
+        override suspend fun runningIdentityShieldedBalance(
+            walletId: ByteArray,
+            identityId: ByteArray
+        ): ShieldedIdentityBalance? {
+            runningIdentityReads.incrementAndGet()
+            return if (sdkRunning) identityBalance(prepareCalls.get() > 0) else null
+        }
+
         /** Every tip review the service asked for: wallet id, username, contact id. */
         val tipReviews = java.util.Collections.synchronizedList(mutableListOf<Triple<ByteArray, String, ByteArray?>>())
 
@@ -1956,6 +1971,20 @@ class ShieldedBalanceServiceTest {
         val noIdentity = service(readySource())
         assertTrue(noIdentity.ensureShieldedReady())
         assertNull(noIdentity.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
+    }
+
+    @Test
+    fun planShieldedTransfer_identity_readsTheAccountFromTheRunningSdkOnly() = runBlocking {
+        val source = readySource()
+        source.identityBalance = { ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 9_000L) }
+        val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        // The SDK stopped after the ready snapshot: nothing to plan from, and nothing started.
+        source.sdkRunning = false
+        assertNull(service.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
+        assertEquals(1, source.runningIdentityReads.get())
+        assertTrue(source.transferPlans.isEmpty())
     }
 
     @Test
