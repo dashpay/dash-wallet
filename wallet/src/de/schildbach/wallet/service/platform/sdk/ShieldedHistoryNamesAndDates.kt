@@ -61,17 +61,28 @@ internal fun isNameableTipSend(entry: ShieldedActivityEntry): Boolean =
 
 /**
  * The recorded recipient of [entry] among [recipientsByAddressHex] (every record, grouped by
- * [ShieldedTipRecipient.addressHex]), or null: not a nameable send, no record for its address,
- * or records of more than one identity for it. Two identities can publish one address, and the
- * Sent row does not say which was paid: it is then named after neither (fail closed).
+ * [ShieldedTipRecipient.addressHex]), or null (fail closed: the generic "Sent").
+ *
+ * A record names only the sends made at or after it was first recorded
+ * ([ShieldedTipRecipient.firstRecordedAtMs] at or before the row's own time): the record is
+ * written just before the payment reaches the SDK, which then records the row at its own,
+ * later time. An older Sent to the same address (a payment from before this metadata existed,
+ * or to another identity that published the address earlier) is not named by a newer record. Among the
+ * records that qualify, exactly one identity must remain: two identities can publish one
+ * address, and the Sent row does not say which was paid. An undated row (a restored send) is
+ * never named.
+ *
+ * Known gap: a later plain Shielded Send (to a raw address, not a username) to an address a
+ * username payment was recorded for is named too: the SDK records both as a Sent (3), with no
+ * mark of which was a username payment.
  */
 internal fun tipRecipientFor(
     entry: ShieldedActivityEntry,
     recipientsByAddressHex: Map<String, List<ShieldedTipRecipient>>
 ): ShieldedTipRecipient? {
-    if (!isNameableTipSend(entry)) return null
+    if (!isNameableTipSend(entry) || entry.timestampMs <= 0) return null
     val records = tipAddressHexOf(entry.counterparty)?.let(recipientsByAddressHex::get) ?: return null
-    return records.singleOrNull()
+    return records.filter { it.firstRecordedAtMs <= entry.timestampMs }.singleOrNull()
 }
 
 /**
@@ -92,20 +103,19 @@ fun shieldedTipRecipientOf(request: ShieldedTipSendRequest, nowMs: Long): Shield
         identityId = org.bitcoinj.core.Base58.encode(recipient.identityId),
         username = username,
         displayName = displayName,
-        updatedAtMs = nowMs
+        updatedAtMs = nowMs,
+        firstRecordedAtMs = nowMs
     )
 }
 
-/** [entry]'s own note at the smallest tree position, as (cmx hex, position); null when none is an own note. */
-internal fun firstOwnNoteOf(entry: ShieldedActivityEntry, positionsByCmx: Map<String, Long>): Pair<String, Long>? {
+/** [entry]'s own notes, as (cmx hex, tree position); empty when none is an own note or the cmx list is malformed. */
+internal fun ownNotesOf(entry: ShieldedActivityEntry, positionsByCmx: Map<String, Long>): List<Pair<String, Long>> {
     val cmxs = entry.noteCmxs
-    if (cmxs.isEmpty() || cmxs.size % CMX_BYTES != 0 || positionsByCmx.isEmpty()) return null
-    return (0 until cmxs.size / CMX_BYTES)
-        .mapNotNull { i ->
-            val hex = hexOf(cmxs, i * CMX_BYTES, (i + 1) * CMX_BYTES)
-            positionsByCmx[hex]?.takeIf { it >= 0 }?.let { hex to it }
-        }
-        .minByOrNull { it.second }
+    if (cmxs.isEmpty() || cmxs.size % CMX_BYTES != 0 || positionsByCmx.isEmpty()) return emptyList()
+    return (0 until cmxs.size / CMX_BYTES).mapNotNull { i ->
+        val hex = hexOf(cmxs, i * CMX_BYTES, (i + 1) * CMX_BYTES)
+        positionsByCmx[hex]?.takeIf { it >= 0 }?.let { hex to it }
+    }
 }
 
 /** The highest tree position among the wallet's notes, or -1 when it has none: a [ShieldedHistoryBaseline] position. */
@@ -121,13 +131,15 @@ internal data class ReceiptFirstSeenPlan(
 )
 
 /**
- * Date the undated receipts of one snapshot (pure). A Received (2) with no SDK time is dated by
- * its first own note ([firstOwnNoteOf]): [storedFirstSeen] (cmx hex → first-seen ms) when that
- * note was seen before, else [nowMs] — recorded in [ReceiptFirstSeenPlan.toRecord] — when the
- * note lies above the wallet's [baselinePosition] (it arrived after the first sync finished).
+ * Date the undated receipts of one snapshot (pure). Every own note of a Received (2) with no SDK
+ * time ([ownNotesOf]) that lies above the wallet's [baselinePosition] (it arrived after the first
+ * sync finished) and was not seen before ([storedFirstSeen]: cmx hex → first-seen ms) is first
+ * seen now ([nowMs]), recorded in [ReceiptFirstSeenPlan.toRecord]: each note on its own, whatever
+ * receipt the SDK groups it into. A receipt is dated by the EARLIEST first sight among its notes,
+ * so a payment the SDK regroups (platform#6886) never moves later than when it was first seen.
  * Everything else stays undated: a dated entry, any other kind, a receipt with no own note, any
  * receipt while there is no baseline yet (the first sync has not finished: what it finds is the
- * wallet's history), and a note at or below the baseline.
+ * wallet's history), and one whose notes all lie at or below the baseline unseen.
  */
 internal fun planReceiptFirstSeen(
     entries: List<ShieldedActivityEntry>,
@@ -140,26 +152,26 @@ internal fun planReceiptFirstSeen(
     val toRecord = LinkedHashMap<String, ShieldedNoteFirstSeen>()
     for (entry in entries) {
         if (entry.kindTag != ShieldedActivityKindTag.RECEIVED || entry.timestampMs > 0) continue
-        val (cmx, position) = firstOwnNoteOf(entry, positionsByCmx) ?: continue
-        val stored = storedFirstSeen[cmx]?.takeIf { it > 0 }
-        val date = when {
-            stored != null -> stored
-            toRecord.containsKey(cmx) -> nowMs
-            baselinePosition != null && position > baselinePosition -> {
-                toRecord[cmx] = ShieldedNoteFirstSeen(cmx, nowMs)
-                nowMs
-            }
-            else -> null
-        } ?: continue
+        val sights = ownNotesOf(entry, positionsByCmx).mapNotNull { (cmx, position) ->
+            storedFirstSeen[cmx]?.takeIf { it > 0 }
+                ?: toRecord[cmx]?.firstSeenMs
+                ?: if (baselinePosition != null && position > baselinePosition) {
+                    toRecord[cmx] = ShieldedNoteFirstSeen(cmx, nowMs)
+                    nowMs
+                } else {
+                    null
+                }
+        }
+        val date = sights.minOrNull() ?: continue
         dates[shieldedHistoryRowId(entry.accountIndex, entry.id)] = date
     }
     return ReceiptFirstSeenPlan(dates, toRecord.values.toList())
 }
 
-/** The first own note's cmx hex of every undated receipt in [entries], for the first-seen lookup. */
+/** Every own note's cmx hex of every undated receipt in [entries], for the first-seen lookup. */
 internal fun undatedReceiptCmxs(entries: List<ShieldedActivityEntry>, positionsByCmx: Map<String, Long>): List<String> =
     entries.asSequence()
         .filter { it.kindTag == ShieldedActivityKindTag.RECEIVED && it.timestampMs <= 0 }
-        .mapNotNull { firstOwnNoteOf(it, positionsByCmx)?.first }
+        .flatMap { ownNotesOf(it, positionsByCmx).asSequence().map { note -> note.first } }
         .distinct()
         .toList()

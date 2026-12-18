@@ -47,7 +47,12 @@ data class ShieldedTipRecipient(
     val identityId: String,
     val username: String,
     val displayName: String?,
-    val updatedAtMs: Long
+    val updatedAtMs: Long,
+    /**
+     * When the (address, identity) record was first written, kept by every refresh: it names
+     * only the Sent rows the SDK recorded at or after it (no older payment to the address).
+     */
+    val firstRecordedAtMs: Long = updatedAtMs
 ) {
     /** The name History shows: the display name when there is one, else the username. */
     val shownName: String get() = displayName?.trim()?.takeIf { it.isNotEmpty() } ?: username

@@ -114,6 +114,9 @@ class AppDatabaseMigration25to26Test {
             assertTrue(meta.recordTipRecipient(ShieldedTipRecipient("07".repeat(43), "id", "alice", null, 1L)))
             assertFalse(meta.recordTipRecipient(ShieldedTipRecipient("07".repeat(43), "id", "alice", "Alice", 2L)))
             assertEquals("Alice", meta.getTipRecipients().single().displayName)
+            // A refresh keeps when the record was first written: it names no older send.
+            assertEquals(1L, meta.getTipRecipients().single().firstRecordedAtMs)
+            assertEquals(2L, meta.getTipRecipients().single().updatedAtMs)
             // Another identity at the same address is its own record, never an overwrite.
             assertTrue(meta.recordTipRecipient(ShieldedTipRecipient("07".repeat(43), "other", "bob", null, 3L)))
             assertEquals(setOf("id", "other"), meta.getTipRecipients().map { it.identityId }.toSet())

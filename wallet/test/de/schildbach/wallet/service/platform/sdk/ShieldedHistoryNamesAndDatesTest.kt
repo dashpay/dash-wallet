@@ -131,6 +131,29 @@ class ShieldedHistoryNamesAndDatesTest {
     }
 
     @Test
+    fun anOlderSentRow_fromBeforeTheRecord_staysGeneric_whileTheNewOneIsNamed() {
+        // Alice's record was first written at 3_000: the payment it was made for is recorded
+        // by the SDK just after it; a send to the same address at 1_000 paid someone else.
+        val record = alice.copy(updatedAtMs = 3_000L, firstRecordedAtMs = 3_000L)
+        val records = mapOf(aliceAddressHex to listOf(record))
+        assertNull(tipRecipientFor(sent("01".repeat(32), timestampMs = 1_000L), records))
+        assertEquals(record, tipRecipientFor(sent("02".repeat(32), timestampMs = 3_000L), records))
+        assertEquals(record, tipRecipientFor(sent("03".repeat(32), timestampMs = 3_005L), records))
+        // A restored (undated) send is never named.
+        assertNull(tipRecipientFor(sent("04".repeat(32), timestampMs = 0L), records))
+    }
+
+    @Test
+    fun aRowBetweenTwoIdentitiesRecords_isNamedAfterTheOnlyOneRecordedBeforeIt_andLaterRowsAfterNeither() {
+        val bob = ShieldedTipRecipient(aliceAddressHex, "BobIdentityBase58", "bob", null, 100L, firstRecordedAtMs = 100L)
+        val laterAlice = alice.copy(updatedAtMs = 300L, firstRecordedAtMs = 300L)
+        val records = mapOf(aliceAddressHex to listOf(bob, laterAlice))
+        assertNull("before both records", tipRecipientFor(sent("01".repeat(32), timestampMs = 50L), records))
+        assertEquals("only Bob recorded before it", bob, tipRecipientFor(sent("02".repeat(32), timestampMs = 200L), records))
+        assertNull("both recorded before it: ambiguous", tipRecipientFor(sent("03".repeat(32), timestampMs = 400L), records))
+    }
+
+    @Test
     fun onlySendsAreNamed_aReceiptNeverNamesAPayer() {
         val receipt = entry(
             "02".repeat(32),
@@ -263,6 +286,42 @@ class ShieldedHistoryNamesAndDatesTest {
         ).rows
         assertEquals(2, rows.size)
         assertTrue(rows.all { it.time == 7L })
+    }
+
+    @Test
+    fun everyNoteOfAReceipt_isRecorded_soARegroupedReceiptKeepsItsFirstSight() {
+        // A receipt of notes A and B, first seen at T1.
+        val both = entry(
+            "0a".repeat(32),
+            ShieldedActivityKindTag.RECEIVED,
+            ShieldedActivityDirection.IN,
+            noteCmxs = cmx(2) + cmx(3)
+        )
+        val first = planReceiptFirstSeen(listOf(both), positions, 10L, emptyMap(), 1_000L)
+        assertEquals(mapOf("shielded:0:${"0a".repeat(32)}" to 1_000L), first.datesByRowId)
+        assertEquals(setOf(cmxHex(2), cmxHex(3)), first.toRecord.map { it.cmxHex }.toSet())
+        assertEquals(listOf(cmxHex(2), cmxHex(3)), undatedReceiptCmxs(listOf(both), positions))
+
+        // The SDK regroups it into a receipt of B alone, seen at T2: it keeps T1.
+        val onlyB = received("0b".repeat(32), 3)
+        val stored = first.toRecord.associate { it.cmxHex to it.firstSeenMs }
+        val later = planReceiptFirstSeen(listOf(onlyB), positions, 10L, stored, 9_000L)
+        assertEquals(mapOf("shielded:0:${"0b".repeat(32)}" to 1_000L), later.datesByRowId)
+        assertTrue(later.toRecord.isEmpty())
+    }
+
+    @Test
+    fun aReceipt_isDatedByItsEarliestNote() {
+        val both = entry(
+            "0a".repeat(32),
+            ShieldedActivityKindTag.RECEIVED,
+            ShieldedActivityDirection.IN,
+            noteCmxs = cmx(2) + cmx(3)
+        )
+        val plan = planReceiptFirstSeen(listOf(both), positions, 10L, mapOf(cmxHex(3) to 400L), 9_000L)
+        assertEquals(mapOf("shielded:0:${"0a".repeat(32)}" to 400L), plan.datesByRowId)
+        // The note not seen before is recorded too, at its own first sight.
+        assertEquals(listOf(ShieldedNoteFirstSeen(cmxHex(2), 9_000L)), plan.toRecord)
     }
 
     @Test

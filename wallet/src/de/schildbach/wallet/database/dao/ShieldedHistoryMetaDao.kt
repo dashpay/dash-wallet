@@ -40,18 +40,21 @@ interface ShieldedHistoryMetaDao {
     @Upsert
     suspend fun upsertTipRecipient(recipient: ShieldedTipRecipient)
 
-    @Query("SELECT COUNT(*) FROM shielded_tip_recipients WHERE addressHex = :addressHex AND identityId = :identityId")
-    suspend fun countTipRecipient(addressHex: String, identityId: String): Int
+    @Query("SELECT * FROM shielded_tip_recipients WHERE addressHex = :addressHex AND identityId = :identityId LIMIT 1")
+    suspend fun getTipRecipient(addressHex: String, identityId: String): ShieldedTipRecipient?
 
     /**
      * [upsertTipRecipient], in one transaction with the check whether it existed: true when this
-     * created the (address, identity) record, false when it refreshed one.
+     * created the (address, identity) record, false when it refreshed one (its
+     * [ShieldedTipRecipient.firstRecordedAtMs] is kept).
      */
     @Transaction
     suspend fun recordTipRecipient(recipient: ShieldedTipRecipient): Boolean {
-        val existed = countTipRecipient(recipient.addressHex, recipient.identityId) > 0
-        upsertTipRecipient(recipient)
-        return !existed
+        val existing = getTipRecipient(recipient.addressHex, recipient.identityId)
+        upsertTipRecipient(
+            if (existing == null) recipient else recipient.copy(firstRecordedAtMs = existing.firstRecordedAtMs)
+        )
+        return existing == null
     }
 
     @Query("DELETE FROM shielded_tip_recipients WHERE addressHex = :addressHex AND identityId = :identityId")
