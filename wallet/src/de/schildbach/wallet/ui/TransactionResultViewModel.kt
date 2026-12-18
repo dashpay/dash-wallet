@@ -527,7 +527,8 @@ class TransactionResultViewModel @Inject constructor(
                 topUpsDao.observe(txId).drop(1).map { }
             ).collect {
                 if (_sdkTxDetail.value?.assetLockKind == AssetLockKind.TOPUP) {
-                    _sdkTopUpCredited.value = topUpCredited(txId)
+                    // A state that cannot be told keeps the one shown; the next refresh asks again.
+                    topUpCredited(txId)?.let { _sdkTopUpCredited.value = it }
                 }
             }
         }
@@ -716,9 +717,9 @@ class TransactionResultViewModel @Inject constructor(
             throw e
         } catch (e: Exception) {
             log.warn("could not read the SDK asset lock of top-up {}", txId, e)
-            return false
+            return null
         }
-        return if (sdkLockStatus == null) false else sdkTopUpCredited(txId) ?: false
+        return if (sdkLockStatus == null) false else sdkTopUpCredited(txId)
     }
 
     /**

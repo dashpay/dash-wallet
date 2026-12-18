@@ -73,7 +73,7 @@ class PrivateMemoViewModelTest {
         val viewModel = PrivateMemoViewModel(metadataProvider, mockk(relaxed = true))
         viewModel.init(txId)
 
-        viewModel.memo.value = "rent"
+        viewModel.onMemoEdited("rent")
         stored.complete(
             TransactionMetadata(txId.toTxId(), 0L, Coin.ZERO, TransactionCategory.Sent, memo = "old")
         )
@@ -85,6 +85,24 @@ class PrivateMemoViewModelTest {
     }
 
     @Test
+    fun `a note cleared while the stored one loads stays cleared`() = runBlocking {
+        val stored = CompletableDeferred<TransactionMetadata?>()
+        coEvery { metadataProvider.getTransactionMetadata(txId.toTxId()) } coAnswers { stored.await() }
+        val viewModel = PrivateMemoViewModel(metadataProvider, mockk(relaxed = true))
+        viewModel.init(txId)
+
+        viewModel.onMemoEdited("r")
+        viewModel.onMemoEdited("")
+        stored.complete(
+            TransactionMetadata(txId.toTxId(), 0L, Coin.ZERO, TransactionCategory.Sent, memo = "old")
+        )
+        withTimeout(5_000) { viewModel.viewModelScope.coroutineContext.job.children.toList().joinAll() }
+
+        assertEquals("", viewModel.memo.value)
+        assertTrue("clearing the stored note is a change", viewModel.canSave.value == true)
+    }
+
+    @Test
     fun `a note is saved off the main thread`() = runBlocking {
         coEvery { metadataProvider.getTransactionMetadata(txId.toTxId()) } returns null
         var savedOn: Thread? = null
@@ -92,7 +110,7 @@ class PrivateMemoViewModelTest {
         val viewModel = PrivateMemoViewModel(metadataProvider, mockk(relaxed = true))
         viewModel.init(txId)
 
-        viewModel.memo.value = "rent"
+        viewModel.onMemoEdited("rent")
         viewModel.saveMemo()
 
         coVerify(exactly = 1) { metadataProvider.setTransactionMemo(txId.toTxId(), "rent", any()) }

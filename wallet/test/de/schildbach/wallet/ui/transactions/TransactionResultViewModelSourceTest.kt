@@ -420,9 +420,28 @@ class TransactionResultViewModelSourceTest {
         coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } returns null
         assertEquals(false, runBlocking { vm.topUpCredited(txId) })
 
-        // An unreadable SDK store leaves the row's own state
+        // An unreadable SDK store cannot tell: unknown, not pending
         coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } throws IllegalStateException("not up")
-        assertEquals(false, runBlocking { vm.topUpCredited(txId) })
+        assertEquals(null, runBlocking { vm.topUpCredited(txId) })
+    }
+
+    @Test
+    fun `a credited top-up stays credited when a later read cannot tell`() {
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail().copy(assetLockKind = AssetLockKind.TOPUP)
+        every { topUpsDao.observe(txId) } returns flowOf(TopUp(txId, "identity"))
+        coEvery { assetLockKindResolver.kindFor(txId.toString()) } returns AssetLockKind.TOPUP
+        coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } returns 3
+        coEvery { sdkTopUpRecoveryService.isTopUpPending(txId.toString()) } returns false
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId, awaitSdkRow = true)
+        runBlocking { withTimeout(5_000) { vm.sdkTxSheet.first { it?.topUpCredited == true } } }
+
+        coEvery { sdkTopUpRecoveryService.isTopUpPending(txId.toString()) } returns null // SDK down
+        row.value = displayRow(statusText = "Sent") // a refresh
+        runBlocking { kotlinx.coroutines.delay(500) }
+
+        assertEquals(true, vm.sdkTxSheet.value?.topUpCredited)
     }
 
     @Test

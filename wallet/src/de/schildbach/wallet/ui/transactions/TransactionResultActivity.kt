@@ -264,7 +264,8 @@ class TransactionResultActivity : LockScreenActivity() {
             topUpLookup = lifecycleScope.launch {
                 // A legacy top-up's `topups` row, or the SDK's recovery queue for an SDK top-up
                 // (lock still queued = pending, gone = credited): see topUpCredited.
-                viewModel.topUpComplete = viewModel.topUpCredited(txId) == true
+                // A state that cannot be told keeps the one shown.
+                viewModel.topUpCredited(txId)?.let { viewModel.topUpComplete = it }
                 // The SDK sheet's Platform-credits row, now or when the sheet is bound: a legacy
                 // top-up's own row decides it, as on the dashj path.
                 transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, viewModel.topUpComplete)

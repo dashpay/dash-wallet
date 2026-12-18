@@ -64,11 +64,16 @@ class PrivateMemoViewModel @Inject constructor(
     val memo = MutableLiveData("")
     val canSave = MutableLiveData(false)
 
+    /** The user has edited the note ([onMemoEdited]), even back to empty: the stored one is not loaded over it. */
+    private var memoEdited = false
+
     private val isMemoChanged: Boolean
         get() = memo.value != initialMemo
 
 
     fun init(txId: Sha256Hash) {
+        // Once per ViewModel: a recreated dialog keeps the note as the user left it.
+        if (this.txId != null) return
         this.txId = txId
 
         memo.observeForever {
@@ -82,9 +87,9 @@ class PrivateMemoViewModel @Inject constructor(
                 initialMemo = existing.memo
                 // The dialog is editable while this read waits: a note typed meanwhile stays.
                 val typed = memo.value
-                if (typed.isNullOrEmpty()) {
+                if (!memoEdited) {
                     memo.value = initialMemo
-                } else {
+                } else if (typed != null) {
                     canSave.value = isMemoChanged && typed.length <= MAX_MEMO_CHARS
                 }
             } else {
@@ -103,6 +108,12 @@ class PrivateMemoViewModel @Inject constructor(
     } catch (t: Throwable) {
         log.error("failed to load SDK detail for memo fallback {}", txId, t)
         null
+    }
+
+    /** The user changed the note's text to [text]. */
+    fun onMemoEdited(text: String) {
+        memoEdited = true
+        memo.value = text
     }
 
     suspend fun saveMemo() {
