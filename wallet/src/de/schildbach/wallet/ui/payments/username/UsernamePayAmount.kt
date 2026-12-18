@@ -20,14 +20,21 @@ package de.schildbach.wallet.ui.payments.username
 import android.os.Bundle
 import androidx.core.os.bundleOf
 import de.schildbach.wallet.service.platform.sdk.CREDITS_PER_DUFF
+import de.schildbach.wallet.service.platform.sdk.ContactTipReview
 import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendAmount
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
+import de.schildbach.wallet.service.platform.sdk.ShieldedTipSendRequest
+import de.schildbach.wallet.service.platform.sdk.ShieldedTipSendResult
 import de.schildbach.wallet.service.platform.sdk.ceilCreditsToDuffs
 import de.schildbach.wallet.service.platform.sdk.creditsToDash
 import de.schildbach.wallet.service.platform.sdk.dashToCredits
+import de.schildbach.wallet.ui.payments.contact.reviewMatchesRecipient
 import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.money.Fiat
+import org.dashfoundation.dashsdk.errors.DashSdkError
+import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipientChange
 import java.util.Locale
 
 // Pure model of the username payment's amount screen (MO-1246). No Android but Bundle, no I/O.
@@ -218,4 +225,144 @@ internal fun usernamePayProblem(amount: Dash, balance: SourceBalance, plan: Shie
             else -> null
         }
     }
+}
+
+// ── Confirm (MO-1247) ───────────────────────────────────────────────────────
+
+/** Why Confirm is disabled on the confirm sheet: nothing can be sent to the recipient now. */
+enum class UsernamePayBlockedReason {
+    /** The shielded runtime is not ready, so the recipient could not be reviewed. */
+    NOT_READY,
+
+    /** The review failed or did not answer in time: unknown, never "not found". */
+    CHECK_FAILED,
+
+    /** Platform holds no such username (`ShieldedTipNameNotFound`). */
+    NAME_NOT_FOUND,
+
+    /** The recipient's profile publishes no valid shielded address (`ShieldedTipNoShieldedAddress`). */
+    NO_SHIELDED_ADDRESS,
+
+    /**
+     * The username now belongs to another identity than the one picked (`ShieldedTipRecipientMismatch`
+     * for a contact, or a review naming another identity).
+     */
+    RECIPIENT_MOVED,
+
+    /** An earlier shielded payment to the recipient may still execute (the review's `unresolved`). */
+    EARLIER_PAYMENT_PENDING,
+
+    /** The review was made on another wallet than the plan. */
+    WALLET_CHANGED
+}
+
+/** The fresh tip review the confirm sheet runs when it opens. */
+sealed interface UsernamePayReview {
+    data object Checking : UsernamePayReview
+
+    /** Payable: [review] is the recipient Confirm sends to. */
+    data class Ready(val review: ContactTipReview) : UsernamePayReview {
+        /** The name now pays another identity or address than the one this wallet last confirmed for it. */
+        val recipientChanged: Boolean
+            get() = review.review.change is ShieldedTipRecipientChange.Changed
+
+        override fun toString(): String = "Ready(<redacted>)"
+    }
+
+    data class Blocked(val reason: UsernamePayBlockedReason) : UsernamePayReview
+}
+
+/**
+ * [review] (null: the runtime is not ready) for the recipient picked ([recipient]) and the
+ * confirmed [plan]: payable only when made on the plan's wallet, naming the picked identity, with
+ * no earlier payment unresolved.
+ */
+internal fun usernamePayReviewOf(
+    review: ContactTipReview?,
+    recipient: ShieldedPayRecipient,
+    plan: ShieldedSpendPlan.Planned
+): UsernamePayReview {
+    if (review == null) return UsernamePayReview.Blocked(UsernamePayBlockedReason.NOT_READY)
+    if (!review.walletIdHex.equals(plan.walletIdHex, ignoreCase = true)) {
+        return UsernamePayReview.Blocked(UsernamePayBlockedReason.WALLET_CHANGED)
+    }
+    // The name shown (and its display name) was checked for this identity: a review that now
+    // names another one is not the recipient the user picked, contact or not.
+    if (!reviewMatchesRecipient(review, recipient.identityId)) {
+        return UsernamePayReview.Blocked(UsernamePayBlockedReason.RECIPIENT_MOVED)
+    }
+    if (review.review.unresolved) return UsernamePayReview.Blocked(UsernamePayBlockedReason.EARLIER_PAYMENT_PENDING)
+    return UsernamePayReview.Ready(review)
+}
+
+/**
+ * A refused review, typed by the SDK (5.2.0-int07); every other failure could not be checked,
+ * and is never read as "not found" or "not published".
+ */
+internal fun usernamePayReviewOf(error: Throwable): UsernamePayReview = UsernamePayReview.Blocked(
+    when (error) {
+        is DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch -> UsernamePayBlockedReason.RECIPIENT_MOVED
+        is DashSdkError.PlatformWallet.ShieldedTipNameNotFound -> UsernamePayBlockedReason.NAME_NOT_FOUND
+        is DashSdkError.PlatformWallet.ShieldedTipNoShieldedAddress -> UsernamePayBlockedReason.NO_SHIELDED_ADDRESS
+        else -> UsernamePayBlockedReason.CHECK_FAILED
+    }
+)
+
+/**
+ * The confirm sheet over the amount screen (MO-1247): exactly what Confirm sends. [plan] is the
+ * plan the amount screen approved, paid from [source] to [recipient]; [rate] and [fiatCode] are
+ * the amount screen's at Continue, so the fiat shown matches it. [authorizing] is set from the
+ * first Confirm tap until the PIN/biometric ends, so a second tap does nothing. [generation]
+ * tells one opening from the next (a late review of an earlier opening is dropped).
+ */
+data class UsernamePayConfirm(
+    val generation: Int,
+    val recipient: ShieldedPayRecipient,
+    val source: ShieldedPaySource,
+    val plan: ShieldedSpendPlan.Planned,
+    val rate: Fiat?,
+    val fiatCode: String?,
+    val review: UsernamePayReview = UsernamePayReview.Checking,
+    val authorizing: Boolean = false
+) {
+    /** What the recipient receives: the plan's amount, all 8 decimals (credits floored to duffs). */
+    val amount: Dash get() = dashOfCredits(plan.recipientCredits)
+
+    /** The plan's own fee, never shown smaller than it is (credits rounded up to duffs). */
+    val fee: Dash get() = feeDashOf(plan.feeCredits)
+
+    /** What leaves the source: the plan's debit, never shown smaller than it is. */
+    val total: Dash get() = Dash(ceilCreditsToDuffs(plan.totalDebitedCredits))
+
+    val recipientLabel: RecipientLabel get() = recipientLabelOf(recipient.displayName, recipient.username)
+
+    /** Confirm: the recipient reviewed and payable, and no Confirm already being authorized. */
+    val canConfirm: Boolean
+        get() = review is UsernamePayReview.Ready && !authorizing
+
+    /** The request Confirm sends; null while the recipient is not reviewed payable. */
+    fun requestOrNull(): ShieldedTipSendRequest? {
+        val ready = review as? UsernamePayReview.Ready ?: return null
+        return ShieldedTipSendRequest(source, recipient.username, recipient.contactId, ready.review, plan)
+    }
+
+    override fun toString(): String = "UsernamePayConfirm($generation, $source, review=$review, authorizing=$authorizing)"
+}
+
+/** What the amount screen shows of the [UsernamePayExecutor]'s send. */
+sealed interface UsernamePayStatus {
+    data object Idle : UsernamePayStatus
+
+    data object Sending : UsernamePayStatus
+
+    /** Terminal until acknowledged ([UsernamePayAmountViewModel.onResultAcknowledged]). */
+    data class Done(val execution: UsernamePayExecution.Finished) : UsernamePayStatus {
+        val result: ShieldedTipSendResult get() = execution.result
+    }
+}
+
+internal fun usernamePayStatusOf(execution: UsernamePayExecution): UsernamePayStatus = when (execution) {
+    UsernamePayExecution.Idle -> UsernamePayStatus.Idle
+    is UsernamePayExecution.Sending -> UsernamePayStatus.Sending
+    is UsernamePayExecution.Finished -> UsernamePayStatus.Done(execution)
 }

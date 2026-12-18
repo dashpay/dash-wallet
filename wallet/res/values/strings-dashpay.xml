@@ -943,5 +943,23 @@
     <string name="username_pay_problem_not_above_fee">The amount must be more than the fee of %s DASH</string>
     <string name="username_pay_problem_fee_unavailable">The fee can\'t be calculated yet</string>
     <string name="username_pay_problem_fee_failed">The fee couldn\'t be calculated. Change the amount to try again</string>
-    <string name="username_pay_confirm_coming_soon">Confirming private payments is coming soon</string>
+
+    <!-- MO-1247: confirm and send a private payment to a username (no Figma frame: the External Send confirm sheet) -->
+    <!-- %1$s: the recipient's display name; %2$s: their username -->
+    <string name="username_pay_confirm_recipient">%1$s (%2$s)</string>
+    <!-- Needs design. %s: the recipient's username -->
+    <string name="username_pay_confirm_private_sender">%s won\'t see who sent this payment.</string>
+    <!-- Needs design. %s: the recipient's username -->
+    <string name="username_pay_confirm_recipient_changed">%s now receives private payments at a different address than when you last paid them. Make sure this is the right person.</string>
+    <string name="username_pay_confirm_checking">Checking the recipient…</string>
+    <string name="username_pay_confirm_not_ready">Private payments aren\'t ready yet. Close this and try again in a moment.</string>
+    <string name="username_pay_confirm_check_failed">Couldn\'t check the recipient. Close this and try again.</string>
+    <string name="username_pay_name_not_found">This username no longer exists. Nothing was sent.</string>
+    <string name="username_pay_no_shielded_address">This user can\'t receive private payments right now. Nothing was sent.</string>
+    <string name="username_pay_recipient_moved">This username now belongs to someone else. Nothing was sent.</string>
+    <string name="username_pay_recipient_changed">This user\'s private payment address changed. Nothing was sent; review the payment and confirm it again.</string>
+    <string name="username_pay_earlier_payment_pending">An earlier private payment to this user may still go through. Nothing was sent; check your history before paying them again.</string>
+    <string name="username_pay_wallet_changed">Your wallet changed while you confirmed. Nothing was sent.</string>
+    <string name="username_pay_plan_changed_title">Fee changed</string>
+    <string name="username_pay_plan_changed">Your shielded balance changed since you confirmed, so the fee or amount changed. Nothing was sent; review the new amount and fee and confirm again.</string>
 </resources>

@@ -77,6 +77,7 @@ import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntit
 import org.dashfoundation.dashsdk.persistence.entities.TxoEntity
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
 import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
+import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
 import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
 import org.dashfoundation.dashsdk.wallet.ShieldedTipSource
 import org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount as SdkShieldedSpendAmount
@@ -1109,6 +1110,24 @@ interface ShieldedSource {
         throw UnsupportedOperationException("shielded spend plans not supported by this source")
 
     /**
+     * The SDK's plan-bound shielded tip (`sendShieldedTip(…, plan = plan)`) from [walletId]:
+     * [amount] (the plan's own amount) from [tipSource] to [expectedRecipient], the reviewed
+     * recipient of [username], with [contactIdentityId] for a contact. Uses the running SDK only
+     * and starts nothing (throws when it is not running). Throws what the SDK throws. Default
+     * throws: only the production source (and fakes that exercise it) need it.
+     */
+    @Suppress("LongParameterList")
+    suspend fun sendShieldedTip(
+        walletId: ByteArray,
+        tipSource: ShieldedTipSource,
+        username: String,
+        expectedRecipient: ShieldedTipRecipient,
+        amount: Long,
+        contactIdentityId: ByteArray?,
+        plan: SdkShieldedSpendPlan
+    ): Unit = throw UnsupportedOperationException("shielded tips not supported by this source")
+
+    /**
      * An own DIP-17 Platform address (bech32m) for self-payments — the
      * unshield-to-self target and the internal transfers' Platform
      * destination — that is never the one Receive advertises
@@ -1373,6 +1392,31 @@ internal class DashSdkShieldedSource(
         // The running manager only, never ensureStarted(): a plan is no reason to start the SDK.
         val manager = checkNotNull(service.walletManagerOrNull()) { "SDK wallet manager is not running" }
         return manager.shieldedPlanSpend(walletId, ShieldedSpendKind.Transfer, amount, account)
+    }
+
+    override suspend fun sendShieldedTip(
+        walletId: ByteArray,
+        tipSource: ShieldedTipSource,
+        username: String,
+        expectedRecipient: ShieldedTipRecipient,
+        amount: Long,
+        contactIdentityId: ByteArray?,
+        plan: SdkShieldedSpendPlan
+    ) {
+        // The running manager only, never ensureStarted(): the plan and the review were made on it.
+        val manager = checkNotNull(service.walletManagerOrNull()) { "SDK wallet manager is not running" }
+        // The plan-bound overload only: the SDK spends exactly the plan's notes for its fee, or
+        // refuses with ShieldedPlanChanged with nothing reserved or sent. No memo.
+        manager.sendShieldedTip(
+            walletId = walletId,
+            source = tipSource,
+            username = username,
+            expectedRecipient = expectedRecipient,
+            amount = amount,
+            memo = null,
+            contactIdentityId = contactIdentityId,
+            plan = plan
+        )
     }
 
     override suspend fun ownPlatformAddressOrNull(
@@ -3012,6 +3056,92 @@ class ShieldedBalanceServiceImpl internal constructor(
         }
         val plan = withContext(Dispatchers.IO) { source.planShieldedTransfer(walletId, account, amount) }
         return PlannedShieldedTransfer(walletIdHex, account, plan)
+    }
+
+    override suspend fun sendShieldedTip(request: ShieldedTipSendRequest): ShieldedTipSendResult {
+        val operation = "sendShieldedTip"
+        fun notSent(reason: ShieldedTipNotSentReason, why: String): ShieldedTipSendResult {
+            log.info("shielded {} not attempted ({})", operation, why)
+            return ShieldedTipSendResult.NotSent(reason)
+        }
+        // Preflight: nothing is submitted if any of this fails.
+        if (!isEnabled()) return notSent(ShieldedTipNotSentReason.NOT_READY, "flag off")
+        // Never a bring-up, as [reviewShieldedTip]: the plan and the review were made on a
+        // runtime already ready, and the send runs on that same wallet or not at all.
+        val walletIdHex = synchronized(readyMonitor) {
+            readyWalletIdHex.value?.takeIf { readyGeneration.get() != NO_GENERATION }
+        } ?: return notSent(ShieldedTipNotSentReason.NOT_READY, "shielded runtime not ready")
+        if (!walletIdHex.equals(request.plan.walletIdHex, ignoreCase = true) ||
+            !walletIdHex.equals(request.review.walletIdHex, ignoreCase = true)
+        ) {
+            return notSent(ShieldedTipNotSentReason.WALLET_CHANGED, "the shielded runtime is bound to another wallet")
+        }
+        val walletId = walletIdFromHex(walletIdHex)
+            ?: return notSent(ShieldedTipNotSentReason.NOT_READY, "shielded runtime not ready")
+        val contactId = request.contactIdentityIdBase58?.let {
+            decodeIdentityId(it) ?: return notSent(ShieldedTipNotSentReason.GENERIC, "malformed contact identity id")
+        }
+        val tipSource = when (request.source) {
+            ShieldedPaySource.SHIELDED -> ShieldedTipSource.Account(DEFAULT_SHIELDED_ACCOUNT)
+            // The identity itself, never its account number: the SDK refuses the account of a
+            // slot that holds an identity, and proves the identity's account with the notes
+            // claimed. The plan was made for the account the SDK reports for this identity
+            // ([planShieldedTransfer]); a plan for another account is ShieldedPlanChanged.
+            ShieldedPaySource.IDENTITY_SHIELDED -> {
+                val identityId = try {
+                    ownIdentityId().first()?.let(::decodeIdentityId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("shielded {}: own identity unreadable ({})", operation, safeErrorSummary(e))
+                    null
+                } ?: return notSent(ShieldedTipNotSentReason.GENERIC, "no readable registered identity")
+                ShieldedTipSource.Identity(identityId)
+            }
+        }
+        val sdkPlan = request.plan.sdkPlan
+        // The pending reconciliation is durable before anything is submitted; any outcome after
+        // that leaves it to settlement (as [runShieldedWrite]).
+        val spendStartedAtMs = clock()
+        if (!beginLocalSpend(spendStartedAtMs)) {
+            return notSent(ShieldedTipNotSentReason.GENERIC, "could not record the pending spend")
+        }
+        val result = try {
+            withContext(Dispatchers.IO) {
+                source.sendShieldedTip(
+                    walletId = walletId,
+                    tipSource = tipSource,
+                    username = request.username,
+                    expectedRecipient = request.review.review.recipient,
+                    amount = sdkPlan.amount,
+                    contactIdentityId = contactId,
+                    plan = sdkPlan
+                )
+            }
+            ShieldedTipSendResult.Sent
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            if (t is LinkageError) {
+                // The native library could not load: the native call was never entered.
+                log.warn("shielded {}: SDK native library unavailable; nothing sent", operation)
+                ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC)
+            } else {
+                shieldedTipSendResultOf(t).also { classified ->
+                    if (classified == ShieldedTipSendResult.MayHaveGoneThrough) {
+                        log.error(
+                            "shielded {} outcome unconfirmed — it MAY execute; do NOT retry ({})",
+                            operation,
+                            safeErrorSummary(t)
+                        )
+                    } else {
+                        log.warn("shielded {} refused; nothing sent ({})", operation, safeErrorSummary(t))
+                    }
+                }
+            }
+        } finally {
+            endLocalSpend(spendStartedAtMs)
+        }
+        return result
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

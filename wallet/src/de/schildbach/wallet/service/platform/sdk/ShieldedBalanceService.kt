@@ -468,6 +468,26 @@ interface ShieldedBalanceService {
     ): PlannedShieldedTransfer? = null
 
     /**
+     * Send the private payment to a username the user confirmed (MO-1247): the SDK's plan-bound
+     * `sendShieldedTip(…, plan = request.plan.sdkPlan)` with the plan's own amount, paid from
+     * [ShieldedTipSendRequest.source] (Shielded: account 0; Identity Shielded: the registered
+     * identity, whose account the SDK proves), to the reviewed recipient only. Never the unbound
+     * tip, never a generic shielded transfer, and never a fresh plan: a plan that no longer holds
+     * is [ShieldedTipNotSentReason.PLAN_CHANGED] for the user to confirm again.
+     *
+     * Uses a runtime already ready only, bound to the wallet the plan and the review were made on
+     * ([ShieldedTipNotSentReason.NOT_READY], [ShieldedTipNotSentReason.WALLET_CHANGED]). The
+     * pending reconciliation is recorded durably before anything is submitted, as for every
+     * shielded spend. The SDK keeps the in-flight record of the tip itself (saved before its
+     * first dispatch, surviving a restart), so a second tip to the recipient is refused
+     * ([ShieldedTipNotSentReason.PENDING]) until a shielded sync resolves the first. One attempt;
+     * never throws but [kotlinx.coroutines.CancellationException]. The default (fakes) sends
+     * nothing.
+     */
+    suspend fun sendShieldedTip(request: ShieldedTipSendRequest): ShieldedTipSendResult =
+        ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.NOT_READY)
+
+    /**
      * Live shielded activity timeline, newest first. Emits an empty list
      * until [ensureShieldedReady] succeeds. Entries with an unrecognized
      * status or direction are not surfaced; failed ones are, as
