@@ -52,3 +52,17 @@ internal fun identityShieldedBalanceOf(read: ShieldedIdentityBalance): IdentityS
     is ShieldedIdentityBalance.Unavailable -> IdentityShieldedBalance.Unknown
     ShieldedIdentityBalance.Unverified -> IdentityShieldedBalance.Unknown
 }
+
+/**
+ * An identity's prepared shielded address ([ShieldedBalanceService.prepareIdentityShieldedAddress]):
+ * the raw 43-byte Orchard [address] of the identity's own account on the SDK wallet
+ * [walletIdHex]. Address data: never log it.
+ */
+class PreparedIdentityShieldedAddress(val walletIdHex: String, address: ByteArray) {
+    private val bytes = address.copyOf()
+
+    /** A copy of the raw address. */
+    val address: ByteArray get() = bytes.copyOf()
+
+    override fun toString(): String = "PreparedIdentityShieldedAddress(<redacted>)"
+}

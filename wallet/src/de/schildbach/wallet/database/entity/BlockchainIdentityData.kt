@@ -238,7 +238,7 @@ class BlockchainIdentityData(
         }
 
     val showSecondaryUsername: Boolean
-        get() = votingInProgress && usernameSecondary != null && usernameSecondaryStatus == UsernameStatus.CONFIRMED
+        get() = showsSecondaryUsername(creationState, usernameSecondary, usernameSecondaryStatus)
 
     val hasUsername: Boolean
         get() = creationComplete || showSecondaryUsername
@@ -247,6 +247,19 @@ class BlockchainIdentityData(
         return "BlockchainIdentityData($creationState, $username, $usernameStatus, $usernameSecondary, $usernameSecondaryStatus, $userId)"
     }
 }
+
+/**
+ * [BlockchainIdentityData.showSecondaryUsername] of the stored fields: the primary name is
+ * contested and still in its vote ([IdentityCreationState.VOTING]), and the instant secondary
+ * name is confirmed, so the identity is usable under the secondary name.
+ */
+fun showsSecondaryUsername(
+    creationState: IdentityCreationState,
+    usernameSecondary: String?,
+    usernameSecondaryStatus: UsernameStatus?
+): Boolean = creationState == IdentityCreationState.VOTING &&
+    usernameSecondary != null &&
+    usernameSecondaryStatus == UsernameStatus.CONFIRMED
 
 /** The fields a name-only retry changes when it replaces the name or records its error. */
 data class IdentityRecordKey(

@@ -22,6 +22,7 @@ import io.mockk.coEvery
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
+import org.dashfoundation.dashsdk.tokens.DashPayPaymentAddressUpdate
 import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -65,6 +66,8 @@ class SdkDashPayWritesTest {
         var lastRecipient: ByteArray? = null
         var lastWalletId: String? = null
         var lastProfileArgs: List<Any?>? = null
+        var lastShieldedAddress: DashPayPaymentAddressUpdate? = null
+        var profileJson: String? = null
 
         override suspend fun boundWalletIdOrNull(): String? {
             boundCalls++
@@ -95,15 +98,18 @@ class SdkDashPayWritesTest {
             publicMessage: String?,
             avatarUrl: String?,
             avatarBytes: ByteArray?,
-            doCreate: Boolean
-        ) {
+            doCreate: Boolean,
+            shieldedAddress: DashPayPaymentAddressUpdate
+        ): String? {
             broadcastCalls++
             lastWalletId = walletIdHex
             lastAvatarBytes = avatarBytes
+            lastShieldedAddress = shieldedAddress
             lastProfileArgs = listOf(identityId, displayName, publicMessage, avatarUrl, doCreate)
             onCreateOrUpdateProfile(
                 walletIdHex, identityId, displayName, publicMessage, avatarUrl, avatarBytes, doCreate
             )
+            return profileJson
         }
 
         override suspend fun identityCreditBalance(identityIdBase58: String): Long? {
@@ -800,11 +806,20 @@ class SdkDashPayWritesTest {
         val writes = writes(source, enabled = false)
 
         assertTrue(writes.sendContactRequest(ownUserId, toUserId) is SdkWriteResult.NotBroadcast)
-        assertTrue(
-            writes.createOrUpdateProfile(ownUserId, "d", null, null, null, false, true)
-                is SdkWriteResult.NotBroadcast
-        )
         assertEquals(0, source.boundCalls + source.managedCalls + source.broadcastCalls)
+    }
+
+    @Test
+    fun flagOff_editProfile_stillWritesThroughTheSdk() = runBlocking {
+        // Edit Profile has no dashj path any more: the flag no longer gates it.
+        for (enabled in listOf(false, null)) {
+            val source = readySource()
+            val result = writes(source, enabled = enabled).createOrUpdateProfile(
+                ownUserId, "d", null, null, avatarBytes = null, doCreate = true
+            )
+            assertTrue(result is SdkWriteResult.Broadcast)
+            assertEquals(1, source.broadcastCalls)
+        }
     }
 
     @Test
@@ -824,7 +839,7 @@ class SdkDashPayWritesTest {
         assertTrue(writes.sendContactRequest("not-base58!!", toUserId) is SdkWriteResult.NotBroadcast)
         assertTrue(writes.sendContactRequest(ownUserId, "not-base58!!") is SdkWriteResult.NotBroadcast)
         assertTrue(
-            writes.createOrUpdateProfile("not-base58!!", null, null, null, null, false, true)
+            writes.createOrUpdateProfile("not-base58!!", null, null, null, null, true)
                 is SdkWriteResult.NotBroadcast
         )
         assertEquals(0, source.broadcastCalls)
@@ -874,15 +889,19 @@ class SdkDashPayWritesTest {
     }
 
     @Test
-    fun avatarDigestProfile_isNotBroadcast_withoutAnySdkCall() = runBlocking {
+    fun avatarWithoutBytes_goesThroughTheSdk_withNullBytes() = runBlocking {
+        // An unchanged avatarUrl without bytes keeps the stored hashes (the SDK overlay);
+        // Edit Profile refuses a changed one before it gets here.
         val source = readySource()
         val result = writes(source).createOrUpdateProfile(
-            ownUserId, "name", "msg", "https://a/b.png",
-            avatarBytes = null, hasAvatarDigest = true, doCreate = false
+            ownUserId, "name", "msg", "https://a/b.png", avatarBytes = null, doCreate = false
         )
 
-        assertTrue(result is SdkWriteResult.NotBroadcast)
-        assertEquals(0, source.boundCalls + source.managedCalls + source.broadcastCalls)
+        assertTrue(result is SdkWriteResult.Broadcast)
+        assertEquals(1, source.broadcastCalls)
+        assertNull(source.lastAvatarBytes)
+        assertEquals("https://a/b.png", source.lastProfileArgs?.get(3))
+        assertSame(DashPayPaymentAddressUpdate.Keep, source.lastShieldedAddress)
     }
 
     // ── Broadcast attempt outcomes ────────────────────────────────────────
@@ -904,7 +923,7 @@ class SdkDashPayWritesTest {
         val source = readySource()
         val result = writes(source).createOrUpdateProfile(
             ownUserId, "Alice", null, "https://a/b.png",
-            avatarBytes = null, hasAvatarDigest = false, doCreate = true
+            avatarBytes = null, doCreate = true
         )
 
         assertTrue(result is SdkWriteResult.Broadcast)
@@ -952,7 +971,7 @@ class SdkDashPayWritesTest {
 
         val result = writes(source).createOrUpdateProfile(
             ownUserId, "Alice", null, null,
-            avatarBytes = null, hasAvatarDigest = false, doCreate = false
+            avatarBytes = null, doCreate = false
         )
 
         assertTrue(result is SdkWriteResult.Ambiguous)
@@ -1049,7 +1068,7 @@ class SdkDashPayWritesTest {
         }
         val result = writes(source).createOrUpdateProfile(
             ownUserId, "Alice", null, null,
-            avatarBytes = null, hasAvatarDigest = false, doCreate = false
+            avatarBytes = null, doCreate = false
         )
 
         assertTrue(result is SdkWriteResult.Ambiguous)
@@ -1084,5 +1103,77 @@ class SdkDashPayWritesTest {
         assertTrue(broadcast is SdkWriteResult.Broadcast)
         assertFalse(notBroadcast is SdkWriteResult.Ambiguous)
         assertFalse(ambiguous is SdkWriteResult.NotBroadcast)
+    }
+
+    // ── Shielded address publish (MO-1243) ───────────────────────────────
+
+    @Test
+    fun editProfile_keepsThePublishedShieldedAddress() = runBlocking {
+        val source = readySource()
+        writes(source).createOrUpdateProfile(
+            ownUserId, "Alice", null, null, avatarBytes = null, doCreate = false
+        )
+        assertSame(DashPayPaymentAddressUpdate.Keep, source.lastShieldedAddress)
+    }
+
+    @Test
+    fun publishShieldedAddress_setsOnlyTheAddress_noTextOrAvatarFields_andIgnoresTheWritesFlag() = runBlocking {
+        val address = ByteArray(43) { 5 }
+        val source = readySource().apply { profileJson = """{"shieldedAddress":"05"}""" }
+
+        val result = writes(source, enabled = false).publishShieldedAddress(
+            ownUserId, doCreate = false, shieldedAddress = address
+        )
+
+        assertEquals(SdkWriteResult.Broadcast<String?>("""{"shieldedAddress":"05"}"""), result)
+        assertEquals(DashPayPaymentAddressUpdate.Set(address), source.lastShieldedAddress)
+        assertNull(source.lastAvatarBytes)
+        val (identityId, displayName, publicMessage, avatarUrl, doCreate) = source.lastProfileArgs!!
+        assertArrayEquals(Identifier.from(ownUserId).toBuffer(), identityId as ByteArray)
+        // Null text and avatar fields: the SDK overlay keeps what Platform holds.
+        assertNull(displayName)
+        assertNull(publicMessage)
+        assertNull(avatarUrl)
+        assertEquals(false, doCreate)
+    }
+
+    @Test
+    fun publishShieldedAddress_create_sendsTheAddressAlone() = runBlocking {
+        val address = ByteArray(43) { 6 }
+        val source = readySource()
+
+        writes(source).publishShieldedAddress(ownUserId, doCreate = true, shieldedAddress = address)
+
+        assertEquals(DashPayPaymentAddressUpdate.Set(address), source.lastShieldedAddress)
+        assertNull(source.lastAvatarBytes)
+        val (_, displayName, publicMessage, avatarUrl, doCreate) = source.lastProfileArgs!!
+        assertNull(displayName)
+        assertNull(publicMessage)
+        assertNull(avatarUrl)
+        assertEquals(true, doCreate)
+    }
+
+    @Test
+    fun editProfile_returnsTheMergedProfileJsonTheSdkWrote() = runBlocking {
+        val source = readySource().apply { profileJson = """{"displayName":"Alice"}""" }
+
+        val result = writes(source).createOrUpdateProfile(
+            ownUserId, null, null, null, avatarBytes = null, doCreate = false
+        )
+
+        assertEquals(SdkWriteResult.Broadcast<String?>("""{"displayName":"Alice"}"""), result)
+    }
+
+    @Test
+    fun publishShieldedAddress_aDroppedConnection_isAmbiguous() = runBlocking {
+        val source = readySource().apply {
+            onCreateOrUpdateProfile = { _, _, _, _, _, _, _ -> throw DashSdkError.NetworkError("dropped") }
+        }
+
+        val result = writes(source).publishShieldedAddress(
+            ownUserId, doCreate = true, shieldedAddress = ByteArray(43)
+        )
+
+        assertTrue(result is SdkWriteResult.Ambiguous)
     }
 }

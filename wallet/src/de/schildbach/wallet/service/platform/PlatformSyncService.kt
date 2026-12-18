@@ -282,6 +282,9 @@ class PlatformSynchronizationService @Inject constructor(
     // A Provider: only the identity reconcile below reads it.
     private val transparentUsernameCreation:
         javax.inject.Provider<de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation>,
+    // Lazy, like shieldedHistoryRowSync: started on the first SDK-engine kick.
+    private val shieldedAddressPublishScheduler:
+        dagger.Lazy<de.schildbach.wallet.service.platform.sdk.ShieldedAddressPublishScheduler>,
 ) : PlatformSyncService {
     companion object {
         private val log: Logger = LoggerFactory.getLogger(PlatformSynchronizationService::class.java)
@@ -652,6 +655,11 @@ class PlatformSynchronizationService @Inject constructor(
             // pool has no Core tx, so no L1 row). Idempotent once-per-process
             // start; writes nothing until a shielded wallet is ready.
             shieldedHistoryRowSync.get().start()
+            // Publish the identity's shielded address on its DashPay profile (MO-1243): now
+            // for an existing username, and whenever a username is confirmed later.
+            // Idempotent, once per process; enqueues nothing unless USE_KOTLIN_SDK_SHIELDED is
+            // on and the identity has a confirmed username.
+            shieldedAddressPublishScheduler.get().start()
             // Kill-list Step B (sync-state track): post-cutover the app-wide
             // BlockchainState (sync %, best height/date, stage, stalled
             // NETWORK impediment) derives from the SDK SPV feed. Idempotent,
