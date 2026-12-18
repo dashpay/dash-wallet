@@ -950,6 +950,14 @@ interface ShieldedSource {
     /** Same contract as [SdkDashPayWriteSource.boundWalletIdOrNull]. */
     suspend fun boundWalletIdOrNull(): String?
 
+    /**
+     * [boundWalletIdOrNull] from the running SDK only: null when it is not running, or when not
+     * exactly one wallet is loaded; never a start. Default throws: only the production source
+     * (and fakes that exercise it) need it.
+     */
+    suspend fun runningBoundWalletIdOrNull(): String? =
+        throw UnsupportedOperationException("running binding not supported by this source")
+
     /** Open (or create) the per-network commitment-tree SQLite file. Idempotent per path. */
     suspend fun configureShielded(dbPath: String)
 
@@ -1288,6 +1296,9 @@ internal class DashSdkShieldedSource(
 
     override suspend fun boundWalletIdOrNull(): String? =
         manager().wallets.value.keys.singleOrNull()
+
+    override suspend fun runningBoundWalletIdOrNull(): String? =
+        service.walletManagerOrNull()?.wallets?.value?.keys?.singleOrNull()
 
     override suspend fun configureShielded(dbPath: String) =
         manager().configureShielded(dbPath)
@@ -3077,48 +3088,88 @@ class ShieldedBalanceServiceImpl internal constructor(
             }
         }
         val sdkPlan = request.plan.sdkPlan
-        // The pending reconciliation is durable before anything is submitted; any outcome after
-        // that leaves it to settlement (as [runShieldedWrite]).
-        val spendStartedAtMs = clock()
-        if (!beginLocalSpend(spendStartedAtMs)) {
-            return notSent(ShieldedTipNotSentReason.GENERIC, "could not record the pending spend")
-        }
-        val result = try {
-            withContext(Dispatchers.IO) {
-                source.sendShieldedTip(
-                    walletId = walletId,
-                    tipSource = tipSource,
-                    username = request.username,
-                    expectedRecipient = request.review.review.recipient,
-                    amount = sdkPlan.amount,
-                    contactIdentityId = contactId,
-                    plan = sdkPlan
-                )
-            }
-            ShieldedTipSendResult.Sent
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            if (t is LinkageError) {
-                // The native library could not load: the native call was never entered.
-                log.warn("shielded {}: SDK native library unavailable; nothing sent", operation)
-                ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC)
-            } else {
-                shieldedTipSendResultOf(t).also { classified ->
-                    if (classified == ShieldedTipSendResult.MayHaveGoneThrough) {
-                        log.error(
-                            "shielded {} outcome unconfirmed — it MAY execute; do NOT retry ({})",
-                            operation,
-                            safeErrorSummary(t)
-                        )
-                    } else {
-                        log.warn("shielded {} refused; nothing sent ({})", operation, safeErrorSummary(t))
-                    }
+        // Under the wallet-wipe barrier every SDK submission holds shared
+        // ([FundingSelectionLock.withSharedSubmission], as the External Send's
+        // `submitUnderWipeBarrier` and [shieldFromWalletInternal]): a Reset Wallet either refuses
+        // the tip before the final binding check, or cancels it and waits for it
+        // (`awaitWipeDrained`) before tearing anything down. The live binding check, the reconcile
+        // marker, the SDK call and its cleanup all run inside the hold.
+        // - Refused (a wipe was under way): nothing reached the SDK, Not sent.
+        // - Cancelled by a wipe: Not sent before the SDK call was reached, unknown after it.
+        return fundingSelection.withSharedSubmission(
+            refused = { notSent(ShieldedTipNotSentReason.GENERIC, "a wallet wipe is under way") },
+            cancelled = { _, submitted ->
+                if (submitted) {
+                    log.error("shielded {}: a wallet wipe cancelled it after submission; outcome unknown, NOT retried", operation)
+                    ShieldedTipSendResult.MayHaveGoneThrough
+                } else {
+                    notSent(ShieldedTipNotSentReason.GENERIC, "a wallet wipe cancelled it before it was submitted")
                 }
             }
-        } finally {
-            endLocalSpend(spendStartedAtMs)
+        ) { mark ->
+            // The running manager's own binding, read right before the spend (as the External
+            // Send's `stillBound`), not the ready latch: a replacement wallet loaded meanwhile
+            // must not have the captured plan of the old one spent. Read from the running SDK
+            // only: never a start for a send. Unknown, ambiguous (not exactly one wallet) or
+            // another wallet: nothing is sent.
+            val bound = try {
+                source.runningBoundWalletIdOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("shielded {}: bound wallet unreadable ({})", operation, safeErrorSummary(e))
+                null
+            }
+            if (bound == null || !bound.equals(request.plan.walletIdHex, ignoreCase = true)) {
+                return@withSharedSubmission notSent(
+                    ShieldedTipNotSentReason.WALLET_CHANGED,
+                    "the running SDK is not bound to the plan's wallet"
+                )
+            }
+            // The pending reconciliation is durable before anything is submitted; any outcome
+            // after that leaves it to settlement (as [runShieldedWrite]).
+            val spendStartedAtMs = clock()
+            if (!beginLocalSpend(spendStartedAtMs)) {
+                return@withSharedSubmission notSent(ShieldedTipNotSentReason.GENERIC, "could not record the pending spend")
+            }
+            try {
+                mark.submitting()
+                withContext(Dispatchers.IO) {
+                    source.sendShieldedTip(
+                        walletId = walletId,
+                        tipSource = tipSource,
+                        username = request.username,
+                        expectedRecipient = request.review.review.recipient,
+                        amount = sdkPlan.amount,
+                        contactIdentityId = contactId,
+                        plan = sdkPlan
+                    )
+                }
+                ShieldedTipSendResult.Sent
+            } catch (t: Throwable) {
+                // A wipe's cancellation is rethrown to the hold, which reports it ([cancelled]).
+                if (t is CancellationException) throw t
+                if (t is LinkageError) {
+                    // The native library could not load: the native call was never entered.
+                    log.warn("shielded {}: SDK native library unavailable; nothing sent", operation)
+                    ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC)
+                } else {
+                    shieldedTipSendResultOf(t).also { classified ->
+                        if (classified == ShieldedTipSendResult.MayHaveGoneThrough) {
+                            log.error(
+                                "shielded {} outcome unconfirmed — it MAY execute; do NOT retry ({})",
+                                operation,
+                                safeErrorSummary(t)
+                            )
+                        } else {
+                            log.warn("shielded {} refused; nothing sent ({})", operation, safeErrorSummary(t))
+                        }
+                    }
+                }
+            } finally {
+                endLocalSpend(spendStartedAtMs)
+            }
         }
-        return result
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

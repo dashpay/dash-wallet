@@ -363,6 +363,17 @@ class ShieldedBalanceServiceTest {
             val plan: org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan
         )
 
+        /** The running SDK's binding ([runningBoundWalletIdOrNull]); never starts anything. */
+        @Volatile
+        var runningBinding: () -> String? = { if (sdkRunning) boundWalletId() else null }
+
+        val runningBindingReads = java.util.concurrent.atomic.AtomicInteger(0)
+
+        override suspend fun runningBoundWalletIdOrNull(): String? {
+            runningBindingReads.incrementAndGet()
+            return runningBinding()
+        }
+
         /** Every plan-bound tip the service sent. */
         val sentTips = java.util.Collections.synchronizedList(mutableListOf<SentTip>())
 
@@ -725,7 +736,9 @@ class ShieldedBalanceServiceTest {
             decodeCoreScriptAddress(it, org.bitcoinj.params.TestNet3Params.get())
         },
         ownIdentityId: () -> Flow<String?> = { flowOf(null) },
-        sweepScope: CoroutineScope? = null
+        sweepScope: CoroutineScope? = null,
+        fundingSelection: de.schildbach.wallet.payments.FundingSelectionLock =
+            de.schildbach.wallet.payments.FundingSelectionLock()
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = config(enabled, l1ShadowEnabled, lastBalanceDuffs, consumed),
@@ -741,7 +754,7 @@ class ShieldedBalanceServiceTest {
         afterReadyCommitted = afterReadyCommitted,
         afterStopFallbackBump = afterStopFallbackBump,
         freshFundingBlocked = freshFundingBlocked,
-        fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock(),
+        fundingSelection = fundingSelection,
         platformFundingStore = fundingStore,
         coreScriptToAddress = coreScriptToAddress,
         ownIdentityId = ownIdentityId,
@@ -2050,6 +2063,82 @@ class ShieldedBalanceServiceTest {
             assertTrue(service.ensureShieldedReady())
             assertEquals(error.javaClass.simpleName, expected, service.sendShieldedTip(tipRequest(service)))
             assertEquals("one attempt", 1, source.sentTips.size)
+        }
+    }
+
+    @Test
+    fun sendShieldedTip_aRunningBindingThatChanged_isUnknown_orAmbiguous_sendsNothing_andStartsNothing() = runBlocking {
+        for (binding in listOf<() -> String?>({ "cd".repeat(32) }, { null }, { throw IllegalStateException("?") })) {
+            val source = readySource()
+            val service = service(source)
+            assertTrue(service.ensureShieldedReady())
+            val request = tipRequest(service)
+            val binds = source.bindCalls
+            val starts = source.startCalls
+            // The ready latch still names the plan's wallet; the running SDK does not.
+            source.runningBinding = binding
+
+            assertEquals(
+                ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.WALLET_CHANGED),
+                service.sendShieldedTip(request)
+            )
+            assertTrue(source.sentTips.isEmpty())
+            assertEquals(1, source.runningBindingReads.get())
+            assertEquals("no bind for a send", binds, source.bindCalls)
+            assertEquals("no start for a send", starts, source.startCalls)
+            assertFalse("no reconcile marker for a refused send", service.shieldedSpendReconciling.value)
+        }
+    }
+
+    @Test
+    fun sendShieldedTip_whileAWipeIsUnderWay_isNotSent_andNeverReachesTheSdk() = runBlocking {
+        val lock = de.schildbach.wallet.payments.FundingSelectionLock()
+        val source = readySource()
+        val service = service(source, fundingSelection = lock)
+        assertTrue(service.ensureShieldedReady())
+        val request = tipRequest(service)
+        lock.raiseWipeBarrier()
+
+        assertEquals(
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC),
+            service.sendShieldedTip(request)
+        )
+        assertTrue(source.sentTips.isEmpty())
+        assertEquals("not even the binding was read", 0, source.runningBindingReads.get())
+        assertFalse(service.shieldedSpendReconciling.value)
+    }
+
+    @Test
+    fun aWipe_waitsForATipInTheSdk_andItsOutcomeStaysUnknown() = runBlocking {
+        val lock = de.schildbach.wallet.payments.FundingSelectionLock()
+        val source = readySource()
+        val inSdk = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        // A native call cancellation cannot interrupt: it blocks until released.
+        source.tipSend = {
+            inSdk.complete(Unit)
+            release.await()
+        }
+        val service = service(source, fundingSelection = lock)
+        assertTrue(service.ensureShieldedReady())
+        val request = tipRequest(service)
+        try {
+            val send = async(Dispatchers.Default) { service.sendShieldedTip(request) }
+            inSdk.await()
+            lock.raiseWipeBarrier()
+            val drained = async(Dispatchers.Default) { lock.awaitWipeDrained() }
+            delay(100)
+            assertFalse("the wipe waits for the tip in the SDK", drained.isCompleted)
+            release.countDown()
+            withTimeout(5_000) { drained.await() }
+            assertEquals(
+                "dispatched, then cancelled by the wipe: may have gone through",
+                ShieldedTipSendResult.MayHaveGoneThrough,
+                withTimeout(5_000) { send.await() }
+            )
+            assertEquals(1, source.sentTips.size)
+        } finally {
+            release.countDown()
         }
     }
 
