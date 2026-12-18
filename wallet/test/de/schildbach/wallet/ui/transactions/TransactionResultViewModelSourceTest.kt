@@ -213,6 +213,9 @@ class TransactionResultViewModelSourceTest {
         runBlocking {
             withTimeout(5_000) { vm.sdkTxDetail.first { it?.status == L1TxUiStatus.INSTANT_LOCKED } }
         }
+        // A changed detail checks the stored metadata row against the SDK store again: once for
+        // the first detail, once for the update.
+        coVerify(timeout = 5_000, exactly = 2) { transactionMetadataProvider.importTransactionMetadata(txId.toTxId()) }
     }
 
     @Test

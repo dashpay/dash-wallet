@@ -741,6 +741,41 @@ class SdkTxDetailProvider internal constructor(
         }
     }
 
+    /**
+     * [SdkTxMetadataSource.addressesOf]: the stored transaction's decoded outputs and, for a
+     * spend, its inputs' addresses (as [buildSdkTxDetail] reads them). Like
+     * [defaultMetadataFor] it never starts the SDK, and it skips the detail's ownership walk
+     * and record correction: a metadata read can run once per transaction.
+     */
+    override suspend fun addressesOf(txId: TxId): SdkTxAddresses? {
+        val txIdDisplayHex = txId.toString().lowercase()
+        val wireTxid = displayTxIdToWireBytes(txIdDisplayHex) ?: return null
+        return try {
+            val db = sdkService.databaseOrNull() ?: return null
+            val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
+            val record = storeRecordOf(entity).takeUnless { it.isStoreStub } ?: return null
+            val decoded = TransactionDecoder.decode(
+                entity.transactionData,
+                toSdkNetwork(Constants.NETWORK_PARAMETERS)
+            )
+            val inputAddresses = if (record.direction == L1TxUiDirection.INCOMING) {
+                emptyList()
+            } else {
+                val txoDao = db.txoDao()
+                decoded.inputs.mapNotNull { input ->
+                    txoDao.getByOutpoint(txoOutpoint(input.prevTxid, input.prevVout))?.address ?: input.address
+                }.distinct()
+            }
+            SdkTxAddresses(inputAddresses, decoded.outputs.mapNotNull { it.address }.distinct())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            // Throwable, as in [load]: the decoder is native and may fail to link on this ABI.
+            log.warn("SDK store address lookup for {} failed", txIdDisplayHex, t)
+            null
+        }
+    }
+
     /** [SdkTxMetadataSource.presenceOf]: one indexed store read, no record correction. */
     override suspend fun presenceOf(txId: TxId): SdkTxPresence {
         val txIdDisplayHex = txId.toString().lowercase()

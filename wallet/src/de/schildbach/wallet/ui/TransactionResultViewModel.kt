@@ -594,6 +594,18 @@ class TransactionResultViewModel @Inject constructor(
         if (first) {
             _shownTxId.value = txId
             monitorTransactionMetadata(txId)
+        } else {
+            // A later detail (the spend evidence, a lock) can change the direction the stored
+            // row should carry: check the row against the SDK store again.
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    transactionMetadataProvider.importTransactionMetadata(txId.toTxId())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("metadata re-check for {} failed", txId, e)
+                }
+            }
         }
     }
 
