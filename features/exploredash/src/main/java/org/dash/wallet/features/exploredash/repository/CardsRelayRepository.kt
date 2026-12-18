@@ -105,9 +105,9 @@ class CardsRelayRepository(
         val response = api.getMerchant(merchantId)
         merchantMap[merchantId] = response
         val isRange = response.denominationsType == CardsRelayConstants.MODE_RANGE
-        val denominations = response.denominations.mapNotNull { it.toDoubleOrNull() }
+        val denominations = response.denominations.orEmpty().mapNotNull { it?.toDoubleOrNull() }
         return UpdatedMerchantDetails(
-            id = response.id,
+            id = response.id ?: merchantId,
             denominations = denominations,
             // the explore dataset stores a range card as min-max, which is what the purchase screens read
             denominationsType = if (isRange) DenominationType.MinMax.value else DenominationType.Fixed.value,
@@ -118,7 +118,8 @@ class CardsRelayRepository(
                 mapOf()
             } else {
                 response.stock.orEmpty().mapNotNull { (denomination, count) ->
-                    denomination.toDoubleOrNull()?.let { it to count }
+                    val amount = denomination.toDoubleOrNull()
+                    if (amount != null && count != null) amount to count else null
                 }.toMap()
             }
         )
@@ -160,14 +161,16 @@ class CardsRelayRepository(
         }
         // one key per purchase attempt; the request is not retried here
         val response = api.createOrder(UUID.randomUUID().toString(), request)
-        log.info("CardsRelay order {} created: status {}, expires {}", response.id, response.status, response.expiresAt)
+        val orderId = response.requireId()
+        log.info("CardsRelay order {} created: status {}, expires {}", orderId, response.status, response.expiresAt)
 
         if (response.paymentUrls?.get(DASH_PAYMENT_KEY).isNullOrEmpty()) {
+            // no body in the exception: an order response can carry cards and addresses
             throw CTXSpendException(
-                "CardsRelay order ${response.id} has no DASH payment url",
+                "CardsRelay order $orderId has no DASH payment url",
                 ServiceName.CardsRelay,
                 200,
-                response.toString()
+                null
             )
         }
 
@@ -178,7 +181,7 @@ class CardsRelayRepository(
         }
         // one local card per unit, like PiggyCards: they share the order id and are matched by position
         return (0 until item.quantity).map {
-            response.toGiftCardInfo(cardFiatAmount = cardValue)
+            response.toGiftCardInfo(orderId, cardFiatAmount = cardValue)
         }
     }
 
@@ -193,14 +196,14 @@ class CardsRelayRepository(
         val merchant = merchantMap[merchantId] ?: return 0.0
         val amount = BigDecimal.valueOf(denomination)
         val bps = if (merchant.denominationsType == CardsRelayConstants.MODE_RANGE) {
-            merchant.savingsByRange?.firstOrNull { band ->
-                val min = band.min.toBigDecimalOrNull()
-                val max = band.max.toBigDecimalOrNull()
+            merchant.savingsByRange.orEmpty().filterNotNull().firstOrNull { band ->
+                val min = band.min?.toBigDecimalOrNull()
+                val max = band.max?.toBigDecimalOrNull()
                 min != null && max != null && amount >= min && amount <= max
             }?.bps
         } else {
-            merchant.savingsByDenomination?.entries?.firstOrNull { (key, _) ->
-                key.toBigDecimalOrNull()?.compareTo(amount) == 0
+            merchant.savingsByDenomination?.entries?.firstOrNull { (key, value) ->
+                value != null && key.toBigDecimalOrNull()?.compareTo(amount) == 0
             }?.value
         } ?: merchant.savingsPercentage ?: 0
         return bps / 10000.0
@@ -208,7 +211,7 @@ class CardsRelayRepository(
 
     private fun CardsRelayMerchantResponse.denominationString(value: Double): String {
         val amount = BigDecimal.valueOf(value)
-        return denominations.firstOrNull { it.toBigDecimalOrNull()?.compareTo(amount) == 0 }
+        return denominations.orEmpty().filterNotNull().firstOrNull { it.toBigDecimalOrNull()?.compareTo(amount) == 0 }
             ?: amount.stripTrailingZeros().toPlainString()
     }
 
@@ -223,22 +226,27 @@ class CardsRelayRepository(
         else -> null
     }
 
-    private fun CardsRelayOrderResponse.giftCardStatus(): GiftCardStatus = when (status.lowercase()) {
+    /** The order id; a body without one is not an order, and is refused rather than shown. */
+    private fun CardsRelayOrderResponse.requireId(): String = id?.takeIf { it.isNotBlank() }
+        ?: throw CTXSpendException("CardsRelay order response has no id", ServiceName.CardsRelay, 200, null)
+
+    private fun CardsRelayOrderResponse.giftCardStatus(): GiftCardStatus = when (status?.lowercase()) {
         "unpaid" -> GiftCardStatus.UNPAID
         "paid" -> GiftCardStatus.PAID
         "fulfilled" -> GiftCardStatus.FULFILLED
         "rejected" -> GiftCardStatus.REJECTED
-        // the guide: a status added later is to be read as paid, never as rejected
+        // the guide: a status added later (or none) is to be read as paid, never as rejected
         else -> GiftCardStatus.PAID
     }
 
     private fun CardsRelayOrderResponse.toGiftCardInfo(
+        orderId: String,
         cardFiatAmount: String? = paymentFiatAmount,
         index: Int = -1
     ): GiftCardInfo {
         val card = cards?.getOrNull(index)
         return GiftCardInfo(
-            id = id,
+            id = orderId,
             merchantName = null,
             status = giftCardStatus(),
             // barcodeUrl is a sample picture on mock cards and encodes nothing: never used
@@ -251,7 +259,7 @@ class CardsRelayRepository(
             cryptoAmount = paymentCryptoAmount,
             cryptoCurrency = paymentCryptoCurrency,
             paymentCryptoNetwork = paymentCryptoCurrency,
-            paymentId = id,
+            paymentId = orderId,
             // savings is exact; percentDiscount is rounded to one decimal place
             percentDiscount = savings?.let { BigDecimal(it).movePointLeft(2).toPlainString() } ?: percentDiscount,
             rate = rate,
@@ -268,14 +276,15 @@ class CardsRelayRepository(
     }
 
     private fun CardsRelayOrderResponse.toGiftCardInfoList(): List<GiftCardInfo> {
+        val orderId = requireId()
         if (reason != null) {
-            log.info("CardsRelay order {}: {} ({})", id, status, reason)
+            log.info("CardsRelay order {}: {} ({})", orderId, status, reason)
         }
         val cardList = cards.orEmpty()
         return if (cardList.isEmpty()) {
-            listOf(toGiftCardInfo())
+            listOf(toGiftCardInfo(orderId))
         } else {
-            cardList.indices.map { toGiftCardInfo(index = it) }
+            cardList.indices.map { toGiftCardInfo(orderId, index = it) }
         }
     }
 }

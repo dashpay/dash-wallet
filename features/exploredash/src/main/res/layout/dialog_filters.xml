@@ -211,8 +211,7 @@
                         android:drawablePadding="8dp"
                         android:paddingVertical="16dp"
                         android:drawableStart="@drawable/ic_cardsrelay_small"
-                        android:text="@string/cardsrelay_gift_cards"
-                        android:visibility="gone" />
+                        android:text="@string/cardsrelay_gift_cards" />
                 </LinearLayout>
             </androidx.cardview.widget.CardView>
 
