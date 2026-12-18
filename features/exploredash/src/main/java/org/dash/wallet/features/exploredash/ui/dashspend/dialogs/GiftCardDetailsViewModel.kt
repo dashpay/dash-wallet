@@ -81,8 +81,9 @@ data class GiftCardUIState(
     val notice: ResourceString? = null,
     /**
      * CardsRelay: the order can't be looked up until the user signs in to the account that placed it
-     * (signed out, or signed in with another email). Polling has stopped, so the card is not shown as
-     * on its way, and [notice] says what to do.
+     * (signed out, or signed in with another email). The card is not shown as on its way, and [notice]
+     * says what to do. Signed out, the poll keeps checking the sign-in and looks the order up once it
+     * reads one; another account's order stops polling. The next answer from the service clears it.
      */
     val accountRequired: Boolean = false
 ) {
@@ -420,7 +421,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                             accountRequired = isCardsRelay || it.accountRequired
                         )
                     }
-                    cancelTicker()
+                    // CardsRelay keeps polling: the check is a local read, and an encrypted store that was
+                    // unreadable for a moment, or a sign-in on another screen, is picked up by the next poll
+                    if (!isCardsRelay) {
+                        cancelTicker()
+                    }
                     return@withContext
                 }
 
@@ -640,8 +645,14 @@ class GiftCardDetailsViewModel @Inject constructor(
                         )
                     }
 
-                    // the service answered for this account
-                    _uiState.update { newState.copy(accountRequired = false) }
+                    // the service answered for this account: an account notice left from an earlier poll no
+                    // longer applies (a notice this answer set itself is kept)
+                    _uiState.update {
+                        newState.copy(
+                            accountRequired = false,
+                            notice = newState.notice.takeUnless { notice -> it.accountRequired && notice == it.notice }
+                        )
+                    }
                 } catch (ex: CancellationException) {
                     throw ex
                 } catch (ex: Exception) {

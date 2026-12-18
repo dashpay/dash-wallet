@@ -30,6 +30,8 @@ import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
@@ -37,18 +39,22 @@ import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardDetails
 import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardUIState
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.doReturn
+import org.mockito.kotlin.doReturnConsecutively
 import org.mockito.kotlin.mock
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
- * A CardsRelay order that only the right account can look up stops polling. The state says so
- * ([GiftCardUIState.accountRequired]), so the gift card screen stops showing the card as on its way.
+ * A CardsRelay order that only the right account can look up is not shown as on its way: the state says
+ * so ([GiftCardUIState.accountRequired]). Signed out, the poll keeps checking, so a sign-in that could not
+ * be read for a moment does not stop the lookup.
  */
 @ExperimentalCoroutinesApi
 class GiftCardDetailsAccountRequiredTest {
@@ -148,5 +154,26 @@ class GiftCardDetailsAccountRequiredTest {
         assertEquals(R.string.gift_card_order_other_account, state.notice?.resourceId)
         assertEquals(null, state.status)
         assertEquals(0, state.queries)
+    }
+
+    @Test
+    fun aSignInReadLater_looksTheOrderUpAndClearsTheNotice() {
+        val cardsRelay = mock<CardsRelayRepository> {
+            // the first read finds no sign-in (e.g. the encrypted store was unreadable), the next ones do
+            onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, true)
+            onBlocking { getAccountEmail() } doReturn "user@example.com"
+            onBlocking { getGiftCard(any()) } doReturn listOf(
+                GiftCardInfo(id = "order-1", status = GiftCardStatus.PAID)
+            )
+        }
+        val viewModel = viewModel(cardsRelay)
+        viewModel.init(txId)
+
+        viewModel.awaitState { it.accountRequired }
+        val state = viewModel.awaitState { it.status == GiftCardStatus.PAID }
+
+        assertFalse(state.accountRequired)
+        assertNull(state.notice)
+        assertEquals(1, state.queries)
     }
 }
