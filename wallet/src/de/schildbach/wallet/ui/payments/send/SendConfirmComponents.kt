@@ -265,10 +265,10 @@ private fun ConfirmAmount(amount: Dash?, rate: Fiat?, fiatCode: String?, unknown
 }
 
 /**
- * A confirm-sheet System message (Figma 7107:48594): its text and its leading icon, drawn at the
- * icon's own Figma size.
+ * A confirm-sheet System message (Figma 7107:48594): its text (formatted with [args]) and its
+ * leading icon, drawn at the icon's own Figma size.
  */
-internal data class ConfirmNote(@StringRes val text: Int, @DrawableRes val icon: Int) {
+internal data class ConfirmNote(@StringRes val text: Int, @DrawableRes val icon: Int, val args: List<String> = emptyList()) {
     companion object {
         /** Something takes time (icon `info-rect-small`). */
         fun notInstant(@StringRes text: Int) = ConfirmNote(text, R.drawable.ic_system_message_info)
@@ -290,7 +290,7 @@ private fun ConfirmNotes(notes: List<ConfirmNote>) {
     ) {
         notes.forEach { note ->
             SystemMessage(
-                description = stringResource(note.text),
+                description = stringResource(note.text, *note.args.toTypedArray()),
                 // At the icon's own Figma size, centred in the 30dp leading slot: `iconRes`
                 // would draw every icon at 18dp.
                 icon = { Image(painter = painterResource(note.icon), contentDescription = null) }
@@ -386,8 +386,13 @@ internal fun SendingOverlay(shieldedLeg: Boolean, onLeave: () -> Unit) {
  */
 @Composable
 internal fun ResultOverlay(result: ExternalSendResult, afterRestart: Boolean, onClose: () -> Unit) {
+    ResultOverlay(resultContentFor(result, afterRestart), onClose)
+}
+
+/** [ResultOverlay] showing [content]: for flows whose outcomes are not an [ExternalSendResult]. */
+@Composable
+internal fun ResultOverlay(content: ResultContent, onClose: () -> Unit) {
     val colors = LocalDashColors.current
-    val content = resultContentFor(result, afterRestart)
     Box(
         modifier = Modifier
             .fillMaxSize()

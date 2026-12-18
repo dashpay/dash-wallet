@@ -58,6 +58,9 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.findNavController
 import androidx.navigation.fragment.findNavController
@@ -67,7 +70,10 @@ import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.payments.send.DirectionRow
 import de.schildbach.wallet.ui.payments.send.FromToCardStack
 import de.schildbach.wallet.ui.payments.send.HIDDEN_BALANCE
+import de.schildbach.wallet.ui.payments.send.ResultOverlay
 import de.schildbach.wallet.ui.payments.send.RowChevron
+import de.schildbach.wallet.ui.payments.send.SendingOverlay
+import de.schildbach.wallet.ui.payments.send.externalSendRequiresPin
 import de.schildbach.wallet.ui.payments.send.SheetOverlay
 import de.schildbach.wallet.ui.payments.send.SourceBalanceTrailing
 import de.schildbach.wallet.ui.payments.send.SourceRadio
@@ -76,7 +82,15 @@ import de.schildbach.wallet.ui.shielded.toDisplay
 import de.schildbach.wallet.ui.shielded.toDisplayString
 import de.schildbach.wallet.ui.shielded.toFiatAt
 import de.schildbach.wallet_test.R
+import javax.inject.Inject
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.services.AuthenticationManager
+import org.dash.wallet.common.ui.LockScreenHost
 import org.dash.wallet.common.ui.components.ActionItem
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.components.LocalDashColors
@@ -84,15 +98,16 @@ import org.dash.wallet.common.ui.components.Menu
 import org.dash.wallet.common.ui.components.MyImages
 import org.dash.wallet.common.ui.components.MyTheme
 import org.dash.wallet.common.ui.components.TopNavBase
-import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.ui.enter_amount.AmountEntryPage
 import org.dash.wallet.common.ui.enter_amount.AmountEntryPrimaryButton
 
 /**
  * Enter amount and source of a private payment to a username (MO-1246, Figma 7418:54322), opened
  * by the Shielded choice of the Core / Shielded sheet with the recipient it checked
- * ([ShieldedPayRecipient.toArgs]). Continue leads to the confirm step, a placeholder until
- * MO-1247.
+ * ([ShieldedPayRecipient.toArgs]). Continue opens the confirm sheet over it (MO-1247), which
+ * reviews the recipient afresh; Confirm captures the exact request, then asks for the
+ * PIN/biometric, then hands it to the app-scoped [UsernamePayExecutor], as the External Send
+ * does: leaving the screen does not cancel the send.
  */
 @AndroidEntryPoint
 class UsernamePayAmountFragment : Fragment() {
@@ -123,25 +138,34 @@ class UsernamePayAmountFragment : Fragment() {
 
     private val viewModel by viewModels<UsernamePayAmountViewModel>()
 
+    @Inject
+    lateinit var authManager: AuthenticationManager
+
+    @Inject
+    lateinit var config: Configuration
+
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View =
         ComposeView(requireContext()).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 DashWalletTheme {
                     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-                    // As the Internal Transfer: Back closes an open sheet before it leaves the screen.
-                    BackHandler(enabled = uiState.showSourceSheet) { viewModel.onDismissSourceSheet() }
+                    BackHandler { onBack() }
                     UsernamePayAmountScreen(
                         uiState = uiState,
                         actions = UsernamePayAmountActions(
-                            onBack = { findNavController().popBackStack() },
+                            onBack = ::onBack,
                             onKeyInput = viewModel::onKeyInput,
                             onCurrencySelected = viewModel::onCurrencySelected,
                             onMaxClick = viewModel::onMaxClick,
                             onShowSourceSheet = viewModel::onShowSourceSheet,
                             onDismissSourceSheet = viewModel::onDismissSourceSheet,
                             onSourceSelected = viewModel::onSourceSelected,
-                            onContinue = ::onContinue
+                            onContinue = viewModel::onContinue,
+                            onDismissConfirm = viewModel::onDismissConfirm,
+                            onConfirm = ::authenticateAndSend,
+                            onLeave = ::leave,
+                            onResultClosed = viewModel::onResultAcknowledged
                         )
                     )
                 }
@@ -153,19 +177,62 @@ class UsernamePayAmountFragment : Fragment() {
         // Opened without a recipient (malformed arguments): nothing to pay.
         if (viewModel.uiState.value.recipient == null) {
             findNavController().popBackStack()
+            return
+        }
+        // A closed terminal outcome (sent, or may have gone through) ends the flow at Home.
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.uiState.map { it.finished }.distinctUntilChanged().filter { it }.collect { leaveToHome() }
+            }
         }
     }
 
-    /** The confirm step (MO-1247) is not here yet. */
-    private fun onContinue() {
-        if (!viewModel.uiState.value.canContinue) return
-        val activity = activity ?: return
-        AdaptiveDialog.create(
-            R.drawable.ic_info_blue,
-            getString(R.string.contact_pay_choice_shielded),
-            getString(R.string.username_pay_confirm_coming_soon),
-            getString(R.string.button_ok)
-        ).show(activity)
+    /**
+     * Back is ignored while the lock screen covers this screen. It closes the source sheet or
+     * the confirm sheet first, closes an outcome as its button does, and otherwise leaves (a
+     * send in flight continues).
+     */
+    private fun onBack() {
+        if ((activity as? LockScreenHost)?.lockScreenDisplayed == true) return
+        val state = viewModel.uiState.value
+        when {
+            state.status is UsernamePayStatus.Done -> viewModel.onResultAcknowledged()
+            state.showSourceSheet -> viewModel.onDismissSourceSheet()
+            state.confirm != null -> viewModel.onDismissConfirm()
+            else -> leave()
+        }
+    }
+
+    private fun leave() {
+        val navController = findNavController()
+        // A second tap while the pop runs would pop the screen below too.
+        if (navController.currentDestination?.id == R.id.usernamePayAmountFragment) navController.popBackStack()
+    }
+
+    /** Back to Home, as a completed External Send; [leave] when Home is not on the back stack. */
+    private fun leaveToHome() {
+        val navController = findNavController()
+        if (navController.currentDestination?.id == R.id.usernamePayAmountFragment &&
+            !navController.popBackStack(R.id.walletFragment, false)
+        ) {
+            leave()
+        }
+    }
+
+    /**
+     * Capture what the confirm sheet shows BEFORE authenticating, then send exactly that, as the
+     * External Send does ([externalSendRequiresPin]: at or above the biometric limit only the
+     * PIN). The first tap disables Confirm until the authentication ends; a failed or cancelled
+     * authentication sends nothing and reserves nothing.
+     */
+    private fun authenticateAndSend() {
+        val request = viewModel.confirmedRequest() ?: return
+        val pinOnly = externalSendRequiresPin(request.amount, config.biometricLimit)
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewModel.authorizeAndSubmit(request) {
+                activity?.let { authManager.authenticate(it, pinOnly) }
+            }
+        }
     }
 }
 
@@ -178,7 +245,11 @@ class UsernamePayAmountActions(
     val onShowSourceSheet: () -> Unit,
     val onDismissSourceSheet: () -> Unit,
     val onSourceSelected: (ShieldedPaySource) -> Unit,
-    val onContinue: () -> Unit
+    val onContinue: () -> Unit,
+    val onDismissConfirm: () -> Unit = {},
+    val onConfirm: () -> Unit = {},
+    val onLeave: () -> Unit = {},
+    val onResultClosed: () -> Unit = {}
 )
 
 @DrawableRes
@@ -233,6 +304,13 @@ fun UsernamePayAmountScreen(uiState: UsernamePayAmountUIState, actions: Username
         AmountPage(uiState, actions, balanceShown, onToggleBalance)
         if (uiState.showSourceSheet) {
             SourceSheet(uiState, actions, balanceShown)
+        }
+        uiState.confirm?.let { UsernamePayConfirmSheet(it, actions.onDismissConfirm, actions.onConfirm) }
+        when (val status = uiState.status) {
+            UsernamePayStatus.Idle, UsernamePayStatus.Busy -> Unit
+            UsernamePayStatus.Sending -> SendingOverlay(shieldedLeg = true, onLeave = actions.onLeave)
+            is UsernamePayStatus.Done ->
+                ResultOverlay(usernamePayResultContentOf(status.result, status.afterRestart), onClose = actions.onResultClosed)
         }
     }
 }

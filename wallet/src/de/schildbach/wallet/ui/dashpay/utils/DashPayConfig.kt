@@ -338,6 +338,14 @@ open class DashPayConfig @Inject constructor(
         val INTERNAL_TRANSFER_IN_FLIGHT = booleanPreferencesKey("internal_transfer_in_flight")
 
         /**
+         * [EXTERNAL_SEND_IN_FLIGHT] for a private payment to a username (MO-1247,
+         * [de.schildbach.wallet.ui.payments.username.UsernamePayExecutor]): set before the tip is
+         * handed to the SDK, cleared on Not sent, kept on Sent and on an unknown outcome until
+         * the user acknowledges it. A bare flag: no amount, username or id.
+         */
+        val USERNAME_PAY_IN_FLIGHT = booleanPreferencesKey("username_pay_in_flight")
+
+        /**
          * `startedAtMillis` of the in-flight marker whose "could not confirm"
          * guidance the user closed. While it matches the current marker the
          * automatic triggers (startup, resume) stop re-presenting the sheet;

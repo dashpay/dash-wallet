@@ -76,7 +76,9 @@ import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntit
 import org.dashfoundation.dashsdk.persistence.entities.TxoEntity
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
 import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
+import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
 import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
+import org.dashfoundation.dashsdk.wallet.ShieldedTipSource
 import org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount as SdkShieldedSpendAmount
 import org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan as SdkShieldedSpendPlan
 import org.slf4j.LoggerFactory
@@ -948,6 +950,14 @@ interface ShieldedSource {
     /** Same contract as [SdkDashPayWriteSource.boundWalletIdOrNull]. */
     suspend fun boundWalletIdOrNull(): String?
 
+    /**
+     * [boundWalletIdOrNull] from the running SDK only: null when it is not running, or when not
+     * exactly one wallet is loaded; never a start. Default throws: only the production source
+     * (and fakes that exercise it) need it.
+     */
+    suspend fun runningBoundWalletIdOrNull(): String? =
+        throw UnsupportedOperationException("running binding not supported by this source")
+
     /** Open (or create) the per-network commitment-tree SQLite file. Idempotent per path. */
     suspend fun configureShielded(dbPath: String)
 
@@ -1101,6 +1111,24 @@ interface ShieldedSource {
         amount: SdkShieldedSpendAmount
     ): SdkShieldedSpendPlan =
         throw UnsupportedOperationException("shielded spend plans not supported by this source")
+
+    /**
+     * The SDK's plan-bound shielded tip (`sendShieldedTip(…, plan = plan)`) from [walletId]:
+     * [amount] (the plan's own amount) from [tipSource] to [expectedRecipient], the reviewed
+     * recipient of [username], with [contactIdentityId] for a contact. Uses the running SDK only
+     * and starts nothing (throws when it is not running). Throws what the SDK throws. Default
+     * throws: only the production source (and fakes that exercise it) need it.
+     */
+    @Suppress("LongParameterList")
+    suspend fun sendShieldedTip(
+        walletId: ByteArray,
+        tipSource: ShieldedTipSource,
+        username: String,
+        expectedRecipient: ShieldedTipRecipient,
+        amount: Long,
+        contactIdentityId: ByteArray?,
+        plan: SdkShieldedSpendPlan
+    ): Unit = throw UnsupportedOperationException("shielded tips not supported by this source")
 
     /**
      * An own DIP-17 Platform address (bech32m) for self-payments — the
@@ -1269,6 +1297,9 @@ internal class DashSdkShieldedSource(
     override suspend fun boundWalletIdOrNull(): String? =
         manager().wallets.value.keys.singleOrNull()
 
+    override suspend fun runningBoundWalletIdOrNull(): String? =
+        service.walletManagerOrNull()?.wallets?.value?.keys?.singleOrNull()
+
     override suspend fun configureShielded(dbPath: String) =
         manager().configureShielded(dbPath)
 
@@ -1366,6 +1397,31 @@ internal class DashSdkShieldedSource(
         // The running manager only, never ensureStarted(): a plan is no reason to start the SDK.
         val manager = checkNotNull(service.walletManagerOrNull()) { "SDK wallet manager is not running" }
         return manager.shieldedPlanSpend(walletId, ShieldedSpendKind.Transfer, amount, account)
+    }
+
+    override suspend fun sendShieldedTip(
+        walletId: ByteArray,
+        tipSource: ShieldedTipSource,
+        username: String,
+        expectedRecipient: ShieldedTipRecipient,
+        amount: Long,
+        contactIdentityId: ByteArray?,
+        plan: SdkShieldedSpendPlan
+    ) {
+        // The running manager only, never ensureStarted(): the plan and the review were made on it.
+        val manager = checkNotNull(service.walletManagerOrNull()) { "SDK wallet manager is not running" }
+        // The plan-bound overload only: the SDK spends exactly the plan's notes for its fee, or
+        // refuses with ShieldedPlanChanged with nothing reserved or sent. No memo.
+        manager.sendShieldedTip(
+            walletId = walletId,
+            source = tipSource,
+            username = username,
+            expectedRecipient = expectedRecipient,
+            amount = amount,
+            memo = null,
+            contactIdentityId = contactIdentityId,
+            plan = plan
+        )
     }
 
     override suspend fun ownPlatformAddressOrNull(
@@ -2988,6 +3044,132 @@ class ShieldedBalanceServiceImpl internal constructor(
         }
         val plan = withContext(Dispatchers.IO) { source.planShieldedTransfer(walletId, account, amount) }
         return PlannedShieldedTransfer(walletIdHex, account, plan)
+    }
+
+    override suspend fun sendShieldedTip(request: ShieldedTipSendRequest): ShieldedTipSendResult {
+        val operation = "sendShieldedTip"
+        fun notSent(reason: ShieldedTipNotSentReason, why: String): ShieldedTipSendResult {
+            log.info("shielded {} not attempted ({})", operation, why)
+            return ShieldedTipSendResult.NotSent(reason)
+        }
+        // Preflight: nothing is submitted if any of this fails.
+        if (!isEnabled()) return notSent(ShieldedTipNotSentReason.NOT_READY, "flag off")
+        // Never a bring-up, as [reviewShieldedTip]: the plan and the review were made on a
+        // runtime already ready, and the send runs on that same wallet or not at all.
+        val walletIdHex = synchronized(readyMonitor) {
+            readyWalletIdHex.value?.takeIf { readyGeneration.get() != NO_GENERATION }
+        } ?: return notSent(ShieldedTipNotSentReason.NOT_READY, "shielded runtime not ready")
+        if (!walletIdHex.equals(request.plan.walletIdHex, ignoreCase = true) ||
+            !walletIdHex.equals(request.review.walletIdHex, ignoreCase = true)
+        ) {
+            return notSent(ShieldedTipNotSentReason.WALLET_CHANGED, "the shielded runtime is bound to another wallet")
+        }
+        val walletId = walletIdFromHex(walletIdHex)
+            ?: return notSent(ShieldedTipNotSentReason.NOT_READY, "shielded runtime not ready")
+        val contactId = request.contactIdentityIdBase58?.let {
+            decodeIdentityId(it) ?: return notSent(ShieldedTipNotSentReason.GENERIC, "malformed contact identity id")
+        }
+        val tipSource = when (request.source) {
+            ShieldedPaySource.SHIELDED -> ShieldedTipSource.Account(DEFAULT_SHIELDED_ACCOUNT)
+            // The identity itself, never its account number: the SDK refuses the account of a
+            // slot that holds an identity, and proves the identity's account with the notes
+            // claimed. The plan was made for the account the SDK reports for this identity
+            // ([planShieldedTransfer]); a plan for another account is ShieldedPlanChanged.
+            ShieldedPaySource.IDENTITY_SHIELDED -> {
+                val identityId = try {
+                    ownIdentityId().first()?.let(::decodeIdentityId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("shielded {}: own identity unreadable ({})", operation, safeErrorSummary(e))
+                    null
+                } ?: return notSent(ShieldedTipNotSentReason.GENERIC, "no readable registered identity")
+                ShieldedTipSource.Identity(identityId)
+            }
+        }
+        val sdkPlan = request.plan.sdkPlan
+        // Under the wallet-wipe barrier every SDK submission holds shared
+        // ([FundingSelectionLock.withSharedSubmission], as the External Send's
+        // `submitUnderWipeBarrier` and [shieldFromWalletInternal]): a Reset Wallet either refuses
+        // the tip before the final binding check, or cancels it and waits for it
+        // (`awaitWipeDrained`) before tearing anything down. The live binding check, the reconcile
+        // marker, the SDK call and its cleanup all run inside the hold.
+        // - Refused (a wipe was under way): nothing reached the SDK, Not sent.
+        // - Cancelled by a wipe: Not sent before the SDK call was reached, unknown after it.
+        return fundingSelection.withSharedSubmission(
+            refused = { notSent(ShieldedTipNotSentReason.GENERIC, "a wallet wipe is under way") },
+            cancelled = { _, submitted ->
+                if (submitted) {
+                    log.error("shielded {}: a wallet wipe cancelled it after submission; outcome unknown, NOT retried", operation)
+                    ShieldedTipSendResult.MayHaveGoneThrough
+                } else {
+                    notSent(ShieldedTipNotSentReason.GENERIC, "a wallet wipe cancelled it before it was submitted")
+                }
+            }
+        ) { mark ->
+            // The running manager's own binding, read right before the spend (as the External
+            // Send's `stillBound`), not the ready latch: a replacement wallet loaded meanwhile
+            // must not have the captured plan of the old one spent. Read from the running SDK
+            // only: never a start for a send. Unknown, ambiguous (not exactly one wallet) or
+            // another wallet: nothing is sent.
+            val bound = try {
+                source.runningBoundWalletIdOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("shielded {}: bound wallet unreadable ({})", operation, safeErrorSummary(e))
+                null
+            }
+            if (bound == null || !bound.equals(request.plan.walletIdHex, ignoreCase = true)) {
+                return@withSharedSubmission notSent(
+                    ShieldedTipNotSentReason.WALLET_CHANGED,
+                    "the running SDK is not bound to the plan's wallet"
+                )
+            }
+            // The pending reconciliation is durable before anything is submitted; any outcome
+            // after that leaves it to settlement (as [runShieldedWrite]).
+            val spendStartedAtMs = clock()
+            if (!beginLocalSpend(spendStartedAtMs)) {
+                return@withSharedSubmission notSent(ShieldedTipNotSentReason.GENERIC, "could not record the pending spend")
+            }
+            try {
+                mark.submitting()
+                withContext(Dispatchers.IO) {
+                    source.sendShieldedTip(
+                        walletId = walletId,
+                        tipSource = tipSource,
+                        username = request.username,
+                        expectedRecipient = request.review.review.recipient,
+                        amount = sdkPlan.amount,
+                        contactIdentityId = contactId,
+                        plan = sdkPlan
+                    )
+                }
+                ShieldedTipSendResult.Sent
+            } catch (t: Throwable) {
+                // A wipe's cancellation is rethrown to the hold, which reports it ([cancelled]).
+                if (t is CancellationException) throw t
+                if (t is LinkageError) {
+                    // The native library could not load: the native call was never entered.
+                    log.warn("shielded {}: SDK native library unavailable; nothing sent", operation)
+                    ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC)
+                } else {
+                    shieldedTipSendResultOf(t).also { classified ->
+                        if (classified == ShieldedTipSendResult.MayHaveGoneThrough) {
+                            log.error(
+                                "shielded {} outcome unconfirmed — it MAY execute; do NOT retry ({})",
+                                operation,
+                                safeErrorSummary(t)
+                            )
+                        } else {
+                            log.warn("shielded {} refused; nothing sent ({})", operation, safeErrorSummary(t))
+                        }
+                    }
+                }
+            } finally {
+                endLocalSpend(spendStartedAtMs)
+            }
+        }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
