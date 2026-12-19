@@ -17,9 +17,11 @@
 
 package org.dash.wallet.features.exploredash.repository
 
+import androidx.annotation.StringRes
 import com.google.gson.Gson
 import kotlinx.coroutines.flow.Flow
 import org.dash.wallet.common.util.ResourceString
+import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GetMerchantResponse
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GiftCardResponse
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.LoginRequest
@@ -81,6 +83,15 @@ class CTXSpendException(
     val errorKey: String?
         get() = errorMap["error"] as? String
 
+    /** CTX's English text for the error. For logs and support reports; the screen shows [errorKeyMessage]. */
+    val errorKeyText: String?
+        get() = (errorMap["message"] as? String)?.takeIf { it.isNotBlank() }
+
+    /** The translated message for [errorKey], or null when the key is absent or has none. */
+    @get:StringRes
+    val errorKeyMessage: Int?
+        get() = ERROR_KEY_MESSAGES[errorKey]
+
     val isLimitError: Boolean
         get() {
             val fiatAmount = ((errorMap["fields"] as? Map<*, *>)?.get("fiatAmount") as? List<*>)?.firstOrNull()
@@ -114,6 +125,27 @@ class CTXSpendException(
         private const val ERR_AMOUNT_ABOVE_MAXIMUM = "ErrAmountAboveMaximum"
         private const val ERR_AMOUNT_BELOW_MINIMUM = "ErrAmountBelowMinimum"
         private const val ERR_NO_AVAILABLE_STOCK = "ErrNoAvailableStock"
+
+        // CTX error keys a buyer can meet that have no screen of their own; several keys share a message
+        private val ERROR_KEY_MESSAGES = mapOf(
+            "ErrAmountDenominationInvalid" to R.string.gift_card_error_denomination,
+            "ErrAmountFractional" to R.string.gift_card_error_fractional_amount,
+            "ErrPurchaseLimitExceeded" to R.string.gift_card_error_purchase_limit,
+            "ErrDiscountsExpired" to R.string.gift_card_error_discount_changed,
+            "ErrProviderDiscountNotFound" to R.string.gift_card_error_discount_changed,
+            "ErrDiscountsUnavailable" to R.string.gift_card_error_discount_unavailable,
+            "ErrNoDiscountsAvailable" to R.string.gift_card_error_discount_unavailable,
+            "ErrMerchantDisabled" to R.string.gift_card_error_merchant_unavailable,
+            "ErrMerchantNotFound" to R.string.gift_card_error_merchant_unavailable,
+            "ErrMaintenanceMode" to R.string.gift_card_error_service_unavailable,
+            "ErrKillSwitchActive" to R.string.gift_card_error_service_unavailable,
+            "ErrChainUnavailable" to R.string.gift_card_error_service_unavailable,
+            "ErrRateUnavailable" to R.string.gift_card_error_service_unavailable,
+            "ErrServerError" to R.string.gift_card_error_service_unavailable,
+            "ErrRateLimitReached" to R.string.gift_card_error_rate_limit,
+            "ErrPaymentCancelled" to R.string.gift_card_error_payment_expired,
+            "ErrUserDisabled" to R.string.gift_card_error_account_disabled
+        )
     }
 }
 

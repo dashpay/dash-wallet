@@ -143,4 +143,60 @@ class CTXSpendExceptionTest {
         assertEquals(null, exception.errorCode)
         assertFalse(exception.isLimitError)
     }
+
+    private fun keyed(key: String, text: String, code: Int = 400) = CTXSpendException(
+        "response error",
+        ServiceName.CTXSpend,
+        code,
+        """{"error": "$key", "message": "$text"}"""
+    )
+
+    @Test
+    fun keyedError_withOwnString_hasMessageAndKeepsCtxText() {
+        val expected = mapOf(
+            "ErrAmountDenominationInvalid" to R.string.gift_card_error_denomination,
+            "ErrAmountFractional" to R.string.gift_card_error_fractional_amount,
+            "ErrPurchaseLimitExceeded" to R.string.gift_card_error_purchase_limit,
+            "ErrDiscountsExpired" to R.string.gift_card_error_discount_changed,
+            "ErrProviderDiscountNotFound" to R.string.gift_card_error_discount_changed,
+            "ErrDiscountsUnavailable" to R.string.gift_card_error_discount_unavailable,
+            "ErrNoDiscountsAvailable" to R.string.gift_card_error_discount_unavailable,
+            "ErrMerchantDisabled" to R.string.gift_card_error_merchant_unavailable,
+            "ErrMerchantNotFound" to R.string.gift_card_error_merchant_unavailable,
+            "ErrMaintenanceMode" to R.string.gift_card_error_service_unavailable,
+            "ErrKillSwitchActive" to R.string.gift_card_error_service_unavailable,
+            "ErrChainUnavailable" to R.string.gift_card_error_service_unavailable,
+            "ErrRateUnavailable" to R.string.gift_card_error_service_unavailable,
+            "ErrServerError" to R.string.gift_card_error_service_unavailable,
+            "ErrRateLimitReached" to R.string.gift_card_error_rate_limit,
+            "ErrPaymentCancelled" to R.string.gift_card_error_payment_expired,
+            "ErrUserDisabled" to R.string.gift_card_error_account_disabled
+        )
+        expected.forEach { (key, message) ->
+            val exception = keyed(key, "text for $key")
+            assertEquals(key, message, exception.errorKeyMessage)
+            assertEquals("text for $key", exception.errorKeyText)
+        }
+    }
+
+    @Test
+    fun keyedError_withoutOwnString_hasOnlyCtxText() {
+        val exception = keyed("ErrCurrencyMismatch", "currency mismatch")
+        assertEquals(null, exception.errorKeyMessage)
+        assertEquals("currency mismatch", exception.errorKeyText)
+    }
+
+    @Test
+    fun error_withoutKeyedBody_hasNeitherMessageNorText() {
+        val noBody = CTXSpendException("response error", ServiceName.CTXSpend, 500)
+        assertEquals(null, noBody.errorKeyMessage)
+        assertEquals(null, noBody.errorKeyText)
+
+        val plainBody = CTXSpendException("response error", ServiceName.CTXSpend, 500, "Internal Server Error")
+        assertEquals(null, plainBody.errorKeyMessage)
+        assertEquals(null, plainBody.errorKeyText)
+
+        // CTX sends some keys with an empty message
+        assertEquals(null, keyed("ErrUserPasswordInvalid", "", 200).errorKeyText)
+    }
 }

@@ -327,6 +327,14 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                     viewModel.purchaseGiftCard()
                 } catch (ex: CTXSpendException) {
                     hideLoading()
+                    // the provider's own English text, whichever message the buyer is shown
+                    log.error(
+                        "purchase gift card failed: {} {} {}: {}",
+                        ex.serviceName,
+                        ex.errorCode,
+                        ex.errorKey,
+                        ex.errorKeyText
+                    )
                     when {
                         ex.isNetworkError -> {
                             if (isAdded) {
@@ -469,7 +477,10 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                 AdaptiveDialog.create(
                                     R.drawable.ic_error,
                                     getString(R.string.gift_card_purchase_failed),
-                                    ex.message ?: getString(R.string.gift_card_error),
+                                    ex.errorKeyMessage?.let { getString(it) }
+                                        ?: ex.errorKeyText
+                                        ?: ex.message
+                                        ?: getString(R.string.gift_card_error),
                                     getString(R.string.button_close),
                                     getString(R.string.gift_card_contact_support)
                                 ).show(requireActivity()) { result ->
