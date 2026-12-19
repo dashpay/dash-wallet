@@ -50,6 +50,26 @@ class ConnectCutoverGateTest {
         assertFalse(read)
     }
 
+    /** The cutover can become unknown while the version read suspends: the read does not open DashConnect. */
+    @Test
+    fun cutoverLostDuringTheVersionRead_keepsDashConnectOff() = runBlocking {
+        ConnectAvailability.setCutoverForTest(true)
+        assertEquals(false, ConnectAvailability.isAvailable {
+            ConnectAvailability.setCutoverForTest(null)
+            ConnectAvailability.MIN_PROTOCOL_VERSION
+        })
+        assertFalse(ConnectAvailability.availability.first())
+    }
+
+    @Test
+    fun enabled_followsTheCutoverState() = runBlocking {
+        assertFalse(ConnectAvailability.enabled.first())
+        ConnectAvailability.setCutoverForTest(true)
+        assertTrue(ConnectAvailability.enabled.first())
+        ConnectAvailability.setCutoverForTest(null)
+        assertFalse(ConnectAvailability.enabled.first())
+    }
+
     @Test
     fun afterTheCutover_theProtocolVersionDecides() = runBlocking {
         ConnectAvailability.setCutoverForTest(true)

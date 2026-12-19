@@ -17,7 +17,14 @@ internal object AppConnectLimits {
     /** A DashPay profile key's share of the funding limit: 0.002 DASH, at least 5 profile updates. */
     val PROFILE_BUDGET = BigInteger("200000000")
     const val MAX_LIFETIME = 365 * DAY
-    const val MIN_LIFETIME = 3_600_000L
+
+    /**
+     * The one minimum expiry, past a Platform block time, for preparation, the editable limits and
+     * approval (which applies it to a block time read again just before the write): an hour of use,
+     * plus [AppConnectSession.PROOF_TIME_TOLERANCE_MS] because a block time is only a lower bound on
+     * Platform's time.
+     */
+    const val MIN_LIFETIME = 3_600_000L + AppConnectSession.PROOF_TIME_TOLERANCE_MS
 
     fun clamp(grant: AuthBinding, blockTime: Long, requireUsableExpiry: Boolean = true): AuthBinding = grant.copy(
         totalBudget = grant.totalBudget?.min(MAX_BUDGET),

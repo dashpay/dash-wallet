@@ -73,7 +73,7 @@ class AppConnectOwnershipTest {
         val raw = request.requireAppConnect()
         val bounded = request.copy(appConnect = raw.copy(auth = listOf(
             raw.auth[0].copy(expiresAt = start + 90L * 86_400_000),
-            raw.auth[1].copy(expiresAt = start + 65L * 60_000))))
+            raw.auth[1].copy(expiresAt = start + 95L * 60_000))))
         val prepared = session.prepare(bounded).copy(selectedAuth = setOf(0), selectedEncryption = emptySet())
         val approved = prepared.grants.first().copy(totalBudget = java.math.BigInteger.ONE, expiresAt = start + 86_400_000)
         val key = savedKey(4, approved.id, approved.expiresAt!!)
@@ -96,7 +96,7 @@ class AppConnectOwnershipTest {
         assertEquals("Stored grant does not match request", mismatch.message)
         // A restored second grant is held to its own approved expiry, here as short as the QR's.
         fixture.grants.single().put("keys", JSONArray().put(key.toRecordJson())
-            .put(savedKey(5, approved.id, start + 65L * 60_000).toRecordJson()))
+            .put(savedKey(5, approved.id, start + 95L * 60_000).toRecordJson()))
         val short = assertThrows(IllegalArgumentException::class.java) { runBlocking { session.prepare(bounded) } }
         assertEquals("Requested grant expires too soon", short.message)
         fixture.grants.clear()

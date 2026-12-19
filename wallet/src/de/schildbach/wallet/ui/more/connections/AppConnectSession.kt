@@ -78,7 +78,6 @@ internal class AppConnectSession(
          * Platform's time. A grant must still be usable that much later.
          */
         const val PROOF_TIME_TOLERANCE_MS = 31 * 60_000L
-        private const val MIN_GRANT_LIFETIME_AT_APPROVAL = 3_600_000L
         private val log = LoggerFactory.getLogger(AppConnectSession::class.java)
     }
 
@@ -201,9 +200,21 @@ internal class AppConnectSession(
         return group
     }
 
-    /** A derived pair whose public key is the one its private key gives: a mismatch registers nothing. */
+    /**
+     * A derived pair whose public key is the one its private key gives: a mismatch registers nothing,
+     * and the pair is closed (its private key wiped) before the throw, whether or not a caller holds it.
+     */
     private fun ConnectKeyPair.verified(): ConnectKeyPair = also {
-        check(KeyExchangeCrypto.compressedPublicKey(privateKey).contentEquals(publicKey)) { "Derived key does not match its public key" }
+        val matches = try {
+            KeyExchangeCrypto.compressedPublicKey(privateKey).contentEquals(publicKey)
+        } catch (e: Exception) {
+            close()
+            throw e
+        }
+        if (!matches) {
+            close()
+            error("Derived key does not match its public key")
+        }
     }
 
     /**
@@ -269,8 +280,9 @@ internal class AppConnectSession(
                 val time = identity.blockTime
                 // Key IDs belong to the identity, not to an app or connection.
                 requireOtherRegistrationsSettled(plan.scope, recordId, identity, time)
+                // The rule preparation and the editable limits applied, on the block time read just now.
                 check(selectedGrants.all { grant ->
-                    grant.expiresAt?.let { it > time + MIN_GRANT_LIFETIME_AT_APPROVAL + PROOF_TIME_TOLERANCE_MS } == true
+                    grant.expiresAt?.let { it > time + AppConnectLimits.MIN_LIFETIME } == true
                 }) { "Grant expired. Scan again." }
                 val keys = mutableListOf<ConnectKey>()
                 // The private keys sent to the app, in the order of [keys].
@@ -526,7 +538,11 @@ internal class AppConnectSession(
         })
     }
 
-    /** Deletes the record's response documents and returns how many there were (0 when already absent). */
+    /**
+     * Deletes the record's response documents and returns how many there were (0 when already absent).
+     * A deletion whose outcome is unknown counts only once a read-back finds no exact response left;
+     * otherwise this throws, so the caller keeps the grant record and settles nothing.
+     */
     private suspend fun deleteResponse(
         identity: ConnectIdentity,
         record: JSONObject,
@@ -535,6 +551,7 @@ internal class AppConnectSession(
     ): Int {
         // Read before every delete: a delete's refusal says only that it "may have been sent".
         val docs = find(identity, record)
+        var unknown = false
         docs.forEach { doc ->
             check(exact(doc, record)) { "Stored response differs from Platform; refusing to delete" }
             checkScope(scope)
@@ -543,6 +560,18 @@ internal class AppConnectSession(
                 checkScope(scope)
             }
             requireNotRefused(outcome, "response deletion")
+            if (outcome is ConnectWriteOutcome.Unknown) unknown = true
+        }
+        if (unknown) {
+            awaitGrantConfirmation(
+                read = {
+                    authorize()
+                    checkScope(scope)
+                    find(identity, record)
+                },
+                confirmed = { remaining -> remaining.none { exact(it, record) } },
+                failureMessage = "Response deletion is not confirmed. The grant record was retained; retry to recover."
+            )
         }
         return docs.size
     }
@@ -619,11 +648,13 @@ internal class AppConnectSession(
             if (disable.isNotEmpty() || fences.isNotEmpty()) {
                 identity = updateIdentityInBatches(fences, disable, read = { checkScope(scope); readIdentity() }) { current, add, ids ->
                     submitIdentityUpdate(current, add, ids, signingKeysFor(add, fenceKeys), scope, authorize)
+                    // Not yet confirmed: updateIdentityInBatches reads Platform back after this returns.
                     log.info(
-                        "DashConnect revoke for app {}: identity update landed, disabled key ids {}, added key ids {}",
+                        "DashConnect revoke for app {}: identity update submitted, disabled key ids {}, added key ids {}",
                         apps, ids, add.map { it.id }
                     )
                 }
+                log.info("DashConnect revoke for app {}: identity update confirmed on Platform", apps)
             }
         } finally {
             fenceKeys.forEach { it.close() }

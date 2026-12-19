@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -79,6 +80,9 @@ object ConnectAvailability {
     val isEnabled: Boolean
         get() = isSupported && cutoverCommitted.value == true
 
+    /** [isEnabled] as it changes, for a screen that classified input while it was still off. */
+    val enabled: Flow<Boolean> = cutoverCommitted.map { isSupported && it == true }.distinctUntilChanged()
+
     /**
      * [isEnabled], waiting up to [timeoutMs] for the first read of the cutover state, for an
      * entry point that can run before it is known (a link that cold-starts the app). Still unknown
@@ -114,6 +118,8 @@ object ConnectAvailability {
         // An overlapping probe may have read a newer version first, even when this one failed; answer
         // with the one kept.
         val kept = reportedVersion.updateAndGet { maxOf(it, version ?: 0) }
+        // The cutover may have become unknown or uncommitted while the read suspended.
+        if (!isEnabled) return false
         return if (kept >= MIN_PROTOCOL_VERSION) true else version?.let { false }
     }
 

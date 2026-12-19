@@ -39,7 +39,8 @@ class DashConnectConfigTest {
         every { provider.attachOnWalletWipedListener(capture(listener)) } just Runs
         val config = config(files, provider)
         config.saveGrant(JSONObject().put("id", "same-seed:grant").put("scope", "same-seed").put("app", "app").put("state", "active"))
-        config.saveLegacyPurchaseReceiptForTest(JSONObject().put("id", "same-seed:purchase").put("scope", "same-seed").put("status", "outcome-unknown"))
+        // Its own scope, so only the receipt can keep it among the retained scopes.
+        config.saveLegacyPurchaseReceiptForTest(JSONObject().put("id", "receipt-seed:purchase").put("scope", "receipt-seed").put("status", "outcome-unknown"))
         config.upsertConnection(StoredConnection("old", "Old app", "", "approved", 1))
         val ordinary = File(files, "datastore/ordinary.preferences_pb").apply { writeText("settings") }
         val app = spyk(de.schildbach.wallet.WalletApplication())
@@ -51,7 +52,9 @@ class DashConnectConfigTest {
         assertTrue(File(files, "datastore/${DashConnectConfig.AUDIT_FILE_NAME}").isFile)
         assertEquals("same-seed:grant", config.getGrants().single().getString("id"))
         // The old purchase receipts are left in place: still counted as this seed's retained records.
-        assertTrue(config.observeRetainedRecords().first().scopes.contains("same-seed"))
+        val retained = config.observeRetainedRecords().first().scopes
+        assertTrue(retained.contains("receipt-seed"))
+        assertTrue(retained.contains("same-seed"))
         assertTrue(config.getConnections().isEmpty())
     }
 

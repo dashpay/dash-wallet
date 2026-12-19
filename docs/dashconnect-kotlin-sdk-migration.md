@@ -539,26 +539,26 @@ case-sensitive (`DashConnectUri.kt:200-202`).
 Status 2026-12-15: implemented in this PR (#1707), commit `4d1c737f0`. See
 [Port test results](#port-test-results-2026-12-13).
 
-Add `ConnectSigner : NativeSignerBridge` for what `KeystoreSigner` cannot sign: the
-DashConnect app keys (DIP-13 sub-features 6 and 7), including the new key's own signature
-during login. Identity keys are signed by `KeystoreSigner`. There is no fallback to the dashj
-identity chain and no `requireIdentityChainKeys` call: DashConnect runs only after the cutover,
-on the SDK alone (phase 0 check 4 found `KeystoreSigner` signs with a dashj-created identity's keys). The phase 0
-derivation check passed, so `ConnectSigner` takes the app keys from the SDK
-(`PlatformWalletManager.deriveConnectKey`, #5649) instead of dashj. It keeps today's per-sign `authorize()` and `checkScope()` hooks and is
-closed after each operation.
+As implemented there is no `ConnectSigner` and no wallet-side signer. Identity keys are signed by the SDK's own
+signer (`PlatformWalletManager.signerHandle`, a `KeystoreSigner`). The app keys a login adds, and a revocation's fence
+key, sign their own addition through `PlatformWalletManager.withAdditionalSigningKeys` (PR-7, #6905, in int05), which
+holds them for that one identity update and zeroes its copies afterwards; the SDK keeps the completion protocol. The
+app keys come from the SDK (`PlatformWalletManager.deriveConnectKey`, #5649), never from dashj, and there is no
+fallback to the dashj identity chain and no `requireIdentityChainKeys` call: DashConnect runs only after the cutover,
+on the SDK alone (phase 0 check 4 found `KeystoreSigner` signs with a dashj-created identity's keys). Phase 0 showed an
+added SECP256K1 key signs the identity update itself, before MASTER; HASH160 session keys do not sign.
 
-`ConnectSigner` is a delegating signer, like iOS's `signer.withAdditionalSigningKeys(derivedKeys)`
-(platform#4273): it answers for the app keys derived for this operation and passes every other
-key to `KeystoreSigner`. Phase 0 showed an added SECP256K1 key signs the identity update itself, before MASTER, so
-the signer must hold the app encryption keys being added; HASH160 session keys do not sign. The app keys are held only for the operation and never stored.
-`KeystoreSigner` has no such method in int04 either (it gained only an internal one-key mode,
-`forBoundKey`, for masternode votes). `NativeSignerBridge` is public, so the wallet can write
-the signer, but turning it into a `signerHandle` needs `SignerNative.createSigner`, which is
-`internal` (see [Signing](#signing)). So phase 3 waits on **PR-7**. PR-7 (#6905, in int05) took the iOS shape:
-`PlatformWalletManager.withAdditionalSigningKeys`, so the SDK keeps the completion protocol and the wallet hands it the
-app keys for the scope. Phase 0 check 3 passed this way (2026-12-13). How `ConnectSigner` keeps today's per-sign
-`authorize()` and `checkScope()` hooks on top of that scope is phase 3 work.
+**The legacy per-sign `authorize()` and `checkScope()` hooks are not kept.** Each write (`ConnectPlatform`'s
+`updateIdentity`, `createResponse`, `deleteResponse`) takes a `beforeSubmit` that runs `authorize()` and `checkScope()`
+once, immediately before the SDK call; nothing runs per signature inside it. The SDK calls its Kotlin signer once per
+signature, but int05 offers no public hook there: `KeystoreSigner` is final with a private full constructor, the
+manager's signer is private, `withAdditionalSigningKeys` takes only the keys and the block, and `SignerNative`
+(`createSigner`/`completeSign`) is still `internal`. The wallet builds its `WalletStorage` `DEVICE_BOUND` with no
+`BiometricGate`, so no Keystore authentication window gates a signature either. A per-signature check needs an SDK
+API: a sign-approval callback on `PlatformWalletManager` (or on `withAdditionalSigningKeys`) called in `dispatchSign`
+before any key is read, or a public signer-handle factory so the wallet can wrap `KeystoreSigner` in a refusing
+`NativeSignerBridge`. Every other SDK write in the wallet (External Send, DashPay, usernames, invites) passes
+`signerHandle` the same way, with any authorization checked once before the flow.
 
 The rotation search is wallet code, as on iOS (V2L:498-536): derive rotation 0, 1, 2… until a
 key is not on the identity, capped at that purpose's key count, then try the legacy path
@@ -693,7 +693,7 @@ int05-resume-4 (`68VHegj…`), and a real DashConnect client (Yappr, app/contrac
 |---|---|---|
 | Login (approve sheet, then identity update) | The approve sheet showed Yappr, the username and identity, the "never connected" warning, funding limit 0.51 DASH and expiry Mar 13, 2027. No group warning: Yappr's request did not need one. The identity update added keys 8 and 9 (ECDSA_HASH160) and 10 (ECDSA_SECP256K1) inside `PlatformWalletManager.withAdditionalSigningKeys` (#6905). Yappr signed in. | Pass |
 | Response document | Created and read back: "exact response confirmed" on attempt 1 (#6906 create path, read back by `appEphemeralPubKeyHash`). | Pass |
-| Revoke (Connections, Disconnect) | Yappr moved to the Disconnected tab with Reconnect. The wallet settles a grant only after it reads the identity back with the app keys disabled and the response deleted (`deleteByValues`, #6906). A first attempt left Yappr Active with no log. Whether the dialog's confirm was actually tapped could not be established, because the revoke path logged nothing. So `f3d2a97d9` added revoke logging: start, keys to disable, each identity update, each response delete, settlement, failure and cancellation (ids and counts only). That logging is unit-tested but not yet seen on device. | Pass |
+| Revoke (Connections, Disconnect) | Yappr moved to the Disconnected tab with Reconnect. The wallet settles a grant only after it reads the identity back with the app keys disabled and the response deletion (`deleteByValues`, #6906) has not failed: a deletion the SDK reports done is taken as done, and one whose outcome is unknown (a timeout or other non-consensus error) counts only once a read-back by `appEphemeralPubKeyHash` finds no exact response left; until then the grant record is kept and revocation reports it unconfirmed. This test saw a deletion reported done, not the unknown path. A first attempt left Yappr Active with no log. Whether the dialog's confirm was actually tapped could not be established, because the revoke path logged nothing. So `f3d2a97d9` added revoke logging: start, keys to disable, each identity update, each response delete, settlement, failure and cancellation (ids and counts only). That logging is unit-tested but not yet seen on device. | Pass |
 | `dash-key:` and `dash-st:` links | Both refused with the refusal toast before any parse, even while the Connections list was loading. The first toast text was cut at two lines (the Android 12+ toast limit); `f3d2a97d9` shortened it to "Old DashConnect code. Ask the app for a new connect link.", checked on device. An upper-case `DASH-ST:` link never reaches the wallet: Android matches intent-filter schemes case-sensitively, so the case-insensitive check matters only for scanned codes. | Pass |
 | App keys in the SDK's store | Keys 8–10 were stored watch-only (the persister breadcrumb mismatch, the same as dashpay/platform#5501 / #6912). It did not block login or revoke: the wallet does not sign with app session keys, and revoke signs with MASTER. | No impact here |
 
@@ -744,8 +744,9 @@ later-rotation key, a retry from a saved record, and the publish refusal on a di
 
 ## Testing
 
-- Unit: the existing DashConnect suites against a fake `ConnectPlatform`; a `ConnectSigner`
-  test that signs with an app key and passes identity keys to `KeystoreSigner`; consent tests
+- Unit: the existing DashConnect suites against a fake `ConnectPlatform`, including that each write runs its
+  `beforeSubmit` authorization and scope check once before the SDK call (there is no `ConnectSigner` and no
+  per-signature check; see [Phase 3](#phase-3-signer)); consent tests
   that a group with admins, and a group whose admins can't be read, are both treated as
   administered and carry the warning; a gate test that DashConnect is unavailable before the
   cutover; refusal tests that every `dash-key:` and `dash-st:` code, on every network and in

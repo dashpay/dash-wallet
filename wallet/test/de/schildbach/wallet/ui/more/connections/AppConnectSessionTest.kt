@@ -270,7 +270,13 @@ class AppConnectSessionTest {
 
     @Test fun `a grant too close to its expiry, allowing for the proof-time tolerance, is refused`() {
         val plan = runBlocking { session.prepare(request) }
-        val short = plan.withLimits(plan.fundingTotal!!, platform.blockTime + 65L * 60_000)
+        // The editable limits apply approval's rule: 65 minutes is not offered.
+        assertThrows(IllegalArgumentException::class.java) {
+            plan.withLimits(plan.fundingTotal!!, platform.blockTime + 65L * 60_000)
+        }
+        val short = plan.withLimits(plan.fundingTotal!!, platform.blockTime + AppConnectLimits.MIN_LIFETIME + 60_000)
+        // Approval applies it again to the block time it reads, which has moved on.
+        platform.blockTime += 2 * 60_000
         assertEquals("Grant expired. Scan again.", assertThrows(IllegalStateException::class.java) { approve(short) }.message)
         assertTrue(fixture.saved.isEmpty())
     }
@@ -313,6 +319,52 @@ class AppConnectSessionTest {
         // The fence makes the registration impossible, so it is settled.
         assertEquals("disabled", fixture.grants.single().getString("state"))
         assertTrue(allWiped())
+    }
+
+    @Test fun `a response deletion with an unknown outcome that did not land keeps the grant`() {
+        approve(runBlocking { session.prepare(request) })
+        platform.deleteOutcome = { ConnectWriteOutcome.Unknown(IllegalStateException("may have been sent")) }
+        val error = assertThrows(IllegalStateException::class.java) {
+            runBlocking(authorized) { session.disconnect(app, fixture.scope()) }
+        }
+        assertTrue(error.message!!.contains("Response deletion is not confirmed"))
+        assertEquals(1, platform.deleted.size)
+        assertEquals(1, platform.documents.size)
+        // Not settled: the grant stays as it was, for a retry.
+        assertEquals("active", fixture.grants.single().getString("state"))
+    }
+
+    @Test fun `a response deletion with an unknown outcome is settled once a read-back finds it gone`() {
+        approve(runBlocking { session.prepare(request) })
+        platform.deleteOutcome = {
+            platform.documents.clear()
+            ConnectWriteOutcome.Unknown(IllegalStateException("timeout"))
+        }
+        runBlocking(authorized) { session.disconnect(app, fixture.scope()) }
+        assertEquals(1, platform.deleted.size)
+        assertEquals("disabled", fixture.grants.single().getString("state"))
+    }
+
+    @Test fun `an app encryption key that fails verification is wiped`() {
+        val plan = runBlocking { session.prepare(request) }
+        platform.mismatchedAppKeys = true
+        assertEquals("Derived key does not match its public key",
+            assertThrows(IllegalStateException::class.java) { approve(plan) }.message)
+        assertTrue(platform.updates.isEmpty())
+        assertTrue(allWiped())
+    }
+
+    @Test fun `preparation, the editable limits and approval apply one minimum expiry`() {
+        fun expiring(at: Long) = request.copy(appConnect = request.appConnect!!.let { raw ->
+            raw.copy(auth = raw.auth.map { it.copy(expiresAt = at) })
+        })
+        // 75 minutes: once accepted here and then refused at approval.
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { session.prepare(expiring(platform.blockTime + 75 * 60_000L)) }
+        }
+        val enough = expiring(platform.blockTime + AppConnectLimits.MIN_LIFETIME + 60_000L)
+        val plan = runBlocking { session.prepare(enough) }
+        assertEquals(ConnectionStatus.ACTIVE, runBlocking(authorized) { session.approve(enough, plan) }.status)
     }
 
     @Test fun `a refused revocation is reported and the records are retained`() {

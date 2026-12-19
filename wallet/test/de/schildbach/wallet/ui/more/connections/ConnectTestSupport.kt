@@ -161,8 +161,13 @@ internal class FakeConnectPlatform(
 
     override suspend fun sessionKey(identityId: ByteArray, leaf: ByteArray) = pair("session", identityId, leaf)
 
+    /** Hands out app encryption keys whose public key is not their private key's ([AppConnectSession]'s check). */
+    var mismatchedAppKeys = false
+
     override suspend fun appEncryptionKey(identityId: ByteArray, contractId: ByteArray, purpose: KeyPurpose, rotation: Int) =
-        pair("app", identityId, contractId, purpose, rotation)
+        pair("app", identityId, contractId, purpose, rotation).let { pair ->
+            if (!mismatchedAppKeys) pair else ConnectKeyPair(ECKey().pubKey, pair.privateKey)
+        }
 
     override suspend fun legacyAppEncryptionKey(identityId: ByteArray, contractId: ByteArray, purpose: KeyPurpose) =
         pair("legacy", identityId, contractId, purpose)

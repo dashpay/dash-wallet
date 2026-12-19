@@ -105,6 +105,8 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         private const val EXTRA_NAVIGATION_ARGS = "extra_destination_args"
         private const val EXTRA_SCANNED_DASH_CONNECT = "extra_scanned_dash_connect"
         private const val STATE_PENDING_DESTINATION = "pending_destination"
+        private const val STATE_PENDING_CONNECT_URI = "pending_connect_uri"
+        private const val STATE_PENDING_CONNECT_FROM_URL = "pending_connect_from_url"
 
         fun createIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
@@ -217,6 +219,15 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
      */
     private var pendingDestination: RequestedDestination? = null
 
+    /** A DashConnect link or scan whose intent was consumed, still waiting for the cutover read. */
+    private class PendingConnect(val uri: String, val openedFromUrl: Boolean)
+
+    /**
+     * The [PendingConnect] being waited for, saved with this screen's state so a screen recreated
+     * during the wait routes or refuses it ([openConnectionsWhenEnabled]); null once it has.
+     */
+    private var pendingConnect: PendingConnect? = null
+
     private val timeChangeReceiver = object: BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_TIME_CHANGED) {
@@ -273,6 +284,16 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             deliveredWhileWaiting = intentDeliveredWhileWaiting,
             restoredPending = RequestedDestination.fromBundle(savedInstanceState?.getBundle(STATE_PENDING_DESTINATION))
         )
+        // A link the previous instance consumed but had not yet routed when it was recreated. Not
+        // when this intent started one itself: an intent handed back with its link is that link.
+        val restoredConnect = savedInstanceState?.getString(STATE_PENDING_CONNECT_URI)
+        if (restoredConnect != null && pendingConnect == null && !intentDeliveredWhileWaiting) {
+            openConnectionsWhenEnabled(
+                intent,
+                restoredConnect,
+                savedInstanceState.getBoolean(STATE_PENDING_CONNECT_FROM_URL)
+            )
+        }
 
         // Prevent showing dialog twice or more when activity is recreated (e.g: rotating device, etc)
         if (savedInstanceState == null) {
@@ -511,6 +532,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         // destination.
         if (!skippedWalletSetup) {
             pendingDestination?.let { outState.putBundle(STATE_PENDING_DESTINATION, it.toBundle()) }
+            pendingConnect?.let {
+                outState.putString(STATE_PENDING_CONNECT_URI, it.uri)
+                outState.putBoolean(STATE_PENDING_CONNECT_FROM_URL, it.openedFromUrl)
+            }
         }
         super.onSaveInstanceState(outState)
     }
@@ -527,6 +552,8 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         // invite, its own destination): a destination still waiting for its cold-start retry is
         // dropped, as the retry itself is, so a recreated screen does not reopen it over this.
         pendingDestination = null
+        // Likewise a DashConnect link still waiting for the cutover read.
+        pendingConnect = null
         handleIntent(intent)
     }
 
@@ -590,13 +617,16 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
     /**
      * Cutover gate (temporary): before the cutover a DashConnect link or scan opens the wallet and
-     * says it is not supported yet. One that cold-starts the app waits briefly for the state.
+     * says it is not supported yet. One that cold-starts the app waits briefly for the state; it is
+     * kept as [pendingConnect] until then, so a screen recreated during the wait still handles it.
      */
     private fun openConnectionsWhenEnabled(intent: Intent, uri: String, openedFromUrl: Boolean) {
+        val pending = PendingConnect(uri, openedFromUrl).also { pendingConnect = it }
         lifecycleScope.launch {
             val enabled = ConnectAvailability.awaitEnabled()
-            // A newer intent (onNewIntent) is what the user asked for last.
-            if (intent !== getIntent()) return@launch
+            // A newer intent (onNewIntent) is what the user asked for last; it owns pendingConnect.
+            if (intent !== getIntent() || pendingConnect !== pending) return@launch
+            pendingConnect = null
             if (enabled) {
                 navigateToConnections(intent, uri, openedFromUrl)
             } else {

@@ -157,6 +157,8 @@ class SendCoinsQrActivity : ShortcutComponentActivity() {
                 finishIfQuickScan()
             }
             ScanRoute.WrongNetwork -> showError(getString(R.string.external_send_wrong_network))
+            // The legacy parser's own unrecognised-input error, without the parser.
+            ScanRoute.UnsupportedConnect -> showError(getString(R.string.input_parser_cannot_classify, input))
             ScanRoute.Legacy -> parseLegacy(input)
         }
     }
