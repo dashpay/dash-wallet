@@ -383,6 +383,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                             }
                         }
                         ex.isOutOfStock -> {
+                            val serviceName = if (ex.serviceName == ServiceName.CTXSpend) "CTX" else "PiggyCards"
                             if (isAdded) {
                                 AdaptiveDialog.create(
                                     R.drawable.ic_error,
@@ -393,7 +394,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                 ).show(requireActivity()) { result ->
                                     if (result == true) {
                                         val intent = viewModel.createEmailIntent(
-                                            "PiggyCards Issue: Out of Stock",
+                                            "$serviceName Issue: Out of Stock",
                                             sendToService = true,
                                             ex
                                         )

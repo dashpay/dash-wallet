@@ -66,6 +66,52 @@ class CTXSpendExceptionTest {
     }
 
     @Test
+    fun readsTheKeyOfAKeyedError() {
+        val errorBody = """{"error": "ErrMerchantDisabled", "message": "merchant disabled"}"""
+        val exception = CTXSpendException("response error", ServiceName.CTXSpend, 400, errorBody)
+        assertEquals("ErrMerchantDisabled", exception.errorKey)
+        assertFalse(exception.isLimitError)
+        assertFalse(exception.isOutOfStock)
+    }
+
+    @Test
+    fun hasNoKeyWithoutAKeyedBody() {
+        assertEquals(null, CTXSpendException("other type of error").errorKey)
+        assertEquals(null, CTXSpendException("response error", ServiceName.CTXSpend, 500, "not json").errorKey)
+        assertEquals(
+            null,
+            CTXSpendException("response error", ServiceName.CTXSpend, 400, """{"error": {"code": 7}}""").errorKey
+        )
+    }
+
+    @Test
+    fun aKeyedAmountErrorIsALimitError() {
+        listOf(
+            "ErrAmountAboveMaximum" to "requested amount is above the maximum threshold",
+            "ErrAmountBelowMinimum" to "requested amount is below the minimum threshold"
+        ).forEach { (key, message) ->
+            val errorBody = """{"error": "$key", "message": "$message"}"""
+            val exception = CTXSpendException("response error", ServiceName.CTXSpend, 400, errorBody)
+            assertTrue(key, exception.isLimitError)
+            assertFalse(key, exception.isOutOfStock)
+        }
+    }
+
+    @Test
+    fun aKeyedAmountErrorIsNotALimitErrorUnderAnotherStatus() {
+        val errorBody = """{"error": "ErrAmountAboveMaximum", "message": "above the maximum threshold"}"""
+        assertFalse(CTXSpendException("response error", ServiceName.CTXSpend, 500, errorBody).isLimitError)
+    }
+
+    @Test
+    fun aKeyedStockErrorIsOutOfStock() {
+        val errorBody = """{"error": "ErrNoAvailableStock", "message": "no available stock"}"""
+        val exception = CTXSpendException("response error", ServiceName.CTXSpend, 400, errorBody)
+        assertTrue(exception.isOutOfStock)
+        assertFalse(exception.isLimitError)
+    }
+
+    @Test
     fun unknownErrorTest() {
         val exception = CTXSpendException("other type of error")
         assertEquals(null, exception.errorCode)

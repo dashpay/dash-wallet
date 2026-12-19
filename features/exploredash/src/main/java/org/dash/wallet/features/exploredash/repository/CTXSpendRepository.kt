@@ -73,10 +73,17 @@ class CTXSpendException(
         }
     }
 
+    /** CTX's key for the error, from a body of the shape {"error": "<key>", "message": "<text>"}. */
+    val errorKey: String?
+        get() = errorMap["error"] as? String
+
     val isLimitError: Boolean
         get() {
             val fiatAmount = ((errorMap["fields"] as? Map<*, *>)?.get("fiatAmount") as? List<*>)?.firstOrNull()
-            return errorCode == 400 && (fiatAmount == "above threshold" || fiatAmount == "below threshold")
+            return errorCode == 400 && (
+                fiatAmount == "above threshold" || fiatAmount == "below threshold" ||
+                    errorKey == ERR_AMOUNT_ABOVE_MAXIMUM || errorKey == ERR_AMOUNT_BELOW_MINIMUM
+                )
         }
     val isNetworkError: Boolean
         get() = cause?.let { it is SSLHandshakeException } ?: false
@@ -87,7 +94,8 @@ class CTXSpendException(
         get() {
             val message = errorMap["message"] as? String ?: ""
             val outOfStockRegex = Regex("Gift card \\d+ is out of stock")
-            return errorCode == 500 && outOfStockRegex.matches(message) || outOfStockRegex.matches(errorBody ?: "")
+            return errorCode == 500 && outOfStockRegex.matches(message) || outOfStockRegex.matches(errorBody ?: "") ||
+                errorKey == ERR_NO_AVAILABLE_STOCK
         }
 
     val orderId: String?
@@ -95,6 +103,13 @@ class CTXSpendException(
 
     override fun toString(): String {
         return "DashSpend error: $message\n  $giftCardResponse\n  $errorCode: $errorBody"
+    }
+
+    companion object {
+        // CTX error keys the purchase screen has its own message for
+        private const val ERR_AMOUNT_ABOVE_MAXIMUM = "ErrAmountAboveMaximum"
+        private const val ERR_AMOUNT_BELOW_MINIMUM = "ErrAmountBelowMinimum"
+        private const val ERR_NO_AVAILABLE_STOCK = "ErrNoAvailableStock"
     }
 }
 
