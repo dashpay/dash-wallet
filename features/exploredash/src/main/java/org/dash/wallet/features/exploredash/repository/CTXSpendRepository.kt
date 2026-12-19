@@ -50,7 +50,11 @@ class CTXSpendException(
     var txId: String? = null
     private val errorMap: Map<String, Any>
 
-    constructor(message: ResourceString, giftCardResponse: GiftCardInfo? = null) : this("") {
+    constructor(
+        message: ResourceString,
+        giftCardResponse: GiftCardInfo? = null,
+        serviceName: String? = null
+    ) : this("", serviceName) {
         this.resourceString = message
         this.giftCardResponse = giftCardResponse
     }

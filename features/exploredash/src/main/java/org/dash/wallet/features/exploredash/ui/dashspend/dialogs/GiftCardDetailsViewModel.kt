@@ -76,6 +76,9 @@ data class GiftCardUIState(
     private val position: Int get() = giftCards.indexOfFirst { it.index == index }
     val giftCard: GiftCard? get() = position.takeIf { it >= 0 }?.let { giftCards[it] }
     val barcode: Barcode? get() = position.takeIf { it >= 0 }?.let { barcodes.getOrNull(it) }
+
+    /** The provider closed the order without a card, so its error is shown without waiting. */
+    val hasOrderEnded: Boolean get() = status == GiftCardStatus.REJECTED || status == GiftCardStatus.EXPIRED
 }
 
 @HiltViewModel
@@ -314,7 +317,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                                                 txid
                                             )
                                         ),
-                                        giftCard
+                                        giftCard,
+                                        ServiceName.CTXSpend
                                     )
                                 )
                                 cancelTicker()
@@ -524,7 +528,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                                                 txid
                                             )
                                         ),
-                                        giftCard
+                                        giftCard,
+                                        ServiceName.PiggyCards
                                     )
                                 )
                                 cancelTicker()
