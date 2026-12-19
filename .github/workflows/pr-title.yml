@@ -1,7 +1,7 @@
 name: PR title
 
 # Checks that PR titles follow Conventional Commits. The rules are described in
-# .github/CONTRIBUTING.md; keep the scope list there and below in sync.
+# .github/CONTRIBUTING.md. Any scope is accepted; the scope table there is a guide.
 # Adapted from dashpay/platform's .github/workflows/pr.yml.
 #
 # pull_request_target is safe here: this job never checks out or runs PR code,
@@ -42,34 +42,6 @@ jobs:
             ci
             chore
             revert
-          # Regex patterns, auto-wrapped in ^ $.
-          scopes: |
-            wallet
-            payments
-            sync
-            ui
-            dashpay
-            connect
-            voting
-            coinjoin
-            explore-dash
-            dashspend
-            dashdirect
-            coinbase
-            uphold
-            crowdnode
-            maya
-            dash-dex
-            topper
-            zenledger
-            widget
-            scan
-            devnet
-            common
-            integration-android
-            fastlane
-            deps
-            claude
           requireScope: false
           # No uppercase first letter, no trailing period, and no Jira key
           # (MO-1111, NMA-..., DMD-..., DW-...). Keep the key list in sync with
@@ -86,19 +58,26 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   commit-subjects:
-    name: Commit subjects
+    name: Jira keys
     runs-on: ubuntu-24.04
     steps:
-      - name: Reject Jira keys in commit subject lines
+      - name: Reject Jira keys in the PR title and commit subject lines
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           EXPECTED: ${{ github.event.pull_request.commits }}
+          TITLE: ${{ github.event.pull_request.title }}
           # Keep in sync with subjectPattern in the pr-title job.
           JIRA_KEY: '\b(MO|NMA|DMD|DW)-[0-9]+\b'
         run: |
           set -euo pipefail
+          # The pr-title job checks only the description, so a key in the
+          # scope, as in feat(MO-1111): ..., is caught here.
+          if grep -qE "$JIRA_KEY" <<<"$TITLE"; then
+            echo "::error::The pull request title must not contain a Jira key such as MO-1111, in the scope or anywhere else. Put the key in the PR description."
+            exit 1
+          fi
           # Fetch first, so an API failure fails the job instead of looking
           # like "no matches". Each line starts with the short SHA, so a
           # subject can never be read as a workflow command (::...).

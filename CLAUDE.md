@@ -144,10 +144,10 @@ The app follows **MVVM (Model-View-ViewModel)** architecture with the following 
   launch for its seed and legacy types
 
 ## Commit messages and PR titles
-Use Conventional Commits, `type(scope): description`, with only the types and scopes listed in
-`.github/CONTRIBUTING.md`. Don't start the description with an uppercase letter or end it with a period. Never put a
-Jira key (e.g. `MO-1111`) in a PR title or a commit's first line; put it in the body as `Jira: MO-1111`. PR titles and
-commit subjects are checked in CI by `.github/workflows/pr-title.yml`.
+Use Conventional Commits, `type(scope): description`, with the types listed in `.github/CONTRIBUTING.md`, preferring
+the scopes listed there. Don't start the description with an uppercase letter or end it with a period. Never put a Jira
+key (e.g. `MO-1111`) in a PR title or a commit's first line, scope included; put it in the body as `Jira: MO-1111`. PR
+titles and commit subjects are checked in CI by `.github/workflows/pr-title.yml`.
 
 ## Before pushing a PR branch
 PRs are reviewed by thepastaclaw, which approves only at zero findings and carries every finding forward across pushes.

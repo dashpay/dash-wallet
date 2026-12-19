@@ -32,9 +32,10 @@ squash-merged, so the PR title becomes the commit message on `master`.
 **Types:** `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`,
 `chore`, `revert`.
 
-**Scopes** are optional. Leave the scope out when a change spans many areas. Use one of
-these names, and don't invent variants (for example, write `explore-dash`, not `explore`
-or `exploredash`):
+**Scopes** are optional, and CI accepts any scope. Leave the scope out when a change spans
+many areas. Prefer one of these names, and don't invent variants of them (for example,
+write `explore-dash`, not `explore` or `exploredash`). For an area not listed, use a short
+lowercase name:
 
 | Scope | Area |
 |---|---|
@@ -42,6 +43,12 @@ or `exploredash`):
 | `payments` | Payment flows, including internal transfers between balances |
 | `sync` | Blockchain sync and background sync jobs |
 | `ui` | Shared UI, styling and design updates |
+| `send` | The send flow |
+| `sdk` | The Dash Platform Kotlin SDK integration |
+| `cutover` | The move of L1 from dashj to the Kotlin SDK |
+| `shielded` | Shielded (private) balances |
+| `startup` | App startup and wallet loading |
+| `invites` | DashPay invitations |
 | `dashpay` | Usernames, identities, contacts, invitations |
 | `connect` | DashConnect |
 | `voting` | Username voting |
@@ -65,8 +72,7 @@ or `exploredash`):
 | `deps` | Dependency updates |
 | `claude` | Claude Code configuration and skills |
 
-To add a scope, add it to this table and to the `scopes` list in
-[pr-title.yml](workflows/pr-title.yml) in the same PR.
+When a new area gets a scope that will be used again, add it to this table.
 
 ## Questions and translations
 
