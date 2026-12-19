@@ -271,7 +271,8 @@ internal fun GiftCardDetailsView(
     var showHowToUse by remember { mutableStateOf(false) }
 
     val hasExceededWaitLimit = uiState.queries >= waitLimitForError
-    val shouldShowTimeoutError = when (uiState.status) {
+    // "Taking more time than usual" only holds while the sheet is still asking
+    val shouldShowTimeoutError = !uiState.pollingStopped && when (uiState.status) {
         GiftCardStatus.UNPAID, GiftCardStatus.PAID -> hasExceededWaitLimit
         else -> false
     }

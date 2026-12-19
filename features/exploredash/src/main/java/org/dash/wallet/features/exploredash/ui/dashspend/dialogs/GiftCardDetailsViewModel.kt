@@ -151,6 +151,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                 }
 
                 val waiting = giftCards.filter { card -> card.number == null && card.merchantUrl.isNullOrEmpty() }
+                if (giftCards.isNotEmpty() && waiting.isEmpty()) {
+                    // The card is here (it can arrive from the network while the sheet is open), so an
+                    // error from asking the provider for it no longer applies
+                    _uiState.update { it.copy(error = null) }
+                }
                 // A card restored from the network has no order id (note). CTX can still be asked for
                 // the order by its transaction id, so such a card is polled too.
                 val needsPolling = waiting.any { it.note != null } ||

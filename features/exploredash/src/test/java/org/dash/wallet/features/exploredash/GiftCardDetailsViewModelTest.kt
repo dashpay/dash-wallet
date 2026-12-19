@@ -24,6 +24,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -242,5 +243,23 @@ class GiftCardDetailsViewModelTest {
         assertEquals(failure, viewModel.uiState.value.error)
         // the first try and its three retries
         coVerify(exactly = 4) { ctxRepository.getGiftCard(orderId) }
+    }
+
+    @Test
+    fun aCardThatArrivesAfterPollingStopped_clearsTheErrorThatStoppedIt() = runTest(dispatcher) {
+        // The card's details can arrive from the network while the sheet is open
+        val cards = MutableStateFlow(listOf(pendingCard))
+        every { giftCardDao.observeCardForTransaction(any()) } returns cards
+        coEvery { ctxRepository.isUserSignedIn() } returns false
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.pollingStopped }
+        assertTrue(viewModel.uiState.value.error != null)
+
+        cards.value = listOf(pendingCard.copyCard(number = "6016237254460026236"))
+        awaitState(viewModel) { viewModel.uiState.value.giftCard?.number != null }
+
+        assertEquals(null, viewModel.uiState.value.error)
     }
 }
