@@ -180,6 +180,20 @@ class GiftCardDetailsViewModelTest {
     }
 
     @Test
+    fun anExpiredOrder_staysEnded_whenItsRowChangesWithoutCardDetails() = runTest(dispatcher) {
+        val rows = MutableStateFlow(listOf(pendingCard))
+        every { giftCardDao.observeCardForTransaction(any()) } returns rows
+        val viewModel = firstAnswer(GiftCardStatus.EXPIRED)
+
+        // A restore fills in the merchant name; the card still has no number or link
+        rows.value = listOf(GiftCard.fromHex(txId, merchantName = "Brinker International", price = 5.0, note = orderId))
+        step(40)
+
+        assertTrue(viewModel.uiState.value.pollingStopped)
+        assertOrderEnded(viewModel, R.string.gift_card_expired)
+    }
+
+    @Test
     fun aRejectedOrder_endsWithItsOwnMessage_andStopsPolling() = runTest(dispatcher) {
         val viewModel = firstAnswer(GiftCardStatus.REJECTED)
 

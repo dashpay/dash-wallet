@@ -165,7 +165,9 @@ class GiftCardDetailsViewModel @Inject constructor(
                 // the order by its transaction id, so such a card is polled too.
                 val needsPolling = waiting.any { it.note != null } ||
                     (waiting.isNotEmpty() && isCtxTransaction(transactionId))
-                if (needsPolling && tickerJob?.isActive != true) {
+                // An ended order stays ended: a later change to its row (a restore filling in the
+                // merchant name) must not start the asking again and take its error off the screen
+                if (needsPolling && !uiState.value.hasOrderEnded && tickerJob?.isActive != true) {
                     _uiState.update { it.copy(pollingStopped = false) }
                     tickerJob = TickerFlow(period = 0.5.seconds, initialDelay = 1.seconds)
                         .cancellable()
