@@ -40,6 +40,9 @@ data class GetMerchantResponse(
     val id: String,
     val denominations: List<String>,
     val denominationsType: String,
+    // The buyer's discount in basis points (500 is 5%). userDiscountBasisPoints is CTX's new name
+    // for it; the other two carry the same value until CTX stops sending them.
+    val userDiscountBasisPoints: Int? = null,
     val savingsPercentage: Int? = 0,
     val userDiscount: Int? = 0,
     val redeemType: String = "",
@@ -47,7 +50,7 @@ data class GetMerchantResponse(
     val productId: String = ""
 ) {
     val discount
-        get() = userDiscount ?: savingsPercentage ?: 0
+        get() = userDiscountBasisPoints ?: userDiscount ?: savingsPercentage ?: 0
     val denominationType: DenominationType
         get() = DenominationType.fromString(denominationsType)
 
