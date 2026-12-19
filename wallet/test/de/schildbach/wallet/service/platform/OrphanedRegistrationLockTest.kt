@@ -328,32 +328,32 @@ class OrphanedRegistrationLockTest {
     }
 
     @Test
-    fun `skips a lock the wallet has no update time for`() = runTest {
+    fun `puts off a lock the wallet has no update time for`() = runTest {
         fundingLocks(lock("0e", updateTime = Date(0)))
 
-        repository().checkTopUps(null)
+        assertFalse(repository().checkTopUps(null))
 
         verify(exactly = 0) { platformService.getIdentity(any<Identifier>()) }
         assertNotToppedUp()
     }
 
     @Test
-    fun `does nothing until the wallet's identity is registered`() = runTest {
+    fun `does nothing and asks for a retry until the wallet's identity is registered`() = runTest {
         fundingLocks(lock("07"))
         every { own.registrationStatus } returns IdentityStatus.NOT_REGISTERED
 
-        repository().checkTopUps(null)
+        assertFalse(repository().checkTopUps(null))
 
         verify(exactly = 0) { platformService.getIdentity(any<Identifier>()) }
         assertNotToppedUp()
     }
 
     @Test
-    fun `does nothing without the wallet identity's Platform record`() = runTest {
+    fun `does nothing and asks for a retry without the wallet identity's Platform record`() = runTest {
         fundingLocks(lock("08"))
         every { own.identity } returns null
 
-        repository().checkTopUps(null)
+        assertFalse(repository().checkTopUps(null))
 
         verify(exactly = 0) { platformService.getIdentity(any<Identifier>()) }
         assertNotToppedUp()
@@ -596,6 +596,24 @@ class OrphanedRegistrationLockTest {
         fundingLock.raiseWipeBarrier()
 
         assertFalse(repository().checkTopUps(null))
+    }
+
+    @Test
+    fun `asks for a retry while the wallet has no identity yet`() = runTest {
+        fundingLocks(lock("27"))
+        every { identityRepository.blockchainIdentity } returns null
+
+        assertFalse(repository().checkTopUps(null))
+    }
+
+    @Test
+    fun `puts off a lock the wallet has no record of`() = runTest {
+        val orphan = lock("28")
+        fundingLocks(orphan)
+        every { wallet.getTransaction(hash("28")) } returns null
+
+        assertFalse(repository().checkTopUps(null))
+        assertNotToppedUp()
     }
 
     @Test

@@ -699,11 +699,11 @@ class TopUpRepositoryImpl @Inject constructor(
             return false
         }
         if (wallet == null) return false
-        // No registered identity yet means nothing to credit; the identity sync that follows registration
-        // runs this again.
-        val identity = identityRepository.blockchainIdentity ?: return true
-        if (identity.registrationStatus != IdentityStatus.REGISTERED || identity.identity == null) return true
-        val ownId = runCatching { identity.uniqueId }.getOrNull() ?: return true
+        // An identity still being created or recovered is not ready to credit yet: ask to be run again,
+        // since nothing else clears the caller's once-per-session latch when it becomes ready.
+        val identity = identityRepository.blockchainIdentity ?: return false
+        if (identity.registrationStatus != IdentityStatus.REGISTERED || identity.identity == null) return false
+        val ownId = runCatching { identity.uniqueId }.getOrNull() ?: return false
         val context = wallet.context
         Context.propagate(context)
         val settledBefore = System.currentTimeMillis() - UNUSED_REGISTRATION_LOCK_MIN_AGE_MS
@@ -712,9 +712,9 @@ class TopUpRepositoryImpl @Inject constructor(
             try {
                 currentCoroutineContext().ensureActive()
                 if (lock.identityId == ownId) continue
-                val updatedAt = wallet.getTransaction(lock.txId)?.updateTime?.time ?: continue
-                if (updatedAt == 0L) continue
-                if (updatedAt > settledBefore) {
+                val updatedAt = wallet.getTransaction(lock.txId)?.updateTime?.time ?: 0L
+                // Without the wallet's record or its time the lock's age is unknown: put it off, not drop it.
+                if (updatedAt == 0L || updatedAt > settledBefore) {
                     allSettled = false
                     continue
                 }
