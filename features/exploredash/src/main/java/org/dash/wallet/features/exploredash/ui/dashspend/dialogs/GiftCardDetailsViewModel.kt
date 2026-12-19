@@ -290,11 +290,14 @@ class GiftCardDetailsViewModel @Inject constructor(
                                 }
                             }
 
-                            GiftCardStatus.REJECTED -> {
-                                log.error("CTXSpend returned error: rejected")
+                            // The order is over and will not produce a card: stop polling and say why
+                            GiftCardStatus.REJECTED, GiftCardStatus.EXPIRED -> {
+                                val expired = giftCard.status == GiftCardStatus.EXPIRED
+                                val outcome = if (expired) "expired" else "rejected"
+                                log.error("CTXSpend returned error: $outcome")
                                 analyticsService.logError(
-                                    CTXSpendException("CTXSpend returned error: rejected", giftCard, ""),
-                                    "CTX returned error: rejected ${
+                                    CTXSpendException("CTXSpend returned error: $outcome", giftCard, ""),
+                                    "CTX returned error: $outcome ${
                                     giftCard.merchantName
                                     } for ${giftCard.fiatAmount} ${giftCard.fiatCurrency}"
                                 )
@@ -303,7 +306,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                                     queries = uiState.value.queries + 1,
                                     error = CTXSpendException(
                                         ResourceString(
-                                            R.string.gift_card_rejected,
+                                            if (expired) R.string.gift_card_expired else R.string.gift_card_rejected,
                                             listOf(
                                                 GiftCardProviderType.CTX.name,
                                                 giftCard.id,

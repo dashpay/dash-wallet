@@ -275,7 +275,8 @@ internal fun GiftCardDetailsView(
         GiftCardStatus.UNPAID, GiftCardStatus.PAID -> hasExceededWaitLimit
         else -> false
     }
-    val shouldShowError = (shouldShowTimeoutError || uiState.status == GiftCardStatus.REJECTED) && uiState.error != null
+    val hasOrderEnded = uiState.status == GiftCardStatus.REJECTED || uiState.status == GiftCardStatus.EXPIRED
+    val shouldShowError = (shouldShowTimeoutError || hasOrderEnded) && uiState.error != null
 
     Column(
         modifier = Modifier
