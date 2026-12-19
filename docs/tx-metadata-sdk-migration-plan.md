@@ -346,7 +346,7 @@ In the missing run, int05 returned the same `MAYBE_SENT` verdict. After reconnec
 
 An initial accepted run exposed a second failure. The first read after reconnect returned `NetworkError: no available addresses to use` while the SDK still excluded the disconnected peer. WorkManager marked the request failed. The wallet now retries the journal lookup on retryable SDK read errors and after a successful lookup that finds no matching ciphertext. Only a positive match acknowledges the journaled rows.
 
-**Platform change for automatic retry.** Request optional caller-supplied 32-byte entropy on the existing Kotlin create, following the Swift native put. Through protocol 13, the contract, owner, type and entropy determine the document ID. From protocol 14, the identity-contract nonce also contributes. The int05 testnet probe confirmed this on protocol 15. Two independent puts with the same entropy and encrypted properties both committed. A fresh process found 13 owner documents, up from 11, including two distinct IDs with identical ciphertext. Automatic recovery across the upgrade requires persisting the original signed transition before dispatch, or an equivalent replay-safe operation. Keep reconciling existing hash-only journals by positive confirmation. Track the SDK request, protocol tests and wallet acceptance criteria in the QA item. [QA item](https://github.com/HashEngineering/dash-wallet-qa/pull/6) · [Versioned ID derivation](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-dpp/src/document/generate_document_id.rs#L28) · [Kotlin create](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/kotlin-sdk/sdk/src/main/kotlin/org/dashfoundation/dashsdk/documents/DocumentTransactions.kt#L121) · [Native create](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-platform-wallet/src/wallet/identity/network/document.rs#L260) · [Native put](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-sdk-ffi/src/document/put.rs#L186) · [Swift caller](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/swift-sdk/Sources/SwiftDashSDK/FFI/StateTransitionExtensions.swift#L586)
+**Platform change for automatic retry.** The earlier proposal to supply entropy like Swift does cannot prevent duplicates on current testnet. Through protocol 13, the contract, owner, type and entropy determine the document ID. From protocol 14, the identity-contract nonce also contributes. The int05 testnet probe confirmed this on protocol 15. Two independent puts with the same entropy and encrypted properties both committed. A fresh process found 13 owner documents, up from 11, including two distinct IDs with identical ciphertext. Automatic recovery across the upgrade requires persisting the original signed transition before dispatch, or an equivalent replay-safe operation. Keep reconciling existing hash-only journals by positive confirmation. Track the SDK request, protocol tests and wallet acceptance criteria in the QA item. [Shared recovery requirements](https://github.com/HashEngineering/dash-wallet-qa/blob/499f8db04c86126853e5c874659753588170cc8f/docs/missing-kotlin-sdk/document-create-replay/dash-wallet.md) · [Versioned ID derivation](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-dpp/src/document/generate_document_id.rs#L28) · [Kotlin create](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/kotlin-sdk/sdk/src/main/kotlin/org/dashfoundation/dashsdk/documents/DocumentTransactions.kt#L121) · [Native create](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-platform-wallet/src/wallet/identity/network/document.rs#L260) · [Native put](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-sdk-ffi/src/document/put.rs#L186) · [Swift caller](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/swift-sdk/Sources/SwiftDashSDK/FFI/StateTransitionExtensions.swift#L586)
 
 To reproduce, build the testnet debug wallet and focused instrumentation APKs with `-PtxMetadataBroadcastTest`, then install both on a disposable funded testnet emulator with automatic publishing off and an empty queue. This opt-in build routes SDK DAPI calls through localhost port 18443. The driver requires Node.js, Python 3 and adb. Run the accepted case first because the missing case retains its pending changes.
 
@@ -919,6 +919,82 @@ a new weekly UUID and the original synthetic legacy fixture's UUID as `-e weekly
 Run `stageReceipt` then `recover` in separate processes. This checks an existing document
 and cannot establish the success of a fresh weekly create.
 
+## TM-17 through TM-20 on testnet, 2026-12-19
+
+Tested wallet `73056d1fa` on disposable arm64-v8a Pixel 9 clones with testnet debug
+12.1.1 (12010100), package `hashengineering.darkcoin.wallet_test`, and SDK
+`5.2.0-int05-20261214.014846-1`. Each case started with four synthetic changes
+for two transactions. The 2,200-character memos forced separate batches.
+TM-17 and TM-18 used the normal testnet debug build. TM-19 and TM-20 used the
+opt-in broadcast relay. Only the test harness and documentation changed in this rerun.
+
+| Case | Interruption and outcome | Original WorkManager request |
+| --- | --- | --- |
+| TM-17 | Killed after create returned, before Room acknowledged the first batch. The stopped checkpoint contained four rows and a receipt for rows 1 and 2. On restart the first ciphertext matched and the worker published only batch two. | `747b185f-0fb9-48db-a44b-0f635067f16f` |
+| TM-18 | Disconnected at SDK create entry. The contract read failed before broadcast. All four rows survived offline, the unsent receipt cleared and its ciphertext never appeared in history. The same request retried after reconnect. | `c63e9f46-c609-4546-923c-8cc1a3576d15` |
+| TM-19 | Forwarded the signed request, dropped the response and stopped the wallet with four rows and the first receipt. The resumed worker matched batch one and submitted just batch two. Both RPCs returned HTTP 200 and gRPC 0 upstream. A further interruption left batch two uncertain until a history lookup confirmed it without a third broadcast. | `be37ecf3-5a5d-4baa-9cfa-104b5caf76b1` |
+| TM-20 | Dropped the signed request before forwarding it. The worker completed a lookup with no match. All four rows, the journal and the past-save cutoff survived restarts. The status remained `RETRY_QUEUED` and the relay saw zero forwarded requests. | `db30434e-2f2f-493c-9e05-651cb5a8b2e3` |
+
+TM-17 through TM-19 each finished with `SUCCEEDED`, an empty queue and no journal.
+For each fixture the owner gained exactly two document IDs. Both decrypted protobufs
+matched the transaction IDs, timestamps, memos and services. A separate read using
+the normal SDK connection found all six transactions once each across 49 documents,
+up from 43 before these runs.
+
+| Case | Batch one | Batch two |
+| --- | --- | --- |
+| TM-17 | `EDZpCWiZ82Y54emMzMZNtwNUR5Lr9DWb3Xw3abvw5LX4` | `8awUeDjFVZgkMEHYf41Fk5WfKuUryzTeR1qrvHNiwk2n` |
+| TM-18 | `4d4XtBQuKiwX5DeEdQDXLzZHxz1GwS2hSf4SNaxBhjJe` | `J9Hj4rXXT7hbUjBccUQedJwuMCYg1txCjxn77KEcRw3T` |
+| TM-19 | `3MSb1pzQ3hb63puF7DGTqeFC71AHwnvTAFqEtcBuoxto` | `4xCYdbmPnbqhFUzZZDYmmkK2SDT3hhXgvxFZCi6z5F8T` |
+
+### Builds and reproduction
+
+| Cases | Wallet APK SHA-256 | Instrumentation APK SHA-256 |
+| --- | --- | --- |
+| TM-17 and TM-18 | `4f3774ca7903a1ff4247bf018b2209ff5cbaa7a9c36abdd24f75c79b363a992f` | `cb0c5c999013d069769e5565a1086aaf7e875c200b0ce55e8ba274e3e2bd0037` |
+| TM-19 | `a4ccf3f05ed925b0125c3f6236ba22548011693e21599837280cbea47279de81` | `934c282270c792d1f1a4118eadfd367b6b8cefef7a2a476131479fbf26c6501f` |
+| TM-20, first run | Same relay wallet APK as TM-19 | `52a93f049d94b0d422b9555d4260af088e80761a0d14828231e1e508152d1c84` |
+| TM-20, repeat | Same relay wallet APK as TM-19 | `de0c5acefc62d433ea02430f69e128cc0ef5d6db730d3f91ac03413c41324ca3` |
+
+Use the [queue runner](../scripts/test-tx-metadata-queue.py) and
+[broadcast runner](../scripts/test-tx-metadata-broadcast.py) as described above.
+Run the missing case last on a separate clone. Keep the pending journal intact.
+
+* TM-17 required reattaching the debugger while the gate was closed. Room had
+  switched threads by the time `removeSnapshot` ran, so the stack check stopped
+  the process there. The stopped checkpoint and restart verification were run
+  separately on the original fixture. The runner now retries attachment before
+  opening the gate and breaks at `acknowledgeSnapshot` before the thread switch.
+* TM-18's first process stopped before preparing the fixture. The next process
+  ran the complete offline test with the same run ID.
+* TM-19 initially retried an owner-history read before any signed request reached
+  the relay. The original work resumed with the relay armed. The SDK reported
+  `MAYBE_SENT` with no native code. After the cut, the stopped checkpoint and
+  verification ran separately with the first signed request digest blocked and
+  just one further broadcast permitted. The test now waits for a retry with a
+  receipt before treating it as a broadcast interruption.
+* In the first TM-20 run, four checks retried without a completed lookup. A fresh
+  process verified the full owner history and the retained state. The emulator
+  delayed an overdue job, so the operator triggered that existing Android job
+  once. The worker logged the absent ciphertext, scheduled a retry, and another
+  process confirmed the same four changes and journal. No replacement request was enqueued.
+* The final runner repeated TM-20 on another clone with work
+  `d59aaeab-523a-4999-aca8-bcdd68769fa9`. A failed pre-create history read retried
+  before the cut. Two fresh processes verified `RETRY_QUEUED` on either side of
+  the worker’s successful lookup. The retry ran without operator intervention.
+  Both reads matched the original 49 IDs, all four row IDs and values, the
+  journal digest and the past-save cutoff. The relay saw one signed request,
+  dropped it, and saw no replacement. The separate settings UI fixture also
+  passed its queue and restart phases using a simulated retry worker.
+
+**TM-20 passes the safe-hold requirement only.** The four changes remain local
+and pending. A missing document may still arrive later. Automatic completion
+of this case requires the Platform SDK to persist and resume the original
+signed transition. TM-21 remains blocked pending that integration.
+
+The normal testnet debug and focused instrumentation builds, `ktlintCheck`,
+Python syntax checks and `git diff --check` passed.
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
@@ -977,7 +1053,7 @@ and cannot establish the success of a fresh weekly create.
 - [x] Disconnect during create, prove the int05 contract fetch failed before broadcast, reconnect, and verify automatic recovery of all four queue rows with no duplicate documents. [Testnet results](#offline-submission-and-reconnect-2026-12-15)
 - [x] Drop the connection during a signed broadcast, reconnect and verify both outcomes on int05. Positive confirmation drains the queue with one copy of each batch. A confirmed owner-history read with no match retains the queue and journal. [Testnet results](#disconnect-during-the-signed-broadcast-2026-12-15)
 - [x] Display a stable confirmation message during `MAYBE_SENT` retries and a separate message during active checks. Verify the status after a force-stop. [Restart test](#pending-publish-confirmation-2026-12-16)
-- [ ] For automatic completion when the first broadcast never arrived, expose entropy on generic wallet-managed create and persist a replayable signed transition (including its nonce) before dispatch. Repeat both disconnect cases against the published SDK on the supported protocol versions. Verify the owner gains exactly one document per batch even if both attempts reach a node.
+- [ ] For automatic completion when the first broadcast never arrived, integrate the shared SDK’s durable signed-transition recovery. Persist the operation ID with the original queue snapshot before dispatch and resume that operation after restart. Repeat both disconnect cases against the published SDK on the supported protocol versions. Verify the owner gains exactly one document per batch even if both attempts reach a node.
 - [ ] On the next SDK upgrade, check whether Rust reports a retryable `NOT_SENT` for a transport failure during the initial document-create contract fetch. Remove the wallet’s version-specific match when the published AAR provides this signal.
 - [x] Remove legacy txMetadata model and codec dependencies from production read and write paths. See [codec verification](#wallet-owned-metadata-codec-2026-12-16).
 - [x] Remove legacy identity, identifier and key selection dependencies from txMetadata restore and publishing. See [SDK identity and key selection](#sdk-identity-and-key-selection-2026-12-17).

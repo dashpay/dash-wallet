@@ -21,6 +21,7 @@ import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.bitcoinj.core.Sha256Hash
@@ -98,8 +99,28 @@ class TxMetadataQueueRecoveryTest {
         if (phase == "absent") {
             assertEquals(checkNotNull(evidence.getStringSet("baseline", null)), allIds)
             assertTrue(documents.values.flatten().none { item -> fixtures.any { it.txId.contentEquals(item.txId) } })
-            assertEquals(4, queue.load().size)
-            Log.i(TAG, "Reconnected owner history matches the pre-submit baseline; all four rows retained")
+            check(evidence.getInt("pid", Process.myPid()) != Process.myPid())
+            val held = queue.load()
+            val expected = fixtures.flatMapIndexed { i, item ->
+                listOf(
+                    TransactionMetadataCacheItem(1000L + i, txIds[i], memo = item.memo),
+                    TransactionMetadataCacheItem(1000L + i, txIds[i], sentTimestamp = item.timestamp, service = item.service)
+                )
+            }
+            assertEquals(expected, held)
+            assertEquals(evidence.getString("rowIds", null), held.joinToString(",") { it.id.toString() })
+            val saved = checkNotNull(config.getPreservingErrors(pending))
+            assertEquals(evidence.getString("journalDigest", null), Sha256Hash.of(saved.toByteArray()).toString())
+            assertEquals(Long.MAX_VALUE, config.getPreservingErrors(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE))
+            val info = checkNotNull(work())
+            assertEquals(evidence.getString("workId", null), info.id.toString())
+            check(!info.state.isFinished)
+            if (args.getString("queueAfterLookup") == "true") {
+                assertEquals(WorkInfo.State.ENQUEUED, info.state)
+                check(info.runAttemptCount > evidence.getInt("heldAttempt", Int.MAX_VALUE))
+            }
+            val status = withTimeout(20_000) { app.platformSync().txMetadataPublishStatus.first { it != null } }
+            Log.i(TAG, "Restart verified run=$run work=${info.id} status=$status rows=4 same journal, no new document")
             return@runBlocking
         }
         if (broadcast || phase == "submit" || phase == "offlineSubmit") {
@@ -144,16 +165,18 @@ class TxMetadataQueueRecoveryTest {
             check(evidence.edit().putString("workId", workId).commit())
             Log.i(TAG, "Enqueued work=$workId")
             if (broadcast) {
-                suspend fun awaitRetry(afterAttempt: Int) = withTimeout(600_000) {
+                val firstAttempt = withTimeout(600_000) {
                     var info = checkNotNull(work())
-                    while (info.state != WorkInfo.State.ENQUEUED || info.runAttemptCount <= afterAttempt) {
+                    // A transient owner-history read can retry before the relay sees a signed RPC.
+                    // Only a retry with a saved receipt can be the interrupted broadcast.
+                    while (info.state != WorkInfo.State.ENQUEUED || info.runAttemptCount == 0 ||
+                        (!preflight && config.getPreservingErrors(pending) == null)) {
                         check(!info.state.isFinished) { "Broadcast work ended: $info" }
                         delay(200)
                         info = checkNotNull(work())
                     }
                     info.runAttemptCount
                 }
-                val firstAttempt = awaitRetry(0)
                 if (preflight) {
                     assertNull(config.getPreservingErrors(pending))
                     assertEquals(rows, queue.load())
@@ -171,18 +194,12 @@ class TxMetadataQueueRecoveryTest {
                     assertEquals(Long.MAX_VALUE, config.getPreservingErrors(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE))
                     Log.i(TAG, "Broadcast held run=$run work=$workId hash=$hash attempt=$firstAttempt")
                     if (phase == "missingBroadcast") {
-                        // The SDK can temporarily ban a disconnected peer. Wait for the worker's
-                        // completed owner lookup, which may take more than one backoff interval.
-                        val lookup = File(context.cacheDir, "queue-lookup-$run")
-                        withTimeout(600_000) { while (!lookup.exists()) delay(200) }
-                        check(lookup.delete())
-                        awaitRetry(firstAttempt)
-                        assertEquals(saved, config.getPreservingErrors(pending))
-                        assertEquals(rows, queue.load())
-                        assertEquals(rows.map { it.id }, queue.load().map { it.id })
-                        val ids = manager.sdk.fetchTxMetadataDocuments(WALLET_UTILS_ID, owner, 0).map { it.id }.toSet()
-                        assertEquals(allIds, ids)
-                        Log.i(TAG, "Unconfirmed after reconnect run=$run: four rows held, same journal, no new document")
+                        check(evidence.edit()
+                            .putInt("heldAttempt", firstAttempt)
+                            .putString("journalDigest", Sha256Hash.of(saved.toByteArray()).toString())
+                            .putString("rowIds", rows.joinToString(",") { it.id.toString() })
+                            .commit())
+                        // End this process so the retry uses a fresh SDK connection to the relay.
                         return@runBlocking
                     }
                 }

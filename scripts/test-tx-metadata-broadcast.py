@@ -92,20 +92,28 @@ def main():
                         if preflight and ("UPSTREAM " in trace.read_text() or "UNEXPECTED" in trace.read_text()):
                             raise RuntimeError("Broadcast before the contract retry")
                         control("reconnect")
-                        if args.cut == "missing":
-                            wait("Pending txMetadata ciphertext is absent from owner history",
-                                 lambda: logs().split("Broadcast held run=" + run)[-1], test, 590)
-                            device("shell", "run-as", PKG, "touch", "cache/queue-lookup-" + run)
                         test.wait(timeout=600)
                         if "OK (1 test)" not in report.read_text():
                             raise RuntimeError("Queue assertions failed")
                     finally:
                         if test.poll() is None:
                             device("shell", "am", "force-stop", PKG)
-                if args.cut != "missing":
-                    result = subprocess.check_output([*instr, "-e", "queuePhase", "verify", RUNNER], text=True)
+
+                def verify(phase, *extras):
+                    result = subprocess.check_output([*instr, "-e", "queuePhase", phase, *extras, RUNNER], text=True)
                     if "OK (1 test)" not in result:
                         raise RuntimeError(result)
+
+                if args.cut == "missing":
+                    # The SDK can temporarily exclude the only relay address after the cut.
+                    # Restart before the retry, then require a successful lookup by the worker
+                    # as well as independent reads of owner history on both sides of that retry.
+                    verify("absent")
+                    wait("Pending txMetadata ciphertext is absent from owner history",
+                         lambda: logs().split("Broadcast held run=" + run)[-1], relay, 590)
+                    verify("absent", "-e", "queueAfterLookup", "true")
+                else:
+                    verify("verify")
                 events = trace.read_text()
                 expected = 0 if args.cut == "missing" else 2
                 if "UNEXPECTED" in events or events.count("UPSTREAM ") != expected or events.count("http=200 grpc=0") != expected:

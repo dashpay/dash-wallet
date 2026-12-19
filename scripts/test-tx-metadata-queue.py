@@ -12,7 +12,7 @@ from pathlib import Path
 PKG = "hashengineering.darkcoin.wallet_test"
 TEST = "de.schildbach.wallet.service.platform.TxMetadataQueue"
 CREATE = "org.dashfoundation.dashsdk.documents.DocumentTransactions.create"
-DAO = "de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao_Impl.removeSnapshot"
+DAO = "de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao_Impl.acknowledgeSnapshot"
 RUNNER = f"{PKG}.test/androidx.test.runner.AndroidJUnitRunner"
 
 
@@ -82,10 +82,25 @@ def main():
             pid = wait_for(rf"Ready run={run} pid=(\d+)", logs, submit, 300).group(1)
             port = device("forward", "tcp:0", "jdwp:" + pid)
             try:
-                with out.open("w") as log, subprocess.Popen(
-                    [os.environ.get("JDB", "jdb"), "-attach", "localhost:" + port],
-                    stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True
-                ) as debugger:
+                # adb can advertise JDWP before the emulator accepts a handshake.
+                # Only retry attachment while publication is still behind the gate.
+                for _ in range(5):
+                    with out.open("w") as log:
+                        debugger = subprocess.Popen(
+                            [os.environ.get("JDB", "jdb"), "-attach", "localhost:" + port],
+                            stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True
+                        )
+                    try:
+                        debugger.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        break
+                    debugger.stdin.close()
+                    time.sleep(1)
+                else:
+                    if device("shell", "pidof", "-s", PKG) == pid:
+                        device("shell", "am", "force-stop", PKG)
+                    raise RuntimeError("Debugger could not connect before publication")
+                with debugger:
                     released = False
                     try:
                         def command(line):
