@@ -138,7 +138,13 @@ interface TopUpRepository {
         blockchainIdentity: BlockchainIdentity? = null
     )
 
-    suspend fun checkTopUps(aesKeyParameter: KeyParameter?)
+    /**
+     * Resumes interrupted top-ups and credits unused registration asset locks.
+     *
+     * @return false if some of that work was put off, such as a lock too new to credit or a failed
+     * lookup, so the caller should run this again; true if there is nothing left to retry now
+     */
+    suspend fun checkTopUps(aesKeyParameter: KeyParameter?): Boolean
 
     // invitation related methods
     suspend fun createInviteFundingTransaction(
@@ -211,7 +217,9 @@ class TopUpRepositoryImpl @Inject constructor(
     private val workerJob = Job()
     private var workerScope = CoroutineScope(workerJob + Dispatchers.IO)
     private val platform = platformRepo.platform
-    private val authExtension by lazy { walletDataProvider.wallet!!.getKeyChainExtension(AuthenticationGroupExtension.EXTENSION_ID) as AuthenticationGroupExtension }
+    // Read from the current wallet on each use: this is a singleton, and Reset Wallet replaces the wallet in-process.
+    private val authExtension: AuthenticationGroupExtension
+        get() = walletDataProvider.wallet!!.getKeyChainExtension(AuthenticationGroupExtension.EXTENSION_ID) as AuthenticationGroupExtension
 
     override suspend fun createAssetLockTransaction(
         blockchainIdentity: BlockchainIdentity,
@@ -637,17 +645,20 @@ class TopUpRepositoryImpl @Inject constructor(
      * interrupted SDK top-up. Funds are never lost in the interim — the
      * locks sit on chain, claimable by this wallet's keys.
      */
-    override suspend fun checkTopUps(aesKeyParameter: KeyParameter?) {
-        try {
+    override suspend fun checkTopUps(aesKeyParameter: KeyParameter?): Boolean {
+        val drainChecked = try {
             if (sdkTopUpRecoveryService.hasPendingTopUpLocks()) {
                 ResumeTopUpsOperation(walletApplication).enqueue()
             }
+            true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             log.warn("failed to check/enqueue the SDK top-up drain", e)
+            false
         }
-        creditUnusedRegistrationLocks(aesKeyParameter)
+        val locksSettled = creditUnusedRegistrationLocks(aesKeyParameter)
+        return drainChecked && locksSettled
     }
 
     /**
@@ -658,52 +669,72 @@ class TopUpRepositoryImpl @Inject constructor(
      * credited. Remove this once the Platform wallet SDK can apply an unused registration lock to an existing
      * identity itself; rediscovering the lock alone is not enough.
      */
-    private suspend fun creditUnusedRegistrationLocks(aesKeyParameter: KeyParameter?) {
+    /** @return false if a lock was put off (too new, not yet chain locked, or a failed step), so retry */
+    private suspend fun creditUnusedRegistrationLocks(aesKeyParameter: KeyParameter?): Boolean {
         // Under a funding hold, like every other spend: Reset Wallet refuses it once begun, cancels it
         // while it runs (so the check before submitting stops it), and waits for a submission under way.
-        try {
+        return try {
             fundingSelectionLock.withShared {
-                creditUnusedRegistrationLocksHeld(aesKeyParameter)
-                // withShared keeps a block's result even if a wipe cancelled it; a cancelled sweep must not.
-                currentCoroutineContext().ensureActive()
+                creditUnusedRegistrationLocksHeld(aesKeyParameter).also {
+                    // withShared keeps a block's result even if a wipe cancelled it; a cancelled sweep must not.
+                    currentCoroutineContext().ensureActive()
+                }
             }
         } catch (e: WalletWipedException) {
             log.info("wallet reset under way; not crediting registration asset locks")
             currentCoroutineContext().ensureActive()
+            false
         }
     }
 
-    private suspend fun creditUnusedRegistrationLocksHeld(aesKeyParameter: KeyParameter?) {
+    private suspend fun creditUnusedRegistrationLocksHeld(aesKeyParameter: KeyParameter?): Boolean {
+        // The wallet in use now, not one cached by this singleton: Reset Wallet replaces it in-process.
+        val wallet = walletDataProvider.wallet
         val locks = try {
-            authExtension.identityFundingTransactions.toList()
+            checkNotNull(wallet?.getKeyChainExtension(AuthenticationGroupExtension.EXTENSION_ID) as? AuthenticationGroupExtension) {
+                "no wallet authentication extension"
+            }.identityFundingTransactions.toList()
         } catch (e: Exception) {
             log.warn("failed to list registration asset locks", e)
-            return
+            return false
         }
-        val identity = identityRepository.blockchainIdentity ?: return
-        if (identity.registrationStatus != IdentityStatus.REGISTERED || identity.identity == null) return
-        val ownId = runCatching { identity.uniqueId }.getOrNull() ?: return
-        val wallet = walletDataProvider.wallet ?: return
+        if (wallet == null) return false
+        // No registered identity yet means nothing to credit; the identity sync that follows registration
+        // runs this again.
+        val identity = identityRepository.blockchainIdentity ?: return true
+        if (identity.registrationStatus != IdentityStatus.REGISTERED || identity.identity == null) return true
+        val ownId = runCatching { identity.uniqueId }.getOrNull() ?: return true
         val context = wallet.context
         Context.propagate(context)
         val settledBefore = System.currentTimeMillis() - UNUSED_REGISTRATION_LOCK_MIN_AGE_MS
+        var allSettled = true
         for (lock in locks) {
             try {
                 currentCoroutineContext().ensureActive()
                 if (lock.identityId == ownId) continue
                 val updatedAt = wallet.getTransaction(lock.txId)?.updateTime?.time ?: continue
-                if (updatedAt == 0L || updatedAt > settledBefore) continue
+                if (updatedAt == 0L) continue
+                if (updatedAt > settledBefore) {
+                    allSettled = false
+                    continue
+                }
                 if (topUpsDao.getByTxId(lock.txId)?.used() == true) continue
                 if (platform.getIdentity(Identifier.from(lock.identityId)) != null) continue
-                val height = chainLockedHeight(lock.txId) ?: continue
+                val height = chainLockedHeight(lock.txId)
+                if (height == null) {
+                    allSettled = false
+                    continue
+                }
                 log.info("crediting unused registration asset lock {} to {}", lock.txId, identity.uniqueIdString)
                 creditRegistrationLock(lock, aesKeyParameter, identity, height)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 log.warn("failed to credit registration asset lock {}", lock.txId, e)
+                allSettled = false
             }
         }
+        return allSettled
     }
 
     override suspend fun createInviteFundingTransaction(

@@ -58,6 +58,7 @@ import org.dashj.platform.dpp.identity.Identity
 import org.dashj.platform.sdk.platform.Identities
 import org.dashj.platform.sdk.platform.Platform
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -537,6 +538,88 @@ class OrphanedRegistrationLockTest {
         assertThrows(CancellationException::class.java) {
             runBlocking { repository().checkTopUps(null) }
         }
+    }
+
+    @Test
+    fun `reports nothing left to retry once every lock is credited or skipped for good`() = runTest {
+        val orphan = lock("20")
+        val registered = lock("21")
+        every { platformService.getIdentity(Identifier.from(hash("21"))) } returns mockk()
+        fundingLocks(orphan, registered)
+
+        assertTrue(repository().checkTopUps(null))
+        toppedUp(orphan)
+    }
+
+    @Test
+    fun `asks for a retry while a lock is too new to credit`() = runTest {
+        fundingLocks(lock("22", ageMs = TimeUnit.MINUTES.toMillis(5)))
+
+        assertFalse(repository().checkTopUps(null))
+        assertNotToppedUp()
+    }
+
+    @Test
+    fun `asks for a retry while a lock is not chain locked yet`() = runTest {
+        fundingLocks(lock("23", minedAt = null).also { onCore("23", MINED_AT, chainLocked = false) })
+
+        assertFalse(repository().checkTopUps(null))
+    }
+
+    @Test
+    fun `asks for a retry when crediting a lock fails`() = runTest {
+        val orphan = lock("24")
+        fundingLocks(orphan)
+        every { identities.topUp(any(), any(), orphan, any<Long>(), any()) } throws IllegalStateException("timeout")
+
+        assertFalse(repository().checkTopUps(null))
+    }
+
+    @Test
+    fun `asks for a retry when the locks cannot be listed`() = runTest {
+        every { authExtension.identityFundingTransactions } throws IllegalStateException("not loaded")
+
+        assertFalse(repository().checkTopUps(null))
+    }
+
+    @Test
+    fun `asks for a retry when the SDK top-up queue cannot be checked`() = runTest {
+        fundingLocks()
+        coEvery { sdkTopUpRecoveryService.hasPendingTopUpLocks() } throws IllegalStateException("sdk down")
+
+        assertFalse(repository().checkTopUps(null))
+    }
+
+    @Test
+    fun `asks for a retry when a wallet reset refuses the sweep`() = runTest {
+        fundingLocks(lock("25"))
+        fundingLock.raiseWipeBarrier()
+
+        assertFalse(repository().checkTopUps(null))
+    }
+
+    @Test
+    fun `reads the locks of the wallet in use, not the one the repository first saw`() = runTest {
+        val repository = repository()
+        fundingLocks()
+        assertTrue(repository.checkTopUps(null))
+
+        // Reset Wallet replaces the wallet in the same process; the singleton repository stays.
+        val newWallet = mockk<Wallet>(relaxed = true)
+        val newExtension = mockk<AuthenticationGroupExtension>(relaxed = true)
+        every { newWallet.context } returns context
+        every { newWallet.getKeyChainExtension(AuthenticationGroupExtension.EXTENSION_ID) } returns newExtension
+        every { walletData.wallet } returns newWallet
+        val orphan = lock("26")
+        val newCopy = mockk<Transaction>(relaxed = true)
+        every { newCopy.updateTime } returns Date(System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1))
+        every { newWallet.getTransaction(hash("26")) } returns newCopy
+        every { newExtension.identityFundingTransactions } returns listOf(orphan)
+
+        repository.checkTopUps(null)
+
+        toppedUp(orphan)
+        verify(exactly = 1) { authExtension.identityFundingTransactions }
     }
 
     private companion object {
