@@ -14,6 +14,8 @@ on:
       - edited
       - synchronize
       - reopened
+      # Check a draft again when it is marked ready for review.
+      - ready_for_review
       # The `bot` label skips the title check, so re-run when labels change.
       - labeled
       - unlabeled
@@ -28,7 +30,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Validate conventional PR title
-        uses: amannn/action-semantic-pull-request@v5
+        # Pinned to a commit: this runs under pull_request_target with the
+        # repository token. Update the SHA deliberately.
+        uses: amannn/action-semantic-pull-request@0723387faaf9b38adef4775cd42cfd5155ed6017 # v5.5.3
         with:
           types: |
             feat
@@ -54,6 +58,9 @@ jobs:
             Jira key in the PR description.
           ignoreLabels: |
             bot
+          # A one-commit PR may be squash-merged with that commit's message
+          # rather than the PR title, so check that commit too.
+          validateSingleCommit: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -66,12 +73,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
-          EXPECTED: ${{ github.event.pull_request.commits }}
-          TITLE: ${{ github.event.pull_request.title }}
           # Keep in sync with subjectPattern in the pr-title job.
           JIRA_KEY: '\b(MO|NMA|DMD|DW)-[0-9]+\b'
         run: |
           set -euo pipefail
+          # Read the title and commit count from the API, not the event
+          # payload, so a re-run checks the pull request as it is now.
+          pr=$(gh api "repos/$REPO/pulls/$PR")
+          # jq -e fails the step if either field is missing.
+          TITLE=$(jq -er '.title | strings' <<<"$pr")
+          EXPECTED=$(jq -er '.commits | numbers' <<<"$pr")
           # The pr-title job checks only the description, so a key in the
           # scope, as in feat(MO-1111): ..., is caught here.
           if grep -qE "$JIRA_KEY" <<<"$TITLE"; then

@@ -27,6 +27,8 @@ squash-merged, so the PR title becomes the commit message on `master`.
 - A breaking change gets `!` after the type or scope, as in `feat(dashpay)!: ...`.
 - Use the body to explain *why* the change was made; the diff shows *what*.
 - Keep commits atomic. Don't mix formatting fixes or moved code with real changes.
+- In a PR with a single commit, that commit's message is checked like the title, because a
+  squash merge may use it instead.
 - A PR labelled `bot` skips the title check. For work in progress, open a draft PR.
 
 **Types:** `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`,
