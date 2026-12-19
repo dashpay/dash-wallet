@@ -27,7 +27,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-/** The background-start wallet-load gate (12000022 start-up kills). */
+/** The launch wallet-load gate (12000022 and 12.0.2 start-up kills). */
 class DeferredWalletLoadTest {
 
     /** A main-thread queue drained by hand, and a thread that plays the main thread. */
@@ -211,6 +211,53 @@ class DeferredWalletLoadTest {
         reader.join(5_000)
         assertFalse(reader.isAlive)
         assertEquals("saw the loaded state", 42, seen.get())
+    }
+
+    /**
+     * The worker cannot start (no thread for it). An off-main reader that
+     * arrived after the gate opened must not wait for a parse no worker will
+     * ever run: start() releases it and rethrows, and the caller ends the gate.
+     */
+    @Test
+    fun aWorkerThatCannotStart_releasesAReaderAlreadyWaiting() {
+        val h = Harness()
+        val g = gate(h)
+        val completions = AtomicInteger()
+        val readerDone = CountDownLatch(1)
+        val reader = Thread {
+            g.awaitForCaller()
+            readerDone.countDown()
+        }
+        val refused = OutOfMemoryError("unable to create native thread")
+        try {
+            g.start(
+                load = Runnable { throw AssertionError("must never run") },
+                completeOnMain = Runnable { completions.incrementAndGet() },
+                mainThread = h.mainExecutor,
+                worker = Executor {
+                    // The reader arrives while the gate is open, then the worker fails.
+                    reader.start()
+                    awaitParked(reader)
+                    throw refused
+                }
+            )
+            throw AssertionError("start() must rethrow the refusal")
+        } catch (e: OutOfMemoryError) {
+            assertTrue(e === refused)
+        }
+        g.runCompletion() // what the caller does on the main thread
+        assertTrue("the waiting reader is released", readerDone.await(5, TimeUnit.SECONDS))
+        assertEquals(1, completions.get())
+        assertFalse(g.isInProgress())
+    }
+
+    /** Wait until [thread] is parked (blocked in the gate), bounded. */
+    private fun awaitParked(thread: Thread) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (thread.state != Thread.State.WAITING && thread.state != Thread.State.TIMED_WAITING) {
+            if (System.nanoTime() > deadline) throw AssertionError("reader never reached the gate: ${thread.state}")
+            Thread.yield()
+        }
     }
 
     // ── What counts as a background start ──

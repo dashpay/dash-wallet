@@ -56,6 +56,12 @@ import de.schildbach.wallet.ui.main.shortcuts.ShortcutsViewModel
 import org.dash.wallet.common.data.PaymentIntent
 import de.schildbach.wallet.ui.*
 import de.schildbach.wallet.ui.payments.PaymentsFragment
+import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
+import de.schildbach.wallet.ui.payments.send.ScanRoute
+import de.schildbach.wallet.ui.payments.send.openContactPayment
+import de.schildbach.wallet.ui.payments.send.scanRoute
+import org.dash.wallet.common.payments.parsers.AddressNetwork
+import de.schildbach.wallet.ui.payments.paymentsRoute
 import de.schildbach.wallet.ui.payments.SweepWalletActivity
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet.ui.transactions.TaxCategoryExplainerDialogFragment
@@ -111,7 +117,7 @@ class WalletFragment : Fragment(R.layout.home_content) {
 
         if (result.resultCode == Activity.RESULT_OK && intent != null) {
             val input = intent.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT)
-            input?.let { handleString(input, R.string.button_scan, R.string.input_parser_cannot_classify) }
+            input?.let { handleScanResult(it) }
         }
     }
 
@@ -319,16 +325,56 @@ class WalletFragment : Fragment(R.layout.home_content) {
         safeNavigate(WalletFragmentDirections.homeToAddressInput())
     }
 
-    private fun handleString(input: String, errorDialogTitleResId: Int, cannotClassifyCustomMessageResId: Int) {
-        // fully qualified: this file already imports org.dash.wallet.common.util.Constants
-        if (de.schildbach.wallet.Constants.SUPPORTS_CONNECT &&
-            DashConnectUri.isConnectUri(input)
-        ) {
-            // DashConnect QR, handled by the Connections screen, which also says when the network is
-            // too old for it. Where the feature is off these URIs fall through to the unrecognised-QR error.
-            safeNavigate(WalletFragmentDirections.homeToConnections(input))
-            return
+    /**
+     * A Home "Scan QR" result, routed as every scan outside the Send tab is ([scanRoute]): a
+     * DashConnect code opens Connections, which also says when the network is too old for it;
+     * Platform/Shielded/Core/identity destinations open the external send flow (which, in Basic
+     * mode, refuses a Platform address and says why; a Core link naming a DashPay user is paid
+     * there too, to the user's contact address when they are a contact); in Basic mode an
+     * identity ID opens the contact payment flow, as it always did; everything else takes the
+     * legacy [handleString] path.
+     */
+    private fun handleScanResult(input: String) {
+        lifecycleScope.launch {
+            // The setting as stored, not advancedMode.value: after Android recreated this
+            // activity behind the camera, the new view model may not have read it yet.
+            val advancedMode = viewModel.readAdvancedMode()
+            if (view == null) return@launch
+            routeScanResult(input, advancedMode)
         }
+    }
+
+    private fun routeScanResult(input: String, advancedMode: Boolean) {
+        // fully qualified: this file already imports org.dash.wallet.common.util.Constants
+        val route = scanRoute(
+            input,
+            advancedMode,
+            AddressNetwork.fromId(de.schildbach.wallet.Constants.NETWORK_PARAMETERS.id),
+            de.schildbach.wallet.Constants.SUPPORTS_CONNECT,
+            DashConnectUri::isConnectUri
+        )
+        when (route) {
+            is ScanRoute.DashConnect -> safeNavigate(WalletFragmentDirections.homeToConnections(route.input))
+            is ScanRoute.ExternalSend -> openExternalSend(route.input)
+            ScanRoute.WrongNetwork -> AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.error),
+                getString(R.string.external_send_wrong_network),
+                getString(R.string.button_dismiss)
+            ).show(requireActivity())
+            is ScanRoute.PayToUser -> openContactPayment(requireContext(), route.userId, source = "")
+            ScanRoute.Legacy -> handleString(input, R.string.button_scan, R.string.input_parser_cannot_classify)
+        }
+    }
+
+    private fun openExternalSend(prefill: String) {
+        val navController = findNavController()
+        // Only from Home, so a result delivered after navigating away does nothing.
+        if (navController.currentDestination?.getAction(R.id.home_to_externalSend) == null) return
+        navController.navigate(R.id.home_to_externalSend, bundleOf(ExternalSendViewModel.ARG_PREFILL to prefill))
+    }
+
+    private fun handleString(input: String, errorDialogTitleResId: Int, cannotClassifyCustomMessageResId: Int) {
         object : StringInputParser(input, true) {
             override fun handlePaymentIntent(paymentIntent: PaymentIntent) {
                 SendCoinsActivity.start(requireActivity(), paymentIntent)
@@ -377,6 +423,19 @@ class WalletFragment : Fragment(R.layout.home_content) {
         )
     }
 
+    /** Opens the payments screen ([paymentsRoute]) on [activeTab]. */
+    private fun navigateToPayments(activeTab: Int) {
+        val route = paymentsRoute()
+        findNavController().navigate(
+            route.destinationId,
+            bundleOf(PaymentsFragment.ARG_ACTIVE_TAB to activeTab),
+            route.applyAnimations(NavOptions.Builder())
+                .setLaunchSingleTop(true)
+                .setPopUpTo(R.id.walletFragment, false)
+                .build()
+        )
+    }
+
     private fun onShortcutTap(shortcut: ShortcutOption) {
         when (shortcut) {
             ShortcutOption.SECURE_NOW -> {
@@ -404,29 +463,11 @@ class WalletFragment : Fragment(R.layout.home_content) {
             }
             ShortcutOption.SEND -> {
                 viewModel.logEvent(AnalyticsConstants.Home.SHORTCUT_SEND)
-                findNavController().navigate(
-                    R.id.paymentsFragment,
-                    bundleOf(
-                        PaymentsFragment.ARG_ACTIVE_TAB to PaymentsFragment.ACTIVE_TAB_PAY
-                    ),
-                    NavOptions.Builder()
-                        .setLaunchSingleTop(true)
-                        .setPopUpTo(R.id.walletFragment, false)
-                        .build()
-                )
+                navigateToPayments(PaymentsFragment.ACTIVE_TAB_PAY)
             }
             ShortcutOption.RECEIVE -> {
                 viewModel.logEvent(AnalyticsConstants.Home.SHORTCUT_RECEIVE)
-                findNavController().navigate(
-                    R.id.paymentsFragment,
-                    bundleOf(
-                        PaymentsFragment.ARG_ACTIVE_TAB to PaymentsFragment.ACTIVE_TAB_RECEIVE
-                    ),
-                    NavOptions.Builder()
-                        .setLaunchSingleTop(true)
-                        .setPopUpTo(R.id.walletFragment, false)
-                        .build()
-                )
+                navigateToPayments(PaymentsFragment.ACTIVE_TAB_RECEIVE)
             }
             ShortcutOption.EXPLORE -> {
                 viewModel.logEvent(AnalyticsConstants.Home.SHORTCUT_EXPLORE)

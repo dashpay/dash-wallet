@@ -51,9 +51,12 @@ import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.ui.enter_amount.NumericKeyboardView
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
+import org.dash.wallet.common.LaunchWalletLoadWait
+import org.dash.wallet.common.WalletLoadAware
 
 @AndroidEntryPoint
-class SetPinActivity : InteractionAwareActivity() {
+class SetPinActivity : InteractionAwareActivity(), WalletLoadAware {
+    private val launchWalletLoadWait = LaunchWalletLoadWait()
     private lateinit var numericKeyboardView: NumericKeyboardView
     private lateinit var confirmButtonView: View
     private lateinit var pinProgressSwitcherView: ViewSwitcher
@@ -142,7 +145,18 @@ class SetPinActivity : InteractionAwareActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+        // The launch's wallet load may still be running (this screen was
+        // restored after the process died, mid-PIN setup or upgrade): it waits
+        // in place, behind the splash, and is created again once the wallet
+        // has loaded (LaunchWalletLoadWait); everything below reads the
+        // wallet. Decided before super.onCreate.
+        val waiting = launchWalletLoadWait.begin(application, savedInstanceState)
+        super.onCreate(if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState))
+        if (waiting) {
+            launchWalletLoadWait.hold(this, R.drawable.splash_background)
+            return
+        }
+        launchWalletLoadWait.restoreDeliveredIntent(this)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             // no-op on API 35+, where edge-to-edge is enforced
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
@@ -199,8 +213,15 @@ class SetPinActivity : InteractionAwareActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        launchWalletLoadWait.onSaveInstanceState(outState)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        // The waiting screen added no onboarding state to remove.
+        if (launchWalletLoadWait.waiting) return
         cancelPendingSubmit()
         if (intent.getBooleanExtra(EXTRA_ONBOARDING, false)) {
             OnboardingState.remove()

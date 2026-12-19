@@ -19,6 +19,7 @@ package de.schildbach.wallet.service.platform.sdk
 
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
+import de.schildbach.wallet_test.R
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -83,11 +84,19 @@ data class SdkTxDetail(
     /**
      * The Platform-funding role of this transaction when it is a wallet-authored
      * asset lock the app-side records identify (identity upgrade / top-up /
-     * invite). The SDK records these as INTERNAL moves; classified app-side so
-     * the detail sheet renders "sent to" + the "…Fee" title instead of the
-     * "moved internally to" internal-move presentation. Null for a plain move.
+     * invite / Platform-address or third-party shielded send). The SDK records these as INTERNAL
+     * moves; classified app-side so the detail sheet renders "sent to" + the
+     * kind's title instead of the "moved internally to" internal-move
+     * presentation. Null for a plain move.
      */
-    val assetLockKind: AssetLockKind? = null
+    val assetLockKind: AssetLockKind? = null,
+    /**
+     * The Core → Shielded lock of a payment to an address not provably the wallet's own
+     * ([AssetLockKind.isShieldSend]): its recorded recipient and lock amount, which the
+     * sheet shows as "Amount locked" and To. Null for every other transaction, or when
+     * the lock could not be read.
+     */
+    val shieldLock: ShieldLockDetail? = null
 ) {
     /** True when the wallet's balance decreased (sent / internal move). */
     val isSent: Boolean get() = netAmountDuffs < 0 || direction == L1TxUiDirection.OUTGOING ||
@@ -100,6 +109,33 @@ data class SdkTxDetail(
      */
     val isInternal: Boolean get() = assetLockKind == null &&
         (direction == L1TxUiDirection.INTERNAL || direction == L1TxUiDirection.COINJOIN)
+}
+
+/**
+ * How the L1 detail sheet presents a Core → Shielded payment to an address not provably
+ * the wallet's own (dashwallet-ios `TxDetailModel` parity): the heading "Amount locked",
+ * the lock amount (the shielded pool fee included — what was locked, not what the
+ * recipient received) and the full recipient address as To.
+ */
+internal data class ShieldSendSheet(
+    val headingRes: Int,
+    val amountDuffs: Long,
+    /** The full recipient address; null when the SDK recorded none (the sheet keeps its outputs). */
+    val toAddress: String?
+)
+
+/**
+ * [ShieldSendSheet] of this detail, or null when it is not a sent Core → Shielded payment
+ * ([AssetLockKind.isShieldSend]). Without a readable lock the amount is the transaction's
+ * own. Pure — host-testable.
+ */
+internal fun SdkTxDetail.shieldSendSheet(): ShieldSendSheet? {
+    if (!isSent || assetLockKind?.isShieldSend != true) return null
+    return ShieldSendSheet(
+        headingRes = R.string.transaction_details_amount_locked,
+        amountDuffs = shieldLock?.amountDuffs ?: kotlin.math.abs(netAmountDuffs),
+        toAddress = shieldLock?.recipientAddress
+    )
 }
 
 /**
@@ -173,7 +209,9 @@ internal fun buildSdkTxDetail(
     // list rather than risk showing the contact's own output as ours and
     // falling back to "entirely self", the exact bug this fixes for a known,
     // recurring wallet state.
-    ownershipUnknown: Boolean = false
+    ownershipUnknown: Boolean = false,
+    // The Core → Shielded lock of a [AssetLockKind.isShieldSend] payment, see [SdkTxDetail.shieldLock].
+    shieldLock: ShieldLockDetail? = null
 ): SdkTxDetail {
     val outputs = decoded?.outputs.orEmpty()
 
@@ -238,7 +276,8 @@ internal fun buildSdkTxDetail(
         outputAddresses = outputAddresses,
         hasOpReturn = outputs.any { it.scriptPubkey.firstOrNull() == OP_RETURN },
         decodeFailed = decoded == null,
-        assetLockKind = assetLockKind
+        assetLockKind = assetLockKind,
+        shieldLock = shieldLock?.takeIf { assetLockKind?.isShieldSend == true }
     )
 }
 
@@ -469,7 +508,8 @@ class SdkTxDetailProvider internal constructor(
     /**
      * Load the detail for [txIdDisplayHex] (display-order hex, i.e.
      * `Sha256Hash.toString()`), or null when the SDK holds no such
-     * transaction (or the SDK store is unavailable).
+     * transaction, holds only its TXO-parent stub so far, or the SDK store
+     * is unavailable ([presenceOf] tells these apart).
      */
     suspend fun load(txIdDisplayHex: String): SdkTxDetail? {
         val wireTxid = displayTxIdToWireBytes(txIdDisplayHex.lowercase()) ?: return null
@@ -489,6 +529,9 @@ class SdkTxDetailProvider internal constructor(
         }
 
         val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
+        // The SDK's TXO-parent stub is not the transaction yet ([L1TxUiRecord.isStoreStub]): no
+        // detail rather than a fabricated "Received +0", as the history list skips it.
+        if (storeRecordOf(entity).isStoreStub) return null
 
         val decoded = try {
             TransactionDecoder.decode(
@@ -549,6 +592,21 @@ class SdkTxDetailProvider internal constructor(
         // lock (upgrade / top-up / invite) so the sheet renders "sent to" + the
         // "…Fee" title instead of "moved internally to". Null for a plain move.
         val assetLockKind = assetLockKindResolver.kindFor(txIdDisplayHex.lowercase())
+        // A Core → Shielded payment shows its lock amount and recipient. Fail-soft: an
+        // unreadable lock leaves the sheet on the transaction's own amount and outputs.
+        val shieldLock = if (assetLockKind?.isShieldSend == true) {
+            try {
+                assetLockKindResolver.shieldLockDetailFor(txIdDisplayHex.lowercase())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                LoggerFactory.getLogger(SdkTxDetailProvider::class.java)
+                    .warn("shield lock read failed ({}); the sheet shows the transaction", t.javaClass.simpleName)
+                null
+            }
+        } else {
+            null
+        }
 
         return buildSdkTxDetail(
             record = record,
@@ -557,7 +615,8 @@ class SdkTxDetailProvider internal constructor(
             inputTxoAddresses = inputTxos.map { it?.address },
             inputTxoValues = inputTxos.map { it?.amount },
             assetLockKind = assetLockKind,
-            ownershipUnknown = ownershipUnknown
+            ownershipUnknown = ownershipUnknown,
+            shieldLock = shieldLock
         )
     }
 
@@ -648,7 +707,8 @@ class SdkTxDetailProvider internal constructor(
 
     /**
      * [SdkTxMetadataSource]: the default metadata row for a tx the SDK store holds,
-     * from the same corrected record the history list shows.
+     * from the same corrected record the history list shows. Null for its TXO-parent
+     * stub ([L1TxUiRecord.isStoreStub]), as for a tx it does not hold.
      *
      * Never starts the SDK. When it is not running there is no SDK store to consult,
      * and starting it as a side effect of a metadata lookup (for example a platform
@@ -664,8 +724,11 @@ class SdkTxDetailProvider internal constructor(
         return try {
             val db = sdkService.databaseOrNull() ?: return null
             val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
+            // A TXO-parent stub is not the transaction yet: a caller's own fallback row (or none)
+            // rather than a row dated 1970 with a zero value.
+            val storeRecord = storeRecordOf(entity).takeUnless { it.isStoreStub } ?: return null
             correctedRecord(
-                storeRecordOf(entity),
+                storeRecord,
                 walletRecord = walletRecordFor(db, txIdDisplayHex),
                 cacheEntry = cacheEntryFor(txIdDisplayHex),
                 derivedFee = null
@@ -674,6 +737,41 @@ class SdkTxDetailProvider internal constructor(
             throw e
         } catch (e: Exception) {
             log.warn("SDK store lookup for metadata of {} failed", txIdDisplayHex, e)
+            null
+        }
+    }
+
+    /**
+     * [SdkTxMetadataSource.addressesOf]: the stored transaction's decoded outputs and, for a
+     * spend, its inputs' addresses (as [buildSdkTxDetail] reads them). Like
+     * [defaultMetadataFor] it never starts the SDK, and it skips the detail's ownership walk
+     * and record correction: a metadata read can run once per transaction.
+     */
+    override suspend fun addressesOf(txId: TxId): SdkTxAddresses? {
+        val txIdDisplayHex = txId.toString().lowercase()
+        val wireTxid = displayTxIdToWireBytes(txIdDisplayHex) ?: return null
+        return try {
+            val db = sdkService.databaseOrNull() ?: return null
+            val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
+            val record = storeRecordOf(entity).takeUnless { it.isStoreStub } ?: return null
+            val decoded = TransactionDecoder.decode(
+                entity.transactionData,
+                toSdkNetwork(Constants.NETWORK_PARAMETERS)
+            )
+            val inputAddresses = if (record.direction == L1TxUiDirection.INCOMING) {
+                emptyList()
+            } else {
+                val txoDao = db.txoDao()
+                decoded.inputs.mapNotNull { input ->
+                    txoDao.getByOutpoint(txoOutpoint(input.prevTxid, input.prevVout))?.address ?: input.address
+                }.distinct()
+            }
+            SdkTxAddresses(inputAddresses, decoded.outputs.mapNotNull { it.address }.distinct())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            // Throwable, as in [load]: the decoder is native and may fail to link on this ABI.
+            log.warn("SDK store address lookup for {} failed", txIdDisplayHex, t)
             null
         }
     }
@@ -711,7 +809,9 @@ class SdkTxDetailProvider internal constructor(
             for (txId in txIds) {
                 val hex = txId.toString().lowercase()
                 val wire = displayTxIdToWireBytes(hex) ?: continue
-                txDao.getByTxid(wire)?.let { storeRecords[hex] = txId to storeRecordOf(it) }
+                // A TXO-parent stub is not the transaction yet: no metadata from it.
+                txDao.getByTxid(wire)?.let(::storeRecordOf)?.takeUnless { it.isStoreStub }
+                    ?.let { storeRecords[hex] = txId to it }
             }
             if (storeRecords.isEmpty()) return emptyMap()
 

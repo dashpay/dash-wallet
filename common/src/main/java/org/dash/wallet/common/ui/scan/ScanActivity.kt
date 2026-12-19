@@ -66,12 +66,14 @@ import org.dash.wallet.common.util.OnFirstPreDraw
 import org.dash.wallet.common.util.openAppSettings
 import org.slf4j.LoggerFactory
 import java.util.EnumMap
+import org.dash.wallet.common.WalletLoadAware
 
 /**
  * @author Andreas Schildbach (original Java source)
  */
 @AndroidEntryPoint
-class ScanActivity : SecureActivity(), TextureView.SurfaceTextureListener {
+/** Reads nothing from the wallet: created without waiting for the launch's wallet load. */
+class ScanActivity : SecureActivity(), TextureView.SurfaceTextureListener, WalletLoadAware {
     private val cameraManager = CameraManager()
     private lateinit var contentView: View
     private lateinit var scannerView: ScannerView

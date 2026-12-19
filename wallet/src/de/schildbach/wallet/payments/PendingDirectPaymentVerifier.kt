@@ -1082,6 +1082,103 @@ class PendingDirectPaymentVerifier @Inject constructor(
     }
 
     /**
+     * Forgets every SDK reservation held for a watched payment, after the SDK wallet manager was
+     * replaced in place ([de.schildbach.wallet.service.platform.sdk.DashSdkService.reloadWalletManager]).
+     * The reservations lived in the closed manager's engine and died with it, exactly as at a
+     * process death; kept here they would make [hasUnprotectedPendingPayment] trust inputs the new
+     * engine is free to select again. Dropped without a release: the engine that could take one
+     * back is gone. The payments themselves stay watched, and fresh SDK funding is refused until
+     * each resolves, as after a restart.
+     */
+    suspend fun forgetEngineReservations() {
+        val forgotten = recordMutex.withLock {
+            reservations.size.also { reservations.clear() }
+        }
+        if (forgotten > 0) {
+            log.info("forgot {} SDK reservation(s) of watched payments: the wallet manager was reloaded", forgotten)
+        }
+    }
+
+    /**
+     * Settles the payment of [txId] after the user removed its transaction from this device
+     * ("Remove if Not on Network", [de.schildbach.wallet.service.platform.sdk.UnconfirmedTxRemovalService]):
+     * the watch is stopped, the inputs unlocked, any reservation given back and the record
+     * forgotten, so it no longer holds back new payments ([hasUnprotectedPendingPayment]) or its
+     * own invoice.
+     *
+     * The user decided this on a block explorer's word that the network does not have the
+     * transaction. Its signatures are not revoked by that: a payee that kept it can still
+     * broadcast it. Nothing watches for that any more; ordinary sync then shows the payment, and
+     * the metadata recorded for it, which is left in place, still applies.
+     *
+     * Acts only on a record that is provably the installed wallet's, inside the same boundary
+     * every other settlement uses (a shared funding hold, then the record lock).
+     *
+     * @return true when the record of [txId] is durably gone, also when there never was one; false
+     *   when it could not be settled now (a wipe under way, a record that is not provably this
+     *   wallet's, an unreadable store) or its removal has not landed on disk yet, and the caller
+     *   should ask again later
+     */
+    suspend fun discardRemovedByUser(txId: Sha256Hash): Boolean {
+        val origin = walletData.wallet ?: return false
+        var heldReservation: SdkDeferredPayment? = null
+        var acted = false
+        val gone = try {
+            whileOwned(origin) {
+                recordMutex.withLock {
+                    if (!stillOwnedBy(origin)) {
+                        return@withLock false
+                    }
+                    val stored = config.getAllOrThrow().firstOrNull { it.txId == txId }
+                        ?: return@withLock true
+                    if (txId in pendingRemovals) {
+                        // Settled already, its record's removal not landed yet: not gone until it does.
+                        return@withLock false
+                    }
+                    if (!belongsTo(stored, origin, walletIdentity(origin))) {
+                        log.warn("pending payment {} is not provably this wallet's; not discarding it", txId)
+                        return@withLock false
+                    }
+                    jobs.remove(txId)?.cancel()
+                    heldReservation = reservations.remove(txId)
+                    unlockInputs(origin, Transaction(origin.params, stored.txBytes))
+                    acted = true
+                    // A removal that fails is queued for retry and stays pending until it lands; the
+                    // record would come back at a restart meanwhile, so it is not gone yet.
+                    removeRecord(txId)
+                    txId !in pendingRemovals
+                }
+            } ?: false
+        } catch (e: WalletWipedException) {
+            false
+        } catch (e: WalletWipedCancellationException) {
+            currentCoroutineContext().ensureActive()
+            false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.error("could not discard the pending payment of removed transaction {}", txId, e)
+            false
+        }
+        if (acted) {
+            // Given back to the engine outside the record lock, as release() does.
+            heldReservation?.let { reservation ->
+                try {
+                    whileOwned(origin) { engine.release(reservation) }
+                } catch (e: WalletWipedException) {
+                    log.info("not giving back the reservation of {}: its wallet is being wiped", txId)
+                }
+            }
+            log.info(
+                "pending payment {} discarded: the user removed its transaction{}",
+                txId,
+                if (gone) "" else " (its record's removal is retried)"
+            )
+        }
+        return gone
+    }
+
+    /**
      * True if there is any evidence that the network knows about [tx]: it is in the wallet with a
      * network source, has an InstantSend or ChainLock, was announced by at least one peer, or the
      * SDK engine has observed it. The dashj signals need connected dashj peers, which there are
@@ -1377,10 +1474,15 @@ class PendingDirectPaymentVerifier @Inject constructor(
     }
 
     /**
-     * Commits to [wallet], the one this payment was made from, rather than to whatever is
-     * installed at the moment. The two differ only after a wipe, and then committing, attributing
-     * and rebroadcasting an old payment onto the replacement wallet is exactly the harm to avoid;
-     * writing to the wallet that is on its way out is merely wasted work.
+     * Settles a payment seen on the network: attributes it, frees its inputs and drops its record.
+     *
+     * Before the cutover it is also committed to [wallet], the one this payment was made from,
+     * rather than to whatever is installed at the moment. The two differ only after a wipe, and
+     * then committing, attributing and rebroadcasting an old payment onto the replacement wallet
+     * is exactly the harm to avoid; writing to the wallet that is on its way out is merely wasted
+     * work. Once the cutover is committed (or its state cannot be read) nothing is committed into
+     * the dashj wallet: the SDK owns L1 and has recorded the payment itself, and [tx], the
+     * record's own transaction, is the result.
      */
     private suspend fun commit(tx: Transaction, payment: PendingDirectPayment, wallet: Wallet): Transaction {
         if (!stillOwnedBy(wallet)) {
@@ -1388,10 +1490,13 @@ class PendingDirectPaymentVerifier @Inject constructor(
         }
         Context.propagate(wallet.context)
 
-        val existing = wallet.getTransaction(tx.txId)
+        val sdkOwnsL1 = engine.sdkOwnsL1OrUnknown() != false
+        val existing = if (sdkOwnsL1) null else wallet.getTransaction(tx.txId)
         // Whether the SDK bridge committed it; the bridge also announces it through dashj.
         var bridged = false
-        if (existing == null) {
+        if (sdkOwnsL1) {
+            log.info("possibly-sent tx {} was seen on the network; the SDK owns L1, not committing it to dashj", tx.txId)
+        } else if (existing == null) {
             // Through the same bridge every SDK send is committed by, so a recovered payment
             // carries the same stamps and arms the same self-spend grace; plain maybeCommitTx,
             // which the bridge wraps, when it cannot.
@@ -1407,7 +1512,8 @@ class PendingDirectPaymentVerifier @Inject constructor(
 
         // Restore the metadata the purchase screen would have written had it seen the payment
         // succeed. It could not: marking a gift card transaction inserts metadata that requires
-        // the transaction to be in the wallet, and it was not until the commit just above. Only
+        // the transaction to be in the dashj wallet or the SDK store, and it was in neither until
+        // the commit just above (after the cutover, until the engine recorded it). Only
         // a payment recorded as a gift card purchase gets this; an ordinary BIP70 payment must
         // not be marked as one.
         if (payment.isGiftCardPurchase && payment.serviceName != null) {
@@ -1420,12 +1526,27 @@ class PendingDirectPaymentVerifier @Inject constructor(
                 log.info("keeping the service already recorded for {}: {}", tx.txId, recordedService)
             }
         }
-        val walletTx = wallet.getTransaction(tx.txId) ?: tx
+        if (sdkOwnsL1 && payment.serviceName != null &&
+            metadataProvider.getTransactionMetadata(tx.txId.toTxId())?.service.isNullOrEmpty()
+        ) {
+            // With no dashj commit the metadata row comes from the SDK store, which can record the
+            // transaction after the network evidence arrived (an InstantSend lock seen first). The
+            // record is the only durable copy of the service until then: it stays, and the watch
+            // tries again on its next round.
+            throw IllegalStateException("payment ${tx.txId} is on the network but not attributed yet; keeping its record")
+        }
+        if (sdkOwnsL1) {
+            // The send analytics the bridge's tail logs before the cutover: once attributed, so a
+            // payment kept for attribution is not logged again on every round of the watch.
+            engine.logSend(tx)
+        }
+        val walletTx = if (sdkOwnsL1) tx else wallet.getTransaction(tx.txId) ?: tx
         // harmless if the merchant already broadcast it; makes sure the network has it otherwise.
-        // A reservation still held is consumed through the engine that made it, and the dashj
-        // announce is the same tail the SDK bridge runs after every SDK send.
+        // A reservation still held is consumed through the engine that made it, and before the
+        // cutover the dashj announce is the same tail the SDK bridge runs after every SDK send
+        // (after it the dashj peer group is held and announces nothing).
         reservations.remove(tx.txId)?.let { reservation -> engine.broadcast(reservation) { stillOwnedBy(wallet) } }
-        if (!bridged) {
+        if (!bridged && !sdkOwnsL1) {
             walletApplication.broadcastTransaction(walletTx)
         }
         finish(payment)
@@ -1710,9 +1831,19 @@ class PendingDirectPaymentVerifier @Inject constructor(
     private suspend fun commitAcknowledgedLocked(tx: Transaction, origin: Wallet): Transaction {
         val payment = config.getAllOrThrow().firstOrNull { it.txId == tx.txId && it.txId !in pendingRemovals }
         if (payment == null) {
-            origin.takeIf { stillOwnedBy(it) }?.getTransaction(tx.txId)?.let {
-                log.info("acknowledged payment {} was already settled by its watch", tx.txId)
-                return it
+            if (stillOwnedBy(origin)) {
+                origin.getTransaction(tx.txId)?.let {
+                    log.info("acknowledged payment {} was already settled by its watch", tx.txId)
+                    return it
+                }
+                // After the cutover the watch settles a payment without a dashj commit, once the
+                // engine has seen it on the network: that sighting is the proof it settled.
+                if (engine.sdkOwnsL1OrUnknown() != false &&
+                    engineObservation(tx.txId) == EngineObservation.OBSERVED
+                ) {
+                    log.info("acknowledged payment {} was already settled by its watch", tx.txId)
+                    return tx
+                }
             }
             throw PaymentSubmissionPendingException(tx.txId.toString(), null)
         }

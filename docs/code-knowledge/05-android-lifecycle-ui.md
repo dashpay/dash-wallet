@@ -59,12 +59,32 @@ stuck spinner).
 
 **5.13 Never block the main thread on the `DeferredWalletLoad` gate.** Seven separate reachable paths were found in #1585
 and #1594: activity pre-create, onboarding, `LockScreenActivity`, a CrowdNode notification, widgets and Report issue.
+- Every launch defers the load, the user's own included, so a main-thread wait here is reachable on every cold start,
+  not only after a background start. A wait before the first window is not safe either: on Android 15+ the activity
+  is the focused app once resumed, window or not, so a Back press during a seconds-long wait in
+  `onActivityPreCreated` is an input-dispatch ANR (#1765 review, reproduced on an API 35 emulator). 12.0.2's wait in
+  `Application.onCreate` came before the app had focus.
+- Every app activity is `WalletLoadAware` (`common/.../LaunchWalletLoad.kt`) and checks
+  `isLaunchWalletLoadInProgress()` before anything reads the wallet. While the load runs it waits in place
+  (`LaunchWalletLoadWait`): `super.onCreate(null)` so no saved fragment restores, the splash as its window, the
+  original saved state written back in `onSaveInstanceState`, then `recreate()` once the load ends and the screen is
+  resumed. Never hand over to another screen: the caller (a result), URI grants, saved state and a link all stay
+  with the same activity. A transparent handler that reads nothing until then uses `afterLaunchWalletLoad`.
+  Only a library activity still waits in `onActivityPreCreated`.
+- A waiting screen is started, resumed, paused and stopped with none of its setup done: every other callback it
+  overrides checks the wait (`skippedWalletSetup` in `LockScreenActivity` subclasses), and an override of
+  `onSaveInstanceState` must not overwrite the held state. `LockScreenActivity` subclass setup belongs in
+  `onCreateWithWallet`.
+- After the wait, read the state `stateToRestore` returns, never the raw `savedInstanceState`: `recreate()` passes a
+  non-null bundle to a screen first created fresh, which must still parse its link. Activity results and permission answers
+  delivered while waiting are kept and replayed after setup (`redeliverResults`). Widget callbacks treat a load in progress as
+  not ready instead of reading the wallet.
 - Recovery-UI checks skip the wait during a safe-mode retry.
 - Mutators and savers wait with no bound and ignore interrupts: `awaitDeferredWalletLoadForMutation()`. A timeout must
   never grant access to an unfinished wallet (#1585).
 
 **5.14 `LockScreenActivity` subclasses.** Override `onCreateWithWallet(savedInstanceState)`; do not continue after
-`super.onCreate()`. A `return` in the parent's `onCreate` does not stop the subclass. Check `finishedForNoWallet` (#1576,
+`super.onCreate()`. A `return` in the parent's `onCreate` does not stop the subclass. Check `skippedWalletSetup` (#1576,
 #1594).
 
 **5.15 Foreground services** (`BlockchainServiceImpl`):

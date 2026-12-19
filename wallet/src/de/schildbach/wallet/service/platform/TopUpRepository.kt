@@ -125,14 +125,17 @@ interface TopUpRepository {
     suspend fun waitForTransaction(confidence: TransactionConfidence)
 
     /**
-     * top up [IdentityRepository.blockchainIdentity] and save topup state to the db
+     * top up identity and save topup state to the db
      *
+     * @param blockchainIdentity the identity to credit; defaults to [IdentityRepository.blockchainIdentity],
+     * which is unset until [IdentityRepository.init]
      * @throws IllegalStateException before saving anything if there is no identity, or it is not
      * registered or has no id
      */
     suspend fun topUpIdentity(
         topupAssetLockTransaction: AssetLockTransaction,
-        aesKeyParameter: KeyParameter?
+        aesKeyParameter: KeyParameter?,
+        blockchainIdentity: BlockchainIdentity? = null
     )
 
     suspend fun checkTopUps(aesKeyParameter: KeyParameter?)
@@ -406,9 +409,10 @@ class TopUpRepositoryImpl @Inject constructor(
 
     override suspend fun topUpIdentity(
         topUpTx: AssetLockTransaction,
-        aesKeyParameter: KeyParameter?
+        aesKeyParameter: KeyParameter?,
+        blockchainIdentity: BlockchainIdentity?
     ) {
-        val identity = checkNotNull(identityRepository.blockchainIdentity) {
+        val identity = blockchainIdentity ?: checkNotNull(identityRepository.blockchainIdentity) {
             "No identity to top up with ${topUpTx.txId}"
         }
         val identityId = registeredIdentityId(identity, topUpTx)

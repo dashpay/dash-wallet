@@ -147,6 +147,61 @@ class SdkTxDetailTest {
         blockTimestampSec = 0
     )
 
+    // ── Core → Shielded payment (detail sheet) ───────────────────────
+
+    @Test
+    fun `a shield send's sheet reads Amount locked with the lock amount and the full recipient`() {
+        val lock = ShieldLockDetail(recipientAddress = "tdash1fullrecipientaddress", amountDuffs = 300_000L, maxStatusRaw = 2)
+        for (kind in listOf(AssetLockKind.SHIELD_EXTERNAL, AssetLockKind.SHIELD_UNDECIDED)) {
+            val detail = buildSdkTxDetail(
+                record = record(netAmountDuffs = -300_241, feeDuffs = 241, directionCode = 2),
+                decoded = decoded,
+                myOutputAddresses = emptySet(),
+                inputTxoAddresses = listOf(null),
+                inputTxoValues = listOf(null),
+                assetLockKind = kind,
+                shieldLock = lock
+            )
+            assertTrue(detail.isSent)
+            assertFalse("never the moved-internally presentation", detail.isInternal)
+            val sheet = detail.shieldSendSheet()
+            assertNotNull(sheet)
+            assertEquals(de.schildbach.wallet_test.R.string.transaction_details_amount_locked, sheet?.headingRes)
+            assertEquals(300_000L, sheet?.amountDuffs)
+            assertEquals("tdash1fullrecipientaddress", sheet?.toAddress)
+        }
+    }
+
+    @Test
+    fun `an own shield keeps its sheet and drops a shield lock it was handed`() {
+        val detail = buildSdkTxDetail(
+            record = record(netAmountDuffs = -300_241, feeDuffs = 241, directionCode = 2),
+            decoded = decoded,
+            myOutputAddresses = emptySet(),
+            inputTxoAddresses = listOf(null),
+            inputTxoValues = listOf(null),
+            assetLockKind = AssetLockKind.SHIELD,
+            shieldLock = ShieldLockDetail("tdash1own", 300_000L, 4)
+        )
+        assertNull(detail.shieldLock)
+        assertNull(detail.shieldSendSheet())
+    }
+
+    @Test
+    fun `a shield send without a readable lock keeps the transaction amount and outputs`() {
+        val detail = buildSdkTxDetail(
+            record = record(netAmountDuffs = -300_241, feeDuffs = 241, directionCode = 2),
+            decoded = decoded,
+            myOutputAddresses = emptySet(),
+            inputTxoAddresses = listOf(null),
+            inputTxoValues = listOf(null),
+            assetLockKind = AssetLockKind.SHIELD_EXTERNAL
+        )
+        val sheet = detail.shieldSendSheet()
+        assertEquals(300_241L, sheet?.amountDuffs)
+        assertNull(sheet?.toAddress)
+    }
+
     // ── Outgoing send ─────────────────────────────────────────────────
 
     @Test
@@ -247,6 +302,52 @@ class SdkTxDetailTest {
             "an unresolved recipient must not be mistaken for an entirely-self move",
             detail.outputAddresses.isEmpty()
         )
+    }
+
+    @Test
+    fun `an address mark sees every standard output, read without starting the SDK`() {
+        // A deposit to a marked exchange address next to a P2PK-like output: the sheet withholds
+        // its recipients, but the mark (Transfer Out) is matched against every standard output.
+        // A metadata read can run once per transaction, so it never starts the SDK.
+        val mixed = DecodedTransaction(
+            txid = decoded.txid,
+            inputs = decoded.inputs,
+            outputs = listOf(
+                decoded.outputs[0],
+                DecodedTransaction.Output(null, 1_000L, decoded.outputs[0].scriptPubkey),
+                decoded.outputs[1]
+            )
+        )
+        val entity = mockk<TransactionEntity> {
+            every { txid } returns decoded.txid
+            every { transactionData } returns rawTxBytes
+            every { netAmount } returns -71_247L
+            every { fee } returns 247L
+            every { context } returns 1
+            every { direction } returns 1 // outgoing
+            every { firstSeen } returns 1_770_000_000L
+            every { blockTimestamp } returns 0
+        }
+        val db = mockk<DashDatabase> {
+            every { transactionDao() } returns mockk<TransactionDao> { coEvery { getByTxid(any()) } returns entity }
+            every { txoDao() } returns mockk { coEvery { getByOutpoint(any()) } returns null }
+        }
+        val sdkService = mockk<DashSdkService> { every { databaseOrNull() } returns db }
+        val provider = SdkTxDetailProvider(sdkService, mockk(), mockk(relaxed = true)) { _, _ -> null }
+        val txId = org.dash.wallet.common.data.TxId.wrap(org.bitcoinj.core.Sha256Hash.wrap(decoded.txidDisplayHex).bytes)
+
+        mockkObject(TransactionDecoder)
+        try {
+            every { TransactionDecoder.decode(any(), any()) } returns mixed
+
+            val addresses = runBlocking { provider.addressesOf(txId) }
+
+            assertNotNull(addresses)
+            assertEquals(listOf(recipientAddress, changeAddress), addresses!!.outputAddresses)
+            coVerify(exactly = 0) { sdkService.ensureStarted() }
+        } finally {
+            unmockkObject(TransactionDecoder)
+        }
     }
 
     @Test
@@ -459,6 +560,45 @@ class SdkTxDetailTest {
         } finally {
             unmockkObject(TransactionDecoder)
         }
+    }
+
+    @Test
+    fun `the SDK's TXO-parent stub is no detail yet, not a received zero`() {
+        // When an output lands before its transaction the SDK writes an empty parent row: net 0,
+        // direction 0 (incoming), both timestamps 0. A sheet following the SDK must keep waiting
+        // for the real transaction instead of showing "Received +0".
+        val stub = mockk<TransactionEntity> {
+            every { txid } returns decoded.txid
+            every { transactionData } returns ByteArray(0)
+            every { netAmount } returns 0L
+            every { fee } returns null
+            every { context } returns 0
+            every { direction } returns 0
+            every { firstSeen } returns 0L
+            every { blockTimestamp } returns 0
+        }
+        val db = mockk<DashDatabase> {
+            every { transactionDao() } returns mockk<TransactionDao> { coEvery { getByTxid(any()) } returns stub }
+            every { txoDao() } returns mockk()
+        }
+        val sdkService = mockk<DashSdkService> {
+            coEvery { ensureStarted() } returns Unit
+            every { databaseOrNull() } returns db
+        }
+        val displayCacheDao = mockk<de.schildbach.wallet.database.dao.TxDisplayCacheDao> {
+            coEvery { getEntriesByIds(any()) } returns emptyList()
+        }
+
+        val provider = SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
+        val detail = runBlocking { provider.load(decoded.txidDisplayHex) }
+        // nor a metadata row dated 1970 with a zero value: a caller's fallback row is used instead
+        val txId = org.dash.wallet.common.data.TxId.wrap(org.bitcoinj.core.Sha256Hash.wrap(decoded.txidDisplayHex).bytes)
+        val metadata = runBlocking { provider.defaultMetadataFor(txId) }
+        val batch = runBlocking { provider.defaultMetadataFor(listOf(txId)) }
+
+        assertNull(detail)
+        assertNull(metadata)
+        assertTrue(batch.isEmpty())
     }
 
     // ── Foreign-contact TXO exclusion (MO-1108 round-3 regression) ────

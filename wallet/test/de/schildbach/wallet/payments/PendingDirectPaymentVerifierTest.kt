@@ -57,6 +57,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertSame
 import org.junit.Assert.fail
 import org.dash.wallet.common.services.PaymentSubmissionPendingException
 import org.junit.After
@@ -549,6 +550,44 @@ class PendingDirectPaymentVerifierTest {
         tx.inputs.forEach { assertFalse(wallet.isLockedOutput(it.outpoint)) }
         coVerify { config.remove(tx.txId) }
         assertFalse(verifier.isTracked(tx.txId))
+    }
+
+    @Test
+    fun `discarding a payment the user removed frees the inputs, the record and the funding gate`() = runBlocking {
+        val tx = createTransaction()
+        verifier.quarantine(tx, paymentUrl, "CTXSpend")
+        assertTrue("no reservation is held, so it blocks SDK funding", verifier.hasUnprotectedPendingPayment())
+
+        assertTrue(verifier.discardRemovedByUser(tx.txId))
+
+        tx.inputs.forEach { assertFalse(wallet.isLockedOutput(it.outpoint)) }
+        coVerify { config.remove(tx.txId) }
+        assertFalse(verifier.isTracked(tx.txId))
+        assertFalse(verifier.hasUnprotectedPendingPayment())
+        // its metadata stays: should the payee still broadcast it, sync shows it with what was recorded
+        coVerify(exactly = 0) { metadataProvider.forgetTransaction(any()) }
+    }
+
+    @Test
+    fun `discarding a removed transaction that has no pending payment is already settled`() = runBlocking {
+        assertTrue(verifier.discardRemovedByUser(createTransaction().txId))
+        coVerify(exactly = 0) { config.remove(any()) }
+    }
+
+    @Test
+    fun `a removed transaction's payment is not discarded on an unreadable or foreign record`() = runBlocking {
+        val tx = createTransaction()
+        verifier.quarantine(tx, paymentUrl, "CTXSpend")
+        val stored = config.getAllOrThrow().single()
+
+        coEvery { config.getAllOrThrow() } returns listOf(stored.copy(walletId = "ff".repeat(32)))
+        assertFalse("another wallet's record", verifier.discardRemovedByUser(tx.txId))
+
+        coEvery { config.getAllOrThrow() } throws IllegalStateException("unreadable")
+        assertFalse("an unreadable store is not an empty one", verifier.discardRemovedByUser(tx.txId))
+
+        coVerify(exactly = 0) { config.remove(any()) }
+        tx.inputs.forEach { assertTrue(wallet.isLockedOutput(it.outpoint)) }
     }
 
     @Test
@@ -1047,6 +1086,95 @@ class PendingDirectPaymentVerifierTest {
     }
 
     @Test
+    fun `once the SDK owns L1 a payment the engine observed is settled without a dashj commit`() = runBlocking {
+        // After the cutover the SDK owns L1: the payment is attributed and its record dropped, but
+        // nothing is committed into (or announced through) the frozen dashj wallet. The commit
+        // used to go through the bridge's maybeCommitTx, which held sends for minutes on large
+        // wallets and made dashj count the send as a receive of its change.
+        coEvery { engine.sdkOwnsL1() } returns true
+        val tx = createTransaction()
+        coEvery { metadataProvider.getTransactionMetadata(tx.txId.toTxId()) } returns
+            mockk(relaxed = true) { every { service } returns "PiggyCards" }
+        val result = verifier.quarantine(
+            tx,
+            paymentUrl,
+            "PiggyCards",
+            PaymentRecoveryMetadata(isGiftCardPurchase = true, merchantIconUrl = "https://logo.example/x.png")
+        )
+        coEvery { engine.observation(tx.txId.toString()) } returns EngineObservation.OBSERVED
+
+        val settled = withTimeout(5_000) { result.await() }
+
+        assertSame("the record's own transaction is the result", tx, settled)
+        assertNull("nothing committed into dashj", wallet.getTransaction(tx.txId))
+        coVerify(exactly = 0) { engine.bridge(any(), any(), any()) }
+        verify(exactly = 0) { walletApplication.broadcastTransaction(any()) }
+        coVerify { metadataProvider.markGiftCardTransaction(tx.txId.toTxId(), "PiggyCards", "https://logo.example/x.png") }
+        coVerify { config.remove(tx.txId) }
+        // the send analytics the bridge's tail used to log
+        coVerify(exactly = 1) { engine.logSend(tx) }
+        tx.inputs.forEach { assertFalse("its inputs are freed", wallet.isLockedOutput(it.outpoint)) }
+    }
+
+    @Test
+    fun `once the SDK owns L1 a payment is not settled until its attribution is recorded`() = runBlocking {
+        // The engine's evidence (an InstantSend lock) can arrive before the SDK records the
+        // transaction, and with no dashj commit the metadata row comes from that record: until it
+        // holds the service, the pending record is the only copy of it and must stay.
+        coEvery { engine.sdkOwnsL1() } returns true
+        val tx = createTransaction()
+        var recorded = false
+        coEvery { metadataProvider.getTransactionMetadata(tx.txId.toTxId()) } answers {
+            if (recorded) mockk(relaxed = true) { every { service } returns "PiggyCards" } else null
+        }
+        val result = verifier.quarantine(
+            tx,
+            paymentUrl,
+            "PiggyCards",
+            PaymentRecoveryMetadata(isGiftCardPurchase = true, merchantIconUrl = "https://logo.example/x.png")
+        )
+        coEvery { engine.observation(tx.txId.toString()) } returns EngineObservation.OBSERVED
+
+        delay(300)
+        assertFalse("settled before its attribution was recorded", result.isCompleted)
+        coVerify(exactly = 0) { config.remove(tx.txId) }
+        // logged once, when settled: not on every round the attribution is missing
+        coVerify(exactly = 0) { engine.logSend(tx) }
+
+        recorded = true // the SDK recorded it; the next attempt's attribution lands
+        assertSame(tx, withTimeout(5_000) { result.await() })
+        coVerify { config.remove(tx.txId) }
+        coVerify(exactly = 1) { engine.logSend(tx) }
+    }
+
+    @Test
+    fun `once the SDK owns L1 an acknowledgement its watch already settled is reported paid`() = runBlocking {
+        // The watch settles a payment without a dashj commit after the cutover, so the dashj
+        // wallet no longer proves it settled: the engine's sighting does.
+        coEvery { engine.sdkOwnsL1() } returns true
+        val tx = createTransaction()
+        coEvery { engine.observation(tx.txId.toString()) } returns EngineObservation.OBSERVED
+
+        val result = verifier.commitAcknowledged(tx, wallet)
+
+        assertSame(tx, result)
+    }
+
+    @Test
+    fun `once the SDK owns L1 an acknowledgement with no record and no sighting stays pending`() = runBlocking {
+        coEvery { engine.sdkOwnsL1() } returns true
+        val tx = createTransaction()
+        coEvery { engine.observation(tx.txId.toString()) } returns EngineObservation.ABSENT
+
+        try {
+            verifier.commitAcknowledged(tx, wallet)
+            fail("a payment nothing has seen was reported as paid")
+        } catch (e: org.dash.wallet.common.services.PaymentSubmissionPendingException) {
+            assertEquals(tx.txId.toString(), e.txId)
+        }
+    }
+
+    @Test
     fun `releasing a payment gives its SDK reservation back`() = runBlocking {
         verifier.minAgeMs = 0L
         verifier.syncedGraceMs = 100L
@@ -1432,6 +1560,36 @@ class PendingDirectPaymentVerifierTest {
         // resolved (committed or definitively released): the store no longer holds it
         coEvery { config.getAllOrThrow() } returns emptyList()
         assertFalse(verifier.hasUnprotectedPendingPayment())
+    }
+
+    @Test
+    fun `a reload of the SDK wallet manager drops the held reservations and leaves funding unprotected`() =
+        runBlocking {
+            val tx = createTransaction()
+            verifier.quarantine(tx, paymentUrl, "CTXSpend", reservation = reservationFor(tx))
+            assertFalse("held reservation: protected", verifier.hasUnprotectedPendingPayment())
+
+            verifier.forgetEngineReservations()
+
+            assertTrue("the reservation died with the old engine", verifier.hasUnprotectedPendingPayment())
+            assertTrue("still watched", verifier.isTracked(tx.txId))
+        }
+
+    @Test
+    fun `a discard whose record removal fails is not reported gone until the removal lands`() = runBlocking {
+        verifier.removalRetryInitialMs = 60_000L
+        val (stored, failRemovals) = storeWithFlakyRemovals()
+        val tx = createTransaction()
+        verifier.quarantine(tx, paymentUrl, "CTXSpend")
+        failRemovals.set(true)
+
+        assertFalse("the record is still on disk", verifier.discardRemovedByUser(tx.txId))
+        assertFalse("asked again before the retry lands", verifier.discardRemovedByUser(tx.txId))
+        tx.inputs.forEach { assertFalse(wallet.isLockedOutput(it.outpoint)) }
+
+        failRemovals.set(false)
+        stored.clear()
+        assertTrue("gone from disk", verifier.discardRemovedByUser(tx.txId))
     }
 
     @Test

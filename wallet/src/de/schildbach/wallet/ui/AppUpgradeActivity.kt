@@ -32,9 +32,11 @@ import de.schildbach.wallet_test.databinding.ActivityAppUpdateBinding
 import org.dash.wallet.common.Configuration
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
+import org.dash.wallet.common.LaunchWalletLoadWait
+import org.dash.wallet.common.WalletLoadAware
 
 @AndroidEntryPoint
-class AppUpgradeActivity : AppCompatActivity() {
+class AppUpgradeActivity : AppCompatActivity(), WalletLoadAware {
 
     companion object {
         @JvmStatic
@@ -57,8 +59,20 @@ class AppUpgradeActivity : AppCompatActivity() {
         }
     }
 
+    private val launchWalletLoadWait = LaunchWalletLoadWait()
+
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+        // The launch's wallet load may still be running (this screen was
+        // restored after the process died): it waits in place, behind the
+        // splash, and is created again once the wallet has loaded
+        // (LaunchWalletLoadWait). Decided before super.onCreate.
+        val waiting = launchWalletLoadWait.begin(application, savedInstanceState)
+        super.onCreate(if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState))
+        if (waiting) {
+            launchWalletLoadWait.hold(this, R.drawable.splash_background)
+            return
+        }
+        launchWalletLoadWait.restoreDeliveredIntent(this)
         binding = ActivityAppUpdateBinding.inflate(layoutInflater)
         configuration.pinLength = PinPreviewView.CUSTOM_PIN_LENGTH
         setContentView(binding.root)
@@ -66,12 +80,18 @@ class AppUpgradeActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (launchWalletLoadWait.waiting) return // the PIN setup reads the wallet
         temporaryLockCheckRunnable.run()
     }
 
     override fun onStop() {
         super.onStop()
         temporaryLockCheckHandler.removeCallbacks(temporaryLockCheckRunnable)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        launchWalletLoadWait.onSaveInstanceState(outState)
     }
 
     private fun askForPin() {

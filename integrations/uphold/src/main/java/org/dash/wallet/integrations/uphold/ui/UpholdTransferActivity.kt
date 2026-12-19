@@ -33,7 +33,9 @@ import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.InteractionAwareActivity
+import org.dash.wallet.common.LaunchWalletLoadWait
 import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.common.WalletLoadAware
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.freshReceiveAddressStringOffMain
 import org.dash.wallet.common.money.Dash
@@ -54,7 +56,7 @@ import java.math.BigDecimal
 import javax.inject.Inject
 
 @AndroidEntryPoint
-class UpholdTransferActivity : InteractionAwareActivity() {
+class UpholdTransferActivity : InteractionAwareActivity(), WalletLoadAware {
 
     companion object {
 
@@ -78,13 +80,27 @@ class UpholdTransferActivity : InteractionAwareActivity() {
     private var balance: Dash = Dash.ZERO
     private lateinit var withdrawalDialog: UpholdWithdrawalHelper
 
+    private val launchWalletLoadWait = LaunchWalletLoadWait()
+
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+        // The launch's wallet load may still be running (this screen was
+        // restored after the process died): it waits in place and is created
+        // again once the wallet has loaded (LaunchWalletLoadWait); the amount
+        // screen reads the wallet. Decided before super.onCreate.
+        val waiting = launchWalletLoadWait.begin(application, savedInstanceState)
+        // Null for a screen first created fresh, even when created again after its wait.
+        val state = if (waiting) null else launchWalletLoadWait.stateToRestore(savedInstanceState)
+        super.onCreate(state)
+        if (waiting) {
+            launchWalletLoadWait.hold(this)
+            return
+        }
+        launchWalletLoadWait.restoreDeliveredIntent(this)
 
         setContentView(R.layout.activity_uphold_tranfser)
         balance = Dash.valueOf(intent.extras?.getLong(EXTRA_MAX_AMOUNT, 0L) ?: 0L)
 
-        if (savedInstanceState == null) {
+        if (state == null) {
             val fragment = EnterAmountFragment.newInstanceDash()
             supportFragmentManager.beginTransaction()
                 .replace(R.id.container, fragment)
@@ -201,6 +217,11 @@ class UpholdTransferActivity : InteractionAwareActivity() {
             BigDecimal(amount.toPlainString()),
             false
         )
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        launchWalletLoadWait.onSaveInstanceState(outState)
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {

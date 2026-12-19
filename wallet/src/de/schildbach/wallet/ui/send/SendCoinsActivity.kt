@@ -280,6 +280,8 @@ open class SendCoinsActivity : LockScreenActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        // Waiting for the wallet load: super saved the state this screen was created with.
+        if (skippedWalletSetup) return
         paymentIntent?.let { outState.putParcelable(INTENT_EXTRA_PAYMENT_INTENT, it) }
         outState.putBoolean(INTENT_EXTRA_BUY_CREDITS, buyCredits)
         outState.putBoolean(INTENT_EXTRA_IS_QUICK_SCAN, isQuickScan)

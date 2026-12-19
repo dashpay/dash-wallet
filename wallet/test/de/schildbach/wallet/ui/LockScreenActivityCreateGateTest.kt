@@ -42,12 +42,18 @@ class LockScreenActivityCreateGateTest {
     /** Records whether the template method ran. */
     class ProbeActivity : LockScreenActivity() {
         var createdWithWallet = false
-        val finishedEarly: Boolean
-            get() = finishedForNoWallet
+        val skippedSetup: Boolean
+            get() = skippedWalletSetup
+
+        var recreateRequests = 0
 
         override fun onCreateWithWallet(savedInstanceState: Bundle?) {
             super.onCreateWithWallet(savedInstanceState)
             createdWithWallet = true
+        }
+
+        override fun recreate() {
+            recreateRequests++
         }
     }
 
@@ -59,7 +65,7 @@ class LockScreenActivityCreateGateTest {
         val activity = controller.create().get()
 
         assertFalse(activity.createdWithWallet)
-        assertTrue(activity.finishedEarly)
+        assertTrue(activity.skippedSetup)
         assertTrue(activity.isFinishing)
         val redirect = shadowOf(activity).nextStartedActivity
         assertNotNull(redirect)
@@ -81,7 +87,7 @@ class LockScreenActivityCreateGateTest {
         val activity = controller.create().get()
 
         assertFalse(activity.createdWithWallet)
-        assertTrue(activity.finishedEarly)
+        assertTrue(activity.skippedSetup)
         assertTrue(activity.isFinishing)
         assertNull(shadowOf(activity).nextStartedActivity)
         controller.start().resume().pause().stop().destroy()
@@ -108,16 +114,119 @@ class LockScreenActivityCreateGateTest {
         controller.start().resume().pause().stop().destroy()
     }
 
+    @Test
+    fun `while the launch load runs a screen waits in place behind the splash and is created again after it`() {
+        val waiter = io.mockk.slot<java.util.function.Consumer<Boolean>>()
+        val controller = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = true, waiter = waiter)
+        val activity = controller.create().start().resume().get()
+
+        // Responsive and alive: no wallet read (it would wait for the parse
+        // on the main thread), no setup, nothing started, not finishing.
+        assertFalse(activity.createdWithWallet)
+        assertTrue(activity.skippedSetup)
+        assertFalse(activity.isFinishing)
+        assertNull(shadowOf(activity).nextStartedActivity)
+        io.mockk.verify(exactly = 0) { activity.walletData.wallet }
+        io.mockk.verify(exactly = 0) { activity.walletApplication.isWalletLoadDegraded }
+        assertEquals(0, activity.recreateRequests)
+
+        waiter.captured.accept(true)
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals("created again once the wallet has loaded", 1, activity.recreateRequests)
+        controller.pause().stop().destroy()
+    }
+
+    /** A saved fragment that, like AddressBookActivity's lists, reads the wallet as it attaches. */
+    class WalletReadingFragment : androidx.fragment.app.Fragment() {
+        override fun onAttach(context: android.content.Context) {
+            super.onAttach(context)
+            attached++
+        }
+
+        companion object {
+            var attached = 0
+        }
+    }
+
+    @Test
+    fun `while the launch load runs a restored screen restores nothing and keeps its saved state for later`() {
+        val previous = Robolectric.buildActivity(androidx.fragment.app.FragmentActivity::class.java).setup()
+        previous.get().supportFragmentManager.beginTransaction()
+            .add(WalletReadingFragment(), "list").commitNow()
+        val saved = Bundle()
+        previous.saveInstanceState(saved)
+        saved.putString("payment", "under review")
+        WalletReadingFragment.attached = 0
+
+        val waiting = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = true)
+        waiting.create(saved).start().resume()
+        assertEquals("no saved fragment restored while the wallet loads", 0, WalletReadingFragment.attached)
+
+        // What it saves while waiting (for its recreation, or a process
+        // death) is the state it was created with.
+        val held = Bundle()
+        waiting.pause().stop().saveInstanceState(held)
+        waiting.destroy()
+        assertEquals("under review", held.getString("payment"))
+
+        val recreated = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = false)
+        recreated.create(held)
+        assertEquals("the recreated screen restores the saved fragment", 1, WalletReadingFragment.attached)
+        recreated.destroy()
+    }
+
+    @Test
+    fun `while the launch load runs a screen started for a result waits in place and keeps its caller`() {
+        val controller = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = true)
+        shadowOf(controller.get()).setCallingActivity(
+            android.content.ComponentName("org.example.shop", "org.example.shop.Checkout")
+        )
+        val activity = controller.create().get()
+
+        // Not finished (which would answer its caller with a cancellation):
+        // the same activity is created again once the wallet has loaded.
+        assertFalse(activity.isFinishing)
+        assertNotNull(activity.callingActivity)
+        assertNull(shadowOf(activity).nextStartedActivity)
+        io.mockk.verify(exactly = 0) { activity.walletApplication.isWalletLoadDegraded }
+        controller.start().resume().pause().stop().destroy()
+    }
+
+    @Test
+    fun `while the launch load runs a later payment link does not replace the one that opened the screen`() {
+        val first = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("dash:yjSvwyLB5X4dqQqVMPMu6UdrFpYZ3u9v5U?amount=0.01"))
+        val second = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("dash:yRdHYt6nG1ooQuXRHHgMNa2YxK4Y4AeqBR?amount=5"))
+        val controller = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = true)
+        controller.get().intent = first
+        controller.create().start().resume()
+
+        // A screen that never handled new intents (a checkout) keeps its own.
+        controller.newIntent(second)
+        val held = Bundle()
+        controller.pause().stop().saveInstanceState(held)
+        controller.destroy()
+
+        val recreated = buildWithoutHilt(ProbeActivity::class.java, degraded = false, wallet = null, loading = false)
+        recreated.get().intent = first
+        recreated.create(held)
+        assertEquals(first.data, recreated.get().intent.data)
+        recreated.destroy()
+    }
+
     private fun <T : LockScreenActivity> buildWithoutHilt(
         type: Class<T>,
         degraded: Boolean,
-        wallet: Wallet?
+        wallet: Wallet?,
+        loading: Boolean = false,
+        waiter: io.mockk.CapturingSlot<java.util.function.Consumer<Boolean>> = io.mockk.slot()
     ): ActivityController<T> {
         val controller = Robolectric.buildActivity(type)
         val activity = controller.get()
         markHiltInjected(activity)
         activity.walletApplication = mockk(relaxed = true) {
             every { isWalletLoadDegraded } returns degraded
+            every { isLaunchWalletLoadInProgress } returns loading
+            every { whenLaunchWalletLoadFinishes(capture(waiter)) } returns loading
         }
         val walletData = mockk<WalletData>(relaxed = true)
         every { walletData.wallet } returns wallet

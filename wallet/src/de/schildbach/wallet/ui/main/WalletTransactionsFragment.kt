@@ -42,6 +42,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.paging.LoadState
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -52,7 +53,7 @@ import de.schildbach.wallet.data.InvitationValidationState
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
 import de.schildbach.wallet.service.platform.work.RestoreIdentityOperation
-import de.schildbach.wallet.transactions.TxFilterType
+import de.schildbach.wallet.transactions.TxFilterUiState
 import de.schildbach.wallet.ui.InviteHandlerViewModel
 import de.schildbach.wallet.ui.PendingInvitation
 import de.schildbach.wallet.ui.dashpay.user.DashPayUserBottomSheet
@@ -89,6 +90,7 @@ import de.schildbach.wallet.util.toNeutralFiat
 import de.schildbach.wallet.util.toTxId
 import de.schildbach.wallet.util.toSha256Hash
 import de.schildbach.wallet.service.L1SyncUiStatus
+import de.schildbach.wallet.service.platform.sdk.isShieldedActivityRowId
 import de.schildbach.wallet.service.syncHeaderPercentLabel
 import kotlinx.coroutines.flow.map
 
@@ -113,6 +115,14 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
      */
     private var cacheAdapterAttached: Boolean = true
     private var cacheHasRows: Boolean = false
+
+    /**
+     * The live Pager's most recently observed refresh [LoadState], read by
+     * [viewModel.isBuildingCache]'s observer so it can re-run [transactionsListPolicy] with
+     * the same inputs loadStateFlow's collector uses, instead of guessing from a narrower
+     * formula of its own. Starts at [LoadState.Loading]: the Pager has not settled yet.
+     */
+    private var lastRefreshState: LoadState = LoadState.Loading
 
     /**
      * One "still syncing" invite notice per launch. The provisional
@@ -151,12 +161,20 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
         // into the fresh ConcatAdapter(header, cacheAdapter) below and blocks the new swap forever.
         cacheAdapterAttached = true
         cacheHasRows = false
+        lastRefreshState = LoadState.Loading
 
         val clickHandler = { rowView: HistoryRowView, _: Int, isProfileClick: Boolean ->
             viewLifecycleOwner.lifecycleScope.launch {
                 if (rowView is TransactionRowView) {
                     if (isProfileClick && rowView.contact != null) {
                         DashPayUserBottomSheet.newInstance(rowView.contact).show(requireActivity())
+                    } else if (isShieldedActivityRowId(rowView.id)) {
+                        // A shielded-pool activity row ("shielded:<account>:<entry>"): no
+                        // Core tx and never a txid — open the Platform activity detail
+                        // instead of the txid / group-loader paths below.
+                        viewModel.logEvent(AnalyticsConstants.Home.TRANSACTION_DETAILS)
+                        TransactionDetailsDialogFragment.newInstance(activityRowId = rowView.id)
+                            .show(requireActivity())
                     } else {
                         // For rows loaded from the display cache, txWrapper is null.
                         // Fall back to the live wrapper list so CoinJoin groups still open.
@@ -278,15 +296,13 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
             }
         })
 
-        updateFilterButtonLabel(viewModel.transactionsDirection)
         binding.transactionFilterBtn.setOnClickListener {
-            val dialogFragment = TransactionsFilterDialog(viewModel.transactionsDirection) { direction, _ ->
-                viewModel.transactionsDirection = direction
-                viewModel.logDirectionChangedEvent(direction)
-                updateFilterButtonLabel(direction)
+            TransactionsFilterDialog().show(requireActivity())
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.txFilterState.collect { updateFilterButtonLabel(it) }
             }
-
-            dialogFragment.show(requireActivity())
         }
 
         header = HistoryHeaderAdapter(
@@ -325,11 +341,44 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
             }
         })
 
+        // Applies the shared policy — the cache→live swap, then loading and empty visibility — from the
+        // inputs last seen. Used by the loadStateFlow collector, the isBuildingCache observer and the
+        // cache commit, so every caller applies the complete policy and rows that commit after the
+        // observer's initial delivery clear the loading overlay instead of leaving it over history.
+        fun applyListPolicy(building: Boolean) {
+            val policy = transactionsListPolicy(
+                cacheAdapterAttached = cacheAdapterAttached,
+                cacheHasRows = cacheHasRows,
+                refreshState = lastRefreshState,
+                transactionsLoaded = viewModel.transactionsLoaded.value,
+                isBuildingCache = building,
+                liveItemCount = liveAdapter.itemCount,
+                headerIsEmpty = header.isEmpty()
+            )
+            if (policy.swapToLive) {
+                // Keeping one ConcatAdapter instance avoids the "cannot find wrapper"
+                // crash from ConcatAdapterController, which two separate ConcatAdapter
+                // instances trigger by calling onViewDetachedFromWindow on each other's
+                // ViewHolders.
+                log.info("STARTUP swapping to live adapter: {} items at {}",
+                    liveAdapter.itemCount, System.currentTimeMillis())
+                val lm = binding.walletTransactionsList.layoutManager as LinearLayoutManager
+                val scrollState = lm.onSaveInstanceState()
+                concatAdapter.removeAdapter(cacheAdapter)
+                concatAdapter.addAdapter(liveAdapter)
+                cacheAdapterAttached = false
+                lm.onRestoreInstanceState(scrollState)
+            }
+            binding.loading.isVisible = policy.isLoading
+            if (policy.isEmpty) showEmptyView() else showTransactionList()
+        }
+
         // Fast cache path — ListAdapter.submitList() dispatches DiffUtil once on a background
         // thread, then posts a single update to the main thread.  No Paging3 coroutine chain.
         // Note: we collect ALL emissions (including emptyList) so that when the cache is
         // cleared on a blockchain reset, cacheAdapter is also cleared and cacheHasItems
         // becomes false — allowing showEmptyView() to fire correctly.
+        val cacheOwner = viewLifecycleOwner
         viewLifecycleOwner.lifecycleScope.launch {
             viewModel.cachedRows.collect { rows ->
                 // cacheHasRows is read by other collectors (loadStateFlow, isBuildingCache) to
@@ -337,7 +386,16 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
                 // background thread before the RecyclerView is updated, so setting the flag here
                 // (rather than in the commit callback) could let one of those collectors see
                 // cacheHasRows = true while the cache adapter still shows zero items.
-                cacheAdapter.submitList(rows) { cacheHasRows = rows.isNotEmpty() }
+                cacheAdapter.submitList(rows) {
+                    // The diff commits on the main thread after this view may be gone (or replaced by a
+                    // recreated one): touch neither the flags nor the binding then. The first commit on
+                    // a recreated view runs synchronously while the lifecycle is still INITIALIZED.
+                    if (cacheOwner.lifecycle.currentState == Lifecycle.State.DESTROYED) {
+                        return@submitList
+                    }
+                    cacheHasRows = rows.isNotEmpty()
+                    if (cacheAdapterAttached) applyListPolicy(viewModel.isBuildingCache.value)
+                }
                 // The startup snapshot can arrive after the live side has already taken over and
                 // settled on its own (possibly empty) answer — cacheAdapterAttached excludes that
                 // case so a late cache emission doesn't force showTransactionList() over a correctly
@@ -413,45 +471,12 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
             liveAdapter.loadStateFlow
                 .distinctUntilChanged()
                 .collectLatest { loadStates ->
-                    // Swap cacheAdapter → liveAdapter inside the same ConcatAdapter as soon as the
-                    // live (filter-aware) Pager has its first settled answer for the current
-                    // filter — whether that answer is some rows or none. The unfiltered cache
-                    // snapshot must not keep deciding what's on screen once the live data is in,
-                    // or a filter matching nothing would stay masked by the cache's stale content.
-                    // Gated on viewModel.transactionsLoaded instead of a per-view "seen Loading"
-                    // latch: that latch is reset per view but a late subscriber to the singleton
-                    // service's cachedIn() Pager (e.g. this view recreated after a bottom-nav tab
-                    // swap, once the Pager has already settled once) gets a synthesized catch-up
-                    // Insert.Refresh carrying the current settled LoadStates and never replays the
-                    // historical Loading transition, so the latch could never flip and the swap
-                    // would never fire. transactionsLoaded is flipped exactly when the service's
-                    // data source becomes authoritative and is not reset per view, so a late
-                    // subscriber reads the right value immediately. The service emits nothing
-                    // while its data source is still Empty, so a NotLoading refresh here always
-                    // comes from a settled Room generation, never a startup placeholder.
-                    // Keeping one ConcatAdapter instance avoids the "cannot find wrapper"
-                    // crash from ConcatAdapterController.
-                    if (cacheAdapterAttached &&
-                        loadStates.refresh is LoadState.NotLoading &&
-                        viewModel.transactionsLoaded.value) {
-                        log.info("STARTUP swapping to live adapter: {} items at {}",
-                            liveAdapter.itemCount, System.currentTimeMillis())
-                        val lm = binding.walletTransactionsList.layoutManager as LinearLayoutManager
-                        val scrollState = lm.onSaveInstanceState()
-                        concatAdapter.removeAdapter(cacheAdapter)
-                        concatAdapter.addAdapter(liveAdapter)
-                        cacheAdapterAttached = false
-                        lm.onRestoreInstanceState(scrollState)
-                    }
+                    lastRefreshState = loadStates.refresh
+                    // Swap/loading/empty decision: see transactionsListPolicy's KDoc for why
+                    // these particular inputs and this particular gating.
+                    applyListPolicy(viewModel.isBuildingCache.value)
 
                     val isRefreshing = loadStates.refresh is LoadState.Loading
-                    val cacheHasItems = cacheAdapterAttached && cacheHasRows
-                    // Only show the loading spinner when there's nothing to display yet.
-                    val isLoading = isRefreshing && liveAdapter.itemCount == 0 && !cacheHasItems
-                    val isEmpty = viewModel.transactionsLoaded.value &&
-                        loadStates.refresh is LoadState.NotLoading &&
-                        liveAdapter.itemCount == 0 && !cacheHasItems
-
                     if (!isRefreshing && liveAdapter.itemCount > 0 && firstPageLoadStartTime > 0L) {
                         log.info("STARTUP first live items visible: {}ms from onViewCreated, {}ms from first-load-start ({} items)",
                             System.currentTimeMillis() - onViewCreatedTime,
@@ -459,11 +484,6 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
                             liveAdapter.itemCount)
                         firstPageLoadStartTime = -1L // prevent re-logging on subsequent invalidations
                     }
-
-                    val buildingFromScratch = viewModel.isBuildingCache.value &&
-                        liveAdapter.itemCount == 0 && !cacheHasItems
-                    binding.loading.isVisible = isLoading || buildingFromScratch
-                    if (isEmpty && header.isEmpty()) showEmptyView() else showTransactionList()
                 }
         }
 
@@ -471,8 +491,13 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
         // from scratch (no rows displayed yet). If rows are already visible, suppress the
         // overlay so the existing list stays on screen during background rebuilds.
         viewModel.isBuildingCache.observe(viewLifecycleOwner) { building ->
-            val hasRows = liveAdapter.itemCount > 0 || (cacheAdapterAttached && cacheHasRows)
-            binding.loading.isVisible = building && !hasRows
+            // Re-run the same policy loadStateFlow's collector uses (with its own spinner-only
+            // formula this is the only other write site touching loading/empty-list visibility,
+            // and it previously never called showEmptyView()/showTransactionList() at all) so a
+            // rebuild that completes without a fresh loadStateFlow emission still lands on the
+            // correct loading/empty state instead of leaving the screen at whatever that
+            // emission last decided.
+            applyListPolicy(building)
             if (!building && pendingManualRefresh) {
                 pendingManualRefresh = false
                 Toast.makeText(requireContext(), R.string.history_refresh_complete, Toast.LENGTH_SHORT).show()
@@ -740,15 +765,16 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
         binding.walletTransactionsList.scrollToPosition(0)
     }
 
-    /** Names the active filter on the Filter button itself, e.g. "Filter: Received". */
-    private fun updateFilterButtonLabel(direction: TxFilterType) {
-        binding.transactionFilterBtn.text = when (direction) {
-            TxFilterType.ALL -> getString(R.string.explore_filter)
-            TxFilterType.SENT -> getString(R.string.filter_button_label, getString(R.string.sent_transactions))
-            TxFilterType.RECEIVED ->
-                getString(R.string.filter_button_label, getString(R.string.received_transactions))
-            TxFilterType.GIFT_CARD ->
-                getString(R.string.filter_button_label, getString(R.string.explore_filter_gift_cards))
+    /**
+     * Names the active filter on the Filter button itself: "Filter" with everything
+     * offered checked, "Filter: Received" with one category, "Filter (3)" with several.
+     */
+    private fun updateFilterButtonLabel(state: TxFilterUiState) {
+        val selected = state.selectedOffered
+        binding.transactionFilterBtn.text = when {
+            state.allSelected -> getString(R.string.explore_filter)
+            selected.size == 1 -> getString(R.string.filter_button_label, getString(selected.single().titleRes()))
+            else -> getString(R.string.filter_button_label_count, selected.size)
         }
     }
 
@@ -947,3 +973,60 @@ internal fun needsNewName(errorMessage: String?): Boolean = errorMessage != null
         errorMessage.contains(Regex("does not have .* as a contender")) ||
         errorMessage.contains("missing domain document for ")
     )
+
+/** [transactionsListPolicy]'s swap/loading/empty decision for the current loadStateFlow emission. */
+internal data class TransactionsListPolicy(
+    val swapToLive: Boolean,
+    val isLoading: Boolean,
+    val isEmpty: Boolean
+)
+
+/**
+ * Pure cache→live handoff and loading/empty-view policy for the transaction history list, as a
+ * function of the inputs that arrive independently in `WalletTransactionsFragment`: the cache
+ * list's commit ([cacheHasRows]), the live Pager's settled state ([refreshState]), the
+ * service-wide "live data source is authoritative" latch ([transactionsLoaded]), the cache
+ * rebuild flag ([isBuildingCache]), the per-view attachment state ([cacheAdapterAttached]), the
+ * live adapter's row count ([liveItemCount]) and whether the header is empty ([headerIsEmpty]).
+ * Extracted so it can be host-unit-tested without a Fragment/Robolectric view harness.
+ *
+ * [swapToLive] fires as soon as the live (filter-aware) Pager has its first settled answer for
+ * the current filter — whether that answer is some rows or none — while the cache adapter is
+ * still attached. The unfiltered cache snapshot must not keep deciding what's on screen once the
+ * live data is in, or a filter matching nothing would stay masked by the cache's stale content.
+ * It is gated on [transactionsLoaded] instead of a per-view "seen Loading" latch: that latch is
+ * reset per view, but a late subscriber to the singleton service's `cachedIn()` Pager (e.g. this
+ * view recreated after a bottom-nav tab swap, once the Pager has already settled once) gets a
+ * synthesized catch-up `Insert.Refresh` carrying the current settled LoadStates and never replays
+ * the historical Loading transition, so the latch could never flip and the swap would never fire.
+ * [transactionsLoaded] is flipped exactly when the service's data source becomes authoritative
+ * and is not reset per view, so a late subscriber reads the right value immediately. The service
+ * emits nothing while its data source is still Empty, so a `NotLoading` refresh here always comes
+ * from a settled Room generation, never a startup placeholder.
+ *
+ * [isLoading] and [isEmpty] both treat the cache as already detached in the same evaluation that
+ * [swapToLive] fires, mirroring the Fragment applying the swap before it re-reads
+ * `cacheAdapterAttached` — otherwise a filter settling empty on a cache that still has rows would
+ * report neither loading nor empty for one extra emission.
+ */
+internal fun transactionsListPolicy(
+    cacheAdapterAttached: Boolean,
+    cacheHasRows: Boolean,
+    refreshState: LoadState,
+    transactionsLoaded: Boolean,
+    isBuildingCache: Boolean,
+    liveItemCount: Int,
+    headerIsEmpty: Boolean
+): TransactionsListPolicy {
+    val swapToLive = cacheAdapterAttached && refreshState is LoadState.NotLoading && transactionsLoaded
+    val cacheHasItems = cacheAdapterAttached && !swapToLive && cacheHasRows
+    val isRefreshing = refreshState is LoadState.Loading
+    // Only show the loading spinner/overlay when there's nothing to display yet.
+    val isLoading = (isRefreshing || isBuildingCache) && liveItemCount == 0 && !cacheHasItems
+    val isEmpty = transactionsLoaded &&
+        refreshState is LoadState.NotLoading &&
+        liveItemCount == 0 &&
+        !cacheHasItems &&
+        headerIsEmpty
+    return TransactionsListPolicy(swapToLive, isLoading, isEmpty)
+}

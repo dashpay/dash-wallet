@@ -39,6 +39,9 @@ public interface BlockchainService {
             + ".cancel_coins_received";
     public static final String ACTION_RESET_BLOCKCHAIN = BlockchainService.class.getPackage().getName()
             + ".reset_blockchain";
+    /** Applies the removals of unconfirmed transactions the user has asked for, without a restart. */
+    public static final String ACTION_APPLY_TX_REMOVALS = BlockchainService.class.getPackage().getName()
+            + ".apply_tx_removals";
     public static final String ACTION_WIPE_WALLET = BlockchainService.class.getPackage().getName()
             + ".wipe_wallet";
     public static final String ACTION_BROADCAST_TRANSACTION = BlockchainService.class.getPackage().getName()

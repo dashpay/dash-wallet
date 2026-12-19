@@ -35,6 +35,7 @@ import org.dashfoundation.dashsdk.persistence.entities.AssetLockEntity
 import org.dashfoundation.dashsdk.persistence.entities.CoreAddressEntity
 import org.dashfoundation.dashsdk.persistence.entities.TxoEntity
 import org.dashfoundation.dashsdk.wallet.PlatformWalletManager
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -112,12 +113,13 @@ class CoinJoinShieldFundingTest {
         every { service.databaseOrNull() } returns db
         val cjTx = lockTx("cj")
         val bip44Tx = lockTx("bip44")
-        fun lock(tx: Transaction, status: Int) = AssetLockEntity(
+        val payee = ByteArray(43) { 0x55 }
+        fun lock(tx: Transaction, status: Int, recipient: ByteArray? = null) = AssetLockEntity(
             "${tx.txId}:0", walletId, tx.bitcoinSerialize(), fundingTypeRaw = 5,
-            identityIndexRaw = 0, amountDuffs = 900_000, statusRaw = status
+            identityIndexRaw = 0, amountDuffs = 900_000, statusRaw = status, shieldedRecipientRaw43 = recipient
         )
         every { db.assetLockDao().observeByWalletAndFundingType(walletId, 5) } returns
-            flowOf(listOf(lock(cjTx, 2), lock(bip44Tx, 1), lock(lockTx("old"), 4)))
+            flowOf(listOf(lock(cjTx, 2), lock(bip44Tx, 1, payee), lock(lockTx("old"), 4)))
         coEvery { db.accountDao().getByKey(walletId, ACCOUNT_TYPE_TAG_COIN_JOIN, 0) } returns listOf(
             AccountEntity(id = 7, walletId = walletId, accountType = 1, accountIndex = 0, accountTypeName = "CoinJoin")
         )
@@ -137,5 +139,8 @@ class CoinJoinShieldFundingTest {
         assertFalse(locks[1].pendingCoinJoinDrain)
         assertTrue(locks[1].resumable)
         assertFalse(locks[2].pendingCoinJoinDrain)
+        // The SDK-recorded recipient is carried, through the CoinJoin classification copy too.
+        assertNull(locks[0].shieldedRecipientRaw43)
+        assertArrayEquals(payee, locks[1].shieldedRecipientRaw43)
     }
 }

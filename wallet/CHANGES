@@ -1,4 +1,103 @@
 DashPay Wallet
+v12.1.1
+  Payments
+  - Basic mode now uses the same Payments screen as Advanced mode, without the Platform and Identity balances or Platform addresses (#1828)
+  - The bottom bar, the Home Send/Receive and Scan buttons, and Explore's Send Dash / Receive Dash open the Payments screen in both modes (#1828)
+  - Pay a DashPay user from a dash: link that names them; a contact is paid at their contact address (#1828)
+  - The profile sheet's Pay opens External Send for that contact (#1828)
+  - External Send picks the balance that matches the destination when that balance has funds (#1828)
+  - External Send's balance follows Autohide Balance (#1828)
+  - External Send asks for the PIN at or above the biometric limit (#1828)
+  - Payment requests and Bluetooth links still open the Send screen (#1828)
+  - The Receive tab reads "Shielded" (#1828)
+  - The numeric keypad and amount row follow the design and keep Continue visible at large font sizes (#1828)
+
+  Lock screen, shortcuts and widget
+  - Scan to Send opens External Send for Core and Shielded addresses, with balances hidden until the PIN (#1830)
+  - Scan to Send opens a Platform address or a DashConnect code after the PIN (#1830)
+  - A scanned link that names a DashPay user opens Quick Send, as other Core links do (#1830)
+  - Quick Receive shows the Core and Shielded tabs (#1830)
+
+  Shielded
+  - A shielded send or shield reports "Sent" without waiting for a full shielded sync, about 15 seconds sooner (#1829)
+
+  Startup
+  - An install missing its native libraries, such as one copied from another phone, shows a screen that sends the user to Google Play to reinstall, instead of crashing (#1717)
+
+  Support
+  - The Contact Support report summarises the SDK's storage files and takes the last block seen from the SDK (#1817)
+
+  Maintenance
+  - Every Google Play release keeps the 11.9.x version code (#1788)
+  - Translated the new strings into German, French, Italian, Polish, Russian, Portuguese and Spanish (#1832)
+
+v12.1.0
+  Includes everything in v11.9.3: the launcher balance widget hides the balance when Autohide Balance is on (#1646)
+
+  Advanced Send/Receive (#1804)
+  - An Advanced mode switch in Settings (#1675)
+  - In Advanced mode, one Payments screen sends, receives and moves Dash between the Core, Shielded, Platform and Identity balances (#1677)
+  - Receive into any balance with its own QR code and address (#1677)
+  - Send to an outside address from any balance (#1680)
+  - Transfer between your own balances (#1683)
+  - The basic Payments screen keeps its Internal tab, and the selected tab survives a restart (#1816)
+  - Show a fee and total for Platform and Identity sends (#1811)
+  - Size the Core → Core fee and Max like the Send screen (#1801)
+  - Say why Continue is blocked, and check the minimum amount when it is entered (#1807)
+  - Share the payment request, not the bare address, after Specify amount (#1808)
+
+  History
+  - Show shielded-pool activity in the Home history (#1690)
+  - Filter the Home history by several types at once, as on iOS (#1800)
+  - Remove an unconfirmed transaction the network does not have (#1805)
+
+  Shielded
+  - The shielded balance stays visible after a spend, as on iOS (#1724)
+
+  Sending
+  - Pay the network's 100 duffs/byte fee rate, with resized fee reserves, so payments go through when the network is busy (#1796)
+  - Fixed payments and gift cards are limited to what the SDK can actually send (#1802)
+  - Withdrawals from Platform pay 144 duffs/byte; Shielded → Core Max is what the recipient receives (#1815)
+
+  Explore Dash
+  - Show CTX gift card barcodes in the format the API returns (#1688)
+  - Draw the gift card barcode on a white panel in dark mode (#1744)
+  - A cancelled barcode render no longer shows an error (#1747)
+
+  Maintenance
+  - Updated to Dash Platform Kotlin SDK 5.2.0-int04 (#1796, #1802, #1815)
+  - The DEX amount screen uses the shared amount entry page (#1678)
+  - Devnet builds reject a malformed sakuraCorePort; other builds ignore it (#1661)
+  - Translated the new strings into German, French, Italian, Polish, Russian, Portuguese and Spanish (#1821)
+
+v12.0.3
+  Sending
+  - Retry a payment-request preview that was refused while the wallet was syncing (#1714)
+  - Let a send through once the wallet's first scan is finished, even while it is catching up (#1721)
+  - Report a send that was refused for a stale funding reservation as not broadcast, so it can be retried (#1548)
+
+  Home & sync
+  - The balance header falls back to the saved balance, not the one from launch (#1718)
+  - The sync service is not stopped for idleness while the app is open (#1719)
+  - Restart SPV after a teardown that outlived its stop (#1725)
+  - Ask for quorum keys again when the SDK had not started yet (#1730)
+  - Load the wallet off the main thread on every launch; screens stay responsive while a large wallet loads (#1765, #1772)
+  - The Create / Recover welcome page no longer flashes on a launch that opens the wallet (#1785)
+  - The dashj wallet no longer writes transaction history rows after the cutover (#1762)
+  - The history reconcile check runs only while the app is on screen, never back to back (#1766)
+
+  DashPay
+  - Derive the wallet encryption key once per contacts pass (#1767)
+
+  Support
+  - Report Issue always opens the share chooser, even when part of the report cannot be collected (#1736)
+
+  Maintenance
+  - Updated to Dash Platform Kotlin SDK 5.1.0-int43 and dashj-platform 5.1.0 for Platform 5.1 (#1742, #1782)
+  - Removed Conscrypt, clearing the Google Play 16 KB page size warning (#1712)
+  - Release builds write native debug symbols for Play Console (#1686)
+  - A release version of dashj-platform is always taken from Maven Central, never from a local Maven copy (#1782)
+
 v12.0.2
   Includes everything in v11.9.2: DashConnect on mainnet with the v2 one-QR flow, the redesigned approve sheet and Connections page, and the removal of the CrowdNode integration (#1604, #1662, #1664, #1670, #1674)
 
@@ -92,6 +191,14 @@ v12.0.0-beta
 
   Maintenance
   - Support reports include the SDK's logs, and Tools has an opt-in dashj sync diagnostic
+
+v11.9.3
+  Widget
+  - The launcher balance widget hides the balance when Autohide Balance is on (#1646)
+
+  Maintenance
+  - Updated to dpp 5.1.0 (Platform protocol 15)
+  - Google Play releases are published as an app bundle (#1706)
 
 v11.9.2
   DashConnect

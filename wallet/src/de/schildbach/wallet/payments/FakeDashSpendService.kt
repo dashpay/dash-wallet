@@ -20,6 +20,7 @@ package de.schildbach.wallet.payments
 import android.net.Uri
 import org.bitcoinj.core.Address
 import org.bitcoinj.core.Coin
+import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.core.Transaction
 import org.bitcoinj.core.TransactionOutput
 import org.bitcoinj.wallet.CoinSelector
@@ -31,7 +32,6 @@ import org.dash.wallet.common.services.PaymentRecoveryMetadata
 import org.dash.wallet.common.services.SendPaymentService
 import org.dash.wallet.common.services.WalletSession
 import org.dash.wallet.common.transactions.TxInfo
-import java.util.function.Consumer
 import java.util.function.Predicate
 import javax.inject.Inject
 
@@ -48,16 +48,14 @@ class FakeDashSpendService @Inject constructor(
         amount: Coin,
         coinSelector: CoinSelector?,
         emptyWallet: Boolean,
-        beforeSending: Consumer<Transaction>?,
         canSendLockedOutput: Predicate<TransactionOutput>?,
         originWallet: Wallet?
-    ): Transaction {
+    ): Sha256Hash {
         return realService.sendCoins(
             address,
             amount,
             coinSelector,
             emptyWallet,
-            beforeSending,
             canSendLockedOutput,
             originWallet
         )
@@ -75,6 +73,14 @@ class FakeDashSpendService @Inject constructor(
     ): String {
         return realService.sendCoins(address, amount, emptyWallet, session)
     }
+
+    override suspend fun sendFeeReserve() = realService.sendFeeReserve()
+
+    override suspend fun maxSendable() = realService.maxSendable()
+
+    override suspend fun paysWithinMaxSendable() = realService.paysWithinMaxSendable()
+
+    override fun observeMaxSendableReadable() = realService.observeMaxSendableReadable()
 
     override suspend fun estimateNetworkFee(
         address: Address,
@@ -102,16 +108,17 @@ class FakeDashSpendService @Inject constructor(
         return if (dashUri.startsWith(DASH_SPEND_SCHEMA)) {
             val uri = Uri.parse(dashUri)
             val amount = Coin.valueOf(uri.getQueryParameter("amount")?.toLong() ?: 0)
-            val transaction = realService.sendCoins(
-                Address.fromBase58(walletDataProvider.networkParameters, "yiCvnqNp53bjCReThnPx8ttuhM7JXUUyfQ"),
-                amount,
-                originWallet = realService.walletOf(session)
+            // Paid as a plain dash: request to the fake merchant, through the real path: it
+            // returns the transaction on either side of the cutover, and records the order
+            // ([onTransactionCreated]) before anything is sent, as a real purchase does.
+            val fakeMerchant = Address.fromBase58(walletDataProvider.networkParameters, "yiCvnqNp53bjCReThnPx8ttuhM7JXUUyfQ")
+            realService.payWithDashUrlTx(
+                "dash:${fakeMerchant.toBase58()}?amount=${amount.toPlainString()}",
+                serviceName,
+                recovery,
+                session,
+                onTransactionCreated
             )
-            // Callers persist the order from this callback, so skipping it leaves a completed
-            // purchase with nothing for the details screen to load. Later than the real path,
-            // which calls it before submitting, but sendCoins gives no pre-send suspension point.
-            onTransactionCreated?.invoke(transaction.txId.toString())
-            transaction
         } else {
             realService.payWithDashUrlTx(dashUri, serviceName, recovery, session, onTransactionCreated)
         }

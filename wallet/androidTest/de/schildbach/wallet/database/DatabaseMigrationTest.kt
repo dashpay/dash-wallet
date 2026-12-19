@@ -73,7 +73,10 @@ open class DatabaseMigrationTest {
         AppDatabaseMigrations.migration18to19,
         AppDatabaseMigrations.migration19to20,
         AppDatabaseMigrations.migration20to21,
-        AppDatabaseMigrations.migration21to22
+        AppDatabaseMigrations.migration21to22,
+        AppDatabaseMigrations.migration22to23,
+        AppDatabaseMigrations.migration23to24,
+        AppDatabaseMigrations.migration24to25
     )
 
     @Rule
@@ -180,6 +183,73 @@ open class DatabaseMigrationTest {
             assertEquals(txMetadata, savedTxMetadata)
         }
 
+        db.close()
+    }
+
+    /**
+     * 22 → 23 adds `tx_display_cache.source` (0 = L1, 1 = shielded activity). An existing
+     * row must survive as an L1 row and the migrated schema must match the exported 23.json.
+     */
+    @Test
+    @Throws(IOException::class)
+    fun migrate22to23() {
+        testHelper.createDatabase(TEST_DB_NAME, 22).apply {
+            val values = ContentValues()
+            values.put("rowId", "ab".repeat(32))
+            values.put("title", "Received")
+            values.put("valueSatoshis", 100L)
+            values.put("iconType", 0)
+            values.put("iconBgType", 0)
+            values.put("statusText", "")
+            values.put("comment", "")
+            values.put("transactionAmount", 1)
+            values.put("time", 500L)
+            values.put("hasErrors", 0)
+            values.put("filterFlags", 2)
+            insert("tx_display_cache", SQLiteDatabase.CONFLICT_REPLACE, values)
+            close()
+        }
+
+        val db = testHelper.runMigrationsAndValidate(TEST_DB_NAME, 23, true, AppDatabaseMigrations.migration22to23)
+        db.query("SELECT source FROM tx_display_cache").use { cursor ->
+            assert(cursor.moveToFirst())
+            assert(cursor.getInt(0) == 0)
+        }
+        db.close()
+    }
+
+    /**
+     * 23 → 24 adds `tx_display_cache.routeLabel` (null) and `signless` (0). An existing
+     * row must survive with no route and signed, and the migrated schema must match the
+     * exported 24.json.
+     */
+    @Test
+    @Throws(IOException::class)
+    fun migrate23to24() {
+        testHelper.createDatabase(TEST_DB_NAME, 23).apply {
+            val values = ContentValues()
+            values.put("rowId", "ab".repeat(32))
+            values.put("title", "Received")
+            values.put("valueSatoshis", 100L)
+            values.put("iconType", 0)
+            values.put("iconBgType", 0)
+            values.put("statusText", "")
+            values.put("comment", "")
+            values.put("transactionAmount", 1)
+            values.put("time", 500L)
+            values.put("hasErrors", 0)
+            values.put("filterFlags", 2)
+            values.put("source", 0)
+            insert("tx_display_cache", SQLiteDatabase.CONFLICT_REPLACE, values)
+            close()
+        }
+
+        val db = testHelper.runMigrationsAndValidate(TEST_DB_NAME, 24, true, AppDatabaseMigrations.migration23to24)
+        db.query("SELECT routeLabel, signless FROM tx_display_cache").use { cursor ->
+            assert(cursor.moveToFirst())
+            assert(cursor.isNull(0))
+            assert(cursor.getInt(1) == 0)
+        }
         db.close()
     }
 

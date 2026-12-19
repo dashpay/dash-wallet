@@ -70,6 +70,7 @@ class TransactionResultActivity : LockScreenActivity() {
         private const val EXTRA_PAYEE_VERIFIED_BY = "payee_verified_by"
         private const val EXTRA_USER_DATA = "user_data"
         private const val STATE_PENDING_FINISH = "pending_finish_on_sheet_dismiss"
+        private const val EXTRA_SWEEP = "sweep"
 
         @JvmStatic
         fun createIntent(
@@ -109,6 +110,49 @@ class TransactionResultActivity : LockScreenActivity() {
             }
         }
 
+        /**
+         * For a paper-wallet sweep: built and signed by dashj, never by the SDK, so after the
+         * cutover the sheet does not wait for an SDK row the SDK need never write.
+         */
+        @JvmStatic
+        fun createSweepIntent(context: Context, transaction: Transaction, userAuthorized: Boolean): Intent =
+            createIntent(context, null, transaction, userAuthorized).putExtra(EXTRA_SWEEP, true)
+
+        /**
+         * For a send that reports only its txid (no dashj [Transaction] in hand), e.g. an SDK-built
+         * asset lock. [txId] is the transaction hash as [Transaction.getTxId] returns it
+         * (`Sha256Hash.wrap` of the display-order hex).
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun createIntent(
+            context: Context,
+            txId: Sha256Hash,
+            userAuthorized: Boolean,
+            userData: UsernameSearchResult? = null
+        ): Intent {
+            return Intent(context, TransactionResultActivity::class.java).apply {
+                putExtra(EXTRA_TX_ID, txId)
+                putExtra(EXTRA_USER_AUTHORIZED, userAuthorized)
+                if (userData != null) putExtra(EXTRA_USER_DATA, userData)
+            }
+        }
+
+        /**
+         * The result of a send that reports only its txid, from a screen that was started with
+         * [action] (which decides where closing the result goes).
+         */
+        @JvmStatic
+        fun createIntent(
+            context: Context,
+            action: String?,
+            txId: Sha256Hash,
+            userAuthorized: Boolean,
+            userData: UsernameSearchResult?
+        ): Intent {
+            return createIntent(context, txId, userAuthorized, userData).apply { setAction(action) }
+        }
+
         @JvmStatic
         fun createIntent(context: Context, action: String?, transaction: Transaction, userAuthorized: Boolean,
                          userData: UsernameSearchResult?): Intent {
@@ -136,6 +180,8 @@ class TransactionResultActivity : LockScreenActivity() {
     // configuration change (rotation) re-arms the lifecycle callback and dismissing the recreated
     // sheet still exits the flow instead of stranding the user on this screen.
     private var pendingFinishOnSheetDismiss = false
+    /** The SDK sheet has been bound in this activity instance ([bindSdkSheet]). */
+    private var sdkSheetBound = false
     private lateinit var binding: ActivitySuccessfulTransactionBinding
     private lateinit var contentBinding: TransactionResultContentBinding
     @Inject
@@ -178,7 +224,13 @@ class TransactionResultActivity : LockScreenActivity() {
             DashPayUserBottomSheet.newInstance(it).show(this)
         }
 
-        viewModel.init(txId)
+        // A send's result: after the cutover the SDK made it, so the sheet waits for the SDK row.
+        // A sweep is dashj's, and is shown from dashj when the SDK does not hold it or cannot be read.
+        val sweep = intent.getBooleanExtra(EXTRA_SWEEP, false)
+        viewModel.init(txId, awaitSdkRow = !sweep, dashjAuthored = sweep)
+        // Whichever source serves the sheet, and before it has: closing never waits for it.
+        binding.transactionCloseBtn.setOnClickListener { onTransactionDetailsDismiss() }
+        contentBinding.reportIssueCard.setOnClickListener { showReportIssue() }
 
         viewModel.transaction.filterNotNull().observe(this) { tx ->
             transactionResultViewBinder.setTransactionIcon(R.drawable.check_animated)
@@ -206,53 +258,51 @@ class TransactionResultActivity : LockScreenActivity() {
             }
         }
 
-        // Bug A (parity with TransactionDetailsDialogFragment): the tx is NOT in
-        // the dashj wallet (post-cutover SDK-only tx) — bind the neutral SDK
-        // detail instead of leaving the sheet blank. Metadata (tax category,
-        // private memo) is txid-keyed and works unchanged.
-        viewModel.sdkTxDetail.filterNotNull().observe(this) { detail ->
-            transactionResultViewBinder.bindSdkDetail(detail)
-
-            // SDK top-up: swap the OP_RETURN row's pending label for
-            // "Platform credits" once the credits have landed.
-            lifecycleScope.launch {
-                viewModel.sdkTopUpCredited(txId)?.let { credited ->
-                    transactionResultViewBinder.setSdkTopUpState(error = false, completed = credited)
-                }
-            }
-            contentBinding.openExplorerCard.setOnClickListener {
-                viewOnExplorerByTxId(detail.txIdDisplayHex)
-            }
-            contentBinding.taxCategoryLayout.setOnClickListener { viewOnTaxCategory() }
-            contentBinding.reportIssueCard.setOnClickListener { showReportIssue() }
-            binding.transactionCloseBtn.setOnClickListener { onTransactionDetailsDismiss() }
-            transactionResultViewBinder.setOnRescanTriggered { rescanBlockchain() }
-
-            viewModel.transactionMetadata.observe(this) { metadata ->
-                if (metadata != null &&
-                    metadata.txId.toString().equals(detail.txIdDisplayHex, ignoreCase = true)
-                ) {
-                    transactionResultViewBinder.setTransactionMetadata(metadata)
-                }
+        // Served from the SDK store (after the cutover, every send): bound again whenever the
+        // detail, its fiat rate or its contact changes. Metadata (tax category, private memo) is
+        // txid-keyed and works unchanged.
+        viewModel.sdkTxSheet.filterNotNull().observe(this) { sheet ->
+            bindSdkSheet(txId, sheet)
+        }
+        viewModel.transactionMetadata.observe(this) { metadata ->
+            val detail = viewModel.sdkTxDetail.value ?: return@observe
+            if (metadata.txId.toString().equals(detail.txIdDisplayHex, ignoreCase = true)) {
+                transactionResultViewBinder.setTransactionMetadata(metadata)
             }
         }
 
+        // A top-up's Platform-credits row on the dashj sheet, from the view model's one state
+        // (the SDK sheet's comes with its sheet).
+        viewModel.topUpCreditedState.observe(this) { paintDashjTopUpState() }
+    }
 
-        viewModel.topUpStatus(txId).observe(this) { topUp ->
-            lifecycleScope.launch {
-                // Legacy top-ups have a `topups` row; SDK top-ups don't —
-                // their credited state comes from the SDK's recovery queue
-                // (lock still queued = pending, gone = credited).
-                viewModel.topUpComplete = topUp?.used() == true ||
-                    (topUp == null && viewModel.sdkTopUpCredited(txId) == true)
-                transactionResultViewBinder.setSentToReturn(
-                    viewModel.transaction.value?.versionShort ?: Transaction.SPECIAL_VERSION,
-                    viewModel.transaction.value?.type ?: Transaction.Type.TRANSACTION_ASSET_LOCK,
-                    viewModel.topUpError,
-                    viewModel.topUpComplete
-                )
-            }
+    private fun bindSdkSheet(txId: Sha256Hash, sheet: TransactionResultViewModel.SdkTxSheet) {
+        if (!sdkSheetBound) {
+            // Once, as the dashj path does: a later icon (a gift card's) is not replaced.
+            sdkSheetBound = true
+            transactionResultViewBinder.setTransactionIcon(R.drawable.check_animated)
         }
+        transactionResultViewBinder.bindSdkDetail(sheet.detail, sheet.contact, sheet.exchangeRate)
+        // A top-up's Platform-credits row: the sheet carries its credited state, kept current.
+        sheet.topUpCredited?.let { credited ->
+            transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, credited)
+        }
+        transactionResultViewBinder.setPaymentMemo(
+            intent.getStringExtra(EXTRA_PAYMENT_MEMO),
+            intent.getStringExtra(EXTRA_PAYEE_VERIFIED_BY)
+        )
+        contentBinding.openExplorerCard.setOnClickListener {
+            viewOnExplorerByTxId(sheet.detail.txIdDisplayHex)
+        }
+        contentBinding.taxCategoryLayout.setOnClickListener { viewOnTaxCategory() }
+        contentBinding.reportIssueCard.setOnClickListener { showReportIssue() }
+        contentBinding.addPrivateMemoBtn.setOnClickListener {
+            PrivateMemoDialog().apply {
+                arguments = bundleOf(PrivateMemoDialog.TX_ID_ARG to txId)
+            }.show(supportFragmentManager, "private_memo")
+        }
+        binding.transactionCloseBtn.setOnClickListener { onTransactionDetailsDismiss() }
+        transactionResultViewBinder.setOnRescanTriggered { rescanBlockchain() }
     }
 
     private fun finishInitialization(tx: Transaction, dashPayProfile: DashPayProfile?) {
@@ -274,14 +324,25 @@ class TransactionResultActivity : LockScreenActivity() {
         }.show(this)
     }
 
+    /**
+     * The dashj sheet's Platform-credits row: pending until the view model's state says credited,
+     * so a state that cannot be read never shows credits that may not have landed.
+     */
+    private fun paintDashjTopUpState() {
+        val tx = viewModel.transaction.value ?: return
+        transactionResultViewBinder.setSentToReturn(
+            tx.versionShort,
+            tx.type,
+            viewModel.topUpError,
+            viewModel.topUpCreditedState.value == true
+        )
+    }
+
     private fun initiateTransactionBinder(tx: Transaction, dashPayProfile: DashPayProfile?) {
         val payeeName = intent.getStringExtra(EXTRA_PAYMENT_MEMO)
         val payeeVerifiedBy = intent.getStringExtra(EXTRA_PAYEE_VERIFIED_BY)
-        // Bug A: hand the binder the SDK direction/amount override (non-null only
-        // post-cutover, when the held dashj wallet misreads an SDK-authored send).
-        transactionResultViewBinder.bind(
-            tx, dashPayProfile, payeeName, payeeVerifiedBy, viewModel.sdkDirectionOverride.value
-        )
+        transactionResultViewBinder.bind(tx, dashPayProfile, payeeName, payeeVerifiedBy)
+        paintDashjTopUpState()
         binding.transactionCloseBtn.setOnClickListener {
             onTransactionDetailsDismiss()
         }
@@ -363,12 +424,14 @@ class TransactionResultActivity : LockScreenActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        // Waiting for the wallet load: super saved the state this screen was created with.
+        if (skippedWalletSetup) return
         outState.putBoolean(STATE_PENDING_FINISH, pendingFinishOnSheetDismiss)
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        if (finishedForNoWallet) return // never created the view model or the binder
+        if (skippedWalletSetup) return // never created the view model or the binder
 
         // onCreateWithWallet() also returns before creating the binder when the intent has no tx id
         if (::transactionResultViewBinder.isInitialized) {

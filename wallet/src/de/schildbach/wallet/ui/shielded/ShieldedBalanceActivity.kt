@@ -181,14 +181,14 @@ class ShieldedBalanceActivity : LockScreenActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (finishedForNoWallet) return
+        if (skippedWalletSetup) return
         if (screen == SCREEN_TRANSFER) {
             transferExecutor.setTransferUiVisible(this, true)
         }
     }
 
     override fun onPause() {
-        if (!finishedForNoWallet) transferExecutor.setTransferUiVisible(this, false)
+        if (!skippedWalletSetup) transferExecutor.setTransferUiVisible(this, false)
         super.onPause()
     }
 
@@ -200,7 +200,7 @@ class ShieldedBalanceActivity : LockScreenActivity() {
      * onResume — can never clear the NEW screen's visibility.
      */
     override fun onDestroy() {
-        if (!finishedForNoWallet) transferExecutor.setTransferUiVisible(this, false)
+        if (!skippedWalletSetup) transferExecutor.setTransferUiVisible(this, false)
         super.onDestroy()
     }
 

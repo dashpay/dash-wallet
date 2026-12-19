@@ -17,6 +17,10 @@
 
 package de.schildbach.wallet.service
 
+import de.schildbach.wallet.database.dao.planSeed
+import de.schildbach.wallet.database.entity.TxGroupCacheEntry
+import io.mockk.every
+import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,7 +29,7 @@ import org.junit.Test
 
 /**
  * Host-JVM tests for the two display-cache rebuild decisions
- * ([dashjRebuildWouldEraseHistory] and [decideCacheRebuild]) — the pure cores
+ * ([dashjMayWriteDisplayRows] and [decideCacheRebuild]) — the pure cores
  * of [TxDisplayCacheService.forceRebuildTransactionCache] and its
  * sync-complete completeness check.
  *
@@ -41,29 +45,170 @@ class TxDisplayCacheRebuildGuardTest {
     // ── The rebuild guard (fix 1) ─────────────────────────────────────
 
     @Test
-    fun postCutoverRebuildOnAHeldDashjWalletIsRefused() {
-        assertTrue(dashjRebuildWouldEraseHistory(cutoverCommitted = true, dashjTxCount = 0))
+    fun postCutoverRebuildFromDashjIsRefused() {
+        // Whatever the held wallet holds: every SDK send is bridged into it, so it is
+        // not empty, and a rebuild would re-render each of them from dashj's view.
+        assertFalse(dashjMayWriteDisplayRows(cutoverCommitted = true))
     }
 
     @Test
-    fun preCutoverRebuildIsAllowedEvenWithAnEmptyWallet() {
-        // Nothing to erase and nothing to rebuild — but the refusal must be
-        // scoped to the cutover, not to emptiness, or a fresh pre-cutover
-        // wallet would stop rebuilding as it syncs.
-        assertFalse(dashjRebuildWouldEraseHistory(cutoverCommitted = false, dashjTxCount = 0))
+    fun preCutoverRebuildIsAllowed() {
+        // The refusal is scoped to the cutover, or a fresh pre-cutover wallet would
+        // stop rebuilding as it syncs.
+        assertTrue(dashjMayWriteDisplayRows(cutoverCommitted = false))
     }
 
     @Test
-    fun postCutoverRebuildIsAllowedWhileDashjStillHoldsTransactions() {
-        // The window between the cutover commit and the dashj wallet being
-        // emptied: dashj can still rebuild what it holds, so the refusal must
-        // not be on the cutover flag alone.
-        assertFalse(dashjRebuildWouldEraseHistory(cutoverCommitted = true, dashjTxCount = 28_291))
+    fun emptyCacheRebuildSeedsFromDashjOnlyUntilTheFirstSdkSyncFinished() {
+        assertEquals(DashjRebuildMode.REPLACE, dashjRebuildMode(cutoverCommitted = false, postCutoverCheckDone = false))
+        // The upgrade launch: add what is missing, replace nothing.
+        assertEquals(
+            DashjRebuildMode.SEED_MISSING,
+            dashjRebuildMode(cutoverCommitted = true, postCutoverCheckDone = false)
+        )
+        // From then on the SDK is the only source.
+        assertEquals(DashjRebuildMode.NONE, dashjRebuildMode(cutoverCommitted = true, postCutoverCheckDone = true))
     }
 
     @Test
-    fun preCutoverRebuildIsAllowedWithAPopulatedWallet() {
-        assertFalse(dashjRebuildWouldEraseHistory(cutoverCommitted = false, dashjTxCount = 12))
+    fun groupRowTakesItsFirstMembersMemo() {
+        fun member(groupId: String, txId: String, order: Int, type: String = TxGroupCacheEntry.TYPE_COINJOIN) =
+            TxGroupCacheEntry(groupId, txId, type, "2026-03-01", order)
+        val memos = mapOf("a" to "first", "b" to "second", "c" to "single")
+        val plan = planGroupMemoUpdates(
+            listOf(
+                member("coinjoin_2026-03-01", "a", 0),
+                // Not the first member: the group row does not show its memo.
+                member("coinjoin_2026-03-01", "b", 1),
+                // A single-transaction entry is not a group; its own row is decorated by id.
+                member("c", "c", 0, TxGroupCacheEntry.TYPE_SINGLE)
+            )
+        ) { memos[it] ?: "" }
+        assertEquals(mapOf("coinjoin_2026-03-01" to "first"), plan)
+        // A cleared memo clears the group row's.
+        assertEquals(
+            mapOf("coinjoin_2026-03-01" to ""),
+            planGroupMemoUpdates(listOf(member("coinjoin_2026-03-01", "x", 0))) { "" }
+        )
+    }
+
+    private fun seedMember(groupId: String, txId: String, order: Int, type: String = TxGroupCacheEntry.TYPE_COINJOIN) =
+        TxGroupCacheEntry(groupId, txId, type, "2026-03-01", order)
+
+    private fun seedRow(rowId: String) = mockk<de.schildbach.wallet.database.entity.TxDisplayCacheEntry> {
+        every { this@mockk.rowId } returns rowId
+    }
+
+    @Test
+    fun seedWithNothingGroupedYet_writesEverything() {
+        val memberships = listOf(
+            seedMember("coinjoin_2026-03-01", "a", 0),
+            seedMember("coinjoin_2026-03-01", "b", 1),
+            seedMember("c", "c", 0, TxGroupCacheEntry.TYPE_SINGLE)
+        )
+        val rows = listOf(seedRow("coinjoin_2026-03-01"), seedRow("c"))
+
+        val plan = planSeed(rows, memberships, existingGroupOf = emptyMap(), nextOrderOf = emptyMap())
+
+        assertEquals(memberships, plan.memberships)
+        assertEquals(rows, plan.rows)
+    }
+
+    @Test
+    fun seedDoesNotExtendAGroupTheSdkAlreadyShows() {
+        // The SDK pass already put "b" in the same group and wrote its row, which
+        // totals "b" alone. The seed cannot change that row, so it adds no members.
+        val memberships = listOf(
+            seedMember("coinjoin_2026-03-01", "a", 0),
+            seedMember("coinjoin_2026-03-01", "b", 1),
+            seedMember("s", "s", 0, TxGroupCacheEntry.TYPE_SINGLE)
+        )
+        val plan = planSeed(
+            listOf(seedRow("coinjoin_2026-03-01"), seedRow("s")),
+            memberships,
+            existingGroupOf = mapOf("b" to "coinjoin_2026-03-01"),
+            nextOrderOf = mapOf("coinjoin_2026-03-01" to 1),
+            groupsWithRow = setOf("coinjoin_2026-03-01")
+        )
+
+        // "a" is left for the SDK pass; the single is seeded as usual.
+        assertEquals(listOf(memberships[2]), plan.memberships)
+    }
+
+    @Test
+    fun seedJoiningAGroupWithoutItsRow_ordersItsMembersAfterTheExistingOnes() {
+        // "b" is in the group at sort order 0, and the group has no row.
+        val memberships = listOf(
+            seedMember("coinjoin_2026-03-01", "a", 0),
+            seedMember("coinjoin_2026-03-01", "b", 1),
+            seedMember("coinjoin_2026-03-01", "c", 2)
+        )
+        val plan = planSeed(
+            listOf(seedRow("coinjoin_2026-03-01")),
+            memberships,
+            existingGroupOf = mapOf("b" to "coinjoin_2026-03-01"),
+            nextOrderOf = mapOf("coinjoin_2026-03-01" to 1)
+        )
+
+        // "b" stays as it is; "a" and "c" follow it, so no two members share an order.
+        assertEquals(
+            listOf(seedMember("coinjoin_2026-03-01", "a", 1), seedMember("coinjoin_2026-03-01", "c", 2)),
+            plan.memberships
+        )
+        assertEquals(listOf("coinjoin_2026-03-01"), plan.rows.map { it.rowId })
+    }
+
+    @Test
+    fun seedDropsADashjGroupTheSdkGroupedUnderAnotherDay_rowIncluded() {
+        // dashj has a, b and d on 03-01; the SDK pass already grouped a and b under 03-02.
+        val memberships = listOf(
+            seedMember("coinjoin_2026-03-01", "a", 0),
+            seedMember("coinjoin_2026-03-01", "b", 1),
+            seedMember("coinjoin_2026-03-01", "d", 2),
+            seedMember("coinjoin_2026-03-05", "e", 0),
+            seedMember("s", "s", 0, TxGroupCacheEntry.TYPE_SINGLE)
+        )
+        val rows = listOf(seedRow("coinjoin_2026-03-01"), seedRow("coinjoin_2026-03-05"), seedRow("s"))
+
+        val plan = planSeed(
+            rows,
+            memberships,
+            existingGroupOf = mapOf("a" to "coinjoin_2026-03-02", "b" to "coinjoin_2026-03-02"),
+            nextOrderOf = emptyMap()
+        )
+
+        // No row for the 03-01 group (it would total members it does not get), and
+        // "d" is left for the SDK pass. The unrelated group and the single are seeded.
+        assertEquals(listOf(memberships[3], memberships[4]), plan.memberships)
+        assertEquals(listOf("coinjoin_2026-03-05", "s"), plan.rows.map { it.rowId })
+    }
+
+    @Test
+    fun seedOfAGroupWhoseMembersAreAllMembersAlready_stillSeedsItsRow() {
+        // Memberships committed without their row (a process death in a version
+        // that wrote the two tables separately): the seed must bring the row back.
+        // The insert ignores a row that exists, so an intact group is unaffected.
+        val memberships = listOf(seedMember("coinjoin_2026-03-01", "a", 0))
+        val plan = planSeed(
+            listOf(seedRow("coinjoin_2026-03-01")),
+            memberships,
+            existingGroupOf = mapOf("a" to "coinjoin_2026-03-01"),
+            nextOrderOf = mapOf("coinjoin_2026-03-01" to 1)
+        )
+
+        assertEquals(emptyList<TxGroupCacheEntry>(), plan.memberships)
+        assertEquals(listOf("coinjoin_2026-03-01"), plan.rows.map { it.rowId })
+    }
+
+    @Test
+    fun unrenderedListsAreNeverWrittenAsAnEmptyWallet() {
+        // Rendered rows may be written in any mode.
+        DashjRebuildMode.values().forEach { assertTrue(canWriteRebuild(it, rendered = true)) }
+        // The first read failed (counted as NONE, nothing rendered) and the read under
+        // the lock succeeded: the rebuild renders and decides again, it does not write.
+        assertFalse(canWriteRebuild(DashjRebuildMode.REPLACE, rendered = false))
+        assertFalse(canWriteRebuild(DashjRebuildMode.SEED_MISSING, rendered = false))
+        assertTrue(canWriteRebuild(DashjRebuildMode.NONE, rendered = false))
     }
 
     // ── The completeness check (fix 2) ────────────────────────────────
@@ -337,5 +482,15 @@ class TxDisplayCacheRebuildGuardTest {
                 displayRowCount = 120
             ).action
         )
+    }
+
+    @Test
+    fun metadataDecoratesEveryChangedRowOnceDashjWritesNone() {
+        val changed = setOf("a", "b", "c")
+        // Before the cutover a row dashj rebuilt is not decorated a second time.
+        assertEquals(listOf("b", "c"), metadataDecorationTxIds(changed, setOf("a"), dashjWritesRows = true))
+        // After it nothing is rebuilt from dashj, so every changed row is.
+        assertEquals(listOf("a", "b", "c"), metadataDecorationTxIds(changed, emptySet(), dashjWritesRows = false))
+        assertEquals(listOf("a", "b", "c"), metadataDecorationTxIds(changed, setOf("a"), dashjWritesRows = false))
     }
 }

@@ -23,6 +23,8 @@ import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.PresentableTxMetadata
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.money.Coin
+import org.dash.wallet.common.transactions.TransactionCategory
 
 /**
  * @author Eric Britten
@@ -62,11 +64,53 @@ interface TransactionMetadataDao {
     )
     suspend fun loadPresentableMetadata(txIds: List<TxId>): Map<TxId, PresentableTxMetadata>
 
+    /**
+     * The stored historical exchange rate of each of [txIds] that has one (callers
+     * chunk below SQLite's 999-variable cap). A plain column read: it needs no
+     * loaded wallet, unlike [load]'s callers that fill in a default tax category.
+     */
+    @Query(
+        """SELECT txId, currencyCode, rate, timestamp FROM transaction_metadata
+        WHERE txId IN (:txIds) AND currencyCode IS NOT NULL AND rate IS NOT NULL"""
+    )
+    suspend fun loadHistoricalRates(txIds: List<TxId>): List<TxHistoricalRate>
+
     @Query("SELECT * FROM transaction_metadata WHERE timestamp <= :end and timestamp >= :start")
     fun observeByTimestampRange(start: Long, end: Long): Flow<List<TransactionMetadata>>
 
     @Query("UPDATE transaction_metadata SET taxCategory = :taxCategory WHERE txid = :txId")
     suspend fun updateTaxCategory(txId: TxId, taxCategory: TaxCategory)
+
+    /**
+     * Merges the fields a platform metadata document supplies into the row for [txId], in one
+     * statement and never its value: a null (or empty [memo], zero [timestamp]) keeps the
+     * stored field. A whole-row update of a row read earlier would put back a value and type
+     * corrected since.
+     */
+    @Query(
+        "UPDATE transaction_metadata SET " +
+            "type = COALESCE(:type, type), " +
+            "taxCategory = COALESCE(:taxCategory, taxCategory), " +
+            "currencyCode = COALESCE(:currencyCode, currencyCode), " +
+            "rate = COALESCE(:rate, rate), " +
+            "memo = CASE WHEN :memo = '' THEN memo ELSE :memo END, " +
+            "service = COALESCE(:service, service), " +
+            "timestamp = CASE WHEN :timestamp = 0 THEN timestamp ELSE :timestamp END " +
+            "WHERE txid = :txId"
+    )
+    suspend fun mergePlatformFields(
+        txId: TxId,
+        type: TransactionCategory?,
+        taxCategory: TaxCategory?,
+        currencyCode: String?,
+        rate: String?,
+        memo: String,
+        service: String?,
+        timestamp: Long
+    )
+
+    @Query("UPDATE transaction_metadata SET value = :value, type = :type WHERE txid = :txId")
+    suspend fun updateValueAndType(txId: TxId, value: Coin, type: TransactionCategory)
 
     @Query("UPDATE transaction_metadata SET timestamp = :timestamp WHERE txid = :txId")
     suspend fun updateSentTime(txId: TxId, timestamp: Long)
@@ -86,3 +130,9 @@ interface TransactionMetadataDao {
     @Query("DELETE FROM transaction_metadata")
     suspend fun clear()
 }
+
+/**
+ * One row of [TransactionMetadataDao.loadHistoricalRates]: fiat [rate] per DASH in
+ * [currencyCode], and the transaction's [timestamp] (ms).
+ */
+data class TxHistoricalRate(val txId: TxId, val currencyCode: String, val rate: String, val timestamp: Long = 0)

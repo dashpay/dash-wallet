@@ -49,6 +49,9 @@ interface AddressMetadataDao {
     @Query("DELETE FROM address_metadata")
     suspend fun clear()
 
+    @Query("SELECT * FROM address_metadata")
+    suspend fun loadAll(): List<AddressMetadata>
+
     @Query("SELECT COUNT(*) FROM address_metadata")
     suspend fun count(): Int
 }

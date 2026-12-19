@@ -23,8 +23,10 @@ import android.view.MenuItem
 import androidx.appcompat.app.AppCompatActivity
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.ActivityForgotPinBinding
+import org.dash.wallet.common.WalletLoadAware
 
-class ForgotPinActivity : AppCompatActivity() {
+/** Reads nothing from the wallet: created without waiting for the launch's wallet load. */
+class ForgotPinActivity : AppCompatActivity(), WalletLoadAware {
 
     companion object {
 

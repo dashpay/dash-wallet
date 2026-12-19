@@ -19,67 +19,59 @@ package de.schildbach.wallet.ui.main
 import android.os.Bundle
 import android.view.View
 import androidx.annotation.StyleRes
-import androidx.core.content.ContextCompat
-import androidx.fragment.app.DialogFragment
-import de.schildbach.wallet.transactions.TxFilterType
+import androidx.compose.runtime.collectAsState
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.dimensionResource
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.fragment.app.activityViewModels
+import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet_test.R
-import de.schildbach.wallet_test.databinding.DialogTransactionsFilterBinding
-import org.dash.wallet.common.ui.decorators.ListDividerDecorator
+import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.dialogs.OffsetDialogFragment
-import org.dash.wallet.common.ui.radio_group.IconSelectMode
-import org.dash.wallet.common.ui.radio_group.IconifiedViewItem
-import org.dash.wallet.common.ui.radio_group.RadioGroupAdapter
-import org.dash.wallet.common.ui.viewBinding
 
-class TransactionsFilterDialog(
-    private val selectedOption: TxFilterType,
-    private val clickListener: (TxFilterType, DialogFragment) -> Unit
-) : OffsetDialogFragment(R.layout.dialog_transactions_filter) {
+/**
+ * The Home history's multi-select "Filter transactions" sheet ([TransactionsFilterSheet]).
+ * It reads and changes the filter in the activity's [MainViewModel] directly, so every
+ * tap applies live and the sheet stays open until closed; a recreated sheet (rotation)
+ * shows the current selection.
+ */
+@AndroidEntryPoint
+class TransactionsFilterDialog : OffsetDialogFragment(R.layout.dialog_transactions_filter) {
     @StyleRes
     override val backgroundStyle: Int = R.style.PrimaryBackground
-    private val binding by viewBinding(DialogTransactionsFilterBinding::bind)
-    private val options = listOf(TxFilterType.ALL, TxFilterType.SENT, TxFilterType.RECEIVED, TxFilterType.GIFT_CARD)
+    override val expandToContent = true
+
+    private val viewModel by activityViewModels<MainViewModel>()
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
-
-        val adapter = RadioGroupAdapter(options.indexOf(selectedOption)) { _, index ->
-            clickListener.invoke(options[index], this)
-            dismiss()
-        }
-        val divider = ContextCompat.getDrawable(requireContext(), R.drawable.list_divider)!!
-        val decorator = ListDividerDecorator(
-            divider,
-            showAfterLast = false,
-            marginStart = resources.getDimensionPixelOffset(R.dimen.transaction_filter_separator_start)
-        )
-        binding.directionList.addItemDecoration(decorator)
-        binding.directionList.adapter = adapter
-        adapter.submitList(
-            options.map {
-                when (it) {
-                    TxFilterType.ALL -> IconifiedViewItem(
-                        getString(R.string.all_transactions),
-                        iconRes = R.drawable.ic_filter_all,
-                        iconSelectMode = IconSelectMode.None
-                    )
-                    TxFilterType.SENT -> IconifiedViewItem(
-                        getString(R.string.sent_transactions),
-                        iconRes = R.drawable.ic_filter_sent,
-                        iconSelectMode = IconSelectMode.None
-                    )
-                    TxFilterType.RECEIVED -> IconifiedViewItem(
-                        getString(R.string.received_transactions),
-                        iconRes = R.drawable.ic_filter_received,
-                        iconSelectMode = IconSelectMode.None
-                    )
-                    TxFilterType.GIFT_CARD -> IconifiedViewItem(
-                        getString(R.string.explore_filter_gift_cards),
-                        iconRes = R.drawable.ic_filter_gift_card,
-                        iconSelectMode = IconSelectMode.None
+        (view as ComposeView).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                val state by viewModel.txFilterState.collectAsState()
+                // The sheet expands to its content (expandToContent), which on a short screen
+                // or with large text can be taller than the window. Cap it below the usual
+                // top offset with a FINITE height (the screen's, not the view's measure spec,
+                // which may be unbounded) so the sheet's rows area scrolls instead of clipping.
+                val maxHeight = LocalConfiguration.current.screenHeightDp.dp -
+                    dimensionResource(org.dash.wallet.common.R.dimen.offset_dialog_margin_top)
+                // DashWalletTheme provides the night-aware LocalDashColors.
+                DashWalletTheme {
+                    TransactionsFilterSheet(
+                        state = state,
+                        onAll = viewModel::selectAllTxFilters,
+                        onToggle = viewModel::toggleTxFilter,
+                        onOnly = viewModel::selectOnlyTxFilter,
+                        onClose = ::dismiss,
+                        modifier = Modifier.heightIn(max = maxHeight)
                     )
                 }
             }
-        )
+        }
     }
 }

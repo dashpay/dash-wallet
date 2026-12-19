@@ -4,8 +4,10 @@ import android.content.Intent
 import android.os.Bundle
 import de.schildbach.wallet_test.databinding.ActivityPhrasewordcountBinding
 import org.dash.wallet.common.SecureActivity
+import org.dash.wallet.common.WalletLoadAware
 
-class SelectSecurityLevelActivity : SecureActivity() {
+/** Reads nothing from the wallet: created without waiting for the launch's wallet load. */
+class SelectSecurityLevelActivity : SecureActivity(), WalletLoadAware {
     private lateinit var binding: ActivityPhrasewordcountBinding
     private var selectedWordCount: Int = 12
 

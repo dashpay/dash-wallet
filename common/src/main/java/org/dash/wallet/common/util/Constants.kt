@@ -48,6 +48,14 @@ object Constants {
 
     /** Neutral mirror of dashj's `Transaction.DEFAULT_TX_FEE`. */
     val DEFAULT_TX_FEE: Dash = Dash.valueOf(1000)
+
+    /**
+     * Fee headroom to take off the balance when quoting the most a payment can spend: the
+     * wallet's flat SDK fee reserve, the fee of a 10,000-byte transaction at the 100 duffs/byte
+     * the wallet pays (`SEND_ALL_FEE_RESERVE_DUFFS` in the wallet module, which a test there
+     * holds equal to this).
+     */
+    val SEND_FEE_RESERVE: Dash = Dash.valueOf(1_000_000)
     val SEND_PAYMENT_LOCAL_FORMAT: MonetaryFormat =
         MonetaryFormat().withLocale(GenericUtils.getDeviceLocale()).minDecimals(2)
             .optionalDecimals()
