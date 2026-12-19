@@ -4,7 +4,8 @@ Status: plan, 2026-10-28. Branch: `docs/dashconnect-sdk-migration` (first based 
 [#1716](https://github.com/dashpay/dash-wallet/pull/1716)'s branch; from 2026-12-15 on
 [#1834](https://github.com/dashpay/dash-wallet/pull/1834); since 2026-12-16 on `feat/kotlin-sdk-phase-2`, which
 contains #1834 (squash-merged as `d6b983ecc`, SDK 5.2.0-int05) and #1716 (`77f5aed4a`); since 2026-12-18 it also
-contains [#1847](https://github.com/dashpay/dash-wallet/pull/1847), merged in via master).
+contains [#1847](https://github.com/dashpay/dash-wallet/pull/1847), and since 2026-12-21
+[#1751](https://github.com/dashpay/dash-wallet/pull/1751), both merged in via master).
 
 Updated 2026-12-13 for SDK 5.2.0-int05 (see [Phase 0 results, int05](#phase-0-results-int05-2026-12-13)). The five
 bindings are written and all are in int05 (`5.2.0-int05-20261214.014846-1`, on
@@ -14,7 +15,8 @@ PR-2 is dashpay/platform#6902 (merged), PR-3 #6904 (merged), PR-6 #6906 (draft),
 round trip. Still open in phase 0: a key registered on the legacy path. New findings are in the results and in
 [Open questions](#open-questions). Phases 2–5 were then built and run against a real DashConnect client on testnet
 (see [Port test results](#port-test-results-2026-12-13)); they are in this PR (#1707), on `feat/kotlin-sdk-phase-2`
-(which contains #1834, squash-merged as `d6b983ecc`, and since 2026-12-18 #1847, merged in via master).
+(which contains #1834, squash-merged as `d6b983ecc`, since 2026-12-18 #1847 and since 2026-12-21 #1751, both merged
+in via master).
 
 Updated 2026-12-09 with the phase 0 results (see [Phase 0 results](#phase-0-results-2026-12-09)). PR-4 and PR-5 are
 not needed; PR-6 is confirmed. The SDK derives the same app keys as the wallet, and `KeystoreSigner` signs with the
@@ -144,7 +146,7 @@ the DashConnect part of it:
 | #1540 step | DashConnect (this plan) |
 |---|---|
 | 1. Resolve hard SDK gaps | This doc is the DashConnect half of step 1. The four bindings (PR-2, PR-3, PR-6, PR-7) are in SDK 5.2.0-int05 (2026-12-13); PR-2 and PR-3 are merged upstream. What still blocks is PR-6 and PR-7 merging and the one phase 0 check still open; the SDK bump (#1834) is squash-merged into `feat/kotlin-sdk-phase-2` (`d6b983ecc`). Encrypted txMetadata is out of scope here. |
-| 2. Remove hidden `Platform` dependencies | Step 2 is [#1716](https://github.com/dashpay/dash-wallet/pull/1716) ("remove the hidden dependencies on the legacy Platform client"), squash-merged into `feat/kotlin-sdk-phase-2` (`77f5aed4a`), which this PR (#1707) is on; that branch also contains #1834 (squash-merged as `d6b983ecc`, SDK 5.2.0-int05) and, since 2026-12-18, #1847 (merged in via master). It adds a wallet-owned contract-ID registry, `service/platform/SystemContractIds.kt`, for `dpns`, `dashpay`, `wallet-utils` and `identity-verify`. For an app name it does not know, it returns null and the caller asks the legacy client. DashConnect's app, `app-connect-system` (`AppConnectSession.kt:64`), is not in the registry: `register()` (:504) adds it to the legacy client's `apps` at runtime, so DashConnect still uses the legacy client, as the [call map](#call-map) shows. #1716 changes no DashConnect code; it only updates two DashConnect tests for its new constructor arguments and moves one balance stub to `sdkIdentityQueries.creditBalance`. DashConnect adds nothing to step 2; its `Platform` uses go in the DashConnect change itself. #1716 also builds the legacy client on first use, so on a wallet that has not used it yet, opening DashConnect can be what builds it and loads `libsdklib`. That is expected until DashConnect moves. It is untested on a device. |
+| 2. Remove hidden `Platform` dependencies | Step 2 is [#1716](https://github.com/dashpay/dash-wallet/pull/1716) ("remove the hidden dependencies on the legacy Platform client"), squash-merged into `feat/kotlin-sdk-phase-2` (`77f5aed4a`), which this PR (#1707) is on; that branch also contains #1834 (squash-merged as `d6b983ecc`, SDK 5.2.0-int05) and, since 2026-12-18, #1847 and, since 2026-12-21, #1751 (both merged in via master). It adds a wallet-owned contract-ID registry, `service/platform/SystemContractIds.kt`, for `dpns`, `dashpay`, `wallet-utils` and `identity-verify`. For an app name it does not know, it returns null and the caller asks the legacy client. DashConnect's app, `app-connect-system` (`AppConnectSession.kt:64`), is not in the registry: `register()` (:504) adds it to the legacy client's `apps` at runtime, so DashConnect still uses the legacy client, as the [call map](#call-map) shows. #1716 changes no DashConnect code; it only updates two DashConnect tests for its new constructor arguments and moves one balance stub to `sdkIdentityQueries.creditBalance`. DashConnect adds nothing to step 2; its `Platform` uses go in the DashConnect change itself. #1716 also builds the legacy client on first use, so on a wallet that has not used it yet, opening DashConnect can be what builds it and loads `libsdklib`. That is expected until DashConnect moves. It is untested on a device. |
 | 3. Port reads, removing each fallback after a parity check | DashConnect does not follow the read-then-write order. It has no legacy path before the cutover ([Decisions](#decisions-2026-11-17)), so its reads and writes move in one change. There is no parity period and no fallback to remove. |
 | 4. Port writes and recovery; a write with an uncertain outcome is never retried as a new write | Same single change. The no-retry rule is met by the iOS-style outcome handling in [Phase 4](#phase-4-move-reads-then-writes): record an intent, no retry, read again on a non-consensus failure. |
 | 5. Remove the legacy client and `libsdklib.so`, then verify | [Phase 5](#phase-5-remove-the-legacy-path) takes DashConnect off #1540's list but does not finish step 5. `libsdklib.so` stays while DashPay (`PlatformRepo`, `PlatformSyncService`) and `addMissingKeys` still use it. |
@@ -659,7 +661,15 @@ which now also covers master's quick-scan (`SendCoinsQrActivity`) and External S
 the SDK version was kept, since it already had #1847's key derivation. `c55167dfe` ports #1847's remaining checks: a
 retry fills only the encryption slots its saved record has, publish re-reads the identity and refuses if a recorded
 encryption key is gone, changed or disabled, or if the identity changed, and a link whose cutover wait was overtaken
-by a newer intent is dropped. Hashes below are the current ones:
+by a newer intent is dropped.
+
+On 2026-12-21 [#1751](https://github.com/dashpay/dash-wallet/pull/1751) (explain an identity mismatch in a dialog
+instead of a toast) merged into master and from there into `feat/kotlin-sdk-phase-2` (`cdccdc274`), and the port was
+rebased onto it. Both sides were kept: the SDK `prepare` now throws #1751's `AppConnectIdentityMismatch` with the
+Base58 ids (the QR's hint and `ConnectIdentity.idString`), the same strings `Identifier.toString()` gave on the legacy
+path; `ScanOutcome.IdentityMismatch` sits beside this PR's `LegacyCodeRefused`; and #1751's username lookup (the local
+profile's display form, then the stored username) is unchanged, since the port keeps the identity id from
+`IdentityRepository` and only moves `resolveWalletUsername` onto the SDK. Hashes below are the current ones:
 
 | Commit | What |
 |---|---|
@@ -715,6 +725,23 @@ lookup failed (not found, timed out, network or proof failure), which was strict
 
 No PR-side issue was found. The only defect seen is the Rust breadcrumb issue (#5501/#6912).
 
+### Device test, 2026-12-18 (rebased head with #1847)
+
+The results above stay as they were; they ran on the pre-rebase commits. This run used a build of `1ae34907d` (the
+port rebased onto `feat/kotlin-sdk-phase-2` with #1847, plus `c55167dfe`) on a Pixel 5 emulator (`Pixel_5_API_34_2`,
+API 34), testnet. The wallet was upgraded from a 12.0.3 build and was already past the cutover. Identity `9Hdp9vd…7QDZj`
+(username Fd3f3). The client was Yappr, sending `dashpay://connect` links. Every button was tapped by hand.
+
+| Step | Result | Verdict |
+|---|---|---|
+| Login | Approve added app keys 5 and 6 (login, ECDSA_HASH160) and 7 (Yappr's encryption key, ECDSA_SECP256K1, new because the identity had none). Publish re-read the identity (the #1847 check, success case): key 7 was live and the response was published, confirmed on attempt 1. The return-to-yap.pr dialog showed, Yappr signed in, and the private feed worked (encryption key 7 in use). | Pass |
+| Revoke (Disconnect) | The revoke logging from `f3d2a97d9` was seen on device for the first time: started (1 grant record), keys to disable [5, 6], identity update landed, response deleted, 1 grant settled, 0 unresolved. About 10 s. Encryption key 7 stays on the identity by design. | Pass |
+| Reconnect (#1847 case: the current encryption key is reused) | Approve added only keys 8 and 9 (login). Key 7 was sent again; no encryption key was registered. The publish re-read passed; the response was confirmed on attempt 2 (attempt 1 read too early). Yappr signed in, the private feed worked, no errors. | Pass |
+| App keys in the SDK's store | `DashPersistence` logged `IdentityKeyDerivationMismatchException` ("persisted WATCH-ONLY") for each added app key: the known SDK limit (dashpay/platform#5501 / #6912). | No impact on login |
+
+Covered by unit tests only, not on device: #1847's legacy-path key (no identity with one was available) and
+later-rotation key, a retry from a saved record, and the publish refusal on a disabled key or a changed identity.
+
 ## Testing
 
 - Unit: the existing DashConnect suites against a fake `ConnectPlatform`; a `ConnectSigner`
@@ -733,10 +760,14 @@ No PR-side issue was found. The only defect seen is the Rust breadcrumb issue (#
   show the refusal and change nothing.
 - Device, new path, 2026-12-13 (pre-rebase commits of this PR, testnet PV15; see
   [Port test results](#port-test-results-2026-12-13)). Passed after the cutover: login, the Connections list, revoke,
-  and the refusal of an opened `dash-key:` and `dash-st:` link. Still to do: reconnect; Reset Wallet and same-seed
-  restore; the pre-cutover checks (hidden row, unrecognised-QR error, not-supported toast); a scanned (QR)
-  `dash-key:`/`dash-st:` code; a group-bound request; and seeing the new revoke logging on device. Still open from
-  phase 0: a key registered on the legacy path.
+  and the refusal of an opened `dash-key:` and `dash-st:` link.
+- Device, new path, 2026-12-18 (rebased head `1ae34907d` with #1847, Pixel 5 emulator, API 34; see
+  [Device test, 2026-12-18](#device-test-2026-12-18-rebased-head-with-1847)). Passed: login with a new encryption
+  key, revoke with the new revoke logging seen, and reconnect reusing the current encryption key. Still to do on
+  device: Reset Wallet and same-seed restore; the pre-cutover checks (hidden row, unrecognised-QR error, not-supported
+  toast); a scanned (QR) `dash-key:`/`dash-st:` code; a group-bound request; and #1847's retry from a saved record and
+  publish refusal (disabled key, changed identity), which are unit-tested only. Still open from phase 0: a key
+  registered on the legacy path (no identity with one is available).
 - Token purchase on a live network: dropped 2026-12-08 (ADR-0080).
 
 ## Open questions
