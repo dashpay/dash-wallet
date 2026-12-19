@@ -837,13 +837,43 @@ done
 
 ## TM-07 weekly scheduling, 2026-12-19
 
-**Partial on testnet.** The automatic timer and delayed confirmation were verified on
-disposable Pixel 9 emulators. A fresh weekly create still needs a funded testnet identity.
+**Passed on testnet.** On wallet commit `1e3cb103f`, the real timer published one
+document for two transactions. All three original changes were present exactly once.
+The next tick and a process restart preserved the same document and held a new edit.
+
+The run used a disposable Pixel 9 clone, testnet debug 12.1.1 (12010100) and
+`5.2.0-int05-20261214.014846-1`. The wallet APK SHA-256 was
+`45ccf327f6f19fabfb06790c094931864bb2c218362ad6e8fcf7a4437a78ad19`.
+The original test identity had 82,126,610 credits. After one 0.01 tDASH top-up,
+the Buy Credits worker and an independent Platform read both reported 1,074,026,670
+credits. There was no pending top-up. The runs below used fresh synthetic transaction
+IDs and left the earlier pending submissions alone.
+
+| Scenario | Observed result |
+| --- | --- |
+| Six days and exactly seven days | Both checks held two memos and one tax edit for two eligible transactions. No matching document appeared. |
+| Eight days since last save | After the initial tick, only the stored last-push time changed. The next three-minute tick started one batch at 09:07:24 PST. It saved both items, cleared three rows and left no pending receipt or failure. |
+| Next tick and restart | At 09:10:33 PST the timer saw a new eligible edit and held it. The first restart stalled in the SDK history read. A fresh process completed the check and two simulated next-day passes. The document ID, save time, row ID, row timestamp and memo stayed unchanged. |
+| After ten transactions | Ten edits across nine IDs stayed queued. The tenth ID triggered one document with all ten items, including the edit held after the weekly save. |
+| After every transaction and off | One new transaction produced one document. Two passes with publishing off left only the local memo edit queued. |
+
+An independent read found 41 owner documents after the weekly save and 43 after the
+threshold tests. The complete history decrypted. The three matching documents contained
+13 distinct transaction IDs. The legacy wallet fetched each document by ID and matched
+the encrypted bytes and decoded fields. No document matched any of the three earlier
+failed fixtures. The final identity balance was 949,355,450 credits.
+
+| Setting | Testnet document ID | Items |
+| --- | --- | ---: |
+| Once a week | `HXufcbmbduiSUu4Kqa7ErNnrwwzmeq1PSybQTUMPKGYu` | 2 |
+| After ten transactions | `CrgmCNx7gKrbupHLcdWNUcqkyPzFhHBTPVy1NFdRbpeY` | 10 |
+| After every transaction | `6QR4kXeVBAK1HvFZEF9y93tyMnmfrn9SZ3kGdFDRyFqg` | 1 |
+
+### Earlier failure and recovery checks
 
 | Scenario | Evidence |
 | --- | --- |
-| Recent and exactly seven days | The scheduler held two memos and one tax edit across two eligible transactions. The weekly check requires more than seven days. |
-| Eight days since last save | The real three-minute timer attempted one batch of two items. The SDK returned `MAYBE_SENT` (99). The next tick checked history without another create. |
+| Insufficient credits | The timer attempted one batch of two items. The SDK returned `MAYBE_SENT` (99). The next tick checked history without another create. |
 | Restart after the failed submission | Each of three separate fixtures had zero matching documents, all three rows intact, a pending receipt and the expired last-push time. The diagnostic run reported insufficient identity balance at the document put. No submission was replayed. |
 | Restart with a matching document | A staged receipt used the ciphertext of an existing synthetic legacy testnet document. The timer found that document, acknowledged the memo and tax rows and cleared the failure and receipt. Two scheduler checks one day into the new week held a later edit. History still contained exactly one matching document. |
 
