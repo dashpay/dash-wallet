@@ -275,7 +275,9 @@ internal fun GiftCardDetailsView(
         GiftCardStatus.UNPAID, GiftCardStatus.PAID -> hasExceededWaitLimit
         else -> false
     }
-    val shouldShowError = (shouldShowTimeoutError || uiState.hasOrderEnded) && uiState.error != null
+    // An error that stopped the polling is final, so it is shown without waiting for the limit: an
+    // ended order, or a failure to ask at all (not logged in, no answer) that has no order status
+    val shouldShowError = (shouldShowTimeoutError || uiState.pollingStopped) && uiState.error != null
 
     Column(
         modifier = Modifier

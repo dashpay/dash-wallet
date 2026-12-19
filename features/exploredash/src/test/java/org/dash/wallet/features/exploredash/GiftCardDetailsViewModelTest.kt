@@ -49,6 +49,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 
 /** How the details sheet's view model treats an order CTX has closed without a card. */
 @ExperimentalCoroutinesApi
@@ -144,6 +145,7 @@ class GiftCardDetailsViewModelTest {
         // Shown on the first answer, not after the wait limit that an unpaid order has
         assertEquals(1, state.queries)
         assertTrue(state.hasOrderEnded)
+        assertTrue(state.pollingStopped)
         assertEquals(messageId, error.resourceString?.resourceId)
         // The message sends the buyer to CTX Support, so the report has to reach CTX
         assertEquals(ServiceName.CTXSpend, error.serviceName)
@@ -173,6 +175,7 @@ class GiftCardDetailsViewModelTest {
         val viewModel = firstAnswer(GiftCardStatus.UNPAID)
 
         assertEquals(false, viewModel.uiState.value.hasOrderEnded)
+        assertEquals(false, viewModel.uiState.value.pollingStopped)
 
         awaitState(viewModel) { viewModel.uiState.value.queries >= 3 }
     }
@@ -207,5 +210,37 @@ class GiftCardDetailsViewModelTest {
 
         assertEquals(0, viewModel.uiState.value.queries)
         assertEquals(null, viewModel.uiState.value.status)
+    }
+
+    @Test
+    fun withoutACtxLogin_pollingStopsWithTheLoginMessage_beforeAnyOrderStatus() = runTest(dispatcher) {
+        coEvery { ctxRepository.isUserSignedIn() } returns false
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.pollingStopped }
+
+        val state = viewModel.uiState.value
+        assertEquals(null, state.status)
+        assertEquals(
+            R.string.log_in_to_ctxspend_account,
+            (state.error as CTXSpendException).resourceString?.resourceId
+        )
+        coVerify(exactly = 0) { ctxRepository.getGiftCard(any()) }
+    }
+
+    @Test
+    fun whenCtxCannotBeReached_pollingStopsWithTheFailure_afterItsRetries() = runTest(dispatcher) {
+        val failure = IOException("no route to host")
+        coEvery { ctxRepository.getGiftCard(orderId) } throws failure
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.pollingStopped }
+
+        assertEquals(null, viewModel.uiState.value.status)
+        assertEquals(failure, viewModel.uiState.value.error)
+        // the first try and its three retries
+        coVerify(exactly = 4) { ctxRepository.getGiftCard(orderId) }
     }
 }

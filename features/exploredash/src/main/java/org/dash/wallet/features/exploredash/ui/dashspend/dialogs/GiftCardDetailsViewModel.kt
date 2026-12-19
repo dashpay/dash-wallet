@@ -71,7 +71,9 @@ data class GiftCardUIState(
     val error: Exception? = null,
     val serviceName: String? = null,
     val status: GiftCardStatus? = null,
-    val queries: Int = 0
+    val queries: Int = 0,
+    // The sheet has stopped asking the provider: the card arrived, the order ended, or asking failed
+    val pollingStopped: Boolean = false
 ) {
     private val position: Int get() = giftCards.indexOfFirst { it.index == index }
     val giftCard: GiftCard? get() = position.takeIf { it >= 0 }?.let { giftCards[it] }
@@ -154,6 +156,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 val needsPolling = waiting.any { it.note != null } ||
                     (waiting.isNotEmpty() && isCtxTransaction(transactionId))
                 if (needsPolling && tickerJob?.isActive != true) {
+                    _uiState.update { it.copy(pollingStopped = false) }
                     tickerJob = TickerFlow(period = 0.5.seconds, initialDelay = 1.seconds)
                         .cancellable()
                         .onEach { fetchGiftCardInfo(transactionId) }
@@ -185,6 +188,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 newCards.forEach {
                     giftCardDao.updateGiftCard(it)
                 }
+                _uiState.update { it.copy(pollingStopped = false) }
                 tickerJob = TickerFlow(period = 0.5.seconds, initialDelay = 1.seconds)
                     .cancellable()
                     .onEach { fetchGiftCardInfo(transactionId) }
@@ -357,7 +361,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                         )
                     }
 
-                    _uiState.update { newState }
+                    // newState was built before cancelTicker() could mark the stop
+                    _uiState.update { newState.copy(pollingStopped = it.pollingStopped) }
                 } catch (ex: Exception) {
                     if (retries > 0) {
                         retries--
@@ -568,7 +573,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                         )
                     }
 
-                    _uiState.update { newState }
+                    // newState was built before cancelTicker() could mark the stop
+                    _uiState.update { newState.copy(pollingStopped = it.pollingStopped) }
                 } catch (ex: Exception) {
                     if (retries > 0) {
                         retries--
@@ -706,5 +712,6 @@ class GiftCardDetailsViewModel @Inject constructor(
         tickerJob?.cancel()
         tickerJob = null
         retries = 0
+        _uiState.update { it.copy(pollingStopped = true) }
     }
 }
