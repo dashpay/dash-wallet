@@ -260,10 +260,10 @@ internal fun planL1TxRow(
     contactSignedNet: Long? = null,
     lockPending: Boolean = false,
     lockStatusRaw: Int? = null,
-    shieldRecipientAddress: String? = null
+    lockRecipient: String? = null
 ): L1TxRowPlan {
     val shape = planL1TxRowShape(
-        record, assetLockKind, contact, contactSignedNet, lockPending, lockStatusRaw, shieldRecipientAddress
+        record, assetLockKind, contact, contactSignedNet, lockPending, lockStatusRaw, lockRecipient
     )
     val flags = l1CategoryFlags(
         shape.filterFlags,
@@ -388,12 +388,14 @@ private fun planL1TxRowShape(
     // 1…3, [isAssetLockInFlight]): the row then shows "Pending". Ignored for the
     // AssetUnlock kinds, which have no lock.
     lockPending: Boolean = false,
-    // The funding lock's `statusRaw` (null = no lock row or not read): a Core → Shielded
-    // send ([AssetLockKind.SHIELD_EXTERNAL]) reads "Sent" once Platform consumed it.
+    // The funding lock's `statusRaw` (null = no lock row or not read): a Core → Shielded or
+    // Core → Identity send to someone else ([AssetLockKind.readsAsSending]) reads "Sent" once
+    // Platform consumed it.
     lockStatusRaw: Int? = null,
-    // The recorded recipient (display form) of a Core → Shielded send
-    // ([AssetLockKind.isShieldSend]): its shortened form is the row's pill.
-    shieldRecipientAddress: String? = null
+    // The recorded recipient (display form: a shielded address or a base58 identity id) of a
+    // send to a recipient not provably the wallet's own ([AssetLockKind.showsLockRecipient]):
+    // its shortened form is the row's pill.
+    lockRecipient: String? = null
 ): L1TxRowPlan {
     // A contact row's direction and amount are authored from the engine's own signed
     // wallet net — the SDK record's direction/netAmount columns are wrong for a
@@ -460,7 +462,7 @@ private fun planL1TxRowShape(
             timestampMs = record.timestampMs,
             isIncoming = false,
             routeLabelRes = assetLockKind.routeLabelRes,
-            routeLabelText = shieldRecipientAddress?.takeIf { assetLockKind.isShieldSend }?.let(::shortenForRow),
+            routeLabelText = lockRecipient?.takeIf { assetLockKind.showsLockRecipient }?.let(::shortenForRow),
             signless = assetLockKind.isPoolTransfer
         )
     } else L1TxRowPlan(
@@ -500,7 +502,7 @@ private fun planL1TxRowShape(
             timestampMs = record.timestampMs,
             isIncoming = false,
             routeLabelRes = assetLockKind.routeLabelRes,
-            routeLabelText = shieldRecipientAddress?.takeIf { assetLockKind.isShieldSend }?.let(::shortenForRow),
+            routeLabelText = lockRecipient?.takeIf { assetLockKind.showsLockRecipient }?.let(::shortenForRow),
             signless = assetLockKind.isPoolTransfer
         )
     } else L1TxRowPlan(
@@ -608,16 +610,36 @@ internal val AssetLockKind.isShieldSend: Boolean
     get() = this == AssetLockKind.SHIELD_EXTERNAL || this == AssetLockKind.SHIELD_UNDECIDED
 
 /**
+ * A Core → Identity top-up of an identity not provably the wallet's own: proven someone
+ * else's ([AssetLockKind.TOPUP_EXTERNAL]) or of an owner the app cannot tell now
+ * ([AssetLockKind.TOPUP_UNDECIDED]) (dashwallet-ios #1519). Never the own "Topup Fee": the sent
+ * arrow, the shortened identity id as its pill and To.
+ */
+internal val AssetLockKind.isIdentitySend: Boolean
+    get() = this == AssetLockKind.TOPUP_EXTERNAL || this == AssetLockKind.TOPUP_UNDECIDED
+
+/** A lock whose recorded recipient (a shielded address or an identity) is the row's pill. */
+internal val AssetLockKind.showsLockRecipient: Boolean
+    get() = isShieldSend || isIdentitySend
+
+/**
+ * A lock paying someone else's shielded address or identity: titled "Sending" until Platform
+ * consumed it and "Sent" after ([assetLockRowTitleRes]), never "Pending".
+ */
+internal val AssetLockKind.readsAsSending: Boolean
+    get() = this == AssetLockKind.SHIELD_EXTERNAL || this == AssetLockKind.TOPUP_EXTERNAL
+
+/**
  * The HOME ROW title of an asset-lock kind (dashwallet-ios parity): the two
  * own-pool moves read "Internal Transfer" — their route pill
- * ([routeLabelRes]) names the direction — a Core → Shielded payment "Sending"
- * until Platform consumed its lock ([lockStatusRaw], [isShieldLockConsumed]) and
- * "Sent" after, every other kind its [assetLockTitleRes]. The detail sheet keeps
- * [assetLockTitleRes].
+ * ([routeLabelRes]) names the direction — a Core → Shielded or Core → Identity payment to
+ * someone else ([readsAsSending]) "Sending" until Platform consumed its lock ([lockStatusRaw],
+ * [isShieldLockConsumed]) and "Sent" after, every other kind its [assetLockTitleRes]. The
+ * detail sheet keeps [assetLockTitleRes].
  */
 internal fun assetLockRowTitleRes(kind: AssetLockKind, lockStatusRaw: Int? = null): Int = when {
     kind.isPoolTransfer -> R.string.transaction_row_internal_transfer
-    kind == AssetLockKind.SHIELD_EXTERNAL -> if (isShieldLockConsumed(lockStatusRaw)) {
+    kind.readsAsSending -> if (isShieldLockConsumed(lockStatusRaw)) {
         R.string.transaction_row_status_sent
     } else {
         R.string.transaction_row_status_sending
@@ -660,10 +682,10 @@ internal fun isAssetLockInFlight(statusRaw: Int?): Boolean = statusRaw != null &
 
 /**
  * The secondary status of an asset-lock funding row: "Pending" while its lock is in
- * flight — except a Core → Shielded payment to someone else, whose "Sending" title says it.
+ * flight — except a payment to someone else ([readsAsSending]), whose "Sending" title says it.
  */
 private fun assetLockStatusRes(kind: AssetLockKind, lockPending: Boolean): Int =
-    if (lockPending && kind.hasFundingLock && kind != AssetLockKind.SHIELD_EXTERNAL) {
+    if (lockPending && kind.hasFundingLock && !kind.readsAsSending) {
         R.string.transaction_row_status_pending
     } else {
         -1
@@ -679,7 +701,8 @@ internal val AssetLockKind.appliesToOutgoing: Boolean
     get() = this == AssetLockKind.UPGRADE || this == AssetLockKind.TOPUP ||
         this == AssetLockKind.INVITE || this == AssetLockKind.SHIELD ||
         this == AssetLockKind.PLATFORM || this == AssetLockKind.SHIELD_EXTERNAL ||
-        this == AssetLockKind.SHIELD_UNDECIDED
+        this == AssetLockKind.SHIELD_UNDECIDED || this == AssetLockKind.TOPUP_EXTERNAL ||
+        this == AssetLockKind.TOPUP_UNDECIDED
 
 /**
  * Whether the display pass asks the asset-lock resolver about an OUTGOING
@@ -706,6 +729,12 @@ internal fun assetLockTitleRes(kind: AssetLockKind): Int = when (kind) {
     // A Core → Shielded lock whose recipient's owner the app cannot tell (dashwallet-ios
     // "Shielded transfer"): neither a payment nor an own transfer.
     AssetLockKind.SHIELD_UNDECIDED -> R.string.transaction_row_shielded_transfer
+    // Core → someone else's identity: a payment, so the plain "Sent" (the home row reads
+    // "Sending" until Platform consumes the lock, [assetLockRowTitleRes]); dashwallet-ios #1519.
+    AssetLockKind.TOPUP_EXTERNAL -> R.string.transaction_row_status_sent
+    // An identity top-up whose recipient's owner the app cannot tell now (dashwallet-ios
+    // "Identity transfer"): neither a payment nor the own top-up.
+    AssetLockKind.TOPUP_UNDECIDED -> R.string.transaction_row_identity_transfer
     AssetLockKind.UNSHIELD -> R.string.transaction_row_unshielded
     // Every AssetUnlock without evidence that THIS wallet's pool authored it.
     // A received AssetUnlock carries no source, so it may be a Platform address
@@ -1108,11 +1137,11 @@ internal fun planL1DisplaySync(
     // present only when its read SUCCEEDED: a kind row whose status is absent keeps
     // the status text it has (an unreadable status is never "not pending").
     lockStatusByTxid: Map<String, Int?> = emptyMap(),
-    // The recorded recipient (display form; null = none recorded) per Core → Shielded send
-    // txid ([AssetLockKind.isShieldSend]), read app-side before this pure planner runs. A
-    // txid is present only when its read SUCCEEDED: a row whose recipient is absent keeps
-    // the pill it shows.
-    shieldRecipientByTxid: Map<String, String?> = emptyMap()
+    // The recorded recipient (display form; null = none recorded) per txid of a lock paying a
+    // recipient not provably the wallet's own ([AssetLockKind.showsLockRecipient]: a shielded
+    // address or an identity), read app-side before this pure planner runs. A txid is present
+    // only when its read SUCCEEDED: a row whose recipient is absent keeps the pill it shows.
+    lockRecipientByTxid: Map<String, String?> = emptyMap()
 ): L1DisplaySyncPlan {
     val inserts = mutableListOf<TxDisplayCacheEntry>()
     val updates = mutableListOf<TxDisplayCacheEntry>()
@@ -1149,7 +1178,7 @@ internal fun planL1DisplaySync(
             contactSignedNet,
             lockPending = isAssetLockInFlight(lockStatusByTxid[record.txidHex]),
             lockStatusRaw = lockStatusByTxid[record.txidHex],
-            shieldRecipientAddress = shieldRecipientByTxid[record.txidHex]
+            lockRecipient = lockRecipientByTxid[record.txidHex]
         )
         val existing = existingByRowId[record.txidHex]
 
@@ -1356,9 +1385,9 @@ internal fun planL1DisplaySync(
         // kind rows — so a snapshot record also carries the value over.
         val kind = kindByTxid[record.txidHex]
         if (kind != null) {
-            // A Core → Shielded payment whose lock status was not read this pass keeps its
+            // A payment to someone else whose lock status was not read this pass keeps its
             // "Sending"/"Sent" (an unreadable status is never "not consumed").
-            val desiredTitle = if (kind == AssetLockKind.SHIELD_EXTERNAL &&
+            val desiredTitle = if (kind.readsAsSending &&
                 record.txidHex !in lockStatusByTxid &&
                 (
                     updated.title == resolve(R.string.transaction_row_status_sending) ||
@@ -1377,8 +1406,8 @@ internal fun planL1DisplaySync(
             } else {
                 updated.valueSatoshis
             }
-            // A Core → Shielded payment whose recipient was not read this pass keeps its pill.
-            val desiredRoute = if (kind.isShieldSend && record.txidHex !in shieldRecipientByTxid &&
+            // A payment whose recipient was not read this pass keeps its pill.
+            val desiredRoute = if (kind.showsLockRecipient && record.txidHex !in lockRecipientByTxid &&
                 updated.routeLabel != null
             ) {
                 updated.routeLabel
@@ -2934,6 +2963,13 @@ class CutoverUiDataService internal constructor(
      */
     private val resolveShieldRecipient: (suspend (String) -> String?)? = null,
     /**
+     * The identity (base58, in full; null when none was recorded) the unbound top-up lock
+     * funding one display txid pays, for the pill of a [AssetLockKind.TOPUP_EXTERNAL] /
+     * [AssetLockKind.TOPUP_UNDECIDED] row; THROWS when it cannot be read (the row keeps its
+     * pill). Null = not wired (the snapshot tests).
+     */
+    private val resolveIdentityRecipient: (suspend (String) -> String?)? = null,
+    /**
      * Resolves the DashPay contact for one L1 txid via the dashj DIP-15
      * resolver ([SdkTxContactResolver]) — the SDK's neutral L1 view is not
      * friendship-keychain aware, so without this a payment to/from a contact
@@ -3225,6 +3261,7 @@ class CutoverUiDataService internal constructor(
         resolveShieldRecipient = { txDisplayHex ->
             assetLockKindResolver.shieldLockDetailFor(txDisplayHex)?.recipientAddress
         },
+        resolveIdentityRecipient = { txDisplayHex -> assetLockKindResolver.identityTopUpRecipientFor(txDisplayHex) },
         resolveContact = { txDisplayHex -> sdkTxContactResolver.contactFor(txDisplayHex) },
         resolveWalletNets = { txids -> sdkTxContactResolver.signedNetsFor(txids) },
         resolveOwnedInvolvement = { txid -> sdkTxContactResolver.ownedInvolvementFor(txid) },
@@ -6464,19 +6501,21 @@ class CutoverUiDataService internal constructor(
                 }
             }
 
-            // The recorded recipient of each Core → Shielded send row (its pill). Fail-soft
-            // per txid: a failed read leaves the txid out, and its row keeps its pill.
-            val shieldRecipientByTxid = HashMap<String, String?>()
-            val readShieldRecipient = resolveShieldRecipient
-            if (readShieldRecipient != null) {
-                for ((txid, kind) in kindByTxid) {
-                    if (!kind.isShieldSend) continue
-                    try {
-                        shieldRecipientByTxid[txid] = readShieldRecipient(txid)
-                    } catch (t: Throwable) {
-                        if (t is CancellationException) throw t
-                        log.warn("shield recipient read failed ({}); the row keeps its pill", t.javaClass.simpleName)
-                    }
+            // The recorded recipient of each row paying a shielded address or an identity not
+            // provably the wallet's own (its pill). Fail-soft per txid: a failed read leaves the
+            // txid out, and its row keeps its pill.
+            val lockRecipientByTxid = HashMap<String, String?>()
+            for ((txid, kind) in kindByTxid) {
+                val read = when {
+                    kind.isShieldSend -> resolveShieldRecipient
+                    kind.isIdentitySend -> resolveIdentityRecipient
+                    else -> null
+                } ?: continue
+                try {
+                    lockRecipientByTxid[txid] = read(txid)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    log.warn("lock recipient read failed ({}); the row keeps its pill", t.javaClass.simpleName)
                 }
             }
 
@@ -6723,7 +6762,7 @@ class CutoverUiDataService internal constructor(
                 storedRateByTxid = storedRateByTxid,
                 restampFromDefinitiveRecord = !fromEngineEvent,
                 lockStatusByTxid = lockStatusByTxid,
-                shieldRecipientByTxid = shieldRecipientByTxid
+                lockRecipientByTxid = lockRecipientByTxid
             )
             // Rows whose planned update was left for the next pass (see below).
             var skippedRowIds: Set<String> = emptySet()

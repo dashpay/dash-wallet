@@ -202,6 +202,41 @@ class SdkTxDetailTest {
         assertNull(sheet?.toAddress)
     }
 
+    // ── Core → Identity top-up of someone else's identity (detail sheet) ─────
+
+    @Test
+    fun `a top-up of someone else's identity shows the identity as To`() {
+        for (kind in listOf(AssetLockKind.TOPUP_EXTERNAL, AssetLockKind.TOPUP_UNDECIDED)) {
+            val detail = buildSdkTxDetail(
+                record = record(netAmountDuffs = -1_000_241, feeDuffs = 241, directionCode = 2),
+                decoded = decoded,
+                myOutputAddresses = emptySet(),
+                inputTxoAddresses = listOf(null),
+                inputTxoValues = listOf(null),
+                assetLockKind = kind,
+                identityRecipient = "EeEuq3fullidentityidfs17jG"
+            )
+            assertTrue(detail.isSent)
+            assertFalse(detail.isInternal)
+            assertEquals("EeEuq3fullidentityidfs17jG", detail.identitySendRecipient())
+            assertNull("not a shielded send", detail.shieldSendSheet())
+            // A send's default tax category, like any outgoing payment.
+            assertEquals(org.dash.wallet.common.transactions.TransactionCategory.Sent, detail.toDefaultMetadata().type)
+        }
+        // The own top-up keeps its sheet and drops a recipient it was handed.
+        val own = buildSdkTxDetail(
+            record = record(netAmountDuffs = -1_000_241, feeDuffs = 241, directionCode = 2),
+            decoded = decoded,
+            myOutputAddresses = emptySet(),
+            inputTxoAddresses = listOf(null),
+            inputTxoValues = listOf(null),
+            assetLockKind = AssetLockKind.TOPUP,
+            identityRecipient = "EeEuq3fullidentityidfs17jG"
+        )
+        assertNull(own.identityRecipient)
+        assertNull(own.identitySendRecipient())
+    }
+
     // ── Outgoing send ─────────────────────────────────────────────────
 
     @Test

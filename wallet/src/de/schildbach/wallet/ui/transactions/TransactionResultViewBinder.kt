@@ -46,6 +46,8 @@ import de.schildbach.wallet_test.databinding.TransactionDetailInfoRowBinding
 import org.dash.wallet.common.util.copy
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.assetLockTitleRes
+import de.schildbach.wallet.service.platform.sdk.identitySendRecipient
+import de.schildbach.wallet.service.platform.sdk.isIdentitySend
 import de.schildbach.wallet.service.platform.sdk.shieldSendSheet
 import de.schildbach.wallet.ui.DashPayUserActivity
 import de.schildbach.wallet_test.R
@@ -296,6 +298,10 @@ class TransactionResultViewBinder(
             sdkAssetLockKind = detail.assetLockKind
             if (shieldSend != null) {
                 context.getText(shieldSend.headingRes)
+            } else if (detail.assetLockKind?.isIdentitySend == true) {
+                // A top-up of an identity not provably the wallet's own is a payment, not the
+                // own "Topup Fee" (dashwallet-ios #1519: the plain sent heading).
+                context.getText(R.string.transaction_details_amount_sent)
             } else {
                 detail.assetLockKind
                     ?.let { context.getText(assetLockTitleRes(it)) }
@@ -314,20 +320,22 @@ class TransactionResultViewBinder(
         )
 
         val inflater = LayoutInflater.from(context)
-        val shieldRecipient = shieldSend?.toAddress
+        // The recorded recipient: a shielded address, or the identity a top-up of someone
+        // else's identity pays.
+        val lockRecipient = shieldSend?.toAddress ?: detail.identitySendRecipient()
         when {
             detail.isInternal -> {
                 binding.inputAddressesLabel.setText(R.string.transaction_details_moved_from)
                 binding.outputAddressesLabel.setText(R.string.transaction_details_moved_internally_to)
             }
-            shieldRecipient != null -> binding.outputAddressesLabel.setText(R.string.external_send_to)
+            lockRecipient != null -> binding.outputAddressesLabel.setText(R.string.external_send_to)
             isSent -> binding.outputAddressesLabel.setText(R.string.transaction_details_sent_to)
             else -> binding.outputAddressesLabel.setText(R.string.transaction_details_received_at)
         }
         setStringInputs(detail.inputAddresses, inflater)
-        if (shieldRecipient != null) {
+        if (lockRecipient != null) {
             // The full recipient address: the lock's own Core outputs pay no one.
-            setStringOutputs(listOf(shieldRecipient), false, inflater)
+            setStringOutputs(listOf(lockRecipient), false, inflater)
         } else {
             setStringOutputs(detail.outputAddresses, detail.hasOpReturn, inflater)
         }

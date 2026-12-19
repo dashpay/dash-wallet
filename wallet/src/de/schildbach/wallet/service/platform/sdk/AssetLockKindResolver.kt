@@ -23,6 +23,7 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import de.schildbach.wallet.Constants
+import org.bitcoinj.core.Base58
 import org.bitcoinj.core.NetworkParameters
 import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.core.Transaction
@@ -70,6 +71,22 @@ enum class AssetLockKind {
      * ([classifyShieldLock]).
      */
     SHIELD_UNDECIDED,
+
+    /**
+     * An unbound identity top-up lock (`IDENTITY_TOP_UP_NOT_BOUND`) whose recorded recipient
+     * (`asset_locks.identityRecipientId`) is NOT one of the wallet's identities: the Core →
+     * Identity External Send to someone else's identity (dashwallet-ios #1519): a send — sent
+     * arrow, "Sending" until Platform consumes the lock and "Sent" after, the shortened identity
+     * id as its pill ([classifyIdentityTopUpLock]).
+     */
+    TOPUP_EXTERNAL,
+
+    /**
+     * An unbound identity top-up lock whose recorded recipient cannot be told own or someone
+     * else's now (the wallet's identities cannot be read): titled "Identity transfer", neither a
+     * payment nor an own top-up ([classifyIdentityTopUpLock]).
+     */
+    TOPUP_UNDECIDED,
 
     /** An AssetUnlock THIS wallet's shielded pool paid out — a self-move. */
     UNSHIELD,
@@ -295,7 +312,16 @@ class AssetLockKindResolver internal constructor(
         sdkService.walletManagerOrNull()?.shieldedDefaultAddress(walletId, 0)
     },
     /** The DIP-18 HRP of this network's shielded addresses, read lazily. */
-    private val shieldedDisplayHrp: () -> String = { shieldedHrp(toSdkNetwork(Constants.NETWORK_PARAMETERS)) }
+    private val shieldedDisplayHrp: () -> String = { shieldedHrp(toSdkNetwork(Constants.NETWORK_PARAMETERS)) },
+    /**
+     * The identity ids the SDK wallet [walletIdHex] manages (watched identities excluded), or
+     * null when they cannot be read now (the SDK manager is not up or the wallet is not
+     * loaded). May throw. Never triggers an SDK bring-up.
+     */
+    private val managedIdentityIds: suspend (walletIdHex: String) -> List<ByteArray>? = { walletIdHex ->
+        sdkService.walletManagerOrNull()?.wallets?.value?.get(walletIdHex)
+            ?.inMemoryIdentityStates()?.filter { !it.watched }?.map { it.identityId }
+    }
 ) {
     @Inject
     constructor(
@@ -413,6 +439,17 @@ class AssetLockKindResolver internal constructor(
                 }
             }
 
+            // Durable: the SDK's own asset_locks funding type (null without a lock row).
+            val fundingType = db?.assetLockDao()?.fundingTypeForTxid(hex)
+
+            // An unbound identity top-up records whom it pays: someone else's identity is a
+            // send, whatever the app-side records say (an External Send top-up never writes
+            // them; an older build recorded one as the own top-up, D-71S4-01). A lock that
+            // records no recipient, or the own identity, keeps the top-up reading below.
+            if (db != null && fundingType == FUNDING_TYPE_TOPUP_B) {
+                identityTopUpLockKind(db, hex)?.let { return it }
+            }
+
             // UPGRADE — the identity-funding asset lock. Stored form is
             // Sha256Hash.toString() (lowercase display hex), so compare directly.
             val fundingTxid = blockchainIdentityConfig.get(BlockchainIdentityConfig.ASSET_LOCK_TXID)
@@ -426,9 +463,8 @@ class AssetLockKindResolver internal constructor(
             // Set when a probe could not run for want of the active SDK wallet
             // id: a partial verdict, like db == null, so it is never cached.
             var walletUnknown = false
-            // Durable fallback — the SDK's own asset_locks funding type, for a
+            // Durable fallback — the SDK's own asset_locks funding type (read above), for a
             // lock the app-side records never captured (e.g. after a restore).
-            val fundingType = db?.assetLockDao()?.fundingTypeForTxid(hex)
             val fundedKind = when (fundingType) {
                 FUNDING_TYPE_SHIELD -> shieldLockKind(db, hex)
                 FUNDING_TYPE_PLATFORM_ADDRESS -> AssetLockKind.PLATFORM
@@ -511,6 +547,82 @@ class AssetLockKindResolver internal constructor(
             throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED, t)
         } ?: throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED)
         return classifyShieldLock(recipient, ownDefault)
+    }
+
+    /**
+     * The kind of the unbound identity top-up lock [displayHex] (funding type 2) by its recorded
+     * recipient ([classifyIdentityTopUpLock]): [AssetLockKind.TOPUP_EXTERNAL] for someone else's
+     * identity, [AssetLockKind.TOPUP_UNDECIDED] when the wallet's identities cannot be read now,
+     * null (the own top-up reading, unchanged) for the own identity or a lock that records none.
+     * The app's registered identity is checked first, so the own top-up never waits for the SDK's
+     * managed list. Throws [AssetLockKindUnavailableException] (fallback
+     * [AssetLockKind.TOPUP_UNDECIDED]) when the wallet cannot be named or the lock rows cannot be
+     * read: the owner is never guessed.
+     */
+    private suspend fun identityTopUpLockKind(
+        db: org.dashfoundation.dashsdk.persistence.DashDatabase,
+        displayHex: String
+    ): AssetLockKind? {
+        val walletIdHex = sdkService.loadedWalletIds().singleOrNull()
+            ?: throw AssetLockKindUnavailableException(AssetLockKind.TOPUP_UNDECIDED)
+        val recipient = identityTopUpRecipient(db, displayHex, walletIdHex) ?: return null
+        val appIdentity = try {
+            blockchainIdentityConfig.get(BlockchainIdentityConfig.IDENTITY_ID)?.let { decodeIdentityId(it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            null
+        }
+        if (appIdentity?.contentEquals(recipient) == true) return null
+        val managed = try {
+            managedIdentityIds(walletIdHex)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            log.warn("managed identities unreadable; the top-up recipient is undecided ({})", t.javaClass.simpleName)
+            null
+        }
+        return classifyIdentityTopUpLock(recipient, managed)
+    }
+
+    /**
+     * The identity recorded on the unbound top-up lock [displayHex] of the SDK wallet
+     * [walletIdHex] (32 bytes), or null when it records none (or a malformed one). Throws
+     * [AssetLockKindUnavailableException] (fallback [AssetLockKind.TOPUP_UNDECIDED]) when the
+     * rows cannot be read.
+     */
+    private suspend fun identityTopUpRecipient(
+        db: org.dashfoundation.dashsdk.persistence.DashDatabase,
+        displayHex: String,
+        walletIdHex: String
+    ): ByteArray? {
+        val walletId = walletIdFromHex(walletIdHex)
+            ?: throw AssetLockKindUnavailableException(AssetLockKind.TOPUP_UNDECIDED)
+        val prefix = "$displayHex:"
+        val rows = try {
+            db.assetLockDao().observeByWalletAndFundingType(walletId, FUNDING_TYPE_TOPUP_B).first()
+                .filter { it.outPointHex.lowercase().startsWith(prefix) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            throw AssetLockKindUnavailableException(AssetLockKind.TOPUP_UNDECIDED, t)
+        }
+        return rows.firstNotNullOfOrNull { it.identityRecipientId }?.takeIf { it.size == IDENTITY_ID_BYTES }
+    }
+
+    /**
+     * The identity (base58, in full) the unbound top-up lock [txDisplayHex] records — the pill
+     * and detail To of a [AssetLockKind.TOPUP_EXTERNAL] / [AssetLockKind.TOPUP_UNDECIDED] row —
+     * or null when it records none. THROWS when the SDK database is not up, the wallet cannot be
+     * named or the read fails: callers keep what they show. Off the main thread (a Room read).
+     */
+    suspend fun identityTopUpRecipientFor(txDisplayHex: String): String? {
+        val hex = txDisplayHex.lowercase()
+        if (hex.length != 64 || !hex.all { it.isDigit() || it in 'a'..'f' }) return null
+        val db = sdkService.databaseOrNull() ?: throw IllegalStateException("SDK database not available")
+        val walletIdHex = sdkService.loadedWalletIds().singleOrNull()
+            ?: throw IllegalStateException("SDK wallet not named")
+        return identityTopUpRecipient(db, hex, walletIdHex)?.let { Base58.encode(it) }
     }
 
     /**
@@ -732,6 +844,25 @@ internal fun classifyShieldLock(recipientRaw43: ByteArray, ownDefaultRaw43: Byte
     recipientRaw43.size != ORCHARD_RAW_ADDRESS_BYTES -> AssetLockKind.SHIELD_UNDECIDED
     recipientRaw43.contentEquals(ownDefaultRaw43) -> AssetLockKind.SHIELD
     else -> AssetLockKind.SHIELD_EXTERNAL
+}
+
+/** Length of a Platform identity id. */
+private const val IDENTITY_ID_BYTES = 32
+
+/**
+ * The kind of an unbound identity top-up lock (funding type 2) from the identity it records
+ * ([recipient], 32 bytes) and the wallet's own identity ids ([ownIdentityIds]; null when they
+ * cannot be read now) — dashwallet-ios #1519 parity:
+ * - one of the wallet's identities → null: the own top-up keeps its reading ([AssetLockKind.TOPUP]);
+ * - another identity → [AssetLockKind.TOPUP_EXTERNAL] (a send);
+ * - the wallet's identities unreadable → [AssetLockKind.TOPUP_UNDECIDED] ("Identity transfer").
+ * A lock with no recorded recipient is the own reading at the caller. Pure — host-testable.
+ * Identity ids: never logged.
+ */
+internal fun classifyIdentityTopUpLock(recipient: ByteArray, ownIdentityIds: List<ByteArray>?): AssetLockKind? = when {
+    ownIdentityIds == null -> AssetLockKind.TOPUP_UNDECIDED
+    ownIdentityIds.any { it.contentEquals(recipient) } -> null
+    else -> AssetLockKind.TOPUP_EXTERNAL
 }
 
 /** `AccountTypeTagFFI` discriminants of the accounts an asset lock's credit output can pay. */

@@ -1379,8 +1379,26 @@ class ExternalSendServiceImpl internal constructor(
         return IdentityResolution.Found(username)
     }
 
+    /**
+     * The managed identity's route ([SdkTransparentTopUp.coreTopUpRoute]); for an identity this
+     * wallet does not manage, which that route cannot tell ([CoreTopUpRoute.UNKNOWN]), the
+     * external top-up's own resume gate ([sendCoreToExternalIdentity]): an unresolved lock
+     * recording the identity is resumed ([CoreTopUpRoute.RESUMES_LOCK]), otherwise a new lock is
+     * built ([CoreTopUpRoute.NEW_LOCK], held to the minimum on the amount page). A managed identity
+     * whose route is unknown, or a read that fails, stays [CoreTopUpRoute.UNKNOWN].
+     */
     override suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute = try {
-        withContext(ioDispatcher) { source.coreTopUpRoute(identityIdBase58) }
+        withContext(ioDispatcher) {
+            val route = source.coreTopUpRoute(identityIdBase58)
+            if (route != CoreTopUpRoute.UNKNOWN) return@withContext route
+            val target = decodeIdentityId(identityIdBase58.trim()) ?: return@withContext route
+            val walletIdHex = source.boundWalletIdOrNull() ?: return@withContext route
+            when {
+                source.managedIdentityIds(walletIdHex).any { it.contentEquals(target) } -> route
+                source.unresolvedExternalTopUpLocks(walletIdHex, target).isNotEmpty() -> CoreTopUpRoute.RESUMES_LOCK
+                else -> CoreTopUpRoute.NEW_LOCK
+            }
+        }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {

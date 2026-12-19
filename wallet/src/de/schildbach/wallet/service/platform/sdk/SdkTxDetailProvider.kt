@@ -96,7 +96,13 @@ data class SdkTxDetail(
      * sheet shows as "Amount locked" and To. Null for every other transaction, or when
      * the lock could not be read.
      */
-    val shieldLock: ShieldLockDetail? = null
+    val shieldLock: ShieldLockDetail? = null,
+    /**
+     * The identity (base58, in full) a Core → Identity top-up of an identity not provably the
+     * wallet's own pays ([AssetLockKind.isIdentitySend]): the sheet's To. Null for every other
+     * transaction, or when the lock could not be read.
+     */
+    val identityRecipient: String? = null
 ) {
     /** True when the wallet's balance decreased (sent / internal move). */
     val isSent: Boolean get() = netAmountDuffs < 0 || direction == L1TxUiDirection.OUTGOING ||
@@ -137,6 +143,14 @@ internal fun SdkTxDetail.shieldSendSheet(): ShieldSendSheet? {
         toAddress = shieldLock?.recipientAddress
     )
 }
+
+/**
+ * The identity a sent Core → Identity top-up of an identity not provably the wallet's own
+ * ([AssetLockKind.isIdentitySend]) pays, shown as the sheet's To (dashwallet-ios #1519
+ * `TxDetailModel`), or null for every other transaction or an unreadable lock. Pure.
+ */
+internal fun SdkTxDetail.identitySendRecipient(): String? =
+    identityRecipient?.takeIf { isSent && assetLockKind?.isIdentitySend == true }
 
 /**
  * A minimal, default (no user-set category / no memo) [TransactionMetadata]
@@ -211,7 +225,9 @@ internal fun buildSdkTxDetail(
     // recurring wallet state.
     ownershipUnknown: Boolean = false,
     // The Core → Shielded lock of a [AssetLockKind.isShieldSend] payment, see [SdkTxDetail.shieldLock].
-    shieldLock: ShieldLockDetail? = null
+    shieldLock: ShieldLockDetail? = null,
+    // The identity a [AssetLockKind.isIdentitySend] top-up pays, see [SdkTxDetail.identityRecipient].
+    identityRecipient: String? = null
 ): SdkTxDetail {
     val outputs = decoded?.outputs.orEmpty()
 
@@ -277,7 +293,8 @@ internal fun buildSdkTxDetail(
         hasOpReturn = outputs.any { it.scriptPubkey.firstOrNull() == OP_RETURN },
         decodeFailed = decoded == null,
         assetLockKind = assetLockKind,
-        shieldLock = shieldLock?.takeIf { assetLockKind?.isShieldSend == true }
+        shieldLock = shieldLock?.takeIf { assetLockKind?.isShieldSend == true },
+        identityRecipient = identityRecipient?.takeIf { assetLockKind?.isIdentitySend == true }
     )
 }
 
@@ -603,6 +620,21 @@ class SdkTxDetailProvider internal constructor(
         } else {
             null
         }
+        // A Core → Identity top-up of someone else's (or an undecided) identity shows that
+        // identity as To. Fail-soft like the shield lock above.
+        val identityRecipient = if (assetLockKind?.isIdentitySend == true) {
+            try {
+                assetLockKindResolver.identityTopUpRecipientFor(txIdDisplayHex.lowercase())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                LoggerFactory.getLogger(SdkTxDetailProvider::class.java)
+                    .warn("top-up recipient read failed ({}); the sheet shows the transaction", t.javaClass.simpleName)
+                null
+            }
+        } else {
+            null
+        }
 
         return buildSdkTxDetail(
             record = record,
@@ -612,7 +644,8 @@ class SdkTxDetailProvider internal constructor(
             inputTxoValues = inputTxos.map { it?.amount },
             assetLockKind = assetLockKind,
             ownershipUnknown = ownershipUnknown,
-            shieldLock = shieldLock
+            shieldLock = shieldLock,
+            identityRecipient = identityRecipient
         )
     }
 

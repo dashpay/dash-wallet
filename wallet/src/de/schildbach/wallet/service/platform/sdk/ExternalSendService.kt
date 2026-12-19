@@ -151,9 +151,11 @@ interface ExternalSendService {
     /**
      * Whether a Core → Identity send to [identityIdBase58] would now build a new top-up asset
      * lock, and so needs at least [CORE_MIN_IDENTITY_TOP_UP_DUFFS] ([coreTopUpMinimumAmount]),
-     * or resume an earlier unresolved one (any amount). [CoreTopUpRoute.UNKNOWN] when it cannot
-     * be told; the send then decides. The amount pages' preflight, off the main thread; never
-     * throws (except cancellation). See [SdkTransparentTopUp.coreTopUpRoute].
+     * or resume an earlier unresolved one (any amount), whether or not this wallet manages the
+     * identity. [CoreTopUpRoute.UNKNOWN] when it cannot be told; the send then decides. The amount
+     * pages' preflight, off the main thread; never throws (except cancellation). See
+     * [SdkTransparentTopUp.coreTopUpRoute] (a managed identity) and
+     * [ExternalSendSource.unresolvedExternalTopUpLocks] (any other).
      */
     suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute
 
