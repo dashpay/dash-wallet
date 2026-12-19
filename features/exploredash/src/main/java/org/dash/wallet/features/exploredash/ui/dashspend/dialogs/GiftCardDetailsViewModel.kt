@@ -148,9 +148,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                     )
                 }
 
-                val needsPolling = giftCards.any { card ->
-                    card.number == null && card.merchantUrl.isNullOrEmpty() && card.note != null
-                }
+                val waiting = giftCards.filter { card -> card.number == null && card.merchantUrl.isNullOrEmpty() }
+                // A card restored from the network has no order id (note). CTX can still be asked for
+                // the order by its transaction id, so such a card is polled too.
+                val needsPolling = waiting.any { it.note != null } ||
+                    (waiting.isNotEmpty() && isCtxTransaction(transactionId))
                 if (needsPolling && tickerJob?.isActive != true) {
                     tickerJob = TickerFlow(period = 0.5.seconds, initialDelay = 1.seconds)
                         .cancellable()
@@ -159,6 +161,10 @@ class GiftCardDetailsViewModel @Inject constructor(
                 }
             }
             .launchIn(viewModelScope)
+    }
+
+    private suspend fun isCtxTransaction(txid: String) = withContext(Dispatchers.IO) {
+        metadataProvider.getTransactionMetadata(txid)?.service == ServiceName.CTXSpend
     }
 
     // for testing/debugging only

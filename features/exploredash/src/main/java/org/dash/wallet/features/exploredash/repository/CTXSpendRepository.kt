@@ -20,6 +20,7 @@ package org.dash.wallet.features.exploredash.repository
 import androidx.annotation.StringRes
 import com.google.gson.Gson
 import kotlinx.coroutines.flow.Flow
+import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.util.ResourceString
 import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GetMerchantResponse
@@ -225,11 +226,17 @@ class CTXSpendRepository @Inject constructor(
             cryptoCurrency = cryptoCurrency
         )
 
+        val status = GiftCardStatus.valueOf(response.status.uppercase())
+        // An order that is already over must not reach the payment step
+        if (status == GiftCardStatus.REJECTED || status == GiftCardStatus.EXPIRED) {
+            throw CTXSpendException("CTX order ${response.id} is ${response.status}", ServiceName.CTXSpend)
+        }
+
         return listOf(
             GiftCardInfo(
                 response.id,
                 response.merchantName,
-                status = GiftCardStatus.valueOf(response.status.uppercase()),
+                status = status,
                 cryptoAmount = response.cryptoAmount,
                 cryptoCurrency = response.cryptoCurrency,
                 paymentCryptoNetwork = response.paymentCryptoNetwork,

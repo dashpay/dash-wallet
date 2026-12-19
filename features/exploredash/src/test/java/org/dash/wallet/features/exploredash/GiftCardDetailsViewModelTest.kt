@@ -176,4 +176,36 @@ class GiftCardDetailsViewModelTest {
 
         awaitState(viewModel) { viewModel.uiState.value.queries >= 3 }
     }
+
+    @Test
+    fun aRestoredCtxCard_withoutAnOrderId_isAskedForByTransactionId() = runTest(dispatcher) {
+        // Restoring a wallet brings the card back without its order id
+        val restoredCard = GiftCard.fromHex(txId, merchantName = "Brinker", price = 5.0)
+        every { giftCardDao.observeCardForTransaction(any()) } returns flowOf(listOf(restoredCard))
+        coEvery { giftCardDao.getCardForTransaction(any()) } returns listOf(restoredCard)
+        coEvery { ctxRepository.getGiftCardByTxId(any()) } returns listOf(
+            GiftCardInfo(orderId, merchantName = "Brinker", status = GiftCardStatus.EXPIRED, paymentId = "payment-1")
+        )
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.EXPIRED }
+
+        assertTrue(viewModel.uiState.value.hasOrderEnded)
+        coVerify(exactly = 0) { ctxRepository.getGiftCard(any()) }
+    }
+
+    @Test
+    fun aRestoredCard_ofAnotherProvider_withoutAnOrderId_isNotPolled() = runTest(dispatcher) {
+        val restoredCard = GiftCard.fromHex(txId, merchantName = "Brinker", price = 5.0)
+        every { giftCardDao.observeCardForTransaction(any()) } returns flowOf(listOf(restoredCard))
+        every { metadata.service } returns ServiceName.PiggyCards
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        step(40)
+
+        assertEquals(0, viewModel.uiState.value.queries)
+        assertEquals(null, viewModel.uiState.value.status)
+    }
 }
