@@ -5,7 +5,6 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
-import android.os.Build
 import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
@@ -13,6 +12,7 @@ import androidx.lifecycle.lifecycleScope
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
@@ -56,29 +56,27 @@ class CreateIdentityNotification(
     }
 
     @SuppressLint("WrongConstant")
-    fun displayErrorAndStopService(isInvite: Boolean) {
+    fun displayErrorAndStopService(isInvite: Boolean, terminal: Boolean) {
         val messageResId = if (isInvite) R.string.processing_error_title_from_invite else R.string.processing_error_title
         val notification: Notification = createNotification(R.string.processing_home_title, messageResId, 0, 0).run {
-//            setAutoCancel(true)
-//            val startAppIntent = OnboardingActivity.createIntent(service)
-//            val contentIntent = PendingIntent.getActivity(service, 0, startAppIntent, PendingIntent.FLAG_UPDATE_CURRENT)
-//            setContentIntent(contentIntent)
-            val actionIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (terminal) {
+                setAutoCancel(true)
+                val openApp = MainActivity.createIntent(service)
+                setContentIntent(PendingIntent.getActivity(service, 0, openApp, PendingIntent.FLAG_IMMUTABLE))
+            } else {
                 val serviceRetryIntent = if (isInvite) {
                     CreateIdentityService.createIntentForRetryFromInvite(service, true)
                 } else {
                     CreateIdentityService.createIntentForRetry(service, true)
                 }
-                PendingIntent.getForegroundService(service, 0, serviceRetryIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            } else {
-                val serviceRetryIntent = if (isInvite) {
-                    CreateIdentityService.createIntentForRetryFromInvite(service)
-                } else {
-                    CreateIdentityService.createIntentForRetry(service)
-                }
-                PendingIntent.getService(service, 0, serviceRetryIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                val actionIntent = PendingIntent.getForegroundService(
+                    service,
+                    0,
+                    serviceRetryIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                addAction(R.drawable.ic_retry, service.getString(R.string.button_retry), actionIntent)
             }
-            addAction(R.drawable.ic_retry, service.getString(R.string.button_retry), actionIntent)
             build()
         }
         notificationManager.notify(Constants.NOTIFICATION_ID_DASHPAY_CREATE_IDENTITY_ERROR, notification)
@@ -110,7 +108,9 @@ class CreateIdentityNotification(
 
     private fun startObservingIdentityCreationState() = blockchainIdentityDataDao.observeBase()
         .onEach {
-            notificationManager.cancel(Constants.NOTIFICATION_ID_DASHPAY_CREATE_IDENTITY_ERROR)
+            if (it.creationStateErrorMessage == null) {
+                notificationManager.cancel(Constants.NOTIFICATION_ID_DASHPAY_CREATE_IDENTITY_ERROR)
+            }
             when (it.creationState) {
                 IdentityCreationState.NONE,
                 IdentityCreationState.UPGRADING_WALLET,

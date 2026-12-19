@@ -31,6 +31,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,6 +40,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.dashfoundation.dashsdk.identity.IdentityKeyPreview
@@ -586,7 +588,8 @@ class SdkTransparentUsernameCreation internal constructor(
      */
     private val recordVerifyObligation: suspend (identityIdBase58: String, label: String) -> Unit = { _, _ -> },
     /** One pass of the verification-link reconcile ([VerifyLinkReconciler]). No-op by default. */
-    private val reconcileVerifyLink: suspend () -> Unit = {}
+    private val reconcileVerifyLink: suspend () -> Unit = {},
+    private val saveRequestedLink: suspend (link: String) -> Unit = {}
 ) {
     @Inject
     constructor(
@@ -644,7 +647,8 @@ class SdkTransparentUsernameCreation internal constructor(
         dpnsLock = dpnsLock,
         nameJournal = blockchainIdentityConfig,
         recordVerifyObligation = verifyObligationRecorder(blockchainIdentityConfig),
-        reconcileVerifyLink = { verifyLinkReconciler.get().reconcile() }
+        reconcileVerifyLink = { verifyLinkReconciler.get().reconcile() },
+        saveRequestedLink = { blockchainIdentityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, it) }
     )
 
     /** Test seam: the funding call blocks on network I/O — keep it off main. */
@@ -664,6 +668,76 @@ class SdkTransparentUsernameCreation internal constructor(
 
     /** A name-only retry ([retryNameForExistingIdentity]) is running; guarded by `synchronized(this)`. */
     private var nameRetryInFlight = false
+
+    private val linkSaveLock = Any()
+    private var linkSave: Job? = null
+
+    @Volatile
+    private var lastLinkSaveFailed = false
+
+    /**
+     * Saves the verification link the user chose, "" for none, after every earlier save. It runs
+     * on the application scope, so closing the screen does not cancel it, and holds a wipe-fence
+     * permit taken here, so Reset Wallet waits for it and a save requested after the wipe began
+     * is refused. [alsoWrite] runs after the link is saved; its failure is only logged. Completes
+     * with whether the link was saved, or is null when refused. A name-only retry records itself
+     * in the same queue ([recordAfterLinkSaves]).
+     */
+    fun saveVerificationLink(link: String, alsoWrite: suspend () -> Unit = {}): Deferred<Boolean>? {
+        val scope = executorScope ?: return null
+        synchronized(linkSaveLock) {
+            if (!secretWriteFence.tryAcquire("verification link")) return null
+            val previous = linkSave
+            val save = scope.async(ioDispatcher) {
+                previous?.join()
+                try {
+                    saveRequestedLink(link)
+                    lastLinkSaveFailed = false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("could not save the verification link choice", e)
+                    lastLinkSaveFailed = true
+                    return@async false
+                }
+                try {
+                    alsoWrite()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("verification link saved; a follow-up write failed", e)
+                }
+                true
+            }
+            save.invokeOnCompletion { secretWriteFence.release() }
+            linkSave = save
+            return save
+        }
+    }
+
+    /**
+     * Runs a name-only retry's record write in the link-save queue: after every save requested
+     * before it, and before any requested after it, so the link it keeps is the latest choice.
+     * Returns false, writing nothing, when the retry keeps the saved link and the latest save
+     * failed. A retry that records its own link supersedes that failure.
+     */
+    private suspend fun recordAfterLinkSaves(
+        scope: CoroutineScope,
+        keepsSavedLink: Boolean,
+        write: suspend () -> Unit
+    ): Boolean {
+        val entry = synchronized(linkSaveLock) {
+            val previous = linkSave
+            scope.async(ioDispatcher) {
+                previous?.join()
+                if (keepsSavedLink && lastLinkSaveFailed) return@async false
+                write()
+                if (!keepsSavedLink) lastLinkSaveFailed = false
+                true
+            }.also { linkSave = it }
+        }
+        return entry.await()
+    }
 
     /**
      * Whether the cutover is committed — the routing signal
@@ -1896,7 +1970,12 @@ class SdkTransparentUsernameCreation internal constructor(
      * (a context write, a name that does not register or whose outcome is unknown) stamps a
      * [NAME_ONLY_RETRY_ERROR], which the home tile sends back here.
      */
-    suspend fun retryNameForExistingIdentity(identityIdBase58: String, username: String, secondaryUsername: String?): Boolean {
+    suspend fun retryNameForExistingIdentity(
+        identityIdBase58: String,
+        username: String,
+        secondaryUsername: String?,
+        verificationLink: String? = null
+    ): Boolean {
         val scope = executorScope
         if (scope == null) {
             log.warn("name-only retry refused: no executor scope")
@@ -1923,7 +2002,7 @@ class SdkTransparentUsernameCreation internal constructor(
         // after the job started (see [launchNameRetry]), and must not free the slot it holds.
         val handedToJob = AtomicBoolean(false)
         try {
-            return launchNameRetry(scope, identityIdBase58, username, secondaryUsername, release, handedToJob)
+            return launchNameRetry(scope, identityIdBase58, username, secondaryUsername, verificationLink, release, handedToJob)
         } finally {
             if (!handedToJob.get()) release()
         }
@@ -1939,6 +2018,7 @@ class SdkTransparentUsernameCreation internal constructor(
         identityIdBase58: String,
         username: String,
         secondaryUsername: String?,
+        verificationLink: String?,
         release: () -> Unit,
         handedToJob: AtomicBoolean
     ): Boolean {
@@ -1976,17 +2056,23 @@ class SdkTransparentUsernameCreation internal constructor(
         // would leave a pending retry with nothing submitting it. The section is short (one store
         // write, then non-suspending launch/track/start) and the wipe fence still refuses it.
         return withContext(NonCancellable) {
-            try {
-                withContext(ioDispatcher) {
+            val recorded = try {
+                recordAfterLinkSaves(scope, keepsSavedLink = verificationLink == null) {
                     // not after a wipe started: the write would outlive the wallet it belongs to
                     secretWriteFence.withSecretWritePermit("name-only retry record") {
-                        nameJournal.beginNameOnlyRetry(RequestedNameContext(identityIdBase58, username, secondaryUsername))
+                        nameJournal.beginNameOnlyRetry(
+                            RequestedNameContext(identityIdBase58, username, secondaryUsername, verificationLink)
+                        )
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 log.warn("name-only retry refused: could not record it", e)
+                return@withContext false
+            }
+            if (!recorded) {
+                log.warn("name-only retry refused: the last verification link choice was not saved")
                 return@withContext false
             }
             // LAZY + tracked before start: the job can never run unfenced.

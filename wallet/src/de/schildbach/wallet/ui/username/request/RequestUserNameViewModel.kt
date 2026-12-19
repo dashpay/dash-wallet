@@ -74,6 +74,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
@@ -478,6 +479,7 @@ class RequestUserNameViewModel @Inject constructor(
     companion object {
         private val log = LoggerFactory.getLogger(RequestUserNameViewModel::class.java)
         private val NON_CONTEST_DOCUMENT_FEE = Coin.valueOf(1000000).value * 1000
+        private const val NAME_ONLY_RETRY_NAME_CREDITS = 80_000_000L
 
         /**
          * Re-read cadence for the asset-lock funding preflight WHILE the
@@ -647,6 +649,7 @@ class RequestUserNameViewModel @Inject constructor(
     private val _contestedFees = MutableStateFlow(ContestedUsernameFees.LEGACY)
     val contestedFees: StateFlow<ContestedUsernameFees> get() = _contestedFees
 
+    private val _cutoverCommitted = MutableStateFlow<Boolean?>(null)
     private val _identityBalance = MutableStateFlow(0L)
     val identityBalance: StateFlow<Long>
         get() = _identityBalance
@@ -673,6 +676,18 @@ class RequestUserNameViewModel @Inject constructor(
      * user had already picked a name and sat through the ~30s dialog.
      */
     private val _assetLockFundingEvidence = MutableStateFlow<AssetLockFundingEvidence?>(null)
+
+    /** Emits when an input of the balance gate changes, for a screen that shows the gate without a name. */
+    val balanceGateInputs: Flow<Any?>
+        get() = merge(
+            _cutoverCommitted,
+            _assetLockFundingEvidence,
+            _identityBalance,
+            _walletBalance,
+            _contestedFees,
+            _shieldedBalance,
+            _shieldedSyncStatus
+        )
 
     /** One refresh in flight at a time (entry + every balance emission would stack). */
     private var assetLockEligibilityRefreshing = false
@@ -778,31 +793,13 @@ class RequestUserNameViewModel @Inject constructor(
     suspend fun hasUserCancelledVerification(): Boolean =
         identityConfig.get(BlockchainIdentityConfig.CANCELED_REQUESTED_USERNAME_LINK) ?: false
 
-    fun canAffordNonContestedUsername(): Boolean {
-        return when {
-            isUsingInvite() -> {
-                false
-            }
+    /** The form's balance gate for a non-contested name; false with an invite, which the welcome screen gates itself. */
+    fun canAffordNonContestedUsername(): Boolean =
+        !isUsingInvite() && computeBalanceGate(null, contestable = false, logFailure = false).enoughBalance
 
-            identity?.userId != null -> {
-                val credits = _identityBalance.value
-                credits > Constants.DASH_PAY_FEE.value / 10 * 1000
-            }
-
-            else -> {
-                _walletBalance.value >= Constants.DASH_PAY_FEE
-            }
-        }
-    }
-
-    fun canAffordContestedUsername(): Boolean {
-        return if (identity?.userId != null) {
-            val credits = _identityBalance.value
-            credits > contestedNameFeeCredits()
-        } else {
-            _walletBalance.value >= _contestedFees.value.contested
-        }
-    }
+    /** The form's balance gate for a contested name, so the welcome screen and the form agree. */
+    fun canAffordContestedUsername(): Boolean =
+        computeBalanceGate(null, contestable = true, logFailure = false).enoughBalance
 
     val myUsernameRequest: Flow<UsernameRequest?>
         get() = _myUsernameRequest
@@ -876,6 +873,7 @@ class RequestUserNameViewModel @Inject constructor(
                         -1
                     }
                 } ?: 0
+                withContext(Dispatchers.Main) { recomputeBalanceGate() }
                 log.info("identity balance: {}", identityBalance)
                 if (requestedUserName == null) {
                     // Prefer the DISPLAY form of the name: the restore path
@@ -996,6 +994,10 @@ class RequestUserNameViewModel @Inject constructor(
      * Called on every username-flow entry (RequestUsernameFragment).
      */
     fun refreshContestedFees() {
+        viewModelScope.launch {
+            _cutoverCommitted.value = transparentUsernameCreation.cutoverStateOrUnknown()
+            recomputeBalanceGate()
+        }
         viewModelScope.launch {
             _contestedFees.value = ContestedUsernameFees.current(dashSdkService)
             recomputeBalanceGate()
@@ -1174,18 +1176,10 @@ class RequestUserNameViewModel @Inject constructor(
         // master's reuse rule (#1567): an identity whose name lost its vote or was locked, or
         // that is registered but whose name step failed, keeps the identity and only registers
         // the new name
-        val lockedOrLost = identity?.let {
-            it.usernameRequested == UsernameRequestStatus.LOCKED ||
-                it.usernameRequested == UsernameRequestStatus.LOST_VOTE
-        } ?: false
-        val rejectedAfterRegistration = identity?.let {
-            it.creationStateErrorMessage != null && it.creationState >= IdentityCreationState.IDENTITY_REGISTERED
-        } ?: false
+        val reusesIdentity = identity?.reusesIdentity() == true
         // after the cutover also a failed name-only retry, whatever state the record shows: only
         // an identity that exists on chain is ever given that error
-        val nameOnlyRetryFailed = identity?.let {
-            SdkTransparentUsernameCreation.isNameOnlyRetryError(it.creationStateErrorMessage)
-        } ?: false
+        val nameOnlyRetryFailed = SdkTransparentUsernameCreation.isNameOnlyRetryError(identity?.creationStateErrorMessage)
         // Post-cutover the dashj L1 engine is HELD (0 UTXOs), so the
         // dashj asset-lock funding CreateIdentityService drives fails
         // InsufficientMoneyException — the funds live in the SDK. Route
@@ -1213,7 +1207,7 @@ class RequestUserNameViewModel @Inject constructor(
         val cutover: Boolean? = if (
             !isUsingInvite() &&
             (
-                lockedOrLost || rejectedAfterRegistration || nameOnlyRetryFailed ||
+                reusesIdentity || nameOnlyRetryFailed ||
                     submitSource != UsernamePaymentSource.SHIELDED_BALANCE
                 )
         ) {
@@ -1226,7 +1220,7 @@ class RequestUserNameViewModel @Inject constructor(
             _uiState.update { it.copy(usernameSubmittedError = true) }
             return
         }
-        val reuseTransaction = lockedOrLost || rejectedAfterRegistration || (nameOnlyRetryFailed && cutover)
+        val reuseTransaction = reusesIdentity || (nameOnlyRetryFailed && cutover)
         if (reuseTransaction && !isUsingInvite() && cutover) {
             // After the cutover a reuse submission is a name-only retry or nothing: the legacy
             // path below resets the record and can fund a new identity. A record with no
@@ -1243,13 +1237,14 @@ class RequestUserNameViewModel @Inject constructor(
                 transparentUsernameCreation.retryNameForExistingIdentity(
                     existingIdentityId,
                     requestedName,
-                    submission.secondary
+                    submission.secondary,
+                    submission.link ?: ""
                 )
             // A refusal changes nothing; the request is recorded only once the retry runs.
             // The retry is already running, so a failed config write must not hide that.
             if (accepted) {
                 try {
-                    withContext(Dispatchers.IO) { updateConfig(submission) }
+                    withContext(Dispatchers.IO) { updateConfig(submission, writeLink = false) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -1401,12 +1396,20 @@ class RequestUserNameViewModel @Inject constructor(
         _requestedUserNameLink.value = link
     }
 
-    private suspend fun updateConfig(submission: UsernameSubmission) {
+    /** Clears the verification link and returns once that is saved; false when it was not. */
+    suspend fun skipVerification(): Boolean {
+        _requestedUserNameLink.value = null
+        val saved = transparentUsernameCreation.saveVerificationLink("")?.await() ?: false
+        if (!saved) log.warn("the skipped verification link was not cleared")
+        return saved
+    }
+
+    private suspend fun updateConfig(submission: UsernameSubmission, writeLink: Boolean = true) {
         submission.username?.let { name ->
             identityConfig.set(USERNAME, name)
         }
-        submission.link.let { link ->
-            identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, link ?: "")
+        if (writeLink) {
+            identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, submission.link ?: "")
         }
     }
 
@@ -1535,24 +1538,19 @@ class RequestUserNameViewModel @Inject constructor(
     }
 
     fun verify() {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, _requestedUserNameLink.value ?: "")
-                identityConfig.get(IDENTITY_ID)?.let { identityId ->
-                    // this may always return null because the request hasn't been added yet.
-                    val usernameRequest = usernameRequestDao.getRequest(
-                        UsernameRequest.getRequestId(
-                            identityId,
-                            requestedUserName!!
-                        )
-                    )
-                    usernameRequest?.let { request ->
-                        request.link = _requestedUserNameLink.value
-                        usernameRequestDao.update(usernameRequest)
-                    }
+        val link = _requestedUserNameLink.value
+        val username = requestedUserName
+        val saving = transparentUsernameCreation.saveVerificationLink(link ?: "") {
+            val identityId = identityConfig.get(IDENTITY_ID)
+            if (identityId != null && username != null) {
+                // this may always return null because the request hasn't been added yet.
+                usernameRequestDao.getRequest(UsernameRequest.getRequestId(identityId, username))?.let { request ->
+                    request.link = link
+                    usernameRequestDao.update(request)
                 }
             }
         }
+        if (saving == null) log.warn("the verification link was not saved: no scope or a wallet wipe is running")
     }
 
     @Deprecated("requests cannot be canceled")
@@ -1598,6 +1596,7 @@ class RequestUserNameViewModel @Inject constructor(
      * test-demo1/test-demo11 swallowed with no explanation).
      */
     private var lastGateUsername: String? = null
+    private var lastGateType: UsernameType = UsernameType.Primary
 
     // Identifies the ONE lookup whose availability verdict the UI is currently
     // entitled to show. Bumped by both the per-keystroke validity pass (so the field
@@ -1716,12 +1715,51 @@ class RequestUserNameViewModel @Inject constructor(
     fun effectivePaymentSourceFor(contestable: Boolean): UsernamePaymentSource =
         effectivePaymentSource(contestable)
 
-    private fun computeBalanceGate(username: String, contestable: Boolean): BalanceGateResult {
+    private fun BlockchainIdentityData.reusesIdentity(): Boolean =
+        usernameRequested == UsernameRequestStatus.LOCKED ||
+            usernameRequested == UsernameRequestStatus.LOST_VOTE ||
+            (creationStateErrorMessage != null && creationState >= IdentityCreationState.IDENTITY_REGISTERED)
+
+    private fun retriesNameOnly(): Boolean? {
+        val identity = identity ?: return false
+        if (isUsingInvite() || identity.userId == null) return false
+        if (!identity.reusesIdentity() &&
+            !SdkTransparentUsernameCreation.isNameOnlyRetryError(identity.creationStateErrorMessage)
+        ) {
+            return false
+        }
+        return _cutoverCommitted.value
+    }
+
+    private fun nameOnlyRetryCredits(username: String): Long {
+        val names = if (lastGateType == UsernameType.Secondary) {
+            listOfNotNull(requestedUserName, username)
+        } else {
+            listOf(username)
+        }
+        return names.sumOf { name ->
+            NAME_ONLY_RETRY_NAME_CREDITS + if (Names.isUsernameContestable(name)) contestedNameFeeCredits() else 0L
+        }
+    }
+
+    private fun computeBalanceGate(
+        username: String?,
+        contestable: Boolean,
+        logFailure: Boolean = true
+    ): BalanceGateResult {
         val identityBalance = _identityBalance.value
         val walletBalance = _walletBalance.value
         val inviteBalance = _inviteBalance.value
         val paymentSource = effectivePaymentSource(contestable)
+        val nameOnlyRoute = retriesNameOnly()
+        val nameOnly = nameOnlyRoute == true
+        val nameOnlyCredits = when {
+            !nameOnly -> 0L
+            username != null -> nameOnlyRetryCredits(username)
+            else -> NAME_ONLY_RETRY_NAME_CREDITS + if (contestable) contestedNameFeeCredits() else 0L
+        }
         val enoughBalance = when {
+            nameOnlyRoute == null -> false
             // Shielded (L2) invites have no L1 inviteBalance to check — the note is
             // verified/spent at claim time (createIdentityFromInvitation), so there is
             // no balance to compare and the gate must not block on a ZERO inviteBalance.
@@ -1733,7 +1771,8 @@ class RequestUserNameViewModel @Inject constructor(
             isUsingInvite() && createUsernameArgs?.invite?.isShielded == true ->
                 inviteTierAllowsUsername(inviteTier(), contestable)
             isUsingInvite() && contestable -> inviteBalance >= _contestedFees.value.contested
-            isUsingInvite() && !contestable -> inviteBalance >= Constants.DASH_PAY_FEE
+            isUsingInvite() && !contestable -> inviteBalance >= Constants.DASH_PAY_INVITE_MIN
+            nameOnly -> identityBalance > nameOnlyCredits
             // Paying from the shielded pool: the welcome-screen decision
             // point only offers this source when the pool covers the
             // non-contested 0.03 denomination, and the shielded service
@@ -1760,7 +1799,7 @@ class RequestUserNameViewModel @Inject constructor(
         // preflight says the SELECTABLE (final, BIP44) funds do not — only
         // meaningful on the fresh-identity Dash-balance path (the arms above
         // that consult the preflight).
-        val fundsSettling = !isUsingInvite() &&
+        val fundsSettling = !isUsingInvite() && nameOnlyRoute == false &&
             paymentSource != UsernamePaymentSource.SHIELDED_BALANCE &&
             identityBalance == 0L &&
             run {
@@ -1772,7 +1811,8 @@ class RequestUserNameViewModel @Inject constructor(
         // 0.25 for every case).
         val requiredAmount = when {
             isUsingInvite() && contestable -> _contestedFees.value.contested.toPlainString()
-            isUsingInvite() && !contestable -> Constants.DASH_PAY_FEE.toPlainString()
+            isUsingInvite() && !contestable -> Constants.DASH_PAY_INVITE_MIN.toPlainString()
+            nameOnly -> Coin.valueOf(nameOnlyCredits / 1000).toPlainString()
             paymentSource == UsernamePaymentSource.SHIELDED_BALANCE ->
                 shieldedIdentityFundingRequirement(
                     Dash((if (contestable) _contestedFees.value.contested else Constants.DASH_PAY_FEE).value)
@@ -1782,7 +1822,7 @@ class RequestUserNameViewModel @Inject constructor(
             contestable -> _contestedFees.value.contested.toPlainString()
             else -> Constants.DASH_PAY_FEE.toPlainString()
         }
-        if (!enoughBalance) {
+        if (!enoughBalance && logFailure) {
             log.info(
                 "username balance gate failed for '{}': source={} contestable={} required={} DASH " +
                     "(walletBalance={} identityCredits={} inviteBalance={} shieldedBalance={} " +
@@ -1853,6 +1893,7 @@ class RequestUserNameViewModel @Inject constructor(
             secondaryNameCollidesWithPrimary(username, requestedUserName)
 
         lastGateUsername = username
+        lastGateType = usernameType
         // Input moved on: any lookup still in flight is now stale, whether or not
         // this keystroke starts a replacement query.
         usernameCheckToken++
