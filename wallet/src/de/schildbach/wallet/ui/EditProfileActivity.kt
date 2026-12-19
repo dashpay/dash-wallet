@@ -439,7 +439,7 @@ class EditProfileActivity : LockScreenActivity() {
                     if (answer == true) {
                         SendCoinsActivity.startBuyCredits(this@EditProfileActivity)
                     } else {
-                        if (shouldWarn)
+                        if (answer == false && !isEmpty)
                             save()
                     }
                 } else {
@@ -626,7 +626,7 @@ class EditProfileActivity : LockScreenActivity() {
                 getString(R.string.yes)
             ).show(this) {
                 if (it == true) {
-                    save()
+                    saveButton()
                 } else {
                     super.finish()
                 }
