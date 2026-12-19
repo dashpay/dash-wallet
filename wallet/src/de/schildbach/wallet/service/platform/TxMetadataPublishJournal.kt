@@ -18,11 +18,14 @@
 package de.schildbach.wallet.service.platform
 
 import androidx.datastore.preferences.core.stringPreferencesKey
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao
 import de.schildbach.wallet.database.entity.TransactionMetadataCacheItem
+import de.schildbach.wallet.database.entity.TxMetadataField
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
+import de.schildbach.wallet.ui.dashpay.utils.TransactionMetadataSettings
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -31,6 +34,14 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import org.bitcoinj.core.Sha256Hash
+
+internal fun TransactionMetadataSettings.publishFields(saveAll: Boolean) = buildSet {
+    if (shouldSavePrivateMemos(saveAll)) add(TxMetadataField.MEMO)
+    if (shouldSaveExchangeRates(saveAll)) add(TxMetadataField.EXCHANGE)
+    if (shouldSaveTaxCategory(saveAll)) add(TxMetadataField.TAX)
+    if (shouldSavePaymentCategory(saveAll)) add(TxMetadataField.SERVICE)
+    if (shouldSaveGiftcardInfo(saveAll)) add(TxMetadataField.GIFT_CARD)
+}
 
 /** Null status means the active identity has no outstanding submission. */
 enum class TxMetadataPublishStatus { PENDING, RETRY_QUEUED, CHECKING }
@@ -63,12 +74,18 @@ internal fun observeTxMetadataPublishStatus(
 internal class TxMetadataPublishJournal(private val config: DashPayConfig, owner: String) {
     private val key = journalKey(owner)
 
-    suspend fun record(envelope: ByteArray, rows: List<TransactionMetadataCacheItem>) {
+    suspend fun record(
+        envelope: ByteArray,
+        rows: List<TransactionMetadataCacheItem>,
+        fields: Set<TxMetadataField> = TxMetadataField.entries.toSet()
+    ) {
         val ids = JsonObject()
         rows.forEach { ids.addProperty(it.id.toString(), it.cacheTimestamp) }
         val entry = JsonObject().apply {
             addProperty("ciphertextHash", Sha256Hash.of(envelope).toString())
             add("rows", ids)
+            // Save the selection at submission time. Settings may change before confirmation.
+            add("fields", JsonArray().apply { fields.forEach { add(it.name) } })
         }
         config.set(key, entry.toString())
     }
@@ -80,7 +97,11 @@ internal class TxMetadataPublishJournal(private val config: DashPayConfig, owner
         val entry = JsonParser.parseString(saved).asJsonObject
         if (!isConfirmed(entry.get("ciphertextHash").asString)) return false
         val rows = entry.getAsJsonObject("rows")
-        dao.removeSnapshot(rows.entrySet().associate { (id, timestamp) -> id.toLong() to timestamp.asLong })
+        val snapshot = rows.entrySet().associate { (id, timestamp) -> id.toLong() to timestamp.asLong }
+        val fields = entry.getAsJsonArray("fields")
+        // Older journals stored only whole-row receipts.
+        if (fields == null) dao.removeSnapshot(snapshot)
+        else dao.acknowledgeSnapshot(snapshot, fields.map { TxMetadataField.valueOf(it.asString) }.toSet())
         clear()
         return true
     }

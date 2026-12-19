@@ -19,11 +19,12 @@ def main():
     parser.add_argument("--serial", required=True)
     parser.add_argument("--owner", required=True)
     parser.add_argument("--upstream", required=True, help="HTTPS URL of a testnet DAPI node")
-    parser.add_argument("--cut", required=True, choices=["accepted", "missing"])
+    parser.add_argument("--cut", required=True, choices=["accepted", "missing", "preflight", "history"])
+    parser.add_argument("--run", type=uuid.UUID, default=uuid.uuid4())
     args = parser.parse_args()
     if not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", args.owner):
         parser.error("--owner must be a base58 testnet identity")
-    run = str(uuid.uuid4())
+    run = str(args.run)
     print("Testnet run", run, flush=True)
     adb = [os.environ.get("ADB", "adb"), "-s", args.serial]
 
@@ -35,8 +36,10 @@ def main():
 
     instr = [*adb, "shell", "am", "instrument", "-w", "-e", "class", TEST,
              "-e", "queueRun", run, "-e", "queueOwner", args.owner]
+    # A resumed fixture has the same UUID. Do not arm on a previous process's Ready line.
+    start = device("shell", "date", "+%s") + ".000"
     def logs():
-        return device("logcat", "-d", "-s", "TxMetadataQueueTest:I", "SdkTxMetadataPublisher:I",
+        return device("logcat", "-d", "-T", start, "-s", "TxMetadataQueueTest:I", "SdkTxMetadataPublisher:I",
                       "PlatformSynchronizationService:I")
 
     with tempfile.TemporaryDirectory() as directory:
@@ -64,7 +67,9 @@ def main():
                 wait("READY", trace.read_text, relay, 10)
                 device("reverse", "tcp:18443", "tcp:18443")
                 mapped = True
-                phase = "broadcastSubmit" if args.cut == "accepted" else "missingBroadcast"
+                device("shell", "run-as", PKG, "rm", "-f", "cache/queue-armed-" + run)
+                phase = {"accepted": "broadcastSubmit", "missing": "missingBroadcast",
+                         "preflight": "contractTimeout", "history": "contractTimeout"}[args.cut]
                 with report.open("w") as out, subprocess.Popen(
                     [*instr, "-e", "queuePhase", phase, RUNNER], stdout=out
                 ) as test:
@@ -76,11 +81,16 @@ def main():
                         wait("CUT ", trace.read_text, test, 240)
                         if args.cut == "accepted":
                             wait("http=200 grpc=0", trace.read_text, relay, 60)
-                        wait("Broadcast held run=" + run, logs, test, 600)
-                        # Require the native create verdict for this process as well as the durable journal.
+                        preflight = args.cut in ("preflight", "history")
+                        verdict = "Contract retry run=" if preflight else "Broadcast held run="
+                        wait(verdict + run, logs, test, 600)
                         recent = logs().split("Ready run=" + run)[-1]
-                        if "delivery=MAYBE_SENT" not in recent or "retryUnsent=false" not in recent:
-                            raise RuntimeError("Missing ambiguous native create result")
+                        retry = "retryUnsent=true" if preflight else "retryUnsent=false"
+                        stage = "owner history unavailable" if args.cut == "history" else "delivery=MAYBE_SENT"
+                        if stage not in recent or retry not in recent:
+                            raise RuntimeError("Unexpected native create result")
+                        if preflight and ("UPSTREAM " in trace.read_text() or "UNEXPECTED" in trace.read_text()):
+                            raise RuntimeError("Broadcast before the contract retry")
                         control("reconnect")
                         if args.cut == "missing":
                             wait("Pending txMetadata ciphertext is absent from owner history",
@@ -92,12 +102,12 @@ def main():
                     finally:
                         if test.poll() is None:
                             device("shell", "am", "force-stop", PKG)
-                if args.cut == "accepted":
+                if args.cut != "missing":
                     result = subprocess.check_output([*instr, "-e", "queuePhase", "verify", RUNNER], text=True)
                     if "OK (1 test)" not in result:
                         raise RuntimeError(result)
                 events = trace.read_text()
-                expected = 2 if args.cut == "accepted" else 0
+                expected = 0 if args.cut == "missing" else 2
                 if "UNEXPECTED" in events or events.count("UPSTREAM ") != expected or events.count("http=200 grpc=0") != expected:
                     raise RuntimeError("Unexpected broadcasts during recovery")
                 for line in logs().split("Ready run=" + run)[-1].splitlines():

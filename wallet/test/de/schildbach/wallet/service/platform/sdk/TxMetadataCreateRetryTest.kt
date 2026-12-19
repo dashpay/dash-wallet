@@ -27,6 +27,23 @@ class TxMetadataCreateRetryTest {
     }
 
     @Test
+    fun exhaustedAddressesAreRetryableOnlyDuringTheVerifiedContractRead() {
+        val stage = preflight.substringBefore("Dapi client error:")
+        val exhausted = "Dapi client error: no available addresses to retry"
+        fun retry(message: String, version: String) =
+            DashSdkError.PlatformWallet.Generic(99, message).isRetryableUnsentCreate(contract, version)
+
+        for (version in listOf("5.2.0-int05-20261214.014846-1", "5.2.0-int06-20261217.040426-1")) {
+            assertTrue(retry(stage + exhausted, version))
+            assertTrue(retry(stage + "DeadlineExceeded", version))
+            assertFalse(retry(exhausted, version))
+            assertFalse(retry("Invalid identity data: Failed to put document to platform: $stage$exhausted", version))
+            assertFalse(retry(stage.replace(contract, "other") + exhausted, version))
+        }
+        assertFalse(retry(stage + exhausted, "unverified"))
+    }
+
+    @Test
     fun genericMaybeSentNeedsTheVerifiedInt05PreflightStage() {
         val error = mockk<DashSdkError.PlatformWallet.Generic>()
         every { error.message } returns preflight

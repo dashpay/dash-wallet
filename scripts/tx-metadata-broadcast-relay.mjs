@@ -14,6 +14,8 @@ let isolated = false;
 let permitSecondBatch = false;
 let firstDigest;
 let forwarded = 0;
+let waitingForContract = false;
+let waitForHistory = false;
 
 function peer() {
     if (!upstream || upstream.destroyed || upstream.closed) {
@@ -40,6 +42,16 @@ server.on('stream', (stream, headers) => {
     stream.on('data', chunk => chunks.push(chunk));
     stream.on('end', () => {
         if (isolated || stream.destroyed) return;
+        // Leave only the pre-create contract RPC unanswered. With one endpoint the
+        // SDK exhausts its addresses after the deadline. Reject any premature write.
+        if (waitForHistory && headers[':path'].endsWith('/getDocuments')) {
+            waitForHistory = false;
+            waitingForContract = true;
+            console.log('HISTORY requested');
+        } else if (waitingForContract && headers[':path'].endsWith('/getDataContract')) {
+            console.log('CUT contract-deadline');
+            return;
+        }
         const body = Buffer.concat(chunks);
         const isWrite = headers[':path'] === broadcast;
         const digest = isWrite ? createHash('sha256').update(body).digest('hex') : undefined;
@@ -98,7 +110,19 @@ server.on('stream', (stream, headers) => {
     });
 });
 createInterface({ input: process.stdin }).on('line', command => {
-    if (command === 'reconnect' && isolated) {
+    if (command === 'preflight' && forwarded === 0) {
+        // The wallet reads the contract for owner history first. Fail the next
+        // contract read, inside DocumentTransactions.create, after that search.
+        waitForHistory = true;
+        console.log('ARMED preflight');
+    } else if (command === 'history' && forwarded === 0) {
+        waitingForContract = true;
+        console.log('ARMED history');
+    } else if (command === 'reconnect' && waitingForContract) {
+        waitingForContract = false;
+        permitSecondBatch = true;
+        console.log('RECONNECTED');
+    } else if (command === 'reconnect' && isolated) {
         isolated = false;
         console.log('RECONNECTED');
     } else if ((command === 'accepted' || command === 'missing') && !firstDigest) {

@@ -45,7 +45,7 @@ internal class TxMetadataAwaitingConfirmation(cause: Throwable? = null) :
 
 internal class TxMetadataCreateRetry(cause: DashSdkError) : Exception("txMetadata create was not sent", cause)
 
-// In this binary Rust loads the contract before building, signing or putting the document.
+// In these verified binaries Rust loads the contract before building, signing or putting the document.
 // Both that read and a failed put use InvalidIdentityData (Generic/99, MAYBE_SENT).
 // The outer stage is assigned by the native caller. A put, even with the same nested
 // diagnostic, starts with "Failed to put document to platform". Revalidate on SDK upgrades.
@@ -53,11 +53,12 @@ internal fun DashSdkError.isRetryableUnsentCreate(
     contract: String, sdkVersion: String = BuildConfig.DASH_SDK_VERSION
 ): Boolean {
     if (delivery == PaymentDelivery.NOT_SENT) return isRetryable
-    if (sdkVersion != "5.2.0-int05-20261214.014846-1" || delivery == PaymentDelivery.LOCK_HELD) return false
-    return this is DashSdkError.PlatformWallet.Generic && nativeCode == PWFFI_ERROR_UNKNOWN &&
-        message.orEmpty().startsWith(
-            "Invalid identity data: Failed to fetch contract $contract for document create: Dapi client error: transport error:"
-        )
+    if (delivery == PaymentDelivery.LOCK_HELD || this !is DashSdkError.PlatformWallet.Generic ||
+        nativeCode != PWFFI_ERROR_UNKNOWN) return false
+    if (sdkVersion != "5.2.0-int05-20261214.014846-1" && sdkVersion != "5.2.0-int06-20261217.040426-1") return false
+    // Only the outer stage proves this is unsent. A deadline or exhausted address list on
+    // its own can also occur after broadcast, and must leave the journal intact.
+    return message.orEmpty().startsWith("Invalid identity data: Failed to fetch contract $contract for document create: ")
 }
 
 class SdkTxMetadataPublisher @Inject constructor(
@@ -87,8 +88,17 @@ class SdkTxMetadataPublisher @Inject constructor(
         val keyIndex = service.txMetadataRootIndex(identity)
         val contract = WALLET_UTILS_ID
         val contractBytes = txMetadataIdBytes(contract)
-        val used = manager.sdk.fetchTxMetadataDocuments(contract, owner, 0)
-            .filter { it.keyIndex == keyIndex }.mapTo(mutableSetOf()) { it.encryptionKeyIndex }
+        val history = try {
+            manager.sdk.fetchTxMetadataDocuments(contract, owner, 0)
+        } catch (e: DashSdkError) {
+            // This read precedes every create and journal write in this call.
+            if (!e.isRetryable) throw e
+            LoggerFactory.getLogger(SdkTxMetadataPublisher::class.java).info(
+                "txMetadata owner history unavailable before create, retryUnsent=true"
+            )
+            throw TxMetadataCreateRetry(e)
+        }
+        val used = history.filter { it.keyIndex == keyIndex }.mapTo(mutableSetOf()) { it.encryptionKeyIndex }
         val random = SecureRandom()
         val storage = checkNotNull(service.walletStorageOrNull())
         MnemonicResolverAndPersister(storage).use { resolver ->

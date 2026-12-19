@@ -323,7 +323,7 @@ On the fixed build, the host paused the real SDK create after the queue had jour
 
 The owner gained exactly these two document IDs. Each synthetic transaction appeared once, and its decrypted protobuf matched the expected transaction ID, timestamp, memo and service. The verification phase reads the owner’s full history and never enqueues work. [Device assertions](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataQueueRecoveryTest.kt)
 
-Int05 reported `PlatformWallet.Generic(99)` and `MAYBE_SENT` for the failed contract read. Rust labels that read before constructing the document and gives errors from the later put a different outer message. For the exact AAR `5.2.0-int05-20261214.014846-1`, the wallet recognizes the native outer contract-fetch transport error for this contract and releases that batch for retry. Other SDK versions use the SDK’s typed retryable `NOT_SENT` result. An ambiguous put or lost receipt retains its journal until the ciphertext is found. A journal left by an older build contains no failure-stage evidence. [Rust contract read](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-platform-wallet/src/wallet/identity/network/document.rs#L229) · [Rust put failure](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-platform-wallet/src/wallet/identity/network/document.rs#L309) · [Wallet adapter](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataPublisher.kt)
+Int05 reported `PlatformWallet.Generic(99)` and `MAYBE_SENT` for the failed contract read. Rust labels that read before constructing the document and gives errors from the later put a different outer message. The wallet recognizes the exact native contract-fetch stage, including address exhaustion, on the verified int05 and int06 builds. Other SDK versions use the SDK’s typed retryable `NOT_SENT` result. An ambiguous put or lost receipt retains its journal until the ciphertext is found. A journal left by an older build contains no failure-stage evidence. [Rust contract read](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-platform-wallet/src/wallet/identity/network/document.rs#L229) · [Rust put failure](https://github.com/dashpay/platform/blob/f5fd7cee8fa01a94e24e45b8a0067d19b1598e37/packages/rs-platform-wallet/src/wallet/identity/network/document.rs#L309) · [Wallet adapter](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataPublisher.kt)
 
 To repeat, use the same disposable funded testnet setup as the process-death test and an emulator or USB adb connection that stays connected with both radios disabled. The runner restores the radio settings before it verifies the completed request.
 
@@ -470,6 +470,68 @@ build used int06. This check covered the sync and reset paths on the branch's in
 
 Testnet run UUID `4c606324-ccd5-43a9-9696-96ade3087a72`. The focused checks passed with 381 wallet
 JVM tests, five codec tests and six Android regression tests in addition to the live checks.
+
+## Run 71 retries and filtered edits, 2026-12-18
+
+[D-71S6-01](https://github.com/HashEngineering/dash-wallet-qa/blob/master/docs/defects/D-71S6-01.md)
+affected a create that failed before signing. The wallet reads owner history first, then
+`DocumentTransactions.create` reads the contract again. Both can exhaust the available addresses.
+
+- A retryable SDK error while reading history precedes all creates in that call. Keep the queue and retry.
+- For the native create, require code 99 and the outer `Failed to fetch contract <wallet-utils ID> for document create`
+  stage on the pinned int05 build or [run 71's int06 build](https://github.com/dashpay/platform/blob/7d2a3e482d/packages/rs-platform-wallet/src/wallet/identity/network/document.rs#L196-L203).
+  The inner transport wording can change. Release the unsent journal and preserve every queued row.
+- A timeout, address exhaustion alone or a failed put is insufficient proof. Keep an ambiguous journal
+  until its ciphertext is found. Previously held journals have no failure-stage evidence.
+
+[D-71S5-03](https://github.com/HashEngineering/dash-wallet-qa/blob/master/docs/defects/D-71S5-03.md)
+affected scheduled Future saves. Only enabled fields count toward the publish frequency or enter the
+batch. The journal records the enabled field groups with the existing row IDs and timestamps. A confirmed
+batch removes only those fields, even if the settings changed or the app restarted. The remaining fields
+stay on their original rows. An explicit Past save still selects all groups. Already deleted queue entries
+cannot be reconstructed from a receipt.
+
+### Testnet evidence
+
+The branch used int05. The run 71 int06 contract-read wrapper was checked against its Platform
+source and covered in JVM tests without changing the wallet's SDK pin.
+
+- Native contract timeout, run `03a43107-16ec-4b34-9981-eafdf82de509`. The relay saw no broadcast
+  before reconnection. The SDK reported `NoAvailableAddressesToRetry`, code 99 and `MAYBE_SENT`.
+  WorkManager retained the four original rows and cleared the unsent journal. The next attempt
+  reached Platform, then timed out waiting for confirmation of batch one. The wallet retained the
+  journal for that genuinely ambiguous result. On retry it found the first ciphertext and sent only
+  batch two. The relay forwarded two successful broadcasts total. A new process verified one copy
+  each of `3KEuhVmofoDZvLdSTCQVYtoRhH9CynBS1EGCeqebhJXc` and
+  `5H3yNbip8oaqFwfUmLiGcWCeYD7aENeeuytCXBYHLzJK` with exact protobuf matches and an empty queue
+  and journal.
+- Owner-history timeout, run `4069bb9d-c515-4fe5-ae96-4b426d53cab5`. The first attempt retained all
+  four edits with no journal and no broadcast. After reconnect the same WorkManager request succeeded.
+  The relay counted two successful broadcasts. A second process found exactly one copy of each batch,
+  verified both decrypted payloads and checked the queue and journal were empty.
+- Future filters, run `b73ced53-1275-4aa2-bafc-7ac94ff04be6`. Three independent app processes
+  verified that only the service was published first. The memo and both tax edits survived
+  restart. Another filtered save kept the row IDs unchanged and sent nothing. Re-enabling the fields
+  published the three held edits in one document, without the service. A final empty-queue save
+  sent nothing. The full owner history contained exactly two documents for these transactions.
+
+The focused suite passed 385 wallet JVM tests, five codec tests and six Android regression tests.
+The JVM tests covered all 32 filter combinations, explicit clears, repeated acknowledgement, pending
+receipts from older builds and an edit made while confirmation was pending.
+
+### Reproduction
+
+Use a disposable funded testnet wallet with automatic publishing off and no pending changes. Build the
+relay APKs as in [the broadcast test](#disconnect-during-the-signed-broadcast-2026-12-15). Run the
+driver twice, once with `--cut history` and once with `--cut preflight`. The first interrupts the initial
+read. The second waits for the owner document query, then interrupts the native contract read. Both
+reject a premature broadcast and verify the two decrypted batches from a second process.
+
+For [the filter test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataFilterTest.kt),
+install the ordinary testnet debug APKs. Use one `filterOwner` and a fresh `filterRun` UUID. Invoke
+`filterPhase` in order as `filter`, `release` and `verify` in separate processes. The test invokes the
+same Future publisher directly to avoid waiting for the timer. It checks a standalone memo, a mixed
+service and tax row, and a second transaction with only a filtered tax edit.
 
 ## Work list, in dependency order
 

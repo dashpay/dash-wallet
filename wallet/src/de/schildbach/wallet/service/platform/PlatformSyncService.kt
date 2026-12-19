@@ -39,6 +39,7 @@ import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.TransactionMetadataCacheItem
+import de.schildbach.wallet.database.entity.TxMetadataField
 import de.schildbach.wallet.database.entity.TransactionMetadataDocument
 import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.livedata.SeriousError
@@ -838,7 +839,10 @@ class PlatformSynchronizationService @Inject constructor(
         val lastPush = config.get(DashPayConfig.LAST_METADATA_PUSH) ?: 0
         // maybe we don't need this
         // val lastTransactionTime = transactionMetadataChangeCacheDao.lastTransactionTime()
-        val txIds = transactionMetadataChangeCacheDao.getAllTransactionIds()
+        val enabled = saveSettings.publishFields(saveAll = false)
+        val txIds = transactionMetadataChangeCacheDao.load().asSequence()
+            .filter { it.selectFields(enabled).hasQueuedFields() }
+            .map { it.txId }.distinct().toList()
         val now = System.currentTimeMillis()
         val everythingBeforeTimestamp = random.nextLong(
             now - CUTOFF_MAX.inWholeMilliseconds,
@@ -2217,7 +2221,7 @@ class PlatformSynchronizationService @Inject constructor(
             dashPayConfig, identityConfig.observe(BlockchainIdentityConfig.IDENTITY_ID), checkingMetadataOwner
         ) { PublishTransactionMetadataOperation.observeQueuedRetry(walletApplication) }
 
-    private suspend fun publishChangeCache(
+    internal suspend fun publishChangeCache(
         before: Long,
         saveAll: Boolean,
         shouldStop: () -> Boolean = { false },
@@ -2227,7 +2231,6 @@ class PlatformSynchronizationService @Inject constructor(
             return@withLock TxMetadataSaveInfo.NONE
         }
         log.info("publishing updates to tx metadata items before $before")
-        val itemsToPublish = linkedMapOf<org.dash.wallet.common.data.TxId, TransactionMetadataCacheItem>()
         val owner = identityConfig.ownIdentityIdOrThrow() ?: return@withLock TxMetadataSaveInfo(
             0, transactionMetadataChangeCacheDao.getCachedItemsBefore(before).size
         )
@@ -2247,106 +2250,36 @@ class PlatformSynchronizationService @Inject constructor(
             log.info("Pending txMetadata ciphertext is absent from owner history")
             throw TxMetadataAwaitingConfirmation()
         }
-        val changedItems = transactionMetadataChangeCacheDao.getCachedItemsBefore(before)
+        val fields = dashPayConfig.getTransactionMetadataSettings().publishFields(saveAll)
+        val changes = transactionMetadataChangeCacheDao.getCachedItemsBefore(before)
+            .map { it.selectFields(fields) }
+            .filter { it.hasQueuedFields() }
+        if (changes.isEmpty()) return@withLock TxMetadataSaveInfo.NONE
 
-        if (changedItems.isEmpty()) {
-            log.info("no tx metadata changes before this time")
-            return@withLock TxMetadataSaveInfo.NONE
-        }
-        val saveSettings = dashPayConfig.getTransactionMetadataSettings()
-
-        log.info("preparing to [publish] ${changedItems.size} tx metadata changes to platform")
-
-        for (changedItem in changedItems) {
-            val item = itemsToPublish.getOrPut(changedItem.txId) {
-                TransactionMetadataCacheItem(changedItem.cacheTimestamp, changedItem.txId)
-            }
-
-            if (saveSettings.shouldSavePrivateMemos(saveAll)) {
-                changedItem.memo?.let { memo ->
-                    item.memo = memo
-                }
-            }
-            if (saveSettings.shouldSaveExchangeRates(saveAll)) {
-                if (changedItem.rate != null && changedItem.currencyCode != null) {
-                    item.rate = changedItem.rate
-                    item.currencyCode = changedItem.currencyCode
-                }
-                changedItem.sentTimestamp?.let { timestamp ->
-                    item.sentTimestamp = timestamp
-                }
-            }
-            if (saveSettings.shouldSaveTaxCategory(saveAll)) {
-                changedItem.taxCategory?.let { taxCategory ->
-                    item.taxCategory = taxCategory
-                }
-            }
-            if (saveSettings.shouldSavePaymentCategory(saveAll)) {
-                changedItem.service?.let { service ->
-                    item.service = service
-                }
-            }
-            if (saveSettings.shouldSaveGiftcardInfo(saveAll)) {
-                changedItem.customIconUrl?.let { customIconUrl ->
-                    item.customIconUrl = customIconUrl
-                }
-                changedItem.giftCardNumber?.let { giftCardNumber ->
-                    item.giftCardNumber = giftCardNumber
-                }
-                changedItem.giftCardPin?.let { giftCardPin ->
-                    item.giftCardPin = giftCardPin
-                }
-                changedItem.merchantName?.let { merchantName ->
-                    item.merchantName = merchantName
-                }
-                changedItem.originalPrice?.let { originalPrice ->
-                    item.originalPrice = originalPrice
-                }
-                changedItem.barcodeValue?.let { barcodeValue ->
-                    item.barcodeValue = barcodeValue
-                }
-                changedItem.barcodeFormat?.let { barcodeFormat ->
-                    item.barcodeFormat = barcodeFormat
-                }
-                changedItem.merchantUrl?.let { merchantUrl ->
-                    item.merchantUrl = merchantUrl
-                }
-                changedItem.order?.let { order ->
-                    item.order = order
-                }
-                changedItem.index?.let { item.index = it }
-                changedItem.giftCardChallenge?.let { giftCardChallenge ->
-                    item.giftCardChallenge = giftCardChallenge
-                }
-            }
+        val rowsByTx = changes.groupBy { it.txId }.values.toList()
+        val items = rowsByTx.map { rows ->
+            val merged = rows.first()
+            for (i in 1 until rows.size) merged.mergeFields(rows[i], fields)
+            toPlatformMetadata(merged)
         }
         progressListener?.invoke(10)
         var itemsSaved = 0
-        val itemsToSave = changedItems.size
+        val itemsToSave = changes.size
         try {
-            log.info("publishing ${itemsToPublish.values.size} tx metadata items to platform")
-
-            val rowsByTx = changedItems.groupBy { it.txId }
-            val (eligible, excluded) = itemsToPublish.values.partition { item ->
-                item.sentTimestamp != null || item.memo != null || item.isNotEmpty()
-            }
-            fun rows(range: IntRange) = range.flatMap { i -> rowsByTx.getValue(eligible[i].txId) }
+            log.info("publishing {} tx metadata items to platform", items.size)
+            fun rows(range: IntRange) = range.flatMap { rowsByTx[it] }
             sdkTxMetadataPublisher.publish(
-                owner, eligible.map(::toPlatformMetadata), shouldStop,
-                beforeSubmit = { range, ciphertext -> journal.record(ciphertext, rows(range)) },
+                owner, items, shouldStop,
+                beforeSubmit = { range, ciphertext -> journal.record(ciphertext, rows(range), fields) },
                 onNotSent = journal::clear
             ) { _, range ->
                 val confirmed = rows(range)
-                transactionMetadataChangeCacheDao.removeSnapshot(confirmed.associate { it.id to it.cacheTimestamp })
+                transactionMetadataChangeCacheDao.acknowledgeSnapshot(confirmed.associate { it.id to it.cacheTimestamp }, fields)
                 journal.clear()
                 itemsSaved += confirmed.size
                 progressListener?.invoke(10 + itemsSaved * 90 / itemsToSave)
             }
-            val excludedRows = excluded.flatMap { rowsByTx.getValue(it.txId) }
-            transactionMetadataChangeCacheDao.removeSnapshot(excludedRows.associate { it.id to it.cacheTimestamp })
             config.set(DashPayConfig.LAST_METADATA_PUSH, System.currentTimeMillis())
-            itemsSaved = changedItems.size
-
             updateTransactionMetadata(owner)
         } catch (e: TxMetadataAwaitingConfirmation) {
             throw e

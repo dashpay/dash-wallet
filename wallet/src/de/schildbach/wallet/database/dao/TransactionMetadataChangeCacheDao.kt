@@ -19,6 +19,7 @@ package de.schildbach.wallet.database.dao
 
 import androidx.room.*
 import de.schildbach.wallet.database.entity.TransactionMetadataCacheItem
+import de.schildbach.wallet.database.entity.TxMetadataField
 import kotlinx.coroutines.flow.Flow
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.TaxCategory
@@ -40,6 +41,24 @@ interface TransactionMetadataChangeCacheDao {
     @Transaction
     suspend fun removeSnapshot(rows: Map<Long, Long>) {
         rows.forEach { (id, timestamp) -> removeIfUnchanged(id, timestamp) }
+    }
+
+    @Query("SELECT * FROM transaction_metadata_cache WHERE id = :id AND cacheTimestamp = :timestamp")
+    suspend fun snapshotRow(id: Long, timestamp: Long): TransactionMetadataCacheItem?
+
+    /** Confirm only the submitted fields. Reapplying this after a crash is idempotent. */
+    @Transaction
+    suspend fun acknowledgeSnapshot(rows: Map<Long, Long>, fields: Set<@JvmSuppressWildcards TxMetadataField>) {
+        val retained = TxMetadataField.entries.toSet() - fields
+        if (retained.isEmpty()) {
+            removeSnapshot(rows)
+            return
+        }
+        for ((id, timestamp) in rows) {
+            val row = snapshotRow(id, timestamp) ?: continue
+            val remaining = row.selectFields(retained)
+            if (remaining.hasQueuedFields()) insert(remaining) else removeIfUnchanged(id, timestamp)
+        }
     }
 
     @Query("SELECT * FROM transaction_metadata_cache ORDER BY id")

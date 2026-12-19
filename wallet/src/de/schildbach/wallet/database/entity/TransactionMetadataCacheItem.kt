@@ -24,6 +24,9 @@ import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.TransactionMetadata
 
+/** Names are persisted with the pending create. Keep them stable across upgrades. */
+enum class TxMetadataField { MEMO, EXCHANGE, TAX, SERVICE, GIFT_CARD }
+
 @Entity(tableName = "transaction_metadata_cache")
 data class TransactionMetadataCacheItem(
     var cacheTimestamp: Long, // time added to the table
@@ -76,6 +79,42 @@ data class TransactionMetadataCacheItem(
         giftCard?.redeemUrlChallenge,
         giftCard?.index
     )
+
+    /** Project a queue row without changing its identity or the order of edits. */
+    fun selectFields(fields: Set<TxMetadataField>): TransactionMetadataCacheItem =
+        TransactionMetadataCacheItem(cacheTimestamp, txId).also { selected ->
+            selected.id = id
+            selected.mergeFields(this, fields)
+        }
+
+    /** Rows arrive in edit order. Null means no edit. An empty memo is an explicit clear. */
+    fun mergeFields(row: TransactionMetadataCacheItem, fields: Set<TxMetadataField>) {
+        if (TxMetadataField.MEMO in fields) row.memo?.let { memo = it }
+        if (TxMetadataField.TAX in fields) row.taxCategory?.let { taxCategory = it }
+        if (TxMetadataField.SERVICE in fields) row.service?.let { service = it }
+        if (TxMetadataField.EXCHANGE in fields) {
+            if (row.rate != null && row.currencyCode != null) {
+                rate = row.rate
+                currencyCode = row.currencyCode
+            }
+            row.sentTimestamp?.let { sentTimestamp = it }
+        }
+        if (TxMetadataField.GIFT_CARD in fields) {
+            row.customIconUrl?.let { customIconUrl = it }
+            row.giftCardNumber?.let { giftCardNumber = it }
+            row.giftCardPin?.let { giftCardPin = it }
+            row.merchantName?.let { merchantName = it }
+            row.originalPrice?.let { originalPrice = it }
+            row.barcodeValue?.let { barcodeValue = it }
+            row.barcodeFormat?.let { barcodeFormat = it }
+            row.merchantUrl?.let { merchantUrl = it }
+            row.order?.let { order = it }
+            row.giftCardChallenge?.let { giftCardChallenge = it }
+            row.index?.let { index = it }
+        }
+    }
+
+    fun hasQueuedFields(): Boolean = sentTimestamp != null || memo != null || isNotEmpty()
 
     fun isNotEmpty(): Boolean {
         return taxCategory != null || !memo.isNullOrEmpty() ||

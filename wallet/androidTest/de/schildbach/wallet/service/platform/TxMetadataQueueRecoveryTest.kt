@@ -44,7 +44,8 @@ class TxMetadataQueueRecoveryTest {
     fun workManagerRecoversInterruptedPublish() = runBlocking {
         val args = InstrumentationRegistry.getArguments()
         val phase = args.getString("queuePhase")
-        val broadcast = phase == "broadcastSubmit" || phase == "missingBroadcast"
+        val preflight = phase == "contractTimeout"
+        val broadcast = phase == "broadcastSubmit" || phase == "missingBroadcast" || preflight
         assumeTrue(broadcast || phase in setOf("submit", "offlineSubmit", "verify", "absent"))
         if (broadcast) check(de.schildbach.wallet_test.BuildConfig.TX_METADATA_BROADCAST_TEST)
         val run = UUID.fromString(args.getString("queueRun")).toString()
@@ -102,20 +103,33 @@ class TxMetadataQueueRecoveryTest {
             return@runBlocking
         }
         if (broadcast || phase == "submit" || phase == "offlineSubmit") {
-            check(evidence.all.isEmpty() && work() == null && config.getPreservingErrors(pending) == null)
-            check(queue.load().isEmpty() && txIds.none { db.transactionMetadataDao().exists(it) })
+            check(config.getPreservingErrors(pending) == null)
             check(!config.isSavingToNetwork()) { "Use a disposable wallet with automatic publishing disabled" }
             check(documents.values.flatten().none { item -> fixtures.any { it.txId.contentEquals(item.txId) } })
-            // Exclude the emulator wallet's actual historical transactions from this opt-in Past upload.
-            config.set(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE, Long.MAX_VALUE)
-            db.withTransaction {
-                fixtures.forEachIndexed { index, item ->
-                    val id = txIds[index]
-                    db.transactionMetadataDao().insert(TransactionMetadata(id, 1000L, Coin.ZERO, TransactionCategory.Sent))
-                    queue.insertMemo(id, checkNotNull(item.memo), 1000L + index)
-                    queue.insert(TransactionMetadataCacheItem(1000L + index, id, sentTimestamp = item.timestamp, service = item.service))
+            if (preflight && work()?.state == WorkInfo.State.FAILED) {
+                // Re-run a failed read on the same disposable fixture, without seeding more edits.
+                check(evidence.getStringSet("baseline", null) == allIds)
+                val held = queue.load()
+                check(held.size == 4)
+                fixtures.forEachIndexed { i, item ->
+                    val edits = held.filter { it.txId == txIds[i] }
+                    check(edits.size == 2 && edits.first().memo == item.memo &&
+                        edits.last().service == item.service && edits.last().sentTimestamp == item.timestamp)
+                }
+            } else {
+                check(evidence.all.isEmpty() && work() == null)
+                check(queue.load().isEmpty() && txIds.none { db.transactionMetadataDao().exists(it) })
+                db.withTransaction {
+                    fixtures.forEachIndexed { index, item ->
+                        val id = txIds[index]
+                        db.transactionMetadataDao().insert(TransactionMetadata(id, 1000L, Coin.ZERO, TransactionCategory.Sent))
+                        queue.insertMemo(id, checkNotNull(item.memo), 1000L + index)
+                        queue.insert(TransactionMetadataCacheItem(1000L + index, id, sentTimestamp = item.timestamp, service = item.service))
+                    }
                 }
             }
+            // Exclude the emulator wallet's actual historical transactions from this opt-in Past upload.
+            config.set(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE, Long.MAX_VALUE)
             val rows = queue.load()
             assertEquals(4, rows.size)
             val firstRows = rows.filter { it.txId == txIds.first() }.map { it.id.toString() }.toSet()
@@ -140,29 +154,37 @@ class TxMetadataQueueRecoveryTest {
                     info.runAttemptCount
                 }
                 val firstAttempt = awaitRetry(0)
-                val saved = checkNotNull(config.getPreservingErrors(pending))
-                val journal = JSONObject(saved)
-                assertEquals(firstRows, journal.getJSONObject("rows").keys().asSequence().toSet())
-                val hash = journal.getString("ciphertextHash")
-                check(evidence.edit().putString("broadcastHash", hash).commit())
-                assertEquals(rows, queue.load())
-                assertEquals(rows.map { it.id }, queue.load().map { it.id })
-                assertEquals(Long.MAX_VALUE, config.getPreservingErrors(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE))
-                Log.i(TAG, "Broadcast held run=$run work=$workId hash=$hash attempt=$firstAttempt")
-                if (phase == "missingBroadcast") {
-                    // The SDK can temporarily ban a disconnected peer. Wait for the worker's
-                    // completed owner lookup, which may take more than one backoff interval.
-                    val lookup = File(context.cacheDir, "queue-lookup-$run")
-                    withTimeout(600_000) { while (!lookup.exists()) delay(200) }
-                    check(lookup.delete())
-                    awaitRetry(firstAttempt)
-                    assertEquals(saved, config.getPreservingErrors(pending))
+                if (preflight) {
+                    assertNull(config.getPreservingErrors(pending))
                     assertEquals(rows, queue.load())
                     assertEquals(rows.map { it.id }, queue.load().map { it.id })
-                    val ids = manager.sdk.fetchTxMetadataDocuments(WALLET_UTILS_ID, owner, 0).map { it.id }.toSet()
-                    assertEquals(allIds, ids)
-                    Log.i(TAG, "Unconfirmed after reconnect run=$run: four rows held, same journal, no new document")
-                    return@runBlocking
+                    check(evidence.edit().putBoolean("unsent", true).commit())
+                    Log.i(TAG, "Contract retry run=$run work=$workId rows=4 attempt=$firstAttempt")
+                } else {
+                    val saved = checkNotNull(config.getPreservingErrors(pending))
+                    val journal = JSONObject(saved)
+                    assertEquals(firstRows, journal.getJSONObject("rows").keys().asSequence().toSet())
+                    val hash = journal.getString("ciphertextHash")
+                    check(evidence.edit().putString("broadcastHash", hash).commit())
+                    assertEquals(rows, queue.load())
+                    assertEquals(rows.map { it.id }, queue.load().map { it.id })
+                    assertEquals(Long.MAX_VALUE, config.getPreservingErrors(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE))
+                    Log.i(TAG, "Broadcast held run=$run work=$workId hash=$hash attempt=$firstAttempt")
+                    if (phase == "missingBroadcast") {
+                        // The SDK can temporarily ban a disconnected peer. Wait for the worker's
+                        // completed owner lookup, which may take more than one backoff interval.
+                        val lookup = File(context.cacheDir, "queue-lookup-$run")
+                        withTimeout(600_000) { while (!lookup.exists()) delay(200) }
+                        check(lookup.delete())
+                        awaitRetry(firstAttempt)
+                        assertEquals(saved, config.getPreservingErrors(pending))
+                        assertEquals(rows, queue.load())
+                        assertEquals(rows.map { it.id }, queue.load().map { it.id })
+                        val ids = manager.sdk.fetchTxMetadataDocuments(WALLET_UTILS_ID, owner, 0).map { it.id }.toSet()
+                        assertEquals(allIds, ids)
+                        Log.i(TAG, "Unconfirmed after reconnect run=$run: four rows held, same journal, no new document")
+                        return@runBlocking
+                    }
                 }
             }
             if (phase == "offlineSubmit") {
@@ -195,7 +217,7 @@ class TxMetadataQueueRecoveryTest {
             assertEquals(2, added.size)
             val unsentHash = args.getString("queueUnsentHash")
             val hash = args.getString("queueHash") ?: evidence.getString("broadcastHash", null)
-            check((unsentHash == null) != (hash == null))
+            check(evidence.getBoolean("unsent", false) || (unsentHash == null) != (hash == null))
             if (unsentHash != null) {
                 assertTrue(documents.keys.none { Sha256Hash.of(it.encryptedMetadata).toString() == unsentHash })
             }
