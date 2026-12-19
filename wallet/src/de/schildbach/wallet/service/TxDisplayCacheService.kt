@@ -75,6 +75,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import org.bitcoinj.core.Sha256Hash
@@ -163,7 +164,13 @@ class TxDisplayCacheService @Inject constructor(
 
     private sealed class TxDataSource {
         object Empty : TxDataSource()
-        object RoomLive : TxDataSource()
+
+        /**
+         * The live pipeline, bound to the [wallet] it runs for. [hydrated] is false only while
+         * the warm-cache branch has published RoomLive (so the Pager is not held up) but the
+         * group factories for [wallet] have not finished loading from the cache yet.
+         */
+        data class RoomLive(val wallet: WalletEx, val hydrated: Boolean = false) : TxDataSource()
     }
     private val _txDataSource = MutableStateFlow<TxDataSource>(TxDataSource.Empty)
     private val _liveFilterFlag = MutableStateFlow(0)
@@ -226,6 +233,10 @@ class TxDisplayCacheService @Inject constructor(
      * empty live list. cachedIn() keeps pages across recompositions.
      */
     val transactions: Flow<PagingData<HistoryRowView>> = _txDataSource
+        // RoomLive is re-published as hydration finishes and when the wallet changes; only
+        // Empty<->RoomLive transitions should rebuild the Pager (_currentPagingSource.invalidate()
+        // refreshes it otherwise).
+        .distinctUntilChanged { old, new -> (old is TxDataSource.RoomLive) == (new is TxDataSource.RoomLive) }
         .flatMapLatest { source ->
             when (source) {
                 is TxDataSource.Empty -> emptyFlow()
@@ -303,23 +314,19 @@ class TxDisplayCacheService @Inject constructor(
                 // single-tx history leaves wrappedTransactionList empty forever. Keying on it here
                 // made every later direction change retake this branch — which never invalidates
                 // the Pager — so a filter pick silently updated _liveFilterFlag and changed nothing
-                // on screen. But _txDataSource alone only answers "is a pipeline running", not "is
-                // it running for THIS wallet" — a wallet wipe/replacement leaves it at RoomLive from
-                // the old wallet, since clearDatabase() deliberately never resets it (protects an
-                // in-flight rescan's recovery, see its own comment). coinJoinWrapperFactory already
-                // holds the wallet the live pipeline's factories were last built for (every RoomLive
-                // writer — initializeFactoriesFromCache, rebuildWrappedList — publishes it only
-                // after that wallet's hydration has finished, never before), so comparing it
-                // against this emission's wallet tells the two cases apart without a new field.
-                // That "publish only after hydration" ordering is what makes this check safe
-                // under a flatMapLatest cancellation: a cancelled hydration leaves the factory
-                // at the previous wallet, so the check correctly falls through and retries.
+                // on screen. But a bare "is a pipeline running" check doesn't answer "is it running
+                // for THIS wallet" — a wallet wipe/replacement leaves it at RoomLive from the old
+                // wallet, since clearDatabase() deliberately never resets it (protects an in-flight
+                // rescan's recovery, see its own comment). RoomLive therefore carries the wallet its
+                // pipeline runs for, and `hydrated` says that wallet's group factories finished
+                // loading, so this compares them directly against this emission's wallet. A
+                // cancelled or failed hydration leaves hydrated=false, so the check falls through
+                // and the next emission retries instead of taking the flag-only fast path.
                 // The same-wallet check also requires the cache to have rows: a wallet reset
-                // (observeWalletReset) rebinds coinJoinWrapperFactory to the same wallet and
-                // leaves _txDataSource at RoomLive, but clears the cache table, so without a
-                // row count a direction change here would flip the filter flag alone and never
-                // repopulate the cache from the now-empty wallet. The count read runs on
-                // every emission, so a failed read must not throw — it would complete the
+                // (observeWalletReset) leaves _txDataSource at RoomLive, but clears the cache
+                // table, so without a row count a direction change here would flip the filter
+                // flag alone and never repopulate the cache from the now-empty wallet. The count
+                // read runs on every emission, so a failed read must not throw — it would complete the
                 // whole combine subscription through the catch below and no later filter pick
                 // would ever reach the Pager again — and is instead treated as UNKNOWN:
                 // assume the cache has rows, so the proven same wallet keeps the fast path
@@ -337,9 +344,11 @@ class TxDisplayCacheService @Inject constructor(
                     log.warn("display-cache row count read failed; treating it as unknown", e)
                     null
                 }
+                val liveSource = _txDataSource.value as? TxDataSource.RoomLive
                 if (
-                    _txDataSource.value is TxDataSource.RoomLive &&
-                    coinJoinWrapperFactory?.wallet === wallet &&
+                    liveSource != null &&
+                    liveSource.wallet === wallet &&
+                    liveSource.hydrated &&
                     (cachedRowCount == null || cachedRowCount > 0)
                 ) {
                     log.info("filter changed to mask {} — switching filter flag only", mask)
@@ -348,23 +357,15 @@ class TxDisplayCacheService @Inject constructor(
                 } else if (cachedRowCount == null || cachedRowCount > 0) {
                     // Publish the live pipeline BEFORE hydrating the group factories: the
                     // cache rows are already there, so the live Pager must not wait on a
-                    // hydration that only enriches CoinJoin/CrowdNode rows. Flipping it before
-                    // hydration is safe because the retry lives in the wallet-identity
-                    // term of the same-wallet fast-path check above: every hydrating
-                    // writer publishes coinJoinWrapperFactory only after its hydration
-                    // finishes (observeWalletReset rebinds it without hydrating, but its
-                    // KNOWN-zero count fails that check), so a cancelled hydration leaves
-                    // the factory at its previous value, fails the check, and the next
-                    // emission re-enters this branch instead of taking the flag-only fast
-                    // path.
+                    // hydration that only enriches CoinJoin/CrowdNode rows. Published with
+                    // hydrated=false, a cancelled or failed hydration leaves it that way, so
+                    // the same-wallet fast-path check above fails and the next emission
+                    // re-enters this branch instead of taking the flag-only fast path.
                     _liveFilterFlag.value = mask
-                    // Re-assigning the RoomLive singleton does not emit from the StateFlow, so
-                    // the live Pager (still the previous wallet's) would otherwise keep running
-                    // with its captured filter — invalidate it explicitly, as the same-wallet
-                    // branch above does.
-                    _txDataSource.value = TxDataSource.RoomLive
-                    _currentPagingSource.value?.invalidate()
-                    _transactionsLoaded.value = true
+                    // The Pager only restarts on an Empty<->RoomLive transition, so the live
+                    // Pager (still the previous wallet's) would otherwise keep running with its
+                    // captured filter — invalidate it explicitly, as the same-wallet branch
+                    // above does.
                     // A failed hydration must not end this subscription (the catch below
                     // completes the combine, and no later filter pick would ever reach the
                     // Pager again); the factory it leaves unpublished is what makes the next
@@ -373,7 +374,20 @@ class TxDisplayCacheService @Inject constructor(
                     // its factories are the only thing that keeps CoinJoin/CrowdNode rows
                     // grouped, and a row persisted ungrouped is never regrouped by the retry.
                     try {
-                        initializeFactoriesFromCache()
+                        val walletEx = wallet as WalletEx
+                        _txDataSource.value = TxDataSource.RoomLive(walletEx)
+                        _currentPagingSource.value?.invalidate()
+                        _transactionsLoaded.value = true
+                        initializeFactoriesFromCache(walletEx)
+                        // Flip hydrated only on this wallet's own RoomLive: a rebuild that ran
+                        // meanwhile (Empty, or another wallet's RoomLive) must not be overwritten.
+                        _txDataSource.update { current ->
+                            if (current is TxDataSource.RoomLive && current.wallet === walletEx) {
+                                TxDataSource.RoomLive(walletEx, hydrated = true)
+                            } else {
+                                current
+                            }
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -1126,7 +1140,7 @@ class TxDisplayCacheService @Inject constructor(
                 // over this rebuild's rows, with no later re-hydration.
                 coinJoinWrapperFactory = cjFactory
 
-                updateDisplayCache(wrapped.toList(), filterMask)
+                updateDisplayCache(wrapped.toList(), filterMask, wallet as WalletEx)
 
                 _isBuildingCache.value = false
                 _transactionsLoaded.value = true
@@ -1148,7 +1162,7 @@ class TxDisplayCacheService @Inject constructor(
      * Memberships and rows are written, or not, together: a membership without
      * its row hides the transaction from the SDK pass for good.
      */
-    private suspend fun updateDisplayCache(wrappers: List<TransactionWrapper>, filterFlag: Int) {
+    private suspend fun updateDisplayCache(wrappers: List<TransactionWrapper>, filterFlag: Int, wallet: WalletEx) {
         val t0 = System.currentTimeMillis()
 
         fun renderEntry(wrapper: TransactionWrapper): TxDisplayCacheEntry {
@@ -1217,7 +1231,7 @@ class TxDisplayCacheService @Inject constructor(
             runCatching { cutoverUiDataService.get().requestFullReconcile() }
                 .onFailure { log.warn("could not request the SDK reconcile", it) }
         }
-        _txDataSource.value = TxDataSource.RoomLive
+        _txDataSource.value = TxDataSource.RoomLive(wallet, hydrated = true)
         // The filter flag set above reaches the live Pager only through a new
         // PagingSource. Room invalidates the current one only when this rebuild changed
         // a row, and it often changes none: mode NONE writes nothing, and a REPLACE or
@@ -1249,10 +1263,9 @@ class TxDisplayCacheService @Inject constructor(
                 }
         }
 
-    private suspend fun initializeFactoriesFromCache() {
-        val wallet = walletData.wallet ?: return
+    private suspend fun initializeFactoriesFromCache(wallet: WalletEx) {
         val t0 = System.currentTimeMillis()
-        val cjFactory = CoinJoinTxWrapperFactory(walletData.networkParameters, wallet as WalletEx)
+        val cjFactory = CoinJoinTxWrapperFactory(walletData.networkParameters, wallet)
 
         val today = LocalDate.now().toString()
         val activeEntries = txGroupCacheDao.getActiveGroups(today)
@@ -1282,12 +1295,9 @@ class TxDisplayCacheService @Inject constructor(
         }
 
         wrappedTransactionList = activeWrappers.sortedByDescending { it.groupDate }
-        // Publish the factories only now that hydration has finished. Unlike
-        // rebuildWrappedList, this warm path is entered with cache rows already present,
-        // so a factory published before the getActiveGroups read above completed would
-        // let the same-wallet fast-path check match the new wallet over the old wallet's
-        // rows — a cancellation before this point must leave the factories untouched
-        // (see the comment above that check).
+        // Publish the factories only now that hydration has finished. The caller marks
+        // RoomLive hydrated for this wallet only after this function returns, so a
+        // cancellation before this point leaves both untouched for the next emission to retry.
         coinJoinWrapperFactory = cjFactory
         log.info("initializeFactoriesFromCache: {} active groups loaded in {}ms",
             byGroup.size, System.currentTimeMillis() - t0)
@@ -1299,9 +1309,8 @@ class TxDisplayCacheService @Inject constructor(
         // flow fires before rebuildWrappedList / initializeFactoriesFromCache has run). They
         // stay local to this call and are never published: only a hydrating path
         // (rebuildWrappedList, initializeFactoriesFromCache) may publish a factory, because
-        // the same-wallet fast-path check trusts a published factory as proof that its
-        // wallet's hydration finished — a lazy one would satisfy that check and the
-        // hydration would be skipped. Each caller dedupes groups within a call, so a
+        // incremental callers group against the published one and a lazy factory has not
+        // scanned the full active-group set. Each caller dedupes groups within a call, so a
         // per-call factory loses nothing.
         val cjFactory = coinJoinWrapperFactory ?: CoinJoinTxWrapperFactory(walletData.networkParameters, wallet as WalletEx)
 
