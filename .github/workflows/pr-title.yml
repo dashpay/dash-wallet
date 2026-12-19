@@ -82,7 +82,6 @@ jobs:
             Jira key in the PR description.
           ignoreLabels: |
             bot
-          wip: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -95,6 +94,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+          EXPECTED: ${{ github.event.pull_request.commits }}
           # Keep in sync with subjectPattern in the pr-title job.
           JIRA_KEY: '\b(MO|NMA|DMD|DW)-[0-9]+\b'
         run: |
@@ -106,6 +106,13 @@ jobs:
             --jq '.[] | "\(.sha[0:9]) \(.commit.message | split("\n")[0])"')
           if [ -z "$subjects" ]; then
             echo "::error::Could not read the commits of this pull request."
+            exit 1
+          fi
+          # The API lists at most 250 commits per pull request. Fail rather
+          # than pass with some commits unchecked.
+          count=$(printf '%s\n' "$subjects" | wc -l | tr -d ' ')
+          if [ "$count" -ne "$EXPECTED" ]; then
+            echo "::error::Read $count of the $EXPECTED commits in this pull request (the API lists at most 250), so not every commit could be checked. Squash or split the pull request, or re-run this check if commits were pushed while it ran."
             exit 1
           fi
           # grep exits 1 when nothing matches, which is the passing case;
