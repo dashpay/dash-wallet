@@ -110,6 +110,11 @@ class GiftCardDetailsViewModel @Inject constructor(
     val uiState: StateFlow<GiftCardUIState> = _uiState.asStateFlow()
 
     fun init(transactionId: String, cardIndex: Int = 0) {
+        // The sheet calls this each time its view is created (a rotation). The observers below are
+        // already running then: starting them again would restart polling for an order that has ended
+        if (this::transactionId.isInitialized && this.transactionId == transactionId && this.cardIndex == cardIndex) {
+            return
+        }
         this.transactionId = transactionId
         this.cardIndex = cardIndex
 

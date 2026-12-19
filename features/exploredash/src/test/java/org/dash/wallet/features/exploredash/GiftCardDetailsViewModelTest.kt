@@ -168,6 +168,18 @@ class GiftCardDetailsViewModelTest {
     }
 
     @Test
+    fun anExpiredOrder_staysEnded_whenTheSheetIsCreatedAgain() = runTest(dispatcher) {
+        val viewModel = firstAnswer(GiftCardStatus.EXPIRED)
+
+        // A rotation creates the sheet's view again, which calls init on the same view model
+        viewModel.init(txId)
+        step(40)
+
+        assertTrue(viewModel.uiState.value.pollingStopped)
+        assertOrderEnded(viewModel, R.string.gift_card_expired)
+    }
+
+    @Test
     fun aRejectedOrder_endsWithItsOwnMessage_andStopsPolling() = runTest(dispatcher) {
         val viewModel = firstAnswer(GiftCardStatus.REJECTED)
 
