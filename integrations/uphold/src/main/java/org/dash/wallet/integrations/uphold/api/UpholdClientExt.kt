@@ -162,9 +162,10 @@ suspend fun UpholdClient.getAllCards(): List<UpholdCard>? {
 /**
  * Builds the encrypted prefs (a PBKDF2 key derivation) on the IO dispatcher,
  * or waits there for the startup warm-up. Call it before reading the token on
- * the caller's thread, which may be Main.
+ * the caller's thread, which may be Main. Afterwards [isAuthenticated]
+ * decrypts the token, so a token that cannot be decrypted no longer counts.
  */
-private suspend fun UpholdClient.loadPrefs() = withContext(Dispatchers.IO) { warmUpPrefs() }
+suspend fun UpholdClient.loadPrefs() = withContext(Dispatchers.IO) { warmUpPrefs() }
 
 suspend fun UpholdClient.revokeAccessToken() {
     loadPrefs()

@@ -21,6 +21,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.securepreferences.SecurePreferences
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,6 +52,7 @@ import org.dash.wallet.integrations.uphold.api.checkCapabilities
 import org.dash.wallet.integrations.uphold.api.getAccessToken
 import org.dash.wallet.integrations.uphold.api.getDashBalance
 import org.dash.wallet.integrations.uphold.api.isAuthenticated
+import org.dash.wallet.integrations.uphold.api.loadPrefs
 import org.dash.wallet.integrations.uphold.api.revokeAccessToken
 import org.dash.wallet.integrations.uphold.data.UpholdConstants
 import org.dash.wallet.integrations.uphold.data.UpholdException
@@ -107,6 +109,22 @@ class UpholdViewModel @Inject constructor(
         upholdClient.rawPreferences.registerOnSharedPreferenceChangeListener { _, prefName ->
             if (prefName == SecurePreferences.hashPrefKey(UpholdClient.UPHOLD_ACCESS_TOKEN)) {
                 _uiState.update { it.copy(isUserLoggedIn = upholdClient.isAuthenticated) }
+            }
+        }
+
+        // isUserLoggedIn starts from a check that only sees a token is stored
+        // (no key derivation on Main). Re-read it once the encrypted prefs are
+        // loaded off Main: a token that cannot be decrypted then no longer
+        // counts, and the load changes nothing in the file, so the listener
+        // above would not report it.
+        viewModelScope.launch {
+            try {
+                upholdClient.loadPrefs()
+                _uiState.update { it.copy(isUserLoggedIn = upholdClient.isAuthenticated) }
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (ex: Exception) {
+                log.warn("failed to load the Uphold prefs: {}", ex.javaClass.simpleName)
             }
         }
     }

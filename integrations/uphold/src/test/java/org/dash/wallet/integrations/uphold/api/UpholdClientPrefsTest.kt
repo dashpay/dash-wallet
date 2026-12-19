@@ -163,6 +163,24 @@ class UpholdClientPrefsTest {
     }
 
     @Test
+    fun `loadPrefs builds the prefs off the caller's thread and then counts only a decryptable token`() {
+        val buildThread = AtomicReference<Thread>()
+        val undecryptable = mock<SharedPreferences> {
+            on { getString(UpholdClient.UPHOLD_ACCESS_TOKEN, null) } doReturn null
+        }
+        val client = client {
+            buildThread.set(Thread.currentThread())
+            undecryptable
+        }
+        assertTrue(client.isAuthenticated)
+
+        runBlocking { client.loadPrefs() }
+
+        assertNotEquals(Thread.currentThread(), buildThread.get())
+        assertFalse(client.isAuthenticated)
+    }
+
+    @Test
     fun `once the prefs are built a decryptable token counts`() {
         whenever(rawPrefs.contains(HASHED_TOKEN_KEY)).thenReturn(false)
         val client = client { storedPrefs }
