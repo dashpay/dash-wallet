@@ -827,7 +827,7 @@ class PlatformSynchronizationService @Inject constructor(
         }
     }
 
-    private suspend fun maybePublishChangeCache() {
+    internal suspend fun maybePublishChangeCache(now: Long = System.currentTimeMillis()) {
         val saveSettings = dashPayConfig.getTransactionMetadataSettings()
         if (!saveSettings.saveToNetwork) {
             notePublishSkip(
@@ -837,37 +837,12 @@ class PlatformSynchronizationService @Inject constructor(
             return
         }
         val lastPush = config.get(DashPayConfig.LAST_METADATA_PUSH) ?: 0
-        // maybe we don't need this
-        // val lastTransactionTime = transactionMetadataChangeCacheDao.lastTransactionTime()
+        val before = random.nextLong(now - CUTOFF_MAX.inWholeMilliseconds, now - CUTOFF_MIN.inWholeMilliseconds)
+        // Count only transactions this Future pass could publish. Old edits remain available to Past.
         val enabled = saveSettings.publishFields(saveAll = false)
-        val txIds = transactionMetadataChangeCacheDao.load().asSequence()
-            .filter { it.selectFields(enabled).hasQueuedFields() }
-            .map { it.txId }.distinct().toList()
-        val now = System.currentTimeMillis()
-        val everythingBeforeTimestamp = random.nextLong(
-            now - CUTOFF_MAX.inWholeMilliseconds,
-            now - CUTOFF_MIN.inWholeMilliseconds
-        ) // Choose cutoff time between 3 and 6 hours ago
-
-        // ensure that CUTOFF_MIN has elapsed since one or more tx timestamps with new metadata
-        val timeStamps = txIds.map {
-            transactionMetadataProvider.getTransactionMetadata(it)?.timestamp ?: Long.MAX_VALUE
-        }.sortedByDescending { it }
-
-        var newDataItems = txIds.size
-        var newEverythingBeforeTimestamp = everythingBeforeTimestamp
-        for (timestamp in timeStamps) {
-            if (timestamp < everythingBeforeTimestamp) {
-                newEverythingBeforeTimestamp = timestamp + 1
-                break
-            } else {
-                newDataItems--
-            }
-        }
-        log.info("maybe publish $newDataItems of ${txIds.size} with timestamps ${timeStamps.map { Date(it) } } < ${Date(newEverythingBeforeTimestamp)}")
-
-        // determine how many transactions meet the cut off time
-        // val newDataItems = transactionMetadataChangeCacheDao.countTransactions(newEverythingBeforeTimestamp)
+        val newDataItems = transactionMetadataChangeCacheDao.getCachedItemsBefore(before, saveSettings.saveAfterTimestamp)
+            .asSequence().filter { it.selectFields(enabled).hasQueuedFields() }
+            .map { it.txId }.distinct().count()
 
         val meetsSaveFrequency = when (saveSettings.saveFrequency) {
             TxMetadataSaveFrequency.afterTenTransactions -> newDataItems >= 10
@@ -883,7 +858,17 @@ class PlatformSynchronizationService @Inject constructor(
                     "last push {} ms ago",
                 newDataItems, saveSettings.saveFrequency, now - lastPush
             )
-            publishChangeCache(newEverythingBeforeTimestamp, saveAll = false)
+            try {
+                val result = publishChangeCache(before, saveAll = false)
+                if (result.itemsSaved < result.itemsToSave) {
+                    dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED, true)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED, true)
+                throw e
+            }
         } else if (!shouldPushToNetwork) {
             notePublishSkip("throttled — last push ${now - lastPush} ms ago, minimum is $PUSH_PERIOD")
         } else {
@@ -2250,11 +2235,21 @@ class PlatformSynchronizationService @Inject constructor(
             log.info("Pending txMetadata ciphertext is absent from owner history")
             throw TxMetadataAwaitingConfirmation()
         }
-        val fields = dashPayConfig.getTransactionMetadataSettings().publishFields(saveAll)
-        val changes = transactionMetadataChangeCacheDao.getCachedItemsBefore(before)
+        // Re-read consent under the publish mutex. It may have changed while a Past save ran.
+        val settings = dashPayConfig.getTransactionMetadataSettings()
+        if (!saveAll && !settings.saveToNetwork) return@withLock TxMetadataSaveInfo.NONE
+        val after = if (saveAll) Long.MIN_VALUE else settings.saveAfterTimestamp
+        val fields = settings.publishFields(saveAll)
+        val changes = transactionMetadataChangeCacheDao.getCachedItemsBefore(before, after)
             .map { it.selectFields(fields) }
             .filter { it.hasQueuedFields() }
-        if (changes.isEmpty()) return@withLock TxMetadataSaveInfo.NONE
+        if (changes.isEmpty()) {
+            // Confirmation may have consumed the last rows without another create.
+            if (dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED) == true) {
+                dashPayConfig.remove(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED)
+            }
+            return@withLock TxMetadataSaveInfo.NONE
+        }
 
         val rowsByTx = changes.groupBy { it.txId }.values.toList()
         val items = rowsByTx.map { rows ->
@@ -2279,6 +2274,7 @@ class PlatformSynchronizationService @Inject constructor(
                 itemsSaved += confirmed.size
                 progressListener?.invoke(10 + itemsSaved * 90 / itemsToSave)
             }
+            dashPayConfig.remove(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED)
             config.set(DashPayConfig.LAST_METADATA_PUSH, System.currentTimeMillis())
             updateTransactionMetadata(owner)
         } catch (e: TxMetadataAwaitingConfirmation) {

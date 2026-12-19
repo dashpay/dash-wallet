@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import org.dash.wallet.common.data.Resource
 import org.dash.wallet.common.data.Status
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.services.SystemActionsService
@@ -144,20 +145,19 @@ class SettingsFragment : Fragment() {
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun setupTransactionMetadataObservers() {
         val metadata = transactionMetadataSettingsViewModel
-        viewLifecycleOwner.lifecycleScope.launch { metadata.loadLastWorkId() }
+        viewLifecycleOwner.lifecycleScope.launch { metadata.observeLastWorkId() }
         val saving = metadata.uiState.map { it.lastSaveWorkId }.distinctUntilChanged().flatMapLatest { workId ->
             if (workId == null) flowOf(null)
-            else metadata.observePublishOperation(workId).map { work ->
-                val progress = BaseWorker.extractProgress(work.data?.progress)
-                progress.takeIf { work.status == Status.LOADING && it in 0..99 }
-            }.onStart { emit(null) }
+            else metadata.observePublishOperation(workId).onStart { emit(Resource.canceled()) }
         }
-        // A queued confirmation check takes precedence over stale progress and earlier save dates.
-        combine(metadata.uiState, saving) { state, progress ->
-            Triple(state.publishStatus, progress, state.lastSaveDate)
-        }.distinctUntilChanged().observe(viewLifecycleOwner) { (publish, progress, lastSavedDate) ->
+        combine(metadata.uiState, saving) { state, work ->
+            val message = resources.txMetadataSaveMessage(state.publishStatus, work, state.futureSaveFailed)
+            val progress = BaseWorker.extractProgress(work?.data?.progress)
+                .takeIf { work?.status == Status.LOADING && it in 0..99 }
+            Triple(message, progress, state.lastSaveDate)
+        }.distinctUntilChanged().observe(viewLifecycleOwner) { (message, progress, lastSavedDate) ->
             val subtitle = when {
-                publish != null -> resources.txMetadataPublishMessage(publish).title
+                message != null -> message.title
                 progress != null -> getString(R.string.transaction_metadata_saving_to_network, progress)
                 lastSavedDate > 0 -> getString(
                     R.string.transaction_metadata_last_saved_date, dateFormat.format(Date(lastSavedDate))

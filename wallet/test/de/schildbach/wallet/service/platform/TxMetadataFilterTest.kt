@@ -14,6 +14,9 @@ import io.mockk.slot
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.TxId
+import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.money.Coin
+import org.dash.wallet.common.transactions.TransactionCategory
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -54,6 +57,35 @@ class TxMetadataFilterTest {
         }
         assertTrue(TransactionMetadataCacheItem(1, id, memo = "").hasQueuedFields())
         assertTrue(TransactionMetadataCacheItem(1, id, sentTimestamp = 10).hasQueuedFields())
+    }
+
+    @Test
+    fun futureRequiresBothANewTransactionAndANewEditWhilePastKeepsAllRows() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
+            .allowMainThreadQueries().build()
+        try {
+            val dao = db.transactionMetadataCacheDao()
+            suspend fun add(txTime: Long, editTime: Long, label: String) {
+                val tx = TxId.of(label.toByteArray())
+                db.transactionMetadataDao().insert(TransactionMetadata(
+                    tx, txTime, Coin.ZERO, TransactionCategory.Sent
+                ))
+                dao.insertMemo(tx, label, editTime)
+            }
+            add(0, 130, "unknown")
+            add(80, 90, "off")
+            add(80, 140, "old")
+            add(100, 150, "boundary")
+            add(110, 90, "queued before opt-in")
+            add(120, 160, "new")
+            add(200, 210, "too recent")
+            assertEquals(listOf("new"), dao.getCachedItemsBefore(200, 100).map { it.memo })
+            assertTrue(dao.getCachedItemsBefore(200, Long.MAX_VALUE).isEmpty())
+            assertEquals(7, dao.getCachedItemsBefore(300).size)
+            assertEquals(7, dao.count())
+        } finally {
+            db.close()
+        }
     }
 
     @Test

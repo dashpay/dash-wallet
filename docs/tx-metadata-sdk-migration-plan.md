@@ -533,6 +533,58 @@ install the ordinary testnet debug APKs. Use one `filterOwner` and a fresh `filt
 same Future publisher directly to avoid waiting for the timer. It checks a standalone memo, a mixed
 service and tax row, and a second transaction with only a filtered tax edit.
 
+## Run 71 Future scope and publish failures, 2026-12-18
+
+[D-71S5-04](https://github.com/HashEngineering/dash-wallet-qa/blob/master/docs/defects/D-71S5-04.md)
+affected the scope of automatic saves. Enabling Future records a new start time in the same
+DataStore write as the switch. Filter and frequency changes preserve it. Turning Future off and
+on starts a new window. If an older build left Future on without a valid timestamp, the wallet
+starts the window at recovery time.
+
+The frequency check and the publisher now use the same Room query. Both the transaction and the
+queued edit must be strictly newer than the current activation time. The transaction must also
+have passed the usual randomized waiting period. Older edits stay on the device until the user
+explicitly saves Past or saves before reset.
+
+[D-71S5-05](https://github.com/HashEngineering/dash-wallet-qa/blob/master/docs/defects/D-71S5-05.md)
+affected the status shown after a publish failed. Settings and Transaction metadata now follow
+the latest save request, including work enqueued after leaving the screen. Failed saves show an
+error and instructions to retry. Scheduled failures and queued retries show an automatic retry
+notice. A pending confirmation takes priority so the wallet never suggests resubmitting an
+uncertain create. Save data and reset wallet keeps the dialog open on failure.
+
+### Testnet verification
+
+Run `b6b301a5-15b0-4d58-bbae-6ec6dab5fcb2` used the branch's Kotlin SDK 5.2.0-int05 on a disposable
+testnet wallet. Run 71 used int06. The test used synthetic transaction IDs and real encrypted
+Platform documents. It advanced the scheduler clock seven minutes to pass the debug holdback.
+
+- With networking disabled, the scheduler selected one of four transactions. Both screens
+  showed the retry warning. All four edits remained queued and no create was pending.
+- After reconnect, the first pass published the one new transaction. The second pass found no
+  eligible work. Decrypted owner history contained its memo once. An edit queued while off, a
+  later edit to an old transaction and a transaction from the prior opt-in stayed local.
+- A 5,000-character test memo forced the real Past worker to fail before broadcast. Both screens
+  showed the failure again after process restart. The previous save marker and all pending edits
+  survived. Correcting the memo and retrying produced one document with the three older
+  transactions. A new process verified exactly two matching documents, all four expected memos,
+  an empty queue and no pending create.
+- The field-filter regression also passed across three processes in run
+  `4d9864b9-703b-4bf3-96ac-393203522934`.
+
+The final debug APK verified both histories again. The focused regression suite passed 387
+wallet JVM tests, five codec tests and six Android tests.
+
+### Reproduction
+
+Use [TxMetadataFuturePublishTest](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataFuturePublishTest.kt)
+on a disposable funded testnet wallet with Future off, no queued changes and no pending create.
+The test changes the Past save marker to exclude unrelated history. Use a fresh `futureRun` UUID
+and the same `futureOwner` in four consecutive instrumentation processes. Set `futurePhase` to
+`future`, `fail`, `retry` and `verify`, in that order. For the first phase, pass
+`-e futureOffline true`, disable connectivity when `TxFutureTest` logs `Ready to disconnect`
+and restore it at `Ready to reconnect`. Each transition has a 60-second timeout.
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures

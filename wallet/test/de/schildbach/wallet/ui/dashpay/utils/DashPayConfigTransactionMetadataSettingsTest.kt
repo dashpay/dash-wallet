@@ -109,6 +109,29 @@ class DashPayConfigTransactionMetadataSettingsTest {
     }
 
     @Test
+    fun futureCutoffBelongsToTheCurrentOptInAndDoesNotMoveWithFilters() = runBlocking {
+        val config = config()
+        val on = TransactionMetadataSettings(saveToNetwork = true, saveAfterTimestamp = 1L)
+        val before = System.currentTimeMillis()
+        config.setTransactionMetadataSettings(on)
+        val activation = config.getTransactionMetadataSettings().saveAfterTimestamp
+        assertTrue(activation in before..System.currentTimeMillis())
+        config.setTransactionMetadataSettings(on.copy(savePrivateMemos = false))
+        assertEquals(activation, config.getTransactionMetadataSettings().saveAfterTimestamp)
+        config.setTransactionMetadataSettings(on.copy(saveToNetwork = false))
+        assertEquals(0L, config.getSaveAfterTimestamp())
+        // A stale draft cannot supply a prior activation time.
+        config.setTransactionMetadataSettings(on)
+        assertTrue(config.getTransactionMetadataSettings().saveAfterTimestamp >= activation)
+        config.remove(DashPayConfig.TRANSACTION_METADATA_SAVE_AFTER)
+        val recoveryStart = System.currentTimeMillis()
+        val recovered = config.getTransactionMetadataSettings().saveAfterTimestamp
+        assertTrue(recovered in recoveryStart..System.currentTimeMillis())
+        assertEquals(recovered, config.getSaveAfterTimestamp())
+        assertEquals(recovered, config.getTransactionMetadataSettings().saveAfterTimestamp)
+    }
+
+    @Test
     fun setTransactionMetadataSettings_emitsOnlyTheBeforeAndAfterStates() = runBlocking {
         val config = config()
         val before = config.observeTransactionMetadataSettings().first().persisted()

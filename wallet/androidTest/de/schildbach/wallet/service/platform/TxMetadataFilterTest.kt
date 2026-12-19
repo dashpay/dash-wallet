@@ -9,6 +9,7 @@ import dagger.hilt.android.EntryPointAccessors
 import de.schildbach.wallet.database.entity.TransactionMetadataCacheItem
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataQueries
 import de.schildbach.wallet.service.platform.sdk.ownIdentityIdOrThrow
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.dashpay.utils.TransactionMetadataSettings
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
@@ -76,7 +77,9 @@ class TxMetadataFilterTest {
         }
         suspend fun publish(settings: TransactionMetadataSettings): TxMetadataSaveInfo {
             check(queue.load().all { it.txId in ids })
-            config.setTransactionMetadataSettings(settings)
+            // The filter fixture uses synthetic timestamps 60..102 in all three processes.
+            config.setTransactionMetadataSettings(settings.copy(saveToNetwork = true))
+            config.set(DashPayConfig.TRANSACTION_METADATA_SAVE_AFTER, 50L)
             return sync.publishChangeCache(System.currentTimeMillis(), saveAll = false)
         }
         try {
@@ -85,7 +88,7 @@ class TxMetadataFilterTest {
                 db.withTransaction {
                     ids.forEach { id ->
                         check(!db.transactionMetadataDao().exists(id))
-                        db.transactionMetadataDao().insert(TransactionMetadata(id, 1, Coin.ZERO, TransactionCategory.Sent))
+                        db.transactionMetadataDao().insert(TransactionMetadata(id, 60, Coin.ZERO, TransactionCategory.Sent))
                     }
                     queue.insertMemo(ids[0], memo, 100)
                     queue.insert(TransactionMetadataCacheItem(101, ids[0], service = service, taxCategory = TaxCategory.Expense))

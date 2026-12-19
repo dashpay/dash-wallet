@@ -79,6 +79,7 @@ class TransactionMetadataSettingsViewModelTest {
         every { observeTransactionMetadataSettings() } returns flowOf(TransactionMetadataSettings())
         every { observe(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE) } returns flowOf(null)
         every { observe(DashPayConfig.TRANSACTION_METADATA_SAVE_AFTER) } returns flowOf(null)
+        every { observe(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED) } returns flowOf(null)
         every { observe(DashPayConfig.TRANSACTION_METADATA_SAVE_TO_NETWORK) } returns flowOf(null)
     }
     private val walletUIConfig = mockk<WalletUIConfig> {
@@ -167,11 +168,11 @@ class TransactionMetadataSettingsViewModelTest {
 
     @Test
     fun saveToNetwork_survivesViewModelClearedMidWrite() = runTest(dispatcher) {
-        // Park the save on its first DataStore read, where the old code lost it.
+        // Park the save on its first DataStore write, where the old code lost it.
         val gate = CompletableDeferred<Unit>()
-        coEvery { dashPayConfig.getTransactionMetadataSettings() } coAnswers {
+        coEvery { dashPayConfig.setTransactionMetadataSettings(any()) } coAnswers {
             gate.await()
-            TransactionMetadataSettings()
+            Unit
         }
         val viewModel = viewModel()
         advanceUntilIdle()
@@ -218,13 +219,13 @@ class TransactionMetadataSettingsViewModelTest {
 
     @Test
     fun saveToNetwork_savesFromTwoScreensRunInSubmissionOrder() = runTest(dispatcher) {
-        // The first screen's save parks on its first DataStore read; the
+        // The first screen's save parks on its first DataStore write; the
         // reopened screen's save is submitted behind it.
         val gate = CompletableDeferred<Unit>()
         var reads = 0
-        coEvery { dashPayConfig.getTransactionMetadataSettings() } coAnswers {
+        coEvery { dashPayConfig.setTransactionMetadataSettings(any()) } coAnswers {
             if (reads++ == 0) gate.await()
-            TransactionMetadataSettings()
+            Unit
         }
         val firstScreen = viewModel()
         val secondScreen = viewModel()
@@ -256,9 +257,9 @@ class TransactionMetadataSettingsViewModelTest {
     fun saveToNetworkNow_publishesBehindAQueuedSaveAndReturnsItsWorkId() = runTest(dispatcher) {
         // "Save and reset" must not overtake a save the settings screen queued
         val gate = CompletableDeferred<Unit>()
-        coEvery { dashPayConfig.getTransactionMetadataSettings() } coAnswers {
+        coEvery { dashPayConfig.setTransactionMetadataSettings(any()) } coAnswers {
             gate.await()
-            TransactionMetadataSettings()
+            Unit
         }
         val createdWorkIds = mutableListOf<String>()
         every { publishOperation.create(capture(createdWorkIds)) } returns continuation

@@ -25,6 +25,8 @@ import de.schildbach.wallet.ui.more.TransactionMetadataSettingsScreen
 import de.schildbach.wallet.ui.more.TransactionMetadataSettingsUIState
 import de.schildbach.wallet.ui.onboarding.SelectSecurityLevelActivity
 import de.schildbach.wallet.ui.txMetadataPublishMessage
+import de.schildbach.wallet.ui.txMetadataSaveMessage
+import de.schildbach.wallet_test.R
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.delay
@@ -101,6 +103,16 @@ class TxMetadataPublishStatusTest {
             val info = checkNotNull(wm.getWorkInfoById(workId).get())
             assertEquals(WorkInfo.State.ENQUEUED, info.state)
             assertEquals(1, info.runAttemptCount)
+            val resources = context.resources
+            val retry = Resource.loading(info)
+            val failure = Resource.error("private worker error", info)
+            assertEquals(context.getString(R.string.tx_metadata_save_retry),
+                resources.txMetadataSaveMessage(null, retry, false)?.title)
+            assertEquals(context.getString(R.string.tx_metadata_save_failed),
+                resources.txMetadataSaveMessage(null, failure, false)?.title)
+            assertEquals(resources.txMetadataPublishMessage(TxMetadataPublishStatus.PENDING),
+                resources.txMetadataSaveMessage(TxMetadataPublishStatus.PENDING, failure, true))
+            assertNull(resources.txMetadataSaveMessage(null, Resource.success(info), false))
             assertEquals(1, queue.load().size)
             val automation = instrumentation.uiAutomation
             val host = instrumentation.startActivitySync(

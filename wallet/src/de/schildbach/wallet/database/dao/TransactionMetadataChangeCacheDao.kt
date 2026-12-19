@@ -183,14 +183,14 @@ interface TransactionMetadataChangeCacheDao {
     suspend fun lastTransactionTime(): Long
 
     @Query("""
-        SELECT * FROM transaction_metadata_cache 
-        WHERE txId IN (
-            SELECT txId FROM transaction_metadata 
-            WHERE timestamp < :maxTimestamp
+        SELECT * FROM transaction_metadata_cache
+        WHERE cacheTimestamp > :after AND txId IN (
+            SELECT txId FROM transaction_metadata
+            WHERE timestamp > :after AND timestamp < :maxTimestamp
         )
         ORDER BY cacheTimestamp, id
     """)
-    suspend fun getCachedItemsBefore(maxTimestamp: Long): List<TransactionMetadataCacheItem>
+    suspend fun getCachedItemsBefore(maxTimestamp: Long, after: Long = Long.MIN_VALUE): List<TransactionMetadataCacheItem>
 
     @Query("""
         SELECT * FROM transaction_metadata_cache 

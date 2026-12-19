@@ -2,7 +2,6 @@ package de.schildbach.wallet.ui.more
 
 import android.app.Dialog
 import android.os.Bundle
-import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -43,6 +42,7 @@ import java.util.concurrent.TimeUnit
 @AndroidEntryPoint
 @OptIn(ExperimentalCoroutinesApi::class)
 class SaveMetadataAndResetDialogFragment : DialogFragment() {
+    private val saveFailed = mutableStateOf(false)
     lateinit var onResult: (Boolean?) -> Unit
     val viewModel: TransactionMetadataSettingsViewModel by viewModels()
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
@@ -67,13 +67,14 @@ class SaveMetadataAndResetDialogFragment : DialogFragment() {
                         dismiss()
                     },
                     onSaveAndReset = {
+                        saveFailed.value = false
                         saveAndReset()
                     },
                     onLearnMore = {
                         TransactionMetadataDialog.newInstance()
                             .show(requireActivity().supportFragmentManager, null)
                     },
-                    viewModel
+                    viewModel, saveFailed.value
                 )
             }
         }
@@ -82,27 +83,17 @@ class SaveMetadataAndResetDialogFragment : DialogFragment() {
     private fun saveAndReset() {
         lifecycleScope.launch {
             val workId = viewModel.saveToNetworkNow()
-            var started = false
             viewModel.observePublishOperation(workId).observe(viewLifecycleOwner) { workInfo ->
-                Log.i("stuff", workInfo.toString() ?: "")
                 when (workInfo.status) {
-                    Status.LOADING -> {
-                        if (!started) {
-                            started = true
-                        }
-                    }
                     Status.SUCCESS -> {
-                        if (started) {
-                            onResult(true)
-                            dismiss()
-                        }
+                        onResult(true)
+                        dismiss()
                     }
-                    Status.ERROR -> {
-                        // show error dialog with retry button
+                    Status.ERROR, Status.CANCELED -> {
+                        saveFailed.value = workInfo.status == Status.ERROR
+                        viewModel.finishResetAttempt(workId)
                     }
-                    Status.CANCELED -> {
-                        // should not happen
-                    }
+                    Status.LOADING -> Unit
                 }
             }
         }
@@ -120,7 +111,8 @@ fun ResetWalletDialog(
     onResetWithoutSaving: () -> Unit,
     onSaveAndReset: () -> Unit,
     onLearnMore: () -> Unit,
-    viewModel: TransactionMetadataSettingsPreviewViewModel
+    viewModel: TransactionMetadataSettingsPreviewViewModel,
+    saveFailed: Boolean = false
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val lastSaveWorkId = uiState.lastSaveWorkId
@@ -133,7 +125,8 @@ fun ResetWalletDialog(
         icon = ImageVector.vectorResource(R.drawable.ic_info_blue),
         heading = stringResource(R.string.reset_wallet_metadata_title),
         textBlocks = listOfNotNull(
-            stringResource(R.string.reset_wallet_metadata_message), publish?.detail
+            stringResource(R.string.reset_wallet_metadata_message), publish?.detail,
+            if (saveFailed) stringResource(R.string.tx_metadata_reset_failed) else null
         ),
         moreInfoButton = ButtonData(
             stringResource(R.string.learn_more),

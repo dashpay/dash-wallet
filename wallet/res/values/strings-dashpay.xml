@@ -604,6 +604,11 @@
     <string name="transaction_metadata_past_subtitle">Save all transactions made up to %s</string>
     <string name="transaction_metadata_future_subtitle">Automatically save all transactions you make after %s</string>
     <string name="transaction_metadata_gift_card_data">Gift card data</string>
+    <string name="tx_metadata_save_failed">Couldn’t save transaction metadata</string>
+    <string name="tx_metadata_save_failed_detail">Your unsaved changes are still on this device. Select Past to try again.</string>
+    <string name="tx_metadata_save_retry">Metadata save failed. Will retry.</string>
+    <string name="tx_metadata_save_retry_detail">Your changes are still on this device. The wallet will try again automatically.</string>
+    <string name="tx_metadata_reset_failed">Couldn’t save transaction metadata. Your wallet hasn’t been reset. Try again.</string>
     <string name="transaction_metadata_saving_to_network">Saving to network - %d%%</string>
     <string name="transaction_metadata_last_saved_date">Last saved %s</string>
     <string name="transaction_metadata_past_already_saved">All transactions made up to %s have already been saved</string>
