@@ -22,7 +22,6 @@ import android.content.Intent
 import android.text.format.DateUtils
 import com.google.common.base.Stopwatch
 import com.google.common.util.concurrent.SettableFuture
-import com.google.zxing.BarcodeFormat
 import de.schildbach.wallet.AppForegroundMonitor
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.WalletApplication
@@ -40,6 +39,7 @@ import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.TransactionMetadataCacheItem
+import de.schildbach.wallet.database.entity.TxMetadataField
 import de.schildbach.wallet.database.entity.TransactionMetadataDocument
 import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.livedata.SeriousError
@@ -60,8 +60,14 @@ import de.schildbach.wallet.service.platform.sdk.PlatformAddressSyncService
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
+import de.schildbach.wallet.service.platform.sdk.TxMetadataAwaitingConfirmation
+import de.schildbach.wallet.service.platform.sdk.TxMetadataCreateRetry
+import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataPublisher
+import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataQueries
+import de.schildbach.wallet.service.platform.sdk.ownIdentityIdOrThrow
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
+import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.RestoreIdentityOperation
 import de.schildbach.wallet.ui.dashpay.OnContactsUpdated
 import de.schildbach.wallet.ui.dashpay.OnPreBlockProgressListener
@@ -73,6 +79,9 @@ import de.schildbach.wallet.ui.payments.send.ExternalSendExecutor
 import de.schildbach.wallet.ui.shielded.ShieldedTransferExecutor
 import de.schildbach.wallet_test.BuildConfig
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import org.bitcoinj.coinjoin.utils.CoinJoinTransactionType
@@ -84,8 +93,7 @@ import org.bitcoinj.crypto.KeyCrypterException
 import org.bitcoinj.evolution.EvolutionContact
 import org.bouncycastle.crypto.params.KeyParameter
 import de.schildbach.wallet.data.WalletData
-import org.dash.wallet.common.data.TaxCategory
-import org.dash.wallet.common.data.entity.GiftCard
+import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dash.wallet.common.services.analytics.AnalyticsService
@@ -93,7 +101,9 @@ import org.dash.wallet.common.transactions.TransactionCategory
 import de.schildbach.wallet.transactions.WalletTransactionFilter
 import org.dash.wallet.common.util.TickerFlow
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
-import org.dashj.platform.contracts.wallet.TxMetadataDocument
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.dashj.platform.dashpay.ContactRequest
 import org.dashj.platform.dashpay.UsernameRequestStatus
 import org.dashj.platform.dashpay.UsernameStatus
@@ -103,11 +113,9 @@ import org.dashj.platform.dpp.voting.ContestedDocumentResourceVotePoll
 import org.dashj.platform.sdk.platform.DomainDocument
 import org.dashj.platform.sdk.platform.Names
 import org.dashj.platform.wallet.IdentityVerify
-import org.dashj.platform.wallet.TxMetadataItem
-import org.dash.wallet.common.data.TxId
+import org.dash.wallet.txmetadata.TxMetadataItem
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
-import org.slf4j.MarkerFactory
 import java.util.Date
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -133,6 +141,8 @@ import de.schildbach.wallet.util.toTxId
 import de.schildbach.wallet.util.toSha256Hash
 
 interface PlatformSyncService {
+    val txMetadataPublishStatus: Flow<TxMetadataPublishStatus?>
+    val txMetadataRestoreStatus: StateFlow<TxMetadataRestoreStatus>
     fun init()
     suspend fun initSync(runFirstUpdateBlocking: Boolean = false)
     fun resume()
@@ -206,32 +216,10 @@ interface PlatformSyncService {
     suspend fun clearDatabases()
     suspend fun getUnsavedTransactions(): Pair<List<org.dash.wallet.common.transactions.TxInfo>, Long>
     suspend fun hasPendingTxMetadataToSave(): Boolean
-}
-
-/**
- * The txids a TxMetadata fetch will import, for the batch prefetch around the
- * import loop: the non-empty items of documents not yet held ([isHeld]).
- *
- * The fetch window overlaps the previous one by 10 minutes, so some documents are
- * already held; the import loop skips those, so they are left out here too. An
- * item whose txid is not 32 bytes is left out rather than converted:
- * `Sha256Hash.wrapReversed` throws on it, and that must not abort the whole fetch
- * before any document is processed.
- */
-internal suspend fun <D> importableTxIds(
-    items: Map<D, List<TxMetadataItem>>,
-    isHeld: suspend (D) -> Boolean
-): List<TxId> {
-    val out = ArrayList<TxId>()
-    for ((doc, list) in items) {
-        if (isHeld(doc)) continue
-        for (item in list) {
-            if (item.isNotEmpty() && item.txId.size == Sha256Hash.LENGTH) {
-                out += Sha256Hash.wrapReversed(item.txId).toTxId()
-            }
-        }
-    }
-    return out
+    suspend fun publishPastTxMetadata(
+        shouldStop: () -> Boolean = { false },
+        progressListener: suspend (Int) -> Unit
+    ): TxMetadataSaveInfo
 }
 
 class PlatformSynchronizationService @Inject constructor(
@@ -257,6 +245,8 @@ class PlatformSynchronizationService @Inject constructor(
     private val walletDataProvider: WalletData,
     private val walletSeam: org.dash.wallet.common.WalletDataProvider,
     private val sdkProfileQueries: SdkProfileQueries,
+    private val sdkTxMetadataQueries: SdkTxMetadataQueries,
+    private val sdkTxMetadataPublisher: SdkTxMetadataPublisher,
     private val sdkUsernameQueries: SdkUsernameQueries,
     private val sdkIdentityVerifyQueries: SdkIdentityVerifyQueries,
     private val sdkWalletBinder: SdkWalletBinder,
@@ -301,7 +291,6 @@ class PlatformSynchronizationService @Inject constructor(
         val WEEKLY_PUSH_PERIOD = 7.days.inWholeMilliseconds
         val CUTOFF_MIN = if (BuildConfig.DEBUG || Constants.IS_TESTNET_BUILD) 3.minutes else 3.hours
         val CUTOFF_MAX = if (BuildConfig.DEBUG || Constants.IS_TESTNET_BUILD) 6.minutes else 6.hours
-        private val PUBLISH = MarkerFactory.getMarker("PUBLISH")
         val NON_CONTACTS_UPDATE_PERIOD = 1.minutes.inWholeMilliseconds
         val STOP_SYNC_JOIN_TIMEOUT = 5.seconds
 
@@ -782,7 +771,13 @@ class PlatformSynchronizationService @Inject constructor(
 
         txMetadataJob = TickerFlow(PUSH_PERIOD)
             .onEach {
-                maybePublishChangeCache()
+                try {
+                    maybePublishChangeCache()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("Could not finish the scheduled txMetadata publish ({})", e.javaClass.simpleName)
+                }
             }
             .launchIn(syncScope)
 
@@ -807,7 +802,7 @@ class PlatformSynchronizationService @Inject constructor(
                     transactionMetadataDocumentDao.countAllRequests()
                 )
             } catch (e: Exception) {
-                log.info("TxMetadata settings: unavailable ({})", e.message)
+                log.info("TxMetadata settings: unavailable ({})", e.javaClass.simpleName)
             }
         }
     }
@@ -832,7 +827,7 @@ class PlatformSynchronizationService @Inject constructor(
         }
     }
 
-    private suspend fun maybePublishChangeCache() {
+    internal suspend fun maybePublishChangeCache(now: Long = System.currentTimeMillis()) {
         val saveSettings = dashPayConfig.getTransactionMetadataSettings()
         if (!saveSettings.saveToNetwork) {
             notePublishSkip(
@@ -842,34 +837,12 @@ class PlatformSynchronizationService @Inject constructor(
             return
         }
         val lastPush = config.get(DashPayConfig.LAST_METADATA_PUSH) ?: 0
-        // maybe we don't need this
-        // val lastTransactionTime = transactionMetadataChangeCacheDao.lastTransactionTime()
-        val txIds = transactionMetadataChangeCacheDao.getAllTransactionIds()
-        val now = System.currentTimeMillis()
-        val everythingBeforeTimestamp = random.nextLong(
-            now - CUTOFF_MAX.inWholeMilliseconds,
-            now - CUTOFF_MIN.inWholeMilliseconds
-        ) // Choose cutoff time between 3 and 6 hours ago
-
-        // ensure that CUTOFF_MIN has elapsed since one or more tx timestamps with new metadata
-        val timeStamps = txIds.map {
-            transactionMetadataProvider.getTransactionMetadata(it)?.timestamp ?: Long.MAX_VALUE
-        }.sortedByDescending { it }
-
-        var newDataItems = txIds.size
-        var newEverythingBeforeTimestamp = everythingBeforeTimestamp
-        for (timestamp in timeStamps) {
-            if (timestamp < everythingBeforeTimestamp) {
-                newEverythingBeforeTimestamp = timestamp + 1
-                break
-            } else {
-                newDataItems--
-            }
-        }
-        log.info("maybe publish $newDataItems of ${txIds.size} with timestamps ${timeStamps.map { Date(it) } } < ${Date(newEverythingBeforeTimestamp)}")
-
-        // determine how many transactions meet the cut off time
-        // val newDataItems = transactionMetadataChangeCacheDao.countTransactions(newEverythingBeforeTimestamp)
+        val before = random.nextLong(now - CUTOFF_MAX.inWholeMilliseconds, now - CUTOFF_MIN.inWholeMilliseconds)
+        // Count only transactions this Future pass could publish. Old edits remain available to Past.
+        val enabled = saveSettings.publishFields(saveAll = false)
+        val newDataItems = transactionMetadataChangeCacheDao.getCachedItemsBefore(before, saveSettings.saveAfterTimestamp)
+            .asSequence().filter { it.selectFields(enabled).hasQueuedFields() }
+            .map { it.txId }.distinct().count()
 
         val meetsSaveFrequency = when (saveSettings.saveFrequency) {
             TxMetadataSaveFrequency.afterTenTransactions -> newDataItems >= 10
@@ -885,7 +858,17 @@ class PlatformSynchronizationService @Inject constructor(
                     "last push {} ms ago",
                 newDataItems, saveSettings.saveFrequency, now - lastPush
             )
-            publishChangeCache(newEverythingBeforeTimestamp, saveAll = false)
+            try {
+                val result = publishChangeCache(before, saveAll = false)
+                if (result.itemsSaved < result.itemsToSave) {
+                    dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED, true)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED, true)
+                throw e
+            }
         } else if (!shouldPushToNetwork) {
             notePublishSkip("throttled — last push ${now - lastPush} ms ago, minimum is $PUSH_PERIOD")
         } else {
@@ -942,10 +925,9 @@ class PlatformSynchronizationService @Inject constructor(
             }
             platformSyncJob = null
         }
-        if (txMetadataJob != null && identityRepository.hasIdentity()) {
+        if (txMetadataJob != null) {
             if (txMetadataJob!!.isActive) {
-                log.info("Shutting down the txmetdata publish job")
-                syncScope.coroutineContext.cancelChildren(CancellationException("shutdown the platform sync"))
+                log.info("Shutting down the txMetadata publish job")
                 txMetadataJob!!.cancel(null)
             }
             txMetadataJob = null
@@ -1022,6 +1004,7 @@ class PlatformSynchronizationService @Inject constructor(
         // replaced or wiped, so the NEXT full sync is an INITIAL sync again
         // and must show as one — a restore is exactly when the user needs to
         // see the indicator until their contacts are actually back.
+        txMetadataRestore.resetStatus()
         dashPaySyncStatus.resetForWalletReset()
         log.info("platform sync machinery stopped")
     }
@@ -1035,7 +1018,13 @@ class PlatformSynchronizationService @Inject constructor(
      * This method should not use blockchainIdentity because in some cases
      * when the app starts, it has not yet been initialized
      */
-    override suspend fun updateContactRequests(initialSync: Boolean) {
+    override suspend fun updateContactRequests(initialSync: Boolean) = coroutineScope {
+        // A registered SDK owner can restore even while the legacy contact wrapper is absent.
+        val metadata = async { refreshMetadataIfDue() }
+        updateDashPayContacts(initialSync, metadata)
+    }
+
+    private suspend fun updateDashPayContacts(initialSync: Boolean, metadata: Deferred<Boolean>) {
 
         // Restore safety net: a registration-time SDK identity discovery
         // that failed (signer not attached yet — "External signable wallet
@@ -1353,15 +1342,9 @@ class PlatformSynchronizationService @Inject constructor(
                                     updateSyncStatus(PreBlockStage.GetInvites)
                                 }
                             },
-                            // fetch updated transaction metadata
                             async {
-                                val shouldUpdate = System.currentTimeMillis() - lastMetadataUpdateTime >= NON_CONTACTS_UPDATE_PERIOD
-                                if (shouldUpdate) {
-                                    updateTransactionMetadata(myEncryptionKey)
-                                    updateSyncStatus(PreBlockStage.TransactionMetadata)
-                                    lastMetadataUpdateTime = System.currentTimeMillis()
-                                }
-                            }, // TODO: this is skipped in VOTING state, but shouldn't be
+                                if (metadata.await()) updateSyncStatus(PreBlockStage.TransactionMetadata)
+                            },
                             // fetch updated profiles from the network
                             async {
                                 updateContactProfiles(userId, min(lastContactRequestTimeToMe, lastContactRequestTimeFromMe))
@@ -1947,405 +1930,64 @@ class PlatformSynchronizationService @Inject constructor(
         }
     }
 
-    /**
-     * Fetches TxMetadata documents newer than the stored watermark (minus a
-     * 10-minute overlap), decrypts them with [myEncryptionKey], and imports each
-     * new document's items into the metadata table. Transactions only the SDK
-     * store holds are resolved in one batch ([TransactionMetadataProvider.withBatchedImport]).
-     */
-    private suspend fun updateTransactionMetadata(myEncryptionKey: KeyParameter?) {
-        val watch = Stopwatch.createStarted()
+    private val txMetadataRestore = TxMetadataRestore(
+        transactionMetadataProvider, transactionMetadataChangeCacheDao, transactionMetadataDocumentDao
+    )
 
-        val lastTxMetadataRequestTime = if (transactionMetadataDocumentDao.countAllRequests() > 0) {
-            val lastTimeStamp = transactionMetadataDocumentDao.getLastTimestamp()
-            // if the last txmetadata document was received in the past 10 minutes, then query for
-            // documents that are 10 minutes before it.  If the tx metadata documented was
-            // more than 10 minutes ago, then query all metadata documents that came after it.
-            if (lastTimeStamp < System.currentTimeMillis() - DateUtils.MINUTE_IN_MILLIS * 10) {
-                lastTimeStamp
-            } else {
-                lastTimeStamp - DateUtils.MINUTE_IN_MILLIS * 10
-            }
-        } else {
-            0L
+    override val txMetadataRestoreStatus: StateFlow<TxMetadataRestoreStatus>
+        get() = txMetadataRestore.status
+
+    private val metadataRefresh = Mutex()
+
+    private suspend fun refreshMetadataIfDue(): Boolean {
+        if (!Constants.SUPPORTS_TXMETADATA || !metadataRefresh.tryLock()) return false
+        try {
+            if (System.currentTimeMillis() - lastMetadataUpdateTime < NON_CONTACTS_UPDATE_PERIOD) return false
+            val owner = identityConfig.ownIdentityIdOrThrow() ?: return false
+            updateTransactionMetadata(owner)
+            lastMetadataUpdateTime = System.currentTimeMillis()
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Restore has its own failure state. A failed sweep stays due for the next tick.
+            log.warn("Metadata restore failed ({})", e.javaClass.simpleName)
+            return false
+        } finally {
+            metadataRefresh.unlock()
         }
-
-        log.info("fetching TxMetadataDocuments from {}", lastTxMetadataRequestTime)
-
-        val items = identityRepository.blockchainIdentity!!
-            .getTxMetaData(lastTxMetadataRequestTime, myEncryptionKey)
-
-        if (items.isEmpty()) {
-            // Distinguish "the network has nothing newer" from "the fetch did
-            // not happen": previously both looked identical (silence) in a
-            // support log, which is exactly the ambiguity this diagnoses.
-            log.info(
-                "TxMetadata fetch: 0 documents newer than {} — nothing to apply " +
-                    "(stored locally: {} documents)",
-                lastTxMetadataRequestTime,
-                transactionMetadataDocumentDao.countAllRequests()
-            )
-            return
-        }
-        log.info(
-            "TxMetadata fetch: {} document(s) returned for watermark {}",
-            items.size, lastTxMetadataRequestTime
-        )
-
-        // val lastItem = items.keys.last()
-        // lastItem.createdAt?.let {
-        //    configuration.txMetadataUpdateTime = it
-        // }
-        log.info("processing TxMetadataDocuments: {}", items.toString())
-
-        var docsNew = 0
-        var docsAlreadyHeld = 0
-        // Every txid this fetch can import, so a transaction only the SDK store holds
-        // is resolved in one batch instead of one wallet-wide walker pass per txid.
-        val fetchedTxIds = importableTxIds(items) { doc -> transactionMetadataDocumentDao.count(doc.id) != 0 }
-        transactionMetadataProvider.withBatchedImport(fetchedTxIds) {
-            items.forEach { (doc, list) ->
-                if (transactionMetadataDocumentDao.count(doc.id) == 0) {
-                    docsNew++
-                    val timestamp = doc.updatedAt!!
-                    log.info("processing TxMetadata: ${doc.id} with ${list.size} items")
-                    list.forEach { metadata ->
-                        if (metadata.isNotEmpty()) {
-                            val txIdAsHash = Sha256Hash.wrapReversed(metadata.txId)
-                            val cachedItems = transactionMetadataChangeCacheDao.findAfter(
-                                txIdAsHash.toTxId(), // tx hash is stored in LE
-                                timestamp
-                            )
-                            log.info(
-                                "processing TxMetadata: found ${cachedItems.size} related items in this document"
-                            )
-
-                            // what if the updates from platform are older
-
-                            // if not change the main table
-
-                            // we need to find a new way -- how can we know that we should change something?
-                            // should we save to the DB table?
-                            val metadataDocumentRecord = TransactionMetadataDocument(
-                                doc.id,
-                                doc.updatedAt!!,
-                                txIdAsHash.toTxId()
-                            )
-                            val updatedMetadata = TransactionMetadata(txIdAsHash.toTxId(), 0, org.dash.wallet.common.money.Coin.ZERO, TransactionCategory.Invalid)
-                            var iconUrl: String? = null
-                            val giftCard = GiftCard(txIdAsHash.toTxId())
-
-                            metadata.timestamp?.let { timestamp ->
-                                metadataDocumentRecord.sentTimestamp = timestamp
-                                log.info("processing TxMetadata: sent time stamp")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.sentTimestamp != null && it.sentTimestamp != timestamp
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: service change: changing timestamp")
-                                    updatedMetadata.timestamp = timestamp
-                                }
-                            }
-                            metadata.service?.let { service ->
-                                metadataDocumentRecord.service = service
-                                log.info("processing TxMetadata: service change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.service != null && it.service != service
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: service change: changing service")
-                                    updatedMetadata.service = service
-                                }
-                            }
-                            metadata.memo?.let { memo ->
-                                metadataDocumentRecord.memo = memo
-                                log.info(
-                                    "processing TxMetadata: memo change: {}",
-                                    cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.memo != null && it.memo != memo
-                                    }
-                                )
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.memo != null && it.memo != memo
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: memo change: changing memo")
-                                    updatedMetadata.memo = memo
-                                }
-                            }
-                            metadata.taxCategory?.let { taxCategoryAsString ->
-                                TaxCategory.fromValue(taxCategoryAsString)?.let { taxCategory ->
-                                    metadataDocumentRecord.taxCategory = taxCategory
-                                    log.info("processing TxMetadata: tax category change")
-                                    if (cachedItems.find {
-                                            it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                                it.taxCategory != null && it.taxCategory?.name != taxCategoryAsString
-                                        } == null
-                                    ) {
-                                        log.info("processing TxMetadata: tax category change: changing category")
-                                        updatedMetadata.taxCategory = taxCategory
-                                    }
-                                }
-                            }
-                            if (metadata.exchangeRate != null && metadata.currencyCode != null) {
-                                metadataDocumentRecord.rate = metadata.exchangeRate
-                                metadataDocumentRecord.currencyCode = metadata.currencyCode
-
-                                val prevItem = cachedItems.find {
-                                    it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                        it.currencyCode != null && it.rate != null &&
-                                        (
-                                            it.currencyCode != metadata.currencyCode ||
-                                                it.rate != metadata.exchangeRate.toString()
-                                            )
-                                }
-                                log.info("processing TxMetadata: exchange rate change change: $prevItem")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.currencyCode != null && it.rate != null &&
-                                            (
-                                                it.currencyCode != metadata.currencyCode ||
-                                                    it.rate != metadata.exchangeRate.toString()
-                                                )
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: exchange rate change change: setting rate")
-                                    updatedMetadata.currencyCode = metadata.currencyCode
-                                    updatedMetadata.rate = metadata.exchangeRate.toString()
-                                }
-                            }
-                            metadata.customIconUrl?.let { url ->
-                                metadataDocumentRecord.customIconUrl = url
-                                log.info("processing TxMetadata: custom icon url change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.customIconUrl != null && it.customIconUrl != url
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: custom icon url change: changing icon")
-                                    iconUrl = url
-                                }
-                            }
-                            metadata.giftCardNumber?.let { number ->
-                                metadataDocumentRecord.giftCardNumber = number
-                                log.info("processing TxMetadata: gift card number change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.giftCardNumber != null && it.giftCardNumber != number
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: gift card number change: changing number")
-                                    giftCard.number = number
-                                }
-                            }
-                            metadata.giftCardPin?.let { pin ->
-                                metadataDocumentRecord.giftCardPin = pin
-                                log.info("processing TxMetadata: gift card pin change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.giftCardPin != null && it.giftCardPin != pin
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: gift card pin change: changing pin")
-                                    giftCard.pin = pin
-                                }
-                            }
-                            metadata.merchantName?.let { name ->
-                                metadataDocumentRecord.merchantName = name
-                                log.info("processing TxMetadata: merchant name change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.merchantName != null && it.merchantName != name
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: merchant name change: changing name")
-                                    giftCard.merchantName = name
-                                }
-                            }
-                            metadata.originalPrice?.let { price ->
-                                metadataDocumentRecord.originalPrice = price
-                                log.info("processing TxMetadata: gift card price change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.createdAt!! &&
-                                            it.originalPrice != null && it.originalPrice != price
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: gift card price change: changing price")
-                                    giftCard.price = price
-                                }
-                            }
-                            metadata.barcodeValue?.let { barcodeValue ->
-                                metadataDocumentRecord.barcodeValue = barcodeValue
-                                log.info("processing TxMetadata: barcode value change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.barcodeValue != null && it.barcodeValue != barcodeValue
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: barcode value change: changing value")
-                                    giftCard.barcodeValue = barcodeValue
-                                }
-                            }
-                            metadata.barcodeFormat?.let { barcodeFormat ->
-                                metadataDocumentRecord.barcodeFormat = barcodeFormat
-                                log.info("processing TxMetadata: barcode format change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.barcodeFormat != null && it.barcodeFormat != barcodeFormat
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: barcode value change: changing value")
-                                    try {
-                                        giftCard.barcodeFormat = BarcodeFormat.valueOf(barcodeFormat)
-                                    } catch (e: IllegalArgumentException) {
-                                        log.warn("Invalid barcode format: {}", barcodeFormat, e)
-                                    }
-                                }
-                            }
-                            metadata.merchantUrl?.let { url ->
-                                metadataDocumentRecord.merchantUrl = url
-                                log.info("processing TxMetadata: merchant url change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.merchantUrl != null && it.merchantUrl != url
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: merchant url change: changing url")
-                                    giftCard.merchantUrl = url
-                                }
-                            }
-                            metadata.order?.let { order ->
-                                metadataDocumentRecord.order = order
-                                log.info("processing TxMetadata: order change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.order != null && it.order != order
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: order change: changing order")
-                                    giftCard.note = order
-                                }
-                            }
-                            metadata.giftCardChallenge?.let { challenge ->
-                                metadataDocumentRecord.giftCardChallenge = challenge
-                                log.info("processing TxMetadata: gift card challenge change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.giftCardChallenge != null && it.giftCardChallenge != challenge
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: gift card challenge change: changing challenge")
-                                    giftCard.redeemUrlChallenge = challenge
-                                }
-                            }
-                            metadata.index?.let { index ->
-                                metadataDocumentRecord.index = index
-                                log.info("processing TxMetadata: gift card index change")
-                                if (cachedItems.find {
-                                        it.txId == txIdAsHash && it.cacheTimestamp > doc.updatedAt!! &&
-                                            it.index != null && it.index != index
-                                    } == null
-                                ) {
-                                    log.info("processing TxMetadata: gift card index change: changing index")
-                                    giftCard.index = index
-                                }
-                            }
-
-                            log.info("syncing metadata with platform updates: $updatedMetadata")
-                            transactionMetadataProvider.syncPlatformMetadata(txIdAsHash.toTxId(), updatedMetadata, giftCard, iconUrl)
-                            log.info("adding TxMetadataItem: {}", metadata)
-                            transactionMetadataDocumentDao.insert(metadataDocumentRecord)
-                        } else {
-                            log.info("not adding TxMetadataItem: {} since it is empty", metadata)
-                        }
-                    }
-
-                    // configuration.txMetadataUpdateTime = doc.createdAt!!
-                } else {
-                    docsAlreadyHeld++
-                    log.info("TxMetadataDocument:  this item already exists ${doc.id}")
-                }
-            }
-        }
-
-        // One line that answers "did anything actually arrive and land?" — the
-        // question a support log could not previously answer, because a fetch
-        // that returned only already-held documents looked the same as one that
-        // returned nothing at all.
-        log.info(
-            "TxMetadata fetch summary: {} document(s) returned, {} new (applied), {} already held; " +
-                "{} document(s) now stored locally; took {}",
-            items.size, docsNew, docsAlreadyHeld,
-            transactionMetadataDocumentDao.countAllRequests(), watch
-        )
     }
 
-    /**
-     * @param shouldStop checked before each document is submitted; the SDK
-     *   publishes on this thread, so this and cancellation of the caller are
-     *   the only ways to stop it part way (see [publishStoppingBetweenDocuments])
-     */
-    private suspend fun publishTransactionMetadata(
-        txMetadataItems: List<TransactionMetadataCacheItem>,
-        myEncryptionKey: KeyParameter?,
-        shouldStop: () -> Boolean = { false },
-        progressListener: (suspend (Int) -> Unit)? = null
-    ): Int {
-        if (!identityRepository.hasBlockchainIdentity) {
-            return 0
+    private suspend fun updateTransactionMetadata(owner: String) {
+        txMetadataRestore.restore(owner, dashPayConfig) { since, progress ->
+            sdkTxMetadataQueries.fetch(owner, since, progress)
         }
-        progressListener?.invoke(0)
-        log.info(PUBLISH, txMetadataItems.joinToString("\n") { it.toString() })
-        val metadataList = txMetadataItems.map {
-            TxMetadataItem(
-                it.txId.bytes.reversedArray(), // tx hash is stored in LE
-                it.sentTimestamp,
-                it.memo,
-                // Decimal form first: a rate an older writer stored in the smallest
-                // unit would be published as billions per DASH (decimalRateString).
-                it.rate?.let { rate -> de.schildbach.wallet.service.decimalRateString(rate).toDouble() },
-                it.currencyCode,
-                it.taxCategory?.name?.lowercase(),
-                it.service,
-                it.customIconUrl,
-                it.giftCardNumber,
-                it.giftCardPin,
-                it.merchantName,
-                it.originalPrice,
-                it.barcodeValue,
-                it.barcodeFormat,
-                it.merchantUrl,
-                null,
-                it.order,
-                it.giftCardChallenge,
-                it.index
-            )
-        }
-        progressListener?.invoke(10)
-        //val walletEncryptionKey = platformRepo.getWalletEncryptionKey()
-        val keyIndex = 1 + transactionMetadataDocumentDao.countAllRequests()
-        publishStoppingBetweenDocuments(
-            shouldStop,
-            onProgress = { progress ->
-                syncScope.launch(Dispatchers.IO) {
-                    progressListener?.invoke(10 + progress * 90 / 100)
-                }
-            }
-        ) { sdkProgressListener ->
-            identityRepository.blockchainIdentity!!.publishTxMetaData(
-                metadataList,
-                myEncryptionKey,
-                keyIndex,
-                TxMetadataDocument.VERSION_PROTOBUF,
-                sdkProgressListener
-            )
-        }
-        return txMetadataItems.size
     }
+
+    private fun toPlatformMetadata(item: TransactionMetadataCacheItem): TxMetadataItem =
+        TxMetadataItem(
+            item.txId.bytes.reversedArray(), // tx hash is stored in LE
+            item.sentTimestamp,
+            item.memo,
+            // Decimal form first: a rate an older writer stored in the smallest
+            // unit would be published as billions per DASH (decimalRateString).
+            item.rate?.let { rate -> de.schildbach.wallet.service.decimalRateString(rate).toDouble() },
+            item.currencyCode,
+            item.taxCategory?.name?.lowercase(),
+            item.service,
+            item.customIconUrl,
+            item.giftCardNumber,
+            item.giftCardPin,
+            item.merchantName,
+            item.originalPrice,
+            item.barcodeValue,
+            item.barcodeFormat,
+            item.merchantUrl,
+            null,
+            item.order,
+            item.giftCardChallenge,
+            item.index
+        )
 
     private fun mergeTransactionMetadataDocuments(txId: Sha256Hash, docs: List<TransactionMetadataDocument>): TransactionMetadataCacheItem {
         return TransactionMetadataCacheItem(
@@ -2354,7 +1996,7 @@ class PlatformSynchronizationService @Inject constructor(
             sentTimestamp = docs.lastOrNull { it.sentTimestamp != null }?.sentTimestamp,
             taxCategory = docs.lastOrNull { it.taxCategory != null }?.taxCategory,
             currencyCode = docs.lastOrNull { it.currencyCode != null }?.currencyCode,
-            rate = docs.lastOrNull { it.rate != null }?.rate.toString(),
+            rate = docs.lastOrNull { it.rate != null }?.rate?.toString(),
             memo = docs.lastOrNull { it.memo != null }?.memo,
             service = docs.lastOrNull { it.service != null }?.service,
             customIconUrl = docs.lastOrNull { it.customIconUrl != null }?.customIconUrl,
@@ -2386,57 +2028,76 @@ class PlatformSynchronizationService @Inject constructor(
      * Idempotent and best-effort: guarded by a one-shot flag, and a failure
      * leaves the flag unset so the next launch retries.
      */
-    private suspend fun remergeStoredPlatformMetadataOnce() {
-        if (dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_REMERGE_DONE) == true) return
+    internal suspend fun remergeStoredPlatformMetadataOnce() {
         val watch = Stopwatch.createStarted()
         try {
+            // Older installs may have already completed the re-merge that wrote "null".
+            // Repair that sentinel independently, without replaying history over local edits.
+            if (dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_RATES_REPAIRED) != true) {
+                transactionMetadataDocumentDao.repairMissingRates()
+                dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_RATES_REPAIRED, true)
+            }
+            if (dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_REMERGE_DONE) == true) return
             val docs = transactionMetadataDocumentDao.load()
             if (docs.isEmpty()) {
                 dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_REMERGE_DONE, true)
                 return
             }
-            val byTx = docs.groupBy { it.txId }
-            log.info(
-                "TxMetadata re-merge: {} stored document row(s) across {} transaction(s)",
-                docs.size, byTx.size
-            )
-            var merged = 0
-            // One SDK batch for the transactions only the SDK store holds; see withBatchedImport.
-            transactionMetadataProvider.withBatchedImport(byTx.keys) {
-                for ((txId, rows) in byTx) {
-                    try {
-                        val item = mergeTransactionMetadataDocuments(txId.toSha256Hash(), rows)
-                        val metadata = TransactionMetadata(
-                            txId,
-                            item.sentTimestamp ?: 0,
-                            org.dash.wallet.common.money.Coin.ZERO,
-                            TransactionCategory.Invalid,
-                            item.taxCategory,
-                            item.currencyCode,
-                            item.rate,
-                            item.memo ?: "",
-                            service = item.service
-                        )
-                        transactionMetadataProvider.syncPlatformMetadata(txId, metadata, null, null)
-                        merged++
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        log.info("TxMetadata re-merge: skipped {} ({})", txId, e.message)
-                    }
-                }
-            }
+            val merged = remergeStoredPlatformMetadata(docs, transactionMetadataChangeCacheDao, transactionMetadataProvider)
             dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_REMERGE_DONE, true)
             log.info(
-                "TxMetadata re-merge: merged {} of {} transaction(s) in {}",
-                merged, byTx.size, watch
+                "TxMetadata re-merge: merged {} transaction(s) in {}",
+                merged, watch
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             // Flag deliberately left unset — retry on the next launch.
-            log.warn("TxMetadata re-merge failed; will retry next launch", e)
+            log.warn("TxMetadata re-merge failed; will retry next launch ({})", e.javaClass.simpleName)
         }
+    }
+
+    /** Apply the same local repair to a snapshot in persisted document order. */
+    internal suspend fun remergeStoredPlatformMetadata(
+        docs: List<TransactionMetadataDocument>,
+        changes: TransactionMetadataChangeCacheDao,
+        provider: TransactionMetadataProvider
+    ): Int {
+        // A queued edit can deliberately clear a field. Do not re-merge stale history
+        // over it during the separate local repair of previously dropped rows.
+        val queued = changes.getAllTransactionIds().toSet()
+        val byTx = docs.filterNot { it.txId in queued }.groupBy { it.txId }
+        log.info(
+            "TxMetadata re-merge: {} stored document row(s) across {} transaction(s)",
+            docs.size, byTx.size
+        )
+        var merged = 0
+        // One SDK batch for the transactions only the SDK store holds; see withBatchedImport.
+        provider.withBatchedImport(byTx.keys) {
+            for ((txId, rows) in byTx) {
+                try {
+                    val item = mergeTransactionMetadataDocuments(txId.toSha256Hash(), rows)
+                    val metadata = TransactionMetadata(
+                        txId,
+                        item.sentTimestamp ?: 0,
+                        org.dash.wallet.common.money.Coin.ZERO,
+                        TransactionCategory.Invalid,
+                        item.taxCategory,
+                        item.currencyCode,
+                        item.rate,
+                        item.memo ?: "",
+                        service = item.service
+                    )
+                    provider.syncPlatformMetadata(txId, metadata, null, fillMissingOnly = true)
+                    merged++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.info("TxMetadata re-merge skipped a row ({})", e.javaClass.simpleName)
+                }
+            }
+        }
+        return merged
     }
 
     override suspend fun hasPendingTxMetadataToSave(): Boolean {
@@ -2502,10 +2163,16 @@ class PlatformSynchronizationService @Inject constructor(
      *   once it returns true nothing more is published and the change cache
      *   is left as it is
      */
-    suspend fun publishPastTxMetadata(
-        shouldStop: () -> Boolean = { false },
+    override suspend fun publishPastTxMetadata(
+        shouldStop: () -> Boolean,
         progressListener: suspend (Int) -> Unit
     ): TxMetadataSaveInfo {
+        // Persisted WorkManager requests can resume before the asynchronous wallet startup finishes.
+        // Use the persisted registration even when no in-memory legacy identity exists.
+        if (identityConfig.ownIdentityIdOrThrow() != null && !sdkWalletBinder.bindEstablished.value) {
+            sdkWalletBinder.bindIfEnabled(nonInteractiveWalletUnlock::unlockOrNull)
+        }
+        checkTxMetadataPublishActive(shouldStop)
         // determine any changes that haven't been saved before [DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE]
         val alreadySaved = dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE) ?: 0L
         // add to those changes to the change cache
@@ -2514,7 +2181,6 @@ class PlatformSynchronizationService @Inject constructor(
         // for every SDK-owned wallet, so this loop had nothing to iterate and a
         // "Past" upload silently published nothing even when it was reachable.
         val txes = walletSeam.getTransactions().toList()
-        var itemsToSave = 0
         // One SDK batch for the transactions this upload reads that only the SDK
         // store holds; see TransactionMetadataProvider.withBatchedImport.
         val eligibleTxIds = txes.filter { it.updateTimeMillis >= alreadySaved }
@@ -2522,30 +2188,7 @@ class PlatformSynchronizationService @Inject constructor(
         transactionMetadataProvider.withBatchedImport(eligibleTxIds) {
             txes.forEachIndexed { i, tx ->
                 if (tx.updateTimeMillis >= alreadySaved) {
-                    val txHash = Sha256Hash.wrap(tx.txId)
-                    transactionMetadataProvider.getTransactionMetadata(txHash.toTxId())?.let { metadata ->
-                        val giftCard = giftCardDao.getCardForTransaction(txHash.bytes)
-
-                        // make sure it is not already saved?
-
-                        val previouslySaved = transactionMetadataDocumentDao.getTransactionMetadata(txHash.toTxId())
-                        log.info("publish: previously saved: {}", previouslySaved)
-
-                        val saved = mergeTransactionMetadataDocuments(txHash, previouslySaved)
-                        log.info("publish: merged saved: {}", saved)
-
-                        val metadataItem = TransactionMetadataCacheItem(
-                            metadata,
-                            giftCard.firstOrNull()
-                        )
-                        log.info("publish: item: {}", metadataItem)
-                        val diff = metadataItem - saved
-                        log.info("publish: diff: {}", diff)
-                        if (diff.isNotEmpty() && !transactionMetadataChangeCacheDao.has(diff)) {
-                            transactionMetadataChangeCacheDao.insert(diff)
-                        }
-                        itemsToSave++
-                    }
+                    queuePastMetadata(Sha256Hash.wrap(tx.txId))
                     progressListener.invoke(i * 100 / txes.size.coerceAtLeast(1) / 2)
                 }
             }
@@ -2557,119 +2200,119 @@ class PlatformSynchronizationService @Inject constructor(
         return itemsSaved
     }
 
-    private suspend fun publishChangeCache(
+    internal suspend fun queuePastMetadata(txHash: Sha256Hash) {
+        val id = txHash.toTxId()
+        val metadata = transactionMetadataProvider.getTransactionMetadata(id) ?: return
+        val giftCard = giftCardDao.getCardForTransaction(txHash.bytes).firstOrNull()
+        val saved = mergeTransactionMetadataDocuments(txHash, transactionMetadataDocumentDao.getTransactionMetadata(id))
+        val diff = TransactionMetadataCacheItem(metadata, giftCard) - saved
+        // A new user memo has its own queue row. Never infer one from a stale display
+        // value over a known clear during Past or Save data and reset.
+        if (saved.memo == "") diff.memo = null
+        if (diff.isNotEmpty() && !transactionMetadataChangeCacheDao.has(diff)) {
+            transactionMetadataChangeCacheDao.insert(diff)
+        }
+    }
+
+    private val metadataPublishMutex = Mutex()
+    private val checkingMetadataOwner = MutableStateFlow<String?>(null)
+
+    override val txMetadataPublishStatus: Flow<TxMetadataPublishStatus?>
+        get() = observeTxMetadataPublishStatus(
+            dashPayConfig, identityConfig.observe(BlockchainIdentityConfig.IDENTITY_ID), checkingMetadataOwner
+        ) { PublishTransactionMetadataOperation.observeQueuedRetry(walletApplication) }
+
+    internal suspend fun publishChangeCache(
         before: Long,
         saveAll: Boolean,
         shouldStop: () -> Boolean = { false },
+        beforeAcknowledge: (suspend (documentId: String) -> Unit)? = null,
         progressListener: (suspend (Int) -> Unit)? = null
-    ): TxMetadataSaveInfo {
+    ): TxMetadataSaveInfo = metadataPublishMutex.withLock {
         if (!Constants.SUPPORTS_TXMETADATA) {
-            return TxMetadataSaveInfo.NONE
+            return@withLock TxMetadataSaveInfo.NONE
         }
         log.info("publishing updates to tx metadata items before $before")
-        val itemsToPublish = hashMapOf<org.dash.wallet.common.data.TxId, TransactionMetadataCacheItem>()
-        val changedItems = transactionMetadataChangeCacheDao.getCachedItemsBefore(before)
-
-        if (changedItems.isEmpty()) {
-            log.info("no tx metadata changes before this time")
-            return TxMetadataSaveInfo.NONE
-        }
-        val saveSettings = dashPayConfig.getTransactionMetadataSettings()
-
-        log.info("preparing to [publish] ${changedItems.size} tx metadata changes to platform")
-
-        for (changedItem in changedItems) {
-            if (itemsToPublish.containsKey(changedItem.txId)) {
-                val item = itemsToPublish[changedItem.txId]!!
-
-                if (saveSettings.shouldSavePrivateMemos(saveAll)) {
-                    changedItem.memo?.let { memo ->
-                        item.memo = memo
-                    }
-                }
-                if (saveSettings.shouldSaveExchangeRates(saveAll)) {
-                    if (changedItem.rate != null && changedItem.currencyCode != null) {
-                        item.rate = changedItem.rate
-                        item.currencyCode = changedItem.currencyCode
-                    }
-                    changedItem.sentTimestamp?.let { timestamp ->
-                        item.sentTimestamp = timestamp
-                    }
-                }
-                if (saveSettings.shouldSaveTaxCategory(saveAll)) {
-                    changedItem.taxCategory?.let { taxCategory ->
-                        item.taxCategory = taxCategory
-                    }
-                }
-                if (saveSettings.shouldSavePaymentCategory(saveAll)) {
-                    changedItem.service?.let { service ->
-                        item.service = service
-                    }
-                }
-                if (saveSettings.shouldSaveGiftcardInfo(saveAll)) {
-                    changedItem.customIconUrl?.let { customIconUrl ->
-                        item.customIconUrl = customIconUrl
-                    }
-                    changedItem.giftCardNumber?.let { giftCardNumber ->
-                        item.giftCardNumber = giftCardNumber
-                    }
-                    changedItem.giftCardPin?.let { giftCardPin ->
-                        item.giftCardPin = giftCardPin
-                    }
-                    changedItem.merchantName?.let { merchantName ->
-                        item.merchantName = merchantName
-                    }
-                    changedItem.originalPrice?.let { originalPrice ->
-                        item.originalPrice = originalPrice
-                    }
-                    changedItem.barcodeValue?.let { barcodeValue ->
-                        item.barcodeValue = barcodeValue
-                    }
-                    changedItem.barcodeFormat?.let { barcodeFormat ->
-                        item.barcodeFormat = barcodeFormat
-                    }
-                    changedItem.merchantUrl?.let { merchantUrl ->
-                        item.merchantUrl = merchantUrl
-                    }
-                    changedItem.order?.let { order ->
-                        item.order = order
-                    }
-                    changedItem.giftCardChallenge?.let { giftCardChallenge ->
-                        item.giftCardChallenge = giftCardChallenge
-                    }
-                }
-            } else {
-                itemsToPublish[changedItem.txId] = changedItem
+        val owner = identityConfig.ownIdentityIdOrThrow() ?: return@withLock TxMetadataSaveInfo(
+            0, transactionMetadataChangeCacheDao.getCachedItemsBefore(before).size
+        )
+        val journal = TxMetadataPublishJournal(dashPayConfig, owner)
+        var confirmedPending = false
+        val reconciled = journal.reconcile(transactionMetadataChangeCacheDao) { hash ->
+            checkingMetadataOwner.value = owner
+            try {
+                sdkTxMetadataPublisher.hasPublished(owner, hash).also { confirmedPending = it }
+            } catch (e: DashSdkError) {
+                if (e.isRetryable) throw TxMetadataAwaitingConfirmation(e)
+                throw e
+            } finally {
+                checkingMetadataOwner.value = null
             }
+        }
+        if (!reconciled) {
+            log.info("Pending txMetadata ciphertext is absent from owner history")
+            throw TxMetadataAwaitingConfirmation()
+        }
+        // Re-read consent under the publish mutex. It may have changed while a Past save ran.
+        val settings = dashPayConfig.getTransactionMetadataSettings()
+        if (!saveAll && !settings.saveToNetwork) return@withLock TxMetadataSaveInfo.NONE
+        val after = if (saveAll) Long.MIN_VALUE else settings.saveAfterTimestamp
+        val fields = settings.publishFields(saveAll)
+        val changes = transactionMetadataChangeCacheDao.getCachedItemsBefore(before, after)
+            .map { it.selectFields(fields) }
+            .filter { it.hasQueuedFields() }
+        if (changes.isEmpty()) {
+            // Recovering the last batch completes the save without another create.
+            // A plain empty queue must never advance the weekly interval.
+            if (confirmedPending) config.set(DashPayConfig.LAST_METADATA_PUSH, System.currentTimeMillis())
+            if (dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED) == true) {
+                dashPayConfig.remove(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED)
+            }
+            return@withLock TxMetadataSaveInfo.NONE
+        }
+
+        val rowsByTx = changes.groupBy { it.txId }.values.toList()
+        val items = rowsByTx.map { rows ->
+            val merged = rows.first()
+            for (i in 1 until rows.size) merged.mergeFields(rows[i], fields)
+            toPlatformMetadata(merged)
         }
         progressListener?.invoke(10)
         var itemsSaved = 0
-        val itemsToSave = changedItems.size
+        val itemsToSave = changes.size
         try {
-            log.info("publishing ${itemsToPublish.values.size} tx metadata items to platform")
-
-            // publish non-empty items
-            val myEncryptionKey = platformRepo.getWalletEncryptionKey()
-            publishTransactionMetadata(itemsToPublish.values.filter { it.isNotEmpty() }, myEncryptionKey, shouldStop) {
-                progressListener?.invoke(10 + it * 90 / 100)
+            log.info("publishing {} tx metadata items to platform", items.size)
+            fun rows(range: IntRange) = range.flatMap { rowsByTx[it] }
+            sdkTxMetadataPublisher.publish(
+                owner, items, shouldStop,
+                beforeSubmit = { range, ciphertext -> journal.record(ciphertext, rows(range), fields) },
+                onNotSent = journal::clear
+            ) { documentId, range ->
+                // A confirmed create still owns only the row versions captured before submission.
+                beforeAcknowledge?.invoke(documentId)
+                val confirmed = rows(range)
+                transactionMetadataChangeCacheDao.acknowledgeSnapshot(confirmed.associate { it.id to it.cacheTimestamp }, fields)
+                journal.clear()
+                itemsSaved += confirmed.size
+                progressListener?.invoke(10 + itemsSaved * 90 / itemsToSave)
             }
-            log.info("published ${itemsToPublish.values.size} tx metadata items to platform")
-
-            // clear out published items from the cache table
-            log.info("published and remove ${changedItems.map { it.id }} tx metadata items from cache")
-            transactionMetadataChangeCacheDao.removeByIds(changedItems.map { it.id })
+            dashPayConfig.remove(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED)
             config.set(DashPayConfig.LAST_METADATA_PUSH, System.currentTimeMillis())
-            itemsSaved = changedItems.size
-
-            updateTransactionMetadata(myEncryptionKey)
-        } catch (_: CancellationException) {
-            log.info("publishing updates canceled")
+            updateTransactionMetadata(owner)
+        } catch (e: TxMetadataAwaitingConfirmation) {
+            throw e
+        } catch (e: TxMetadataCreateRetry) {
+            throw e
+        } catch (_: TxMetadataPublishStoppedException) {
+            log.info("txMetadata publish stopped between documents")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            log.error("publishing exception caught", e)
+            log.error("publishing exception caught ({})", e.javaClass.simpleName)
         }
 
         log.info("publishing updates to tx metadata items complete")
-        return TxMetadataSaveInfo(itemsSaved, itemsToSave)
+        TxMetadataSaveInfo(itemsSaved, itemsToSave)
     }
 
     // uses get_vote_polls to get active vote polls, but must check remaining
@@ -3246,7 +2889,7 @@ class PlatformSynchronizationService @Inject constructor(
                 }
             } catch (e: Exception) {
                 if (e is CancellationException && e !is TimeoutCancellationException) throw e
-                log.warn("pre-reset metadata publish failed/timed out; continuing with the clears", e)
+                log.warn("pre-reset metadata publish failed/timed out; continuing with the clears ({})", e.javaClass.simpleName)
             }
         }
         transactionMetadataChangeCacheDao.clear()
@@ -3258,6 +2901,7 @@ class PlatformSynchronizationService @Inject constructor(
         releaseIdentityDiscoveryLatch("platform database clear")
         // Twin of the reset in [stopSync]: the contacts this latch attested to
         // have just been deleted.
+        txMetadataRestore.resetStatus()
         dashPaySyncStatus.resetForWalletReset()
     }
 

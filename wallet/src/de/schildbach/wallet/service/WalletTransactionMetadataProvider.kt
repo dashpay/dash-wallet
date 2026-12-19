@@ -202,7 +202,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
             if (!isCoinJoinTx && metadata.isNotEmpty() && !isSyncingPlatform && hasChanges && shouldSaveToCache()) {
                 transactionMetadataChangeCacheDao.insert(TransactionMetadataCacheItem(metadata))
             }
-            log.info("txmetadata: inserting $metadata")
+            log.debug("Inserted transaction metadata")
 
             importPlatformIconAndGiftCard(txId)
 
@@ -248,7 +248,6 @@ class WalletTransactionMetadataProvider @Inject constructor(
             service = platformService
         )
         transactionMetadataDao.insert(metadata)
-        log.info("txmetadata for {} has no wallet tx, inserted a row from the SDK store", txId)
 
         importPlatformIconAndGiftCard(txId)
         return metadata
@@ -351,7 +350,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
             try {
                 updateIcon(txId, platformIconUrl)
             } catch (ex: Exception) {
-                log.error("Failed to make an http call for icon: $platformIconUrl")
+                log.error("Invalid transaction icon request ({})", ex.javaClass.simpleName)
             }
         }
 
@@ -370,7 +369,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
             giftCardNumber,
             giftCardPin,
             barcodeValue,
-            barcodeFormat?.let { BarcodeFormat.valueOf(it) },
+            barcodeFormat?.let { BarcodeFormat.values().firstOrNull { format -> format.name == it } },
             merchantUrl
         )
         insertOrUpdateGiftCard(giftCard)
@@ -404,12 +403,8 @@ class WalletTransactionMetadataProvider @Inject constructor(
         val existing = transactionMetadataDao.load(txId)
 
         if (existing != null) {
-            // Per-transaction: DEBUG. On a 33k-tx wallet this line alone ran
-            // to thousands per metadata re-merge (Phase 1a item 5).
-            log.debug("txmetadata for {} exists, only do update", txId)
             update(existing)
         } else {
-            log.info("txmetadata for $txId does not exist, perform insert, then update")
             // insertTransactionMetadata derives the row from the dashj wallet
             // Transaction, else from the SDK store, and returns null only when
             // neither holds the tx (or the SDK is not running). Fall back to the
@@ -417,16 +412,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
             // table under the same TxId key.
             val inserted = insertTransactionMetadata(txId, isSyncingPlatform)
                 ?: fallbackMetadata?.also {
-                    log.info("txmetadata for $txId has no wallet tx, inserting SDK fallback row")
                     transactionMetadataDao.insert(it)
                 }
             if (inserted == null) {
                 // The metadata is dropped here. Never silent: this is precisely
                 // how fetched platform metadata went missing without a trace.
                 log.warn(
-                    "txmetadata for {} DROPPED — no wallet tx, not in the SDK store, and no fallback row; " +
-                        "any platform metadata for this transaction will not be displayed",
-                    txId
+                    "TxMetadata DROPPED — no wallet tx, not in the SDK store, and no fallback row; " +
+                        "any platform metadata for this transaction will not be displayed"
                 )
             }
             inserted?.let { update(it) }
@@ -503,7 +496,8 @@ class WalletTransactionMetadataProvider @Inject constructor(
         txId: TxId,
         metadata: TransactionMetadata,
         giftCard: GiftCard?,
-        iconUrl: String?
+        fillMissingOnly: Boolean,
+        memoPresent: Boolean
     ) {
         // Pass the platform row as the fallback. Without it, a transaction the
         // HELD dashj wallet does not hold — post-cutover that is essentially
@@ -514,60 +508,46 @@ class WalletTransactionMetadataProvider @Inject constructor(
         // (field report, 11.10.93). Same defect class as the CSV exporter and the
         // "Past" upload gate: a read that still assumed dashj owns the wallet.
         updateAndInsertIfNotExist(txId, true, fallbackMetadata = metadata) { existing ->
-            val updated = existing.copy(
-                // txId and value are kept the same
-                txId = existing.txId,
-                value = existing.value,
-                // update the rest from platform if not empty, otherwise keep existing
-                type = metadata.type.takeIf { it != TransactionCategory.Invalid } ?: existing.type,
-                taxCategory = metadata.taxCategory ?: existing.taxCategory,
-                currencyCode = metadata.currencyCode ?: existing.currencyCode,
-                rate = metadata.rate ?: existing.rate,
-                memo = metadata.memo.ifEmpty { existing.memo },
-                service = metadata.service ?: existing.service,
-                timestamp = metadata.timestamp.takeIf { it != 0L } ?: existing.timestamp
-            )
-
-            // One statement over the fields platform supplies, never the value: a whole-row
-            // write of `existing` would put back a value and direction corrected since it was
-            // read (correctDirectionFromSdk). `updated` is what the statement leaves, for the log.
+            // Only patch supplied fields. A whole-row write could undo a concurrent SDK
+            // correction of value and direction. Keep rate and currency as a pair.
+            val applyRate = metadata.rate != null && metadata.currencyCode != null &&
+                (!fillMissingOnly || existing.rate == null || existing.currencyCode == null)
+            val memo = when {
+                !memoPresent -> null
+                // A late clear may replace a previous remote note, but never a local-only edit.
+                fillMissingOnly && existing.memo.isNotEmpty() &&
+                    (metadata.memo.isNotEmpty() || transactionMetadataDocumentDao.getTransactionMemo(txId) != existing.memo) ->
+                    null
+                else -> metadata.memo
+            }
             transactionMetadataDao.mergePlatformFields(
                 txId,
-                type = metadata.type.takeIf { it != TransactionCategory.Invalid },
-                taxCategory = metadata.taxCategory,
-                currencyCode = metadata.currencyCode,
-                rate = metadata.rate,
-                memo = metadata.memo,
-                service = metadata.service,
-                timestamp = metadata.timestamp
+                type = metadata.type.takeIf {
+                    it != TransactionCategory.Invalid && (!fillMissingOnly || existing.type == TransactionCategory.Invalid)
+                },
+                taxCategory = metadata.taxCategory.takeIf { !fillMissingOnly || existing.taxCategory == null },
+                currencyCode = metadata.currencyCode.takeIf { applyRate },
+                rate = metadata.rate.takeIf { applyRate },
+                memo = memo,
+                service = metadata.service.takeIf { !fillMissingOnly || existing.service == null },
+                timestamp = metadata.timestamp.takeIf { !fillMissingOnly || existing.timestamp == 0L } ?: 0L
             )
-            // What actually landed in the UI-visible table, per field. This is
-            // the boundary where fetched platform metadata becomes displayable,
-            // so a memo that is on the network but absent on screen is either
-            // logged here as applied (=> a render problem) or never reaches
-            // here (=> a sync problem). Memo length only; never its text.
-            // DEBUG since Phase 1a item 5: per-transaction, and a full re-merge
-            // on the reference install wrote 12,646 of these in 23 seconds.
             log.debug(
-                "platform metadata merged for {}: memo={} rate={} service={} taxCategory={}",
-                txId,
-                updated.memo.length.takeIf { it > 0 }?.let { "$it chars" } ?: "none",
-                updated.rate?.let { "$it ${updated.currencyCode}" } ?: "none",
-                updated.service ?: "none",
-                updated.taxCategory?.name ?: "none"
+                "Platform metadata merged: hasMemo={} hasRate={} hasService={} hasCategory={}",
+                memo != null, applyRate, metadata.service != null, metadata.taxCategory != null
             )
         }
 
         if (giftCard != null) {
-            insertOrUpdateGiftCard(giftCard)
+            insertOrUpdateGiftCard(giftCard, fillMissingOnly)
         }
+    }
 
-        if (!iconUrl.isNullOrEmpty()) {
-            try {
-                updateIcon(txId, iconUrl)
-            } catch (ex: Exception) {
-                log.error("Failed to make an http call for icon: $iconUrl")
-            }
+    override fun fetchPlatformIcon(txId: TxId, iconUrl: String) {
+        try {
+            updateIcon(txId, iconUrl)
+        } catch (ex: IllegalArgumentException) {
+            log.warn("Invalid platform icon URL")
         }
     }
 
@@ -641,7 +621,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
             try {
                 updateIcon(txId, iconUrl)
             } catch (ex: Exception) {
-                log.error("Failed to make an http call for icon: $iconUrl")
+                log.error("Invalid transaction icon request ({})", ex.javaClass.simpleName)
             }
         }
     }
@@ -753,11 +733,9 @@ class WalletTransactionMetadataProvider @Inject constructor(
     }
 
     suspend fun syncTransaction(tx: Transaction) {
-        log.info("sync transaction metadata: ${tx.txId}")
         val metadata = transactionMetadataDao.load(tx.txId.toTxId())
         if (metadata != null) {
             // it does exist.  Check what is missing in the table vs the transaction
-            log.info("sync transaction metadata exists: ${tx.txId}")
             val exchangeRate = tx.exchangeRate
             // sync exchange rates
             val storedRate = metadata.rate
@@ -770,23 +748,15 @@ class WalletTransactionMetadataProvider @Inject constructor(
                             decimalRateString(storedRate)
                         )
                     )
-                    // The whole point of publishing a rate is that it survives a
-                    // restore onto another device. Log the APPLY, not just that
-                    // metadata existed: a row showing a live rate instead of the
-                    // historical one is indistinguishable in a support log from
-                    // one that never had metadata at all.
-                    log.info(
-                        "metadata APPLIED rate {} {} to tx {}",
-                        metadata.rate, metadata.currencyCode, tx.txId
-                    )
+                    log.info("Applied metadata exchange rate")
                 } catch (e: Exception) {
-                    log.error("Failed to parse exchange rate for metadata: {}. Error: {}", metadata, e.message, e)
+                    log.error("Failed to parse metadata exchange rate ({})", e.javaClass.simpleName)
                 }
             } else if (metadata.rate != null && tx.exchangeRate != null) {
                 // Not a defect — the transaction already carried a local rate
                 // (this device sent it). Logged so "no apply" is never
                 // ambiguous between "already had one" and "nothing stored".
-                log.info("metadata rate SKIPPED for tx {} — transaction already has one", tx.txId)
+                log.info("Skipped metadata rate already set on transaction")
             } else if (metadata.rate == null && exchangeRate != null) {
                 // The decimal form, like every other writer of this column. This path
                 // used to store the fiat value in its smallest unit ("2815000000" for
@@ -807,18 +777,16 @@ class WalletTransactionMetadataProvider @Inject constructor(
             // sync transaction memo
             if (metadata.memo.isNotBlank() && tx.memo == null) {
                 tx.memo = metadata.memo
-                // Same reasoning as the rate above: a memo that was published
-                // but never reaches the transaction is invisible in a support
-                // log unless the apply itself is recorded. Length only — the
-                // memo is private user text and never goes in the log.
-                log.info(
-                    "metadata APPLIED memo ({} chars) to tx {}",
-                    metadata.memo.length, tx.txId
-                )
+                log.info("Applied transaction memo")
             } else if (metadata.memo.isNotBlank() && tx.memo != null) {
-                log.info("metadata memo SKIPPED for tx {} — transaction already has one", tx.txId)
+                log.info("Skipped memo already set on transaction")
             } else if (metadata.memo.isBlank() && tx.memo != null) {
-                setTransactionMemo(tx.txId.toTxId(), tx.memo!!)
+                // A legacy transaction can still carry the note that Platform explicitly cleared.
+                val id = tx.txId.toTxId()
+                if (transactionMetadataDocumentDao.getTransactionMemo(id) != "" &&
+                    transactionMetadataChangeCacheDao.latestQueuedMemo(id) != "") {
+                    setTransactionMemo(id, tx.memo!!)
+                }
             }
 
             // sync service name
@@ -830,7 +798,6 @@ class WalletTransactionMetadataProvider @Inject constructor(
             }
         } else {
             // it does not exist, so import everything from the transaction
-            log.info("sync transaction metadata not exists: ${tx.txId}")
             insertTransactionMetadata(tx.txId.toTxId(), false)
         }
     }
@@ -973,9 +940,9 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
     private fun updateIcon(txId: TxId, iconUrl: String) {
         val request = Request.Builder().url(iconUrl).get().build()
-        Constants.HTTP_CLIENT.newCall(request).enqueue(object: Callback {
+        Constants.PRIVATE_HTTP_CLIENT.newCall(request).enqueue(object: Callback {
             override fun onFailure(call: Call, e: IOException) {
-                log.error("Failed to fetch the icon for url: $iconUrl", e)
+                log.error("Failed to fetch transaction icon ({})", e.javaClass.simpleName)
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -993,7 +960,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
                             iconBitmapDao.addBitmap(IconBitmap(imageHash, resizedImageData, iconUrl, icon.height, icon.width))
                             transactionMetadataDao.updateIconId(txId, imageHash)
                         } catch (ex: Exception) {
-                            log.error("Failed to resize and save the icon for url: $iconUrl", ex)
+                            log.error("Failed to save transaction icon ({})", ex.javaClass.simpleName)
                         }
                     }
                 }
@@ -1028,7 +995,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
         return outputStream.toByteArray()
     }
 
-    private suspend fun insertOrUpdateGiftCard(giftCard: GiftCard) {
+    private suspend fun insertOrUpdateGiftCard(giftCard: GiftCard, fillMissingOnly: Boolean = false) {
         if (giftCard.merchantName.isEmpty() && giftCard.number == null && giftCard.pin == null &&
             (giftCard.barcodeValue == null || giftCard.barcodeFormat == null)
         ) {
@@ -1041,18 +1008,20 @@ class WalletTransactionMetadataProvider @Inject constructor(
         if (existingGiftCard == null) {
             giftCardDao.insertGiftCard(giftCard)
         } else {
+            val preferred = if (fillMissingOnly) existingGiftCard else giftCard
+            val fallback = if (fillMissingOnly) giftCard else existingGiftCard
             val updatedGiftCard = existingGiftCard.copy(
-                merchantName = giftCard.merchantName.ifEmpty { existingGiftCard.merchantName },
-                price = giftCard.price.takeIf { it != 0.0 } ?: existingGiftCard.price,
-                number = giftCard.number ?: existingGiftCard.number,
-                pin = giftCard.pin ?: existingGiftCard.pin,
-                barcodeValue = giftCard.barcodeValue ?: existingGiftCard.barcodeValue,
-                barcodeFormat = giftCard.barcodeFormat ?: existingGiftCard.barcodeFormat,
-                merchantUrl = giftCard.merchantUrl ?: existingGiftCard.merchantUrl,
-                note = giftCard.note ?: existingGiftCard.note,
-                redeemUrlChallenge = giftCard.redeemUrlChallenge ?: existingGiftCard.redeemUrlChallenge
+                merchantName = preferred.merchantName.ifEmpty { fallback.merchantName },
+                price = preferred.price.takeIf { it != 0.0 } ?: fallback.price,
+                number = preferred.number ?: fallback.number,
+                pin = preferred.pin ?: fallback.pin,
+                barcodeValue = preferred.barcodeValue ?: fallback.barcodeValue,
+                barcodeFormat = preferred.barcodeFormat ?: fallback.barcodeFormat,
+                merchantUrl = preferred.merchantUrl ?: fallback.merchantUrl,
+                note = preferred.note ?: fallback.note,
+                redeemUrlChallenge = preferred.redeemUrlChallenge ?: fallback.redeemUrlChallenge
             )
-            giftCardDao.updateGiftCard(updatedGiftCard)
+            if (updatedGiftCard != existingGiftCard) giftCardDao.updateGiftCard(updatedGiftCard)
         }
     }
 

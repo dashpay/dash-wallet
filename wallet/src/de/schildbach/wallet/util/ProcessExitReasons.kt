@@ -29,7 +29,7 @@ import java.util.Locale
  * WHY THE PREVIOUS PROCESS DIED — written into the app log at every launch.
  *
  * The support report (`ContactSupportViewModel.createReport`, which attaches
- * `files/log/wallet.log`) is frequently the ONLY channel we have: no adb, no
+ * `files/log/v2/wallet.log`) is frequently the ONLY channel we have: no adb, no
  * Crashlytics stack, and — for a process that is reaped rather than crashing —
  * NOTHING AT ALL at the end of the previous session's log. A tester whose app
  * dies every ~19 minutes produces a log that simply stops mid-line, which is

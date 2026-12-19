@@ -111,8 +111,8 @@ class TransactionMetadataSettingsFragment : Fragment(R.layout.fragment_transacti
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
-        lifecycleScope.launch {
-            viewModel.loadLastWorkId()
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewModel.observeLastWorkId()
         }
     }
 }

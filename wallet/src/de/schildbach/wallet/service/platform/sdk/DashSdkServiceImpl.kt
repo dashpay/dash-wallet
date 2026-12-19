@@ -1885,7 +1885,12 @@ class DashSdkServiceImpl @Inject constructor(
             // 3. Per-network SDK build — ← AppState.initializeSdk called from
             //    bootstrap(). Mainnet/testnet need no overrides; devnet would
             //    need a quorum URL (unsupported by this scaffold).
-            sdk = Sdk.create(SdkConfig(network = network))
+            val sdkConfig = if (BuildConfig.TX_METADATA_BROADCAST_TEST && network == Network.TESTNET) {
+                SdkConfig(network, dapiAddresses = "http://127.0.0.1:18443", useDockerSetup = true)
+            } else {
+                SdkConfig(network)
+            }
+            sdk = Sdk.create(sdkConfig)
 
             // 4. Activate the network-locked manager, then restore any
             //    persisted SDK wallets — ← AppContainer.activateManager()

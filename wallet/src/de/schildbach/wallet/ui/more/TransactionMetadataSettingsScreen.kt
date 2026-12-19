@@ -22,12 +22,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.vectorResource
@@ -35,13 +37,17 @@ import android.content.res.Configuration
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.work.WorkInfo
-import de.schildbach.wallet.service.work.BaseWorker
+import de.schildbach.wallet.service.platform.TxMetadataPublishStatus
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus
+import de.schildbach.wallet.ui.txMetadataSaveMessage
+import de.schildbach.wallet.ui.txMetadataRestoreMessage
 import de.schildbach.wallet.ui.dashpay.utils.TransactionMetadataSettings
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.dash.wallet.common.data.Resource
+import org.dash.wallet.common.data.Status
 import org.dash.wallet.common.ui.components.DashButton
 import org.dash.wallet.common.ui.components.DashCheckbox
 import org.dash.wallet.common.ui.components.DashRadioButton
@@ -74,9 +80,13 @@ fun TransactionMetadataSettingsScreen(
     val lastSaveDate = uiState.lastSaveDate
     val futureSaveDate = uiState.futureSaveDate
     val hasPastTransactionsToSave = uiState.hasPastTransactionsToSave
-    val publishingState by viewModel.observePublishOperation(uiState.lastSaveWorkId ?: "").collectAsState(Resource.canceled())
-    val isSaving = BaseWorker.extractProgress(publishingState.data?.progress) != -1
+    val publishingState by remember(viewModel, uiState.lastSaveWorkId) {
+        viewModel.observePublishOperation(uiState.lastSaveWorkId ?: "")
+    }.collectAsState(Resource.canceled())
+    val isSaving = publishingState.status == Status.LOADING
     val currentDate = Date(System.currentTimeMillis())
+    val resources = LocalContext.current.resources
+    val publish = resources.txMetadataSaveMessage(uiState.publishStatus, publishingState, uiState.futureSaveFailed)
 
     Column(
         modifier = Modifier
@@ -113,6 +123,16 @@ fun TransactionMetadataSettingsScreen(
 
             Spacer(modifier = Modifier.height(20.dp))
 
+            if (publish != null) {
+                MetadataStatusCard(publish.title, publish.detail, warning = publish.warning, busy = uiState.publishStatus == TxMetadataPublishStatus.CHECKING)
+            }
+            resources.txMetadataRestoreMessage(uiState.restoreStatus)?.let { message ->
+                MetadataStatusCard(
+                    message.title, message.detail, warning = message.warning,
+                    busy = uiState.restoreStatus.result == null, fraction = message.fraction
+                )
+            }
+
             // SECTION 1: Select transactions types
             SectionTitle("Select transactions types")
             CardSection {
@@ -123,7 +143,9 @@ fun TransactionMetadataSettingsScreen(
                         viewModel.updatePreferences(filterState.copy(savePastTxToNetwork = it))
                     },
                     title = stringResource(R.string.transaction_metadata_past_title),
-                    subtitle = if (isSaving) {
+                    subtitle = if (publish != null) {
+                        publish.title
+                    } else if (isSaving) {
                         stringResource(R.string.transaction_metadata_past_syncing, dateFormat.format(currentDate))
                     } else if (hasPastTransactionsToSave) {
                         stringResource(R.string.transaction_metadata_past_subtitle, dateFormat.format(currentDate))
@@ -250,6 +272,37 @@ fun TransactionMetadataSettingsScreen(
 }
 
 @Composable
+private fun MetadataStatusCard(
+    title: String, detail: String, warning: Boolean = false, busy: Boolean, fraction: Float? = null
+) {
+    val colors = LocalDashColors.current
+    CardSection {
+        Column(Modifier.padding(horizontal = 8.dp, vertical = 14.dp)) {
+            Text(
+                text = title,
+                color = if (warning) colors.systemRed else colors.textPrimary,
+                style = MyTheme.Body2Medium
+            )
+            Text(
+                text = detail,
+                modifier = Modifier.padding(top = 4.dp),
+                color = colors.textSecondary,
+                style = MyTheme.Body2Regular
+            )
+            if (busy) {
+                val bar = Modifier.fillMaxWidth().padding(top = 10.dp)
+                if (fraction == null) {
+                    LinearProgressIndicator(modifier = bar, color = colors.dashBlue)
+                } else {
+                    LinearProgressIndicator(progress = { fraction }, modifier = bar, color = colors.dashBlue)
+                }
+            }
+        }
+    }
+    Spacer(Modifier.height(20.dp))
+}
+
+@Composable
 fun SectionTitle(titleId: Int) {
     val colors = LocalDashColors.current
     Box(
@@ -306,6 +359,9 @@ fun TransactionMetadataScreenPreview() {
                 lastSaveWorkId = UUID.randomUUID().toString(),
                 lastSaveDate = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(2),
                 futureSaveDate = System.currentTimeMillis(),
+                restoreStatus = TxMetadataRestoreStatus(
+                    phase = TxMetadataRestoreStatus.Phase.IMPORTING, fetched = 101, pending = 101, applied = 50
+                ),
                 hasPastTransactionsToSave = true
             )
         )

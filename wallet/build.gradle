@@ -93,6 +93,8 @@ dependencies {
     // claude/b1-txdetail-jni; NEVER repoint at 0.1.0-SNAPSHOT without also
     // dropping the TransactionDecoder usage below.
     implementation "org.dashj:dash-sdk-android:$dashSdkVersion"
+    implementation project(':wallet:txmetadata-native')
+    implementation project(':wallet:txmetadata-codec')
     // dashj-platform SDK is declared per-flavor in a dependencies block after the
     // android {} block, since the flavor-scoped configurations (e.g. prodImplementation)
     // only exist once productFlavors have been registered.
@@ -351,6 +353,7 @@ android {
             buildConfigField("String", "SUPPORT_EMAIL", "\"${System.getenv("SUPPORT_EMAIL")}\"")
         }
         buildConfigField("String", "DASHJ_VERSION", "\"$dashjVersion\"")
+        buildConfigField("boolean", "TX_METADATA_BROADCAST_TEST", "false")
         buildConfigField("String", "DASH_SDK_VERSION", "\"$dashSdkVersion\"")
         buildConfigField("int", "COMMIT_YEAR", "$commitYear")
         buildConfigField("String", "GIT_COMMIT", "\"$gitCommit\"")
@@ -386,6 +389,7 @@ android {
             }
         }
         debug {
+            buildConfigField("boolean", "TX_METADATA_BROADCAST_TEST", project.hasProperty("txMetadataBroadcastTest").toString())
             multiDexEnabled true
             minifyEnabled false
             debuggable true
@@ -415,6 +419,7 @@ android {
             resources.srcDirs = ['androidTest/java']
             res.srcDirs = ['androidTest/testNet3/res']
         }
+        debug.java.srcDir 'debug/src'
         prod {
             manifest.srcFile 'prod/AndroidManifest.xml'
             java.srcDirs += ['standard/src']

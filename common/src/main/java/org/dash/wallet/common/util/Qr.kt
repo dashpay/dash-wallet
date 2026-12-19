@@ -71,7 +71,7 @@ object Qr {
                 log.info("successfully decoded inverted barcode from bitmap")
                 Pair(invertedResult.text, invertedResult.barcodeFormat)
             } catch (ex: ReaderException) {
-                log.warn("error decoding barcode", e)
+                log.warn("Error decoding barcode ({})", e.javaClass.simpleName)
                 null
             }
         }
@@ -109,7 +109,7 @@ object Qr {
             bitmap
         } catch (x: WriterException) {
             // ZXing messages can quote characters of the content, so the exception itself stays out of the log.
-            log.error("problem creating a ${content.length}-char $format barcode: ${x.javaClass.simpleName}")
+            log.error("Error creating barcode ({})", x.javaClass.simpleName)
             null
         }
     }

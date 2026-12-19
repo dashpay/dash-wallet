@@ -229,7 +229,7 @@ private fun GiftCardDetailsContent(
         if (uiState.error != null && uiState.queries == waitLimitForError) {
             onErrorLogged(
                 uiState.error!!,
-                "${uiState.giftCard?.merchantName} did not deliver the card after $waitLimitForError tries"
+                "Card not delivered after $waitLimitForError tries"
             )
         }
     }
@@ -594,10 +594,7 @@ private fun BarcodeSection(
             } catch (e: Exception) {
                 // A failing encoder can outrun cancellation; the restarted run owns the state.
                 currentCoroutineContext().ensureActive()
-                log.error(
-                    "failed to render a ${barcode.value.length}-char ${barcode.barcodeFormat} barcode: " +
-                        e.javaClass.simpleName
-                )
+                log.error("Failed to render barcode ({})", e.javaClass.simpleName)
                 null
             }
             isSquareBarcode = barcode.barcodeFormat == BarcodeFormat.QR_CODE ||

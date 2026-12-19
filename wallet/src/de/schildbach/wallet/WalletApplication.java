@@ -1750,21 +1750,13 @@ public class WalletApplication extends MultiDexApplication
         headerChainFile.delete();
     }
 
+    // Keep pre-redaction wallet.log and its compressed archives out of new support reports.
+    public static final String LOG_DIRECTORY = "log/v2";
+
     @SuppressWarnings("ResultOfMethodCallIgnored")
     private void initLogging() {
-        // create log dir
-        final File logDir = new File(getFilesDir(), "log");
-        logDir.mkdir();
-
-        // migrate old logs
-        final File oldLogDir = getDir("log", MODE_PRIVATE);
-        if (oldLogDir.exists()) {
-            //noinspection ConstantConditions
-            for (final File logFile : oldLogDir.listFiles())
-                if (logFile.isFile() && logFile.length() > 0)
-                    logFile.renameTo(new File(logDir, logFile.getName()));
-            oldLogDir.delete();
-        }
+        final File logDir = new File(getFilesDir(), LOG_DIRECTORY);
+        logDir.mkdirs();
 
         final File logFile = new File(logDir, "wallet.log");
 

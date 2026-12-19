@@ -1,0 +1,31 @@
+// wallet-utils.txMetadata version 1. Field numbers and optional presence are
+// shared with the legacy wallet. The package is local to avoid class conflicts.
+syntax = "proto3";
+package org.dash.wallet.txmetadata.wire;
+option java_outer_classname = "TxMetadataWire";
+
+message TxMetadataItem {
+  bytes tx_id = 1;
+  optional uint64 timestamp = 2;
+  optional string memo = 3;
+  optional double exchange_rate = 4;
+  optional string currency_code = 5;
+  optional string tax_category = 6;
+  optional string service = 7;
+  optional string custom_icon_url = 8;
+  optional string gift_card_number = 9;
+  optional string gift_card_pin = 10;
+  optional string merchant_name = 11;
+  optional double original_price = 12;
+  optional string barcode_value = 13;
+  optional string barcode_format = 14;
+  optional string merchant_url = 15;
+  map<string, string> other_data = 16;
+  optional string order = 17;
+  optional string gift_card_challenge = 18;
+  optional uint32 index = 19;
+}
+
+message TxMetadataBatch {
+  repeated TxMetadataItem items = 1;
+}

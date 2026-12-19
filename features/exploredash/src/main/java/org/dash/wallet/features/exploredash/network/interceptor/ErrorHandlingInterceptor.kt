@@ -37,7 +37,7 @@ class ErrorHandlingInterceptor(private val serviceName: String) : Interceptor {
         response.close() // release connection since we're throwing
 
         throw CTXSpendException(
-            "$serviceName error ${response.code} ${request.method} ${request.url}",
+            "$serviceName error ${response.code} ${request.method}",
             serviceName = serviceName,
             errorCode = response.code,
             errorBody = err

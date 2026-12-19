@@ -28,6 +28,8 @@ import de.schildbach.wallet.database.dao.TransactionMetadataDao
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.rates.ExchangeRatesRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.TxMetadataPublishStatus
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus
 import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.TransactionMetadataSaveQueue
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -93,12 +95,15 @@ data class TransactionMetadataSettingsUIState(
     /** the settings as edited on screen, not yet saved */
     val settings: TransactionMetadataSettings = TransactionMetadataSettings(),
     val lastSaveWorkId: String? = null,
+    val futureSaveFailed: Boolean = false,
     val lastSaveDate: Long = 0,
     val futureSaveDate: Long = 0,
     val hasPastTransactionsToSave: Boolean = false,
     val unsavedTxCount: Int = 0,
     val firstUnsavedTxDate: Long = 0,
-    val selectedExchangeRate: ExchangeRate? = null
+    val selectedExchangeRate: ExchangeRate? = null,
+    val publishStatus: TxMetadataPublishStatus? = null,
+    val restoreStatus: TxMetadataRestoreStatus = TxMetadataRestoreStatus()
 ) {
     /**
      * The date unsaved transactions go back to, or null when none is known:
@@ -141,6 +146,14 @@ class TransactionMetadataSettingsViewModel @Inject constructor(
     private val _oldUnsavedTransactions = MutableStateFlow<List<org.dash.wallet.common.transactions.TxInfo>>(listOf())
 
     init {
+        platformSyncService.txMetadataPublishStatus
+            .onEach { status -> _uiState.update { it.copy(publishStatus = status) } }
+            .launchIn(viewModelScope)
+
+        platformSyncService.txMetadataRestoreStatus
+            .onEach { status -> _uiState.update { it.copy(restoreStatus = status) } }
+            .launchIn(viewModelScope)
+
         // Re-emits on every DashPayConfig write, and a save queued by an
         // earlier visit to this screen can still be writing after the user
         // has started editing here. Edits are always compared against the
@@ -168,6 +181,10 @@ class TransactionMetadataSettingsViewModel @Inject constructor(
                 _uiState.update { state -> state.copy(lastSaveDate = it ?: 0) }
                 log.info("last save date: {}", it?.let { Date(it) })
             }
+            .launchIn(viewModelScope)
+
+        dashPayConfig.observe(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED)
+            .onEach { failed -> _uiState.update { it.copy(futureSaveFailed = failed == true) } }
             .launchIn(viewModelScope)
 
         dashPayConfig.observe(DashPayConfig.TRANSACTION_METADATA_SAVE_AFTER)
@@ -227,13 +244,6 @@ class TransactionMetadataSettingsViewModel @Inject constructor(
         }
     }
 
-    suspend fun saveDataToNetwork(saveToNetwork: Boolean) {
-        dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_SAVE_TO_NETWORK, saveToNetwork)
-        if (dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_SAVE_AFTER) == null) {
-            dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_SAVE_AFTER, System.currentTimeMillis())
-        }
-    }
-
     suspend fun setTransactionMetadataInfoShown() = dashPayConfig.setTransactionMetadataInfoShown()
 
     private suspend fun savePreferences(settings: TransactionMetadataSettings) {
@@ -275,9 +285,15 @@ class TransactionMetadataSettingsViewModel @Inject constructor(
         return newId
     }
 
-    suspend fun loadLastWorkId() {
-        val workId = dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_LAST_SAVE_WORK_ID)
-        _uiState.update { it.copy(lastSaveWorkId = workId) }
+    // A save can be enqueued after the previous screen has already popped.
+    suspend fun observeLastWorkId() {
+        dashPayConfig.observe(DashPayConfig.TRANSACTION_METADATA_LAST_SAVE_WORK_ID).collect { id ->
+            _uiState.update { it.copy(lastSaveWorkId = id) }
+        }
+    }
+
+    fun finishResetAttempt(workId: String) {
+        _uiState.update { if (it.lastSaveWorkId == workId) it.copy(lastSaveWorkId = null) else it }
     }
 
     /**
@@ -294,13 +310,7 @@ class TransactionMetadataSettingsViewModel @Inject constructor(
     fun saveToNetwork(forceSave: Boolean) {
         val settings = _uiState.value.settings
         saveQueue.submit {
-            val previousSettings = dashPayConfig.getTransactionMetadataSettings()
             savePreferences(settings)
-            if (settings.saveToNetwork) {
-                if (!previousSettings.saveToNetwork) {
-                    dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_SAVE_AFTER, System.currentTimeMillis())
-                }
-            }
             if (forceSave || settings.savePastTxToNetwork) {
                 val workId = getNextWorkId()
                 commit { publishOperation.create(workId).enqueue() }

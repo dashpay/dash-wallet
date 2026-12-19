@@ -23,7 +23,9 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
-import de.schildbach.wallet.service.platform.PlatformSynchronizationService
+import de.schildbach.wallet.service.platform.sdk.TxMetadataAwaitingConfirmation
+import de.schildbach.wallet.service.platform.sdk.TxMetadataCreateRetry
+import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.service.platform.TxMetadataSaveInfo
 import de.schildbach.wallet.service.work.BaseWorker
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -40,13 +42,16 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
     @Assisted context: Context,
     @Assisted parameters: WorkerParameters,
     private val analytics: AnalyticsService,
-    private val platformSynchronizationService: PlatformSynchronizationService,
+    // Use the same singleton and publish mutex as the ticker and the confirmation UI.
+    private val platformSyncService: PlatformSyncService,
     private val walletDataProvider: WalletData,
     private val dashPayConfig: DashPayConfig,
     private val saveQueue: TransactionMetadataSaveQueue
 ) : BaseWorker(context, parameters) {
     companion object {
         private val log = LoggerFactory.getLogger(PublishTransactionMetadataWorker::class.java)
+        internal fun failureMessage(ex: Exception) = "Transaction metadata upload failed (" + ex.javaClass.simpleName + ")"
+
         private const val WALLET_RESET = "wallet reset in progress"
 
         /**
@@ -85,7 +90,7 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
     override suspend fun doWorkWithBaseProgress(): Result {
 
         return try {
-            org.bitcoinj.core.Context.propagate(walletDataProvider.wallet!!.context)
+            walletDataProvider.wallet?.let { org.bitcoinj.core.Context.propagate(it.context) }
             val now = System.currentTimeMillis()
             setProgress(0)
             val saveInfo = publishUnlessWalletReset(
@@ -93,7 +98,7 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
                 publish = {
                     // checked again before each document: the SDK publishes
                     // them one by one and cannot be cancelled part way
-                    platformSynchronizationService.publishPastTxMetadata(::walletResetInProgress) { progress ->
+                    platformSyncService.publishPastTxMetadata(::walletResetInProgress) { progress ->
                         setProgress(progress)
                     }
                 },
@@ -117,11 +122,19 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
                     )
                 )
             }
+        } catch (ex: TxMetadataAwaitingConfirmation) {
+            log.info("txMetadata awaiting confirmation, retrying journal lookup")
+            Result.retry()
+        } catch (ex: TxMetadataCreateRetry) {
+            log.info("txMetadata create failed before broadcast; retaining queued changes for retry")
+            Result.retry()
         } catch (ex: CancellationException) {
             // cancelled, e.g. by Reset Wallet — not a failure to report
             throw ex
         } catch (ex: Exception) {
-            analytics.logError(ex, ": failed to txmetadata identity")
+            // WorkManager persists its output. Neither it nor Crashlytics should receive raw input or causes.
+            val failure = failureMessage(ex)
+            analytics.logError(IllegalStateException(failure))
             val args = when (ex) {
                 is InsufficientMoneyException -> arrayOf(ex.missing.toString())
                 else -> arrayOf()
@@ -129,7 +142,7 @@ class PublishTransactionMetadataWorker @AssistedInject constructor(
             Result.failure(
                 workDataOf(
                     KEY_EXCEPTION to ex.javaClass.simpleName,
-                    KEY_ERROR_MESSAGE to formatExceptionMessage("publish txmetadata exception:", ex),
+                    KEY_ERROR_MESSAGE to failure,
                     KEY_EXCEPTION_ARGS to args
                 )
             )
