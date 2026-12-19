@@ -42,6 +42,31 @@ class AppConnectKeyStateTest {
         assertNull(AppConnectKeyState.currentEncryptionKey(6, listOf(rotated), listOf(byteArrayOf(2, 3)), time))
     }
 
+    @Test fun `a retried approval only fills the encryption slots its saved record has`() {
+        val app = id32(4)
+        val saved = ConnectKey(8, KeyType.ECDSA_SECP256K1, KeyPurpose.ENCRYPTION, SecurityLevel.MEDIUM,
+            ConnectBounds.SingleContract(app), byteArrayOf(1))
+        assertTrue(AppConnectKeyState.recordsEncryptionBinding(null, app, KeyPurpose.ENCRYPTION))
+        assertFalse(AppConnectKeyState.recordsEncryptionBinding(emptyList(), app, KeyPurpose.ENCRYPTION))
+        assertTrue(AppConnectKeyState.recordsEncryptionBinding(listOf(saved), id32(4), KeyPurpose.ENCRYPTION))
+        assertFalse(AppConnectKeyState.recordsEncryptionBinding(listOf(saved), app, KeyPurpose.DECRYPTION))
+        assertFalse(AppConnectKeyState.recordsEncryptionBinding(listOf(saved), id32(5), KeyPurpose.ENCRYPTION))
+        // Only a single-contract key is an encryption slot.
+        val grouped = ConnectKey(8, KeyType.ECDSA_SECP256K1, KeyPurpose.ENCRYPTION, SecurityLevel.MEDIUM,
+            ConnectBounds.ContractGroup(app), byteArrayOf(1))
+        assertFalse(AppConnectKeyState.recordsEncryptionBinding(listOf(grouped), app, KeyPurpose.ENCRYPTION))
+    }
+
+    @Test fun `a response is not published once its encryption key is disabled`() {
+        val key = encryption(7, data = byteArrayOf(9))
+        assertTrue(AppConnectKeyState.stillCurrentEncryptionKey(7, key, listOf(key), time))
+        assertFalse(AppConnectKeyState.stillCurrentEncryptionKey(7, key, listOf(encryption(7, time - 1, byteArrayOf(9))), time))
+        assertFalse(AppConnectKeyState.stillCurrentEncryptionKey(8, key, listOf(key), time))
+        assertFalse(AppConnectKeyState.stillCurrentEncryptionKey(null, key, listOf(key), time))
+        assertFalse(AppConnectKeyState.stillCurrentEncryptionKey(7, key, listOf(encryption(7, data = byteArrayOf(42))), time))
+        assertFalse(AppConnectKeyState.stillCurrentEncryptionKey(7, key, emptyList(), time))
+    }
+
     // Kept for the legacy-client tests elsewhere (DashPay) that build the SWIG enums: supplies the
     // enum constants through a shadow so the host JVM does not need the Android JNI library.
     @Implements(className = "org.dashj.platform.sdk.dashsdkJNI", isInAndroidSdk = false)

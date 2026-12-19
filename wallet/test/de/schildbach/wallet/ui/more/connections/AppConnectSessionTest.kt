@@ -190,6 +190,84 @@ class AppConnectSessionTest {
         assertEquals(2, fixture.grants.single().getJSONArray("keys").length())
     }
 
+    @Test fun `a retry keeps the saved record's encryption slots and recovers a record that left one out`() {
+        val plan = runBlocking { session.prepare(request) }
+        platform.updateOutcome = { ConnectWriteOutcome.Refused(IllegalStateException("consensus")) }
+        assertThrows(ConnectWriteRefusedException::class.java) { approve(plan) }
+        // As an older build prepared it: the encryption slot, now derivable, left out.
+        val record = fixture.grants.single()
+        val keys = record.getJSONArray("keys")
+        assertEquals(KeyPurpose.ENCRYPTION.ffiValue, keys.getJSONObject(2).getInt("purpose"))
+        keys.remove(2)
+        platform.updateOutcome = { null }
+        approve(runBlocking { session.prepare(request) })
+        assertEquals(listOf(2, 3), platform.updates.last().add.map { it.id })
+        assertTrue(platform.updates.last().signingKeys.isEmpty())
+        assertEquals(2, fixture.grants.single().getJSONArray("keys").length())
+        assertEquals("active", fixture.grants.single().getString("state"))
+        assertTrue(allWiped())
+    }
+
+    @Test fun `a retry whose saved authentication grants differ is still refused`() {
+        val plan = runBlocking { session.prepare(request) }
+        platform.updateOutcome = { ConnectWriteOutcome.Refused(IllegalStateException("consensus")) }
+        assertThrows(ConnectWriteRefusedException::class.java) { approve(plan) }
+        val auth = fixture.grants.single().getJSONArray("keys").getJSONObject(0)
+        auth.put("data", java.util.Base64.getEncoder().encodeToString(ByteArray(20) { 9 }))
+        platform.updateOutcome = { null }
+        val retried = runBlocking { session.prepare(request) }
+        assertEquals("Previous attempt has different grants. Disconnect it before trying again.",
+            assertThrows(IllegalStateException::class.java) { approve(retried) }.message)
+        assertEquals(1, platform.updates.size)
+        assertTrue(allWiped())
+    }
+
+    /** A session whose identity reads, once the grant is confirmed (the read before publishing), go through [publishRead]. */
+    private fun sessionReadingAtPublish(publishRead: (ConnectIdentity) -> ConnectIdentity): AppConnectSession {
+        val reading = object : ConnectPlatform by platform {
+            override suspend fun identity(identityId: ByteArray): ConnectIdentity? {
+                val read = platform.identity(identityId) ?: return null
+                return if (fixture.grants.any { it.optString("state") == "confirmed" }) publishRead(read) else read
+            }
+        }
+        return AppConnectSession(reading, { fixture.wallet }, { fixture.identityId }, fixture.config,
+            org.bitcoinj.params.TestNet3Params.get())
+    }
+
+    @Test fun `a response is not published once its encryption key was disabled after the grant confirmed`() {
+        val plan = runBlocking { session.prepare(request) }
+        val disabling = sessionReadingAtPublish { read ->
+            ConnectIdentity(read.id, read.keys.map { if (it.purpose == KeyPurpose.ENCRYPTION) it.with(disabledAt = read.blockTime - 1) else it },
+                read.blockTime)
+        }
+        val error = assertThrows(IllegalStateException::class.java) { runBlocking(authorized) { disabling.approve(request, plan) } }
+        assertEquals("Current application encryption key changed. Response was not published.", error.message)
+        // Platform's index still names the key: only the re-read catches it.
+        assertEquals(4, platform.contractKeyIds["$app:ENCRYPTION"])
+        assertTrue(platform.created.isEmpty())
+        assertEquals("confirmed", fixture.grants.single().getString("state"))
+        assertTrue(allWiped())
+    }
+
+    @Test fun `a response is not published if the identity read before publishing is another one`() {
+        val plan = runBlocking { session.prepare(request) }
+        val switched = sessionReadingAtPublish { read -> ConnectIdentity(id32(9), read.keys, read.blockTime) }
+        val error = assertThrows(IllegalStateException::class.java) { runBlocking(authorized) { switched.approve(request, plan) } }
+        assertEquals("Identity changed. Response was not published.", error.message)
+        assertTrue(platform.created.isEmpty())
+        assertTrue(allWiped())
+    }
+
+    @Test fun `a grant with no encryption key publishes without reading the identity again`() {
+        val plan = runBlocking { session.prepare(request) }
+        val noEncryption = plan.copy(selectedEncryption = emptySet())
+        var publishReads = 0
+        val counting = sessionReadingAtPublish { read -> publishReads++; read }
+        runBlocking(authorized) { counting.approve(request, noEncryption) }
+        assertEquals(0, publishReads)
+        assertEquals(1, platform.created.size)
+    }
+
     @Test fun `a grant too close to its expiry, allowing for the proof-time tolerance, is refused`() {
         val plan = runBlocking { session.prepare(request) }
         val short = plan.withLimits(plan.fundingTotal!!, platform.blockTime + 65L * 60_000)

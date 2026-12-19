@@ -583,7 +583,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
      */
     private fun openConnectionsWhenEnabled(intent: Intent, uri: String, openedFromUrl: Boolean) {
         lifecycleScope.launch {
-            if (ConnectAvailability.awaitEnabled()) {
+            val enabled = ConnectAvailability.awaitEnabled()
+            // A newer intent (onNewIntent) is what the user asked for last.
+            if (intent !== getIntent()) return@launch
+            if (enabled) {
                 navigateToConnections(intent, uri, openedFromUrl)
             } else {
                 Toast.makeText(this@MainActivity, R.string.dash_connect_link_not_supported_yet, Toast.LENGTH_LONG).show()
