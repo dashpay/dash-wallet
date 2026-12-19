@@ -366,8 +366,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                         )
                     }
 
-                    // newState was built before cancelTicker() could mark the stop
-                    _uiState.update { newState.copy(pollingStopped = it.pollingStopped) }
+                    // newState is a snapshot from before the calls above: write back only what this poll
+                    // decided, so cards, barcodes and the stop mark set in the meantime are kept
+                    _uiState.update {
+                        it.copy(status = newState.status, queries = newState.queries, error = newState.error)
+                    }
                 } catch (ex: Exception) {
                     if (retries > 0) {
                         retries--
@@ -578,8 +581,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                         )
                     }
 
-                    // newState was built before cancelTicker() could mark the stop
-                    _uiState.update { newState.copy(pollingStopped = it.pollingStopped) }
+                    // newState is a snapshot from before the calls above: write back only what this poll
+                    // decided, so cards, barcodes and the stop mark set in the meantime are kept
+                    _uiState.update {
+                        it.copy(status = newState.status, queries = newState.queries, error = newState.error)
+                    }
                 } catch (ex: Exception) {
                     if (retries > 0) {
                         retries--

@@ -44,6 +44,7 @@ import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
+import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
 import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardDetailsViewModel
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -78,6 +79,8 @@ class GiftCardDetailsViewModelTest {
         coEvery { isUserSignedIn() } returns true
     }
 
+    private val piggyCardsRepository = mockk<PiggyCardsRepository>(relaxed = true)
+
     @Before
     fun setUp() {
         Dispatchers.setMain(dispatcher)
@@ -100,7 +103,7 @@ class GiftCardDetailsViewModelTest {
         metadataProvider,
         mockk(relaxed = true),
         ctxRepository,
-        mockk(relaxed = true),
+        piggyCardsRepository,
         mockk(relaxed = true),
         mockk(relaxed = true)
     ).also { viewModels.add(it) }
@@ -211,6 +214,11 @@ class GiftCardDetailsViewModelTest {
 
         assertEquals(0, viewModel.uiState.value.queries)
         assertEquals(null, viewModel.uiState.value.status)
+        assertEquals(null, viewModel.uiState.value.error)
+        coVerify(exactly = 0) { piggyCardsRepository.getGiftCard(any()) }
+        coVerify(exactly = 0) { piggyCardsRepository.getGiftCardByTxId(any()) }
+        coVerify(exactly = 0) { ctxRepository.getGiftCard(any()) }
+        coVerify(exactly = 0) { ctxRepository.getGiftCardByTxId(any()) }
     }
 
     @Test
