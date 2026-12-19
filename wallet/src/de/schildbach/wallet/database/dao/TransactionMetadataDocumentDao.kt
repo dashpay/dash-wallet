@@ -94,6 +94,9 @@ interface TransactionMetadataDocumentDao {
     """)
     suspend fun repairIgnoredMemoClears(): Int
 
+    @Query("UPDATE transaction_metadata SET rate = NULL WHERE rate = 'null'")
+    suspend fun repairMissingRates(): Int
+
     @Query("""
         SELECT service 
         FROM transaction_metadata_platform 

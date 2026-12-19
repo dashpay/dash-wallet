@@ -104,6 +104,9 @@ class TxMetadataPublishStatusTest {
             assertEquals(WorkInfo.State.ENQUEUED, info.state)
             assertEquals(1, info.runAttemptCount)
             val resources = context.resources
+            val pending = resources.txMetadataPublishMessage(TxMetadataPublishStatus.PENDING)
+            assertEquals(pending, resources.txMetadataPublishMessage(TxMetadataPublishStatus.RETRY_QUEUED))
+            assertNotEquals(pending, resources.txMetadataPublishMessage(TxMetadataPublishStatus.CHECKING))
             val retry = Resource.loading(info)
             val failure = Resource.error("private worker error", info)
             assertEquals(context.getString(R.string.tx_metadata_save_retry),

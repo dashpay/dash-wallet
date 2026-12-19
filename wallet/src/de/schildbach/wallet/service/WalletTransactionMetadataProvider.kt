@@ -533,7 +533,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 timestamp = metadata.timestamp.takeIf { !fillMissingOnly || existing.timestamp == 0L } ?: 0L
             )
             log.debug(
-                "Platform metadata merge: hasMemo={} hasRate={} hasService={} hasCategory={}",
+                "Platform metadata merged: hasMemo={} hasRate={} hasService={} hasCategory={}",
                 memo != null, applyRate, metadata.service != null, metadata.taxCategory != null
             )
         }

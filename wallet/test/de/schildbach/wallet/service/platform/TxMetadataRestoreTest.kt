@@ -268,6 +268,32 @@ class TxMetadataRestoreTest {
     }
 
     @Test
+    fun missingRateRepairLeavesRealRatesAndPendingEditsAlone() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
+            .allowMainThreadQueries().build()
+        try {
+            val rows = db.transactionMetadataDao()
+            val queue = db.transactionMetadataCacheDao()
+            val docs = db.transactionMetadataDocumentDao()
+            val bad = TransactionMetadata(TxId.of(byteArrayOf(1)), 42, Coin.ZERO, TransactionCategory.Sent,
+                rate = "null", memo = "local")
+            val absent = bad.copy(txId = TxId.of(byteArrayOf(2)), rate = null)
+            val real = bad.copy(txId = TxId.of(byteArrayOf(3)), rate = "0.0001", currencyCode = "USD")
+            listOf(bad, absent, real).forEach { rows.insert(it) }
+            queue.insertMemo(bad.txId, "local", 50)
+            val pending = queue.load()
+            assertEquals(1, docs.repairMissingRates())
+            assertEquals(0, docs.repairMissingRates())
+            assertEquals(bad.copy(rate = null), rows.load(bad.txId))
+            assertEquals(absent, rows.load(absent.txId))
+            assertEquals(real, rows.load(real.txId))
+            assertEquals(pending, queue.load())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun upgradeRepairsOnlyKnownStaleMemosOnceWithoutRefetching() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
             .allowMainThreadQueries().build()

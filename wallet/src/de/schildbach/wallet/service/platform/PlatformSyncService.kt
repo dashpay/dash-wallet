@@ -1996,7 +1996,7 @@ class PlatformSynchronizationService @Inject constructor(
             sentTimestamp = docs.lastOrNull { it.sentTimestamp != null }?.sentTimestamp,
             taxCategory = docs.lastOrNull { it.taxCategory != null }?.taxCategory,
             currencyCode = docs.lastOrNull { it.currencyCode != null }?.currencyCode,
-            rate = docs.lastOrNull { it.rate != null }?.rate.toString(),
+            rate = docs.lastOrNull { it.rate != null }?.rate?.toString(),
             memo = docs.lastOrNull { it.memo != null }?.memo,
             service = docs.lastOrNull { it.service != null }?.service,
             customIconUrl = docs.lastOrNull { it.customIconUrl != null }?.customIconUrl,
@@ -2028,10 +2028,16 @@ class PlatformSynchronizationService @Inject constructor(
      * Idempotent and best-effort: guarded by a one-shot flag, and a failure
      * leaves the flag unset so the next launch retries.
      */
-    private suspend fun remergeStoredPlatformMetadataOnce() {
-        if (dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_REMERGE_DONE) == true) return
+    internal suspend fun remergeStoredPlatformMetadataOnce() {
         val watch = Stopwatch.createStarted()
         try {
+            // Older installs may have already completed the re-merge that wrote "null".
+            // Repair that sentinel independently, without replaying history over local edits.
+            if (dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_RATES_REPAIRED) != true) {
+                transactionMetadataDocumentDao.repairMissingRates()
+                dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_RATES_REPAIRED, true)
+            }
+            if (dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_REMERGE_DONE) == true) return
             val docs = transactionMetadataDocumentDao.load()
             if (docs.isEmpty()) {
                 dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_REMERGE_DONE, true)

@@ -11,11 +11,10 @@ internal data class TxMetadataPublishMessage(val title: String, val detail: Stri
 
 internal fun Resources.txMetadataPublishMessage(status: TxMetadataPublishStatus): TxMetadataPublishMessage =
     when (status) {
-        TxMetadataPublishStatus.PENDING -> TxMetadataPublishMessage(
+        // WorkManager may be rebuilding its retry queue after a restart. The same
+        // journal still represents one unconfirmed upload throughout that gap.
+        TxMetadataPublishStatus.PENDING, TxMetadataPublishStatus.RETRY_QUEUED -> TxMetadataPublishMessage(
             getString(R.string.tx_metadata_publish_pending), getString(R.string.tx_metadata_publish_pending_detail)
-        )
-        TxMetadataPublishStatus.RETRY_QUEUED -> TxMetadataPublishMessage(
-            getString(R.string.tx_metadata_publish_queued), getString(R.string.tx_metadata_publish_queued_detail)
         )
         TxMetadataPublishStatus.CHECKING -> TxMetadataPublishMessage(
             getString(R.string.tx_metadata_publish_checking), getString(R.string.tx_metadata_publish_checking_detail)

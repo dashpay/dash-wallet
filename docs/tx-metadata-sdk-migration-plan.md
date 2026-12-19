@@ -361,13 +361,12 @@ Transaction metadata settings and Network Monitor show an outstanding upload ind
 
 | Visible status | Evidence |
 | --- | --- |
-| Metadata upload awaiting confirmation | The current identity has a journal. No active lookup or queued retry is visible. This also covers periodic uploads without a WorkManager request. |
-| Confirmation check queued | The journal remains and WorkManager has an enqueued metadata worker with a previous attempt. Connectivity and backoff determine when the check runs. |
+| Metadata upload awaiting confirmation | The current identity has an unconfirmed upload. This wording stays the same whether a retry is queued or the wallet is waiting for the next scheduled check. |
 | Checking upload confirmation… | The publisher is looking for the journaled ciphertext in the owner’s history. This transient state ends when the lookup returns or throws. |
 
 The [worker](../wallet/src/de/schildbach/wallet/service/platform/work/PublishTransactionMetadataWorker.kt) now uses the same singleton sync service and publish lock as periodic sync and the UI. A retry without a journal, including a known pre-broadcast failure, does not display a pending confirmation. A missing match leaves the queue intact. Automatic resubmission of an unresolved `MAYBE_SENT` still requires replay-safe Platform support.
 
-The [restart test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataPublishStatusTest.kt) used a synthetic owner, an isolated on-disk Room queue, the wallet’s DataStore journal and a test worker returning `Result.retry()`. It used controlled history results and rendered the production Compose settings screen with the status observer. No document was broadcast. Android accessibility found the queued label and explanation in two distinct app processes, with the same WorkManager request, one attempt and one row. A negative check returned to queued. Cancelling the test worker left the pending label visible. A positive match removed the row and the label. All 132 focused JVM tests and four Android tests passed.
+The [restart test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataPublishStatusTest.kt) used a synthetic owner, an isolated on-disk Room queue, the wallet’s DataStore journal and a test worker returning `Result.retry()`. It used controlled history results and rendered the production Compose settings screen with the status observer. No document was broadcast. Android accessibility checked the title and explanation across two app processes, with the same WorkManager request, one attempt and one row. A negative check returned to the queued state. Cancelling the test worker left the upload pending. Run 71 subsequently unified the wording for both states. A positive match removed the row and the label. All 132 focused JVM tests and four Android tests passed.
 
 To repeat the force-stop check with the focused instrumentation APK on a disposable emulator, run both phases inside the test worker’s ten-minute backoff.
 
@@ -585,6 +584,50 @@ and the same `futureOwner` in four consecutive instrumentation processes. Set `f
 `-e futureOffline true`, disable connectivity when `TxFutureTest` logs `Ready to disconnect`
 and restore it at `Ready to reconnect`. Each transition has a 60-second timeout.
 
+## Run 71 missing rates and pending confirmation, 2026-12-18
+
+Merged Phase 2 through `5326043cb`. The provider uses the SDK address lookup and updates only
+supplied columns. A concurrent correction of the transaction value and direction survives a
+metadata update. An omitted memo preserves the local text and an explicit empty memo clears it.
+Historical repairs continue to protect newer local edits.
+
+[D-71S1-01](https://github.com/HashEngineering/dash-wallet-qa/blob/master/docs/defects/D-71S1-01.md)
+came from converting a missing exchange rate to the string `"null"` while merging stored
+documents. The merge now leaves that field absent. A separate one-time update replaces just
+that literal in the rate column with SQL `NULL`, including on installs that completed the old
+merge. It leaves real rates, timestamps, memos and queued changes alone.
+
+[D-71S6-02](https://github.com/HashEngineering/dash-wallet-qa/blob/master/docs/defects/D-71S6-02.md)
+made the message depend on whether WorkManager had a retry enqueued. Both waiting states now
+show **Metadata upload awaiting confirmation** and the same explanation. Only an active lookup
+shows **Checking upload confirmation…**. An ordinary failure with no pending journal retains its
+own error or automatic retry message.
+
+### Testnet verification
+
+A disposable wallet using Kotlin SDK 5.2.0-int05 restored 28 testnet documents with zero skips
+after a fresh seed bind. The [Run 71 test](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataRun71Test.kt)
+used two existing encrypted documents. It made no new creates.
+
+- The stored-document merge produced SQL `NULL` for a memo-only transaction and preserved the
+  legacy document's USD rate. Injecting the old text value after a completed merge exercised
+  the upgrade repair. A repeat pass and an app restart preserved the corrected value.
+- The test recorded the real memo document's ciphertext hash to simulate a lost response. It
+  used a test worker to queue a retry, restarted the app and cancelled that worker while keeping
+  the journal. Accessibility checks found the same title in Settings and Transaction metadata
+  and the same detail on the latter screen across both processes. A positive lookup in the
+  owner's testnet history cleared the journal and the visible message.
+
+Use a disposable testnet wallet with Future disabled, an empty queue, no pending journal and
+neither fixture in its local metadata table. Pass `run71Owner`, `futureRun` and `legacyDocument`
+to each process. Use `run71Phase` values `rates`, `queue` and `resume` in order. This run used
+Future fixture `b6b301a5-15b0-4d58-bbae-6ec6dab5fcb2` and legacy document
+`8HGEhourcqUXEtPskpWKFtZtVbXvzV1wPh7vH8XjHoaG`.
+
+The focused suite passed 423 wallet JVM tests, five codec tests and six Android regression
+tests, including the local support-report privacy check. The memo-clear and Future testnet
+histories also passed readback after the merge.
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
@@ -642,7 +685,7 @@ and restore it at `Ready to reconnect`. Each transition has a 60-second timeout.
 - [x] Force-stop the full testnet publish queue after submission and before local acknowledgement. Verify restart recovery, all fields and exactly one document per batch. [Device results](#full-queue-recovery-after-process-death-2026-12-15)
 - [x] Disconnect during create, prove the int05 contract fetch failed before broadcast, reconnect, and verify automatic recovery of all four queue rows with no duplicate documents. [Testnet results](#offline-submission-and-reconnect-2026-12-15)
 - [x] Drop the connection during a signed broadcast, reconnect and verify both outcomes on int05. Positive confirmation drains the queue with one copy of each batch. A confirmed owner-history read with no match retains the queue and journal. [Testnet results](#disconnect-during-the-signed-broadcast-2026-12-15)
-- [x] Display pending upload confirmation, queued retries and active checks for `MAYBE_SENT`. Verify the status after a force-stop. [Restart test](#pending-publish-confirmation-2026-12-16)
+- [x] Display a stable confirmation message during `MAYBE_SENT` retries and a separate message during active checks. Verify the status after a force-stop. [Restart test](#pending-publish-confirmation-2026-12-16)
 - [ ] For automatic completion when the first broadcast never arrived, expose entropy on generic wallet-managed create and persist a replayable signed transition (including its nonce) before dispatch. Repeat both disconnect cases against the published SDK on the supported protocol versions. Verify the owner gains exactly one document per batch even if both attempts reach a node.
 - [ ] On the next SDK upgrade, check whether Rust reports a retryable `NOT_SENT` for a transport failure during the initial document-create contract fetch. Remove the wallet’s version-specific match when the published AAR provides this signal.
 - [x] Remove legacy txMetadata model and codec dependencies from production read and write paths. See [codec verification](#wallet-owned-metadata-codec-2026-12-16).

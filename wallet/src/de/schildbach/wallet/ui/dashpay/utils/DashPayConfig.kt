@@ -184,6 +184,7 @@ open class DashPayConfig @Inject constructor(
          * whole field set, so the repair is a local re-merge — no re-fetch, and
          * the fetch watermark would not re-deliver them anyway.
          */
+        val TRANSACTION_METADATA_RATES_REPAIRED = booleanPreferencesKey("transaction_metadata_rates_repaired")
         val TRANSACTION_METADATA_REMERGE_DONE = booleanPreferencesKey("transaction_metadata_remerge_done")
         val TRANSACTION_METADATA_SAVE_ON_RESET = booleanPreferencesKey("transaction_metadata_save_on_reset")
         val TRANSACTION_METADATA_LAST_SAVE_WORK_ID = stringPreferencesKey("transaction_metadata_last_save_work_id")
