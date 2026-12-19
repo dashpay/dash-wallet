@@ -237,7 +237,8 @@ class GiftCardDetailsViewModelTest {
 
         val viewModel = viewModel()
         viewModel.init(txId)
-        awaitState(viewModel) { viewModel.uiState.value.pollingStopped }
+        // the stop and its error are published one after the other, so wait for both
+        awaitState(viewModel) { viewModel.uiState.value.pollingStopped && viewModel.uiState.value.error != null }
 
         assertEquals(null, viewModel.uiState.value.status)
         assertEquals(failure, viewModel.uiState.value.error)

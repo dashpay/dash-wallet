@@ -278,7 +278,10 @@ internal fun GiftCardDetailsView(
     }
     // An error that stopped the polling is final, so it is shown without waiting for the limit: an
     // ended order, or a failure to ask at all (not logged in, no answer) that has no order status
-    val shouldShowError = (shouldShowTimeoutError || uiState.pollingStopped) && uiState.error != null
+    // A card that already has its number or link is shown as it is: an error from asking the provider
+    // (for another card of the order, or an answer that came late) must not hide it
+    val hasDetails = uiState.giftCard?.let { it.number != null || !it.merchantUrl.isNullOrEmpty() } == true
+    val shouldShowError = (shouldShowTimeoutError || uiState.pollingStopped) && uiState.error != null && !hasDetails
 
     Column(
         modifier = Modifier
