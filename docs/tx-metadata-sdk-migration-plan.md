@@ -758,6 +758,83 @@ the same installation and use read-only verification for an uncertain submission
 - The fresh seed had no registered DashPay identity. This covers isolation for a new wallet.
   Restoring a second registered owner's own encrypted history remains untested.
 
+## TM-06, TM-08 and TM-12 synthetic gift cards, 2026-12-19
+
+[TxMetadataGiftCardTest](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataGiftCardTest.kt)
+passed on a disposable Pixel 9 emulator with the testnet debug build and Kotlin SDK 5.2.0-int05.
+The test used synthetic transactions and encrypted documents. It made no gift card purchase
+and sent no support report.
+
+### TM-06 privacy filters
+
+The fixture used Future with After every transaction. Both new transactions started with
+all five field groups. The test advanced only the scheduler clock by seven minutes to pass
+the testnet holdback. It decrypted the matching testnet documents after each pass and
+compared complete protobuf messages, including field presence.
+
+| Pass | Enabled | Confirmed contents | Still queued |
+| --- | --- | --- | --- |
+| 1 | Payment and tax categories | A categories only | A memo, fiat and gift card |
+| 2 | Private memos, fiat prices and gift card data | A and B details only | B categories |
+| 3 | Payment and tax categories | B categories only | None |
+| 4 | Same as pass 3 | No additional document | None |
+
+The disabled fields were absent even with another field enabled on the same transaction.
+Re-enabling each group published its held edits exactly once. The all-off Future configuration
+failed validation. The JVM projection test covered all 32 combinations.
+
+An earlier attempt gave B a wire timestamp older than the Future opt-in. Importing the fiat
+fields applied that timestamp, making B ineligible on the next pass. A read-only check found
+both category edits still queued. The clean run used the same transaction time locally and on
+the wire. It used a separate clone and fresh transaction IDs.
+
+### TM-08 field parity
+
+- A fourth live document used the SDK publisher directly for a full item with `otherData`
+  and a sparse item with explicit zero and empty values. Room has no `otherData` column.
+- After a process restart the legacy client independently fetched all four documents by ID.
+  The encrypted bytes matched. Both readers agreed on all 19 fields and optional presence
+  for six items, including leading zeros, Unicode, icon and merchant URLs, barcode and format,
+  order, index, challenge and map entries.
+- The reverse direction passed using the [legacy-published testnet document](#legacy-testnet-write-and-fresh-int05-seed-restore-2026-12-16)
+  with a fresh SDK store. The controlled mixed CBOR/protobuf 101-document restore and legacy
+  decryption of the wallet-encoded batch also passed. Live coverage was version 1 protobuf.
+  No archived version 0 CBOR document with known plaintext was available for this run.
+
+### TM-12 diagnostic privacy
+
+An oversized memo forced a real WorkManager save to fail before broadcast. The edit stayed
+queued, the journal was empty and there was no matching document. Correcting the memo
+allowed the filter passes above. The test scanned for synthetic markers in text, hexadecimal
+and Base64, including markers embedded in larger payloads.
+
+| Surface | Result |
+| --- | --- |
+| Failed worker output, checked again after restart | 0 matches |
+| Wallet log, five SDK log files and eight DataStore files per scan | 0 matches |
+| Failure, success and restart support reports, six attachments each including logcat | 0 matches |
+| Independent app logcat and WorkManager database and write-ahead log scan | 0 matches |
+
+### Repeating the test
+
+Use a disposable testnet emulator with a funded, bound identity, an empty queue, no pending
+confirmation and Future off. Install the debug and instrumentation APKs. The publish phase
+spends testnet identity credits. Use the same installation and UUID for the read-only check.
+Stop on failure and inspect the queue and journal before any new submission.
+
+```sh
+run=$(uuidgen)
+runner=hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+testClass=de.schildbach.wallet.service.platform.TxMetadataGiftCardTest
+for phase in publish verify; do
+  result=$(adb -s "${ANDROID_SERIAL:?Set the disposable emulator}" shell am instrument -w \
+    -e class "$testClass" -e giftPhase "$phase" -e giftRun "$run" \
+    -e giftOwner "${OWNER:?Set the registered testnet identity}" "$runner") || break
+  printf '%s\n' "$result"
+  printf '%s\n' "$result" | grep -Fq 'OK (1 test)' || break
+done
+```
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
