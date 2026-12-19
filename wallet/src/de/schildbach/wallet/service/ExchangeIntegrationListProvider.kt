@@ -20,6 +20,7 @@ package de.schildbach.wallet.service
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import de.schildbach.wallet_test.R
+import kotlinx.coroutines.CancellationException
 import org.dash.wallet.common.data.ExchangeConfig
 import org.dash.wallet.common.data.ResponseResource
 import org.dash.wallet.common.data.ServiceName
@@ -33,6 +34,7 @@ import org.dash.wallet.integrations.uphold.api.createCardAddress
 import org.dash.wallet.integrations.uphold.api.getAllCards
 import org.dash.wallet.integrations.uphold.api.isAuthenticated
 import org.dash.wallet.integrations.uphold.api.listCardAddress
+import org.dash.wallet.integrations.uphold.api.loadPrefs
 import org.dash.wallet.integrations.uphold.utils.UpholdConfig
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -148,7 +150,10 @@ class ExchangeIntegrationListProvider @Inject constructor(
             )
         ) {
             try {
-                // determine if we are connected
+                // determine if we are connected. Load the encrypted prefs (off
+                // Main) first, so that the check decrypts the token: before
+                // they load it only sees that a token is stored.
+                upholdClient.get().loadPrefs()
                 if (upholdClient.get().isAuthenticated) {
                     // Same rule as Coinbase: a failed card/address lookup must not hide Uphold
                     // entirely -- log why and add the row without an address.
@@ -182,6 +187,8 @@ class ExchangeIntegrationListProvider @Inject constructor(
                         ExchangeIntegration("uphold", false, null, null, R.string.uphold_account, R.drawable.ic_uphold)
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // auth-state lookup failed; auth state unknown, so no row
                 log.error("uphold: failed to determine integration state for {}", currency, e)
