@@ -57,6 +57,26 @@ internal object AppConnectKeyState {
             key.type == KeyType.ECDSA_SECP256K1 && key.securityLevel == SecurityLevel.MEDIUM &&
             key.totalBudget == null && key.expiresAt == null }
 
+    /**
+     * Whether [key], an encryption key a grant recorded, may still be sent: Platform's current key
+     * for its contract and purpose ([indexedId]) is still [key], and [identityKeys] (the identity
+     * as read again before publishing) holds it unchanged and live at [time]. The proved index can
+     * still name a key that was disabled after the grant was confirmed.
+     */
+    fun stillCurrentEncryptionKey(indexedId: Int?, key: ConnectKey, identityKeys: List<ConnectKey>, time: Long) =
+        indexedId == key.id && identityKeys.any { sameKeyIdentity(it, key) && live(it, time) }
+
+    /**
+     * Whether an approval fills the encryption binding for [contractId] and [purpose]. A first
+     * approval ([recorded] null) fills every selected binding; a retry fills only those its saved
+     * record ([recorded], its encryption keys) has a key for, so a record prepared by an older
+     * build that left a now-derivable slot out still recovers.
+     */
+    fun recordsEncryptionBinding(recorded: List<ConnectKey>?, contractId: ByteArray, purpose: KeyPurpose) =
+        recorded == null || recorded.any {
+            it.purpose == purpose && (it.bounds as? ConnectBounds.SingleContract)?.id?.contentEquals(contractId) == true
+        }
+
     /** Enabled bound authentication keys no record holds that [belongsToApp] attributes to the app. */
     suspend fun unrecordedKeys(actual: List<ConnectKey>, recorded: List<ConnectKey>,
                                belongsToApp: suspend (ConnectKey) -> Boolean): List<Int> = actual.filter { key ->

@@ -286,9 +286,16 @@ internal class AppConnectSession(
                         bounds(grant), KeyExchangeCrypto.hash160(pair.publicKey),
                         totalBudget = grant.totalBudget, expiresAt = grant.expiresAt)
                 }
+                // A retry keeps the encryption slots its saved record was prepared with.
+                val recordedEncryption = record?.let { saved ->
+                    decodeKeys(saved).filter { it.purpose == KeyPurpose.ENCRYPTION || it.purpose == KeyPurpose.DECRYPTION }
+                }
                 parsed.encryption.forEachIndexed { index, binding ->
                     if (index !in plan.selectedEncryption) return@forEachIndexed
                     val purpose = if (binding.purpose == 1) KeyPurpose.ENCRYPTION else KeyPurpose.DECRYPTION
+                    if (!AppConnectKeyState.recordsEncryptionBinding(recordedEncryption, binding.contractId, purpose)) {
+                        return@forEachIndexed
+                    }
                     val ours = derivableEncryptionKeys(identity, binding.contractId, purpose).also { derived += it }
                     val candidates = identity.keys.filter { key ->
                         key.purpose == purpose && (key.bounds as? ConnectBounds.SingleContract)?.id?.contentEquals(binding.contractId) == true
@@ -485,10 +492,18 @@ internal class AppConnectSession(
         }
 
     private suspend fun publish(identity: ConnectIdentity, record: JSONObject, scope: String, authorize: () -> Unit) {
-        decodeKeys(record).filter { it.purpose == KeyPurpose.ENCRYPTION || it.purpose == KeyPurpose.DECRYPTION }.forEach { key ->
-            val contract = checkNotNull(key.bounds) { "Application encryption key has no contract" }.id
-            val indexedId = platform.currentContractKeyId(identity.id, contract, key.purpose)
-            check(indexedId == key.id) { "Current application encryption key changed. Response was not published." }
+        val encryptionKeys = decodeKeys(record).filter { it.purpose == KeyPurpose.ENCRYPTION || it.purpose == KeyPurpose.DECRYPTION }
+        if (encryptionKeys.isNotEmpty()) {
+            // Read again: a recorded key may have been disabled since the grant was confirmed.
+            val current = readIdentity()
+            check(current.id.contentEquals(identity.id)) { "Identity changed. Response was not published." }
+            encryptionKeys.forEach { key ->
+                val contract = checkNotNull(key.bounds) { "Application encryption key has no contract" }.id
+                val indexedId = platform.currentContractKeyId(identity.id, contract, key.purpose)
+                check(AppConnectKeyState.stillCurrentEncryptionKey(indexedId, key, current.keys, current.blockTime)) {
+                    "Current application encryption key changed. Response was not published."
+                }
+            }
         }
         val existing = find(identity, record)
         check(existing.all { exact(it, record) }) { "Conflicting response exists for this QR" }
