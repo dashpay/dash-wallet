@@ -705,6 +705,59 @@ for phase in edit publish verify; do
 done
 ```
 
+## TM-11c and TM-11d reset and wallet isolation, 2026-12-18
+
+Use an independent, disposable testnet emulator named `MetadataReset`. The driver **erases the
+wallet** and spends testnet identity credits. Verify the source backup first. Install both
+debug APKs, bind the registered SDK identity and turn off automatic publishing. Start with
+at least one published memo, no outstanding work or unsaved changes and no other writer.
+Keep the emulator connected and put the JDK debugger on PATH or set `JDB`.
+
+```sh
+python3 scripts/test-tx-metadata-reset.py --serial "${ANDROID_SERIAL:?Set the disposable emulator}" \
+  --owner "${OWNER:?Set the registered testnet identity}" --wipe-disposable
+```
+
+The fixture queues two synthetic edits that require separate documents. It pauses the
+WorkManager job on the first Room acknowledgement, verifies the exact row version and
+ciphertext on Platform, then calls Reset Wallet without saving. A second debugger breakpoint
+watches for any SDK create after the reset marker is durable. The test resumes the worker
+and checks cancellation, wipe completion and the original owner's document IDs on cold start.
+The unsent second edit is intentionally discarded. This is separate from Save data and reset.
+
+The same app installation restores a fresh, unfunded testnet seed through the seed restore
+view model and binds it to the SDK. No recovery words leave the device. The driver compares
+wallet fingerprints across a further process restart. It checks that the old identity cannot
+be used for either SDK metadata operation and that the original document set grew by exactly
+the first batch. A failed run must be investigated before starting another publish. Keep
+the same installation and use read-only verification for an uncertain submission.
+
+### Testnet observations
+
+- **TM-11c passed** on a fresh Pixel 9 clone. Run `2454a7ec-61fb-458e-80f4-206bbfe4a5a8`
+  passed all four instrumentation phases without a recovery launch. Of two planned batches,
+  exactly one was submitted and confirmed. The worker was cancelled, the wipe completed in
+  the same process and no second SDK create occurred after the reset marker was written.
+  All three later testnet reads matched the baseline plus one document.
+- During an earlier run the SDK returned `MAYBE_SENT`. WorkManager found the first
+  ciphertext on retry. The process stopped with the wipe marker already durable. Startup
+  resumed the wipe. On the next cold start there was no wallet and just one additional
+  document on Platform.
+- In a separate run the first batch was confirmed while both edits belonged to the worker.
+  WorkManager cancelled it and the debugger saw no second create after resuming it.
+  WebView failed to resolve a changed Google Play Services APK during cookie cleanup.
+  The marker stayed pending and wallet replacement was refused. A normal relaunch
+  finished clearing the databases and SDK secrets. The empty, restore and restart checks
+  then passed on the same installation.
+- **TM-11d passed for a fresh wallet** — The replacement SDK wallet had a different fingerprint which survived
+  restart. Both times the metadata tables and queue were empty. There was no prior
+  checkpoint, unreadable-document retry, submission journal, pending banner, error flag,
+  active publish work or save timestamp. Publishing and all five field filters were off
+  and the frequency was back to its default. Read and publish both rejected the old
+  identity before submission.
+- The fresh seed had no registered DashPay identity. This covers isolation for a new wallet.
+  Restoring a second registered owner's own encrypted history remains untested.
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
