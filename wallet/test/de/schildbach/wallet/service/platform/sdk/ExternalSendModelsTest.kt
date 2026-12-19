@@ -220,6 +220,119 @@ class ExternalSendModelsTest {
     }
 
     @Test
+    fun dashUri_withAUsername_isACoreDestination_withTheUsernameReadSeparately() {
+        // What a Dash Wallet Core receive QR carries. The screens send a contact who wrote to us
+        // to the contact payment flow (ContactPayeeLookup); otherwise it pays the link's address.
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), null),
+            detectSendDestination("dash:$coreMainP2pkh?user=alice", main)
+        )
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), Dash.COIN),
+            detectSendDestination("dash:$coreMainP2pkh?amount=1&user=alice", main)
+        )
+        assertEquals("alice", coreUriUsername("dash:$coreMainP2pkh?user=alice", main))
+        assertEquals("alice", coreUriUsername("DASH:$coreMainP2pkh?amount=1&user=alice", main))
+        // Only a Core link of this network: never Shielded, Platform or an identity, never another network.
+        assertNull(coreUriUsername("dash:$shieldedMain?user=alice", main))
+        assertNull(coreUriUsername("dash:$platformMainP2pkh?user=alice", main))
+        assertNull(coreUriUsername("dash:$coreTestP2pkh?user=alice", main))
+        assertNull(coreUriUsername("dash:$coreMainP2pkh", main))
+        assertNull(coreUriUsername("dash:$coreMainP2pkh?user=", main))
+        assertNull(coreUriUsername(coreMainP2pkh, main))
+        assertNull(coreUriUsername("garbage", main))
+    }
+
+    @Test
+    fun anOversizedLinkAddress_isRefused_beforeAnyDecoding() {
+        // Base58 decoding is quadratic in its input: a huge address part must be refused by
+        // length, in both URI forms, quickly (well under the main-thread budget).
+        val huge = "1".repeat(200_000)
+        val started = System.nanoTime()
+        for (link in listOf("dash:$huge", "dash:$huge?amount=1&bt=00", "dash://$huge?user=alice", "DASH:$huge?r=x")) {
+            assertEquals(DestinationParse.Invalid, detectSendDestination(link, main))
+            assertFalse(isLegacyPaymentRequest(link, main))
+            assertNull(coreUriUsername(link, main))
+        }
+        assertTrue(System.nanoTime() - started < 2_000_000_000L)
+        // An addressless invoice keeps its (long) query.
+        assertTrue(isLegacyPaymentRequest("dash:?r=https://example.com/" + "a".repeat(5_000), main))
+    }
+
+    @Test
+    fun dashUri_withBluetooth_isLeftToTheOlderSendScreen_aLabelIsNot() {
+        // A Bluetooth address: only that flow uses it.
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash:$coreMainP2pkh?bt=001122334455", main))
+        // A label or message stays a plain destination: the older screen never kept either.
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), Dash(50_000_000L)),
+            detectSendDestination("dash:$coreMainP2pkh?amount=0.5&label=Coffee", main)
+        )
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), null),
+            detectSendDestination("DASH:$coreMainP2pkh?label=alice", main)
+        )
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), null),
+            detectSendDestination("dash:$coreMainP2pkh?message=thanks", main)
+        )
+    }
+
+    @Test
+    fun aDoubleSlashCoreLink_isADestination_withItsLabelAndUser() {
+        // PaymentURI reads `dash://<address>`: so does the classifier, label or not.
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), Dash(50_000_000L)),
+            detectSendDestination("dash://$coreMainP2pkh?amount=0.5&label=Coffee", main)
+        )
+        assertEquals(
+            DestinationParse.Valid(SendDestination.Core(coreMainP2pkh), null),
+            detectSendDestination("dash://$coreMainP2pkh", main)
+        )
+        assertEquals("alice", coreUriUsername("dash://$coreMainP2pkh?label=x&user=alice", main))
+        assertFalse(isLegacyPaymentRequest("dash://$coreMainP2pkh?label=Coffee", main))
+        // Still the older screen's: a Bluetooth address; another network's address is reported.
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash://$coreMainP2pkh?bt=001122334455", main))
+        assertTrue(isLegacyPaymentRequest("dash://$coreMainP2pkh?bt=001122334455", main))
+        assertEquals(
+            detectSendDestination("dash:$coreTestP2pkh", main),
+            detectSendDestination("dash://$coreTestP2pkh", main)
+        )
+        assertEquals(DestinationParse.Invalid, detectSendDestination("dash://", main))
+    }
+
+    @Test
+    fun legacyPaymentRequests_areRecognised_plainDestinationsAndGarbageAreNot() {
+        for (request in listOf(
+            "dash:$coreMainP2pkh?bt=001122334455",
+            "DASH:$coreMainP2pkh?amount=0.5&bt=001122334455",
+            "dash:?r=https%3A%2F%2Fexample.com%2Fi",
+            "dash:$coreMainP2pkh?r=https%3A%2F%2Fexample.com%2Fi",
+            "pay:?r=https://example.com/i",
+            "DASH:-ABCDEF"
+        )) {
+            assertTrue(request, isLegacyPaymentRequest(request, main))
+        }
+        for (other in listOf(
+            coreMainP2pkh,
+            // A username alone is a destination (a contact is routed by ContactPayeeLookup).
+            "dash:$coreMainP2pkh?user=alice",
+            "dash:$coreMainP2pkh?amount=0.5",
+            "dash:$coreMainP2pkh?message=thanks",
+            // A label: paid as an external send (the older screen never kept it).
+            "dash:$coreMainP2pkh?amount=0.5&label=Coffee",
+            "DASH:$coreMainP2pkh?label=Coffee",
+            // Another network's Bluetooth URI is not this wallet's to pay.
+            "dash:$coreTestP2pkh?bt=001122334455",
+            "dash:notanaddress?bt=001122334455",
+            "garbage",
+            ""
+        )) {
+            assertFalse(other, isLegacyPaymentRequest(other, main))
+        }
+    }
+
+    @Test
     fun destinations_toString_isRedacted() {
         for (d in listOf(
             SendDestination.Core(coreMainP2pkh),
@@ -623,5 +736,20 @@ class ExternalSendModelsTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun afterOwnKindFeeReserve_keepsTheFeeOfAPlatformOrIdentityPaymentOfItsOwnKind() {
+        val oneDash = Dash(100_000_000)
+        val reserve = 100_000L // 0.001 DASH
+        assertEquals(Dash(oneDash.duffs - reserve), afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.PLATFORM, oneDash))
+        assertEquals(Dash(oneDash.duffs - reserve), afterOwnKindFeeReserve(SendBalance.IDENTITY, SendBalance.IDENTITY, oneDash))
+        assertEquals(Dash.ZERO, afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.PLATFORM, Dash(reserve - 1)))
+        // Other pairs have their own figure (or none); an unknown balance has nothing.
+        assertNull(afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.CORE, oneDash))
+        assertNull(afterOwnKindFeeReserve(SendBalance.IDENTITY, SendBalance.PLATFORM, oneDash))
+        assertNull(afterOwnKindFeeReserve(SendBalance.SHIELDED, SendBalance.SHIELDED, oneDash))
+        assertNull(afterOwnKindFeeReserve(SendBalance.CORE, SendBalance.CORE, oneDash))
+        assertNull(afterOwnKindFeeReserve(SendBalance.PLATFORM, SendBalance.PLATFORM, null))
     }
 }

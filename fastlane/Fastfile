@@ -24,8 +24,98 @@ FIREBASE_APP_IDS = {
   "devnet"    => "1:1039839682638:android:fdff563e24b69c5fea631f"
 }.freeze
 
+# Version codes every production release on Google Play carries next to the
+# build being shipped. 12.x needs Android 10 (minSdk 29); the 11.9.x line
+# (minSdk 24) is what older devices still install, and Play only keeps serving
+# it while its version code is part of the active release. 11090301 is 11.9.3,
+# already uploaded to Play. Play refuses a release whose only artifact has a
+# lower version code than the one it replaces, so this code can never ship alone.
+#
+# UPDATE THIS when a new 11.9.x build replaces 11.9.3 on Play.
+#
+# Override for one run with retain:<codes> on the command line or the
+# PLAY_RETAINED_VERSION_CODES environment variable (comma separated), and
+# switch it off with retain:none. See retained_version_codes.
+PLAY_RETAINED_VERSION_CODES = [11090301].freeze
+
 def repo_root
   ENV['PWD']
+end
+
+# The version codes to keep in the Play release for this run: retain: on the
+# command line wins, then PLAY_RETAINED_VERSION_CODES in the environment, then
+# the constant above. "none" (or false/off/0) means carry nothing.
+def retained_version_codes(options)
+  # key? rather than ||: fastlane turns retain:false into the boolean false.
+  # A retain: given blank is a mistake to report, not a request for the default;
+  # an empty environment variable counts as not set.
+  if options.key?(:retain)
+    raw = options[:retain].to_s.strip
+  else
+    raw = ENV['PLAY_RETAINED_VERSION_CODES'].to_s.strip
+    return PLAY_RETAINED_VERSION_CODES.dup if raw.empty?
+  end
+  return [] if %w[none false off 0].include?(raw.downcase)
+
+  codes = raw.split(/[,\s]+/)
+  bad = codes.reject { |code| code.match?(/\A[1-9]\d*\z/) }
+  # Nothing parsed (blank, or only separators) is a typo, not retain:none.
+  if codes.empty? || !bad.empty?
+    UI.user_error!("retain: takes comma separated version codes or 'none', got '#{raw}'")
+  end
+  codes.map(&:to_i).uniq
+end
+
+# The newest build on a track is its highest version code: Play only accepts a
+# release whose build is newer than the one before it. A release can also list
+# the retained 11.9.x code, which is lower, and the order Play returns the
+# codes in is not ours to rely on.
+def newest_version_code(track)
+  version_code = google_play_track_version_codes(track: track).max
+  UI.user_error!("No version codes on the #{track} track") if version_code.nil?
+  version_code
+end
+
+# Promotes the release holding version_code from one track to another, with
+# the release's version codes set to exactly [version_code] + retain.
+#
+# This is supply's own promote (the run the supply action makes for
+# track_promote_to: its checks, changelogs from fastlane/metadata,
+# SUPPLY_VALIDATE_ONLY, the commit) with one step added. Supply copies the
+# source release as it is and ignores version_codes_to_retain on a promote, so
+# it can neither add a retained code the source release lacks nor drop one for
+# a retain:none run. The added step sets the codes on the promoted release, in
+# the same edit, before anything is committed.
+def promote_play_release(from:, to:, version_code:, rollout:, retain:)
+  require 'supply'
+  require 'supply/options'
+
+  version_codes = ([version_code] + retain).uniq
+  uploader = Class.new(Supply::Uploader) do
+    define_method(:promote_track) do
+      super()
+      track, release = fetch_track_and_release!(to, version_code)
+      UI.user_error!("Could not find the promoted release for #{version_code} on track '#{to}'") unless track && release
+
+      UI.message("Setting the version codes of the '#{to}' release to #{version_codes.join(', ')}...")
+      release.version_codes = version_codes
+      track.releases = [release]
+      client.update_track(to, track)
+    end
+  end
+
+  # fastlane runs lane code inside fastlane/ and its actions from the folder
+  # above, which is what the Appfile's credentials path is relative to.
+  Dir.chdir('..') do
+    Supply.config = FastlaneCore::Configuration.create(
+      Supply::Options.available_options,
+      # No uploads: a SUPPLY_AAB/SUPPLY_APK setting or a stray bundle in the
+      # checkout would send supply down its upload path instead of the promote.
+      { track: from, track_promote_to: to, rollout: rollout.to_s, version_code: version_code,
+        skip_upload_apk: true, skip_upload_aab: true }
+    )
+    uploader.new.perform_upload
+  end
 end
 
 def ci_keystore_path
@@ -95,6 +185,14 @@ end
 platform :android do
 
   # For Google Play
+  #
+  # 'promote' puts PLAY_RETAINED_VERSION_CODES (the 11.9.x build for devices
+  # below Android 10) in the production release next to the build being
+  # shipped. For a release that should carry something else:
+  #
+  #   fastlane promote retain:11090301,11090401
+  #   fastlane promote retain:none
+  #   PLAY_RETAINED_VERSION_CODES=none fastlane promote
 
   desc "Build and upload for pre-launch report"
   lane :publish do |options|
@@ -134,6 +232,9 @@ platform :android do
 
 	# Upload only the bundle: an apk built in the same run is left in the lane
 	# context, and supply refuses to send both.
+	# The retained 11.9.x code is added by 'promote', not here: supply writes
+	# release notes once per version code in the release, and the retained
+	# code has no changelog, so listing it would blank the new build's notes.
 	supply(aab: filename, mapping: mapping, track: 'internal', skip_upload_apk: true)
   end
 
@@ -145,14 +246,12 @@ platform :android do
 		rollout='0.2'
 	end
 
-    versions = google_play_track_version_codes(track: "internal")
-    version_code = versions[0]
-
-	supply(
-		track: 'internal',
-		track_promote_to: "production",
+	promote_play_release(
+		from: 'internal',
+		to: 'production',
+		version_code: newest_version_code('internal'),
 		rollout: rollout,
-		version_code: version_code
+		retain: retained_version_codes(options)
 	)
   end
 
@@ -164,13 +263,17 @@ platform :android do
 		UI.user_error!("Rollout must be specified")
 	end
 
-	versions = google_play_track_version_codes(track: "internal")
-    version_code = versions[0]
-
+	# Changing the rollout edits the production release in place, so the
+	# retained code it was promoted with stays in it. The release is found by
+	# the newest internal build's code, as this lane always has. No uploads: a
+	# SUPPLY_AAB/SUPPLY_APK setting or a stray bundle would turn this into an
+	# upload to production.
 	supply(
 		track: 'production',
 		rollout: rollout,
-		version_code: version_code
+		version_code: newest_version_code('internal'),
+		skip_upload_apk: true,
+		skip_upload_aab: true
 	)
   end
 

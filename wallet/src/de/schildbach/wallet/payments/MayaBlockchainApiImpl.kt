@@ -479,25 +479,26 @@ class MayaBlockchainApiImpl @Inject constructor(
                     // A wipe raised during the broadcast stops this here, before the bridge:
                     // reported maybe-sent by the enclosing hold.
                     currentCoroutineContext().ensureActive()
-                    // The mirrored reservation locks are deliberately NOT
-                    // cleared here. It looks like a leak — the deposit
-                    // succeeded, so why keep holding its inputs? — but
-                    // post-cutover the held dashj wallet never learns that
-                    // these outpoints were spent. If the display bridge below
-                    // returns NotBridged, that stale lock is the only thing
-                    // stopping the mixer from selecting a coin that is already
-                    // gone. Clearing them would trade a harmless stale lock for
-                    // a double-selected input, so leave them.
+                    // Before the cutover the deposit is bridged into the dashj wallet of record,
+                    // as every SDK send then is, so the confirmation screen and the tx list see it
+                    // at once, and the mirrored reservation locks are deliberately kept: should
+                    // the bridge fail, the stale lock keeps dashj's selection off a coin that is
+                    // already gone. Non-fatal: the funds ARE sent.
                     //
-                    // Synchronous display bridge (same mechanism as every SDK
-                    // send) so the confirmation screen's InstantSend watch and
-                    // the tx list see the deposit immediately. Non-fatal: the
-                    // funds ARE sent; without the bridge the tx appears on the
-                    // next display-sync tick.
+                    // After the cutover nothing is committed into dashj (the SDK owns L1; the
+                    // display rows come from the SDK), so the spent outpoints stay dashj spend
+                    // candidates for good, and a lock left on them would make the app-lock guard
+                    // refuse every later Max send and Max quote. They are released, as a plain or
+                    // BIP70 payment releases its own once broadcast.
                     if (refusedForItsWallet(confirmedOn) != null) {
                         // Sent, but the wallet that sent it is no longer installed: never commit
                         // it anywhere; it is still a sent deposit.
                         log.warn("maya swap deposit {} broadcast; its wallet is gone, not bridging it", result.value)
+                    } else if (sdkL1SendService.cutoverCommittedOrUnknown() != false) {
+                        runCatching { reservationLockMirror.setLocks(payment, locked = false) }
+                            .onFailure { log.warn("failed to clear the mirrored maya reservation locks", it) }
+                        // The send analytics the bridge logs before the cutover.
+                        bridgedTransactionFactory.logSendInBackground(result.value)
                     } else {
                         when (val bridged = bridgedTransactionFactory.bridge(result.value, originWallet = origin)) {
                             is BridgedTxResult.Bridged -> Unit

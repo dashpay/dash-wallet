@@ -531,6 +531,8 @@
     <string name="advanced_send_invalid_qr">Ce QR-code n\'est ni une adresse Dash ni une demande de paiement.</string>
     <string name="external_send_wrong_network">Cette adresse appartient à un autre réseau Dash.</string>
     <string name="external_send_invalid_address">Ce n\'est pas une adresse Dash ni un ID d\'identité valide.</string>
+    <string name="external_send_invalid_address_basic">Ce n\'est pas une adresse Dash valide.</string>
+    <string name="external_send_needs_advanced_mode">L\'envoi vers des adresses Platform et des identités nécessite le Mode avancé. Activez-le dans les Paramètres.</string>
     <string name="external_send_address_title">Adresse</string>
     <string name="external_send_address_label">Adresse DASH</string>
     <string name="external_send_address_placeholder">Saisissez l\'adresse</string>
@@ -582,6 +584,13 @@
     <string name="external_send_not_sent_still_confirming">Un paiement précédent est toujours en cours de confirmation. Rien n\'a été envoyé ; réessayez une fois qu\'il aura été confirmé.</string>
     <string name="external_send_not_sent_in_progress">Un autre paiement est toujours en cours d\'envoi. Rien n\'a été envoyé ; réessayez une fois qu\'il sera terminé.</string>
     <string name="external_send_not_sent_generic">Le paiement n\'a pas pu être effectué. Rien n\'a été envoyé.</string>
+    <string name="external_send_not_sent_contact_address_used">L\'adresse de paiement de ce contact a déjà été utilisée. Rien n\'a été envoyé ; confirmez à nouveau pour payer sa prochaine adresse.</string>
+    <string name="external_send_contact_checking">Vérification de %s…</string>
+    <string name="external_send_contact_resolving">Recherche de l\'adresse de paiement de votre contact…</string>
+    <string name="external_send_contact_resolve_failed">Impossible de trouver l\'adresse de paiement de votre contact. Rien ne sera envoyé tant qu\'elle n\'aura pas été trouvée.</string>
+    <string name="external_send_contact_not_contact">%s ne vous a pas envoyé de demande de contact, il n\'y a donc pas d\'adresse de contact à payer.</string>
+    <string name="external_send_contact_this_user">Cet utilisateur</string>
+    <string name="external_send_contact_unavailable">Impossible de vérifier si %s fait partie de vos contacts. Rien ne sera envoyé tant que ce n\'est pas vérifié.</string>
     <string name="external_send_not_sent_own_shielded_address">Vous ne pouvez pas envoyer à votre propre adresse blindée. Rien n\'a été envoyé.</string>
     <string name="external_send_ambiguous_title">Statut du paiement inconnu</string>
     <string name="external_send_not_sent_balance_changed">Votre solde a changé après votre confirmation. Rien n\'a été envoyé ; vérifiez le montant et réessayez.</string>
@@ -607,4 +616,10 @@
     <string name="crowdnode_withdrawal_reminder_message">Ces fonds doivent être retirés de CrowdNode. Vous pouvez transférer ces fonds vers ce portefeuille, ou bien vers un autre appareil via votre compte en ligne.</string>
     <string name="crowdnode_withdraw_funds">Retirer les fonds</string>
     <string name="dash_connect_revoke_access">Révoquer l\'accès</string>
+    <string name="incomplete_install_title">Installez Dash Wallet depuis Google Play</string>
+    <string name="incomplete_install_message">Il manque à cette copie de Dash Wallet des fichiers nécessaires pour fonctionner sur cet appareil. Cela peut arriver lorsque l\'application est copiée depuis un autre téléphone ou installée en dehors de Google Play.\n\nInstallez ou mettez à jour Dash Wallet depuis Google Play. Désinstaller l\'application supprime le portefeuille de cet appareil : ne la désinstallez que si vous avez votre phrase de récupération.</string>
+    <string name="incomplete_install_open_play">Ouvrir Google Play</string>
+    <string name="incomplete_install_play_unavailable">Impossible d\'ouvrir Google Play. Pour installer Dash Wallet, accédez à %s dans le Play Store ou dans un navigateur.</string>
+    <string name="incomplete_install_title_test_build">Installez une copie complète de cette compilation</string>
+    <string name="incomplete_install_message_test_build">Il manque à cette copie de Dash Wallet des fichiers nécessaires pour fonctionner sur cet appareil. Cela peut arriver lorsque l\'application est copiée depuis un autre téléphone ou extraite d\'un app bundle.\n\nInstallez une copie complète de cette compilation depuis l\'endroit où vous l\'avez obtenue. Désinstaller l\'application supprime le portefeuille de cet appareil : ne la désinstallez que si vous avez votre phrase de récupération.</string>
 </resources>

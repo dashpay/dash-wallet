@@ -61,7 +61,11 @@ class PrivateMemoDialog: OffsetDialogFragment(R.layout.dialog_private_memo) {
 
         binding.inputWrapper.counterMaxLength = PrivateMemoViewModel.MAX_MEMO_CHARS
         binding.memoInput.doAfterTextChanged {
-            viewModel.memo.value = it?.toString() ?: ""
+            val text = it?.toString() ?: ""
+            // The model's own value written back into the field is not an edit.
+            if (text != viewModel.memo.value) {
+                viewModel.onMemoEdited(text)
+            }
         }
 
         binding.continueBtn.setOnClickListener {
