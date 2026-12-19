@@ -715,6 +715,23 @@ lookup failed (not found, timed out, network or proof failure), which was strict
 
 No PR-side issue was found. The only defect seen is the Rust breadcrumb issue (#5501/#6912).
 
+### Device test, 2026-12-18 (rebased head with #1847)
+
+The results above stay as they were; they ran on the pre-rebase commits. This run used a build of `1ae34907d` (the
+port rebased onto `feat/kotlin-sdk-phase-2` with #1847, plus `c55167dfe`) on a Pixel 5 emulator (`Pixel_5_API_34_2`,
+API 34), testnet. The wallet was upgraded from a 12.0.3 build and was already past the cutover. Identity `9Hdp9vd…7QDZj`
+(username Fd3f3). The client was Yappr, sending `dashpay://connect` links. Every button was tapped by hand.
+
+| Step | Result | Verdict |
+|---|---|---|
+| Login | Approve added app keys 5 and 6 (login, ECDSA_HASH160) and 7 (Yappr's encryption key, ECDSA_SECP256K1, new because the identity had none). Publish re-read the identity (the #1847 check, success case): key 7 was live and the response was published, confirmed on attempt 1. The return-to-yap.pr dialog showed, Yappr signed in, and the private feed worked (encryption key 7 in use). | Pass |
+| Revoke (Disconnect) | The revoke logging from `f3d2a97d9` was seen on device for the first time: started (1 grant record), keys to disable [5, 6], identity update landed, response deleted, 1 grant settled, 0 unresolved. About 10 s. Encryption key 7 stays on the identity by design. | Pass |
+| Reconnect (#1847 case: the current encryption key is reused) | Approve added only keys 8 and 9 (login). Key 7 was sent again; no encryption key was registered. The publish re-read passed; the response was confirmed on attempt 2 (attempt 1 read too early). Yappr signed in, the private feed worked, no errors. | Pass |
+| App keys in the SDK's store | `DashPersistence` logged `IdentityKeyDerivationMismatchException` ("persisted WATCH-ONLY") for each added app key: the known SDK limit (dashpay/platform#5501 / #6912). | No impact on login |
+
+Covered by unit tests only, not on device: #1847's legacy-path key (no identity with one was available) and
+later-rotation key, a retry from a saved record, and the publish refusal on a disabled key or a changed identity.
+
 ## Testing
 
 - Unit: the existing DashConnect suites against a fake `ConnectPlatform`; a `ConnectSigner`
@@ -733,10 +750,14 @@ No PR-side issue was found. The only defect seen is the Rust breadcrumb issue (#
   show the refusal and change nothing.
 - Device, new path, 2026-12-13 (pre-rebase commits of this PR, testnet PV15; see
   [Port test results](#port-test-results-2026-12-13)). Passed after the cutover: login, the Connections list, revoke,
-  and the refusal of an opened `dash-key:` and `dash-st:` link. Still to do: reconnect; Reset Wallet and same-seed
-  restore; the pre-cutover checks (hidden row, unrecognised-QR error, not-supported toast); a scanned (QR)
-  `dash-key:`/`dash-st:` code; a group-bound request; and seeing the new revoke logging on device. Still open from
-  phase 0: a key registered on the legacy path.
+  and the refusal of an opened `dash-key:` and `dash-st:` link.
+- Device, new path, 2026-12-18 (rebased head `1ae34907d` with #1847, Pixel 5 emulator, API 34; see
+  [Device test, 2026-12-18](#device-test-2026-12-18-rebased-head-with-1847)). Passed: login with a new encryption
+  key, revoke with the new revoke logging seen, and reconnect reusing the current encryption key. Still to do on
+  device: Reset Wallet and same-seed restore; the pre-cutover checks (hidden row, unrecognised-QR error, not-supported
+  toast); a scanned (QR) `dash-key:`/`dash-st:` code; a group-bound request; and #1847's retry from a saved record and
+  publish refusal (disabled key, changed identity), which are unit-tested only. Still open from phase 0: a key
+  registered on the legacy path (no identity with one is available).
 - Token purchase on a live network: dropped 2026-12-08 (ADR-0080).
 
 ## Open questions
