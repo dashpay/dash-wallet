@@ -109,12 +109,22 @@ class GiftCardDetailsViewModelTest {
         )
     }
 
-    /** A poll reads the provider on an IO thread, so its answer arrives in real time. */
+    /**
+     * The ticker waits in virtual time, but a poll reads the provider on an IO thread and resumes in
+     * real time. Stepping both together means a poll that resumes late still has its next delay
+     * reached, so a ticker that is still running always polls again within a few steps.
+     */
+    private fun TestScope.step(times: Int = 1) = repeat(times) {
+        advanceTimeBy(100)
+        runCurrent()
+        Thread.sleep(10)
+        runCurrent()
+    }
+
     private fun TestScope.awaitState(viewModel: GiftCardDetailsViewModel, done: () -> Boolean) {
         val deadline = System.currentTimeMillis() + 5_000
         while (!done() && System.currentTimeMillis() < deadline) {
-            runCurrent()
-            Thread.sleep(10)
+            step()
         }
         assertTrue("state was ${viewModel.uiState.value}", done())
     }
@@ -123,7 +133,6 @@ class GiftCardDetailsViewModelTest {
         answerWith(status)
         val viewModel = viewModel()
         viewModel.init(txId)
-        advanceTimeBy(1_100) // the first poll is one second in
         awaitState(viewModel) { viewModel.uiState.value.status == status }
         return viewModel
     }
@@ -139,11 +148,9 @@ class GiftCardDetailsViewModelTest {
         // The message sends the buyer to CTX Support, so the report has to reach CTX
         assertEquals(ServiceName.CTXSpend, error.serviceName)
 
-        // Ten more poll periods pass without another read
-        advanceTimeBy(5_000)
-        runCurrent()
-        Thread.sleep(200)
-        runCurrent()
+        // Sixteen more poll periods pass without another read
+        step(80)
+        assertEquals(1, viewModel.uiState.value.queries)
         coVerify(exactly = 1) { ctxRepository.getGiftCard(orderId) }
     }
 
@@ -167,7 +174,6 @@ class GiftCardDetailsViewModelTest {
 
         assertEquals(false, viewModel.uiState.value.hasOrderEnded)
 
-        advanceTimeBy(600)
-        awaitState(viewModel) { viewModel.uiState.value.queries >= 2 }
+        awaitState(viewModel) { viewModel.uiState.value.queries >= 3 }
     }
 }
