@@ -382,7 +382,7 @@ class CutoverUiDataServiceTest {
         val r = record(net = -300_000, context = 1, direction = 2)
         val address = "tdash1" + "q".repeat(70) + "xyz123"
         val pending = planL1TxRow(
-            r, AssetLockKind.SHIELD_EXTERNAL, lockPending = true, lockStatusRaw = 2, shieldRecipientAddress = address
+            r, AssetLockKind.SHIELD_EXTERNAL, lockPending = true, lockStatusRaw = 2, lockRecipient = address
         )
         assertEquals(R.string.transaction_row_status_sending, pending.titleRes)
         assertEquals("the title says it: no extra Pending", -1, pending.statusRes)
@@ -393,13 +393,13 @@ class CutoverUiDataServiceTest {
         assertEquals(TxDisplayCacheEntry.FLAG_SENT or TxDisplayCacheEntry.FLAG_SHIELDED_SENT, pending.filterFlags)
         assertFalse(pending.isIncoming)
 
-        val sent = planL1TxRow(r, AssetLockKind.SHIELD_EXTERNAL, lockStatusRaw = 4, shieldRecipientAddress = address)
+        val sent = planL1TxRow(r, AssetLockKind.SHIELD_EXTERNAL, lockStatusRaw = 4, lockRecipient = address)
         assertEquals(R.string.transaction_row_status_sent, sent.titleRes)
         assertEquals("tdash1…xyz123", sent.routeLabelText)
         assertFalse(sent.signless)
 
         // The own-pool shield in the same shape keeps the transfer look and its route.
-        val own = planL1TxRow(r, AssetLockKind.SHIELD, lockStatusRaw = 4, shieldRecipientAddress = address)
+        val own = planL1TxRow(r, AssetLockKind.SHIELD, lockStatusRaw = 4, lockRecipient = address)
         assertEquals(R.string.transaction_row_internal_transfer, own.titleRes)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, own.iconType)
         assertTrue(own.signless)
@@ -407,11 +407,95 @@ class CutoverUiDataServiceTest {
         assertEquals(R.string.transaction_route_transparent_to_shielded, own.routeLabelRes)
     }
 
+    /**
+     * D-71S4-02: a Core → someone else's identity top-up read "Topup Fee". dashwallet-ios #1519:
+     * "Sending" until Platform consumed the lock, "Sent" after, the shortened identity id as the
+     * pill, the sent arrow, the lock amount (unchanged), the plain Sent category.
+     */
+    @Test
+    fun rowPlan_externalIdentityTopUp_isASendingThenSentPayment() {
+        val identity = "EeEuq3" + "x".repeat(32) + "fs17jG"
+        for (direction in listOf(2, 1)) { // INTERNAL, and the store walker's OUTGOING correction
+            val r = record(net = -1_000_000, context = 1, direction = direction)
+            val pending = planL1TxRow(
+                r, AssetLockKind.TOPUP_EXTERNAL, lockPending = true, lockStatusRaw = 2, lockRecipient = identity
+            )
+            assertEquals(R.string.transaction_row_status_sending, pending.titleRes)
+            assertEquals("the title says it: no extra Pending", -1, pending.statusRes)
+            assertEquals("EeEuq3…fs17jG", pending.routeLabelText)
+            assertFalse(pending.signless)
+            assertEquals(TxDisplayCacheEntry.ICON_SENT, pending.iconType)
+            assertEquals(TxDisplayCacheEntry.BG_SENT, pending.iconBgType)
+            assertEquals(TxDisplayCacheEntry.FLAG_SENT, pending.filterFlags)
+            assertFalse(pending.isIncoming)
+
+            val sent = planL1TxRow(r, AssetLockKind.TOPUP_EXTERNAL, lockStatusRaw = 4, lockRecipient = identity)
+            assertEquals(R.string.transaction_row_status_sent, sent.titleRes)
+            assertEquals("EeEuq3…fs17jG", sent.routeLabelText)
+            // The amount is the one the own top-up row shows: the lock's (unchanged).
+            assertEquals(planL1TxRow(r, AssetLockKind.TOPUP, lockStatusRaw = 4).valueDuffs, sent.valueDuffs)
+        }
+    }
+
+    @Test
+    fun rowPlan_ownAndUndecidedIdentityTopUp() {
+        val r = record(net = -1_000_000, context = 1, direction = 2)
+        val identity = "EeEuq3" + "x".repeat(32) + "fs17jG"
+        // Own (or no recorded recipient): unchanged "Topup Fee", no pill, Pending while in flight.
+        val own = planL1TxRow(r, AssetLockKind.TOPUP, lockPending = true, lockStatusRaw = 2, lockRecipient = identity)
+        assertEquals(R.string.dashpay_topup_fee, own.titleRes)
+        assertEquals(R.string.transaction_row_status_pending, own.statusRes)
+        assertNull(own.routeLabelText)
+        assertEquals(R.string.dashpay_topup_fee, assetLockTitleRes(AssetLockKind.TOPUP))
+        // Undecided: "Identity transfer", signed, with the pill.
+        val undecided = planL1TxRow(r, AssetLockKind.TOPUP_UNDECIDED, lockStatusRaw = 4, lockRecipient = identity)
+        assertEquals(R.string.transaction_row_identity_transfer, undecided.titleRes)
+        assertEquals("EeEuq3…fs17jG", undecided.routeLabelText)
+        assertFalse(undecided.signless)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, undecided.iconType)
+        assertEquals(R.string.transaction_row_identity_transfer, assetLockTitleRes(AssetLockKind.TOPUP_UNDECIDED))
+    }
+
+    @Test
+    fun syncPlan_externalIdentityTopUpCachedAsTopupFee_isRelabelledAsASend() {
+        val r = outgoingAssetLock(firstByte = 0x56)
+        val existing = cacheEntry(rowId = r.txidHex, title = resolve(R.string.dashpay_topup_fee))
+        val identity = "EeEuq3" + "x".repeat(32) + "fs17jG"
+        val plan = planL1DisplaySync(
+            listOf(r), mapOf(existing.rowId to existing), emptySet(), resolve, now,
+            kindByTxid = mapOf(r.txidHex to AssetLockKind.TOPUP_EXTERNAL),
+            lockStatusByTxid = mapOf(r.txidHex to 4),
+            lockRecipientByTxid = mapOf(r.txidHex to identity)
+        )
+        val row = plan.updates.single()
+        assertEquals(resolve(R.string.transaction_row_status_sent), row.title)
+        assertEquals("EeEuq3…fs17jG", row.routeLabel)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
+        assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
+        assertTrue(plan.notifyIncoming.isEmpty())
+    }
+
+    @Test
+    fun syncPlan_externalIdentityTopUpInsert_isBornSending_withTheIdentityPill() {
+        val r = record(firstByte = 0x57, net = -1_000_000, context = 1, direction = 2)
+        val identity = "EeEuq3" + "x".repeat(32) + "fs17jG"
+        val plan = planL1DisplaySync(
+            listOf(r), emptyMap(), emptySet(), resolve, now,
+            kindByTxid = mapOf(r.txidHex to AssetLockKind.TOPUP_EXTERNAL),
+            lockStatusByTxid = mapOf(r.txidHex to 1),
+            lockRecipientByTxid = mapOf(r.txidHex to identity)
+        )
+        val row = plan.inserts.single()
+        assertEquals(resolve(R.string.transaction_row_status_sending), row.title)
+        assertEquals("EeEuq3…fs17jG", row.routeLabel)
+        assertEquals("", row.statusText)
+    }
+
     @Test
     fun rowPlan_undecidedShieldLock_isShieldedTransfer_signed() {
         val r = record(net = -300_000, context = 1, direction = 2)
         val plan = planL1TxRow(
-            r, AssetLockKind.SHIELD_UNDECIDED, lockStatusRaw = 4, shieldRecipientAddress = "tdash1abcdefghijklmnop"
+            r, AssetLockKind.SHIELD_UNDECIDED, lockStatusRaw = 4, lockRecipient = "tdash1abcdefghijklmnop"
         )
         assertEquals(R.string.transaction_row_shielded_transfer, plan.titleRes)
         assertEquals("tdash1…klmnop", plan.routeLabelText)
@@ -435,7 +519,7 @@ class CutoverUiDataServiceTest {
             listOf(r), mapOf(existing.rowId to existing), emptySet(), resolve, now,
             kindByTxid = mapOf(r.txidHex to AssetLockKind.SHIELD_EXTERNAL),
             lockStatusByTxid = mapOf(r.txidHex to 4),
-            shieldRecipientByTxid = mapOf(r.txidHex to address)
+            lockRecipientByTxid = mapOf(r.txidHex to address)
         )
         val row = plan.updates.single()
         assertEquals(resolve(R.string.transaction_row_status_sent), row.title)
@@ -455,7 +539,7 @@ class CutoverUiDataServiceTest {
             listOf(r), emptyMap(), emptySet(), resolve, now,
             kindByTxid = mapOf(r.txidHex to AssetLockKind.SHIELD_EXTERNAL),
             lockStatusByTxid = mapOf(r.txidHex to 1),
-            shieldRecipientByTxid = mapOf(r.txidHex to address)
+            lockRecipientByTxid = mapOf(r.txidHex to address)
         )
         val row = plan.inserts.single()
         assertEquals(resolve(R.string.transaction_row_status_sending), row.title)

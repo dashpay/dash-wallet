@@ -1942,6 +1942,41 @@ class ExternalSendServiceImplTest {
         assertEquals(List(CoreTopUpRoute.entries.size + 1) { "coreTopUpRoute" }, source.calls)
     }
 
+    /**
+     * D-71S4-04: Core → an identity the wallet does not manage reads its route from the external
+     * top-up's resume gate, so the amount page holds a new lock to the minimum before confirm and
+     * PIN, as it does for the own identity.
+     */
+    @Test
+    fun coreTopUpRoute_ofAnIdentityTheWalletDoesNotManage_isTheExternalTopUpsOwn() = runBlocking {
+        val source = source()
+        val service = service(source)
+        // The managed top-up cannot tell an identity it does not manage.
+        source.topUpRoute = { CoreTopUpRoute.UNKNOWN }
+
+        assertEquals(CoreTopUpRoute.NEW_LOCK, service.coreTopUpRoute(otherIdBase58))
+        assertTrue(otherId.contentEquals(source.lastLockQueryId))
+        assertEquals(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS), coreTopUpMinimumAmount(SendBalance.CORE, SendBalance.IDENTITY, CoreTopUpRoute.NEW_LOCK))
+
+        // An unresolved lock recording the identity is resumed at any amount.
+        source.externalLocks = { listOf(externalLock(1)) }
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, service.coreTopUpRoute(otherIdBase58))
+
+        // The own identity whose route is unknown stays unknown: never the external gate.
+        source.lastLockQueryId = null
+        assertEquals(CoreTopUpRoute.UNKNOWN, service.coreTopUpRoute(ownIdBase58))
+        assertNull(source.lastLockQueryId)
+
+        // Unreadable lock list or managed set: unknown, never a minimum.
+        source.externalLocks = { throw java.io.IOException("sdk") }
+        assertEquals(CoreTopUpRoute.UNKNOWN, service.coreTopUpRoute(otherIdBase58))
+        source.externalLocks = { emptyList() }
+        source.managedRead = { throw java.io.IOException("sdk") }
+        assertEquals(CoreTopUpRoute.UNKNOWN, service.coreTopUpRoute(otherIdBase58))
+        // A read only: nothing is sent.
+        assertTrue(source.calls.all { it == "coreTopUpRoute" })
+    }
+
     @Test
     fun identityLookups() = runBlocking {
         val service = service(source())

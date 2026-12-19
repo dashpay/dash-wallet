@@ -18,11 +18,14 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import kotlinx.coroutines.runBlocking
+import org.dashfoundation.dashsdk.persistence.entities.AssetLockEntity
 import org.dashfoundation.dashsdk.wallet.TrackedAssetLock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Date
 
 /**
  * Host-JVM tests for the transparent top-up pipeline's already-consumed
@@ -80,10 +83,16 @@ class SdkTransparentTopUpTest {
             return unresolvedLock()
         }
 
+        var lastTxidQueryIdentity: ByteArray? = null
+
         override suspend fun topUpAssetLockTxidDisplayHex(
             walletIdHex: String,
-            registrationIndex: Int
-        ): String? = builtLockTxid()
+            registrationIndex: Int,
+            identityId: ByteArray
+        ): String? {
+            lastTxidQueryIdentity = identityId
+            return builtLockTxid()
+        }
 
         override suspend fun topUpFromCore(
             walletIdHex: String,
@@ -356,6 +365,8 @@ class SdkTransparentTopUpTest {
         }
 
         assertEquals(SdkWriteResult.Broadcast(TopUpOutcome(55_000L, "cd".repeat(32))), result)
+        // The txid is looked up for the identity this top-up paid (D-71S4-01).
+        assertTrue(identityId.contentEquals(source.lastTxidQueryIdentity))
     }
 
     @Test
@@ -587,6 +598,52 @@ class SdkTransparentTopUpTest {
         assertTrue(
             lock(TrackedAssetLock.FundingType.IDENTITY_TOP_UP, unassigned = false)
                 .isOwnTopUpResumeCandidate(registrationIndex, identityId)
+        )
+    }
+
+    // ── D-71S4-01: the own top-up's lock, never an External Send top-up at the same index ──
+
+    private fun lockRow(
+        txidByte: Int,
+        type: TrackedAssetLock.FundingType,
+        recipient: ByteArray?,
+        createdAtMs: Long
+    ) = AssetLockEntity(
+        outPointHex = "%02x".format(txidByte).repeat(32) + ":0",
+        walletId = ByteArray(32),
+        transactionBytes = ByteArray(0),
+        fundingTypeRaw = type.raw,
+        identityIndexRaw = 0,
+        accountIndexRaw = 0,
+        amountDuffs = 1_000_000L,
+        statusRaw = 4,
+        createdAt = Date(createdAtMs),
+        updatedAt = Date(createdAtMs),
+        identityRecipientId = recipient
+    )
+
+    @Test
+    fun ownTopUpLockRow_skipsAnExternalTopUpOfAnotherIdentity_andTakesTheNewestOwn() {
+        val other = ByteArray(32) { 9 }
+        val bound = TrackedAssetLock.FundingType.IDENTITY_TOP_UP
+        val unbound = TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND
+        // QA run 71: the external top-up (another wallet's identity) came first, at index 0 too.
+        val external = lockRow(0x69, unbound, other, createdAtMs = 1_000L)
+        val ownOlder = lockRow(0x11, bound, null, createdAtMs = 500L)
+        val ownNew = lockRow(0x89, bound, null, createdAtMs = 2_000L)
+        assertEquals(ownNew, ownTopUpLockRow(listOf(external, ownOlder, ownNew), identityId))
+        assertEquals(ownOlder, ownTopUpLockRow(listOf(external, ownOlder), identityId))
+        // Only the external lock: no own lock, never the other identity's.
+        assertNull(ownTopUpLockRow(listOf(external), identityId))
+        // A bound lock recording another identity is not the own one either.
+        assertNull(ownTopUpLockRow(listOf(lockRow(0x22, bound, other, 3_000L)), identityId))
+        // An unbound lock counts only when it records the own identity.
+        val ownUnbound = lockRow(0x33, unbound, identityId.copyOf(), createdAtMs = 4_000L)
+        assertEquals(ownUnbound, ownTopUpLockRow(listOf(ownNew, ownUnbound, external), identityId))
+        assertNull(ownTopUpLockRow(listOf(lockRow(0x44, unbound, null, 5_000L)), identityId))
+        // Never another funding type.
+        assertNull(
+            ownTopUpLockRow(listOf(lockRow(0x55, TrackedAssetLock.FundingType.IDENTITY_REGISTRATION, null, 6_000L)), identityId)
         )
     }
 }

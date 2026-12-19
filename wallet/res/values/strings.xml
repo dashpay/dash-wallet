@@ -159,6 +159,8 @@
     <string name="transaction_row_shielded">Shielded</string>
     <!-- A Core → Shielded transaction to an address the wallet cannot tell is its own or someone else's -->
     <string name="transaction_row_shielded_transfer">Shielded transfer</string>
+    <!-- A Core → Identity top-up of an identity the wallet cannot tell is its own or someone else's -->
+    <string name="transaction_row_identity_transfer">Identity transfer</string>
     <!-- Transaction details heading: the Core asset lock of a send to a Shielded address, pool fee included -->
     <string name="transaction_details_amount_locked">Amount locked</string>
     <string name="transaction_date_unknown">Date unknown</string>

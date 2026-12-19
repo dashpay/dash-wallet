@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import org.bitcoinj.core.Sha256Hash
+import org.dashfoundation.dashsdk.persistence.entities.AssetLockEntity
 import org.dashfoundation.dashsdk.wallet.TrackedAssetLock
 import org.dashj.platform.dpp.identifier.Identifier
 import org.slf4j.LoggerFactory
@@ -88,6 +89,25 @@ internal fun TrackedAssetLock.isOwnTopUpResumeCandidate(registrationIndex: Int, 
         identityRecipient.let { it == null || it.contentEquals(identityId) }
 
 /**
+ * The asset lock of the own identity's top-up among [rows] (the bound wallet's `asset_locks` rows
+ * at the identity's registration index), or null. Only a top-up row
+ * ({IDENTITY_TOP_UP, IDENTITY_TOP_UP_NOT_BOUND}) that pays [identityId]: a bound row that records
+ * no recipient or [identityId], an unbound row only when it records [identityId]
+ * ([isOwnTopUpResumeCandidate]'s rule). An External Send top-up of someone else's identity is
+ * stored at the same index (0) and records that identity, so it never matches. Of the matches,
+ * the newest ([AssetLockEntity.createdAt]): the lock this top-up just built, not an earlier one.
+ */
+internal fun ownTopUpLockRow(rows: List<AssetLockEntity>, identityId: ByteArray): AssetLockEntity? =
+    rows.filter { row ->
+        val recipient = row.identityRecipientId
+        when (row.fundingTypeRaw) {
+            TrackedAssetLock.FundingType.IDENTITY_TOP_UP.raw -> recipient == null || recipient.contentEquals(identityId)
+            TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND.raw -> recipient?.contentEquals(identityId) == true
+            else -> false
+        }
+    }.maxByOrNull { it.createdAt.time }
+
+/**
  * Seam over the Kotlin SDK's identity-CREDITS (top-up) surface
  * ([org.dashfoundation.dashsdk.credits.IdentityCredits]), so the
  * resume-gate / no-double-broadcast orchestration in [SdkTransparentTopUp] is
@@ -137,8 +157,9 @@ internal interface TransparentTopUpSource {
 
     /**
      * RELIABLE post-success txid capture: the DISPLAY-order txid hex of the
-     * top-up asset lock ({IDENTITY_TOP_UP, IDENTITY_TOP_UP_NOT_BOUND}) the SDK
-     * persisted for [registrationIndex], or null when none is found. Reads the
+     * top-up asset lock of [identityId] the SDK persisted for [registrationIndex]
+     * ([ownTopUpLockRow]: never another identity's External Send top-up at the
+     * same index, the newest of its own), or null when none is found. Reads the
      * SDK's `asset_locks` Room table (which RETAINS consumed rows) rather than
      * the ELIGIBLE-ONLY native recovery surface ([unresolvedTopUpAssetLock])
      * that DROPS a lock the fresh top-up just consumed — the source of the
@@ -146,7 +167,7 @@ internal interface TransparentTopUpSource {
      * `"<display-txid>:<vout>"`, so the returned value needs no wire→display
      * conversion.
      */
-    suspend fun topUpAssetLockTxidDisplayHex(walletIdHex: String, registrationIndex: Int): String?
+    suspend fun topUpAssetLockTxidDisplayHex(walletIdHex: String, registrationIndex: Int, identityId: ByteArray): String?
 
     /**
      * PLAIN build: top up [identityId] with [amountDuffs] Core duffs from
@@ -223,15 +244,13 @@ internal class DashSdkTransparentTopUpSource(
 
     override suspend fun topUpAssetLockTxidDisplayHex(
         walletIdHex: String,
-        registrationIndex: Int
+        registrationIndex: Int,
+        identityId: ByteArray
     ): String? =
         service.databaseOrNull()?.assetLockDao()
             ?.observeByWalletAndIdentityIndex(walletId(walletIdHex), registrationIndex)
             ?.first()
-            ?.firstOrNull {
-                it.fundingTypeRaw == TrackedAssetLock.FundingType.IDENTITY_TOP_UP.raw ||
-                    it.fundingTypeRaw == TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND.raw
-            }
+            ?.let { ownTopUpLockRow(it, identityId) }
             ?.outPointHex?.substringBefore(':')
 
     override suspend fun topUpFromCore(
@@ -296,6 +315,8 @@ enum class CoreTopUpRoute {
     /**
      * Could not be told (no bound wallet, an identity the SDK does not manage, or a failed read):
      * the amount page applies no minimum and the send decides ([SdkTransparentTopUp.topUpTransparent]).
+     * [ExternalSendService.coreTopUpRoute] tells the route of an identity the wallet does not manage
+     * from the external top-up's own resume gate.
      */
     UNKNOWN
 }
@@ -821,7 +842,7 @@ class SdkTransparentTopUp internal constructor(
             // recovery query now DROPS it — read the retaining `asset_locks` Room
             // table instead (already display form, no displayHexOf conversion).
             val lockTxidDisplayHex = existingLock?.let { displayHexOf(it.outpointTxid) }
-                ?: source.topUpAssetLockTxidDisplayHex(walletId, ref.registrationIndex)
+                ?: source.topUpAssetLockTxidDisplayHex(walletId, ref.registrationIndex, ref.identityId)
             if (lockTxidDisplayHex != null) {
                 // Seed the kind in-memory FIRST (synchronous, same turn) so the
                 // first feed classification already reads "Topup"; the Room
