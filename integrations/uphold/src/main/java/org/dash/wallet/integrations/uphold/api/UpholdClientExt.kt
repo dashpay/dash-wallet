@@ -17,7 +17,8 @@
 
 package org.dash.wallet.integrations.uphold.api
 
-import android.content.SharedPreferences
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.dash.wallet.common.util.ensureSuccessful
 import org.dash.wallet.integrations.uphold.data.UpholdAddress
 import org.dash.wallet.integrations.uphold.data.UpholdCard
@@ -88,6 +89,7 @@ fun UpholdClient.getDashBalance(callback: UpholdClient.Callback<BigDecimal>) {
 }
 
 suspend fun UpholdClient.getAccessToken(code: String) {
+    loadPrefs()
     val response = service.getAccessToken(
         UpholdConstants.CLIENT_ID,
         UpholdConstants.CLIENT_SECRET,
@@ -157,7 +159,15 @@ suspend fun UpholdClient.getAllCards(): List<UpholdCard>? {
     }
 }
 
+/**
+ * Builds the encrypted prefs (a PBKDF2 key derivation) on the IO dispatcher,
+ * or waits there for the startup warm-up. Call it before reading the token on
+ * the caller's thread, which may be Main.
+ */
+private suspend fun UpholdClient.loadPrefs() = withContext(Dispatchers.IO) { warmUpPrefs() }
+
 suspend fun UpholdClient.revokeAccessToken() {
+    loadPrefs()
     val response = service.revokeAccessToken(accessToken)
     response.ensureSuccessful()
 
@@ -258,12 +268,6 @@ fun UpholdClient.storeAccessToken() {
     prefs.edit().putString(UpholdClient.UPHOLD_ACCESS_TOKEN, accessToken).apply()
 }
 
-fun UpholdClient.getStoredAccessToken(): String? {
-    return prefs.getString(UpholdClient.UPHOLD_ACCESS_TOKEN, null)
-}
-
+/** Reads no encrypted value, so it is safe on the main thread. */
 val UpholdClient.isAuthenticated: Boolean
-    get() = getStoredAccessToken() != null
-
-val UpholdClient.preferences: SharedPreferences
-    get() = prefs
+    get() = hasStoredAccessToken()
