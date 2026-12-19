@@ -1,9 +1,8 @@
 package de.schildbach.wallet.ui.more.connections
 
 import android.app.Application
+import de.schildbach.wallet.data.WalletData
 import de.schildbach.wallet.service.platform.IdentityRepository
-import de.schildbach.wallet.service.platform.PlatformService
-import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import io.mockk.*
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,7 +10,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.*
 import org.dashj.platform.dashpay.BlockchainIdentity
-import org.dashj.platform.dpp.identifier.Identifier
+import org.bitcoinj.core.Base58
+import org.dashfoundation.dashsdk.identity.SecurityLevel
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -22,11 +22,10 @@ import org.robolectric.annotation.Config
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
-@Config(application = Application::class, sdk = [29], manifest = Config.NONE,
-    shadows = [AppConnectKeyStateTest.ShadowSdkEnums::class])
+@Config(application = Application::class, sdk = [29], manifest = Config.NONE)
 class ConnectionExpiryTest {
-    private val service = mockk<PlatformService>(relaxed = true)
-    private val wallet = mockk<PlatformRepo>(relaxed = true)
+    private val platform = FakeConnectPlatform(identityId = id32(7), keys = mutableListOf())
+    private val wallet = mockk<WalletData>(relaxed = true)
     private val identities = mockk<IdentityRepository>(relaxed = true)
     private val config = mockk<DashConnectConfig>()
     private val identityFlow = MutableStateFlow<BlockchainIdentity?>(null)
@@ -38,17 +37,17 @@ class ConnectionExpiryTest {
 
     init {
         val identity = mockk<BlockchainIdentity>(relaxed = true)
-        every { identity.uniqueIdentifier } returns Identifier.from(ByteArray(32) { 7 })
+        every { identity.uniqueIdString } returns Base58.encode(id32(7))
         identityFlow.value = identity
         every { identities.blockchainIdentity } answers { identityFlow.value }
         every { identities.blockchainIdentityFlow } returns identityFlow
-        every { wallet.walletApplication.wallet!!.watchingKey.pubKey } returns ByteArray(33) { 1 }
+        every { wallet.wallet!!.watchingKey.pubKey } returns ByteArray(33) { 1 }
         every { config.observeGrants() } returns records
         every { config.observeConnections() } returns MutableStateFlow(emptyList())
         coEvery { config.getGrants() } answers { records.value }
-        every { service.platform.client.getPlatformTime(any()) } answers { platformTime() }
-        scope = AppConnectSession(service, wallet, identities, config).scope()
-        repository = PlatformDashConnectRepository(service, wallet, identities, config)
+        platform.blockTimeSource = { platformTime() }
+        scope = AppConnectSession(platform, { wallet.wallet }, { identities.blockchainIdentity?.uniqueIdString }, config).scope()
+        repository = PlatformDashConnectRepository(platform, wallet, identities, config)
         // Platform holds none of the recorded keys unless a test says otherwise.
         platformKeys()
     }
@@ -144,17 +143,16 @@ class ConnectionExpiryTest {
         assertEquals(6_000L, disconnected.updatedAt)
     }
 
-    private fun key(expiresAt: Long?, disabledAt: Long? = null) = org.dashj.platform.dpp.identity.IdentityPublicKey(7,
-        org.dashj.platform.sdk.KeyType.ECDSA_HASH160, org.dashj.platform.sdk.Purpose.AUTHENTICATION,
-        org.dashj.platform.sdk.SecurityLevel.HIGH, org.dashj.platform.dpp.identity.SingleContractBounds(
-            Identifier.from(ByteArray(32) { 9 })), ByteArray(20) { 7 }, false, expiresAt = expiresAt, disabledAt = disabledAt)
+    private fun key(expiresAt: Long?, disabledAt: Long? = null, id: Int = 7, data: Int = 7, bound: Boolean = true) =
+        appKey(id, if (bound) ConnectBounds.SingleContract(id32(9)) else ConnectBounds.SingleContract(id32(10)), budget = null,
+            expiry = expiresAt, data = ByteArray(20) { data.toByte() }, disabledAt = disabledAt, level = SecurityLevel.HIGH)
 
     private fun recordedGrant(savedExpiry: Long) = JSONObject().put("id", "$scope:app").put("scope", scope).put("app", "app")
-        .put("state", "active").put("keys", JSONArray(listOf(JSONObject(key(savedExpiry).toJSON()))))
+        .put("state", "active").put("keys", JSONArray(listOf(key(savedExpiry).toRecordJson())))
 
-    private fun platformKeys(vararg keys: org.dashj.platform.dpp.identity.IdentityPublicKey) {
-        every { service.platform.client.getIdentity(any(), true) } returns org.dashj.platform.dpp.identity.Identity(
-            Identifier.from(ByteArray(32) { 7 }), keys.toList(), 100, 0, 14)
+    private fun platformKeys(vararg keys: ConnectKey) {
+        platform.identityError = null
+        platform.keys = keys.toMutableList()
     }
 
     @Test fun `a key extended on Platform keeps the connection active until its new expiry`() = runTest {
@@ -176,9 +174,9 @@ class ConnectionExpiryTest {
         platformKeys(key(5_000, disabledAt = 1_500))
         assertEquals(ConnectionStatus.EXPIRED, repository.observeConnections { 2_000L }.first().single().status)
         // A different key in the recorded ID slot is not the recorded key.
-        platformKeys(org.dashj.platform.dpp.identity.IdentityPublicKey(7, org.dashj.platform.sdk.KeyType.ECDSA_HASH160,
-            org.dashj.platform.sdk.Purpose.AUTHENTICATION, org.dashj.platform.sdk.SecurityLevel.HIGH,
-            null, ByteArray(20) { 8 }, false, expiresAt = 5_000))
+        platformKeys(ConnectKey(7, org.dashfoundation.dashsdk.identity.KeyType.ECDSA_HASH160,
+            org.dashfoundation.dashsdk.identity.KeyPurpose.AUTHENTICATION, SecurityLevel.HIGH,
+            null, ByteArray(20) { 8 }, expiresAt = 5_000))
         assertEquals(ConnectionStatus.EXPIRED, repository.observeConnections { 2_000L }.first().single().status)
     }
 
@@ -192,37 +190,30 @@ class ConnectionExpiryTest {
     }
 
     @Test fun `a live key of the app the wallet has no record of keeps it from expiring`() = runTest {
-        val app = Identifier.from(ByteArray(32) { 9 }).toString()
+        val app = Base58.encode(id32(9))
         records.value = listOf(recordedGrant(1_000).put("id", "$scope:$app").put("app", app))
         // Registered elsewhere for the same contract: another key, still enabled and unexpired.
-        val other = org.dashj.platform.dpp.identity.IdentityPublicKey(8, org.dashj.platform.sdk.KeyType.ECDSA_HASH160,
-            org.dashj.platform.sdk.Purpose.AUTHENTICATION, org.dashj.platform.sdk.SecurityLevel.HIGH,
-            org.dashj.platform.dpp.identity.SingleContractBounds(Identifier.from(ByteArray(32) { 9 })),
-            ByteArray(20) { 8 }, false, expiresAt = 5_000)
+        val other = key(5_000, id = 8, data = 8)
         platformKeys(key(1_000), other)
         assertEquals(ConnectionStatus.ACTIVE, repository.observeConnections { 2_000L }.first().single().status)
     }
 
     @Test fun `a key without an expiry leaves the connection without one`() {
-        fun other(expiresAt: Long?) = org.dashj.platform.dpp.identity.IdentityPublicKey(8,
-            org.dashj.platform.sdk.KeyType.ECDSA_HASH160, org.dashj.platform.sdk.Purpose.AUTHENTICATION,
-            org.dashj.platform.sdk.SecurityLevel.HIGH, org.dashj.platform.dpp.identity.SingleContractBounds(
-                Identifier.from(ByteArray(32) { 9 })), ByteArray(20) { 8 }, false, expiresAt = expiresAt)
+        fun other(expiresAt: Long?) = key(expiresAt, id = 8, data = 8)
         assertEquals(5_000L, recordedTerms(listOf(key(5_000), other(3_000))).expiresAt)
         assertNull(recordedTerms(listOf(key(5_000), other(null))).expiresAt)
     }
 
     @Test fun `unreadable Platform never reports an expired connection`() = runTest {
         records.value = listOf(recordedGrant(1_000))
-        every { service.platform.client.getIdentity(any(), true) } throws IllegalStateException("unavailable")
+        platform.identityError = IllegalStateException("unavailable")
         assertEquals(ConnectionStatus.APPROVED, repository.observeConnections { 2_000L }.first().single().status)
     }
 
     @Test fun `a live connection is listed without reading Platform`() = runTest {
         records.value = listOf(recordedGrant(5_000))
-        val client = service.platform.client
         assertEquals(ConnectionStatus.ACTIVE, repository.observeConnections { 2_000L }.first().single().status)
-        verify(exactly = 0) { client.getIdentity(any(), any()) }
+        assertEquals(0, platform.identityReads)
     }
 
     @Test fun `unavailable identity never projects persisted grants as an empty list`() = runTest {
@@ -237,7 +228,7 @@ class ConnectionExpiryTest {
 
     @Test fun `unavailable wallet never projects a successful empty list`() = runTest {
         records.value = listOf(grant("app", 9_000))
-        every { wallet.walletApplication.wallet } returns null
+        every { wallet.wallet } returns null
         val error = assertThrows(IllegalStateException::class.java) {
             kotlinx.coroutines.runBlocking { repository.observeConnections { 0L }.first() }
         }

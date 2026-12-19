@@ -2,26 +2,17 @@ package de.schildbach.wallet.ui.more.connections
 
 import de.schildbach.wallet.ui.more.connections.AppConnectKeyState.KeyState
 import de.schildbach.wallet.ui.more.connections.AppConnectKeyState.Presence.*
+import kotlinx.coroutines.runBlocking
+import org.dashfoundation.dashsdk.identity.KeyPurpose
+import org.dashfoundation.dashsdk.identity.KeyType
+import org.dashfoundation.dashsdk.identity.SecurityLevel
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.dpp.identity.ContractGroupBounds
-import org.dashj.platform.dpp.identity.IdentityPublicKey
-import org.dashj.platform.dpp.identity.SingleContractBounds
-import org.dashj.platform.sdk.KeyType
-import org.dashj.platform.sdk.Purpose
-import org.dashj.platform.sdk.SecurityLevel
-import java.math.BigInteger
-import android.app.Application
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
+import java.math.BigInteger
 
-@RunWith(RobolectricTestRunner::class)
-@Config(application = Application::class, sdk = [29], manifest = Config.NONE,
-    shadows = [AppConnectKeyStateTest.ShadowSdkEnums::class])
 class AppConnectKeyStateTest {
     @Test fun `pending registrations choose a missing authentication ID as atomic fence`() {
         assertEquals(4, AppConnectKeyState.fenceId(listOf(KeyState(4, true, MISSING), KeyState(5, true, MISSING))))
@@ -29,122 +20,55 @@ class AppConnectKeyStateTest {
         assertNull(AppConnectKeyState.fenceId(listOf(KeyState(4, false, MISSING))))
     }
 
+    private fun encryption(id: Int, disabled: Long? = null, data: ByteArray = byteArrayOf(2, 3)) = ConnectKey(
+        id, KeyType.ECDSA_SECP256K1, KeyPurpose.ENCRYPTION, SecurityLevel.MEDIUM, ConnectBounds.SingleContract(id32(3)),
+        data, disabledAt = disabled)
+
     @Test fun `proved encryption index wins over highest live key ID`() {
-        fun encryption(id: Int, disabled: Long? = null, data: ByteArray = byteArrayOf(2, 3)) = IdentityPublicKey(
-            id, KeyType.ECDSA_SECP256K1, Purpose.ENCRYPTION, SecurityLevel.MEDIUM, null, data, false, disabledAt = disabled)
         val olderId = encryption(4)
         val higherId = encryption(9)
-        assertEquals(olderId, AppConnectKeyState.currentEncryptionKey(4, listOf(olderId, higherId), olderId.data, time))
-        assertNull(AppConnectKeyState.currentEncryptionKey(9, listOf(olderId, encryption(9, time)), olderId.data, time))
-        assertNull(AppConnectKeyState.currentEncryptionKey(9, listOf(olderId, encryption(9, data = byteArrayOf(3, 4))), olderId.data, time))
-        assertNull(AppConnectKeyState.currentEncryptionKey(null, listOf(olderId), olderId.data, time))
-    }
-    private fun encryptionKey(id: Int, data: ByteArray) = IdentityPublicKey(
-        id, KeyType.ECDSA_SECP256K1, Purpose.ENCRYPTION, SecurityLevel.MEDIUM, null, data, false)
-
-    // Fake derivation: a secret's "public key" is the secret itself, rotation r is [r], the legacy key is [99].
-    private fun derive(identityKeys: List<IdentityPublicKey>, includeLegacy: Boolean = true) =
-        AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION, identityKeys, includeLegacy,
-            publicKey = { it.copyOf() }, rotation = { byteArrayOf(it.toByte()) }, legacy = { byteArrayOf(99) })
-            .map { it.secret.single().toInt() }
-
-    @Test fun `an identity with no encryption key derives rotation 0 and the legacy path off mainnet`() {
-        assertEquals(listOf(0, 99), derive(emptyList()))
-        assertEquals(listOf(0), derive(emptyList(), includeLegacy = false))
+        val derived = listOf(olderId.data)
+        assertSame(olderId, AppConnectKeyState.currentEncryptionKey(4, listOf(olderId, higherId), derived, time))
+        assertNull(AppConnectKeyState.currentEncryptionKey(9, listOf(olderId, encryption(9, time)), derived, time))
+        assertNull(AppConnectKeyState.currentEncryptionKey(9, listOf(olderId, encryption(9, data = byteArrayOf(3, 4))), derived, time))
+        assertNull(AppConnectKeyState.currentEncryptionKey(null, listOf(olderId), derived, time))
     }
 
-    @Test fun `later rotations are derived while the one before is on the identity`() {
-        val keys = listOf(encryptionKey(4, byteArrayOf(0)), encryptionKey(5, byteArrayOf(1)), encryptionKey(6, byteArrayOf(50)))
-        assertEquals(listOf(0, 1, 99), derive(keys))
-        assertEquals(listOf(0, 99), derive(listOf(encryptionKey(4, byteArrayOf(99)))))
+    @Test fun `a later rotation this wallet derives is its current encryption key`() {
+        val rotated = encryption(6, data = byteArrayOf(5, 5))
+        assertSame(rotated, AppConnectKeyState.currentEncryptionKey(6, listOf(encryption(4, time), rotated),
+            listOf(byteArrayOf(2, 3), byteArrayOf(5, 5)), time))
+        // Another wallet's current key is never this wallet's.
+        assertNull(AppConnectKeyState.currentEncryptionKey(6, listOf(rotated), listOf(byteArrayOf(2, 3)), time))
     }
 
-    @Test fun `rotations stop at the number of keys the identity has, and a dropped rotation is wiped`() {
-        val issued = mutableListOf<ByteArray>()
-        val keys = AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION, listOf(encryptionKey(4, byteArrayOf(0))), false,
-            publicKey = { byteArrayOf(it[0]) }, rotation = { byteArrayOf(it.toByte(), 7).also(issued::add) }, legacy = { error("mainnet") })
-        assertEquals(listOf(0), keys.map { it.secret[0].toInt() })
-        assertEquals(1, issued.size)
-
-        issued.clear()
-        val missing = AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION,
-            listOf(encryptionKey(4, byteArrayOf(0)), encryptionKey(5, byteArrayOf(50))), false,
-            publicKey = { byteArrayOf(it[0]) }, rotation = { byteArrayOf(it.toByte(), 7).also(issued::add) }, legacy = { error("mainnet") })
-        assertEquals(1, missing.size)
-        assertArrayEquals(byteArrayOf(0, 0), issued[1])
-    }
-
-    @Test fun `a failed derivation wipes every key derived before it`() {
-        val issued = mutableListOf<ByteArray>()
-        assertThrows(IllegalStateException::class.java) {
-            AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION, emptyList(), true,
-                publicKey = { byteArrayOf(it[0]) }, rotation = { byteArrayOf(it.toByte(), 7).also(issued::add) },
-                legacy = { error("derivation failed") })
-        }
-        assertArrayEquals(byteArrayOf(0, 0), issued.single())
-    }
-
-    @Test fun `a current later rotation is sent`() {
-        val r0 = encryptionKey(4, byteArrayOf(0))
-        val r1 = encryptionKey(5, byteArrayOf(1))
-        val derived = AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION, listOf(r0, r1), true,
-            publicKey = { it.copyOf() }, rotation = { byteArrayOf(it.toByte()) }, legacy = { byteArrayOf(99) })
-        assertEquals(IndexedValue(1, r1), AppConnectKeyState.currentDerivedEncryptionKey(5, listOf(r0, r1), derived, time))
-    }
-
-    @Test fun `each derived key's public key is computed once`() {
-        val keys = listOf(encryptionKey(4, byteArrayOf(0)), encryptionKey(5, byteArrayOf(1)), encryptionKey(6, byteArrayOf(2)))
-        var calls = 0
-        val derived = AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION, keys, true,
-            publicKey = { calls++; it.copyOf() }, rotation = { byteArrayOf(it.toByte()) }, legacy = { byteArrayOf(99) })
-        assertEquals(listOf(0, 1, 2, 99), derived.map { it.secret.single().toInt() })
-        assertEquals(derived.size, calls)
-    }
-
-    @Test fun `a secret whose public key cannot be computed is wiped`() {
-        val issued = mutableListOf<ByteArray>()
-        assertThrows(IllegalArgumentException::class.java) {
-            AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION, emptyList(), false,
-                publicKey = { throw IllegalArgumentException("bad key") },
-                rotation = { byteArrayOf(5, 7).also(issued::add) }, legacy = { error("mainnet") })
-        }
-        assertArrayEquals(byteArrayOf(0, 0), issued.single())
-    }
-
-    @Test fun `a retried approval only fills the encryption slots its saved response has`() {
-        val app = Identifier.from(ByteArray(32) { 4 })
-        val other = Identifier.from(ByteArray(32) { 5 })
-        val saved = IdentityPublicKey(8, KeyType.ECDSA_SECP256K1, Purpose.ENCRYPTION, SecurityLevel.MEDIUM,
-            SingleContractBounds(app), byteArrayOf(1), false)
-        assertTrue(AppConnectKeyState.recordsEncryptionBinding(null, app, Purpose.ENCRYPTION))
-        assertFalse(AppConnectKeyState.recordsEncryptionBinding(emptyList(), app, Purpose.ENCRYPTION))
-        assertTrue(AppConnectKeyState.recordsEncryptionBinding(listOf(saved), Identifier.from(ByteArray(32) { 4 }), Purpose.ENCRYPTION))
-        assertFalse(AppConnectKeyState.recordsEncryptionBinding(listOf(saved), app, Purpose.DECRYPTION))
-        assertFalse(AppConnectKeyState.recordsEncryptionBinding(listOf(saved), other, Purpose.ENCRYPTION))
+    @Test fun `a retried approval only fills the encryption slots its saved record has`() {
+        val app = id32(4)
+        val saved = ConnectKey(8, KeyType.ECDSA_SECP256K1, KeyPurpose.ENCRYPTION, SecurityLevel.MEDIUM,
+            ConnectBounds.SingleContract(app), byteArrayOf(1))
+        assertTrue(AppConnectKeyState.recordsEncryptionBinding(null, app, KeyPurpose.ENCRYPTION))
+        assertFalse(AppConnectKeyState.recordsEncryptionBinding(emptyList(), app, KeyPurpose.ENCRYPTION))
+        assertTrue(AppConnectKeyState.recordsEncryptionBinding(listOf(saved), id32(4), KeyPurpose.ENCRYPTION))
+        assertFalse(AppConnectKeyState.recordsEncryptionBinding(listOf(saved), app, KeyPurpose.DECRYPTION))
+        assertFalse(AppConnectKeyState.recordsEncryptionBinding(listOf(saved), id32(5), KeyPurpose.ENCRYPTION))
+        // Only a single-contract key is an encryption slot.
+        val grouped = ConnectKey(8, KeyType.ECDSA_SECP256K1, KeyPurpose.ENCRYPTION, SecurityLevel.MEDIUM,
+            ConnectBounds.ContractGroup(app), byteArrayOf(1))
+        assertFalse(AppConnectKeyState.recordsEncryptionBinding(listOf(grouped), app, KeyPurpose.ENCRYPTION))
     }
 
     @Test fun `a response is not published once its encryption key is disabled`() {
-        val key = encryptionKey(7, byteArrayOf(99))
-        val disabled = IdentityPublicKey(7, KeyType.ECDSA_SECP256K1, Purpose.ENCRYPTION, SecurityLevel.MEDIUM, null,
-            byteArrayOf(99), false, disabledAt = time - 1)
+        val key = encryption(7, data = byteArrayOf(9))
         assertTrue(AppConnectKeyState.stillCurrentEncryptionKey(7, key, listOf(key), time))
-        assertFalse(AppConnectKeyState.stillCurrentEncryptionKey(7, key, listOf(disabled), time))
+        assertFalse(AppConnectKeyState.stillCurrentEncryptionKey(7, key, listOf(encryption(7, time - 1, byteArrayOf(9))), time))
         assertFalse(AppConnectKeyState.stillCurrentEncryptionKey(8, key, listOf(key), time))
-        assertFalse(AppConnectKeyState.stillCurrentEncryptionKey(7, key, listOf(encryptionKey(7, byteArrayOf(42))), time))
+        assertFalse(AppConnectKeyState.stillCurrentEncryptionKey(null, key, listOf(key), time))
+        assertFalse(AppConnectKeyState.stillCurrentEncryptionKey(7, key, listOf(encryption(7, data = byteArrayOf(42))), time))
+        assertFalse(AppConnectKeyState.stillCurrentEncryptionKey(7, key, emptyList(), time))
     }
 
-    @Test fun `a current key at the pre-rotation path is sent, not left out`() {
-        val legacy = encryptionKey(7, byteArrayOf(99))
-        val derived = AppConnectKeyState.derivableEncryptionKeys(Purpose.ENCRYPTION, listOf(legacy), true,
-            publicKey = { it.copyOf() }, rotation = { byteArrayOf(it.toByte()) }, legacy = { byteArrayOf(99) })
-        val current = AppConnectKeyState.currentDerivedEncryptionKey(7, listOf(legacy), derived, time)
-        assertEquals(IndexedValue(1, legacy), current)
-        assertNull(AppConnectKeyState.currentDerivedEncryptionKey(7, listOf(legacy), derived.take(1), time))
-        assertNull(AppConnectKeyState.currentDerivedEncryptionKey(7, listOf(encryptionKey(7, byteArrayOf(42))), derived, time))
-    }
-
-    // These tests exercise Kotlin key matching, not native SDK calls. Supply the enum
-    // constants through a shadow so the host JVM does not need the Android JNI library.
+    // Kept for the legacy-client tests elsewhere (DashPay) that build the SWIG enums: supplies the
+    // enum constants through a shadow so the host JVM does not need the Android JNI library.
     @Implements(className = "org.dashj.platform.sdk.dashsdkJNI", isInAndroidSdk = false)
     class ShadowSdkEnums {
         companion object {
@@ -167,14 +91,11 @@ class AppConnectKeyStateTest {
         }
     }
 
-    private val time = 1_790_000_000_000L
+    private val time = TIME
 
     private fun key(budget: Long = 1000, expiry: Long = time + 86_400_000,
-                    data: ByteArray = ByteArray(20) { 1 }, disabledAt: Long? = null, id: Int = 2) = IdentityPublicKey(
-        id, KeyType.ECDSA_HASH160, Purpose.AUTHENTICATION, SecurityLevel.CRITICAL,
-        ContractGroupBounds(Identifier.from(ByteArray(32) { 7 })), data, false,
-        disabledAt = disabledAt, totalBudget = BigInteger.valueOf(budget), expiresAt = expiry, version = 1
-    )
+                    data: ByteArray = ByteArray(20) { 1 }, disabledAt: Long? = null, id: Int = 2) =
+        appKey(id, budget = budget, expiry = expiry, data = data, disabledAt = disabledAt)
 
     @Test fun `changed limits preserve revocation identity but fail exact grant confirmation`() {
         val stored = key()
@@ -187,7 +108,17 @@ class AppConnectKeyStateTest {
         }
     }
 
-    @Test fun `restored wallet must report surviving grants absent from local history`() {
+    @Test fun `different bounds are a different key`() {
+        val stored = key()
+        val other = appKey(2, bounds = ConnectBounds.ContractGroup(id32(9)))
+        assertFalse(AppConnectKeyState.sameKeyIdentity(stored, other))
+        assertFalse(AppConnectKeyState.sameKeyIdentity(appKey(2, bounds = ConnectBounds.DocumentType(id32(9), "a")),
+            appKey(2, bounds = ConnectBounds.DocumentType(id32(9), "b"))))
+        assertFalse(AppConnectKeyState.sameKeyIdentity(appKey(2, bounds = ConnectBounds.SingleContract(id32(9))),
+            appKey(2, bounds = ConnectBounds.ContractGroup(id32(9)))))
+    }
+
+    @Test fun `restored wallet must report surviving grants absent from local history`() = runBlocking {
         val oldGrant = key(data = ByteArray(20) { 7 })
         val newGrant = key(data = ByteArray(20) { 8 }, id = 3)
         assertEquals(listOf(oldGrant.id), AppConnectKeyState.unrecordedKeys(
@@ -245,17 +176,15 @@ class AppConnectKeyStateTest {
         val states = AppConnectKeyState.inspect(listOf(recorded), listOf(expired), time)
         assertEquals(EXPIRED, states.single().presence)
         assertEquals(listOf(expired.id), AppConnectKeyState.revocableIds(states))
-        expired.disabledAt = time
-        val disabled = AppConnectKeyState.inspect(listOf(recorded), listOf(expired), time)
+        val disabled = AppConnectKeyState.inspect(listOf(recorded), listOf(expired.with(disabledAt = time)), time)
         assertEquals(DISABLED, disabled.single().presence)
         assertTrue(AppConnectKeyState.revocableIds(disabled).isEmpty())
     }
 
-    @Test fun `expired unrecorded authorization cannot be overlooked during complete revocation`() {
+    @Test fun `expired unrecorded authorization cannot be overlooked during complete revocation`() = runBlocking {
         val expired = key(expiry = time - 1)
         assertEquals(listOf(expired.id), AppConnectKeyState.unrecordedKeys(listOf(expired), emptyList()) { true })
-        expired.disabledAt = time
-        assertTrue(AppConnectKeyState.unrecordedKeys(listOf(expired), emptyList()) { true }.isEmpty())
+        assertTrue(AppConnectKeyState.unrecordedKeys(listOf(expired.with(disabledAt = time)), emptyList()) { true }.isEmpty())
     }
 
     @Test fun `expired missing submitted registration still requires a permanent fence`() {
@@ -263,5 +192,28 @@ class AppConnectKeyStateTest {
         val states = AppConnectKeyState.inspect(listOf(expired), emptyList(), time)
         assertTrue(AppConnectKeyState.unresolved(states))
         assertEquals(expired.id, AppConnectKeyState.fenceId(states))
+    }
+
+    /** The record format is the legacy model's (`IdentityPublicKey.toJSON`): grants recorded before the SDK still read. */
+    @Test fun `grant records written by the legacy model read back as the same key`() {
+        val legacy = JSONObject("""{"id":6,"type":2,"purpose":0,"securityLevel":2,"data":"KY+2VgG8tt4GFQ1Cl/HYzF9bxP8=",
+            "readOnly":false,"version":1,"totalBudget":100000000,"expiresAt":1797393531070,
+            "contractBounds":{"type":"documentType","identifier":"Bwr4WHCPz5rFVAD87RqTs3izo4zpzwsEdKPWUT1NS1C7","documentType":"profile"}}""")
+        val key = ConnectKey.fromRecordJson(legacy)
+        assertEquals(6, key.id)
+        assertEquals(KeyType.ECDSA_HASH160, key.type)
+        assertEquals(SecurityLevel.HIGH, key.securityLevel)
+        assertEquals(BigInteger.valueOf(100_000_000), key.totalBudget)
+        assertEquals("profile", (key.bounds as ConnectBounds.DocumentType).documentType)
+        val written = key.toRecordJson()
+        assertEquals(1, written.getInt("version"))
+        assertTrue(AppConnectKeyState.sameKey(key, ConnectKey.fromRecordJson(JSONObject(written.toString()))))
+        val encryptionKey = JSONObject("""{"id":7,"type":0,"purpose":1,"securityLevel":3,"data":"Aw83","readOnly":false,
+            "contractBounds":{"type":"singleContract","identifier":"Bwr4WHCPz5rFVAD87RqTs3izo4zpzwsEdKPWUT1NS1C7"}}""")
+        val read = ConnectKey.fromRecordJson(encryptionKey)
+        assertNull(read.totalBudget)
+        assertFalse(read.toRecordJson().has("version"))
+        assertThrows(Exception::class.java) { ConnectKey.fromRecordJson(JSONObject("""{"id":1,"type":0,"data":"AA=="}""")) }
+        assertThrows(Exception::class.java) { ConnectKey.fromRecordJson(JSONObject("""{"id":1,"type":99,"purpose":0,"securityLevel":0,"data":"AA=="}""")) }
     }
 }

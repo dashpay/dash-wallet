@@ -50,6 +50,7 @@ import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
+import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
@@ -561,7 +562,7 @@ class ExternalSendViewModel internal constructor(
         exchangeRates,
         savedState,
         AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
-        isConnectLink = { Constants.SUPPORTS_CONNECT && DashConnectUri.isConnectUri(it) },
+        isConnectLink = { ConnectAvailability.isEnabled && DashConnectUri.isConnectUri(it) },
         contactPayees = contactPayees
     )
 
