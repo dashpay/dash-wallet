@@ -6,13 +6,16 @@ enum class GiftCardStatus {
     UNPAID,
     PAID,
     FULFILLED,
-    REJECTED
+    REJECTED,
+
+    // CTX closed the order because its payment window ran out
+    EXPIRED
 }
 
 data class GiftCardInfo(
     val id: String,
     val merchantName: String? = "",
-    val status: GiftCardStatus = GiftCardStatus.UNPAID, // unpaid, paid, fulfilled, rejected
+    val status: GiftCardStatus = GiftCardStatus.UNPAID, // unpaid, paid, fulfilled, rejected, expired
     val barcodeUrl: String? = "",
     val barcodeFormat: BarcodeFormat? = null,
     val barcodeContent: String? = "",
