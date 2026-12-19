@@ -21,6 +21,13 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.room.Room
+import androidx.room.withTransaction
+import de.schildbach.wallet.database.dao.TransactionMetadataDocumentDao
+import de.schildbach.wallet.database.entity.TransactionMetadataDocument
+import de.schildbach.wallet.service.WalletTransactionMetadataProvider
+import de.schildbach.wallet.service.platform.PlatformSynchronizationService
+import org.dash.wallet.common.money.Coin
+import org.dash.wallet.common.transactions.TransactionCategory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.gson.JsonArray
@@ -108,18 +115,27 @@ class TxMetadataTiedRestoreTest {
         giftCardChallenge = "challenge", index = 0
     )
 
-    private fun legacyDocuments(identity: BlockchainIdentity, platform: Platform): List<TxMetadataDocument> {
+    private fun legacyDocuments(
+        identity: BlockchainIdentity, platform: Platform, conflicts: Boolean
+    ): List<TxMetadataDocument> {
         val contract = DataContract(mapOf("\$id" to contractId, "ownerId" to ByteArray(32), "documents" to hashMapOf<String, Any?>()))
         val cipher = KeyCrypterAESCBC()
         val codec = TxMetadata(platform)
-        return (1..101).map { index ->
+        return (1..if (conflicts) 102 else 101).map { index ->
             val version = if (index % 2 == 0) TxMetadataDocument.VERSION_CBOR else TxMetadataDocument.VERSION_PROTOBUF
             val keyIndex = 1 + version
             val encryptionIndex = 7 + version
             val key = cipher.deriveKey(
                 identity.privateKeyAtPath(keyIndex, TxMetadataDocument.childNumber, encryptionIndex, KeyType.ECDSA_SECP256K1, null)
             )
-            val items = if (index >= 100) listOf(
+            val items = if (conflicts && index >= 100) {
+                val tx = id(100).toBuffer()
+                listOf(when (index) {
+                    100 -> TxMetadataItem(tx, timestamp = null, memo = "page one")
+                    101 -> TxMetadataItem(tx, timestamp = null, memo = "page two")
+                    else -> TxMetadataItem(tx, timestamp = null, service = "independent")
+                })
+            } else if (index >= 100) listOf(
                 fullItem(index), TxMetadataItem(id(200).toBuffer(), timestamp = null),
                 TxMetadataItem(id(201).toBuffer(), timestamp = 0L, memo = "", index = 0)
             ) else listOf(TxMetadataItem(id(index).toBuffer(), timestamp = null, memo = "memo $index"))
@@ -134,6 +150,7 @@ class TxMetadataTiedRestoreTest {
     }
 
     private suspend fun withEncryptedFixtures(
+        conflicts: Boolean = false,
         check: suspend (TxMetadataTestEntryPoint, BlockchainIdentity, List<TxMetadataDocument>, NativeMnemonicBridge) -> Unit
     ) {
         Context.propagate(Context.getOrCreate(network))
@@ -148,7 +165,7 @@ class TxMetadataTiedRestoreTest {
         val app = EntryPointAccessors.fromApplication(context, TxMetadataTestEntryPoint::class.java)
         val platform = app.platformRepo().platform.platform
         val identity = BlockchainIdentity(platform, 0, wallet, auth).also { it.uniqueIdentifier = owner }
-        val docs = legacyDocuments(identity, platform)
+        val docs = legacyDocuments(identity, platform, conflicts)
         val phrase = checkNotNull(seed.mnemonicCode).joinToString(" ").toByteArray()
         val resolver = object : NativeMnemonicBridge() {
             override fun resolveMnemonicInto(walletId: ByteArray, out: ByteArray): Int {
@@ -160,6 +177,132 @@ class TxMetadataTiedRestoreTest {
             check(app, identity, docs, resolver)
         } finally {
             phrase.fill(0)
+        }
+    }
+
+    /** TM-09. Cursor order, not timestamp alone, determines the last supplied value. */
+    @Test
+    fun conflictingEditsAcrossPagesSurviveRetryAndLocalRemerge() = runBlocking {
+        withEncryptedFixtures(conflicts = true) { app, identity, docs, resolver ->
+            val tail = docs.takeLast(3).map { identity.decryptTxMetadata(it, null).single() }
+            assertEquals(listOf("page one", "page two", null), tail.map { it.memo })
+            assertEquals("independent", tail.last().service)
+            for (local in listOf(false, true)) {
+                for (interrupt in listOf(false, true)) {
+                    verifyConflict(app, docs, resolver, local, interrupt)
+                }
+            }
+        }
+    }
+
+    private suspend fun verifyConflict(
+        app: TxMetadataTestEntryPoint, docs: List<TxMetadataDocument>, resolver: NativeMnemonicBridge,
+        local: Boolean, interrupt: Boolean
+    ) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val run = UUID.randomUUID().toString()
+        val config = app.config()
+        val marker = longPreferencesKey("tx_metadata_restore_v2_$run")
+        val tx = TxId(id(100).toBuffer().reversedArray())
+        val expected = if (local) "local" else "page two"
+        val failure = IllegalStateException("interrupt inside document 101")
+        val order = docs.map { it.id }
+        var queuedId: Long? = null
+        suspend fun withDatabase(block: suspend (AppDatabase) -> Unit) {
+            val db = Room.databaseBuilder(context, AppDatabase::class.java, run).build()
+            try {
+                block(db)
+            } finally {
+                db.close()
+            }
+        }
+        suspend fun attempt(db: AppDatabase, stop: Boolean) {
+            val rows = db.transactionMetadataDao()
+            val queue = db.transactionMetadataCacheDao()
+            val stored = db.transactionMetadataDocumentDao()
+            val observed = object : TransactionMetadataDocumentDao by stored {
+                override suspend fun insert(transactionMetadata: TransactionMetadataDocument) {
+                    stored.insert(transactionMetadata)
+                    if (stop && transactionMetadata.id == order[100]) throw failure
+                }
+            }
+            val provider = WalletTransactionMetadataProvider(
+                rows, db.addressMetadataDao(), db.iconBitmapDao(), app.platformRepo().walletApplication,
+                db.giftCardDao(), db.transactionRecordsDao(), db.swapOrderDao(), queue, stored, config, app.metadataSource()
+            )
+            val restore = TxMetadataRestore(provider, queue, observed)
+            suspend fun sweep() = restore.restore(run, config) { since, progress ->
+                val cursors = mutableListOf<String?>()
+                val fetched = readTxMetadataPages(owner.toString(), since, progress) { _, _, limit, cursor ->
+                    assertEquals(100, limit)
+                    cursors += cursor
+                    val offset = if (cursor == null) 0 else {
+                        assertEquals(order[99], cursor)
+                        100
+                    }
+                    page(docs.drop(offset).take(limit).map(::row))
+                }
+                assertEquals(listOf(null, order[99]), cursors)
+                assertEquals(order, fetched.map { it.id })
+                assertTrue(fetched.all { it.updatedAt == TIME })
+                fetched.decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0, progress)
+            }
+            if (stop) {
+                assertSame(failure, runCatching { sweep() }.exceptionOrNull())
+                assertEquals(Result.FAILED, restore.status.value.result)
+                assertNull(config.getPreservingErrors(marker))
+                assertEquals(order.take(100), stored.load().map { it.id })
+                assertEquals(if (local) "local" else "page one", rows.load(tx)?.memo)
+                return
+            }
+            suspend fun verify() {
+                assertEquals(order, stored.load().map { it.id })
+                assertEquals(order.takeLast(3), stored.getTransactionMetadata(tx).map { it.id })
+                assertEquals("page two", stored.getTransactionMemo(tx))
+                assertEquals(expected, rows.load(tx)?.memo)
+                assertEquals("independent", rows.load(tx)?.service)
+                assertEquals(listOfNotNull(queuedId), queue.load().map { it.id })
+                if (local) {
+                    val edit = queue.load().single()
+                    assertEquals(tx, edit.txId)
+                    assertEquals("local", edit.memo)
+                    assertEquals(TIME + 1, edit.cacheTimestamp)
+                }
+            }
+            sweep()
+            assertEquals(if (interrupt) 2 else 102, restore.status.value.applied)
+            verify()
+            sweep()
+            assertEquals(0, restore.status.value.applied)
+            verify()
+            // Rebuild missing display fields from the persisted order, leaving local edits intact.
+            if (!local) rows.update(checkNotNull(rows.load(tx)).copy(memo = "", service = null))
+            val sync = app.platformSync() as PlatformSynchronizationService
+            repeat(2) {
+                sync.remergeStoredPlatformMetadata(stored.load(), queue, provider)
+                verify()
+            }
+        }
+        try {
+            withDatabase { db ->
+                db.withTransaction {
+                    for (i in 1..100) {
+                        val key = TxId(id(i).toBuffer().reversedArray())
+                        db.transactionMetadataDao().insert(TransactionMetadata(key, 1L, Coin.ZERO, TransactionCategory.Sent))
+                    }
+                    if (local) {
+                        db.transactionMetadataDao().updateMemo(tx, "local")
+                        db.transactionMetadataCacheDao().insertMemo(tx, "local", TIME + 1)
+                        queuedId = db.transactionMetadataCacheDao().load().single().id
+                    }
+                }
+                attempt(db, interrupt)
+            }
+            if (interrupt) withDatabase { attempt(it, false) }
+        } finally {
+            context.deleteDatabase(run)
+            config.remove(marker)
+            config.remove(booleanPreferencesKey("tx_metadata_memo_clears_$run"))
         }
     }
 

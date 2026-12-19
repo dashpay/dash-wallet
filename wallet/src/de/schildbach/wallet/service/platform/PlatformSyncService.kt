@@ -2043,44 +2043,11 @@ class PlatformSynchronizationService @Inject constructor(
                 dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_REMERGE_DONE, true)
                 return
             }
-            // A queued edit can deliberately clear a field. Do not re-merge stale history
-            // over it during the separate local repair of previously dropped rows.
-            val queued = transactionMetadataChangeCacheDao.getAllTransactionIds().toSet()
-            val byTx = docs.filterNot { it.txId in queued }.groupBy { it.txId }
-            log.info(
-                "TxMetadata re-merge: {} stored document row(s) across {} transaction(s)",
-                docs.size, byTx.size
-            )
-            var merged = 0
-            // One SDK batch for the transactions only the SDK store holds; see withBatchedImport.
-            transactionMetadataProvider.withBatchedImport(byTx.keys) {
-                for ((txId, rows) in byTx) {
-                    try {
-                        val item = mergeTransactionMetadataDocuments(txId.toSha256Hash(), rows)
-                        val metadata = TransactionMetadata(
-                            txId,
-                            item.sentTimestamp ?: 0,
-                            org.dash.wallet.common.money.Coin.ZERO,
-                            TransactionCategory.Invalid,
-                            item.taxCategory,
-                            item.currencyCode,
-                            item.rate,
-                            item.memo ?: "",
-                            service = item.service
-                        )
-                        transactionMetadataProvider.syncPlatformMetadata(txId, metadata, null, fillMissingOnly = true)
-                        merged++
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        log.info("TxMetadata re-merge skipped a row ({})", e.javaClass.simpleName)
-                    }
-                }
-            }
+            val merged = remergeStoredPlatformMetadata(docs, transactionMetadataChangeCacheDao, transactionMetadataProvider)
             dashPayConfig.set(DashPayConfig.TRANSACTION_METADATA_REMERGE_DONE, true)
             log.info(
-                "TxMetadata re-merge: merged {} of {} transaction(s) in {}",
-                merged, byTx.size, watch
+                "TxMetadata re-merge: merged {} transaction(s) in {}",
+                merged, watch
             )
         } catch (e: CancellationException) {
             throw e
@@ -2088,6 +2055,49 @@ class PlatformSynchronizationService @Inject constructor(
             // Flag deliberately left unset — retry on the next launch.
             log.warn("TxMetadata re-merge failed; will retry next launch ({})", e.javaClass.simpleName)
         }
+    }
+
+    /** Apply the same local repair to a snapshot in persisted document order. */
+    internal suspend fun remergeStoredPlatformMetadata(
+        docs: List<TransactionMetadataDocument>,
+        changes: TransactionMetadataChangeCacheDao,
+        provider: TransactionMetadataProvider
+    ): Int {
+        // A queued edit can deliberately clear a field. Do not re-merge stale history
+        // over it during the separate local repair of previously dropped rows.
+        val queued = changes.getAllTransactionIds().toSet()
+        val byTx = docs.filterNot { it.txId in queued }.groupBy { it.txId }
+        log.info(
+            "TxMetadata re-merge: {} stored document row(s) across {} transaction(s)",
+            docs.size, byTx.size
+        )
+        var merged = 0
+        // One SDK batch for the transactions only the SDK store holds; see withBatchedImport.
+        provider.withBatchedImport(byTx.keys) {
+            for ((txId, rows) in byTx) {
+                try {
+                    val item = mergeTransactionMetadataDocuments(txId.toSha256Hash(), rows)
+                    val metadata = TransactionMetadata(
+                        txId,
+                        item.sentTimestamp ?: 0,
+                        org.dash.wallet.common.money.Coin.ZERO,
+                        TransactionCategory.Invalid,
+                        item.taxCategory,
+                        item.currencyCode,
+                        item.rate,
+                        item.memo ?: "",
+                        service = item.service
+                    )
+                    provider.syncPlatformMetadata(txId, metadata, null, fillMissingOnly = true)
+                    merged++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.info("TxMetadata re-merge skipped a row ({})", e.javaClass.simpleName)
+                }
+            }
+        }
+        return merged
     }
 
     override suspend fun hasPendingTxMetadataToSave(): Boolean {
@@ -2216,6 +2226,7 @@ class PlatformSynchronizationService @Inject constructor(
         before: Long,
         saveAll: Boolean,
         shouldStop: () -> Boolean = { false },
+        beforeAcknowledge: (suspend (documentId: String) -> Unit)? = null,
         progressListener: (suspend (Int) -> Unit)? = null
     ): TxMetadataSaveInfo = metadataPublishMutex.withLock {
         if (!Constants.SUPPORTS_TXMETADATA) {
@@ -2273,7 +2284,9 @@ class PlatformSynchronizationService @Inject constructor(
                 owner, items, shouldStop,
                 beforeSubmit = { range, ciphertext -> journal.record(ciphertext, rows(range), fields) },
                 onNotSent = journal::clear
-            ) { _, range ->
+            ) { documentId, range ->
+                // A confirmed create still owns only the row versions captured before submission.
+                beforeAcknowledge?.invoke(documentId)
                 val confirmed = rows(range)
                 transactionMetadataChangeCacheDao.acknowledgeSnapshot(confirmed.associate { it.id to it.cacheTimestamp }, fields)
                 journal.clear()

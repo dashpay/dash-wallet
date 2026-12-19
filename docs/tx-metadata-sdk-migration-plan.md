@@ -628,6 +628,83 @@ The focused suite passed 423 wallet JVM tests, five codec tests and six Android 
 tests, including the local support-report privacy check. The memo-clear and Future testnet
 histories also passed readback after the merge.
 
+## TM-09 and TM-10 edit fixtures, 2026-12-18
+
+### TM-09 — conflicting edits across pages
+
+[TxMetadataTiedRestoreTest](../wallet/androidTest/de/schildbach/wallet/service/platform/sdk/TxMetadataTiedRestoreTest.kt)
+supplies controlled encrypted pages to the wallet's pager and decryptor. All 102 documents
+share an update timestamp. The first page ends with document 100 (CBOR, first memo). The
+exclusive cursor returns document 101 (protobuf, second memo), then 102 (CBOR, service only).
+All three refer to one transaction. The test checks the legacy decryptions and the exact
+document order used by the Android wallet. This tests the supplied order, without assuming a
+particular order for arbitrary live timestamp ties.
+
+| Restore path | Visible memo | Service | Queued edits |
+| --- | --- | --- | --- |
+| Clean | Second memo | Preserved | 0 |
+| Interrupt during 101 and reopen Room | Second memo | Preserved | 0 |
+| Clean with a newer local edit | Local memo | Preserved | 1 |
+| Interrupt during 101 with a newer local edit | Local memo | Preserved | 1 |
+
+The interrupted import rolls back document 101, leaves 100 committed and applies only the
+remaining two on retry. A repeat sweep applies zero. Two local re-merges preserve the results
+and the original queued row ID and timestamp. The remote history retains all three supplied
+edits exactly once. Each case uses its own temporary Room database.
+
+### TM-10 — edit while publishing
+
+[TxMetadataPublishEditTest](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataPublishEditTest.kt)
+uses a disposable, funded testnet wallet with Future off, an empty queue and no pending
+confirmation. The first two phases spend testnet credits. Use a fresh UUID for each new run.
+
+1. `edit` queues two synthetic memos large enough for separate documents. The first confirmed
+   create pauses before local acknowledgment. A second coroutine edits the first transaction.
+   The receipt must still reference the original row version. At the next confirmation only the
+   second original row and the later edit may remain. After both confirmations only the later
+   edit may remain.
+2. `publish` starts a new process and checks the retained row's ID, timestamp, value and the
+   two original documents before submitting the edit. The new receipt must name that exact row.
+   A subsequent empty save must do nothing.
+3. `verify` starts another process. It checks the three confirmed document IDs and exact
+   decrypted protobuf values, then imports them twice into an empty reader. The first pass
+   applies three documents and the second applies zero. The first transaction displays the
+   newer memo and the second retains its original memo. The queue and journal are empty.
+
+Testnet run `737723e6-0456-4a59-9014-8309b4ad1494` passed on 5.2.0-int05. The first attempt
+to publish the later edit stalled in the SDK's owner-history read before submission. After
+checking the call stack and absence of a create journal, we stopped that process and reran
+`publish`. The same queued edit and both original documents were present. Testnet returned
+exactly one copy of each of the three matching documents.
+
+| Batch | Testnet document |
+| --- | --- |
+| Original first memo | `FoffsjESyoaQ4GuDtXnyRoBXAD4LajEqdaXeg3oMWpgV` |
+| Original second memo | `466F2qYNcYstY2G6BnhDBXf8vmZFYHk77tA2p2jaPJaN` |
+| Later edit | `GdZrVMSoffZR1qeUduEk8gTSvn9gWQBMKZHA7m9f5beB` |
+
+### Running the fixtures
+
+Install the testnet debug app and instrumentation APKs. Set `ANDROID_SERIAL` to the disposable
+device. TM-09 runs independently. For TM-10 set `OWNER` to the bound testnet identity. Keep
+the same device, owner and UUID across all three processes. Stop on a failure and inspect the
+queue and journal before retrying. An absent document alone cannot prove a create was unsent.
+
+```sh
+runner=hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+pkg=de.schildbach.wallet.service.platform
+adb shell am instrument -w -e class "$pkg.sdk.TxMetadataTiedRestoreTest#conflictingEditsAcrossPagesSurviveRetryAndLocalRemerge" "$runner"
+
+run=$(uuidgen)
+echo "$run"
+for phase in edit publish verify; do
+  result=$(adb shell am instrument -w -e class "$pkg.TxMetadataPublishEditTest" \
+    -e editOwner "${OWNER:?Set the testnet identity}" -e editRun "$run" -e editPhase "$phase" "$runner") || break
+  printf '%s\n' "$result"
+  printf '%s\n' "$result" | grep -Fq 'OK (1 test)' || break
+done
+```
+
 ## Work list, in dependency order
 
 ### 1. Lock the compatibility contract and test fixtures
