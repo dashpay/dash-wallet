@@ -564,7 +564,10 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
             // An earlier payment's outcome is still unknown and its inputs could not be kept out
             // of this one. Nothing was sent; the order rows recorded for it are discarded by
             // payAndRecordOrder like any other unsent payment.
-            log.warn("purchaseGiftCard refused, an earlier payment is still being confirmed ({})", ex.javaClass.simpleName)
+            log.warn(
+                "purchaseGiftCard refused, an earlier payment is still being confirmed ({})",
+                ex.javaClass.simpleName
+            )
             hideLoading()
             if (isAdded) {
                 AdaptiveDialog.create(
