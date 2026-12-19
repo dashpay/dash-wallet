@@ -423,8 +423,10 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                 AdaptiveDialog.create(
                                     R.drawable.ic_error,
                                     getString(R.string.gift_card_purchase_failed),
-                                    // A keyed error (maintenance, kill switch) says more than "server error"
+                                    // A keyed error (maintenance, kill switch) says more than "server error":
+                                    // its translated text, else the provider's own, as in the generic dialog
                                     ex.errorKeyMessage?.let { getString(it) }
+                                        ?: ex.errorKeyText
                                         ?: getString(R.string.gift_card_server_error, serviceName),
                                     getString(R.string.button_close),
                                     if (ex.serviceName == ServiceName.CTXSpend) {
