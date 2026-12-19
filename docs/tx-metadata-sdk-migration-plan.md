@@ -1,6 +1,6 @@
 # txMetadata migration plan for `feat/kotlin-sdk-phase-2`
 
-**Updated:** 2026-12-17
+**Updated:** 2026-12-19
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
@@ -834,6 +834,60 @@ for phase in publish verify; do
   printf '%s\n' "$result" | grep -Fq 'OK (1 test)' || break
 done
 ```
+
+## TM-07 weekly scheduling, 2026-12-19
+
+**Partial on testnet.** The automatic timer and delayed confirmation were verified on
+disposable Pixel 9 emulators. A fresh weekly create still needs a funded testnet identity.
+
+| Scenario | Evidence |
+| --- | --- |
+| Recent and exactly seven days | The scheduler held two memos and one tax edit across two eligible transactions. The weekly check requires more than seven days. |
+| Eight days since last save | The real three-minute timer attempted one batch of two items. The SDK returned `MAYBE_SENT` (99). The next tick checked history without another create. |
+| Restart after the failed submission | Each of three separate fixtures had zero matching documents, all three rows intact, a pending receipt and the expired last-push time. The diagnostic run reported insufficient identity balance at the document put. No submission was replayed. |
+| Restart with a matching document | A staged receipt used the ciphertext of an existing synthetic legacy testnet document. The timer found that document, acknowledged the memo and tax rows and cleared the failure and receipt. Two scheduler checks one day into the new week held a later edit. History still contained exactly one matching document. |
+
+The [Room regression tests](../wallet/test/de/schildbach/wallet/service/platform/TxMetadataWeeklyScheduleTest.kt)
+use the production scheduler with a simulated SDK publisher. Before the fix, confirming the
+last batch from history left the previous save time expired. A later edit published a day
+into the new week. The recovered save now advances the timestamp when confirmation consumes
+the last eligible rows. An empty pass or an absent document leaves the timestamp alone.
+
+Both immediate and delayed confirmation passed locally. Three changes became one batch with
+two items. The next edit stayed queued across service recreation. With the ten-transaction
+setting, ten changes for nine IDs remained queued until the tenth ID arrived. The off and
+after-every settings also passed locally. The focused run passed 64 wallet and 5 codec tests,
+the testnet debug and focused instrumentation builds, and `ktlintCheck`.
+
+### Repeating the live check
+
+Use [TxMetadataWeeklyTest](../wallet/androidTest/de/schildbach/wallet/service/platform/TxMetadataWeeklyTest.kt)
+on an isolated testnet debug emulator. Start with a funded, bound identity, Future off, an
+empty queue and no pending receipt. The fresh run spends testnet credits. Use a new UUID
+per fixture and keep it across processes. The test changes the saved timestamp and leaves
+the device clock alone. Allow time for two three-minute ticks after the initial check.
+
+```sh
+run=$(uuidgen)
+runner=hashengineering.darkcoin.wallet_test.test/androidx.test.runner.AndroidJUnitRunner
+testClass=de.schildbach.wallet.service.platform.TxMetadataWeeklyTest
+weekly_phase() {
+  adb -s "${ANDROID_SERIAL:?Set the disposable emulator}" shell am instrument -w \
+    -e class "$testClass" -e weeklyPhase "$1" -e weeklyRun "$run" \
+    -e weeklyOwner "${OWNER:?Set the registered testnet identity}" "$runner"
+}
+for phase in weekly restart thresholds; do
+  result=$(weekly_phase "$phase") || break
+  printf '%s\n' "$result"
+  printf '%s\n' "$result" | grep -Fq 'OK (1 test)' || break
+done
+```
+
+If the weekly create is uncertain, stop and use `weekly_phase inspect` with the same UUID.
+Keep the pending receipt. For the independent recovery check use a separate clean clone,
+a new weekly UUID and the original synthetic legacy fixture's UUID as `-e weeklyLegacyRun`.
+Run `stageReceipt` then `recover` in separate processes. This checks an existing document
+and cannot establish the success of a fresh weekly create.
 
 ## Work list, in dependency order
 

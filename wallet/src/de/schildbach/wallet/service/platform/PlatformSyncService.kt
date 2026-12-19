@@ -2237,10 +2237,11 @@ class PlatformSynchronizationService @Inject constructor(
             0, transactionMetadataChangeCacheDao.getCachedItemsBefore(before).size
         )
         val journal = TxMetadataPublishJournal(dashPayConfig, owner)
+        var confirmedPending = false
         val reconciled = journal.reconcile(transactionMetadataChangeCacheDao) { hash ->
             checkingMetadataOwner.value = owner
             try {
-                sdkTxMetadataPublisher.hasPublished(owner, hash)
+                sdkTxMetadataPublisher.hasPublished(owner, hash).also { confirmedPending = it }
             } catch (e: DashSdkError) {
                 if (e.isRetryable) throw TxMetadataAwaitingConfirmation(e)
                 throw e
@@ -2261,7 +2262,9 @@ class PlatformSynchronizationService @Inject constructor(
             .map { it.selectFields(fields) }
             .filter { it.hasQueuedFields() }
         if (changes.isEmpty()) {
-            // Confirmation may have consumed the last rows without another create.
+            // Recovering the last batch completes the save without another create.
+            // A plain empty queue must never advance the weekly interval.
+            if (confirmedPending) config.set(DashPayConfig.LAST_METADATA_PUSH, System.currentTimeMillis())
             if (dashPayConfig.get(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED) == true) {
                 dashPayConfig.remove(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED)
             }
