@@ -14,6 +14,9 @@ on:
       - edited
       - synchronize
       - reopened
+      # The `bot` label skips the title check, so re-run when labels change.
+      - labeled
+      - unlabeled
 
 permissions:
   contents: read
@@ -68,13 +71,15 @@ jobs:
             deps
             claude
           requireScope: false
-          # Lowercase first letter, and no Jira key (MO-1111, NMA-..., DMD-...).
-          # Keep the key list in sync with JIRA_KEY in the commit-subjects job.
-          subjectPattern: ^(?![A-Z])(?!.*\b(?:MO|NMA|DMD)-[0-9]+\b).+$
+          # No uppercase first letter, no trailing period, and no Jira key
+          # (MO-1111, NMA-..., DMD-..., DW-...). Keep the key list in sync with
+          # JIRA_KEY in the commit-subjects job.
+          subjectPattern: ^(?![A-Z])(?!.*\b(?:MO|NMA|DMD|DW)-[0-9]+\b).*[^.]$
           subjectPatternError: |
             The subject "{subject}" in the pull request title "{title}"
-            must start with a lowercase letter and must not contain a Jira
-            key such as MO-1111. Put the Jira key in the PR description.
+            must not start with an uppercase letter, must not end with a
+            period, and must not contain a Jira key such as MO-1111. Put the
+            Jira key in the PR description.
           ignoreLabels: |
             bot
           wip: true
@@ -91,13 +96,26 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           # Keep in sync with subjectPattern in the pr-title job.
-          JIRA_KEY: '\b(MO|NMA|DMD)-[0-9]+\b'
+          JIRA_KEY: '\b(MO|NMA|DMD|DW)-[0-9]+\b'
         run: |
-          # Each line starts with the short SHA, so a subject can never be
-          # read as a workflow command (::...).
-          bad=$(gh api --paginate "repos/$REPO/pulls/$PR/commits" \
-            --jq '.[] | "\(.sha[0:9]) \(.commit.message | split("\n")[0])"' \
-            | grep -E "$JIRA_KEY" || true)
+          set -euo pipefail
+          # Fetch first, so an API failure fails the job instead of looking
+          # like "no matches". Each line starts with the short SHA, so a
+          # subject can never be read as a workflow command (::...).
+          subjects=$(gh api --paginate "repos/$REPO/pulls/$PR/commits" \
+            --jq '.[] | "\(.sha[0:9]) \(.commit.message | split("\n")[0])"')
+          if [ -z "$subjects" ]; then
+            echo "::error::Could not read the commits of this pull request."
+            exit 1
+          fi
+          # grep exits 1 when nothing matches, which is the passing case;
+          # any other non-zero status is a real error.
+          status=0
+          bad=$(printf '%s\n' "$subjects" | grep -E "$JIRA_KEY") || status=$?
+          if [ "$status" -gt 1 ]; then
+            echo "::error::grep failed with status $status."
+            exit 1
+          fi
           if [ -n "$bad" ]; then
             echo "::error::Commit subject lines must not contain a Jira key such as MO-1111. Move the key to the commit body (for example 'Jira: MO-1111') and reword these commits:"
             printf '%s\n' "$bad"

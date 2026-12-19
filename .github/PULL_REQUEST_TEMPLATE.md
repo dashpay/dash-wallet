@@ -1,4 +1,4 @@
-<!--- Provide a general summary of your changes in the Title above, include story number -->
+<!--- Provide a general summary of your changes in the Title above. Don't put the Jira story number in the title; list it below -->
 <!--- Remove sections that don't apply to this PR -->
 
 ## Issue being fixed or feature implemented

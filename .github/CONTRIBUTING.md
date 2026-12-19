@@ -20,8 +20,8 @@ For example, `fix(coinbase): keep the USDC address field when the keyboard close
 PR titles are checked by the [PR title workflow](workflows/pr-title.yml). PRs are
 squash-merged, so the PR title becomes the commit message on `master`.
 
-- The description starts with a lowercase letter and has no trailing period.
-- Don't put a Jira key (`MO-1111`, `NMA-...`, `DMD-...`) in the PR title or in the first
+- The description doesn't start with an uppercase letter and doesn't end with a period.
+- Don't put a Jira key (`MO-1111`, `NMA-...`, `DMD-...`, `DW-...`) in the PR title or in the first
   line of a commit message. Put it in the PR description or the commit body instead, for
   example `Jira: MO-1111`. CI checks the PR title and every commit's first line.
 - A breaking change gets `!` after the type or scope, as in `feat(dashpay)!: ...`.
