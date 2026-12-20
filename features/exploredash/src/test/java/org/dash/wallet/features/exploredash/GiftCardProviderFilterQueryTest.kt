@@ -175,6 +175,27 @@ class GiftCardProviderFilterQueryTest {
     }
 
     @Test
+    fun dashWithAProviderSubset_keepsDashMerchants() = runTest {
+        assertEquals(listOf("cr-fixed", "cr-flexible", "ctx-and-cr", "dash"), list(provider = CARDS_RELAY))
+        assertEquals(listOf("ctx-and-cr", "ctx-flexible", "dash"), list(provider = CTX))
+        assertEquals(listOf("cr-fixed", "ctx-and-cr", "dash"), list(provider = CARDS_RELAY, denomType = FIXED))
+    }
+
+    @Test
+    fun moreProviders_neverHideAMatchingMerchant() = runTest {
+        // ctx-and-cr is flexible on its merchant row, but its CardsRelay card is fixed.
+        val cardsRelayFixed = list(PaymentMethod.GIFT_CARD, CARDS_RELAY, FIXED)
+        val everyProviderFixed = list(PaymentMethod.GIFT_CARD, ALL_PROVIDERS, FIXED)
+
+        assertEquals(listOf("cr-fixed", "ctx-and-cr"), cardsRelayFixed)
+        assertEquals(listOf("cr-fixed", "cr-inactive", "ctx-and-cr", "piggy-fixed"), everyProviderFixed)
+        assertEquals(
+            listOf("cr-flexible", "ctx-and-cr", "ctx-flexible"),
+            list(PaymentMethod.GIFT_CARD, ALL_PROVIDERS, FLEXIBLE)
+        )
+    }
+
+    @Test
     fun countsAndPages_followTheSameRules() = runTest {
         val dao = database.merchantDao()
         val expected = listOf("cr-fixed", "ctx-and-cr")
