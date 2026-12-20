@@ -4,7 +4,45 @@
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
-**Status:** The migration branch includes wallet PR #1834 at `61f0a6f2724c`. Production restore uses int05 generic search and passes the last document ID to `startAfter` on each full page. The wallet derives each document’s AES key with the bound int05 wallet, decodes version 0 CBOR and version 1 protobuf, and commits each document in one Room transaction. The Android compatibility fixture compares 101 documents sharing one timestamp with the legacy wallet. The production publisher now uses the same key helper and int05 generic create. Both paths resolve the [managed SDK identity](#sdk-identity-and-key-selection-2026-12-17) independently of the legacy contact identity. Testnet checks passed in both directions. The legacy wallet decrypted an int05 upload, and a [fresh int05 seed restore](#legacy-testnet-write-and-fresh-int05-seed-restore-2026-12-16) recovered all 19 fields of a legacy upload. [Wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834)
+**Release status** — [PR #1859](https://github.com/dashpay/dash-wallet/pull/1859) stays in draft for
+[independent QA of eight Run 71 fixes](tx-metadata-run-71-retest.md) and durable SDK recovery.
+The branch includes [wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834).
+Both directions of Android compatibility passed on testnet. Restore uses int05
+`startAfter`, wallet-derived keys and atomic Room imports. Publishing uses
+`DocumentTransactions.create`. Both paths use the [managed SDK identity](#sdk-identity-and-key-selection-2026-12-17).
+
+## Verification summary
+
+On 2026-12-19, wallet `3d91a570ad48f4c354e70080c7f98f0a9e1da3fb` passed the
+unfiltered testnet debug unit suite and codec tests in 15m 16s. The SDK pin was
+`5.2.0-int05-20261214.014846-1`. GitHub's build and check jobs passed on that revision.
+
+| JVM suite | Discovered | Passed | Failed or errored | Skipped |
+| --- | ---: | ---: | ---: | ---: |
+| Wallet, 399 suites | 6,099 | 6,098 | 0 | 1 |
+| txMetadata codec, 2 suites | 5 | 5 | 0 | 0 |
+| Total | 6,104 | 6,103 | 0 | 1 |
+
+The wallet total includes 133 passing tests in 21 suites with “metadata” in the name.
+The existing [ignored blockchain sync test](../wallet/test/de/schildbach/wallet/util/viewModels/MainViewModelTest.kt#L367-L369)
+was the only skip. The native bridge has no JVM tests. Reproduce from the wallet root with
+
+```sh
+./gradlew --no-configuration-cache --no-daemon --max-workers=4 --continue --console=plain \
+  :wallet:test_testNet3DebugUnitTest --rerun :wallet:txmetadata-codec:test --rerun \
+  :wallet:txmetadata-native:test
+```
+
+The device results below come from successive branch revisions. Each section identifies
+the test conditions. Independent QA should record its own build and results.
+
+| Cases | Engineering result | Remaining coverage |
+| --- | --- | --- |
+| [TM-01–05](#tm-01-through-tm-05-on-testnet-2026-12-19) | Legacy ↔ int05, restart and same-signed upgrade passed. Three saves added three documents. A clean reader restored all 52, with 71 unique document–transaction pairs and zero skips. | Manual UI with three confirmed transactions and an unrestricted Past scan. The instrumented run used two confirmed transactions and a synthetic third ID. |
+| [TM-06, 08, 12](#tm-06-tm-08-and-tm-12-synthetic-gift-cards-2026-12-19) and [TM-07](#tm-07-weekly-scheduling-2026-12-19) | Filters, all 19 decoded fields, diagnostic privacy and scheduling passed, including the expired weekly interval. | Live protobuf and controlled CBOR passed. Archived CBOR with known plaintext is still unavailable. Room does not store `otherData`. |
+| [TM-09–10](#tm-09-and-tm-10-edit-fixtures-2026-12-18) and [TM-11](#tm-11c-and-tm-11d-reset-and-wallet-isolation-2026-12-18) | Tied edits, edits during publish, [memo clearing and reset](#run-71-memo-clear-and-reset-2026-12-18), interruption between batches and fresh-wallet isolation passed. | TM-11d still needs a second registered owner with encrypted history. |
+| [TM-13–16](#tm-13-through-tm-16-restore-rerun-2026-12-19) | Controlled pagination, interrupted imports, historical repair and isolated retries passed. | [Live pagination](#int05-mainnet-cursor-verification-2026-12-14) was verified separately. |
+| [TM-17–20](#tm-17-through-tm-20-on-testnet-2026-12-19) and TM-21 | TM-17–19 completed once per batch. TM-20 kept four edits and the journal pending after a completed lookup found no match. | TM-20 verified safe retention only. TM-21 requires [durable signed-transition replay](https://github.com/HashEngineering/dash-wallet-qa/blob/599b4f91eac45493ad8fc77d693f2ec0d3f7a7c1/docs/missing-kotlin-sdk/document-create-replay/dash-wallet.md) and wallet integration. Older hash-only journals still need a positive match. |
 
 ## Current state and decisions
 
@@ -15,7 +53,7 @@
 
 ## Int05 mainnet cursor verification, 2026-12-14
 
-[Platform #6779](https://github.com/dashpay/platform/pull/6779) merged on December 12. Wallet PR #1834 is open against `feat/kotlin-sdk-phase-2` and pins `org.dashj:dash-sdk-android:5.2.0-int05-20261214.014846-1`. The AAR used in the test had SHA-256 `84161c7ee3bce29112e65d59a35ac4509775af7e332d3de0b568d43d49bd8eff`, matching its Gradle module metadata. [PR #1834 build file](https://github.com/dashpay/dash-wallet/blob/02fcc61cf773f1b2503838f20d45dbae3c1da742/build.gradle#L20-L27)
+[Platform #6779](https://github.com/dashpay/platform/pull/6779) merged on December 12. At the time of this check, wallet PR #1834 was open against `feat/kotlin-sdk-phase-2` and pins `org.dashj:dash-sdk-android:5.2.0-int05-20261214.014846-1`. The AAR used in the test had SHA-256 `84161c7ee3bce29112e65d59a35ac4509775af7e332d3de0b568d43d49bd8eff`, matching its Gradle module metadata. [PR #1834 build file](https://github.com/dashpay/dash-wallet/blob/02fcc61cf773f1b2503838f20d45dbae3c1da742/build.gradle#L20-L27)
 
 An isolated arm64 Android app queried existing mainnet documents with the published AAR. The reference reader used the legacy 5.1.0 exclusive ID cursor. For each query, every int05 ID, owner, and timestamp matched the reference in order, with no repeated IDs.
 
@@ -1125,6 +1163,9 @@ Python syntax checks and `git diff --check` passed.
 
 ### 8. Verification and rollout gate
 
+- [x] Run the [full wallet testnet debug and codec unit suites](#verification-summary) without filters.
+- [ ] Independently [retest all eight Run 71 defects](tx-metadata-run-71-retest.md) on the candidate. Record the build, per-defect disposition and redacted evidence.
+- [ ] Complete the three-confirmed-transaction UI and full Past checks, then verify TM-11d with a different registered owner.
 - [x] Verify [legacy Android write → int05 seed restore](#legacy-testnet-write-and-fresh-int05-seed-restore-2026-12-16) and [int05 write → legacy Android read](#production-publisher-and-legacy-testnet-readback-2026-12-15) on testnet. Exercise restart, offline recovery and 101 documents sharing one timestamp. Replay of unresolved broadcasts remains a separate rollout gate.
 - [x] Verify encrypted document properties, the pending journal and [diagnostic privacy](#diagnostic-privacy-2026-12-16). Confirm that a damaged document does not prevent [later documents and pages](#restore-field-parity-2026-12-15) from being read.
 - [ ] Check Swift generic `documentList` with 101+ documents if this work changes the shared query FFI. Separately confirm any iOS txMetadata consumer can read documents written by the new Android codec before declaring cross-client write compatibility.
