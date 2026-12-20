@@ -919,6 +919,47 @@ a new weekly UUID and the original synthetic legacy fixture's UUID as `-e weekly
 Run `stageReceipt` then `recover` in separate processes. This checks an existing document
 and cannot establish the success of a fresh weekly create.
 
+## TM-01 through TM-05 on testnet, 2026-12-19
+
+The instrumented checks found no lost or duplicate edits. Three saves added
+three documents to the original 49. A separate reader rebuilt all 52 from
+testnet and found 71 unique (document ID, transaction ID) pairs. Five pairs
+belonged to this run, carrying seven field changes across three transactions.
+
+| Case | Observed result |
+| --- | --- |
+| TM-01 | With automatic saving off, two distinct notes (one Unicode) and the Transfer In and Transfer Out tax categories survived a force-stop and reopen on legacy A. The four changes remained queued. T3 stayed untouched and all 49 remote IDs stayed unchanged. |
+| TM-02 | Legacy Past saved the four changes in one document. B discovered the same owner from a fresh SDK seed binding. With empty metadata tables it fetched and applied 50 documents, skipped zero, matched T1 and T2 by ID and left T3 and the outgoing queue empty. |
+| TM-03 | B changed T1’s note and added T3’s note in one int05 save. A decrypted both edits, showed the new values in the transaction data and retained T2 and both tax categories. The 51 documents contained each expected batch once. |
+| TM-04 | After restarting B, both refreshes fetched two documents, applied zero and skipped zero. The 51 IDs, 70 unique stored pairs, settings and displayed-note data stayed unchanged. The queue and confirmation journal were empty. |
+| TM-05 | Legacy C queued a new T2 memo. After the in-place upgrade the owner, confirmed transaction IDs, settings, memo, queue row ID and timestamp matched before and after a 51-document refresh. Zero applied or skipped. Publishing added only the T2 memo. Restarting C and refreshing the independent reader again each applied zero, with no pending changes. |
+
+**Scope and setup.** The disposable Pixel 9 copies ran Android 16 arm64-v8a
+and `hashengineering.darkcoin.wallet_test`. The wallet had two confirmed
+transactions. T3 was a synthetic transaction ID. The run exercised the provider,
+Past publisher, restore service and transaction-list data with temporary Android
+instrumentation. Past was limited to explicitly queued edits to avoid publishing
+unrelated history. Manual UI checks with three confirmed transactions and the
+full Past history scan remain outside this run.
+
+The separate legacy snapshot initially held 68 pairs and lacked the latest
+T1 edit. Before staging the upgrade, a legacy refresh recovered it and a new
+process verified 70 pairs and no pending changes. C then used `adb install -r`
+without clearing data. Android retained the app ID and first install time.
+Only the separate reader B started the final verification with empty Room
+tables and a reset restore checkpoint. It applied 52 documents with zero skips,
+then refetched three and applied zero.
+
+| Debug build | Wallet revision | SDK | APK SHA-256 |
+| --- | --- | --- | --- |
+| Legacy 12.1.0 (12010004) | `v12.1.0` (`d0193cb31`) with test accessors | int04, legacy txMetadata | `19deaead84373b5ccf2279daa63183964e24eaff44605049442ceb7f4d92cf77` |
+| Candidate 12.1.1 (12010100) | `5079cfc53` | `5.2.0-int05-20261214.014846-1` | `8cafb310f31cf25d09c9b655e6892d8c024efc3e622e4bc6a61414b2baea3479` |
+
+Both builds used debug certificate SHA-256
+`67deff2f22cfd63749c2546e1ea61bdf88a8bbba5f7aa5fcb9020e272c401f34`.
+The distributed legacy APK had a different signer, so the upgrade used the
+legacy source build.
+
 ## TM-13 through TM-16 restore rerun, 2026-12-19
 
 All four cases passed on wallet `e1b8a71bb`, testnet debug 12.1.1 (12010100),
