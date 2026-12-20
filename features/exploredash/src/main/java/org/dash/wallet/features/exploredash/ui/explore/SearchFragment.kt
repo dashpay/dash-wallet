@@ -133,20 +133,15 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
         hideKeyboard()
 
         if (item is Merchant) {
-            lifecycleScope.launch {
-                viewModel.openMerchantDetails(item, true)
-                updateIsEnabled(item)
-            }
+            // the details screen refreshes the merchant when it opens (setupScreenTransitions)
+            lifecycleScope.launch { viewModel.openMerchantDetails(item, true) }
         } else if (item is Atm) {
             viewModel.openAtmDetails(item)
         }
     }
 
     private val merchantLocationsAdapter = MerchantsLocationsAdapter { merchant, _ ->
-        lifecycleScope.launch {
-            viewModel.openMerchantDetails(merchant)
-            updateIsEnabled(merchant)
-        }
+        lifecycleScope.launch { viewModel.openMerchantDetails(merchant) }
     }
 
     private val searchResultsDecorator: ListDividerDecorator by lazy {
@@ -615,12 +610,10 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
                             savedLocationsScrollPosition = firstVisiblePosition
                         }
 
-                        if (viewModel.selectedItem.value is Merchant) {
-                            launch {
-                                val merchant = viewModel.selectedItem.value as Merchant
-                                val updatedMerchant = dashSpendViewModel.updateMerchantDetailsForAllProviders(merchant)
-                                updateIsEnabled(updatedMerchant)
-                            }
+                        // the one refresh per opening of the details screen: providers' savings,
+                        // enabled state and denominations
+                        (viewModel.selectedItem.value as? Merchant)?.let { merchant ->
+                            launch { updateIsEnabled(merchant) }
                         }
                         transitToDetails()
                     }
@@ -967,7 +960,10 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
 
     private suspend fun updateIsEnabled(merchant: Merchant) {
         val updatedMerchant = dashSpendViewModel.updateMerchantDetailsForAllProviders(merchant)
-        viewModel.updateSelectedItem(updatedMerchant)
+        // a refresh that ends after the user opened another merchant must not bring this one back
+        if (viewModel.selectedItem.value === merchant) {
+            viewModel.updateSelectedItem(updatedMerchant)
+        }
     }
 
     private fun openMaps(item: SearchResult) {

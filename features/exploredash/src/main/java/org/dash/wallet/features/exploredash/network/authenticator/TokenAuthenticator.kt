@@ -99,10 +99,14 @@ class TokenAuthenticator(
             return@withLock currentAccessToken
         }
 
+        // read once: the retry must resend the token whose outcome is unknown, not whatever the
+        // store holds by then
+        val refreshToken = config.getSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN) ?: ""
+
         try {
             withContext(NonCancellable) {
                 val tokenResponse = try {
-                    getUpdatedToken()
+                    requestToken(refreshToken)
                 } catch (e: Exception) {
                     if (!retryUnconfirmedRefresh || !e.mayHaveSpentToken()) {
                         throw e
@@ -110,7 +114,7 @@ class TokenAuthenticator(
                     // the one retry CardsRelay honours, well inside its 60 second window
                     log.warn("token refresh outcome unknown ({}); retrying once", e::class.java.simpleName)
                     delay(retryDelay)
-                    getUpdatedToken()
+                    requestToken(refreshToken)
                 }
                 val accessToken = tokenResponse?.accessToken?.takeIf { it.isNotBlank() }
                     ?: return@withContext null
@@ -130,10 +134,8 @@ class TokenAuthenticator(
         }
     }
 
-    private suspend fun getUpdatedToken(): RefreshTokenResponse? {
-        val refreshToken = config.getSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN) ?: ""
-        return tokenApi.refreshToken(RefreshTokenRequest(refreshToken = refreshToken))
-    }
+    private suspend fun requestToken(refreshToken: String): RefreshTokenResponse? =
+        tokenApi.refreshToken(RefreshTokenRequest(refreshToken = refreshToken))
 
     private val Response.responseCount: Int
         get() {

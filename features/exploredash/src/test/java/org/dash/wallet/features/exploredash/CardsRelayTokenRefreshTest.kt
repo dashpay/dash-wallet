@@ -61,13 +61,22 @@ import kotlin.time.Duration
 class CardsRelayTokenRefreshTest {
     private lateinit var config: CardsRelayConfig
 
-    /** Plays [outcomes] in order: a response, or an exception to throw. Records the tokens sent. */
-    private class ScriptedTokenApi(vararg outcomes: Any) : CTXSpendTokenApi {
+    /**
+     * Plays [outcomes] in order: a response, or an exception to throw. Records the tokens sent, and
+     * runs [duringFirstCall] while the first request is in flight.
+     */
+    private class ScriptedTokenApi(
+        vararg outcomes: Any,
+        private val duringFirstCall: suspend () -> Unit = {}
+    ) : CTXSpendTokenApi {
         private val queue = ArrayDeque(outcomes.toList())
         val sent = mutableListOf<String?>()
 
         override suspend fun refreshToken(refreshTokenRequest: RefreshTokenRequest): RefreshTokenResponse {
             sent.add(refreshTokenRequest.refreshToken)
+            if (sent.size == 1) {
+                duringFirstCall()
+            }
             return when (val next = queue.removeFirst()) {
                 is Exception -> throw next
                 else -> next as RefreshTokenResponse
@@ -103,6 +112,17 @@ class CardsRelayTokenRefreshTest {
         CTXSpendException("CardsRelay error $status POST /refresh-token", ServiceName.CardsRelay, status, "{}")
 
     private suspend fun storedRefreshToken() = config.getSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN)
+
+    @Test
+    fun `the retry resends the token of the failed attempt, not a newer one`() = runTest {
+        val api = ScriptedTokenApi(
+            cardsRelay(503),
+            fresh,
+            duringFirstCall = { config.saveTokenState("other-access", "other-refresh") }
+        )
+        authenticator(api).refreshAccessToken()
+        assertEquals(listOf("old-refresh", "old-refresh"), api.sent)
+    }
 
     @Test
     fun `a 503 is retried once with the same token`() = runTest {
