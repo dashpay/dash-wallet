@@ -77,7 +77,9 @@
     <string name="explore_payment_dash">Dash</string>
     <string name="ctx_gift_cards">CTX gift cards</string>
     <string name="piggycards_gift_cards">Piggy Cards gift cards</string>
-    <string name="cardsrelay_gift_cards">CardsRelay gift cards</string>
+    <string name="ctx_provider_name" translatable="false">CTX</string>
+    <string name="piggycards_provider_name" translatable="false">Piggy Cards</string>
+    <string name="cardsrelay_provider_name" translatable="false">CardsRelay</string>
     <string name="explore_payment_gift_card">Gift card</string>
     <string name="explore_filter_gift_cards">Gift cards</string>
     <string name="explore_radius">Radius</string>

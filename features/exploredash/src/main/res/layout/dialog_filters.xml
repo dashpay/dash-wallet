@@ -187,9 +187,9 @@
                         android:layout_height="wrap_content"
                         android:checked="true"
                         android:drawablePadding="8dp"
-                        android:paddingVertical="16dp"
+                        android:paddingVertical="10dp"
                         android:drawableStart="@drawable/ic_ctx_logo_small"
-                        android:text="@string/ctx_gift_cards" />
+                        tools:text="@string/ctx_provider_name" />
 
                     <CheckBox
                         android:id="@+id/piggycards_option"
@@ -198,9 +198,9 @@
                         android:layout_height="wrap_content"
                         android:checked="true"
                         android:drawablePadding="8dp"
-                        android:paddingVertical="16dp"
+                        android:paddingVertical="10dp"
                         android:drawableStart="@drawable/ic_piggy_cards_small"
-                        android:text="@string/piggycards_gift_cards" />
+                        tools:text="@string/piggycards_provider_name" />
 
                     <CheckBox
                         android:id="@+id/cardsrelay_option"
@@ -209,9 +209,9 @@
                         android:layout_height="wrap_content"
                         android:checked="true"
                         android:drawablePadding="8dp"
-                        android:paddingVertical="16dp"
+                        android:paddingVertical="10dp"
                         android:drawableStart="@drawable/ic_cardsrelay_small"
-                        android:text="@string/cardsrelay_gift_cards" />
+                        tools:text="@string/cardsrelay_provider_name" />
                 </LinearLayout>
             </androidx.cardview.widget.CardView>
 
