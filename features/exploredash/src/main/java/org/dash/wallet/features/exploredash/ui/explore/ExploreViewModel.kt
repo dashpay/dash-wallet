@@ -802,8 +802,9 @@ class ExploreViewModel @Inject constructor(
                 val excludeProvider = getExcludeProvider()
                 data.filter { it.merchant != null }
                     .filter { merchantInfo ->
-                        // Filter out merchants that only have excluded providers
-                        if (excludeProvider.isBlank()) {
+                        // Filter out gift card merchants that only have excluded providers.
+                        // Dash merchants have no gift card providers and stay, as on the map.
+                        if (excludeProvider.isBlank() || merchantInfo.merchant?.paymentMethod == PaymentMethod.DASH) {
                             true
                         } else {
                             val merchant = merchantInfo.merchant!!
