@@ -325,6 +325,7 @@ class TxMetadataTiedRestoreTest {
             verifyFailedPageAndRetry(app, docs, resolver)
             val restored = documents.decryptTxMetadata(resolver, WALLET_ID, Network.TESTNET, 0)
             assertEquals(listOf(null, id(100).toString()), cursors)
+            assertEquals(105, restored.values.sumOf { it.size })
             assertEquals(docs.map { it.id }, restored.keys.map { it.id })
             assertEquals(setOf(TIME), restored.keys.map { it.updatedAt }.toSet())
             for ((doc, actual) in docs.zip(restored.values)) {
@@ -406,8 +407,8 @@ class TxMetadataTiedRestoreTest {
                 }
             }
             restore = TxMetadataRestore(provider, db.transactionMetadataCacheDao(), documents)
-            suspend fun sweep(fail: Boolean) = restore.restore(run, config) { since, progress ->
-                assertEquals(0L, since)
+            suspend fun sweep(fail: Boolean, expectedSince: Long = 0L) = restore.restore(run, config) { since, progress ->
+                assertEquals(expectedSince, since)
                 val fetched = readTxMetadataPages(owner.toString(), since, progress) { _, _, limit, cursor ->
                     if (cursor == null) {
                         assertEquals(0, restore.status.value.fetched)
@@ -447,10 +448,25 @@ class TxMetadataTiedRestoreTest {
             assertEquals(2, done.pages)
             assertEquals(101, done.fetched)
             assertEquals(101, done.applied)
-            assertEquals(101, documents.load().map { it.id }.distinct().size)
+            val stored = documents.load()
+            assertEquals(101, stored.map { it.id }.distinct().size)
+            // Both boundary documents include a transaction ID with no metadata to import.
+            assertEquals(103, stored.size)
+            val idOnly = TxId(id(200).toBuffer().reversedArray())
+            assertTrue(stored.none { it.txId == idOnly })
             assertEquals(TIME, config.getPreservingErrors(marker))
             assertEquals(context.getString(R.string.tx_metadata_restore_complete),
                 context.resources.txMetadataRestoreMessage(done)?.title)
+
+            // The inclusive checkpoint returns the full timestamp tie on the next refresh.
+            sweep(fail = false, expectedSince = TIME)
+            val repeat = restore.status.value
+            assertEquals(Result.COMPLETE, repeat.result)
+            assertEquals(2, repeat.pages)
+            assertEquals(101, repeat.fetched)
+            assertEquals(0, repeat.applied)
+            assertEquals(stored, documents.load())
+            assertEquals(TIME, config.getPreservingErrors(marker))
         } finally {
             db.close()
             config.remove(marker)

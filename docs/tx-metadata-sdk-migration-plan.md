@@ -919,6 +919,29 @@ a new weekly UUID and the original synthetic legacy fixture's UUID as `-e weekly
 Run `stageReceipt` then `recover` in separate processes. This checks an existing document
 and cannot establish the success of a fresh weekly create.
 
+## TM-13 through TM-16 restore rerun, 2026-12-19
+
+All four cases passed on wallet `e1b8a71bb`, testnet debug 12.1.1 (12010100),
+on an empty Pixel 9 emulator running Android 16, arm64-v8a. The SDK pin was
+`5.2.0-int05-20261214.014846-1`. The tests used controlled page responses or
+decoded documents and the production restore code. They required no funded
+identity. See the [separate live cursor check](#int05-mainnet-cursor-verification-2026-12-14)
+for network pagination.
+
+| Case | Observed result |
+| --- | --- |
+| [TM-13](#restore-progress-and-page-failures-2026-12-16) | The page-two failure showed 100 fetched, zero applied, no stored rows and no completion marker. Retry used the 100th ID as the exclusive cursor and applied 101 distinct documents in two pages. The next inclusive refresh fetched both pages, applied zero changes and preserved every row and the checkpoint. |
+| [TM-14](#atomic-restore-after-process-death-2026-12-16) | The test killed the process after item two of four in document 51. A different process found 50 committed rows and no rows or cards from document 51. Recovery wrote the remaining 54 items. All 104 records, four gift cards and the newer queued memo matched. Repeat import wrote zero. |
+| [TM-15](#one-time-history-scan-2026-12-16) | Killing the process during repair left one of four historical items committed. Restart repaired exactly three missing items. The next process used the newer checkpoint and wrote zero. The queued clear, local memo, merchant and newer service survived. A different owner still started at zero. |
+| [TM-16](#unreadable-document-recovery-2026-12-16) | Across four processes, ID lookups were 0 → 2 → 2 → 1, pending IDs were 2 → 2 → 1 → 1 and stored rows were 1 → 2 → 3 → 3. One failed lookup recovered on the next pass. Only the first scan started at zero. The permanently malformed document kept the result incomplete. |
+
+The [TM-13 fixture](../wallet/androidTest/de/schildbach/wallet/service/platform/sdk/TxMetadataTiedRestoreTest.kt)
+now asserts why 105 decoded items produce 103 stored pairs. Each of the two
+documents at the page boundary includes one transaction ID without any metadata.
+The extended test passed on the same wallet APK, including the repeat refresh.
+All 16 focused JVM tests for paging, document boundaries and restore passed.
+The debug builds and `ktlintCheck` succeeded.
+
 ## TM-17 through TM-20 on testnet, 2026-12-19
 
 Tested wallet `73056d1fa` on disposable arm64-v8a Pixel 9 clones with testnet debug
