@@ -919,7 +919,6 @@
     <string name="contact_pay_choice_could_not_check">Could not be checked</string>
     <string name="contact_pay_choice_check_again">Check again</string>
     <string name="contact_pay_choice_close">Close</string>
-    <string name="contact_pay_choice_shielded_coming_soon">Private payments to contacts are coming soon</string>
 
     <!-- MO-1245: Send to username, any username (Figma 7352:51013) -->
     <string name="send_to_username_title">Contacts</string>

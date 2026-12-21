@@ -35,7 +35,6 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.os.BundleCompat
 import androidx.core.os.bundleOf
-import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
 import androidx.fragment.app.setFragmentResult
 import androidx.fragment.app.viewModels
@@ -51,7 +50,6 @@ import org.dash.wallet.common.ui.components.Menu
 import org.dash.wallet.common.ui.components.MyImages
 import org.dash.wallet.common.ui.components.Style
 import org.dash.wallet.common.ui.components.TopNavBase
-import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.ui.dialogs.OffsetDialogFragment
 import org.dash.wallet.common.ui.viewBinding
 
@@ -115,16 +113,6 @@ class ContactPayChoiceSheet : OffsetDialogFragment(org.dash.wallet.common.R.layo
                 displayName = result.getString(KEY_DISPLAY_NAME),
                 contactId = result.getString(KEY_CONTACT_ID)
             )
-        }
-
-        /** The confirm step's placeholder until the confirm and send screens land (MO-1247). */
-        fun showShieldedComingSoon(activity: FragmentActivity) {
-            AdaptiveDialog.create(
-                R.drawable.ic_info_blue,
-                activity.getString(R.string.contact_pay_choice_shielded),
-                activity.getString(R.string.contact_pay_choice_shielded_coming_soon),
-                activity.getString(R.string.button_ok)
-            ).show(activity)
         }
     }
 
