@@ -84,6 +84,21 @@ class WalletTransactionMetadataProviderSdkStoreTest {
             val m = firstArg<TransactionMetadata>()
             store[m.txId] = m
         }
+        // The merge statement's semantics: a null, empty or zero field keeps the stored one.
+        coEvery { metadataDao.mergePlatformFields(any(), any(), any(), any(), any(), any(), any(), any()) } answers {
+            val id = firstArg<TxId>()
+            store[id]?.let { row ->
+                store[id] = row.copy(
+                    type = secondArg<TransactionCategory?>() ?: row.type,
+                    taxCategory = thirdArg<TaxCategory?>() ?: row.taxCategory,
+                    currencyCode = arg<String?>(3) ?: row.currencyCode,
+                    rate = arg<String?>(4) ?: row.rate,
+                    memo = arg<String>(5).ifEmpty { row.memo },
+                    service = arg<String?>(6) ?: row.service,
+                    timestamp = arg<Long>(7).takeIf { it != 0L } ?: row.timestamp
+                )
+            }
+        }
         coEvery { metadataDao.updateMemo(any(), any()) } answers {
             val id = firstArg<TxId>()
             store[id]?.let { store[id] = it.copy(memo = secondArg()) }

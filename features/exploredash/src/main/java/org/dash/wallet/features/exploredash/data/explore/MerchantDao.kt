@@ -35,9 +35,6 @@ interface MerchantDao : BaseDao<Merchant> {
     // CardsRelay filter. Every CTX and PiggyCards entry in the explore data is active. With every
     // provider, a denomination type matches the merchant's own type or any active entry's, so
     // selecting more providers never hides a merchant.
-    // Merchants whose cards redeem by link (redeemType 'url') are hidden until the in-app redeem
-    // screen lands (dash-wallet #1758/#1759), except CardsRelay's: it is testnet only, and its link
-    // cards open in the external browser with the challenge code copyable from the card.
     // Sorting by distance is approximate - it's done using "flat-earth" Pythagorean formula.
     // It's good enough for our purposes, but if there is a need to display the distance
     // in UI it should be done using map APIs.
