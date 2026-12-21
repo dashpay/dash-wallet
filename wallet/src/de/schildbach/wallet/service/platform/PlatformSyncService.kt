@@ -2969,11 +2969,12 @@ class PlatformSynchronizationService @Inject constructor(
         }
     }
 
-    private var hasCheckedTopups = false // only run once
+    // Once per sync session, unless the check put work off (a lock too new to credit, a failed lookup):
+    // then it runs again on the next update period.
+    private var hasCheckedTopups = false
     private suspend fun checkTopUps(myEncryptionKey: KeyParameter?) {
         if (!hasCheckedTopups) {
-            topUpRepository.checkTopUps(myEncryptionKey)
-            hasCheckedTopups = true
+            hasCheckedTopups = topUpRepository.checkTopUps(myEncryptionKey)
         }
     }
 }
