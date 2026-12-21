@@ -219,12 +219,16 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
      */
     private var pendingDestination: RequestedDestination? = null
 
-    /** A DashConnect link or scan whose intent was consumed, still waiting for the cutover read. */
+    /**
+     * A DashConnect link or scan whose intent was consumed, still waiting for the cutover read or
+     * for the cold-start navigation retry.
+     */
     private class PendingConnect(val uri: String, val openedFromUrl: Boolean)
 
     /**
      * The [PendingConnect] being waited for, saved with this screen's state so a screen recreated
-     * during the wait routes or refuses it ([openConnectionsWhenEnabled]); null once it has.
+     * during the wait or before the navigation retry routes or refuses it
+     * ([openConnectionsWhenEnabled]); null once the Connections screen opened or it was refused.
      */
     private var pendingConnect: PendingConnect? = null
 
@@ -618,7 +622,9 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     /**
      * Cutover gate (temporary): before the cutover a DashConnect link or scan opens the wallet and
      * says it is not supported yet. One that cold-starts the app waits briefly for the state; it is
-     * kept as [pendingConnect] until then, so a screen recreated during the wait still handles it.
+     * kept as [pendingConnect] until it is refused or the Connections screen opened
+     * ([navigateToConnections], cold-start retry included), so a screen recreated before then
+     * still handles it, and one recreated after does not handle it again.
      */
     private fun openConnectionsWhenEnabled(intent: Intent, uri: String, openedFromUrl: Boolean) {
         val pending = PendingConnect(uri, openedFromUrl).also { pendingConnect = it }
@@ -626,10 +632,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             val enabled = ConnectAvailability.awaitEnabled()
             // A newer intent (onNewIntent) is what the user asked for last; it owns pendingConnect.
             if (intent !== getIntent() || pendingConnect !== pending) return@launch
-            pendingConnect = null
             if (enabled) {
-                navigateToConnections(intent, uri, openedFromUrl)
+                navigateToConnections(intent, pending)
             } else {
+                pendingConnect = null
                 Toast.makeText(this@MainActivity, R.string.dash_connect_link_not_supported_yet, Toast.LENGTH_LONG).show()
             }
         }
@@ -639,25 +645,25 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
      * Navigates to the Connections screen with a scanned/opened DashConnect URI, which [intent]
      * carried. On a cold start the nav host is not ready while handleIntent runs from onCreate,
      * so retry once the view hierarchy is laid out, unless a newer intent replaced [intent] by
-     * then ([navigateToDestination] has the same rule).
+     * then ([navigateToDestination] has the same rule). [pending] stays saved with this screen's
+     * state until the navigation succeeded, so a screen recreated before the retry still opens it.
      */
-    private fun navigateToConnections(
-        intent: Intent,
-        uri: String,
-        openedFromUrl: Boolean,
-        isRetry: Boolean = false
-    ) {
+    private fun navigateToConnections(intent: Intent, pending: PendingConnect, isRetry: Boolean = false) {
         try {
             findNavController(R.id.nav_host_fragment).navigate(
                 R.id.connectionsFragment,
-                bundleOf(ConnectionsFragment.ARG_SCANNED_URI to uri,
-                    ConnectionsFragment.ARG_OPENED_FROM_URL to openedFromUrl)
+                bundleOf(ConnectionsFragment.ARG_SCANNED_URI to pending.uri,
+                    ConnectionsFragment.ARG_OPENED_FROM_URL to pending.openedFromUrl)
             )
+            if (pendingConnect === pending) pendingConnect = null
         } catch (e: IllegalStateException) {
             if (!isRetry) {
                 window.decorView.post {
-                    // A newer intent (onNewIntent) is what the user asked for last.
-                    if (intent === getIntent()) navigateToConnections(intent, uri, openedFromUrl, isRetry = true)
+                    // A newer intent (onNewIntent) is what the user asked for last, and it owns
+                    // pendingConnect, so this one is dropped.
+                    if (intent === getIntent() && pendingConnect === pending) {
+                        navigateToConnections(intent, pending, isRetry = true)
+                    }
                 }
             } else {
                 log.warn("could not navigate to connections for DashConnect uri", e)

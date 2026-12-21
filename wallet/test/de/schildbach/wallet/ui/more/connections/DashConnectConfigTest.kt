@@ -55,6 +55,15 @@ class DashConnectConfigTest {
         val retained = config.observeRetainedRecords().first().scopes
         assertTrue(retained.contains("receipt-seed"))
         assertTrue(retained.contains("same-seed"))
+        // The receipt itself is intact, not only its scope: same purchase, outcome still unknown.
+        val stored = config.getPreservingErrors(stringPreferencesKey("dash_st_purchases"))
+        assertNotNull("the wipe cleared the purchase receipts", stored)
+        val receipts = org.json.JSONArray(checkNotNull(stored))
+        assertEquals(1, receipts.length())
+        val receipt = receipts.getJSONObject(0)
+        assertEquals("receipt-seed:purchase", receipt.getString("id"))
+        assertEquals("receipt-seed", receipt.getString("scope"))
+        assertEquals("outcome-unknown", receipt.getString("status"))
         assertTrue(config.getConnections().isEmpty())
     }
 
