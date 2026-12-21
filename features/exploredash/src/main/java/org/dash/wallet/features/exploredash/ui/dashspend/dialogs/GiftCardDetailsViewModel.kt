@@ -56,8 +56,8 @@ import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
-import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
+import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.slf4j.LoggerFactory
 import java.time.Instant
 import java.time.LocalDateTime
@@ -77,11 +77,16 @@ data class GiftCardUIState(
     val status: GiftCardStatus? = null,
     val queries: Int = 0,
     /** Information about the order shown under its cards (CardsRelay: cards being refunded). */
-    val notice: ResourceString? = null
+    val notice: ResourceString? = null,
+    // The sheet has stopped asking the provider: the card arrived, the order ended, or asking failed
+    val pollingStopped: Boolean = false
 ) {
     private val position: Int get() = giftCards.indexOfFirst { it.index == index }
     val giftCard: GiftCard? get() = position.takeIf { it >= 0 }?.let { giftCards[it] }
     val barcode: Barcode? get() = position.takeIf { it >= 0 }?.let { barcodes.getOrNull(it) }
+
+    /** The provider closed the order without a card, so its error is shown without waiting. */
+    val hasOrderEnded: Boolean get() = status == GiftCardStatus.REJECTED || status == GiftCardStatus.EXPIRED
 }
 
 @HiltViewModel
@@ -116,6 +121,11 @@ class GiftCardDetailsViewModel @Inject constructor(
     val uiState: StateFlow<GiftCardUIState> = _uiState.asStateFlow()
 
     fun init(transactionId: String, cardIndex: Int = 0) {
+        // The sheet calls this each time its view is created (a rotation). The observers below are
+        // already running then: starting them again would restart polling for an order that has ended
+        if (this::transactionId.isInitialized && this.transactionId == transactionId && this.cardIndex == cardIndex) {
+            return
+        }
         this.transactionId = transactionId
         this.cardIndex = cardIndex
 
@@ -159,10 +169,20 @@ class GiftCardDetailsViewModel @Inject constructor(
                     )
                 }
 
-                val needsPolling = giftCards.any { card ->
-                    card.number == null && card.merchantUrl.isNullOrEmpty() && card.note != null
+                val waiting = giftCards.filter { card -> card.number == null && card.merchantUrl.isNullOrEmpty() }
+                if (giftCards.isNotEmpty() && waiting.isEmpty()) {
+                    // The card is here (it can arrive from the network while the sheet is open), so an
+                    // error from asking the provider for it no longer applies
+                    _uiState.update { it.copy(error = null) }
                 }
-                if (needsPolling && tickerJob?.isActive != true) {
+                // A card restored from the network has no order id (note). CTX can still be asked for
+                // the order by its transaction id, so such a card is polled too.
+                val needsPolling = waiting.any { it.note != null } ||
+                    (waiting.isNotEmpty() && isCtxTransaction(transactionId))
+                // An ended order stays ended: a later change to its row (a restore filling in the
+                // merchant name) must not start the asking again and take its error off the screen
+                if (needsPolling && !uiState.value.hasOrderEnded && tickerJob?.isActive != true) {
+                    _uiState.update { it.copy(pollingStopped = false) }
                     tickerJob = pollingFlow()
                         .cancellable()
                         .onEach { fetchGiftCardInfo(transactionId) }
@@ -187,6 +207,10 @@ class GiftCardDetailsViewModel @Inject constructor(
         }
     }
 
+    private suspend fun isCtxTransaction(txid: String) = withContext(Dispatchers.IO) {
+        metadataProvider.getTransactionMetadata(txid)?.service == ServiceName.CTXSpend
+    }
+
     // for testing/debugging only
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -205,6 +229,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 newCards.forEach {
                     giftCardDao.updateGiftCard(it)
                 }
+                _uiState.update { it.copy(pollingStopped = false) }
                 tickerJob = pollingFlow()
                     .cancellable()
                     .onEach { fetchGiftCardInfo(transactionId) }
@@ -319,11 +344,14 @@ class GiftCardDetailsViewModel @Inject constructor(
                                 }
                             }
 
-                            GiftCardStatus.REJECTED -> {
-                                log.error("CTXSpend returned error: rejected")
+                            // The order is over and will not produce a card: stop polling and say why
+                            GiftCardStatus.REJECTED, GiftCardStatus.EXPIRED -> {
+                                val expired = giftCard.status == GiftCardStatus.EXPIRED
+                                val outcome = if (expired) "expired" else "rejected"
+                                log.error("CTXSpend returned error: $outcome")
                                 analyticsService.logError(
-                                    CTXSpendException("CTXSpend returned error: rejected", giftCard, ""),
-                                    "CTX returned error: rejected ${
+                                    CTXSpendException("CTXSpend returned error: $outcome", giftCard, ""),
+                                    "CTX returned error: $outcome ${
                                     giftCard.merchantName
                                     } for ${giftCard.fiatAmount} ${giftCard.fiatCurrency}"
                                 )
@@ -332,7 +360,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                                     queries = uiState.value.queries + 1,
                                     error = CTXSpendException(
                                         ResourceString(
-                                            R.string.gift_card_rejected,
+                                            if (expired) R.string.gift_card_expired else R.string.gift_card_rejected,
                                             listOf(
                                                 GiftCardProviderType.CTX.name,
                                                 giftCard.id,
@@ -340,7 +368,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                                                 txid
                                             )
                                         ),
-                                        giftCard
+                                        giftCard,
+                                        ServiceName.CTXSpend
                                     )
                                 )
                                 cancelTicker()
@@ -373,7 +402,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                         )
                     }
 
-                    _uiState.update { newState }
+                    // newState is a snapshot from before the calls above: write back only what this poll
+                    // decided, so cards, barcodes and the stop mark set in the meantime are kept
+                    _uiState.update {
+                        it.copy(status = newState.status, queries = newState.queries, error = newState.error)
+                    }
                 } catch (ex: Exception) {
                     if (retries > 0) {
                         retries--
@@ -589,7 +622,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                                                     txid
                                                 )
                                             ),
-                                            giftCard
+                                            giftCard,
+                                            ServiceName.PiggyCards
                                         )
                                     }
                                 )
@@ -626,7 +660,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                         )
                     }
 
-                    _uiState.update { newState }
+                    // newState is a snapshot from before the calls above: write back only what this poll
+                    // decided, so cards, barcodes and the stop mark set in the meantime are kept
+                    _uiState.update {
+                        it.copy(status = newState.status, queries = newState.queries, error = newState.error)
+                    }
                 } catch (ex: Exception) {
                     if (retries > 0) {
                         retries--
@@ -652,27 +690,32 @@ class GiftCardDetailsViewModel @Inject constructor(
             // payment within 24 hours) or returned: never ask for it again.
             CardsRelayConstants.REASON_QUOTE_EXPIRED -> CTXSpendException(
                 ResourceString(R.string.gift_card_order_expired_paid),
-                giftCard
+                giftCard,
+                ServiceName.CardsRelay
             ).apply { isRefund = true }
             CardsRelayConstants.REASON_CANCELLED -> CTXSpendException(
                 ResourceString(R.string.gift_card_order_cancelled_paid),
-                giftCard
+                giftCard,
+                ServiceName.CardsRelay
             ).apply { isRefund = true }
             CardsRelayConstants.REASON_REFUND_PENDING -> CTXSpendException(
                 ResourceString(R.string.gift_card_refund_pending),
-                giftCard
+                giftCard,
+                ServiceName.CardsRelay
             ).apply { isRefund = true }
             CardsRelayConstants.REASON_REFUNDED -> CTXSpendException(
                 giftCard.refundTxId?.let { ResourceString(R.string.gift_card_refunded_tx, listOf(it)) }
                     ?: ResourceString(R.string.gift_card_refunded),
-                giftCard
+                giftCard,
+                ServiceName.CardsRelay
             ).apply { isRefund = true }
             else -> CTXSpendException(
                 ResourceString(
                     R.string.gift_card_rejected_order,
                     listOf(GiftCardProviderType.CardsRelay.name, giftCard.id, txid)
                 ),
-                giftCard
+                giftCard,
+                ServiceName.CardsRelay
             )
         }
 
@@ -838,5 +881,6 @@ class GiftCardDetailsViewModel @Inject constructor(
         tickerJob?.cancel()
         tickerJob = null
         retries = 0
+        _uiState.update { it.copy(pollingStopped = true) }
     }
 }

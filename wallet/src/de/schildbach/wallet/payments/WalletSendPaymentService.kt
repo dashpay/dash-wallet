@@ -19,6 +19,7 @@ package de.schildbach.wallet.payments
 
 import org.bitcoinj.core.Address
 import org.bitcoinj.core.Coin
+import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.core.Transaction
 import org.bitcoinj.core.TransactionOutput
 import org.bitcoinj.wallet.CoinSelector
@@ -27,7 +28,6 @@ import org.bitcoinj.wallet.Wallet
 import org.dash.wallet.common.services.PaymentRecoveryMetadata
 import org.dash.wallet.common.services.SendPaymentService
 import org.dash.wallet.common.services.WalletSession
-import java.util.function.Consumer
 import java.util.function.Predicate
 
 /**
@@ -36,16 +36,20 @@ import java.util.function.Predicate
  * use the neutral [SendPaymentService] instead.
  */
 interface WalletSendPaymentService : SendPaymentService {
+    /**
+     * Pays [amount] to [address] and returns the transaction's id. After the cutover the SDK
+     * makes the payment and nothing is committed into the dashj wallet, so there is no dashj
+     * transaction to return.
+     */
     suspend fun sendCoins(
         address: Address,
         amount: Coin,
         coinSelector: CoinSelector? = null,
         emptyWallet: Boolean = false,
-        beforeSending: Consumer<Transaction>? = null,
         canSendLockedOutput: Predicate<TransactionOutput>? = null,
         /** The wallet the payment was confirmed on; refused once it is wiped. Null: the installed one. */
         originWallet: Wallet? = null
-    ): Transaction
+    ): Sha256Hash
 
     suspend fun estimateNetworkFee(
         address: Address,

@@ -108,7 +108,7 @@ class SdkBridgedTransactionFactoryTest {
     private class Hooks {
         val committed = mutableListOf<Transaction>()
         var selfSpendMarks = 0
-        val analytics = mutableListOf<Pair<Transaction, Wallet>>()
+        val analytics = mutableListOf<Transaction>()
     }
 
     private fun factory(
@@ -123,10 +123,9 @@ class SdkBridgedTransactionFactoryTest {
         networkParameters = { params },
         onCommitted = { hooks.committed += it },
         onSelfSpendBroadcast = { hooks.selfSpendMarks++ },
-        logSendTx = { tx, w -> hooks.analytics += tx to w },
+        logSendTx = { tx -> hooks.analytics += tx },
         pollIntervalMs = 1,
-        bytesTimeoutMs = 25,
-        fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
+        bytesTimeoutMs = 25
     )
 
     // ── Reconstruct + verify + commit (bytes provided directly) ────────
@@ -154,7 +153,7 @@ class SdkBridgedTransactionFactoryTest {
         // The tail ran on the live instance.
         assertEquals(listOf(live), hooks.committed)
         assertEquals(1, hooks.selfSpendMarks)
-        assertEquals(listOf(live to wallet), hooks.analytics)
+        assertEquals(listOf(live), hooks.analytics)
     }
 
     @Test
@@ -275,8 +274,7 @@ class SdkBridgedTransactionFactoryTest {
             wallet = { throw IllegalStateException("wallet loading") },
             networkParameters = { params },
             pollIntervalMs = 1,
-            bytesTimeoutMs = 25,
-            fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
+            bytesTimeoutMs = 25
         )
         val result = factory.bridge(txidOf(bytes), rawTxBytes = bytes)
         assertTrue(result is BridgedTxResult.NotBridged)
@@ -316,10 +314,9 @@ class SdkBridgedTransactionFactoryTest {
             networkParameters = { params },
             onCommitted = { throw IllegalStateException("service not started") },
             onSelfSpendBroadcast = { throw IllegalStateException("shadow not running") },
-            logSendTx = { _, _ -> throw IllegalStateException("analytics down") },
+            logSendTx = { throw IllegalStateException("analytics down") },
             pollIntervalMs = 1,
-            bytesTimeoutMs = 25,
-            fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
+            bytesTimeoutMs = 25
         )
 
         val result = factory.bridge(txidOf(bytes), rawTxBytes = bytes)
@@ -327,15 +324,51 @@ class SdkBridgedTransactionFactoryTest {
         assertTrue("tail failures must not demote a committed bridge", result is BridgedTxResult.Bridged)
     }
 
+    // ── Send analytics without a commit (after the cutover) ────────────
+
     @Test
-    fun bridgeInBackground_containsEveryFailure() = runBlocking {
+    fun logSendInBackground_logsTheStoredTransactionAndCommitsNothing() = runBlocking {
+        val bytes = buildSendTxBytes()
+        val txid = txidOf(bytes)
+        val wallet = emptyWallet()
+        val hooks = Hooks()
+        val source = FakeRowSource(row = { SdkTxRow(feeDuffs = null, rawTxBytes = bytes) })
+
+        factory(wallet, source = source, hooks = hooks).logSendInBackground(txid).join()
+
+        assertEquals(listOf(txid), hooks.analytics.map { it.txId.toString() })
+        // The analytics only: no commit, no dashj announce, no self-spend mark.
+        verify(exactly = 0) { wallet.maybeCommitTx(any()) }
+        assertEquals(0, hooks.committed.size + hooks.selfSpendMarks)
+    }
+
+    @Test
+    fun logSendInBackground_bytesNeverAppear_logsNothing() = runBlocking {
+        val hooks = Hooks()
+        factory(emptyWallet(), hooks = hooks).logSendInBackground("ab".repeat(32)).join()
+        assertEquals(0, hooks.analytics.size)
+    }
+
+    @Test
+    fun logSendInBackground_otherTransactionsBytes_logsNothing() = runBlocking {
+        val bytes = buildSendTxBytes()
+        val hooks = Hooks()
+        val source = FakeRowSource(row = { SdkTxRow(feeDuffs = null, rawTxBytes = bytes) })
+
+        factory(emptyWallet(), source = source, hooks = hooks).logSendInBackground("ab".repeat(32)).join()
+
+        assertEquals(0, hooks.analytics.size)
+    }
+
+    @Test
+    fun logSendInBackground_containsEveryFailure() = runBlocking {
         val scope = CoroutineScope(SupervisorJob())
         val source = FakeRowSource(row = { throw IllegalStateException("room down") })
         val job = factory(wallet = null, source = source, scope = scope)
-            .bridgeInBackground("malformed-txid")
+            .logSendInBackground("malformed-txid")
 
         job.join()
         assertTrue(job.isCompleted)
-        assertFalse("a bridge failure escaped into the launched job", job.isCancelled)
+        assertFalse("an analytics failure escaped into the launched job", job.isCancelled)
     }
 }

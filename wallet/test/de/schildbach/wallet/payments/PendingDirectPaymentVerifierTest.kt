@@ -57,6 +57,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertSame
 import org.junit.Assert.fail
 import org.dash.wallet.common.services.PaymentSubmissionPendingException
 import org.junit.After
@@ -1082,6 +1083,95 @@ class PendingDirectPaymentVerifierTest {
         coVerify(exactly = 1) { engine.bridge(tx.txId.toString(), any(), any()) }
         // the bridge runs the dashj announce itself, as it does after every SDK send
         verify(exactly = 0) { walletApplication.broadcastTransaction(any()) }
+    }
+
+    @Test
+    fun `once the SDK owns L1 a payment the engine observed is settled without a dashj commit`() = runBlocking {
+        // After the cutover the SDK owns L1: the payment is attributed and its record dropped, but
+        // nothing is committed into (or announced through) the frozen dashj wallet. The commit
+        // used to go through the bridge's maybeCommitTx, which held sends for minutes on large
+        // wallets and made dashj count the send as a receive of its change.
+        coEvery { engine.sdkOwnsL1() } returns true
+        val tx = createTransaction()
+        coEvery { metadataProvider.getTransactionMetadata(tx.txId.toTxId()) } returns
+            mockk(relaxed = true) { every { service } returns "PiggyCards" }
+        val result = verifier.quarantine(
+            tx,
+            paymentUrl,
+            "PiggyCards",
+            PaymentRecoveryMetadata(isGiftCardPurchase = true, merchantIconUrl = "https://logo.example/x.png")
+        )
+        coEvery { engine.observation(tx.txId.toString()) } returns EngineObservation.OBSERVED
+
+        val settled = withTimeout(5_000) { result.await() }
+
+        assertSame("the record's own transaction is the result", tx, settled)
+        assertNull("nothing committed into dashj", wallet.getTransaction(tx.txId))
+        coVerify(exactly = 0) { engine.bridge(any(), any(), any()) }
+        verify(exactly = 0) { walletApplication.broadcastTransaction(any()) }
+        coVerify { metadataProvider.markGiftCardTransaction(tx.txId.toTxId(), "PiggyCards", "https://logo.example/x.png") }
+        coVerify { config.remove(tx.txId) }
+        // the send analytics the bridge's tail used to log
+        coVerify(exactly = 1) { engine.logSend(tx) }
+        tx.inputs.forEach { assertFalse("its inputs are freed", wallet.isLockedOutput(it.outpoint)) }
+    }
+
+    @Test
+    fun `once the SDK owns L1 a payment is not settled until its attribution is recorded`() = runBlocking {
+        // The engine's evidence (an InstantSend lock) can arrive before the SDK records the
+        // transaction, and with no dashj commit the metadata row comes from that record: until it
+        // holds the service, the pending record is the only copy of it and must stay.
+        coEvery { engine.sdkOwnsL1() } returns true
+        val tx = createTransaction()
+        var recorded = false
+        coEvery { metadataProvider.getTransactionMetadata(tx.txId.toTxId()) } answers {
+            if (recorded) mockk(relaxed = true) { every { service } returns "PiggyCards" } else null
+        }
+        val result = verifier.quarantine(
+            tx,
+            paymentUrl,
+            "PiggyCards",
+            PaymentRecoveryMetadata(isGiftCardPurchase = true, merchantIconUrl = "https://logo.example/x.png")
+        )
+        coEvery { engine.observation(tx.txId.toString()) } returns EngineObservation.OBSERVED
+
+        delay(300)
+        assertFalse("settled before its attribution was recorded", result.isCompleted)
+        coVerify(exactly = 0) { config.remove(tx.txId) }
+        // logged once, when settled: not on every round the attribution is missing
+        coVerify(exactly = 0) { engine.logSend(tx) }
+
+        recorded = true // the SDK recorded it; the next attempt's attribution lands
+        assertSame(tx, withTimeout(5_000) { result.await() })
+        coVerify { config.remove(tx.txId) }
+        coVerify(exactly = 1) { engine.logSend(tx) }
+    }
+
+    @Test
+    fun `once the SDK owns L1 an acknowledgement its watch already settled is reported paid`() = runBlocking {
+        // The watch settles a payment without a dashj commit after the cutover, so the dashj
+        // wallet no longer proves it settled: the engine's sighting does.
+        coEvery { engine.sdkOwnsL1() } returns true
+        val tx = createTransaction()
+        coEvery { engine.observation(tx.txId.toString()) } returns EngineObservation.OBSERVED
+
+        val result = verifier.commitAcknowledged(tx, wallet)
+
+        assertSame(tx, result)
+    }
+
+    @Test
+    fun `once the SDK owns L1 an acknowledgement with no record and no sighting stays pending`() = runBlocking {
+        coEvery { engine.sdkOwnsL1() } returns true
+        val tx = createTransaction()
+        coEvery { engine.observation(tx.txId.toString()) } returns EngineObservation.ABSENT
+
+        try {
+            verifier.commitAcknowledged(tx, wallet)
+            fail("a payment nothing has seen was reported as paid")
+        } catch (e: org.dash.wallet.common.services.PaymentSubmissionPendingException) {
+            assertEquals(tx.txId.toString(), e.txId)
+        }
     }
 
     @Test

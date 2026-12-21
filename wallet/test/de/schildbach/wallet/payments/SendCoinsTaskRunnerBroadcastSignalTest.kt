@@ -25,7 +25,6 @@ import de.schildbach.wallet.security.SecurityFunctions
 import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.service.PackageInfoProvider
 import de.schildbach.wallet.service.platform.IdentityRepository
-import de.schildbach.wallet.service.platform.sdk.BridgedTxResult
 import de.schildbach.wallet.service.platform.sdk.ContactAddressSource
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddressProvider
@@ -44,6 +43,7 @@ import io.mockk.spyk
 import io.mockk.unmockkStatic
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -54,7 +54,7 @@ import org.bitcoinj.core.Coin
 import org.bitcoinj.core.ECKey
 import org.bitcoinj.core.InsufficientMoneyException
 import org.bitcoinj.core.NetworkParameters
-import org.bitcoinj.core.Transaction
+import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.params.TestNet3Params
 import org.bitcoinj.wallet.FriendChainAccess
 import org.bitcoinj.wallet.SendRequest
@@ -78,7 +78,7 @@ import org.robolectric.annotation.Config
 /**
  * The SendRequest funnel's `onBroadcast` signal — what the send UI uses to mark
  * a DashPay contact's payment address paid (PR #1608). It must fire on a PROVEN
- * broadcast even when a later step throws (post-cutover: the display bridge),
+ * broadcast even when a later step throws (a throwing callback),
  * on an UNKNOWN outcome (SDK `Ambiguous`, txid null — the payment may have gone
  * out), and never on a pre-broadcast failure. The last tests run the real
  * [ContactPaymentAddressProvider.sendThenMarkUsed] around the real funnel.
@@ -122,6 +122,8 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
         every { securityFunctions.deriveKey(any(), any()) } returns mockk(relaxed = true)
 
         sdkL1SendService = mockk()
+        // The routing decisions read the strict state; the tests set it through cutoverCommitted.
+        coEvery { sdkL1SendService.cutoverCommittedOrThrow() } coAnswers { sdkL1SendService.cutoverCommitted() }
         bridgeFactory = mockk()
 
         runner = spyk(
@@ -144,7 +146,9 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
                 fundingSelection
             )
         )
-        coEvery { runner.logSendTxEvent(any(), any()) } returns Unit
+        coEvery { runner.logSendTxEvent(any()) } returns Unit
+        // the send analytics of a post-cutover send run detached, after the SDK store has its bytes
+        every { bridgeFactory.logSendInBackground(any()) } returns Job()
         // the wallet the send resolved is still the installed one, unless a test wipes it
         every { verifier.stillOwnedBy(wallet) } returns true
     }
@@ -161,12 +165,8 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
         coEvery { sdkL1SendService.sendToAddress(any(), any(), any(), any()) } returns result
     }
 
-    private fun bridgeReturns(result: BridgedTxResult) {
-        coEvery { bridgeFactory.bridge(any(), any(), any(), any(), any()) } returns result
-    }
-
     /** Broadcast signals as their txid; a not-broadcast signal as [NOT_BROADCAST]. */
-    private suspend fun sendCollecting(signals: MutableList<String?>): Transaction =
+    private suspend fun sendCollecting(signals: MutableList<String?>): Sha256Hash =
         runner.sendCoins(
             sendRequest(),
             intendedRecipient = recipient,
@@ -181,51 +181,22 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
     // ── the funnel's signal ────────────────────────────────────────────
 
     @Test
-    fun postCutover_broadcastThenBridgeFailure_signalsTheBroadcast_andStillThrows() = runTest {
+    fun postCutover_broadcast_returnsTheTxid_signalsOnce_andCommitsNothingToDashj() = runTest {
+        // The dashj commit of an SDK send (maybeCommitTx: a whole-wallet consistency check and a
+        // save under the write lock) held the success screen for minutes on large wallets. After
+        // the cutover the send returns as soon as the SDK has broadcast it.
         postCutover(SdkWriteResult.Broadcast(sdkTxid))
-        bridgeReturns(BridgedTxResult.NotBridged("bytes never appeared"))
         val signals = mutableListOf<String?>()
 
-        try {
-            sendCollecting(signals)
-            fail("a bridge failure still surfaces to the UI")
-        } catch (expected: PaymentSubmissionPendingException) {
-            // Pending, not an ordinary failure: the payment went out, so the UI must not offer a
-            // retry that would pay again from other coins.
-            assertEquals(sdkTxid, expected.txId)
-            assertTrue(expected.message.orEmpty().contains(sdkTxid))
-        }
+        val txId = sendCollecting(signals)
 
+        assertEquals(Sha256Hash.wrap(sdkTxid), txId)
         assertEquals(listOf(sdkTxid), signals)
-    }
-
-    @Test
-    fun postCutover_broadcastThenAFailingMetadataStep_isPending_notARetryableFailure() = runTest {
-        postCutover(SdkWriteResult.Broadcast(sdkTxid))
-        bridgeReturns(BridgedTxResult.Bridged(mockk(relaxed = true), adoptedWalletInstance = false))
-
-        try {
-            runner.sendCoins(
-                sendRequest(),
-                beforeSending = { throw IllegalStateException("memo could not be written") },
-                intendedRecipient = recipient
-            )
-            fail("the failure still surfaces")
-        } catch (expected: PaymentSubmissionPendingException) {
-            // The payment went out: never an ordinary failure a retry could pay twice on.
-            assertEquals(sdkTxid, expected.txId)
-        }
-    }
-
-    @Test
-    fun postCutover_broadcastAndBridged_signalsOnce() = runTest {
-        postCutover(SdkWriteResult.Broadcast(sdkTxid))
-        bridgeReturns(BridgedTxResult.Bridged(mockk(relaxed = true), adoptedWalletInstance = false))
-        val signals = mutableListOf<String?>()
-
-        sendCollecting(signals)
-
-        assertEquals(listOf(sdkTxid), signals)
+        coVerify(exactly = 0) { bridgeFactory.bridge(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { wallet.maybeCommitTx(any()) }
+        verify(exactly = 0) { wallet.sendCoinsOffline(any()) }
+        // the send analytics still run, from the SDK's own copy of the transaction
+        verify(exactly = 1) { bridgeFactory.logSendInBackground(sdkTxid) }
     }
 
     @Test
@@ -241,6 +212,24 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
         }
 
         assertEquals(listOf<String?>(NOT_BROADCAST), signals)
+    }
+
+    @Test
+    fun unreadableCutoverState_refusesTheSend_andSignalsNotBroadcast() = runTest {
+        // Refused before anything is built or funded from dashj: a contact address claimed for
+        // the payment must be released, not recorded as paid.
+        coEvery { sdkL1SendService.cutoverCommittedOrThrow() } throws IllegalStateException("unreadable")
+        val signals = mutableListOf<String?>()
+
+        try {
+            sendCollecting(signals)
+            fail("expected the refusal")
+        } catch (expected: IllegalStateException) {
+            // nothing built or broadcast
+        }
+
+        assertEquals(listOf<String?>(NOT_BROADCAST), signals)
+        verify(exactly = 0) { wallet.sendCoinsOffline(any()) }
     }
 
     @Test
@@ -286,16 +275,14 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
     @Test
     fun postCutover_aThrowingCallback_doesNotFailTheSentPayment() = runTest {
         postCutover(SdkWriteResult.Broadcast(sdkTxid))
-        val bridged = mockk<Transaction>(relaxed = true)
-        bridgeReturns(BridgedTxResult.Bridged(bridged, adoptedWalletInstance = false))
 
-        val tx = runner.sendCoins(
+        val txId = runner.sendCoins(
             sendRequest(),
             intendedRecipient = recipient,
             onBroadcast = { throw IllegalStateException("boom") }
         )
 
-        assertTrue(tx === bridged)
+        assertEquals(Sha256Hash.wrap(sdkTxid), txId)
     }
 
     @Test
@@ -309,7 +296,6 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
             arg<suspend () -> Unit>(3).invoke() // the pre-broadcast hook
             SdkWriteResult.Broadcast(sdkTxid)
         }
-        bridgeReturns(BridgedTxResult.Bridged(mockk(relaxed = true), adoptedWalletInstance = false))
         val signals = mutableListOf<String?>()
 
         try {
@@ -333,7 +319,6 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
             arg<suspend () -> Unit>(3).invoke() // the pre-broadcast hook
             SdkWriteResult.Broadcast(sdkTxid)
         }
-        bridgeReturns(BridgedTxResult.Bridged(mockk(relaxed = true), adoptedWalletInstance = false))
 
         try {
             runner.sendCoins(recipient, Coin.CENT, originWallet = null)
@@ -346,17 +331,16 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
     }
 
     @Test
-    fun postCutover_aWipeAfterTheBroadcast_neverBridges_andReportsThePaymentPending() = runTest {
-        // Reset Wallet starts once the SDK broadcast went out and before the bridge: the bridge
-        // must not commit into the wallet being detached, and the payment is sent-or-unknown
-        // (pending, never retried), not "not sent" and not a silent cancellation
+    fun postCutover_aWipeAfterTheBroadcast_reportsThePaymentPending() = runTest {
+        // Reset Wallet starts once the SDK broadcast went out: nothing after it may touch the
+        // wallet being detached, and the payment is sent-or-unknown (pending, never retried), not
+        // "not sent" and not a silent cancellation
         coEvery { sdkL1SendService.cutoverCommitted() } returns true
         coEvery { sdkL1SendService.sendToAddress(any(), any(), any(), any()) } coAnswers {
             arg<suspend () -> Unit>(3).invoke() // the pre-broadcast ownership check
             fundingSelection.raiseWipeBarrier() // the wipe starts as the broadcast returns
             SdkWriteResult.Broadcast(sdkTxid)
         }
-        bridgeReturns(BridgedTxResult.Bridged(mockk(relaxed = true), adoptedWalletInstance = false))
         val signals = mutableListOf<String?>()
 
         try {
@@ -374,30 +358,36 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
     }
 
     @Test
-    fun postCutover_theBroadcastAndTheBridgeShareOneHold_soAWipeWaitsForTheBridge() = runBlocking<Unit> {
-        // the wipe raised while the bridge runs must not drain (and detach the wallet) before the
-        // bridge has returned: the broadcast and the bridge are one hold, not two
+    fun postCutover_theBroadcastAndItsCallbackShareOneHold_soAWipeWaitsForTheCallback() = runBlocking<Unit> {
+        // the wipe raised while the broadcast's callback runs must not drain (and detach the
+        // wallet) before it has returned: the broadcast and what follows it are one hold, not two
         coEvery { sdkL1SendService.cutoverCommitted() } returns true
         coEvery { sdkL1SendService.sendToAddress(any(), any(), any(), any()) } returns SdkWriteResult.Broadcast(sdkTxid)
-        val inBridge = java.util.concurrent.CountDownLatch(1)
-        val releaseBridge = java.util.concurrent.CountDownLatch(1)
-        coEvery { bridgeFactory.bridge(any(), any(), any(), any(), any()) } answers {
-            inBridge.countDown()
-            releaseBridge.await() // a commit that ignores cancellation
-            BridgedTxResult.Bridged(mockk(relaxed = true), adoptedWalletInstance = false)
-        }
+        val inCallback = java.util.concurrent.CountDownLatch(1)
+        val releaseCallback = java.util.concurrent.CountDownLatch(1)
         try {
-            val send = async(Dispatchers.IO) { runCatching { sendCollecting(mutableListOf()) } }
-            assertTrue(inBridge.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val send = async(Dispatchers.IO) {
+                runCatching {
+                    runner.sendCoins(
+                        sendRequest(),
+                        intendedRecipient = recipient,
+                        onBroadcast = {
+                            inCallback.countDown()
+                            releaseCallback.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                        }
+                    )
+                }
+            }
+            assertTrue(inCallback.await(5, java.util.concurrent.TimeUnit.SECONDS))
             fundingSelection.raiseWipeBarrier()
             val drained = async(Dispatchers.IO) { fundingSelection.awaitWipeDrained() }
             delay(200)
-            assertFalse("the wipe drained while the bridge ran", drained.isCompleted)
-            releaseBridge.countDown()
+            assertFalse("the wipe drained while the callback ran", drained.isCompleted)
+            releaseCallback.countDown()
             withTimeout(5_000) { drained.await() }
             withTimeout(5_000) { send.await() }
         } finally {
-            releaseBridge.countDown()
+            releaseCallback.countDown()
             fundingSelection.lowerWipeBarrier()
         }
     }
@@ -425,15 +415,15 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
     }
 
     @Test
-    fun postCutover_typedOverload_bridgesIntoTheResolvedWallet() = runTest {
-        // the bridge commits into the wallet the send resolved, never re-resolving it afterwards
+    fun postCutover_typedOverload_returnsTheTxid_andCommitsNothingToDashj() = runTest {
         postCutover(SdkWriteResult.Broadcast(sdkTxid))
-        bridgeReturns(BridgedTxResult.Bridged(mockk(relaxed = true), adoptedWalletInstance = false))
         every { verifier.stillOwnedBy(wallet) } returns true
 
-        runner.sendCoins(recipient, Coin.CENT, originWallet = null)
+        val txId = runner.sendCoins(recipient, Coin.CENT, originWallet = null)
 
-        coVerify(exactly = 1) { bridgeFactory.bridge(sdkTxid, any(), any(), any(), originWallet = wallet) }
+        assertEquals(Sha256Hash.wrap(sdkTxid), txId)
+        coVerify(exactly = 0) { bridgeFactory.bridge(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { wallet.maybeCommitTx(any()) }
     }
 
     @Test
@@ -486,9 +476,9 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
         every { verifier.stillOwnedBy(wallet) } returns true
         val signals = mutableListOf<String?>()
 
-        val tx = sendCollecting(signals)
+        val txId = sendCollecting(signals)
 
-        assertEquals(listOf(tx.txId.toString()), signals)
+        assertEquals(listOf(txId.toString()), signals)
     }
 
     @Test
@@ -541,11 +531,11 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
             assertTrue("nothing announced yet", signals.isEmpty())
 
             commitMayFinish.countDown()
-            val tx = withTimeout(5_000) { send.await() }
+            val txId = withTimeout(5_000) { send.await() }
             withTimeout(5_000) { drained.await() }
 
             // committed, then announced: never reported unsent
-            assertEquals(listOf(tx.txId.toString()), signals)
+            assertEquals(listOf(txId.toString()), signals)
         } finally {
             commitMayFinish.countDown()
             fundingSelection.lowerWipeBarrier()
@@ -644,25 +634,20 @@ class SendCoinsTaskRunnerBroadcastSignalTest {
     )
 
     @Test
-    fun contactPayment_broadcastThenBridgeFailure_isMarkedPaid() = runTest {
+    fun contactPayment_broadcast_isMarkedPaid() = runTest {
         postCutover(SdkWriteResult.Broadcast(sdkTxid))
-        bridgeReturns(BridgedTxResult.NotBridged("bytes never appeared"))
         val provider = provider()
 
-        try {
-            provider.sendThenMarkUsed(contactPayment) { signals ->
-                runner.sendCoins(
-                    sendRequest(),
-                    intendedRecipient = recipient,
-                    onBroadcast = signals::broadcast,
-                    onNotBroadcast = signals::notBroadcast
-                )
-            }
-            fail("the bridge failure still surfaces")
-        } catch (expected: PaymentSubmissionPendingException) {
-            // the UI reports the payment as possibly sent, never as a retryable failure
+        val txId = provider.sendThenMarkUsed(contactPayment) { signals ->
+            runner.sendCoins(
+                sendRequest(),
+                intendedRecipient = recipient,
+                onBroadcast = signals::broadcast,
+                onNotBroadcast = signals::notBroadcast
+            )
         }
 
+        assertEquals(Sha256Hash.wrap(sdkTxid), txId)
         assertEquals(listOf(recipient), marks)
     }
 
