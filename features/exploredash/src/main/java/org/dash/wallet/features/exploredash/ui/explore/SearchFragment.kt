@@ -65,6 +65,7 @@ import org.dash.wallet.common.ui.setRoundedBackground
 import org.dash.wallet.common.ui.viewBinding
 import org.dash.wallet.common.util.*
 import org.dash.wallet.features.exploredash.R
+import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.explore.model.Atm
 import org.dash.wallet.features.exploredash.data.explore.model.Merchant
@@ -570,16 +571,22 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
                 binding.toolbarTitle.text = item.name
 
                 if (item is Merchant && item.giftCardProviders.isNotEmpty()) {
-                    // the first provider row that can be bought from, so a disabled entry is never preselected
-                    GiftCardProviderOptions.defaultSelection(item.giftCardProviders)?.let { provider ->
-                        selectedProvider = GiftCardProviderType.fromProviderName(provider.provider)
-                        dashSpendViewModel.observeDashSpendState(selectedProvider)
-                    }
+                    // A refresh of the open merchant keeps the user's choice while it can still be bought
+                    // from; the default is applied when the details open (setupScreenTransitions).
+                    selectProvider(
+                        GiftCardProviderOptions.keepOrDefault(selectedProvider.name, item.giftCardProviders)
+                    )
                 }
             } else {
                 binding.toolbarTitle.text = getToolbarTitle()
             }
         }
+    }
+
+    private fun selectProvider(provider: GiftCardProvider?) {
+        provider ?: return
+        selectedProvider = GiftCardProviderType.fromProviderName(provider.provider)
+        dashSpendViewModel.observeDashSpendState(selectedProvider)
     }
 
     private fun setupScreenTransitions() {
@@ -616,6 +623,9 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
                         // the one refresh per opening of the details screen: providers' savings,
                         // enabled state and denominations
                         (viewModel.selectedItem.value as? Merchant)?.let { merchant ->
+                            // the first provider row that can be bought from, so a disabled entry is
+                            // never preselected
+                            selectProvider(GiftCardProviderOptions.defaultSelection(merchant.giftCardProviders))
                             launch { updateIsEnabled(merchant) }
                         }
                         transitToDetails()
