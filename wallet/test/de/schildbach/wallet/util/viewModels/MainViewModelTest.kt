@@ -263,6 +263,14 @@ class MainViewModelTest {
     }
     private val shieldedBalanceService =
         mockk<de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService>(relaxed = true)
+    private val usernamePayMarker = de.schildbach.wallet.ui.payments.username.FakeInFlightMarker()
+    private var usernamePayExecutor = newUsernamePayExecutor()
+
+    private fun newUsernamePayExecutor() = de.schildbach.wallet.ui.payments.username.UsernamePayExecutor(
+        { de.schildbach.wallet.service.platform.sdk.ShieldedTipSendResult.Sent },
+        usernamePayMarker,
+        kotlinx.coroutines.CoroutineScope(UnconfinedTestDispatcher())
+    )
     @get:Rule
     var rule: TestRule = InstantTaskExecutorRule()
 
@@ -354,7 +362,8 @@ class MainViewModelTest {
                 contactRequestNotificationService,
                 swapProvider,
                 sdkBindRetryService,
-                shieldedBalanceService
+                shieldedBalanceService,
+                usernamePayExecutor
             )
         )
 
@@ -398,7 +407,8 @@ class MainViewModelTest {
                 contactRequestNotificationService,
                 swapProvider,
                 sdkBindRetryService,
-                shieldedBalanceService
+                shieldedBalanceService,
+                usernamePayExecutor
             )
         )
 
@@ -489,7 +499,8 @@ class MainViewModelTest {
             contactRequestNotificationService,
             swapProvider,
             sdkBindRetryService,
-            shieldedBalanceService
+            shieldedBalanceService,
+            usernamePayExecutor
         )
 
         assertEquals(false, viewModel.hideBalance.value)
@@ -551,7 +562,8 @@ class MainViewModelTest {
             contactRequestNotificationService,
             swapProvider,
             sdkBindRetryService,
-            shieldedBalanceService
+            shieldedBalanceService,
+            usernamePayExecutor
         )
 
         assertEquals(true, viewModel.hideBalance.value)
@@ -595,7 +607,8 @@ class MainViewModelTest {
             contactRequestNotificationService,
             swapProvider,
             sdkBindRetryService,
-            shieldedBalanceService
+            shieldedBalanceService,
+            usernamePayExecutor
         )
 
         assertEquals(false, viewModel.advancedMode.value)
@@ -646,7 +659,8 @@ class MainViewModelTest {
             contactRequestNotificationService,
             swapProvider,
             sdkBindRetryService,
-            shieldedBalanceService
+            shieldedBalanceService,
+            usernamePayExecutor
         )
 
         assertEquals("not read yet", false, viewModel.advancedMode.value)
@@ -706,7 +720,8 @@ class MainViewModelTest {
             contactRequestNotificationService,
             swapProvider,
             sdkBindRetryService,
-            shieldedBalanceService
+            shieldedBalanceService,
+            usernamePayExecutor
         )
 
         assertEquals(true, viewModel.hideBalance.value)
@@ -761,7 +776,8 @@ class MainViewModelTest {
             contactRequestNotificationService,
             swapProvider,
             sdkBindRetryService,
-            shieldedBalanceService
+            shieldedBalanceService,
+            usernamePayExecutor
         )
 
         // The collector is expected to reach the wallet on a background dispatcher.
@@ -809,8 +825,60 @@ class MainViewModelTest {
         contactRequestNotificationService,
         swapProvider,
         sdkBindRetryService,
-        shieldedBalanceService
+        shieldedBalanceService,
+        usernamePayExecutor
     )
+
+    /**
+     * A username payment a previous process left in flight is surfaced at launch (without the
+     * pay flow), and the launch notice's Close acknowledges it once: the marker is cleared and
+     * the pay flow, opened afterwards, shows nothing.
+     */
+    @Test(timeout = 5000)
+    fun `an interrupted username payment is surfaced at launch and acknowledged there once`() = runBlocking {
+        usernamePayMarker.set = true
+        usernamePayExecutor = newUsernamePayExecutor()
+        val viewModel = newViewModel()
+
+        assertTrue(viewModel.isUsernamePayInterrupted)
+        assertTrue(viewModel.usernamePayInterrupted.first())
+
+        viewModel.acknowledgeUsernamePayInterrupted()
+        assertFalse(viewModel.isUsernamePayInterrupted)
+        assertFalse(viewModel.usernamePayInterrupted.first())
+        assertFalse(usernamePayMarker.set)
+        assertEquals(
+            de.schildbach.wallet.ui.payments.username.UsernamePayExecution.Idle,
+            usernamePayExecutor.state.value
+        )
+        // The pay flow reads the same executor: no "status unknown" overlay a second time.
+        assertEquals(
+            de.schildbach.wallet.ui.payments.username.UsernamePayStatus.Idle,
+            de.schildbach.wallet.ui.payments.username.usernamePayStatusOf(usernamePayExecutor.state.value)
+        )
+        // A second acknowledgement (e.g. a stale copy of the notice) changes nothing.
+        viewModel.acknowledgeUsernamePayInterrupted()
+        assertEquals(listOf(false), usernamePayMarker.writes)
+    }
+
+    /** An unreadable marker is surfaced at launch as an interruption, never read as "nothing in flight". */
+    @Test(timeout = 5000)
+    fun `an unreadable username payment marker is surfaced at launch`() = runBlocking {
+        usernamePayMarker.failReads = true
+        usernamePayExecutor = newUsernamePayExecutor()
+        val viewModel = newViewModel()
+
+        assertTrue(viewModel.isUsernamePayInterrupted)
+    }
+
+    /** No payment in flight: nothing is surfaced at launch. */
+    @Test(timeout = 5000)
+    fun `no username payment in flight surfaces nothing at launch`() = runBlocking {
+        val viewModel = newViewModel()
+
+        assertFalse(viewModel.isUsernamePayInterrupted)
+        assertFalse(viewModel.usernamePayInterrupted.first())
+    }
 
     /**
      * The Home filter: starts unfiltered (nothing restored from saved state), takes the

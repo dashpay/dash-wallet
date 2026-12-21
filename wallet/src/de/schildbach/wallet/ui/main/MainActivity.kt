@@ -36,11 +36,13 @@ import androidx.annotation.VisibleForTesting
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.os.bundleOf
+import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.findNavController
+import androidx.navigation.fragment.NavHostFragment
 import com.google.common.collect.ImmutableList
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.Constants
@@ -49,6 +51,7 @@ import de.schildbach.wallet.livedata.SeriousError
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
 import de.schildbach.wallet.service.platform.sdk.ShieldedInviteOverageTopUp
+import de.schildbach.wallet.service.platform.sdk.ShieldedTipSendResult
 import de.schildbach.wallet.service.platform.work.ShieldedInviteOverageWorker
 import de.schildbach.wallet.ui.*
 import de.schildbach.wallet.ui.dashpay.*
@@ -68,6 +71,7 @@ import de.schildbach.wallet.ui.main.MainActivityExt.setupBottomNavigation
 import de.schildbach.wallet.ui.main.MainActivityExt.showFiatCurrencyChangeDetectedDialog
 import de.schildbach.wallet.ui.main.MainActivityExt.showStaleRatesToast
 import de.schildbach.wallet.ui.more.ContactSupportDialogFragment
+import de.schildbach.wallet.ui.payments.username.usernamePayResultContentOf
 import de.schildbach.wallet.ui.util.InputParser
 import de.schildbach.wallet.ui.widget.UpgradeWalletDisclaimerDialog
 import de.schildbach.wallet.util.CrashReporter
@@ -102,6 +106,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         private const val EXTRA_NAVIGATION_DESTINATION = "extra_destination"
         private const val EXTRA_NAVIGATION_ARGS = "extra_destination_args"
         private const val EXTRA_SCANNED_DASH_CONNECT = "extra_scanned_dash_connect"
+        private const val USERNAME_PAY_INTERRUPTED_TAG = "username_pay_interrupted"
 
         /**
          * Instance state (never persisted): the intent still held a navigation request it had
@@ -211,6 +216,16 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
      * stay blocked with no foreground explanation and no retry surface at all.
      */
     private var pendingSdkBindPendingSheet = false
+
+    /**
+     * The "payment status unknown" notice of a username payment a previous process may have
+     * left in flight, while this screen shows it (its Close still acknowledges). Null when not
+     * shown, or after the lock screen or a recreation tore it down: it is then shown again.
+     */
+    private var usernamePayInterruptedNotice: AdaptiveDialog? = null
+
+    /** Where the nav host is, for [syncUsernamePayInterruptedNotice]; null before it is set up. */
+    private var currentDestinationId: Int? = null
     var composeHostFrameLayout: ComposeHostFrameLayout? = null
 
     val requestPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
@@ -427,6 +442,25 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
                             !SdkBindPendingDialogFragment.showOnce(this@MainActivity)
                     }
                 }
+            }
+        }
+
+        // A username payment a previous process may have left in flight: say so at launch, not
+        // only when the user reopens the pay flow. Re-evaluated on every resume (a recreation
+        // replaces the restored copy, which lost its Close action), on each state change, on
+        // each navigation, and on unlock (onLockScreenDeactivated). The controller comes from the
+        // NavHostFragment (as setupBottomNavigation does): Activity.findNavController fails here in
+        // onCreate, before the FragmentContainerView's NavController is attached to its view. The
+        // listener fires at once for the current destination, or when the graph is first set.
+        (supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as? NavHostFragment)
+            ?.navController
+            ?.addOnDestinationChangedListener { _, destination, _ ->
+                currentDestinationId = destination.id
+                syncUsernamePayInterruptedNotice()
+            }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                viewModel.usernamePayInterrupted.collect { syncUsernamePayInterruptedNotice() }
             }
         }
 
@@ -869,8 +903,48 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         pendingSdkBindPendingSheet = !SdkBindPendingDialogFragment.showOnce(this)
     }
 
+    /**
+     * Shows the launch notice of an interrupted username payment while
+     * [MainViewModel.isUsernamePayInterrupted], and takes it down once it is not (acknowledged
+     * here or in the pay flow, or a wallet wipe). Never over the lock screen (shown on unlock),
+     * never twice, and not while the pay flow is the current screen: that screen shows the same
+     * notice itself.
+     */
+    private fun syncUsernamePayInterruptedNotice() {
+        if (skippedWalletSetup) return
+        val wanted = viewModel.isUsernamePayInterrupted &&
+            currentDestinationId != R.id.usernamePayAmountFragment
+        if (!wanted) {
+            usernamePayInterruptedNotice?.let {
+                usernamePayInterruptedNotice = null
+                it.dismissAllowingStateLoss()
+            }
+            return
+        }
+        if (lockScreenDisplayed || usernamePayInterruptedNotice != null) return
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        // A copy restored after a recreation lost its Close action: replace it.
+        (supportFragmentManager.findFragmentByTag(USERNAME_PAY_INTERRUPTED_TAG) as? DialogFragment)
+            ?.dismissAllowingStateLoss()
+        val content = usernamePayResultContentOf(ShieldedTipSendResult.MayHaveGoneThrough, afterRestart = true)
+        val notice = AdaptiveDialog.create(
+            content.icon,
+            getString(content.title),
+            getString(content.message),
+            getString(content.button)
+        ).apply { isCancelable = false }
+        usernamePayInterruptedNotice = notice
+        notice.show(this, USERNAME_PAY_INTERRUPTED_TAG) { result ->
+            if (usernamePayInterruptedNotice === notice) usernamePayInterruptedNotice = null
+            // Only the user's Close acknowledges; a dismissal by the lock screen or a
+            // recreation (null) leaves it to be shown again.
+            if (result != null) viewModel.acknowledgeUsernamePayInterrupted()
+        }
+    }
+
     override fun onLockScreenDeactivated() {
         super.onLockScreenDeactivated()
+        syncUsernamePayInterruptedNotice()
         if (config.showNotificationsExplainer) {
             explainPushNotifications()
         }
