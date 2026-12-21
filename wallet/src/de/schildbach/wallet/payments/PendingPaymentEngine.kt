@@ -181,10 +181,10 @@ interface PendingPaymentEngine {
     suspend fun inputSpentByFinalConflict(tx: Transaction): Boolean?
 
     /**
-     * Commits [rawTx] to the dashj wallet of record the way every SDK send is committed (the
-     * bridge: `maybeCommitTx`, the confidence and purpose stamps, the dashj announce, the
-     * self-spend grace marker and the send analytics), returning the wallet's live instance, or
-     * null when the bridge could not commit it.
+     * Commits [rawTx] to the dashj wallet of record the way every SDK send is committed before the
+     * cutover (the bridge: `maybeCommitTx`, the confidence and purpose stamps, the dashj announce,
+     * the self-spend grace marker and the send analytics), returning the wallet's live instance,
+     * or null when the bridge could not commit it. Never called once the SDK owns L1.
      */
     suspend fun bridge(txIdHex: String, rawTx: ByteArray, origin: org.bitcoinj.wallet.Wallet): Transaction?
 
@@ -197,6 +197,12 @@ interface PendingPaymentEngine {
 
     /** Gives [reservation]'s inputs back to the engine. Best effort; never throws. */
     suspend fun release(reservation: SdkDeferredPayment)
+
+    /**
+     * The send analytics of [tx], a payment settled without the bridge (after the cutover).
+     * Best effort; never throws.
+     */
+    suspend fun logSend(tx: Transaction) {}
 }
 
 @Singleton
@@ -308,6 +314,8 @@ class SdkPendingPaymentEngine @Inject constructor(
                 null
             }
         }
+
+    override suspend fun logSend(tx: Transaction) = bridgedTransactionFactory.logSend(tx)
 
     override suspend fun broadcast(reservation: SdkDeferredPayment, stillOwned: suspend () -> Boolean) {
         try {

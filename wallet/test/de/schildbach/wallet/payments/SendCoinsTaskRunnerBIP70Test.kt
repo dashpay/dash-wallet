@@ -182,6 +182,8 @@ class SendCoinsTaskRunnerBIP70Test {
         coEvery { sdkL1SendService.cutoverCommitted() } returns false
         // A readable state: the strict read agrees with whatever a test stubs for the lenient one.
         coEvery { sdkL1SendService.cutoverCommittedOrUnknown() } coAnswers { sdkL1SendService.cutoverCommitted() }
+        // The routing decisions read the strict state; the tests set it through cutoverCommitted.
+        coEvery { sdkL1SendService.cutoverCommittedOrThrow() } coAnswers { sdkL1SendService.cutoverCommitted() }
         // The real engine for broadcast/release/bridge, so those reach the mocked SDK services the
         // tests verify; observation answers from the mocked probe, with the engine treated as live.
         val sdkEngine = SdkPendingPaymentEngine(
@@ -242,7 +244,7 @@ class SendCoinsTaskRunnerBIP70Test {
         // don't wait the production 30 seconds for network evidence in tests
         sendCoinsTaskRunner.ambiguousSubmissionWaitMs = 500L
 
-        coEvery { sendCoinsTaskRunner.logSendTxEvent(any(), any()) } returns Unit
+        coEvery { sendCoinsTaskRunner.logSendTxEvent(any()) } returns Unit
 
     }
 
@@ -1066,10 +1068,87 @@ class SendCoinsTaskRunnerBIP70Test {
 
         // the quarantine record is the only durable copy of the provider until this is written
         coVerifyOrder {
-            metadataProvider.markGiftCardTransaction(any(), "CTXSpend", "https://icon")
+            metadataProvider.markGiftCardTransaction(any(), "CTXSpend", "https://icon", any())
             pendingPaymentConfig.remove(deferredTx.txId)
         }
     }
+
+    @Test
+    fun `after the cutover an acknowledged gift card payment returns its own transaction and commits nothing to dashj`() =
+        runTest {
+            // The dashj commit of an SDK send (maybeCommitTx: a whole-wallet consistency check and a
+            // save under the write lock) held the success screen for minutes on large wallets. Once
+            // the SDK owns L1 nothing is committed into dashj; the attribution still lands, written
+            // from the payment's own figures when the SDK has not recorded the transaction yet.
+            coEvery { sdkL1SendService.cutoverCommitted() } returns true
+            val testAddress = Address.fromString(networkParams, "yWdXnYxGbouNoo8yMvcbZmZ3Gdp6BpySxL")
+            val paymentIntent =
+                bip70PaymentIntent(testAddress, Coin.parseCoin("1.0"), mockWebServer.url("/payment").toString())
+            val payment = deferredPayment()
+            coEvery { sdkL1SendService.broadcastDeferredPayment(payment, any()) } returns
+                de.schildbach.wallet.service.platform.sdk.SdkWriteResult.Broadcast(deferredTxidHex)
+            mockWebServer.enqueue(
+                MockResponse()
+                    .setResponseCode(HttpURLConnection.HTTP_OK)
+                    .setHeader("Content-Type", PaymentProtocol.MIMETYPE_PAYMENTACK)
+                    .setBody(okio.Buffer().write(createPaymentAck()))
+            )
+
+            val result = sendCoinsTaskRunner.sendPrebuiltDirectPayment(
+                payment,
+                paymentIntent,
+                wallet,
+                "CTXSpend",
+                PaymentRecoveryMetadata(isGiftCardPurchase = true, merchantIconUrl = "https://icon")
+            )
+
+            assertEquals(deferredTx.txId, result.txId)
+            io.mockk.coVerify(exactly = 0) { bridgedTransactionFactory.bridge(any(), any(), any(), any(), any()) }
+            assertNull("nothing was committed into the dashj wallet", wallet.getTransaction(deferredTx.txId))
+            val fallback = io.mockk.slot<org.dash.wallet.common.data.entity.TransactionMetadata>()
+            coVerifyOrder {
+                metadataProvider.markGiftCardTransaction(any(), "CTXSpend", "https://icon", capture(fallback))
+                pendingPaymentConfig.remove(deferredTx.txId)
+            }
+            // a send of the invoice's 1 DASH plus the payment's 1000 duff fee
+            assertEquals(-(Coin.COIN.value + 1000L), fallback.captured.value.value)
+            assertEquals(org.dash.wallet.common.transactions.TransactionCategory.Sent, fallback.captured.type)
+            assertFalse(pendingPaymentVerifier.isTracked(deferredTx.txId))
+            io.mockk.coVerify(exactly = 1) { sendCoinsTaskRunner.logSendTxEvent(any()) }
+        }
+
+    @Test
+    fun `after the cutover an acknowledged payment not attributed yet is left for its watch to log`() =
+        runTest {
+            // Kept for attribution, the pending-payment watch settles it and logs it then: logging
+            // here as well would count it twice.
+            coEvery { sdkL1SendService.cutoverCommitted() } returns true
+            coEvery { metadataProvider.markGiftCardTransaction(any(), any(), any(), any()) } throws
+                IllegalStateException("not recorded yet")
+            val testAddress = Address.fromString(networkParams, "yWdXnYxGbouNoo8yMvcbZmZ3Gdp6BpySxL")
+            val paymentIntent =
+                bip70PaymentIntent(testAddress, Coin.parseCoin("1.0"), mockWebServer.url("/payment").toString())
+            val payment = deferredPayment()
+            coEvery { sdkL1SendService.broadcastDeferredPayment(payment, any()) } returns
+                de.schildbach.wallet.service.platform.sdk.SdkWriteResult.Broadcast(deferredTxidHex)
+            mockWebServer.enqueue(
+                MockResponse()
+                    .setResponseCode(HttpURLConnection.HTTP_OK)
+                    .setHeader("Content-Type", PaymentProtocol.MIMETYPE_PAYMENTACK)
+                    .setBody(okio.Buffer().write(createPaymentAck()))
+            )
+
+            sendCoinsTaskRunner.sendPrebuiltDirectPayment(
+                payment,
+                paymentIntent,
+                wallet,
+                "CTXSpend",
+                PaymentRecoveryMetadata(isGiftCardPurchase = true, merchantIconUrl = "https://icon")
+            )
+
+            assertTrue("its record is kept", pendingPaymentVerifier.isTracked(deferredTx.txId))
+            io.mockk.coVerify(exactly = 0) { sendCoinsTaskRunner.logSendTxEvent(any()) }
+        }
 
     @Test
     fun `an acknowledged payment whose display bridge fails is pending and stays quarantined`() = runTest {
@@ -1749,8 +1828,6 @@ class SendCoinsTaskRunnerBIP70Test {
         // otherwise leave a paid order with nothing to redeem it against.
         coEvery { sdkL1SendService.cutoverCommitted() } returns true
         val payment = deferredPayment()
-        val liveTx = mockk<Transaction>(relaxed = true)
-        every { liveTx.txId } returns deferredTx.txId
         coEvery { sdkL1SendService.buildDeferredPayment(any(), any()) } returns payment
         var callbackRan = false
         var recordWritten = false
@@ -1760,8 +1837,6 @@ class SendCoinsTaskRunnerBIP70Test {
             assertTrue("the recovery record must exist before the broadcast", recordWritten)
             de.schildbach.wallet.service.platform.sdk.SdkWriteResult.Broadcast(deferredTxidHex)
         }
-        coEvery { bridgedTransactionFactory.bridge(deferredTxidHex, any(), any(), any(), any()) } returns
-            de.schildbach.wallet.service.platform.sdk.BridgedTxResult.Bridged(liveTx, adoptedWalletInstance = false)
         // the old one-step SDK send, which broadcasts before the caller can record anything
         coEvery { sdkL1SendService.sendToAddress(any(), any(), any(), any()) } returns
             de.schildbach.wallet.service.platform.sdk.SdkWriteResult.Broadcast(deferredTxidHex)
@@ -1778,11 +1853,17 @@ class SendCoinsTaskRunnerBIP70Test {
         assertEquals(deferredTx.txId, result.txId)
         io.mockk.coVerify(exactly = 1) { sdkL1SendService.broadcastDeferredPayment(payment, any()) }
         io.mockk.coVerify(exactly = 0) { sdkL1SendService.sendToAddress(any(), any(), any(), any()) }
-        // resolved: attributed, then the record dropped
+        // the SDK owns L1: nothing is committed into the dashj wallet
+        io.mockk.coVerify(exactly = 0) { bridgedTransactionFactory.bridge(any(), any(), any(), any(), any()) }
+        assertNull(wallet.getTransaction(deferredTx.txId))
+        // resolved: attributed (from the payment's own figures if the SDK has no row yet), then the
+        // record dropped
+        val fallback = io.mockk.slot<org.dash.wallet.common.data.entity.TransactionMetadata>()
         coVerifyOrder {
-            metadataProvider.markGiftCardTransaction(any(), "PiggyCards", "https://icon")
+            metadataProvider.markGiftCardTransaction(any(), "PiggyCards", "https://icon", capture(fallback))
             pendingPaymentConfig.remove(deferredTx.txId)
         }
+        assertEquals(-(Coin.COIN.value + 1000L), fallback.captured.value.value)
     }
 
     @Test
@@ -2299,6 +2380,62 @@ class SendCoinsTaskRunnerBIP70Test {
             System.currentTimeMillis(), abandoned = true,
             paymentRequestId = org.dash.wallet.common.util.Constants.HEX.encode(requestHash), walletId = Sha256Hash.of(wallet.watchingKey.pubKey).toString()
         ).also { stored.add(it) }
+
+    /**
+     * An abandoned record found for the invoice, gone by the time the resubmission reactivates it
+     * (its watch settled it, or discarded it once a conflicting spend made it invalid).
+     */
+    private fun abandonedT1GoneAfterItsLookup(requestHash: ByteArray) {
+        val stored = storeBackedPendingPayments()
+        abandonedT1For(requestHash, stored)
+        var lookedUp = false
+        coEvery { pendingPaymentConfig.getAllOrThrow() } answers {
+            if (lookedUp) emptyList() else stored.toList().also { lookedUp = true }
+        }
+    }
+
+    @Test
+    fun `after the cutover a resubmission its watch settled meanwhile is paid when the network shows it`() = runBlocking {
+        coEvery { sdkL1SendService.cutoverCommitted() } returns true
+        val requestHash = ByteArray(32) { 6 }
+        abandonedT1GoneAfterItsLookup(requestHash)
+        coEvery { l1SendProbeService.observedTxContext(deferredTxidHex) } returns 0
+        val intent = bip70PaymentIntent(
+            Address.fromString(networkParams, "yWdXnYxGbouNoo8yMvcbZmZ3Gdp6BpySxL"),
+            Coin.parseCoin("1.0"),
+            mockWebServer.url("/payment").toString(),
+            requestHash
+        )
+
+        val result = sendCoinsTaskRunner.resubmitAbandonedPayment(intent, wallet)
+
+        assertEquals(deferredTx.txId, result.txId)
+        assertEquals("nothing posted again", 0, mockWebServer.requestCount)
+    }
+
+    @Test
+    fun `after the cutover a resubmission whose record is gone and unseen is not reported paid`() = runBlocking {
+        // The record went because a conflicting spend made T1 invalid: no dashj commit proves
+        // anything after the cutover, and without the network's sighting it is not paid.
+        coEvery { sdkL1SendService.cutoverCommitted() } returns true
+        val requestHash = ByteArray(32) { 7 }
+        abandonedT1GoneAfterItsLookup(requestHash)
+        coEvery { l1SendProbeService.observedTxContext(deferredTxidHex) } returns null
+        val intent = bip70PaymentIntent(
+            Address.fromString(networkParams, "yWdXnYxGbouNoo8yMvcbZmZ3Gdp6BpySxL"),
+            Coin.parseCoin("1.0"),
+            mockWebServer.url("/payment").toString(),
+            requestHash
+        )
+
+        try {
+            sendCoinsTaskRunner.resubmitAbandonedPayment(intent, wallet)
+            fail("a payment that is no longer on record and unseen was reported as paid")
+        } catch (e: IllegalStateException) {
+            assertTrue(e.message.orEmpty().contains("no longer on record"))
+        }
+        assertEquals(0, mockWebServer.requestCount)
+    }
 
     @Test
     fun `re-confirming an abandoned invoice posts the exact stored transaction and completes on ack`() = runBlocking {

@@ -38,29 +38,39 @@ class CoinsReceivedNotificationGateTest {
 
     @Test
     fun genuineReceiveIsAnnounced() {
-        assertTrue(shouldAnnounceCoinsReceived(walletAuthored = false, correctedNet = Coin.valueOf(1_000_000)))
+        assertTrue(shouldAnnounceCoinsReceived(walletAuthored = false, correctedNet = Coin.valueOf(1_000_000), sdkOwnsL1 = false))
     }
 
     /** The gift-card purchase from MO-995: dashj's +change misread must never announce. */
     @Test
     fun selfAuthoredSendIsNotAnnouncedEvenWhenDashjMisreadsItPositive() {
-        assertFalse(shouldAnnounceCoinsReceived(walletAuthored = true, correctedNet = Coin.valueOf(383_000_000)))
+        assertFalse(shouldAnnounceCoinsReceived(walletAuthored = true, correctedNet = Coin.valueOf(383_000_000), sdkOwnsL1 = false))
     }
 
     @Test
     fun selfAuthoredSendIsNotAnnouncedWithItsCorrectedNegativeNet() {
-        assertFalse(shouldAnnounceCoinsReceived(walletAuthored = true, correctedNet = Coin.valueOf(-1_000_146)))
+        assertFalse(shouldAnnounceCoinsReceived(walletAuthored = true, correctedNet = Coin.valueOf(-1_000_146), sdkOwnsL1 = false))
     }
 
     /** No caller may announce a negative "Received" — the value QA actually saw in the push. */
     @Test
     fun negativeNetIsNeverAnnounced() {
-        assertFalse(shouldAnnounceCoinsReceived(walletAuthored = false, correctedNet = Coin.valueOf(-1_000_146)))
+        assertFalse(shouldAnnounceCoinsReceived(walletAuthored = false, correctedNet = Coin.valueOf(-1_000_146), sdkOwnsL1 = false))
     }
 
     /** A zero-net delivery (a fee-only self-spend dashj values at 0) is not a receive. */
     @Test
     fun zeroNetIsNeverAnnounced() {
-        assertFalse(shouldAnnounceCoinsReceived(walletAuthored = false, correctedNet = Coin.ZERO))
+        assertFalse(shouldAnnounceCoinsReceived(walletAuthored = false, correctedNet = Coin.ZERO, sdkOwnsL1 = false))
+    }
+
+    /**
+     * After the cutover the SDK announces receives itself, and nothing commits an SDK send into
+     * dashj: the sync diagnostic can deliver one unstamped, valued by its change before the SDK's
+     * display row exists. dashj announces nothing then.
+     */
+    @Test
+    fun nothingDashjDeliversIsAnnouncedOnceTheSdkOwnsL1() {
+        assertFalse(shouldAnnounceCoinsReceived(walletAuthored = false, correctedNet = Coin.valueOf(1_000_000), sdkOwnsL1 = true))
     }
 }

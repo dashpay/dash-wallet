@@ -36,6 +36,7 @@ import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
 import de.schildbach.wallet.service.platform.sdk.SendSupport
 import de.schildbach.wallet.service.platform.sdk.balanceAllowedInMode
+import de.schildbach.wallet.service.platform.sdk.afterOwnKindFeeReserve
 import de.schildbach.wallet.service.platform.sdk.balanceKindOf
 import de.schildbach.wallet.service.platform.sdk.defaultSendSource
 import de.schildbach.wallet.service.platform.sdk.coreToCoreAmountCeilingDuffs
@@ -207,6 +208,14 @@ data class ExternalSendConfirm(
 }
 
 /**
+ * A clipboard token "Show clipboard" may offer: a destination of this network and its balance
+ * [kind], or (kind null) a payment request the older Send screen owns. [toString] is redacted.
+ */
+data class ClipboardCandidate(val text: String, val kind: SendBalance?) {
+    override fun toString(): String = "ClipboardCandidate(<redacted>, $kind)"
+}
+
+/**
  * Single UI state of the external send (MO-1121).
  *
  * @property balance the selected [source]'s spendable balance; null = unknown (shown as a
@@ -266,7 +275,7 @@ data class ExternalSendUIState(
      */
     val autoHideBalance: Boolean? = null,
     val clipboardShown: Boolean = false,
-    val clipboardEntries: List<String> = emptyList(),
+    val clipboardCandidates: List<ClipboardCandidate> = emptyList(),
     val destination: SendDestination? = null,
     val amountText: String = "0",
     val dashMode: Boolean = true,
@@ -288,6 +297,7 @@ data class ExternalSendUIState(
     val showSourceSheet: Boolean = false,
     val confirm: ExternalSendConfirm? = null,
     val status: ExternalSendStatus = ExternalSendStatus.Idle,
+    val resultPayee: UsernameSearchResult? = null,
     val finished: Boolean = false,
     val quickSend: Boolean = false,
     val balanceRevealed: Boolean = false
@@ -348,6 +358,20 @@ data class ExternalSendUIState(
     val destinationNeedsAdvancedMode: Boolean
         get() = advancedMode == false &&
             (addressParse as? DestinationParse.Valid)?.destination?.let { !allowsBalance(balanceKindOf(it)) } == true
+
+    /** What "Show clipboard" offers: its [clipboardCandidates] this mode sends to, or opens. */
+    val clipboardEntries: List<String>
+        get() = clipboardCandidates.filter { it.kind == null || allowsBalance(it.kind) }
+            .map { it.text }
+            .take(ExternalSendViewModel.MAX_CLIPBOARD_ENTRIES)
+
+    /**
+     * The clipboard holds destinations of this network, but only ones that Advanced mode sends to
+     * (a Platform address, an identity), with it read as off: the clipboard says to turn it on,
+     * as the address page does for a typed or pasted one ([destinationNeedsAdvancedMode]).
+     */
+    val clipboardNeedsAdvancedMode: Boolean
+        get() = advancedMode == false && clipboardCandidates.isNotEmpty() && clipboardEntries.isEmpty()
 
     /** A non-blank input that is not a destination this mode sends to. */
     val addressError: Boolean
@@ -447,7 +471,10 @@ data class ExternalSendUIState(
             if (source == SendBalance.CORE && destination is SendDestination.Core && !isMax) {
                 return coreToCoreAmountCeilingDuffs(balance?.duffs)?.let(::Dash)
             }
-            return if (maxIsTheBound) maxSendable else maxSendable ?: balance
+            if (maxIsTheBound) return maxSendable
+            return maxSendable
+                ?: destination?.let { afterOwnKindFeeReserve(source, balanceKindOf(it), balance) }
+                ?: balance
         }
 
     private val maxIsTheBound: Boolean
@@ -572,7 +599,7 @@ class ExternalSendViewModel internal constructor(
 
         private const val DASH_DECIMALS = 8
         private const val FIAT_DECIMALS = 2
-        private const val MAX_CLIPBOARD_ENTRIES = 3
+        internal const val MAX_CLIPBOARD_ENTRIES = 3
 
         /** Clipboard text read past this is ignored: far more than a few addresses or URIs. */
         internal const val MAX_CLIPBOARD_CHARS = 4096
@@ -679,7 +706,10 @@ class ExternalSendViewModel internal constructor(
                     }
                 }
                 val wasEditable = _uiState.value.formEditable
-                _uiState.update { it.copy(status = status) }
+                // The outcome's payee is the one its own request was confirmed for: this form
+                // may show a send confirmed elsewhere (an earlier screen whose send still ran).
+                val resultPayee = (execution as? ExternalSendExecution.Finished)?.request?.payee
+                _uiState.update { it.copy(status = status, resultPayee = resultPayee) }
                 if (execution is ExternalSendExecution.Finished && returnsToAmount(execution)) {
                     onTopUpMinimumRefused()
                 }
@@ -704,18 +734,14 @@ class ExternalSendViewModel internal constructor(
     }
 
     /**
-     * Applies the current mode to the form: clipboard suggestions it does not send to are
-     * dropped; while the form is editable, a destination it does not send to returns the flow
-     * to the address page (which says why), and a source it does not list is re-picked. A
+     * Applies the current mode to the form (the clipboard suggestions follow it on their own,
+     * [ExternalSendUIState.clipboardEntries]): while the form is editable, a destination it does
+     * not send to returns the flow to the address page (which says why), and a source it does
+     * not list is re-picked. A
      * running or unacknowledged send keeps what it shows (Continue re-checks the mode); this
      * runs again once the form is editable ([executor] status collector).
      */
     private fun applyModeToForm() {
-        _uiState.update { state ->
-            state.copy(
-                clipboardEntries = state.clipboardEntries.filter { entry -> offersInClipboard(entry, state) }
-            )
-        }
         val state = _uiState.value
         if (!state.formEditable) return
         val destination = state.destination
@@ -845,41 +871,53 @@ class ExternalSendViewModel internal constructor(
      * The user tapped "Show clipboard": [text] is the clipboard's text, read only on that tap.
      * Only tokens that are destinations of this network are offered. This runs on the main
      * thread, so the text and the number of tokens validated are bounded first
-     * ([MAX_CLIPBOARD_CHARS], [MAX_CLIPBOARD_TOKENS]), and validation stops at the
-     * [MAX_CLIPBOARD_ENTRIES]th entry.
+     * ([MAX_CLIPBOARD_CHARS], [MAX_CLIPBOARD_TOKENS]). At most [MAX_CLIPBOARD_ENTRIES] are kept
+     * of what Basic mode offers and of what only Advanced mode does, each: so the mode, which
+     * decides what is shown ([ExternalSendUIState.clipboardEntries]), never finds its entries
+     * crowded out by the other's. Validation stops once both are full.
      */
     fun onClipboardRead(text: String?) {
         // Before the mode is read nothing could be picked (see [ExternalSendUIState.acceptsInput]).
         if (!_uiState.value.acceptsInput) return
-        val entries = text.orEmpty()
+        val entries = mutableListOf<ClipboardCandidate>()
+        var basic = 0
+        var advancedOnly = 0
+        val tokens = text.orEmpty()
             .take(MAX_CLIPBOARD_CHARS)
             .splitToSequence(WHITESPACE)
             .filter { it.isNotEmpty() }
             .take(MAX_CLIPBOARD_TOKENS)
-            .filter { token -> offersInClipboard(token, _uiState.value) }
             .distinct()
-            .take(MAX_CLIPBOARD_ENTRIES)
-            .toList()
-        _uiState.update { it.copy(clipboardShown = true, clipboardEntries = entries) }
+        for (token in tokens) {
+            if (basic >= MAX_CLIPBOARD_ENTRIES && advancedOnly >= MAX_CLIPBOARD_ENTRIES) break
+            val candidate = clipboardCandidateOf(token) ?: continue
+            if (candidate.kind == null || balanceAllowedInMode(candidate.kind, advancedMode = false)) {
+                if (basic < MAX_CLIPBOARD_ENTRIES) entries += candidate.also { basic++ }
+            } else if (advancedOnly < MAX_CLIPBOARD_ENTRIES) {
+                entries += candidate.also { advancedOnly++ }
+            }
+        }
+        _uiState.update { it.copy(clipboardShown = true, clipboardCandidates = entries) }
     }
 
     /**
-     * Whether the clipboard offers [token]: a destination [state]'s mode sends to, or a payment
-     * request the older Send screen owns ([isLegacyPaymentRequest]).
+     * [token] as the clipboard may offer it: a destination of this network, with its kind (the
+     * mode decides whether it is offered, [ExternalSendUIState.clipboardEntries]), or a payment
+     * request the older Send screen owns ([isLegacyPaymentRequest]); null for anything else.
      */
-    private fun offersInClipboard(token: String, state: ExternalSendUIState): Boolean {
+    private fun clipboardCandidateOf(token: String): ClipboardCandidate? {
         val parse = detectSendDestination(token, network)
-        return if (parse is DestinationParse.Valid) {
-            state.allowsBalance(balanceKindOf(parse.destination))
-        } else {
-            parse is DestinationParse.Invalid && isLegacyPaymentRequest(token, network)
+        return when {
+            parse is DestinationParse.Valid -> ClipboardCandidate(token, balanceKindOf(parse.destination))
+            parse is DestinationParse.Invalid && isLegacyPaymentRequest(token, network) -> ClipboardCandidate(token, null)
+            else -> null
         }
     }
 
     fun onClipboardEntrySelected(entry: String) {
         if (!_uiState.value.acceptsInput) return
         onAddressChanged(entry)
-        _uiState.update { it.copy(clipboardShown = false, clipboardEntries = emptyList()) }
+        _uiState.update { it.copy(clipboardShown = false, clipboardCandidates = emptyList()) }
     }
 
     /**
@@ -975,7 +1013,8 @@ class ExternalSendViewModel internal constructor(
      * The contact [userId] (the profile sheet's Pay): resolved to their contact address, then
      * the amount step opens on it, Core only ([ExternalSendUIState.sources]). Until then the
      * screen says it is checking, and a failed lookup offers a retry ([onRetryPayee]).
-     * [restoreAmount]: a process restore, which brings back the amount the user had typed.
+     * [restoreAmount]: a process restore, which brings back the amount the user had typed,
+     * also when its first lookup failed and the user retries.
      */
     private fun seedContact(userId: String, restoreAmount: Boolean) {
         payeeJob?.cancel()
@@ -994,13 +1033,30 @@ class ExternalSendViewModel internal constructor(
                 _uiState.update { it.copy(payee = contact, destination = destination) }
                 return@launch
             }
+            // Read before openOnAmountStep, which saves its own (reset) amount.
             val amountText = savedState.get<String>(KEY_AMOUNT)
             val dashMode = savedState.get<Boolean>(KEY_DASH_MODE)
+            val maxAmount = savedState.get<Long>(KEY_MAX_DUFFS)?.let(::Dash)
+            val maxPending = maxAmount == null && savedState.get<Boolean>(KEY_MAX_PENDING) == true
+            val pinnedAmount = savedState.get<Long>(KEY_PINNED_DUFFS)?.let(::Dash)
             _uiState.update { it.copy(payee = contact) }
             openOnAmountStep(destination, amount = null)
             if (restoreAmount && amountText != null) {
-                _uiState.update { it.copy(amountText = amountText, dashMode = dashMode ?: it.dashMode) }
+                // A contact is paid from Core only, the source a saved Max was read for, so an
+                // exact Max (or exact Dash amount shown in fiat) comes back exact, as the
+                // address restore does ([restoreOrSeed]).
+                _uiState.update {
+                    it.copy(
+                        amountText = amountText,
+                        dashMode = dashMode ?: it.dashMode,
+                        maxAmount = maxAmount,
+                        maxPending = maxPending,
+                        pinnedAmount = pinnedAmount
+                    )
+                }
                 saveAmount()
+                // The Max may already have been read before the pending Max was restored.
+                if (_uiState.value.maxPending) restartBalance()
             }
         }
     }
@@ -1010,7 +1066,10 @@ class ExternalSendViewModel internal constructor(
         val state = _uiState.value
         if (state.payee !is PayeeLookup.Unavailable) return
         state.contactUserId?.let {
-            seedContact(it, restoreAmount = false)
+            // Still before the amount step: the amount saved for it is a restore's whose first
+            // lookup failed (nothing else saves one before it opens), so it is brought back once
+            // the contact resolves. On the amount step a re-resolve keeps the form as it is.
+            seedContact(it, restoreAmount = state.step != ExternalSendStep.AMOUNT)
             return
         }
         val destination = state.destination ?: return
@@ -1401,7 +1460,8 @@ class ExternalSendViewModel internal constructor(
             state.amount,
             state.isMax,
             service.currentWalletIdOrNull(),
-            contactPayment = contact?.address
+            contactPayment = contact?.address,
+            payee = state.payeeUserData
         )
         _uiState.update { it.copy(confirm = ExternalSendConfirm(request)) }
         feeJob?.cancel()
