@@ -81,7 +81,7 @@ class FundingSelectionLockSingletonTest {
             mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true), lock
         )
         val sdk = SdkL1SendService(
-            mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true),
+            mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true),
             mockk(relaxed = true), mockk(relaxed = true), { verifier }, lock
         )
         val provided = AppModule.provideSendPaymentService(

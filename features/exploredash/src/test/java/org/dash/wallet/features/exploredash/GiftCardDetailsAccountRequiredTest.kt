@@ -17,8 +17,10 @@
 
 package org.dash.wallet.features.exploredash
 
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -60,6 +62,7 @@ import kotlin.time.Duration.Companion.milliseconds
 class GiftCardDetailsAccountRequiredTest {
     private val txId = "ab".repeat(32)
     private val scheduler = TestCoroutineScheduler()
+    private val viewModels = mutableListOf<GiftCardDetailsViewModel>()
 
     @Before
     fun setUp() {
@@ -68,6 +71,9 @@ class GiftCardDetailsAccountRequiredTest {
 
     @After
     fun tearDown() {
+        // a view model still polling would resume its IO lookup on Main after resetMain, in a later test
+        viewModels.forEach { it.viewModelScope.cancel() }
+        Thread.sleep(100)
         Dispatchers.resetMain()
     }
 
@@ -96,7 +102,7 @@ class GiftCardDetailsAccountRequiredTest {
             cardsRelayRepository,
             mock(),
             mock()
-        )
+        ).also { viewModels.add(it) }
     }
 
     /** Runs the poll ticker until [done]: the lookup itself runs on Dispatchers.IO, in real time. */

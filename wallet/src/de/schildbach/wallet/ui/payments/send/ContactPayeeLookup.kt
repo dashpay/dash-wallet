@@ -76,11 +76,14 @@ fun interface ContactPayeeResolver {
  *    unused address of the channel they opened to us
  *    ([ContactPaymentAddressProvider.nextAddress]);
  *  - anyone else is a [PayeeLookup.NotContact], with their profile from the local data or, failing
- *    that, the network (a failed or empty search only loses the profile sheet).
+ *    that, the network. A user the network search finds to have sent us a request is a contact
+ *    all the same (their profile may not be stored yet), so a search that fails cannot say they
+ *    are not one: [PayeeLookup.Unavailable]. An empty search only loses the profile sheet.
  *
  * Usernames are compared as DPNS compares them ([Names.normalizeString]). Fail-closed: when the
- * local data cannot be read, or a contact's address cannot be resolved, the answer is
- * [PayeeLookup.Unavailable] and nothing is paid, never the link's address instead.
+ * local data (our identity included) or the network search cannot be read, or a contact's
+ * address cannot be resolved, the answer is [PayeeLookup.Unavailable] and nothing is paid, never
+ * the link's address instead.
  */
 class ContactPayeeLookup internal constructor(
     private val hasIdentity: suspend () -> Boolean,
@@ -99,7 +102,9 @@ class ContactPayeeLookup internal constructor(
         contactRequestDao: DashPayContactRequestDao,
         addressProvider: ContactPaymentAddressProvider
     ) : this(
-        hasIdentity = identityRepository::hasIdentity,
+        // Not hasIdentity, which reads a stored id it cannot read as absent: that would pay the
+        // link's address.
+        hasIdentity = identityRepository::hasIdentityPreservingErrors,
         ownUsername = { if (identityRepository.hasUsername()) identityRepository.getUsername() else null },
         localUser = platformRepo::localContactByNormalizedUsername,
         localUserById = platformRepo::getLocalUserDataByUserId,
@@ -151,7 +156,7 @@ class ContactPayeeLookup internal constructor(
             return PayeeLookup.Unavailable
         }
         if (local?.requestReceived == true) return contactOf(local)
-        return local?.let { PayeeLookup.NotContact(it) } ?: notContactFromNetwork(username)
+        return local?.let { PayeeLookup.NotContact(it) } ?: fromNetwork(username)
     }
 
     override suspend fun lookupUserId(userId: String): PayeeLookup {
@@ -181,16 +186,24 @@ class ContactPayeeLookup internal constructor(
         return address?.let { PayeeLookup.Contact(contact, it) } ?: PayeeLookup.Unavailable
     }
 
-    private suspend fun notContactFromNetwork(username: String): PayeeLookup {
+    /**
+     * The user as the network search finds them, when the local profiles did not. The search
+     * attaches the contact requests this wallet holds, so a contact whose profile is not stored
+     * yet is still found to be one ([UsernameSearchResult.requestReceived]) and paid at their
+     * contact address, as the older Send screen does (SendCoinsViewModel.loadUserDataByUsername).
+     */
+    private suspend fun fromNetwork(username: String): PayeeLookup {
         val profile = try {
             networkUser(username)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Not a contact either way (the local data says so); only the profile sheet is lost.
-            log.info("profile search for a payment link's user failed", e)
-            null
+            // Not a contact as far as the local data says, but the search is what finds a contact
+            // whose profile is not stored yet: the link's address is not paid until it is read.
+            log.warn("profile search for a payment link's user failed; nothing is paid until it is read", e)
+            return PayeeLookup.Unavailable
         }
+        if (profile?.requestReceived == true) return contactOf(profile)
         return PayeeLookup.NotContact(profile)
     }
 }

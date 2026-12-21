@@ -40,7 +40,7 @@ import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Address
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.ECKey
-import org.bitcoinj.core.Transaction
+import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.wallet.SendRequest
 import org.bitcoinj.wallet.Wallet
 import org.dash.wallet.common.data.PaymentIntent
@@ -61,7 +61,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.function.Consumer
 import kotlin.concurrent.thread
 
 /**
@@ -152,7 +151,6 @@ class SendCoinsViewModelStaleDryRunTest {
             runner.sendCoins(
                 any<SendRequest>(),
                 any<Boolean>(),
-                any<Consumer<Transaction>>(),
                 any<String>(),
                 any<Address>(),
                 any<Wallet>(),
@@ -163,9 +161,9 @@ class SendCoinsViewModelStaleDryRunTest {
         } coAnswers {
             synchronized(sends) {
                 sends.sent += args[0] as SendRequest
-                sends.recipients += args[4] as Address?
+                sends.recipients += args[3] as Address?
             }
-            mockk<Transaction>(relaxed = true)
+            Sha256Hash.wrap("bb".repeat(32))
         }
         return runner
     }
@@ -189,6 +187,7 @@ class SendCoinsViewModelStaleDryRunTest {
         // No identity: a plain address payment, no contact lookup.
         val identityRepository = mockk<IdentityRepository>(relaxed = true) {
             coEvery { hasIdentity() } returns false
+            coEvery { hasIdentityPreservingErrors() } returns false
         }
         val provider = ContactPaymentAddressProvider(
             cutoverCommitted = { false },
