@@ -187,6 +187,7 @@
     <string name="gift_card_tab_multiple">Multiple</string>
     <string name="gift_card_buy_title">Buy gift card</string>
     <string name="purchase_gift_card_discount_hint">You are buying a %s gift card for %s (%s discount)</string>
+    <string name="purchase_gift_card_premium_hint">You are buying a %1$s gift card for %2$s (%3$s fee)</string>
     <string name="button_next">Next</string>
     <string name="purchase_gift_card_from">From</string>
     <string name="purchase_gift_card_to">To</string>
@@ -231,6 +232,7 @@
     <string name="purchase_gift_card_insufficient_inventory">Insufficient inventory for %s to buy %d x %s cards</string>
     <string name="purchase_gift_card_inventory_toast">Merchant has only %d cards available</string>
     <string name="purchase_gift_card_single_card_only_toast">You can choose only one card amount</string>
+    <string name="purchase_gift_card_one_card_per_order_toast">You can buy one card per order</string>
     <string name="purchase_gift_card_reset">Reset</string>
     <!-- dash spend login-->
     <string name="enter_verification_code">Enter verification code</string>
@@ -257,6 +259,7 @@
     <string name="gift_card_daily_limit_error">You have reached the daily spending limit for gift cards. Please try again tomorrow, or contact support.</string>
     <string name="gift_card_sign_in_again">Your %s session has ended. Please sign in again to buy gift cards.</string>
     <string name="gift_card_provider_unavailable">%s is temporarily unavailable. No order was placed. Please try again in a few minutes.</string>
+    <string name="gift_card_amounts_unavailable">Could not load the amounts for this card from %s. Please try again in a few minutes.</string>
     <string name="gift_card_try_again_shortly">Too many orders were placed in a short time. Please try again in a few minutes.</string>
     <string name="gift_card_limit_error">The purchase limits for this merchant have changed.  Please contact CTX Support for more information.</string>
     <string name="gift_card_server_error">For some reason we were not able to buy a gift card. Please contact %s Support to report the problem.</string>

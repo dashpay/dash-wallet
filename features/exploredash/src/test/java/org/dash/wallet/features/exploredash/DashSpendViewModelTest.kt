@@ -319,6 +319,45 @@ class DashSpendViewModelTest {
     }
 
     @Test
+    fun aCardsRelayPrice_followsTheAmountsOwnSaving_premiumIncluded() {
+        // Mock Premium: a $10 card at -920 bps costs $10.92; Mock Range Card: $5 in the 71 bps
+        // band costs $4.96, to the nearest cent as CardsRelay quotes it
+        val cardsRelayRow = cachedCtxRow.copy(
+            id = 3,
+            provider = GiftCardProviderType.CardsRelay.name,
+            savingsPercentage = -920,
+            sourceId = "cardsrelay-source"
+        )
+        val cardsRelay = mock<DashSpendRepository> {
+            on { getGiftCardDiscount(eq("cardsrelay-source"), eq(10.0)) } doReturn -0.092
+            on { getGiftCardDiscount(eq("cardsrelay-source"), eq(5.0)) } doReturn 0.0071
+        }
+        val viewModel = viewModel(mock(), cardsRelayRepository = cardsRelay)
+        viewModel.selectedProvider = GiftCardProviderType.CardsRelay
+        viewModel.setGiftCardMerchant(merchant().apply { giftCardProviders = listOf(cachedCtxRow, cardsRelayRow) })
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "10"), 1)
+        assertEquals(java.math.BigDecimal("10.92"), viewModel.cartPrice())
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "5"), 1)
+        assertEquals(java.math.BigDecimal("4.96"), viewModel.cartPrice())
+    }
+
+    @Test
+    fun refreshedMerchantDetails_isNull_whenTheLiveDetailsCannotBeRead() = runBlocking {
+        // CardsRelay refuses to sell from cached data; the others keep the cached merchant
+        val piggyCards = mock<DashSpendRepository> {
+            onBlocking { getMerchant(any()) } doThrow RuntimeException("offline")
+        }
+        val viewModel = viewModel(piggyCards)
+        viewModel.selectedProvider = GiftCardProviderType.PiggyCards
+        val merchant = merchant()
+
+        assertEquals(null, viewModel.refreshedMerchantDetails(merchant))
+        assertEquals(merchant, viewModel.updateMerchantDetails(merchant))
+    }
+
+    @Test
     fun theCart_isNotChecked_whenTheEngineBuildsThePayment_andItsMaxIsUnknown() = runBlocking {
         // During a DashPay rewind the shown total is held and the Max cannot be read: the held
         // total less the fee reserve is not what the engine can spend, so no order is placed.

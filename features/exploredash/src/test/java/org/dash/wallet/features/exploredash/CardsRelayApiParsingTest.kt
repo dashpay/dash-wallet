@@ -273,7 +273,8 @@ class CardsRelayApiParsingTest {
         """.trimIndent()
         server.on("GET /merchants/$fixedId", 200, fixed)
         val details = checkNotNull(repository.getMerchant(fixedId))
-        assertEquals(mapOf(25.0 to 2), details.quantity)
+        // a null count reads as sold out, not as unlimited
+        assertEquals(mapOf(10.0 to 0, 25.0 to 2), details.quantity)
         assertEquals(0.03, repository.getGiftCardDiscount(fixedId, 10.0), 1e-9)
         assertEquals(0.05, repository.getGiftCardDiscount(fixedId, 25.0), 1e-9)
     }
@@ -293,7 +294,7 @@ class CardsRelayApiParsingTest {
     fun `create order sends the idempotency key and refund address, parses the response`() = runTest {
         server.on("GET /merchants/$fixedId", 200, fixedMerchant)
         server.on("POST /gift-cards", 200, unpaidOrder)
-        val cart = GiftCardShoppingCart(25.0, 2)
+        val cart = GiftCardShoppingCart(25.0, 1)
 
         val cards = repository.orderGiftcard("DASH", "USD", cart, fixedId)
 
@@ -303,7 +304,8 @@ class CardsRelayApiParsingTest {
         val body = post.bodyText()
         assertTrue(body, body.contains("\"refundAddress\":\"$refundAddress\""))
         assertTrue(body, body.contains("\"denomination\":\"25\""))
-        assertEquals(2, cards.size)
+        assertTrue(body, body.contains("\"quantity\":1"))
+        assertEquals(1, cards.size)
         cards.forEach {
             assertEquals(orderId, it.id)
             assertEquals(GiftCardStatus.UNPAID, it.status)

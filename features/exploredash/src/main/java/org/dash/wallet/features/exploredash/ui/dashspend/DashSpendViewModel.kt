@@ -817,7 +817,14 @@ class DashSpendViewModel @Inject constructor(
     /** updates merchant details according to the currently selected provider [selectedProvider]
      *
      */
-    suspend fun updateMerchantDetails(merchant: Merchant): Merchant = withContext(Dispatchers.IO) {
+    suspend fun updateMerchantDetails(merchant: Merchant): Merchant = refreshedMerchantDetails(merchant) ?: merchant
+
+    /**
+     * [merchant] with the selected provider's live details (amounts, stock, savings, enabled), or
+     * null when they could not be read. [updateMerchantDetails] falls back to the cached merchant;
+     * a caller that must not sell from cached data (CardsRelay) can refuse instead.
+     */
+    suspend fun refreshedMerchantDetails(merchant: Merchant): Merchant? = withContext(Dispatchers.IO) {
         // previously this API call would only be made if we didn't have the min and max card values,
         // but now we need to call this every time to get an updated savings percentage and to see if
         // the merchant is enabled
@@ -872,7 +879,7 @@ class DashSpendViewModel @Inject constructor(
             log.warn("updated merchant details contains unexpected data:", e)
         }
 
-        return@withContext merchant
+        return@withContext null
     }
 
     /**

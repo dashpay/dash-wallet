@@ -90,7 +90,9 @@ data class PurchaseGiftCardV2UiState(
     val discountHintText: String = "",
     val allowedQuantities: Map<Double, Int>,
     /** False where the provider takes one flexible-amount card per order (CardsRelay). */
-    val showMultipleTab: Boolean = true
+    val showMultipleTab: Boolean = true,
+    /** How many cards one order may hold, or null for no limit (CardsRelay: 1). */
+    val maxCardsPerOrder: Int? = null
 )
 
 @Composable
@@ -180,6 +182,7 @@ fun PurchaseGiftCardScreenV2(
                             denominations = mode.denominations,
                             denominationQuantities = uiState.denominationQuantities,
                             allowedQuantities = uiState.allowedQuantities,
+                            maxCardsPerOrder = uiState.maxCardsPerOrder,
                             totalAmountText = uiState.totalAmountText,
                             onQuantityChanged = onQuantityChanged,
                             onReset = onReset,
@@ -395,6 +398,7 @@ private fun FixedContent(
     denominations: List<Double>,
     denominationQuantities: Map<Double, Int>,
     allowedQuantities: Map<Double, Int>,
+    maxCardsPerOrder: Int?,
     totalAmountText: String,
     onQuantityChanged: (denomination: Double, quantity: Int) -> Unit,
     onReset: () -> Unit,
@@ -423,6 +427,7 @@ private fun FixedContent(
             denominations = denominations,
             denominationQuantities = denominationQuantities,
             allowedQuantities = allowedQuantities,
+            maxCardsPerOrder = maxCardsPerOrder,
             onQuantityChanged = onQuantityChanged,
             onReset = onReset,
             onShowToast = onShowToast
@@ -438,7 +443,8 @@ private fun DenominationList(
     allowedQuantities: Map<Double, Int>,
     onQuantityChanged: (denomination: Double, quantity: Int) -> Unit,
     onReset: () -> Unit,
-    onShowToast: (String) -> Unit
+    onShowToast: (String) -> Unit,
+    maxCardsPerOrder: Int? = null
 ) {
     val colors = LocalDashColors.current
     val currencyFormat = NumberFormat.getCurrencyInstance().apply {
@@ -447,9 +453,9 @@ private fun DenominationList(
     }
 
     val hasAnySelection = denominationQuantities.values.any { it > 0 }
-    val currentTotal = denominationQuantities.entries.sumOf { (d, q) -> d * q }
 
     val singleCardOnlyToast = stringResource(R.string.purchase_gift_card_single_card_only_toast)
+    val oneCardPerOrderToast = stringResource(R.string.purchase_gift_card_one_card_per_order_toast)
     val orderTotalToast = stringResource(R.string.purchase_gift_card_max_multiple_error, "$2,500")
 
     // Per Figma node 3135:57658 — white card, 20px radius, 20px padding all sides,
@@ -472,7 +478,14 @@ private fun DenominationList(
             denominations.forEach { denomination ->
                 val quantity = denominationQuantities[denomination] ?: 0
                 val maxQty = allowedQuantities[denomination]
-                val isFixedSelectionBlocked = !allowMultipleDenominations && hasAnySelection && quantity == 0
+                val increase = denominationIncrease(
+                    denomination = denomination,
+                    quantity = quantity,
+                    stock = maxQty,
+                    allowMultipleDenominations = allowMultipleDenominations,
+                    quantities = denominationQuantities,
+                    maxCardsPerOrder = maxCardsPerOrder
+                )
                 val inventoryToast = maxQty?.let {
                     stringResource(R.string.purchase_gift_card_inventory_toast, it)
                 }
@@ -481,18 +494,17 @@ private fun DenominationList(
                     label = currencyFormat.format(denomination),
                     quantity = quantity,
                     // a denomination with no stock is listed but cannot be ordered
-                    increaseEnabled = !isFixedSelectionBlocked && maxQty != 0,
+                    increaseEnabled = increase != DenominationIncrease.OTHER_AMOUNT_CHOSEN && maxQty != 0,
                     onDecrease = {
                         if (quantity > 0) onQuantityChanged(denomination, quantity - 1)
                     },
                     onIncrease = {
-                        when {
-                            isFixedSelectionBlocked -> onShowToast(singleCardOnlyToast)
-                            maxQty != null && quantity >= maxQty -> {
-                                inventoryToast?.let { onShowToast(it) }
-                            }
-                            currentTotal + denomination > 2500.0 -> onShowToast(orderTotalToast)
-                            else -> onQuantityChanged(denomination, quantity + 1)
+                        when (increase) {
+                            DenominationIncrease.OTHER_AMOUNT_CHOSEN -> onShowToast(singleCardOnlyToast)
+                            DenominationIncrease.STOCK_LIMIT -> inventoryToast?.let { onShowToast(it) }
+                            DenominationIncrease.CARD_LIMIT -> onShowToast(oneCardPerOrderToast)
+                            DenominationIncrease.ORDER_TOTAL_LIMIT -> onShowToast(orderTotalToast)
+                            DenominationIncrease.ALLOWED -> onQuantityChanged(denomination, quantity + 1)
                         }
                     }
                 )

@@ -36,6 +36,7 @@ import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.network.authenticator.TokenAuthenticator
 import org.dash.wallet.features.exploredash.network.service.cardsrelay.CardsRelayApi
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
+import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardOrderItem
 import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardShoppingCart
 import org.dash.wallet.features.exploredash.utils.CardsRelayConfig
 import org.junit.Assert.assertEquals
@@ -125,6 +126,59 @@ class CardsRelayRepositoryTest {
     }
 
     @Test
+    fun `a denomination missing from stock, or with no count, is sold out`() = runTest {
+        val partial = fixed.copy(stock = mapOf("10.00" to 3, "25" to null))
+        val details = repository(FakeApi(mapOf(fixedId to partial), unpaidOrder())).getMerchant(fixedId)!!
+        // matched by value, not by text: "10.00" is the $10 card
+        assertEquals(mapOf(10.0 to 3, 25.0 to 0, 50.0 to 0, 100.0 to 0), details.quantity)
+    }
+
+    @Test
+    fun `one card per order at launch`() = runTest {
+        val api = FakeApi(mapOf(fixedId to fixed, rangeId to range), unpaidOrder())
+        val repo = repository(api)
+        for (cart in listOf(GiftCardShoppingCart(10.0, 2), GiftCardShoppingCart(10.0, 3))) {
+            val refused = runCatching { repo.orderGiftcard("DASH", "USD", cart, fixedId) }
+            assertTrue(refused.exceptionOrNull() is IllegalArgumentException)
+        }
+        val twoAmounts = GiftCardShoppingCart(10.0, 1).apply { add(GiftCardOrderItem(25.0, 1)) }
+        assertTrue(
+            runCatching { repo.orderGiftcard("DASH", "USD", twoAmounts, fixedId) }
+                .exceptionOrNull() is IllegalArgumentException
+        )
+        assertTrue(
+            runCatching { repo.orderGiftcard("DASH", "USD", GiftCardShoppingCart(5.0, 2), rangeId) }
+                .exceptionOrNull() is IllegalArgumentException
+        )
+        // nothing reached CardsRelay
+        assertTrue(api.requests.isEmpty())
+    }
+
+    @Test
+    fun `a premium card's saving is negative, for the denomination or the band`() = runTest {
+        // Mock Premium: $10 priced at $10.92
+        val premiumFixed = fixed.copy(savingsPercentage = -920, savingsByDenomination = mapOf("10" to -920))
+        val premiumRange = range.copy(
+            savingsPercentage = -920,
+            savingsByRange = listOf(CardsRelaySavingsBand("5", "200", -920))
+        )
+        val repo = repository(FakeApi(mapOf(fixedId to premiumFixed, rangeId to premiumRange), unpaidOrder()))
+        repo.getMerchant(fixedId)
+        repo.getMerchant(rangeId)
+        assertEquals(-0.092, repo.getGiftCardDiscount(fixedId, 10.0), 1e-9)
+        assertEquals(-0.092, repo.getGiftCardDiscount(rangeId, 12.34), 1e-9)
+    }
+
+    @Test
+    fun `a range amount takes its band's saving, cents included`() = runTest {
+        val repo = repository(FakeApi(mapOf(rangeId to range), unpaidOrder()))
+        repo.getMerchant(rangeId)
+        assertEquals(0.0071, repo.getGiftCardDiscount(rangeId, 53.74), 1e-9)
+        assertEquals(0.0070, repo.getGiftCardDiscount(rangeId, 53.76), 1e-9)
+        assertEquals(0.0070, repo.getGiftCardDiscount(rangeId, 200.0), 1e-9)
+    }
+
+    @Test
     fun `range merchant is stored as min-max`() = runTest {
         val details = repository(FakeApi(mapOf(rangeId to range), unpaidOrder())).getMerchant(rangeId)!!
         assertEquals(DenominationType.MinMax.value, details.denominationsType)
@@ -149,13 +203,13 @@ class CardsRelayRepositoryTest {
         val api = FakeApi(mapOf(fixedId to fixed, rangeId to range), unpaidOrder())
         val repo = repository(api)
 
-        val cards = repo.orderGiftcard("DASH", "USD", GiftCardShoppingCart(25.0, 2), fixedId)
-        assertEquals(2, cards.size)
+        val cards = repo.orderGiftcard("DASH", "USD", GiftCardShoppingCart(25.0, 1), fixedId)
+        assertEquals(1, cards.size)
         assertEquals("25.00", cards.first().fiatAmount)
         val (key, fixedRequest) = api.requests[0]
         assertTrue(key.isNotBlank())
         assertEquals("25", fixedRequest.items!!.single().denomination)
-        assertEquals(2, fixedRequest.items!!.single().quantity)
+        assertEquals(1, fixedRequest.items!!.single().quantity)
         assertNull(fixedRequest.fiatAmount)
         assertEquals(refundAddress, fixedRequest.refundAddress)
 

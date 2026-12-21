@@ -60,6 +60,7 @@ import org.dash.wallet.features.exploredash.data.explore.model.Merchant
 import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.PurchaseGiftCardConfirmDialog
 import org.dash.wallet.features.exploredash.ui.explore.ExploreViewModel
 import org.dash.wallet.features.exploredash.ui.explore.dialogs.ExploreDashInfoDialog
+import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.dash.wallet.features.exploredash.utils.PiggyCardsConstants
 import org.dash.wallet.features.exploredash.utils.PiggyCardsTestMerchants
 import org.dash.wallet.features.exploredash.utils.exploreViewModels
@@ -155,6 +156,10 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                 val totalDouble = denominationQuantities.entries.sumOf { (denom, qty) -> denom * qty }
                 val totalAmountText = numberFormat.format(totalDouble)
 
+                val isCardsRelay = viewModel.selectedProvider == GiftCardProviderType.CardsRelay
+                // CardsRelay takes one card per order at launch
+                val maxCardsPerOrder = if (isCardsRelay) CardsRelayConstants.MAX_QUANTITY else null
+
                 // canContinue logic per mode
                 val canContinue = when (mode) {
                     is GiftCardPurchaseMode.FlexibleSingle -> {
@@ -171,17 +176,19 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
 
                     is GiftCardPurchaseMode.FlexibleMultiple,
                     is GiftCardPurchaseMode.Fixed -> {
-                        val exceedsInventory = denominationQuantities.entries.any { (denomination, quantity) ->
-                            merchant?.quantities[denomination]?.let { it < quantity } == true
-                        }
+                        val withinLimits = withinOrderLimits(
+                            denominationQuantities,
+                            merchant?.quantities.orEmpty(),
+                            maxCardsPerOrder
+                        )
                         val min = minFiat?.toBigDecimal()?.toDouble() ?: 0.00
                         denominationQuantities.isNotEmpty() &&
                             totalDouble > 0.0 &&
                             totalDouble >= min &&
                             totalDouble < fiatBalance.toBigDecimal().toDouble() &&
                             !isBlockchainReplaying &&
-                            totalDouble < 2500 &&
-                            !exceedsInventory
+                            totalDouble < MAX_ORDER_TOTAL_USD &&
+                            withinLimits
                     }
                 }
 
@@ -265,7 +272,8 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                     discountHintText = discountHintText,
                     allowedQuantities = merchant?.quantities ?: mapOf(),
                     // CardsRelay takes one card per order for a flexible amount
-                    showMultipleTab = viewModel.selectedProvider != GiftCardProviderType.CardsRelay
+                    showMultipleTab = !isCardsRelay,
+                    maxCardsPerOrder = maxCardsPerOrder
                 )
 
                 PurchaseGiftCardScreenV2(
@@ -382,11 +390,14 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
         // several seconds). Prefer the active provider's cached type; fall back to the merchant
         // row's persisted denominationsType for deeplink-loaded merchants whose @Ignore
         // giftCardProviders list isn't populated.
+        // CardsRelay sells only what GET /merchants/{id} lists now (amounts, stock, savings), so
+        // its screen waits for that answer and is never drawn from the cached explore data.
+        val isCardsRelay = viewModel.selectedProvider == GiftCardProviderType.CardsRelay
         val currentProviderName = viewModel.selectedProvider?.name
         val cachedDenominationType = currentProviderName?.let { name ->
             merchant.giftCardProviders.find { it.provider == name }?.denominationsType
         } ?: merchant.denominationsType
-        cachedDenominationType?.takeIf { it.isNotEmpty() }?.let { typeStr ->
+        cachedDenominationType?.takeIf { it.isNotEmpty() && !isCardsRelay }?.let { typeStr ->
             try {
                 val isFixed = DenominationType.fromString(typeStr) is DenominationType.Fixed
                 viewModel.setIsFixedDenomination(isFixed)
@@ -395,7 +406,19 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
             }
         }
 
-        val updated = viewModel.updateMerchantDetails(merchant)
+        val updated = if (isCardsRelay) {
+            viewModel.refreshedMerchantDetails(merchant) ?: run {
+                Toast.makeText(
+                    requireContext(),
+                    getString(R.string.gift_card_amounts_unavailable, getString(R.string.cardsrelay_provider_name)),
+                    Toast.LENGTH_LONG
+                ).show()
+                findNavController().popBackStack()
+                return
+            }
+        } else {
+            viewModel.updateMerchantDetails(merchant)
+        }
         if (updated.active != true) {
             findNavController().popBackStack()
             return
@@ -471,7 +494,10 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
     ): String {
         merchant ?: return ""
         if (isBlockchainReplaying) return ""
-        if (merchant.savingsFraction == 0.0) return ""
+        val isCardsRelay = viewModel.selectedProvider == GiftCardProviderType.CardsRelay
+        // A CardsRelay merchant's savingsPercentage is its lowest saving: an amount can save
+        // more (or cost more) than it, so the hint is decided by the amount's own saving below.
+        if (!isCardsRelay && merchant.savingsFraction == 0.0) return ""
         val amount = when (mode) {
             GiftCardPurchaseMode.FlexibleSingle -> {
                 try {
@@ -503,6 +529,15 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
         val face = amount.toBigDecimal()
         val savingsFraction = BigDecimal.ONE.subtract(price.divide(face, 6, RoundingMode.HALF_UP)).toDouble()
         if (savingsFraction == 0.0) return ""
+        if (isCardsRelay && savingsFraction < 0.0) {
+            // a premium card, priced above its face value: say it costs more, not "-9.2% discount"
+            return getString(
+                R.string.purchase_gift_card_premium_hint,
+                amount.toFormattedString(),
+                FiatValue.parseFiat(Constants.USD_CURRENCY, price.toPlainString()).toFormattedString(),
+                GenericUtils.formatPercent(-savingsFraction)
+            )
+        }
         return getString(
             R.string.purchase_gift_card_discount_hint,
             amount.toFormattedString(),

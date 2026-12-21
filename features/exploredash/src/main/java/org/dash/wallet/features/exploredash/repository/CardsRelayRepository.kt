@@ -114,14 +114,7 @@ class CardsRelayRepository(
             savingsPercentage = response.savingsPercentage ?: 0,
             redeemType = response.redeemType ?: "",
             enabled = response.enabled,
-            quantity = if (isRange) {
-                mapOf()
-            } else {
-                response.stock.orEmpty().mapNotNull { (denomination, count) ->
-                    val amount = denomination.toDoubleOrNull()
-                    if (amount != null && count != null) amount to count else null
-                }.toMap()
-            }
+            quantity = if (isRange) mapOf() else response.stockByDenomination(denominations)
         )
     }
 
@@ -135,7 +128,7 @@ class CardsRelayRepository(
         require(items.size == 1) { "CardsRelay takes one card and one denomination per order" }
         val item = items.first()
         require(item.quantity in 1..CardsRelayConstants.MAX_QUANTITY) {
-            "CardsRelay takes 1 to ${CardsRelayConstants.MAX_QUANTITY} cards per order"
+            "CardsRelay takes up to ${CardsRelayConstants.MAX_QUANTITY} card(s) per order"
         }
 
         val merchant = merchantMap[merchantId] ?: api.getMerchant(merchantId).also { merchantMap[merchantId] = it }
@@ -207,6 +200,22 @@ class CardsRelayRepository(
             }?.value
         } ?: merchant.savingsPercentage ?: 0
         return bps / 10000.0
+    }
+
+    /**
+     * How many of each listed denomination one order may buy. A denomination missing from `stock`,
+     * or with a null count, reads as sold out (0) rather than unlimited: only what the API says is
+     * in stock can be chosen.
+     */
+    private fun CardsRelayMerchantResponse.stockByDenomination(denominations: List<Double>): Map<Double, Int> {
+        val counts = stock.orEmpty().mapNotNull { (denomination, count) ->
+            val amount = denomination.toBigDecimalOrNull()
+            if (amount != null && count != null) amount to count else null
+        }
+        return denominations.associateWith { denomination ->
+            val amount = BigDecimal.valueOf(denomination)
+            counts.firstOrNull { (key, _) -> key.compareTo(amount) == 0 }?.second?.coerceAtLeast(0) ?: 0
+        }
     }
 
     private fun CardsRelayMerchantResponse.denominationString(value: Double): String {
