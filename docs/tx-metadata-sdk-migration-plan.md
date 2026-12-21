@@ -1,6 +1,6 @@
 # txMetadata migration plan for `feat/kotlin-sdk-phase-2`
 
-**Updated:** 2026-12-19
+**Updated:** 2026-12-20
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
@@ -10,6 +10,8 @@ The branch includes [wallet PR #1834](https://github.com/dashpay/dash-wallet/pul
 Both directions of Android compatibility passed on testnet. Restore uses int05
 `startAfter`, wallet-derived keys and atomic Room imports. Publishing uses
 `DocumentTransactions.create`. Both paths use the [managed SDK identity](#sdk-identity-and-key-selection-2026-12-17).
+All [eight Run 71 engineering retests](tx-metadata-run-71-results-2026-12-20.md) passed.
+[TM-21 remains blocked](#tm-21-single-document-recovery) because Platform #7214 rejects a batch of one.
 
 ## Verification summary
 
@@ -1096,6 +1098,69 @@ signed transition. TM-21 remains blocked pending that integration.
 
 The normal testnet debug and focused instrumentation builds, `ktlintCheck`,
 Python syntax checks and `git diff --check` passed.
+
+## TM-21 single-document recovery
+
+**2026-12-20 · Blocked at submission.** [Platform #7214](https://github.com/dashpay/platform/pull/7214)
+merged at `993efdb74`. The wallet packs several transaction edits into one encrypted
+`txMetadata` document. That is still **one** Platform operation. Keep the current
+[publisher](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataPublisher.kt#L106-L135)
+and positive-match recovery. Do not add an unrelated operation to reach a minimum batch size.
+
+### Single-create probe
+
+1. The pinned int05 AAR and the cached int06 and int07 AARs each contain
+   `DocumentTransactions` and lack the Kotlin batch classes. The following checks used
+   the merged Platform source in a disposable checkout.
+2. Kotlin 2.1.20 encoded a singleton [`BatchItem.DocumentCreate`](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/kotlin-sdk/sdk/src/main/kotlin/org/dashfoundation/dashsdk/batch/BatchItem.kt#L26-L36)
+   using the SDK's [JSON encoder](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/kotlin-sdk/sdk/src/main/kotlin/org/dashfoundation/dashsdk/batch/BatchJson.kt#L14-L22). The wallet-utils contract,
+   `txMetadata` type, `keyIndex`, `encryptionKeyIndex` and synthetic hex `encryptedMetadata`
+   survived encoding. The native parser read exactly one item.
+3. Passing that JSON to [`platform_wallet_batch_execute`](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/rs-platform-wallet-ffi/src/batch.rs#L176-L214)
+   with a mock wallet returned `ErrorInvalidParameter` before signing. The result and error
+   envelope were null and the pending list was empty. [Kotlin](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/kotlin-sdk/sdk/src/main/kotlin/org/dashfoundation/dashsdk/batch/Batch.kt#L52-L61)
+   calls this entry point through [JNI](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/rs-unified-sdk-jni/src/batch.rs#L194-L223).
+   The [minimum is two](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/rs-platform-wallet/src/wallet/identity/network/batch/submit.rs#L34-L36) and [Rust checks it again](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/rs-platform-wallet/src/wallet/identity/network/batch/submit.rs#L202-L222)
+   in `prepare_batch`. The observed error was
+   `a batch takes at least 2 items; send one item with its own call`.
+
+### Restart and duplicate prevention
+
+[`retryPendingBatch`](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/kotlin-sdk/sdk/src/main/kotlin/org/dashfoundation/dashsdk/batch/Batch.kt#L63-L97) requires a stored intent.
+[Rust](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/rs-platform-wallet/src/wallet/identity/network/batch/submit.rs#L361-L446) resends the recorded transaction and optional witness without
+re-signing. A successful broadcast alone does not prove inclusion.
+[Single-document create](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/kotlin-sdk/sdk/src/main/kotlin/org/dashfoundation/dashsdk/documents/DocumentTransactions.kt#L118-L146) returns confirmed
+document JSON. It supplies no pending batch ID. The wallet's [existing journal](../wallet/src/de/schildbach/wallet/service/platform/TxMetadataPublishJournal.kt#L52-L107)
+stores a ciphertext hash, row versions and selected fields. It cannot reconstruct the signed
+request. Keep those rows pending unless matching contents are found.
+
+The focused native suite passed **20/20** with the Android storage feature enabled
+(`cargo test --locked -p platform-wallet-ffi --features shielded --lib batch::tests:: -- --test-threads=1`).
+It included 17 upstream tests and three temporary probes for the singleton refusal,
+the document result and SQLite recovery. No production SDK code was changed.
+
+As a control, the [upstream retry fixture](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/rs-platform-wallet-ffi/src/batch/tests.rs#L1127-L1207)
+was repeated with a file-backed store. The test closed SQLite, opened it under a new
+mock wallet handle, found the same intent and observed exactly one mock broadcast
+with identical transaction and witness bytes. It remained pending without proof.
+This exercises stored batch recovery. It cannot establish a single txMetadata commit
+on testnet or recover an earlier hash-only receipt.
+
+### Required Platform change and acceptance test
+
+Reuse the pending-batch store and retry path for one wallet-managed document create.
+Preserve the single-document proof and confirmed ID. Lowering the count alone is
+insufficient. Feeding a synthetic [`VerifiedDocuments` result](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/rs-sdk/src/platform/documents/transitions/create.rs#L298-L310)
+to the [batch result encoder](https://github.com/dashpay/platform/blob/993efdb74ce8d1bcd91d5abbe107cd68f804da5b/packages/rs-sdk-ffi/src/batch/result_json.rs#L375-L393)
+returned `expected merged batch state`.
+The wallet must be able to associate the intent with the original queue snapshot even if
+the process exits before the SDK returns.
+
+On a published build, interrupt before node receipt, after acceptance but before the reply,
+and during delayed delivery after an empty lookup. Restart the app, compare the signed
+bytes for every replay, verify exactly one matching decrypted document and acknowledge
+only the original row versions. Preserve intervening edits. No live replay was possible
+in this probe because the single create never reached dispatch.
 
 ## Work list, in dependency order
 
