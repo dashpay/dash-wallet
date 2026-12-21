@@ -663,7 +663,12 @@ class GiftCardDetailsViewModel @Inject constructor(
                     // newState is a snapshot from before the calls above: write back only what this poll
                     // decided, so cards, barcodes and the stop mark set in the meantime are kept
                     _uiState.update {
-                        it.copy(status = newState.status, queries = newState.queries, error = newState.error)
+                        it.copy(
+                            status = newState.status,
+                            queries = newState.queries,
+                            error = newState.error,
+                            notice = newState.notice
+                        )
                     }
                 } catch (ex: Exception) {
                     if (retries > 0) {
