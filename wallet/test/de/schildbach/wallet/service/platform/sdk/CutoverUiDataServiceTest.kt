@@ -5523,6 +5523,19 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun isLockPlan_keepsSending_forAPaymentAwaitingPlatform_butClearsProcessing() {
+        val sending = cacheEntry(
+            rowId = displayHex(3),
+            title = resolve(R.string.transaction_row_status_sending),
+            statusText = resolve(R.string.transaction_row_status_processing)
+        )
+        val updated = planL1InstantLockRowUpdate(sending, resolve, keepsSending = true)!!
+        assertEquals(resolve(R.string.transaction_row_status_sending), updated.title)
+        assertEquals("", updated.statusText)
+        assertNull(planL1InstantLockRowUpdate(sending.copy(statusText = ""), resolve, keepsSending = true))
+    }
+
+    @Test
     fun isLockPlan_clearsConfirmingOnIncomingRow() {
         val receiving = cacheEntry(
             rowId = displayHex(4),
@@ -5675,6 +5688,47 @@ class CutoverUiDataServiceTest {
         events.emit(L1TxEvent.InstantLocked(txid))
         runCurrent()
         assertEquals(resolve(R.string.transaction_row_status_sent), store.getValue(txid).title)
+    }
+
+    @Test
+    fun engineEvent_isLockKeepsAPaymentToSomeoneElseSending_untilPlatformConsumesItsLock() = runTest {
+        // #1710 review: a Core → someone else's identity or shielded address lock reads
+        // "Sending" until Platform consumes it; the Core IS lock alone never makes it "Sent".
+        // An unreadable kind keeps "Sending" too. A plain Core payment still flips.
+        val kinds: List<Pair<() -> AssetLockKind?, Boolean>> = listOf(
+            { AssetLockKind.TOPUP_EXTERNAL } to true,
+            { AssetLockKind.SHIELD_EXTERNAL } to true,
+            { throw AssetLockKindUnavailableException(null) } to true,
+            { null } to false
+        )
+        for ((kind, keeps) in kinds) {
+            val txid = displayHex(9)
+            val store = mutableMapOf(
+                txid to cacheEntry(
+                    rowId = txid,
+                    title = resolve(R.string.transaction_row_status_sending),
+                    statusText = resolve(R.string.transaction_row_status_processing)
+                )
+            )
+            val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+            coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+            val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 8)
+            val service = buildService(
+                source = FakeSource(records = MutableStateFlow(emptyList())),
+                dashPayConfig = configWithState("CUT_OVER"),
+                scope = backgroundScope,
+                displayDao = statefulDisplayDao(store), groupDao = groupDao, txEvents = events,
+                assetLockKind = { kind() }
+            )
+            service.start()
+            runCurrent()
+
+            events.emit(L1TxEvent.InstantLocked(txid))
+            runCurrent()
+            val expected = if (keeps) R.string.transaction_row_status_sending else R.string.transaction_row_status_sent
+            assertEquals("$keeps", resolve(expected), store.getValue(txid).title)
+            assertEquals("$keeps", "", store.getValue(txid).statusText)
+        }
     }
 
     @Test

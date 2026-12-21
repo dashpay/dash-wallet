@@ -115,6 +115,22 @@ class AssetLockKindIdentityTopUpTest {
     }
 
     @Test
+    fun aFailedFundingTypeRead_stillLetsTheAppRecordsClassify_andIsUndecidedOnlyWithoutThem() = runTest {
+        // #1710 review: the funding-type read now runs first; its failure is unknown, not an
+        // exit, so a row the app recorded keeps its kind.
+        coEvery { assetLockDao.fundingTypeForTxid(any()) } throws java.io.IOException("sdk db")
+        topUpRecorded = true
+        assertEquals(AssetLockKind.TOPUP, resolver().kindForOrThrow(hex))
+        topUpRecorded = false
+        try {
+            resolver().kindForOrThrow(hex)
+            fail("nothing classified it and the funding type is unknown: undecided")
+        } catch (e: AssetLockKindUnavailableException) {
+            assertNull(e.fallbackKind)
+        }
+    }
+
+    @Test
     fun oneOfTheWalletsIdentities_keepsTheTopUpReading() = runTest {
         lockRows = { listOf(lockRow(ownId.copyOf())) }
         assertEquals(AssetLockKind.TOPUP, resolver().kindForOrThrow(hex))

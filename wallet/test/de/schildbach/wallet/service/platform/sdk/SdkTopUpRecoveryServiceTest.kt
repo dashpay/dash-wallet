@@ -17,7 +17,10 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.wallet.TrackedAssetLock
 import org.junit.Assert.assertEquals
@@ -108,6 +111,33 @@ class SdkTopUpRecoveryServiceTest {
     )
 
     // ── drainPendingTopUps ────────────────────────────────────────────────
+
+    @Test
+    fun drain_waitsForAnExcludingSection_andRunsAfterIt() = runBlocking {
+        // #1710 review: an External Send's resume-or-build runs with no drain pass under way.
+        val source = FakeSource(
+            boundWalletId = { walletId },
+            recoveryLocks = { listOf(lock(TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND, recipient = externalId)) }
+        )
+        val service = service(source)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val section = async {
+            service.excludingDrain {
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+        entered.await()
+        val drain = async { service.drainPendingTopUps() }
+        repeat(5) { yield() }
+        assertEquals(0, source.boundCalls)
+        assertEquals(0, source.recordedResumeCalls)
+        release.complete(Unit)
+        section.await()
+        assertEquals(1, drain.await().resumed)
+        assertEquals(1, source.recordedResumeCalls)
+    }
 
     @Test
     fun drain_unboundWallet_isNothingToDo() {

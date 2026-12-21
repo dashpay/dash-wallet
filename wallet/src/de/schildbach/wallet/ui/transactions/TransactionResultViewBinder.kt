@@ -49,6 +49,7 @@ import de.schildbach.wallet.service.platform.sdk.assetLockTitleRes
 import de.schildbach.wallet.service.platform.sdk.identitySendRecipient
 import de.schildbach.wallet.service.platform.sdk.isIdentitySend
 import de.schildbach.wallet.service.platform.sdk.shieldSendSheet
+import de.schildbach.wallet.service.platform.sdk.showsPlatformCreditsState
 import de.schildbach.wallet.ui.DashPayUserActivity
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.TransactionResultContentBinding
@@ -658,7 +659,7 @@ class TransactionResultViewBinder(
             // An SDK-era top-up's OP_RETURN is the Platform-credits burn —
             // label it like the dashj path does, not as a raw script. The
             // credited state is refreshed by [setSdkTopUpState].
-            opReturnView.text = if (sdkAssetLockKind == AssetLockKind.TOPUP) {
+            opReturnView.text = if (sdkAssetLockKind?.showsPlatformCreditsState == true) {
                 context.getString(R.string.platform_credits_not_transferred)
             } else {
                 "OP RETURN"
@@ -980,7 +981,7 @@ class TransactionResultViewBinder(
     fun setSdkTopUpState(error: Boolean, completed: Boolean) {
         // Kept even before the detail is bound: [bindSdkDetail] applies it then.
         sdkTopUpState = error to completed
-        if (sdkAssetLockKind != AssetLockKind.TOPUP) return
+        if (sdkAssetLockKind?.showsPlatformCreditsState != true) return
         binding.transactionOutputOpReturnsContainer.removeAllViews()
         binding.transactionOutputOpReturnsContainer.isVisible = true
         val opReturnView = LayoutInflater.from(context).inflate(

@@ -19,6 +19,8 @@ package de.schildbach.wallet.service.platform.sdk
 
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.bitcoinj.core.Utils
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.wallet.TrackedAssetLock
@@ -269,8 +271,25 @@ class SdkTopUpRecoveryService internal constructor(
      * transaction — gating recovery would strand reserved funds. Never
      * throws (short of cancellation): every failure lands in the report
      * so the worker can decide success vs retry.
+     *
+     * Runs under [drainLock]: never while an External Send decides between resuming an
+     * earlier lock and building a new one ([excludingDrain]).
      */
-    suspend fun drainPendingTopUps(): TopUpDrainReport {
+    suspend fun drainPendingTopUps(): TopUpDrainReport = drainLock.withLock { drainPendingTopUpsLocked() }
+
+    /**
+     * Run [block] with no drain pass in progress, and none starting until it returns. The
+     * External Send Core top-up of someone else's identity reads the tracked locks, then
+     * resumes one or builds a new lock, in [block]: a drain consuming the earlier lock in
+     * between would make that send build a second lock for a request the earlier lock
+     * answers. Not reentrant: [block] must not drain.
+     */
+    suspend fun <T> excludingDrain(block: suspend () -> T): T = drainLock.withLock { block() }
+
+    /** Held by each drain pass and by [excludingDrain]. */
+    private val drainLock = Mutex()
+
+    private suspend fun drainPendingTopUpsLocked(): TopUpDrainReport {
         val walletIdHex = try {
             source.boundWalletIdOrNull()
                 ?: return TopUpDrainReport.NOTHING_TO_DO.also {

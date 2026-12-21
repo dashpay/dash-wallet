@@ -767,6 +767,14 @@ internal interface ExternalSendSource {
     suspend fun <T> withFreshCoreFunding(build: suspend () -> T): T?
 
     /**
+     * Run [block] with no top-up recovery drain in progress
+     * ([SdkTopUpRecoveryService.excludingDrain]): the external top-up's resume-or-build
+     * decision and its call run in [block], so the drain cannot consume the lock it found in
+     * between.
+     */
+    suspend fun <T> excludingTopUpRecovery(block: suspend () -> T): T
+
+    /**
      * A P2PKH address of [walletIdHex]'s own Platform payment account
      * ([EXTERNAL_FUNDING_PLATFORM_ACCOUNT_INDEX]) other than [excludeHash], for the remainder:
      * never the address Receive advertises, never a used one and never one held by
@@ -831,7 +839,8 @@ internal class DashSdkExternalSendSource(
     private val dashPayConfig: DashPayConfig,
     private val identityConfig: BlockchainIdentityConfig,
     private val walletData: WalletData,
-    private val fundingGate: PendingPaymentFundingGate
+    private val fundingGate: PendingPaymentFundingGate,
+    private val topUpRecovery: SdkTopUpRecoveryService
 ) : ExternalSendSource {
 
     private suspend fun manager(): org.dashfoundation.dashsdk.wallet.PlatformWalletManager =
@@ -1106,6 +1115,8 @@ internal class DashSdkExternalSendSource(
     override suspend fun <T> withFreshCoreFunding(build: suspend () -> T): T? =
         fundingGate.selectionLock.selectIfAllowed({ fundingGate.isFreshFundingBlocked() }, build)?.value
 
+    override suspend fun <T> excludingTopUpRecovery(block: suspend () -> T): T = topUpRecovery.excludingDrain(block)
+
     private suspend fun database(): org.dashfoundation.dashsdk.persistence.DashDatabase {
         sdkService.ensureStarted()
         return checkNotNull(sdkService.databaseOrNull()) { "SDK database missing after ensureStarted()" }
@@ -1269,11 +1280,13 @@ class ExternalSendServiceImpl internal constructor(
         walletData: WalletData,
         fundingGate: PendingPaymentFundingGate,
         assetLockKindResolver: AssetLockKindResolver,
-        platformAddressSyncService: dagger.Lazy<PlatformAddressSyncService>
+        platformAddressSyncService: dagger.Lazy<PlatformAddressSyncService>,
+        topUpRecovery: SdkTopUpRecoveryService
     ) : this(
         source = DashSdkExternalSendSource(
             sdkService, sendPaymentService, sdkL1SendService, cutoverUiDataService, shieldedBalanceService,
-            transparentTopUp, usernameQueries, dashPayConfig, identityConfig, walletData, fundingGate
+            transparentTopUp, usernameQueries, dashPayConfig, identityConfig, walletData, fundingGate,
+            topUpRecovery
         ),
         network = AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
         platformFundingStore = DashPayConfigPlatformFundingStore(dashPayConfig),
@@ -1384,17 +1397,21 @@ class ExternalSendServiceImpl internal constructor(
      * wallet does not manage, which that route cannot tell ([CoreTopUpRoute.UNKNOWN]), the
      * external top-up's own resume gate ([sendCoreToExternalIdentity]): an unresolved lock
      * recording the identity is resumed ([CoreTopUpRoute.RESUMES_LOCK]), otherwise a new lock is
-     * built ([CoreTopUpRoute.NEW_LOCK], held to the minimum on the amount page). A managed identity
-     * whose route is unknown, or a read that fails, stays [CoreTopUpRoute.UNKNOWN].
+     * built ([CoreTopUpRoute.NEW_LOCK], held to the minimum on the amount page). "Managed" is the
+     * send's own test ([ExternalSendSource.managedIdentityIds], watched identities excluded). A
+     * managed identity whose route is unknown, or a read that fails, stays [CoreTopUpRoute.UNKNOWN].
      */
     override suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute = try {
         withContext(ioDispatcher) {
-            val route = source.coreTopUpRoute(identityIdBase58)
-            if (route != CoreTopUpRoute.UNKNOWN) return@withContext route
-            val target = decodeIdentityId(identityIdBase58.trim()) ?: return@withContext route
-            val walletIdHex = source.boundWalletIdOrNull() ?: return@withContext route
+            val target = decodeIdentityId(identityIdBase58.trim())
+            val walletIdHex = target?.let { source.boundWalletIdOrNull() }
             when {
-                source.managedIdentityIds(walletIdHex).any { it.contentEquals(target) } -> route
+                target == null || walletIdHex == null -> source.coreTopUpRoute(identityIdBase58)
+                // The same managed set the send picks its call by: an identity the SDK only
+                // watches is not managed there, so it reads the external gate here too, never
+                // the managed top-up's (whose lookup does not skip watched identities).
+                source.managedIdentityIds(walletIdHex).any { it.contentEquals(target) } ->
+                    source.coreTopUpRoute(identityIdBase58)
                 source.unresolvedExternalTopUpLocks(walletIdHex, target).isNotEmpty() -> CoreTopUpRoute.RESUMES_LOCK
                 else -> CoreTopUpRoute.NEW_LOCK
             }
@@ -1909,6 +1926,11 @@ class ExternalSendServiceImpl internal constructor(
      *    built lock, or a list that cannot be read, may have gone through: that lock is resumed
      *    by the next send here or by the recovery drain ([SdkTopUpRecoveryService]), never
      *    rebuilt.
+     * Both steps run with no recovery drain pass in progress
+     * ([ExternalSendSource.excludingTopUpRecovery]): a drain cannot consume the lock step 1
+     * found before step 1 resumes it, so a lock Platform calls already consumed there was
+     * consumed before this send began. A send made after a drain completed an earlier lock is
+     * a new request and builds its own lock.
      */
     private suspend fun sendCoreToExternalIdentity(
         pair: String,
@@ -1920,52 +1942,11 @@ class ExternalSendServiceImpl internal constructor(
             ?: return notSent(pair, NotSentReason.GENERIC, "invalid identity id")
         // Broadcast(true): an earlier lock was resumed instead; Broadcast(false): this top-up.
         val result: SdkWriteResult<Boolean> = submitUnderWipeBarrier(pair, walletIdHex) { mark ->
-            val earlier = try {
-                this.source.unresolvedExternalTopUpLocks(walletIdHex, identityId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                return@submitUnderWipeBarrier SdkWriteResult.NotBroadcast("resume-gate lookup failed", e)
-            }
-            for (lock in earlier) {
-                mark.submitting()
-                try {
-                    this.source.resumeTopUpToRecordedRecipient(walletIdHex, lock)
-                    return@submitUnderWipeBarrier SdkWriteResult.Broadcast(true)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (!isAlreadyConsumed(e)) return@submitUnderWipeBarrier classifyBroadcastFailure(e)
-                    log.info("external send {}: an earlier top-up lock was already consumed; skipped", pair)
-                }
-            }
-            // A NEW lock below Platform's top-up minimum would be broadcast and then rejected;
-            // checked only after the resume gate, which completes an earlier lock at any amount.
-            if (amount.duffs < CORE_MIN_IDENTITY_TOP_UP_DUFFS) {
-                return@submitUnderWipeBarrier SdkWriteResult.NotBroadcast(BELOW_IDENTITY_TOP_UP_MINIMUM_REASON)
-            }
-            if (readOrNull("L1 funding gate") { this.source.coreFundingGateOpen() } != true) {
-                return@submitUnderWipeBarrier SdkWriteResult.NotBroadcast(L1_FUNDING_GATE_CLOSED_REASON)
-            }
-            val knownLocks = earlier.mapTo(HashSet()) { it.outPointKey() }
-            // Set from the SDK's worker thread when the lock is built (SDK 5.2.0-int06).
-            val lockBuilt = AtomicBoolean(false)
-            try {
-                this.source.withFreshCoreFunding {
-                    mark.submitting()
-                    this.source.coreTopUpExternalIdentity(walletIdHex, identityId, amount.duffs) {
-                        lockBuilt.set(true)
-                    }
-                }?.let { SdkWriteResult.Broadcast(false) }
-                    ?: SdkWriteResult.NotBroadcast(L1_PENDING_PAYMENT_UNPROTECTED_REASON)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                classifyExternalTopUpFailure(e, lockBuilt.get()) {
-                    noNewExternalTopUpLock(pair, walletIdHex, identityId, knownLocks)
-                }
-            } catch (e: LinkageError) {
-                SdkWriteResult.NotBroadcast("native library unavailable", e)
+            // The lookup and the resume-or-build it decides run with no recovery drain in
+            // between: a drain consuming the lock found here would otherwise leave this send
+            // building a second lock for a request that lock answers.
+            this.source.excludingTopUpRecovery {
+                resumeOrBuildExternalTopUp(pair, walletIdHex, identityId, amount, mark)
             }
         }
         return when (result) {
@@ -1976,6 +1957,73 @@ class ExternalSendServiceImpl internal constructor(
                 ExternalSendResult.Sent(null)
             }
             else -> mapWrite(pair, result)
+        }
+    }
+
+    /**
+     * [sendCoreToExternalIdentity]'s resume gate and build, run under
+     * [ExternalSendSource.excludingTopUpRecovery]. Broadcast(true): an earlier lock was resumed
+     * instead; Broadcast(false): this top-up.
+     */
+    private suspend fun resumeOrBuildExternalTopUp(
+        pair: String,
+        walletIdHex: String,
+        identityId: ByteArray,
+        amount: Dash,
+        mark: SubmissionMark
+    ): SdkWriteResult<Boolean> {
+        val earlier = try {
+            this.source.unresolvedExternalTopUpLocks(walletIdHex, identityId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return SdkWriteResult.NotBroadcast("resume-gate lookup failed", e)
+        }
+        for (lock in earlier) {
+            mark.submitting()
+            try {
+                this.source.resumeTopUpToRecordedRecipient(walletIdHex, lock)
+                return SdkWriteResult.Broadcast(true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isAlreadyConsumed(e)) return classifyBroadcastFailure(e)
+                log.info("external send {}: an earlier top-up lock was already consumed; skipped", pair)
+            }
+        }
+        // A NEW lock below Platform's top-up minimum would be broadcast and then rejected;
+        // checked only after the resume gate, which completes an earlier lock at any amount.
+        if (amount.duffs < CORE_MIN_IDENTITY_TOP_UP_DUFFS) {
+            return SdkWriteResult.NotBroadcast(BELOW_IDENTITY_TOP_UP_MINIMUM_REASON)
+        }
+        if (readOrNull("L1 funding gate") { this.source.coreFundingGateOpen() } != true) {
+            return SdkWriteResult.NotBroadcast(L1_FUNDING_GATE_CLOSED_REASON)
+        }
+        val knownLocks = earlier.mapTo(HashSet()) { it.outPointKey() }
+        // Set from the SDK's worker thread when the lock is built (SDK 5.2.0-int06).
+        val lockBuilt = AtomicBoolean(false)
+        return try {
+            this.source.withFreshCoreFunding {
+                mark.submitting()
+                this.source.coreTopUpExternalIdentity(walletIdHex, identityId, amount.duffs) {
+                    lockBuilt.set(true)
+                }
+            }?.let { SdkWriteResult.Broadcast(false) }
+                ?: SdkWriteResult.NotBroadcast(L1_PENDING_PAYMENT_UNPROTECTED_REASON)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            classifyExternalTopUpFailure(e, lockBuilt.get()) {
+                noNewExternalTopUpLock(pair, walletIdHex, identityId, knownLocks)
+            }
+        } catch (e: LinkageError) {
+            // The same signals as any other failure: Not sent only when neither the build
+            // callback nor the lock list, read again, shows a lock built for this identity.
+            if (!lockBuilt.get() && noNewExternalTopUpLock(pair, walletIdHex, identityId, knownLocks)) {
+                SdkWriteResult.NotBroadcast("native library unavailable", e)
+            } else {
+                SdkWriteResult.Ambiguous(e)
+            }
         }
     }
 

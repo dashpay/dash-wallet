@@ -31,7 +31,7 @@ import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.BlockchainService
 import de.schildbach.wallet.service.BlockchainServiceImpl
 import de.schildbach.wallet.service.platform.IdentityRepository
-import de.schildbach.wallet.service.platform.sdk.AssetLockKind
+import de.schildbach.wallet.service.platform.sdk.showsPlatformCreditsState
 import de.schildbach.wallet.service.platform.sdk.AssetLockKindResolver
 import de.schildbach.wallet.service.platform.sdk.CutoverUiDataService
 import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetail
@@ -479,7 +479,7 @@ class TransactionResultViewModel @Inject constructor(
                 _sdkTxDetail.value = detail
                 _shownTxId.value = txId
                 monitorTransactionMetadata(txId)
-                followTopUpCredited(txId, emptyFlow()) { _sdkTxDetail.value?.assetLockKind == AssetLockKind.TOPUP }
+                followTopUpCredited(txId, emptyFlow()) { _sdkTxDetail.value?.assetLockKind?.showsPlatformCreditsState == true }
             }
         }
     }
@@ -564,7 +564,7 @@ class TransactionResultViewModel @Inject constructor(
         // classification changes (a top-up classified only on a later read).
         val classified = _sdkTxDetail.filterNotNull().map { it.assetLockKind }.distinctUntilChanged().map { }
         followTopUpCredited(txId, merge(classified, refreshes)) {
-            _sdkTxDetail.value?.assetLockKind == AssetLockKind.TOPUP
+            _sdkTxDetail.value?.assetLockKind?.showsPlatformCreditsState == true
         }
         viewModelScope.launch(Dispatchers.IO) {
             row.map { it?.exchangeRateOrNull() }.collect { _sdkRowRate.value = it }
@@ -780,7 +780,7 @@ class TransactionResultViewModel @Inject constructor(
      */
     suspend fun sdkTopUpCredited(txId: Sha256Hash): Boolean? {
         val txHex = txId.toString()
-        if (assetLockKindResolver.kindFor(txHex) != AssetLockKind.TOPUP) return null
+        if (assetLockKindResolver.kindFor(txHex)?.showsPlatformCreditsState != true) return null
         val pending = sdkTopUpRecoveryService.isTopUpPending(txHex) ?: return null
         return !pending
     }

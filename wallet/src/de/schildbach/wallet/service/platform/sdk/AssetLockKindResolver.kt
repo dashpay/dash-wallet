@@ -439,8 +439,18 @@ class AssetLockKindResolver internal constructor(
                 }
             }
 
-            // Durable: the SDK's own asset_locks funding type (null without a lock row).
-            val fundingType = db?.assetLockDao()?.fundingTypeForTxid(hex)
+            // Durable: the SDK's own asset_locks funding type (null without a lock row). A read
+            // that fails is unknown, not "no lock row": the app-side records below still
+            // classify, and only when none does is the kind undecided ([fundingTypeFailure]).
+            var fundingTypeFailure: Throwable? = null
+            val fundingType = try {
+                db?.assetLockDao()?.fundingTypeForTxid(hex)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                fundingTypeFailure = t
+                null
+            }
 
             // An unbound identity top-up records whom it pays: someone else's identity is a
             // send, whatever the app-side records say (an External Send top-up never writes
@@ -459,6 +469,8 @@ class AssetLockKindResolver internal constructor(
             val sha = Sha256Hash.wrap(hex)
             if (topUpsDao.getByTxId(sha) != null) return AssetLockKind.TOPUP
             if (invitationsDao.loadByUsername(sha) != null) return AssetLockKind.INVITE
+            // Nothing app-side classified it and the SDK's funding type is unknown: undecided.
+            fundingTypeFailure?.let { throw AssetLockKindUnavailableException(null, it) }
 
             // Set when a probe could not run for want of the active SDK wallet
             // id: a partial verdict, like db == null, so it is never cached.
@@ -466,7 +478,7 @@ class AssetLockKindResolver internal constructor(
             // Durable fallback — the SDK's own asset_locks funding type (read above), for a
             // lock the app-side records never captured (e.g. after a restore).
             val fundedKind = when (fundingType) {
-                FUNDING_TYPE_SHIELD -> shieldLockKind(db, hex)
+                FUNDING_TYPE_SHIELD -> db?.let { shieldLockKind(it, hex) }
                 FUNDING_TYPE_PLATFORM_ADDRESS -> AssetLockKind.PLATFORM
                 FUNDING_TYPE_INVITATION -> AssetLockKind.INVITE
                 FUNDING_TYPE_TOPUP_A, FUNDING_TYPE_TOPUP_B -> AssetLockKind.TOPUP

@@ -618,6 +618,14 @@ internal val AssetLockKind.isShieldSend: Boolean
 internal val AssetLockKind.isIdentitySend: Boolean
     get() = this == AssetLockKind.TOPUP_EXTERNAL || this == AssetLockKind.TOPUP_UNDECIDED
 
+/**
+ * An identity top-up lock, the wallet's own ([AssetLockKind.TOPUP]) or one paying an identity
+ * not provably its own ([isIdentitySend]): its detail shows the Platform-credits state (not
+ * transferred until Platform consumes the lock, then transferred).
+ */
+internal val AssetLockKind.showsPlatformCreditsState: Boolean
+    get() = this == AssetLockKind.TOPUP || isIdentitySend
+
 /** A lock whose recorded recipient (a shielded address or an identity) is the row's pill. */
 internal val AssetLockKind.showsLockRecipient: Boolean
     get() = isShieldSend || isIdentitySend
@@ -1638,7 +1646,11 @@ internal fun l1TxUiRecordFromEvent(event: L1TxEvent.Detected, nowMs: Long): L1Tx
  */
 internal fun planL1InstantLockRowUpdate(
     existing: TxDisplayCacheEntry,
-    resolve: (Int) -> String
+    resolve: (Int) -> String,
+    // A payment to someone else's shielded address or identity ([AssetLockKind.readsAsSending]),
+    // or a row whose kind could not be read: its "Sending" waits for Platform to consume the
+    // lock ([assetLockRowTitleRes]), not for the Core IS lock.
+    keepsSending: Boolean = false
 ): TxDisplayCacheEntry? {
     // Same never-touch set as [planL1DisplaySync]'s update path, swap rows included
     // (their title comes from `swap_orders`, not from a lock). `service` is
@@ -1653,7 +1665,7 @@ internal fun planL1InstantLockRowUpdate(
     // lock, as in [planL1DisplaySync]'s gift-card branch.
     val giftCard = (existing.filterFlags and TxDisplayCacheEntry.FLAG_GIFT_CARD) != 0
     var updated = existing
-    if (!giftCard && updated.title == resolve(R.string.transaction_row_status_sending)) {
+    if (!giftCard && !keepsSending && updated.title == resolve(R.string.transaction_row_status_sending)) {
         updated = updated.copy(title = resolve(R.string.transaction_row_status_sent))
     }
     if (updated.statusText.isNotEmpty() &&
@@ -6130,6 +6142,21 @@ class CutoverUiDataService internal constructor(
             val grouped = txGroupCacheDao.getGroupsForTxIds(listOf(txidHex))
                 .any { it.isMultiTxGroupRow }
             if (grouped) return
+            // A "Sending" row that pays someone else's shielded address or identity stays
+            // "Sending" until Platform consumes its lock: the kind is read (off the row lock)
+            // only for a row that shows "Sending", and an unreadable kind keeps it too.
+            val sending = resolveString(R.string.transaction_row_status_sending)
+            val keepsSending = txDisplayCacheDao.getEntriesByIds(listOf(txidHex)).firstOrNull()
+                ?.takeIf { it.title == sending }
+                ?.let {
+                    try {
+                        resolveAssetLockKind(txidHex)?.readsAsSending == true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        true
+                    }
+                } ?: false
             // Read and write under the row-write lock, so a memo or decoration saved
             // in between is not overwritten by the row read here.
             val flipped = displayCacheRefreshBus.rowWrites.withLock {
@@ -6142,7 +6169,8 @@ class CutoverUiDataService internal constructor(
                     log.info("engine IS lock for {} — no display row yet; persisted for the insert pass", txidHex)
                     return@withLock false
                 }
-                val updated = planL1InstantLockRowUpdate(existing, resolveString) ?: return@withLock false
+                val updated = planL1InstantLockRowUpdate(existing, resolveString, keepsSending)
+                    ?: return@withLock false
                 txDisplayCacheDao.insertAll(listOf(updated))
                 true
             }
