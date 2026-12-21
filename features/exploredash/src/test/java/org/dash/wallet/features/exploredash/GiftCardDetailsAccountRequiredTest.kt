@@ -157,10 +157,34 @@ class GiftCardDetailsAccountRequiredTest {
     }
 
     @Test
-    fun aSignInReadLater_looksTheOrderUpAndClearsTheNotice() {
+    fun oneSignInReadThatFindsNone_isNotShownAsASignOut() {
         val cardsRelay = mock<CardsRelayRepository> {
             // the first read finds no sign-in (e.g. the encrypted store was unreadable), the next ones do
             onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, true)
+            onBlocking { getAccountEmail() } doReturn "user@example.com"
+            onBlocking { getGiftCard(any()) } doReturn listOf(
+                GiftCardInfo(id = "order-1", status = GiftCardStatus.PAID)
+            )
+        }
+        val viewModel = viewModel(cardsRelay)
+        val states = mutableListOf<GiftCardUIState>()
+        viewModel.init(txId)
+
+        val state = viewModel.awaitState {
+            states.add(it)
+            it.status == GiftCardStatus.PAID
+        }
+
+        assertTrue(states.none { it.accountRequired || it.notice != null })
+        assertFalse(state.accountRequired)
+        assertNull(state.notice)
+        assertEquals(1, state.queries)
+    }
+
+    @Test
+    fun aSignInReadLater_looksTheOrderUpAndClearsTheNotice() {
+        val cardsRelay = mock<CardsRelayRepository> {
+            onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, false, true)
             onBlocking { getAccountEmail() } doReturn "user@example.com"
             onBlocking { getGiftCard(any()) } doReturn listOf(
                 GiftCardInfo(id = "order-1", status = GiftCardStatus.PAID)
@@ -175,5 +199,23 @@ class GiftCardDetailsAccountRequiredTest {
         assertFalse(state.accountRequired)
         assertNull(state.notice)
         assertEquals(1, state.queries)
+    }
+
+    @Test
+    fun aLookupThatGivesUp_clearsTheSignInNotice() {
+        val cardsRelay = mock<CardsRelayRepository> {
+            onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, false, true)
+            onBlocking { getAccountEmail() } doReturn "user@example.com"
+            // not a CardsRelay error: the lookup retries, then stops polling
+            onBlocking { getGiftCard(any()) } doAnswer { throw IllegalStateException("connection reset") }
+        }
+        val viewModel = viewModel(cardsRelay)
+        viewModel.init(txId)
+
+        viewModel.awaitState { it.accountRequired }
+        val state = viewModel.awaitState { it.error is IllegalStateException }
+
+        assertFalse(state.accountRequired)
+        assertNull(state.notice)
     }
 }
