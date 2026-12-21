@@ -52,13 +52,21 @@ import androidx.compose.ui.unit.sp
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.ui.compose_views.ProfileAvatar
 import de.schildbach.wallet.ui.dashpay.user.DashPayUserBottomSheet
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceOpening
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceSheet
+import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet_test.R
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
+import org.dash.wallet.common.data.PaymentIntent
 import org.dash.wallet.common.ui.components.AddressField
 import org.dash.wallet.common.ui.components.DashButton
 import org.dash.wallet.common.ui.components.DashWalletTheme
@@ -68,17 +76,23 @@ import org.dash.wallet.common.ui.components.MyTheme
 import org.dash.wallet.common.ui.components.Size
 import org.dash.wallet.common.ui.components.Style
 import org.dash.wallet.common.ui.components.TopNavBase
+import javax.inject.Inject
 
 /**
  * Send → Send to username (MO-1245), in Basic and Advanced mode: the Contacts screen of Figma
  * 7352:51013 — a "Username" search field over the contacts that match — with the other usernames
- * on Platform that match under them. Any row opens the profile sheet ([DashPayUserBottomSheet]),
- * whose Pay opens the Core / Shielded choice. No contact request is created on the way.
+ * on Platform that match under them. A row opens the Core / Shielded pay choice
+ * ([ContactPayChoiceSheet]) directly, as the contact picker did: Core is offered for a contact
+ * (whose request the wallet holds) and hidden for anyone else, who can be paid privately only.
+ * No contact request is created on the way. See [usernameRowTap] for when the choice is off.
  */
 @AndroidEntryPoint
 class SendToUsernameFragment : Fragment() {
 
     private val viewModel by viewModels<SendToUsernameViewModel>()
+
+    @Inject lateinit var contactPayChoiceGate: ContactPayChoiceGate
+    private val payChoiceOpening = ContactPayChoiceOpening()
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View =
         ComposeView(requireContext()).apply {
@@ -91,16 +105,76 @@ class SendToUsernameFragment : Fragment() {
                         onBack = { findNavController().popBackStack() },
                         onQueryChanged = viewModel::onQueryChanged,
                         onRetry = viewModel::retry,
-                        onRowClick = ::openProfile
+                        onRowClick = ::onRowClick
                     )
                 }
             }
         }
 
-    private fun openProfile(row: UsernameRow) {
-        val activity = activity ?: return
-        DashPayUserBottomSheet.newInstance(row.result).show(activity)
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        // The Core / Shielded choice (MO-1244) is shown on this fragment's child FragmentManager,
+        // which restores it after a configuration change; the listener is registered again here.
+        childFragmentManager.setFragmentResultListener(
+            ContactPayChoiceSheet.REQUEST_KEY,
+            viewLifecycleOwner
+        ) { _, bundle ->
+            val contactUserId = bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USER_ID)
+            when (bundle.getString(ContactPayChoiceSheet.KEY_CHOICE)) {
+                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) payOnCore(contactUserId)
+                ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.showShieldedComingSoon(requireActivity())
+            }
+        }
     }
+
+    private fun onRowClick(row: UsernameRow) {
+        // Claimed before suspending: a second tap while the gate is read does nothing.
+        if (!payChoiceOpening.tryClaim()) return
+        viewLifecycleOwner.lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                when (usernameRowTap(contactPayChoiceGate.isEnabled(), row)) {
+                    UsernameRowTap.PAY_CHOICE ->
+                        ContactPayChoiceSheet.show(childFragmentManager, row.result.dashPayProfile)
+                    UsernameRowTap.CORE -> payOnCore(row.userId)
+                    UsernameRowTap.PROFILE -> activity?.let { DashPayUserBottomSheet.newInstance(row.result).show(it) }
+                }
+            } finally {
+                payChoiceOpening.release()
+            }
+        }
+    }
+
+    /**
+     * The contact payment on Core: SendCoins with the contact's identity id, as the contact
+     * picker ([de.schildbach.wallet.ui.dashpay.ContactsFragment]) always paid a contact.
+     */
+    private fun payOnCore(contactUserId: String) {
+        SendCoinsActivity.start(requireContext(), null, PaymentIntent.fromUserId(contactUserId), true)
+    }
+}
+
+/** What a tap on a Send to username row does ([usernameRowTap]). */
+internal enum class UsernameRowTap {
+    /** The Core / Shielded pay choice, which itself offers Core only for a contact. */
+    PAY_CHOICE,
+
+    /** Pay the contact on Core straight away, as the contact picker does without the choice. */
+    CORE,
+
+    /** The profile sheet: a non-contact while the choice is off has nothing to pay on here. */
+    PROFILE
+}
+
+/**
+ * A row opens the pay choice whenever it is on ([ContactPayChoiceGate.isEnabled]), contact or
+ * not. Off (the shielded flag turned off, or unreadable, after this screen opened), a contact —
+ * anyone whose request the wallet holds, the Core rule — is paid on Core as before, and anyone
+ * else gets their profile.
+ */
+internal fun usernameRowTap(payChoiceEnabled: Boolean, row: UsernameRow): UsernameRowTap = when {
+    payChoiceEnabled -> UsernameRowTap.PAY_CHOICE
+    row.result.requestReceived -> UsernameRowTap.CORE
+    else -> UsernameRowTap.PROFILE
 }
 
 @Composable

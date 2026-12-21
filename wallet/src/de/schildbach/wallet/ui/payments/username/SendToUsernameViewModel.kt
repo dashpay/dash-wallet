@@ -48,7 +48,7 @@ import org.dashj.platform.dpp.identifier.Identifier
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 
-/** One username on the Send to username screen, opened in the profile sheet when tapped. */
+/** One username on the Send to username screen; a tap opens its pay choice. */
 data class UsernameRow(val result: UsernameSearchResult) {
     val userId: String get() = result.dashPayProfile.userId
     val username: String get() = result.username
@@ -161,7 +161,7 @@ internal fun networkRows(
 /**
  * Send → Send to username (MO-1245): contacts that match what the user types, then the other
  * usernames on Platform that match (through the SDK alone), with or without an identity —
- * without one there are no contacts. A row opens the profile sheet. A failed search shows an
+ * without one there are no contacts. A row opens the pay choice. A failed search shows an
  * error with a retry, never an empty result.
  */
 @HiltViewModel
