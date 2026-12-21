@@ -73,6 +73,8 @@ class CardsRelayMerchantSearchQueryTest {
         // No active offer: keeps its best offer, as before.
         merchant("Discord Nitro")
         offer("Discord Nitro", CARDS_RELAY, 150, active = false)
+        // Pays in Dash, no gift card offers: its own 1% Dash discount.
+        merchant("Dash Cafe", PaymentMethod.DASH, savingsPercentage = 100)
     }
 
     @After
@@ -80,12 +82,12 @@ class CardsRelayMerchantSearchQueryTest {
         database.close()
     }
 
-    private fun merchant(id: String) {
+    private fun merchant(id: String, paymentMethod: String = PaymentMethod.GIFT_CARD, savingsPercentage: Int? = null) {
         database.openHelper.writableDatabase.execSQL(
             "INSERT INTO merchant (merchantId, name, type, paymentMethod, territory, active, latitude, " +
-                "longitude, redeemType, denominationsType) VALUES (?, ?, 'online', ?, 'Texas', 1, 30.0, -97.0, " +
-                "'barcode', 'fixed')",
-            arrayOf(id, id, PaymentMethod.GIFT_CARD)
+                "longitude, redeemType, denominationsType, savingsPercentage) VALUES (?, ?, 'online', ?, 'Texas', " +
+                "1, 30.0, -97.0, 'barcode', 'fixed', ?)",
+            arrayOf(id, id, paymentMethod, savingsPercentage)
         )
     }
 
@@ -155,6 +157,11 @@ class CardsRelayMerchantSearchQueryTest {
     }
 
     @Test
+    fun dashMerchant_isListedWithItsOwnDiscount() = runTest {
+        assertEquals(100, list().discounts()["Dash Cafe"])
+    }
+
+    @Test
     fun merchantWithNoActiveOffer_keepsItsBestOffer() = runTest {
         assertEquals(150, list().discounts()["Discord Nitro"])
     }
@@ -162,7 +169,7 @@ class CardsRelayMerchantSearchQueryTest {
     @Test
     fun sortByDiscount_ranksByTheBestActiveOffer() = runTest {
         assertEquals(
-            listOf("Sephora", "Discord Nitro", "Mock Number", "Applebees", "Google Play"),
+            listOf("Sephora", "Discord Nitro", "Dash Cafe", "Mock Number", "Applebees", "Google Play"),
             list(sortByDiscount = true).map { it.merchantId }
         )
     }
@@ -180,7 +187,7 @@ class CardsRelayMerchantSearchQueryTest {
         ).firstPage()
 
         assertEquals(
-            listOf("Sephora", "Discord Nitro", "Mock Number", "Applebees", "Google Play"),
+            listOf("Sephora", "Discord Nitro", "Dash Cafe", "Mock Number", "Applebees", "Google Play"),
             merchants.map { it.merchantId }
         )
         assertEquals(0, merchants.discounts()["Applebees"])

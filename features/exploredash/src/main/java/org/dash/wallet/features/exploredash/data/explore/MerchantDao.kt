@@ -37,7 +37,8 @@ interface MerchantDao : BaseDao<Merchant> {
     // selecting more providers never hides a merchant.
     // A merchant's discount (shown in the list and used to sort by discount) is its best active
     // offer, so an inactive offer, which can't be bought, doesn't raise it. A merchant with no active
-    // offer keeps its best offer, as before. Every CTX and PiggyCards entry is active.
+    // offer keeps its best offer, as before. Every CTX and PiggyCards entry is active. Sorting by
+    // discount uses the same value, so a Dash merchant (no offers) ranks by its own discount, or 0.
     // Merchants whose cards redeem by link (redeemType 'url') are hidden until the in-app redeem
     // screen lands (dash-wallet #1758/#1759), except CardsRelay's: it is testnet only, and its link
     // cards open in the external browser with the challenge code copyable from the card.
@@ -58,7 +59,7 @@ interface MerchantDao : BaseDao<Merchant> {
         ORDER BY
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
-            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId)) END DESC
+            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) END DESC
         LIMIT :limit
     """
     )
@@ -94,7 +95,7 @@ interface MerchantDao : BaseDao<Merchant> {
         ORDER BY
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
-            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId)) END DESC
+            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) END DESC
     """
     )
     fun pagingGetByCoordinates(
@@ -156,7 +157,7 @@ interface MerchantDao : BaseDao<Merchant> {
         ORDER BY
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
-            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId)) END DESC
+            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) END DESC
     """
     )
     fun pagingSearchByCoordinates(
@@ -222,7 +223,7 @@ interface MerchantDao : BaseDao<Merchant> {
             END,
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
-            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId)) END DESC
+            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) END DESC
     """
     )
     fun pagingGetByTerritory(
@@ -279,7 +280,7 @@ interface MerchantDao : BaseDao<Merchant> {
             END,
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
-            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId)) END DESC
+            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) END DESC
     """
     )
     fun pagingSearchByTerritory(
@@ -331,7 +332,7 @@ interface MerchantDao : BaseDao<Merchant> {
         HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
         ORDER BY
             CASE WHEN :sortByDiscount = 0 THEN name END COLLATE NOCASE ASC,
-            CASE WHEN :sortByDiscount = 1 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId)) END DESC
+            CASE WHEN :sortByDiscount = 1 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) END DESC
     """
     )
     fun pagingGetGrouped(
@@ -376,7 +377,7 @@ interface MerchantDao : BaseDao<Merchant> {
         HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
         ORDER BY
             CASE WHEN :sortByDiscount = 0 THEN merchant.name END COLLATE NOCASE ASC,
-            CASE WHEN :sortByDiscount = 1 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId)) END DESC
+            CASE WHEN :sortByDiscount = 1 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) END DESC
     """
     )
     fun pagingSearchGrouped(
