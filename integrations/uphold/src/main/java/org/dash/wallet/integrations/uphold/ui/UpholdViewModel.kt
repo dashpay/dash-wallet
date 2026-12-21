@@ -132,11 +132,21 @@ class UpholdViewModel @Inject constructor(
     suspend fun refreshBalance() {
         try {
             _uiState.update { it.copy(isBalanceUpdating = true) }
+            // isUserLoggedIn may still come from the check that only sees a
+            // token is stored. A token that cannot be decrypted must not send a
+            // request: its 401 would clear whatever token is stored by then.
+            upholdClient.loadPrefs()
+            if (!upholdClient.isAuthenticated) {
+                _uiState.update { it.copy(isUserLoggedIn = false, isBalanceUpdating = false) }
+                return
+            }
             val balance = upholdClient.getDashBalance()
             globalConfig.lastUpholdBalance = balance.toString()
             val dash = balance.toDash()
             val fiatBalance = exchangeRate?.dashToFiat(dash)
             _uiState.update { it.copy(balance = dash, fiatBalance = fiatBalance, isBalanceUpdating = false) }
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
             log.error("Error refreshing balance: ${ex.message}")
 

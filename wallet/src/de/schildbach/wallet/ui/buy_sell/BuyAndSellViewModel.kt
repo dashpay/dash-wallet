@@ -254,12 +254,21 @@ class BuyAndSellViewModel @Inject constructor(
     private fun updateUpholdBalance() {
         viewModelScope.launch {
             try {
+                // The caller's check only sees that a token is stored. A token
+                // that cannot be decrypted must not send a request: its 401
+                // would clear whatever token is stored by then.
+                upholdClient.loadPrefs()
+                if (!upholdClient.isAuthenticated) {
+                    return@launch
+                }
                 val balance = upholdClient.getDashBalance()
                 config.lastUpholdBalance = balance.toString()
                 showRowBalance(
                     ServiceType.UPHOLD,
                     balance.toString()
                 )
+            } catch (ex: CancellationException) {
+                throw ex
             } catch (ex: Exception) {
                 showRowBalance(ServiceType.UPHOLD, (config.lastUpholdBalance ?: "").ifEmpty { "0.0" })
             }
