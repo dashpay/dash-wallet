@@ -17,8 +17,10 @@
 
 package org.dash.wallet.features.exploredash
 
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -60,6 +62,7 @@ import kotlin.time.Duration.Companion.milliseconds
 class GiftCardDetailsAccountRequiredTest {
     private val txId = "ab".repeat(32)
     private val scheduler = TestCoroutineScheduler()
+    private val viewModels = mutableListOf<GiftCardDetailsViewModel>()
 
     @Before
     fun setUp() {
@@ -68,6 +71,9 @@ class GiftCardDetailsAccountRequiredTest {
 
     @After
     fun tearDown() {
+        // a view model still polling would resume its IO lookup on Main after resetMain, in a later test
+        viewModels.forEach { it.viewModelScope.cancel() }
+        Thread.sleep(100)
         Dispatchers.resetMain()
     }
 
@@ -96,7 +102,7 @@ class GiftCardDetailsAccountRequiredTest {
             cardsRelayRepository,
             mock(),
             mock()
-        )
+        ).also { viewModels.add(it) }
     }
 
     /** Runs the poll ticker until [done]: the lookup itself runs on Dispatchers.IO, in real time. */
@@ -157,10 +163,34 @@ class GiftCardDetailsAccountRequiredTest {
     }
 
     @Test
-    fun aSignInReadLater_looksTheOrderUpAndClearsTheNotice() {
+    fun oneSignInReadThatFindsNone_isNotShownAsASignOut() {
         val cardsRelay = mock<CardsRelayRepository> {
             // the first read finds no sign-in (e.g. the encrypted store was unreadable), the next ones do
             onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, true)
+            onBlocking { getAccountEmail() } doReturn "user@example.com"
+            onBlocking { getGiftCard(any()) } doReturn listOf(
+                GiftCardInfo(id = "order-1", status = GiftCardStatus.PAID)
+            )
+        }
+        val viewModel = viewModel(cardsRelay)
+        val states = mutableListOf<GiftCardUIState>()
+        viewModel.init(txId)
+
+        val state = viewModel.awaitState {
+            states.add(it)
+            it.status == GiftCardStatus.PAID
+        }
+
+        assertTrue(states.none { it.accountRequired || it.notice != null })
+        assertFalse(state.accountRequired)
+        assertNull(state.notice)
+        assertEquals(1, state.queries)
+    }
+
+    @Test
+    fun aSignInReadLater_looksTheOrderUpAndClearsTheNotice() {
+        val cardsRelay = mock<CardsRelayRepository> {
+            onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, false, true)
             onBlocking { getAccountEmail() } doReturn "user@example.com"
             onBlocking { getGiftCard(any()) } doReturn listOf(
                 GiftCardInfo(id = "order-1", status = GiftCardStatus.PAID)
@@ -175,5 +205,23 @@ class GiftCardDetailsAccountRequiredTest {
         assertFalse(state.accountRequired)
         assertNull(state.notice)
         assertEquals(1, state.queries)
+    }
+
+    @Test
+    fun aLookupThatGivesUp_clearsTheSignInNotice() {
+        val cardsRelay = mock<CardsRelayRepository> {
+            onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, false, true)
+            onBlocking { getAccountEmail() } doReturn "user@example.com"
+            // not a CardsRelay error: the lookup retries, then stops polling
+            onBlocking { getGiftCard(any()) } doAnswer { throw IllegalStateException("connection reset") }
+        }
+        val viewModel = viewModel(cardsRelay)
+        viewModel.init(txId)
+
+        viewModel.awaitState { it.accountRequired }
+        val state = viewModel.awaitState { it.error is IllegalStateException }
+
+        assertFalse(state.accountRequired)
+        assertNull(state.notice)
     }
 }

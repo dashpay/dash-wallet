@@ -39,9 +39,6 @@ interface MerchantDao : BaseDao<Merchant> {
     // offer, so an inactive offer, which can't be bought, doesn't raise it. A merchant with no active
     // offer keeps its best offer, as before. Every CTX and PiggyCards entry is active. Sorting by
     // discount uses the same value, so a Dash merchant (no offers) ranks by its own discount, or 0.
-    // Merchants whose cards redeem by link (redeemType 'url') are hidden until the in-app redeem
-    // screen lands (dash-wallet #1758/#1759), except CardsRelay's: it is testnet only, and its link
-    // cards open in the external browser with the challenge code copyable from the card.
     // Sorting by distance is approximate - it's done using "flat-earth" Pythagorean formula.
     // It's good enough for our purposes, but if there is a need to display the distance
     // in UI it should be done using map APIs.

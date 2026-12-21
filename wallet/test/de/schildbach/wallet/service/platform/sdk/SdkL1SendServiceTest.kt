@@ -327,7 +327,6 @@ class SdkL1SendServiceTest {
     )
 
     private var selfSpendMarks = 0
-    private val bridgedTxids = mutableListOf<String>()
 
     private fun service(
         source: FakeSource,
@@ -335,7 +334,6 @@ class SdkL1SendServiceTest {
         cutoverState: String? = null,
         progress: () -> ShadowSyncProgress = { caughtUpProgress() },
         addressValid: (String) -> Boolean = { it == validAddress },
-        bridgeAfterBroadcast: (String) -> Unit = { bridgedTxids += it },
         // Tests default to NO app-locked outputs so the drain paths are
         // exercisable; the production wiring (and the constructor default)
         // is fail-closed — covered by dedicated tests below.
@@ -356,7 +354,6 @@ class SdkL1SendServiceTest {
         spendableUtxoCount = utxoCount,
         seamOutputLockRegistry = seamRegistry,
         onSelfSpendBroadcast = { selfSpendMarks++ },
-        bridgeAfterBroadcast = bridgeAfterBroadcast,
         hasUnprotectedPendingPayment = unprotectedPendingPayment,
         fundingSelection = fundingSelection
     )
@@ -868,7 +865,6 @@ class SdkL1SendServiceTest {
         assertEquals(ConsolidationReplay.SUBMITTED, result)
         assertEquals(1, source.rawBroadcasts.size)
         assertTrue(source.rawBroadcasts.single().contentEquals(replayBytes))
-        assertEquals(listOf(txid), bridgedTxids)
         assertEquals(0, source.sendCalls)
         assertEquals(0, source.sendAllCalls)
     }
@@ -919,7 +915,6 @@ class SdkL1SendServiceTest {
     fun rebroadcastConsolidation_withoutARawBroadcastApiIsUnavailable() = runBlocking {
         val source = readySource()
         assertEquals(ConsolidationReplay.UNAVAILABLE, service(source).rebroadcastCoinJoinConsolidation(walletId, replayBytes, txid))
-        assertTrue(bridgedTxids.isEmpty())
     }
 
     @Test
@@ -1156,47 +1151,6 @@ class SdkL1SendServiceTest {
         assertEquals(0, selfSpendMarks)
     }
 
-    // ── The 5c.2 bridge hook (fire-and-forget consumer) ──────────────────
-
-    @Test
-    fun successfulSend_invokesTheBridgeHook_withTheBroadcastTxid() = runBlocking {
-        val result = service(readySource()).sendToAddress(validAddress, amount, emptyWallet = false)
-        assertEquals(SdkWriteResult.Broadcast(txid), result)
-        assertEquals(listOf(txid), bridgedTxids)
-    }
-
-    @Test
-    fun bridgeHookFailure_doesNotAffectTheBroadcastResult() = runBlocking {
-        // The bridge launch is fire-and-forget: a throw from the hook must
-        // never demote an already-decided Broadcast.
-        val result = service(
-            readySource(),
-            bridgeAfterBroadcast = { throw IllegalStateException("factory unavailable") }
-        ).sendToAddress(validAddress, amount, emptyWallet = false)
-        assertEquals(SdkWriteResult.Broadcast(txid), result)
-    }
-
-    @Test
-    fun failedOrSkippedSends_neverInvokeTheBridgeHook() = runBlocking {
-        // Flag off (NotBroadcast, nothing attempted).
-        service(readySource(), enabled = false).sendToAddress(validAddress, amount, emptyWallet = false)
-        // Ambiguous broadcast failure.
-        val failing = FakeSource(
-            boundWalletId = { walletId },
-            onSend = { _, _, _ -> throw DashSdkError.NetworkError("connection reset") }
-        )
-        service(failing).sendToAddress(validAddress, amount, emptyWallet = false)
-        // Provably pre-broadcast rejection.
-        val rejected = FakeSource(
-            boundWalletId = { walletId },
-            onSend = { _, _, _ ->
-                throw DashSdkError.PlatformWallet.WalletOperation("transaction build failed: no inputs")
-            }
-        )
-        service(rejected).sendToAddress(validAddress, amount, emptyWallet = false)
-
-        assertTrue("only a real Broadcast may bridge", bridgedTxids.isEmpty())
-    }
 
     @Test
     fun selfSpendMarkerFailure_doesNotAffectTheResult() = runBlocking {
@@ -1516,7 +1470,6 @@ class SdkL1SendServiceTest {
         assertEquals(1, source.sendAllCallsInsideLock)
         // Post-broadcast hooks fire exactly like a plain send.
         assertEquals(1, selfSpendMarks)
-        assertEquals(listOf(txid), bridgedTxids)
     }
 
     @Test
@@ -1675,7 +1628,6 @@ class SdkL1SendServiceTest {
         assertEquals(0, source.spendableCalls)
         assertEquals(0, source.lockAcquisitions)
         assertEquals(0, selfSpendMarks)
-        assertTrue(bridgedTxids.isEmpty())
     }
 
     @Test
@@ -1738,7 +1690,6 @@ class SdkL1SendServiceTest {
         assertEquals(0, source.spendableCalls)
         assertEquals(0, source.lockAcquisitions)
         assertEquals(0, selfSpendMarks)
-        assertTrue(bridgedTxids.isEmpty())
     }
 
     @Test
@@ -1817,7 +1768,6 @@ class SdkL1SendServiceTest {
         assertEquals(2, source.sendAllCalls)
         assertEquals(1, source.lockAcquisitions)
         assertEquals(0, selfSpendMarks)
-        assertTrue(bridgedTxids.isEmpty())
     }
 
     @Test
@@ -2331,7 +2281,6 @@ class SdkL1SendServiceTest {
                     cause !is kotlinx.coroutines.CancellationException
             )
             assertEquals(1, source.sendCalls)
-            assertTrue("no bridge for a send the wipe cut short", bridgedTxids.isEmpty())
         } finally {
             lock.lowerWipeBarrier()
         }

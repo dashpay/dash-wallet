@@ -184,60 +184,56 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
 
         transactionResultViewBinder.setOnRescanTriggered { rescanBlockchain() }
 
-        // Step B1 fallback: the transaction is NOT in the dashj wallet
-        // (post-cutover SDK-only tx) — bind the neutral SDK-sourced detail
-        // instead of leaving the sheet blank. Metadata (tax category,
+        // Served from the SDK store (after the cutover, every transaction it holds): bound again
+        // whenever the detail, its fiat rate or its contact changes. Metadata (tax category,
         // private memo, gift-card icon) is txid-keyed and works unchanged.
-        viewModel.sdkTxDetail.filterNotNull().observe(viewLifecycleOwner) { detail ->
-            transactionResultViewBinder.bindSdkDetail(detail)
-
-            // SDK top-up: swap the OP_RETURN row's pending label for
-            // "Platform credits" once the credits have landed.
-            lifecycleScope.launch {
-                viewModel.sdkTopUpCredited(txId)?.let { credited ->
-                    transactionResultViewBinder.setSdkTopUpState(error = false, completed = credited)
-                }
+        viewModel.sdkTxSheet.filterNotNull().observe(viewLifecycleOwner) { sheet ->
+            bindSdkSheet(sheet)
+        }
+        viewModel.transactionMetadata.observe(viewLifecycleOwner) { metadata ->
+            val detail = viewModel.sdkTxDetail.value ?: return@observe
+            if (metadata.txId.toString().equals(detail.txIdDisplayHex, ignoreCase = true)) {
+                transactionResultViewBinder.setTransactionMetadata(metadata)
             }
-
-            viewModel.transactionIcon.observe(this) {
-                transactionResultViewBinder.setTransactionIcon(it)
-            }
-            viewModel.merchantName.observe(this) {
+        }
+        viewModel.transactionIcon.observe(viewLifecycleOwner) {
+            if (viewModel.sdkTxDetail.value != null) transactionResultViewBinder.setTransactionIcon(it)
+        }
+        viewModel.merchantName.observe(viewLifecycleOwner) {
+            if (viewModel.sdkTxDetail.value != null) {
                 transactionResultViewBinder.setCustomTitle(getString(R.string.gift_card_tx_title, it))
+                transactionResultViewBinder.setMerchantName(it)
             }
-            viewModel.transactionMetadata.observe(this) { metadata ->
-                if (metadata != null && metadata.txId.toString().equals(detail.txIdDisplayHex, ignoreCase = true)) {
-                    transactionResultViewBinder.setTransactionMetadata(metadata)
-                }
+        }
+        viewModel.swapOrder.observe(viewLifecycleOwner) { swapOrder ->
+            if (swapOrder != null && viewModel.sdkTxDetail.value != null) {
+                transactionResultViewBinder.setTransactionIcon(R.drawable.ic_convert_circle)
+                showProviderExplorer(swapOrder)
             }
-
-            contentBinding.openExplorerCard.setOnClickListener { viewOnBlockExplorer() }
-            contentBinding.reportIssueCard.setOnClickListener { showReportIssue() }
-            contentBinding.taxCategoryLayout.setOnClickListener { viewOnTaxCategory() }
-            contentBinding.addPrivateMemoBtn.setOnClickListener {
-                PrivateMemoDialog().apply {
-                    arguments = bundleOf(PrivateMemoDialog.TX_ID_ARG to txId)
-                }.show(requireActivity().supportFragmentManager, "private_memo")
-            }
-            dialog?.window!!.callback = UserInteractionAwareCallback(dialog?.window!!.callback, requireActivity())
         }
 
+        // A top-up's Platform-credits row on the dashj sheet, from the view model's one state
+        // (the SDK sheet's comes with its sheet).
+        viewModel.topUpCreditedState.observe(this) { paintDashjTopUpState() }
+    }
 
-        viewModel.topUpStatus(txId).observe(this) { topUp ->
-            lifecycleScope.launch {
-                // Legacy top-ups have a `topups` row; SDK top-ups don't —
-                // their credited state comes from the SDK's recovery queue
-                // (lock still queued = pending, gone = credited).
-                viewModel.topUpComplete = topUp?.used() == true ||
-                    (topUp == null && viewModel.sdkTopUpCredited(txId) == true)
-                viewModel.transaction.value?.let {
-                    transactionResultViewBinder.setSentToReturn(
-                        it.versionShort,
-                        it.type,
-                        viewModel.topUpError,
-                        viewModel.topUpComplete
-                    )
-                }
+    private fun bindSdkSheet(sheet: TransactionResultViewModel.SdkTxSheet) {
+        transactionResultViewBinder.bindSdkDetail(sheet.detail, sheet.contact, sheet.exchangeRate)
+        // A top-up's Platform-credits row: the sheet carries its credited state, kept current.
+        sheet.topUpCredited?.let { credited ->
+            transactionResultViewBinder.setSdkTopUpState(viewModel.topUpError, credited)
+        }
+        contentBinding.openExplorerCard.setOnClickListener { viewOnBlockExplorer() }
+        contentBinding.reportIssueCard.setOnClickListener { showReportIssue() }
+        contentBinding.taxCategoryLayout.setOnClickListener { viewOnTaxCategory() }
+        contentBinding.addPrivateMemoBtn.setOnClickListener {
+            PrivateMemoDialog().apply {
+                arguments = bundleOf(PrivateMemoDialog.TX_ID_ARG to txId)
+            }.show(requireActivity().supportFragmentManager, "private_memo")
+        }
+        dialog?.window?.let { window ->
+            if (window.callback !is UserInteractionAwareCallback) {
+                window.callback = UserInteractionAwareCallback(window.callback, requireActivity())
             }
         }
     }
@@ -268,13 +264,25 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
         tx.confidence.addEventListener(mainThreadExecutor, transactionResultViewBinder)
     }
 
+    /**
+     * The dashj sheet's Platform-credits row: pending until the view model's state says credited,
+     * so a state that cannot be read never shows credits that may not have landed.
+     */
+    private fun paintDashjTopUpState() {
+        if (!::transactionResultViewBinder.isInitialized) return
+        val tx = viewModel.transaction.value ?: return
+        transactionResultViewBinder.setSentToReturn(
+            tx.versionShort,
+            tx.type,
+            viewModel.topUpError,
+            viewModel.topUpCreditedState.value == true
+        )
+    }
+
     private fun initiateTransactionBinder(tx: Transaction, dashPayProfile: DashPayProfile?) {
         contentBinding = TransactionResultContentBinding.bind(binding.transactionResultContainer)
-        // Bug A: pass the SDK direction/amount override (non-null only post-cutover,
-        // when the held dashj wallet misreads an SDK-authored send).
-        transactionResultViewBinder.bind(
-            tx, dashPayProfile, sdkOverride = viewModel.sdkDirectionOverride.value
-        )
+        transactionResultViewBinder.bind(tx, dashPayProfile)
+        paintDashjTopUpState()
         contentBinding.openExplorerCard.setOnClickListener { viewOnBlockExplorer() }
         contentBinding.reportIssueCard.setOnClickListener { showReportIssue() }
         contentBinding.taxCategoryLayout.setOnClickListener { viewOnTaxCategory() }
