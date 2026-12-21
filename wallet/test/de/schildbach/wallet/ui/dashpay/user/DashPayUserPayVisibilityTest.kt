@@ -22,6 +22,7 @@ import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -82,5 +83,23 @@ class DashPayUserPayVisibilityTest {
         assertEquals(ShieldedAddressRead.FAILED, read)
         assertEquals(ShieldedAddressRead.FAILED, shieldedAddressReadOf { throw IllegalStateException("down") })
         assertEquals(ShieldedAddressRead.NOT_PUBLISHED, shieldedAddressReadOf { null })
+    }
+
+    @Test
+    fun anUnreadableIdentityRecord_keepsTheContactRequest_andFollowsTheRecordAfter() = runBlocking {
+        // ExternalSendService.observeHasIdentity: null while the record is unreadable, then live.
+        val hasIdentity = MutableSharedFlow<Boolean?>()
+        val states = mutableListOf<Boolean>()
+        val collecting = launch(Dispatchers.Unconfined) {
+            contactRequestAllowed(hasIdentity).collect { states += it }
+        }
+
+        hasIdentity.emit(null)
+        assertEquals("unknown is not \"no identity\"", listOf(true), states)
+        hasIdentity.emit(false)
+        assertEquals("the record recovered: no identity", listOf(true, false), states)
+        hasIdentity.emit(true)
+        assertEquals("an identity registered while the sheet is open", listOf(true, false, true), states)
+        collecting.cancel()
     }
 }

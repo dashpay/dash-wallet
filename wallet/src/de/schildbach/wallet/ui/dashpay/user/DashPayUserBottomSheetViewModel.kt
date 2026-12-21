@@ -37,6 +37,7 @@ import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.sdk.ExternalSendService
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
@@ -130,7 +131,8 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     private val txDisplayCacheDao: TxDisplayCacheDao,
     private val displayCacheRefreshBus: DisplayCacheRefreshBus,
     private val contactPayChoiceGate: ContactPayChoiceGate,
-    private val sdkProfileQueries: SdkProfileQueries
+    private val sdkProfileQueries: SdkProfileQueries,
+    private val externalSendService: ExternalSendService
 ) : ViewModel() {
 
     companion object {
@@ -254,6 +256,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
 
         _uiState.update { it.copy(userData = userData) }
         observeContactNotifications(userData.dashPayProfile)
+        observeHasIdentity()
         viewModelScope.launch { readShieldedPay(userData.dashPayProfile.userId) }
 
         viewModelScope.launch {
@@ -295,16 +298,20 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
      * shows, and the choice re-checks), never NOT_PUBLISHED.
      */
     private suspend fun readShieldedPay(userId: String) {
-        val hasIdentity = try {
-            identityRepository.hasIdentity()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            true // unknown: keep today's contact-request button
-        }
-        _uiState.update { it.copy(hasIdentity = hasIdentity) }
         shieldedAddressReads(contactPayChoiceGate.observeEnabled()) { readShieldedAddress(userId) }
             .collect { read -> _uiState.update { it.copy(shieldedAddressRead = read) } }
+    }
+
+    /**
+     * [DashPayUserBottomSheetUIState.hasIdentity], live: the identity record read error-preserving
+     * ([ExternalSendService.observeHasIdentity]), so an unreadable record is unknown — today's
+     * contact-request button stays — never "no identity", and the sheet follows the record as it
+     * recovers or the identity is registered while it is open.
+     */
+    private fun observeHasIdentity() {
+        contactRequestAllowed(externalSendService.observeHasIdentity())
+            .onEach { has -> _uiState.update { it.copy(hasIdentity = has) } }
+            .launchIn(viewModelScope)
     }
 
     private suspend fun readShieldedAddress(userId: String): ShieldedAddressRead =
@@ -539,6 +546,13 @@ internal fun pinnedRefresh(
     merge: (UsernameSearchResult?, UsernameSearchResult) -> UsernameSearchResult
 ): UsernameSearchResult? =
     if (pinnedUserId != null && fresh.dashPayProfile.userId != pinnedUserId) current else merge(current, fresh)
+
+/**
+ * Whether the profile sheet offers a contact request, from [hasIdentity] (null = the identity
+ * record could not be read): only a definite "no identity" hides it; unknown keeps the button.
+ */
+internal fun contactRequestAllowed(hasIdentity: Flow<Boolean?>): Flow<Boolean> =
+    hasIdentity.map { it != false }.distinctUntilChanged()
 
 /**
  * The profile sheet's shielded-address state as the pay-choice gate [enabled] changes: NOT_READ
