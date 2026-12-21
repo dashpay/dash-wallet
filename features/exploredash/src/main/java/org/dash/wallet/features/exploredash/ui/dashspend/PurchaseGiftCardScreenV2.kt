@@ -170,6 +170,7 @@ fun PurchaseGiftCardScreenV2(
                             denominations = mode.denominations,
                             denominationQuantities = uiState.denominationQuantities,
                             allowedQuantities = uiState.allowedQuantities,
+                            maxCardsPerOrder = uiState.maxCardsPerOrder,
                             totalAmountText = uiState.totalAmountText,
                             onTabChanged = onTabChanged,
                             onQuantityChanged = onQuantityChanged,
@@ -344,6 +345,7 @@ private fun FlexibleMultipleContent(
     denominations: List<Double>,
     denominationQuantities: Map<Double, Int>,
     allowedQuantities: Map<Double, Int>,
+    maxCardsPerOrder: Int?,
     totalAmountText: String,
     onTabChanged: (isMultiple: Boolean) -> Unit,
     onQuantityChanged: (denomination: Double, quantity: Int) -> Unit,
@@ -386,6 +388,7 @@ private fun FlexibleMultipleContent(
             denominations = denominations,
             denominationQuantities = denominationQuantities,
             allowedQuantities = allowedQuantities,
+            maxCardsPerOrder = maxCardsPerOrder,
             onQuantityChanged = onQuantityChanged,
             onReset = onReset,
             onShowToast = onShowToast

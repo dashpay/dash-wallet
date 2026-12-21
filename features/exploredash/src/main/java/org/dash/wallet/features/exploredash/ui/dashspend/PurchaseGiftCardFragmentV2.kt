@@ -136,9 +136,14 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                     denominationQuantities.clear()
                 }
 
-                // Compute the purchase mode from ViewModel state
-                val mode = remember(isFixedDenomination, merchant, maxFiat, isMultiple) {
-                    buildPurchaseMode(isFixedDenomination, isMultiple, merchant)
+                val isCardsRelay = viewModel.selectedProvider == GiftCardProviderType.CardsRelay
+                // CardsRelay takes one card per order at launch
+                val maxCardsPerOrder = if (isCardsRelay) CardsRelayConstants.MAX_QUANTITY else null
+
+                // Compute the purchase mode from ViewModel state. CardsRelay has no Multiple tab, so a
+                // Multiple choice left from another merchant must not put its range card in that mode.
+                val mode = remember(isFixedDenomination, merchant, maxFiat, isMultiple, isCardsRelay) {
+                    buildPurchaseMode(isFixedDenomination, isMultiple.takeUnless { isCardsRelay }, merchant)
                 }
 
                 // Balance text
@@ -155,10 +160,6 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                 // Total amount for multiple/fixed modes
                 val totalDouble = denominationQuantities.entries.sumOf { (denom, qty) -> denom * qty }
                 val totalAmountText = numberFormat.format(totalDouble)
-
-                val isCardsRelay = viewModel.selectedProvider == GiftCardProviderType.CardsRelay
-                // CardsRelay takes one card per order at launch
-                val maxCardsPerOrder = if (isCardsRelay) CardsRelayConstants.MAX_QUANTITY else null
 
                 // canContinue logic per mode
                 val canContinue = when (mode) {
@@ -406,8 +407,17 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
             }
         }
 
+        if (isCardsRelay) {
+            // the confirmation reads this flag too
+            viewModel.setIsFixedDenominationMultiple(null)
+        }
         val updated = if (isCardsRelay) {
             viewModel.refreshedMerchantDetails(merchant) ?: run {
+                // A confirmation restored with the activity (after a rotation) still holds the cart:
+                // close it too, so nothing is ordered from the data this refresh could not confirm.
+                requireActivity().supportFragmentManager.fragments
+                    .filterIsInstance<PurchaseGiftCardConfirmDialog>()
+                    .forEach { it.dismissAllowingStateLoss() }
                 Toast.makeText(
                     requireContext(),
                     getString(R.string.gift_card_amounts_unavailable, getString(R.string.cardsrelay_provider_name)),
