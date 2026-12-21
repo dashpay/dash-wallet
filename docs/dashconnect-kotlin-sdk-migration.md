@@ -487,7 +487,7 @@ build with them from v5.2-dev. The port test did not use PR-8 (see [Port test re
 
 ### Phase 2: one SDK implementation and the cutover gate
 
-Status 2026-12-15: implemented in this PR (#1707), commit `36202e97c`. See
+Status 2026-12-15: implemented in this PR (#1707), commit `bab5ee4dd`. See
 [Port test results](#port-test-results-2026-12-13).
 
 DashConnect does not run before the cutover ([Decisions](#decisions-2026-11-17)), so there is
@@ -536,7 +536,7 @@ case-sensitive (`DashConnectUri.kt:200-202`).
 
 ### Phase 3: signer
 
-Status 2026-12-15: implemented in this PR (#1707), commit `4d1c737f0`. See
+Status 2026-12-15: implemented in this PR (#1707), commit `2b5a42309`. See
 [Port test results](#port-test-results-2026-12-13).
 
 As implemented there is no `ConnectSigner` and no wallet-side signer. Identity keys are signed by the SDK's own
@@ -566,7 +566,7 @@ key is not on the identity, capped at that purpose's key count, then try the leg
 
 ### Phase 4: move reads, then writes
 
-Status 2026-12-15: implemented in this PR (#1707), commit `4d1c737f0`. See
+Status 2026-12-15: implemented in this PR (#1707), commit `2b5a42309`. See
 [Port test results](#port-test-results-2026-12-13).
 
 1. Reads: identity, contracts, protocol version, documents, DPNS name, key budget, contract key ID. (The `dash-st:` decoder: dropped 2026-12-08, ADR-0080.)
@@ -592,7 +592,7 @@ check; the plan stays the iOS design.
 
 ### Phase 5: remove the legacy path
 
-Status 2026-12-15: implemented in this PR (#1707), commit `4d1c737f0`. See
+Status 2026-12-15: implemented in this PR (#1707), commit `2b5a42309`. See
 [Port test results](#port-test-results-2026-12-13).
 
 This ships with phase 4, not later: DashConnect does not run before the cutover, so there is
@@ -658,7 +658,7 @@ encryption key at any path the wallet derives, plus retry and publish checks, wr
 into master, and master was merged into `feat/kotlin-sdk-phase-2` (`5326043cb`). The port was rebased onto that, so
 every hash changed. Conflicts kept both sides: master's #1828/#1830/#1839 scan routing plus this PR's cutover gate,
 which now also covers master's quick-scan (`SendCoinsQrActivity`) and External Send paths; for the App Connect files
-the SDK version was kept, since it already had #1847's key derivation. `c55167dfe` ports #1847's remaining checks: a
+the SDK version was kept, since it already had #1847's key derivation. `bb2bcc497` ports #1847's remaining checks: a
 retry fills only the encryption slots its saved record has, publish re-reads the identity and refuses if a recorded
 encryption key is gone, changed or disabled, or if the identity changed, and a link whose cutover wait was overtaken
 by a newer intent is dropped.
@@ -673,14 +673,14 @@ profile's display form, then the stored username) is unchanged, since the port k
 
 | Commit | What |
 |---|---|
-| `36202e97c` | Phase 2: cutover gate, `dash-key:`/`dash-st:` refusal |
-| `4d1c737f0` | Phases 3–5: SDK port, legacy removal |
-| `f3d2a97d9` | Revoke logging, shorter refusal toast |
-| `d56843fe3` | Unreadable contract group warns instead of refusing, like iOS |
-| `c55167dfe` | #1847's retry and publish checks on the SDK port |
+| `bab5ee4dd` | Phase 2: cutover gate, `dash-key:`/`dash-st:` refusal |
+| `2b5a42309` | Phases 3–5: SDK port, legacy removal |
+| `a21083fc8` | Revoke logging, shorter refusal toast |
+| `5bd096b96` | Unreadable contract group warns instead of refusing, like iOS |
+| `bb2bcc497` | #1847's retry and publish checks on the SDK port |
 
 63 files changed in the port. Unit tests on the 2026-12-16 rebased head: 5,842, 0 failures, 1 skipped. On the
-2026-12-18 head (with #1847 and `c55167dfe`): 6,071, 1 failure (`DashPayConfigShieldedBalanceCacheTest`, unrelated,
+2026-12-18 head (with #1847 and `bb2bcc497`): 6,071, 1 failure (`DashPayConfigShieldedBalanceCacheTest`, unrelated,
 passes alone), 1 skipped; connection tests 385, 0 failures. No `org.dashj.platform`
 imports are left in the connections package. The copy for the three new strings (pre-cutover link toast, legacy-code
 refusal, group-administered warning) is temporary English marked `TODO(figma)`.
@@ -693,8 +693,8 @@ int05-resume-4 (`68VHegj…`), and a real DashConnect client (Yappr, app/contrac
 |---|---|---|
 | Login (approve sheet, then identity update) | The approve sheet showed Yappr, the username and identity, the "never connected" warning, funding limit 0.51 DASH and expiry Mar 13, 2027. No group warning: Yappr's request did not need one. The identity update added keys 8 and 9 (ECDSA_HASH160) and 10 (ECDSA_SECP256K1) inside `PlatformWalletManager.withAdditionalSigningKeys` (#6905). Yappr signed in. | Pass |
 | Response document | Created and read back: "exact response confirmed" on attempt 1 (#6906 create path, read back by `appEphemeralPubKeyHash`). | Pass |
-| Revoke (Connections, Disconnect) | Yappr moved to the Disconnected tab with Reconnect. The wallet settles a grant only after it reads the identity back with the app keys disabled and the response deletion (`deleteByValues`, #6906) has not failed: a deletion the SDK reports done is taken as done, and one whose outcome is unknown (a timeout or other non-consensus error) counts only once a read-back by `appEphemeralPubKeyHash` finds no exact response left; until then the grant record is kept and revocation reports it unconfirmed. This test saw a deletion reported done, not the unknown path. A first attempt left Yappr Active with no log. Whether the dialog's confirm was actually tapped could not be established, because the revoke path logged nothing. So `f3d2a97d9` added revoke logging: start, keys to disable, each identity update, each response delete, settlement, failure and cancellation (ids and counts only). That logging is unit-tested but not yet seen on device. | Pass |
-| `dash-key:` and `dash-st:` links | Both refused with the refusal toast before any parse, even while the Connections list was loading. The first toast text was cut at two lines (the Android 12+ toast limit); `f3d2a97d9` shortened it to "Old DashConnect code. Ask the app for a new connect link.", checked on device. An upper-case `DASH-ST:` link never reaches the wallet: Android matches intent-filter schemes case-sensitively, so the case-insensitive check matters only for scanned codes. | Pass |
+| Revoke (Connections, Disconnect) | Yappr moved to the Disconnected tab with Reconnect. The wallet settles a grant only after it reads the identity back with the app keys disabled and the response deletion (`deleteByValues`, #6906) has not failed: a deletion the SDK reports done is taken as done, and one whose outcome is unknown (a timeout or other non-consensus error) counts only once a read-back by `appEphemeralPubKeyHash` finds no exact response left; until then the grant record is kept and revocation reports it unconfirmed. This test saw a deletion reported done, not the unknown path. A first attempt left Yappr Active with no log. Whether the dialog's confirm was actually tapped could not be established, because the revoke path logged nothing. So `a21083fc8` added revoke logging: start, keys to disable, each identity update, each response delete, settlement, failure and cancellation (ids and counts only). That logging is unit-tested but not yet seen on device. | Pass |
+| `dash-key:` and `dash-st:` links | Both refused with the refusal toast before any parse, even while the Connections list was loading. The first toast text was cut at two lines (the Android 12+ toast limit); `a21083fc8` shortened it to "Old DashConnect code. Ask the app for a new connect link.", checked on device. An upper-case `DASH-ST:` link never reaches the wallet: Android matches intent-filter schemes case-sensitively, so the case-insensitive check matters only for scanned codes. | Pass |
 | App keys in the SDK's store | Keys 8–10 were stored watch-only (the persister breadcrumb mismatch, the same as dashpay/platform#5501 / #6912). It did not block login or revoke: the wallet does not sign with app session keys, and revoke signs with MASTER. | No impact here |
 
 Platform PRs after the port test:
@@ -707,7 +707,7 @@ Platform PRs after the port test:
 | #6906 PR-6 `DocumentTransactions.deleteByValues` | Probe row E and the port revoke. | Works. The KDoc point about the create-returned id stays (review comment on #6906). |
 | #6910 PR-8 `SystemQueries.currentEpoch` | Probe row C. The port reads `DashSdkService.currentProtocolVersion()` instead. | Works, but not needed. |
 
-A failed `Groups.contractGroupInfo` lookup now matches iOS (`d56843fe3`). Before, approval refused the login when the
+A failed `Groups.contractGroupInfo` lookup now matches iOS (`5bd096b96`). Before, approval refused the login when the
 lookup failed (not found, timed out, network or proof failure), which was stricter than iOS. Now:
 
 - Approval treats the group as administered with an unknown owner (a sentinel owner no identity has; iOS also uses one,
@@ -727,15 +727,15 @@ No PR-side issue was found. The only defect seen is the Rust breadcrumb issue (#
 
 ### Device test, 2026-12-18 (rebased head with #1847)
 
-The results above stay as they were; they ran on the pre-rebase commits. This run used a build of `1ae34907d` (the
-port rebased onto `feat/kotlin-sdk-phase-2` with #1847, plus `c55167dfe`) on a Pixel 5 emulator (`Pixel_5_API_34_2`,
+The results above stay as they were; they ran on the pre-rebase commits. This run used a build of `080d259ea` (the
+port rebased onto `feat/kotlin-sdk-phase-2` with #1847, plus `bb2bcc497`) on a Pixel 5 emulator (`Pixel_5_API_34_2`,
 API 34), testnet. The wallet was upgraded from a 12.0.3 build and was already past the cutover. Identity `9Hdp9vd…7QDZj`
 (username Fd3f3). The client was Yappr, sending `dashpay://connect` links. Every button was tapped by hand.
 
 | Step | Result | Verdict |
 |---|---|---|
 | Login | Approve added app keys 5 and 6 (login, ECDSA_HASH160) and 7 (Yappr's encryption key, ECDSA_SECP256K1, new because the identity had none). Publish re-read the identity (the #1847 check, success case): key 7 was live and the response was published, confirmed on attempt 1. The return-to-yap.pr dialog showed, Yappr signed in, and the private feed worked (encryption key 7 in use). | Pass |
-| Revoke (Disconnect) | The revoke logging from `f3d2a97d9` was seen on device for the first time: started (1 grant record), keys to disable [5, 6], identity update landed, response deleted, 1 grant settled, 0 unresolved. About 10 s. Encryption key 7 stays on the identity by design. | Pass |
+| Revoke (Disconnect) | The revoke logging from `a21083fc8` was seen on device for the first time: started (1 grant record), keys to disable [5, 6], identity update landed, response deleted, 1 grant settled, 0 unresolved. About 10 s. Encryption key 7 stays on the identity by design. | Pass |
 | Reconnect (#1847 case: the current encryption key is reused) | Approve added only keys 8 and 9 (login). Key 7 was sent again; no encryption key was registered. The publish re-read passed; the response was confirmed on attempt 2 (attempt 1 read too early). Yappr signed in, the private feed worked, no errors. | Pass |
 | App keys in the SDK's store | `DashPersistence` logged `IdentityKeyDerivationMismatchException` ("persisted WATCH-ONLY") for each added app key: the known SDK limit (dashpay/platform#5501 / #6912). | No impact on login |
 
@@ -762,7 +762,7 @@ later-rotation key, a retry from a saved record, and the publish refusal on a di
 - Device, new path, 2026-12-13 (pre-rebase commits of this PR, testnet PV15; see
   [Port test results](#port-test-results-2026-12-13)). Passed after the cutover: login, the Connections list, revoke,
   and the refusal of an opened `dash-key:` and `dash-st:` link.
-- Device, new path, 2026-12-18 (rebased head `1ae34907d` with #1847, Pixel 5 emulator, API 34; see
+- Device, new path, 2026-12-18 (rebased head `080d259ea` with #1847, Pixel 5 emulator, API 34; see
   [Device test, 2026-12-18](#device-test-2026-12-18-rebased-head-with-1847)). Passed: login with a new encryption
   key, revoke with the new revoke logging seen, and reconnect reusing the current encryption key. Still to do on
   device: Reset Wallet and same-seed restore; the pre-cutover checks (hidden row, unrecognised-QR error, not-supported
