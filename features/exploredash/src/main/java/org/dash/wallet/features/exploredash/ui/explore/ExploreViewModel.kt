@@ -509,11 +509,13 @@ class ExploreViewModel @Inject constructor(
             val providers = exploreData.getGiftCardProvidersFor(id)
             // Filter out excluded providers based on location
             val excludeProvider = getExcludeProvider()
-            merchant.giftCardProviders = if (excludeProvider.isNotBlank()) {
-                providers.filter { !it.provider.equals(excludeProvider, ignoreCase = true) }
-            } else {
-                providers
-            }
+            merchant.giftCardProviders = GiftCardProviderOptions.forDetails(
+                if (excludeProvider.isNotBlank()) {
+                    providers.filter { !it.provider.equals(excludeProvider, ignoreCase = true) }
+                } else {
+                    providers
+                }
+            )
         }
 
         _selectedItem.value = merchant
@@ -700,11 +702,12 @@ class ExploreViewModel @Inject constructor(
         // Filter providers if it's a merchant
         if (item is Merchant && item.giftCardProviders.isNotEmpty()) {
             val excludeProvider = getExcludeProvider()
-            if (excludeProvider.isNotBlank()) {
-                item.giftCardProviders = item.giftCardProviders.filter {
-                    !it.provider.equals(excludeProvider, ignoreCase = true)
-                }
+            val providers = if (excludeProvider.isNotBlank()) {
+                item.giftCardProviders.filter { !it.provider.equals(excludeProvider, ignoreCase = true) }
+            } else {
+                item.giftCardProviders
             }
+            item.giftCardProviders = GiftCardProviderOptions.forDetails(providers)
         }
         _selectedItem.value = item
     }

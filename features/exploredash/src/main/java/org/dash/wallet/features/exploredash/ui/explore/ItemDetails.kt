@@ -60,7 +60,6 @@ import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.DenominationType
 import org.dash.wallet.features.exploredash.data.explore.model.*
 import org.dash.wallet.features.exploredash.ui.extensions.isMetric
-import org.dash.wallet.features.exploredash.utils.SavingsFormatting
 import java.util.*
 import kotlin.String
 
@@ -135,7 +134,8 @@ private fun MerchantDetailsContent(
     val isOnline = merchant.type == MerchantType.ONLINE
     val isGrouped = merchant.physicalAmount > 0
     val isDash = merchant.paymentMethod?.trim()?.lowercase() == PaymentMethod.DASH
-    val hasMultipleProviders = merchant.giftCardProviders.size > 1
+    val providers = GiftCardProviderOptions.forDetails(merchant.giftCardProviders)
+    val hasMultipleProviders = providers.size > 1
     val colors = LocalDashColors.current
 
     Column(
@@ -189,12 +189,12 @@ private fun MerchantDetailsContent(
                 if (!isDash) {
                     if (hasMultipleProviders) {
                         MultipleProvidersSection(
-                            providers = merchant.giftCardProviders,
+                            providers = providers,
                             selectedProvider = selectedProvider,
                             onProviderSelected = onProviderSelected
                         )
                     } else {
-                        merchant.giftCardProviders.firstOrNull()?.let { provider ->
+                        providers.firstOrNull()?.let { provider ->
                             SingleProviderSection(
                                 provider = provider
                             )
@@ -300,17 +300,13 @@ private fun MultipleProvidersSection(
             for (provider in providers) {
                 ProviderOption(
                     providerName = provider.provider,
+                    logo = GiftCardProviderOptions.smallLogo(provider.provider),
                     subtitle = if (provider.denominationsType == DenominationType.MinMax.value) {
                         stringResource(R.string.flexible_amounts)
                     } else {
                         stringResource(R.string.fixed_amounts)
                     },
-                    discount = SavingsFormatting.format(
-                        context = context,
-                        percent = provider.savingsPercentage.toDouble() / 100,
-                        decimals = 2,
-                        discountPrefix = "-"
-                    ),
+                    discount = GiftCardProviderOptions.savingsText(context, provider),
                     isSelected = provider.provider == selectedProvider.name,
                     isEnabled = provider.active,
                     onSelected = { onProviderSelected(provider) }
@@ -332,12 +328,7 @@ private fun SingleProviderSection(
     } else {
         stringResource(R.string.fixed_amounts)
     }
-    val discount = SavingsFormatting.format(
-        context = context,
-        percent = provider.savingsPercentage.toDouble() / 100,
-        decimals = 2,
-        discountPrefix = "-"
-    )
+    val discount = GiftCardProviderOptions.savingsText(context, provider)
     val isSelected = false
     val isEnabled = provider.active
     val onSelected = { }
@@ -356,6 +347,7 @@ private fun SingleProviderSection(
             .padding(horizontal = 10.dp, vertical = 4.dp),
         text = provider.provider,
         helpText = subtitle,
+        leadingIcon = GiftCardProviderOptions.smallLogo(provider.provider),
         selected = false,
         onClick = { },
         trailingText = discount,
@@ -367,6 +359,7 @@ private fun SingleProviderSection(
 @Composable
 private fun ProviderOption(
     providerName: String,
+    logo: Int?,
     subtitle: String,
     discount: String,
     isSelected: Boolean,
@@ -391,6 +384,7 @@ private fun ProviderOption(
         DashRadioButton(
             text = providerName,
             helpText = subtitle,
+            leadingIcon = logo,
             selected = isSelected,
             onClick = onSelected,
             trailingText = discount,

@@ -570,8 +570,11 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
                 binding.toolbarTitle.text = item.name
 
                 if (item is Merchant && item.giftCardProviders.isNotEmpty()) {
-                    selectedProvider = GiftCardProviderType.fromProviderName(item.giftCardProviders.first().provider)
-                    dashSpendViewModel.observeDashSpendState(selectedProvider)
+                    // the first provider row that can be bought from, so a disabled entry is never preselected
+                    GiftCardProviderOptions.defaultSelection(item.giftCardProviders)?.let { provider ->
+                        selectedProvider = GiftCardProviderType.fromProviderName(provider.provider)
+                        dashSpendViewModel.observeDashSpendState(selectedProvider)
+                    }
                 }
             } else {
                 binding.toolbarTitle.text = getToolbarTitle()
