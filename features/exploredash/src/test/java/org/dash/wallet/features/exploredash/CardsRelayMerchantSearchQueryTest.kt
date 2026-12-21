@@ -26,6 +26,7 @@ import org.dash.wallet.features.exploredash.data.explore.model.Merchant
 import org.dash.wallet.features.exploredash.data.explore.model.MerchantInfo
 import org.dash.wallet.features.exploredash.data.explore.model.MerchantType
 import org.dash.wallet.features.exploredash.data.explore.model.PaymentMethod
+import org.dash.wallet.features.exploredash.ui.explore.GiftCardProviderOptions
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Before
@@ -89,11 +90,18 @@ class CardsRelayMerchantSearchQueryTest {
         )
     }
 
-    private fun offer(merchantId: String, provider: String, savingsBasisPoints: Int, active: Boolean = true) {
+    private fun offer(
+        merchantId: String,
+        provider: String,
+        savingsBasisPoints: Int,
+        active: Boolean = true,
+        denominationsType: String = "fixed",
+        sourceId: String = "$provider-$merchantId"
+    ) {
         database.openHelper.writableDatabase.execSQL(
             "INSERT INTO gift_card_providers (merchantId, provider, redeemType, savingsPercentage, active, " +
-                "denominationsType, sourceId) VALUES (?, ?, 'barcode', ?, ?, 'fixed', ?)",
-            arrayOf(merchantId, provider, savingsBasisPoints, if (active) 1 else 0, "$provider-$merchantId")
+                "denominationsType, sourceId) VALUES (?, ?, 'barcode', ?, ?, ?, ?)",
+            arrayOf(merchantId, provider, savingsBasisPoints, if (active) 1 else 0, denominationsType, sourceId)
         )
     }
 
@@ -184,5 +192,27 @@ class CardsRelayMerchantSearchQueryTest {
             merchants.map { it.merchantId }
         )
         assertEquals(0, merchants.discounts()["Applebees"])
+    }
+
+    @Test
+    fun checkoutLookup_picksTheEntryTheDetailsShow() = runTest {
+        val dao = database.giftCardProviderDao()
+        // Two entries of one provider should the sync ever publish them: (disabled range, active fixed, active range),
+        // (active fixed, active fixed) and (disabled fixed, disabled range).
+        offer("Dual", CARDS_RELAY, 500, active = false, denominationsType = "min-max", sourceId = "a")
+        offer("Dual", CARDS_RELAY, 100, sourceId = "b")
+        offer("Dual", CARDS_RELAY, 200, denominationsType = "min-max", sourceId = "c")
+        offer("Tie", CARDS_RELAY, 100, sourceId = "d")
+        offer("Tie", CARDS_RELAY, 200, sourceId = "e")
+        offer("Off", CARDS_RELAY, 100, active = false, sourceId = "f")
+        offer("Off", CARDS_RELAY, 200, active = false, denominationsType = "min-max", sourceId = "g")
+
+        for ((merchantId, expected) in listOf("Dual" to "c", "Tie" to "d", "Off" to "g")) {
+            val shown = GiftCardProviderOptions.forDetails(dao.getProvidersByMerchantId(merchantId)).single()
+            val bought = dao.getProviderByMerchantId(merchantId, CARDS_RELAY)
+
+            assertEquals(expected, shown.sourceId)
+            assertEquals(shown, bought)
+        }
     }
 }

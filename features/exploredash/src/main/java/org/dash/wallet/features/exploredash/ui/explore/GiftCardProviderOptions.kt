@@ -40,8 +40,9 @@ object GiftCardProviderOptions {
      *
      * The explore sync keeps one entry per provider and merchant (for CardsRelay, the faster delivery, and the range
      * entry on a tie). The rows are keyed by the provider's name, so should the data hold two entries of one provider
-     * anyway, this keeps one: an active entry over an inactive one, then the range (min-max) entry, then the first.
-     * The wallet's data has no delivery time, so it can't apply the sync's own rule.
+     * anyway, this keeps one: an active entry over an inactive one, then the range (min-max) entry, then the first
+     * (GiftCardProviderDao reads them in id order). GiftCardProviderDao.getProviderByMerchantId, which checkout uses,
+     * picks the same entry. The wallet's data has no delivery time, so it can't apply the sync's own rule.
      */
     fun forDetails(providers: List<GiftCardProvider>): List<GiftCardProvider> {
         return providers

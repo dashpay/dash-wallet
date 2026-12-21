@@ -75,6 +75,7 @@ import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepositoryFactory
 import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
+import org.dash.wallet.features.exploredash.ui.explore.GiftCardProviderOptions
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.dash.wallet.features.exploredash.utils.CTXSpendConstants
 import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
@@ -927,7 +928,10 @@ class DashSpendViewModel @Inject constructor(
     }
 
     private suspend fun getMerchants(merchant: Merchant): Pair<List<UpdatedMerchantDetails>, List<GiftCardProvider>> {
-        val providers = giftCardProviderDao.getProvidersByMerchantId(merchant.merchantId!!)
+        // one entry per provider, the one the details show and checkout buys (getProviderByMerchantId)
+        val providers = GiftCardProviderOptions.forDetails(
+            giftCardProviderDao.getProvidersByMerchantId(merchant.merchantId!!)
+        )
         val merchantResponseList = arrayListOf<UpdatedMerchantDetails>()
         val providerResponseList = arrayListOf<GiftCardProvider>()
         providers.forEach { provider ->
