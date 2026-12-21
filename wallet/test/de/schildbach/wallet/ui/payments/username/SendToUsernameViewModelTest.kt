@@ -25,8 +25,10 @@ import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.util.viewModels.MainCoroutineRule
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -43,6 +45,7 @@ class SendToUsernameViewModelTest {
     val mainRule = MainCoroutineRule(StandardTestDispatcher())
 
     private val repository = mockk<SendToUsernameRepository>()
+    private val contactChanges = MutableSharedFlow<Unit>()
 
     private fun contact(id: String, name: String) = UsernameSearchResult(
         name,
@@ -56,6 +59,7 @@ class SendToUsernameViewModelTest {
         contacts: List<UsernameSearchResult> = emptyList(),
         found: List<ResolvedUsername> = emptyList()
     ) {
+        every { repository.contactChanges() } returns contactChanges
         coEvery { repository.ownIdentityId() } returns own
         coEvery { repository.contacts(any()) } returns contacts
         coEvery { repository.searchUsernames(any()) } returns found
@@ -234,6 +238,68 @@ class SendToUsernameViewModelTest {
         val repository = SendToUsernameRepository(mockk(), mockk(), mockk(), profiles)
 
         assertEquals(emptyMap<String, DashPayProfile>(), repository.profiles(listOf(carolId)))
+    }
+
+    @Test
+    fun aContactArrivingAfterTheScreenOpened_appears_withAnEmptyQuery() = runTest(mainRule.testDispatcher) {
+        given()
+        val vm = SendToUsernameViewModel(repository)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.contacts.isEmpty())
+
+        coEvery { repository.contacts(any()) } returns listOf(contact("bob-id", "bob"))
+        contactChanges.emit(Unit)
+        advanceUntilIdle()
+
+        assertEquals(listOf("bob-id"), vm.uiState.value.contacts.map { it.userId })
+        assertEquals(NetworkResults.Idle, vm.uiState.value.network)
+        coVerify(exactly = 0) { repository.searchUsernames(any()) }
+    }
+
+    @Test
+    fun aContactArrivingAfterTheScreenOpened_appears_withATypedQuery_withoutSearchingAgain() = runTest(mainRule.testDispatcher) {
+        given(found = listOf(ResolvedUsername("carol", "car0l", "carol-id")))
+        val vm = SendToUsernameViewModel(repository)
+        vm.onQueryChanged("bob")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.contacts.isEmpty())
+
+        coEvery { repository.contacts("bob") } returns listOf(contact("bob-id", "bob"))
+        contactChanges.emit(Unit)
+        advanceUntilIdle()
+
+        assertEquals(listOf("bob-id"), vm.uiState.value.contacts.map { it.userId })
+        assertEquals(listOf("carol-id"), (vm.uiState.value.network as NetworkResults.Loaded).rows.map { it.userId })
+        coVerify(exactly = 1) { repository.searchUsernames(any()) }
+    }
+
+    @Test
+    fun aNetworkRowWhoseUserBecomesAContact_movesToTheContacts() = runTest(mainRule.testDispatcher) {
+        given(found = listOf(ResolvedUsername("carol", "car0l", "carol-id")))
+        val vm = SendToUsernameViewModel(repository)
+        vm.onQueryChanged("car")
+        advanceUntilIdle()
+        assertEquals(listOf("carol-id"), (vm.uiState.value.network as NetworkResults.Loaded).rows.map { it.userId })
+
+        coEvery { repository.contacts("car") } returns listOf(contact("carol-id", "carol"))
+        contactChanges.emit(Unit)
+        advanceUntilIdle()
+
+        assertEquals(listOf("carol-id"), vm.uiState.value.contacts.map { it.userId })
+        assertEquals(NetworkResults.Loaded(emptyList()), vm.uiState.value.network)
+        coVerify(exactly = 1) { repository.searchUsernames(any()) }
+    }
+
+    @Test
+    fun contactsThatCannotBeRead_areASearchError_neverOthersThatMayBeContacts() = runTest(mainRule.testDispatcher) {
+        given(found = listOf(ResolvedUsername("carol", "car0l", "carol-id")))
+        coEvery { repository.contacts(any()) } throws IllegalStateException("contacts could not be read")
+        val vm = SendToUsernameViewModel(repository)
+
+        vm.onQueryChanged("car")
+        advanceUntilIdle()
+
+        assertEquals(NetworkResults.Error, vm.uiState.value.network)
     }
 
     private val carolId = org.dashj.platform.dpp.identifier.Identifier.from(ByteArray(32) { 3 }).toString()

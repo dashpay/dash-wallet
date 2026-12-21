@@ -34,14 +34,18 @@ import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import org.dashj.platform.dpp.identifier.Identifier
@@ -106,6 +110,17 @@ class SendToUsernameRepository @Inject constructor(
         return resource.data.orEmpty()
     }
 
+    /**
+     * Emits whenever the wallet's contacts or their profiles change (Room-backed
+     * [IdentityRepository.observeContacts]), so contacts that finish syncing after the screen
+     * opened show up. Emits nothing without an identity; a failed observation stops the signal
+     * (the last contacts read stays) instead of failing the screen.
+     */
+    fun contactChanges(): Flow<Unit> =
+        identityRepository.observeContacts("", UsernameSortOrderBy.USERNAME)
+            .map { }
+            .catch { e -> log.warn("send to username: contact changes unobservable: {}", e.javaClass.simpleName) }
+
     /** Usernames starting with [query] on Platform ([SdkUsernameQueries.searchUsernames]); throws on failure. */
     suspend fun searchUsernames(query: String): List<ResolvedUsername> =
         withContext(Dispatchers.IO) { sdkUsernameQueries.searchUsernames(query, NETWORK_LIMIT) }
@@ -158,11 +173,26 @@ internal fun networkRows(
     }
 }
 
+/** The contacts part of a search, as last read: [Read], or [Failed] when they could not be read. */
+private sealed interface ContactsRead {
+    data class Read(val rows: List<UsernameRow>) : ContactsRead {
+        val ids: Set<String> = rows.mapTo(HashSet()) { it.userId }
+    }
+
+    data object Failed : ContactsRead
+}
+
 /**
  * Send → Send to username (MO-1245): contacts that match what the user types, then the other
  * usernames on Platform that match (through the SDK alone), with or without an identity —
  * without one there are no contacts. A row opens the pay choice. A failed search shows an
  * error with a retry, never an empty result.
+ *
+ * Two pipelines feed the state. The contacts are re-read on every query and whenever the
+ * wallet's contacts change ([SendToUsernameRepository.contactChanges]); the network search runs
+ * on the query (and a retry) only. The shown network rows are the last network result minus the
+ * current contacts, so a user who becomes a contact moves to the contacts section without a new
+ * network search, and a contact sync never restarts the search or flashes Loading.
  */
 @HiltViewModel
 class SendToUsernameViewModel @Inject constructor(
@@ -187,10 +217,41 @@ class SendToUsernameViewModel @Inject constructor(
     private val queries = MutableStateFlow("")
     private val retries = MutableStateFlow(0)
 
+    /** The last contacts read for the current query; null until the first read. */
+    private val contactsRead = MutableStateFlow<ContactsRead?>(null)
+
+    /** The last network result for the current query, not yet partitioned against the contacts. */
+    private val networkFound = MutableStateFlow<NetworkResults>(NetworkResults.Idle)
+
     init {
-        @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
+        @OptIn(ExperimentalCoroutinesApi::class)
+        combine(queries, retries, repository.contactChanges().onStart { emit(Unit) }) { query, _, _ -> query }
+            .mapLatest { query -> contactsRead.value = readContacts(query) }
+            .launchIn(viewModelScope)
+
+        @OptIn(ExperimentalCoroutinesApi::class)
         combine(queries, retries) { query, _ -> query }
-            .mapLatest { query -> search(query) }
+            .mapLatest { query -> searchNetwork(query) }
+            .launchIn(viewModelScope)
+
+        combine(contactsRead, networkFound) { contacts, network -> contacts to network }
+            .onEach { (contacts, network) ->
+                _uiState.update { state ->
+                    state.copy(
+                        // A failed read keeps the contacts last shown.
+                        contacts = (contacts as? ContactsRead.Read)?.rows ?: state.contacts,
+                        network = when {
+                            // Contacts that cannot be read cannot be told apart from others: an error.
+                            contacts == ContactsRead.Failed -> NetworkResults.Error
+                            // Not partitioned yet: never list a contact among the others.
+                            network is NetworkResults.Loaded && contacts == null -> NetworkResults.Loading
+                            network is NetworkResults.Loaded && contacts is ContactsRead.Read ->
+                                NetworkResults.Loaded(network.rows.filter { it.userId !in contacts.ids })
+                            else -> network
+                        }
+                    )
+                }
+            }
             .launchIn(viewModelScope)
     }
 
@@ -204,40 +265,56 @@ class SendToUsernameViewModel @Inject constructor(
         if (_uiState.value.network == NetworkResults.Error) retries.value++
     }
 
-    /**
-     * The rules of the username search ([de.schildbach.wallet.ui.SearchUserFragment]): local
-     * contact matches at once; Platform only from [MIN_NETWORK_QUERY_LENGTH] characters, 500 ms
-     * after the last keystroke, a newer query cancelling the older (mapLatest). Shorter queries
-     * show the contacts only, with no search and no error.
-     */
-    private suspend fun search(query: String) {
-        val text = query.trim()
-        val searchesNetwork = text.length >= MIN_NETWORK_QUERY_LENGTH
-        try {
-            val ownId = repository.ownIdentityId()
-            val contacts = repository.contacts(text)
+    /** The contacts matching [query] (all of them while it is empty), without this wallet's own identity. */
+    private suspend fun readContacts(query: String): ContactsRead = try {
+        val ownId = repository.ownIdentityId()
+        ContactsRead.Read(
+            repository.contacts(query.trim())
                 .filter { it.dashPayProfile.userId != ownId }
                 .map(::UsernameRow)
-            _uiState.update {
-                it.copy(contacts = contacts, network = if (searchesNetwork) NetworkResults.Loading else NetworkResults.Idle)
-            }
-            if (!searchesNetwork) return
+        )
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("send to username: contacts unreadable: {}", e.javaClass.simpleName)
+        ContactsRead.Failed
+    } catch (e: LinkageError) {
+        log.warn("send to username: SDK native library unavailable for contacts")
+        ContactsRead.Failed
+    }
+
+    /**
+     * The rules of the username search ([de.schildbach.wallet.ui.SearchUserFragment]): Platform
+     * only from [MIN_NETWORK_QUERY_LENGTH] characters, 500 ms after the last keystroke, a newer
+     * query cancelling the older (mapLatest). Shorter queries show the contacts only, with no
+     * search and no error. The rows keep everyone but this wallet's own identity; the contacts
+     * among them are dropped when the state is built, against the contacts read then.
+     */
+    private suspend fun searchNetwork(query: String) {
+        val text = query.trim()
+        if (text.length < MIN_NETWORK_QUERY_LENGTH) {
+            networkFound.value = NetworkResults.Idle
+            return
+        }
+        networkFound.value = NetworkResults.Loading
+        networkFound.value = try {
+            val ownId = repository.ownIdentityId()
             delay(DEBOUNCE_MS) // cancelled by the next keystroke (mapLatest)
             val found = repository.searchUsernames(text)
-            val contactIds = contacts.map { it.userId }.toSet()
+            // Contacts already show their names: enrich only the others (best effort).
+            val contactIds = (contactsRead.value as? ContactsRead.Read)?.ids.orEmpty()
             val candidates = found.map { it.identityId }.filter { it != ownId && it !in contactIds }.distinct()
             // Display names are optional: an unreadable enrichment leaves name-only rows.
-            val rows = networkRows(found, ownId, contactIds, repository.profiles(candidates))
-            _uiState.update { it.copy(network = NetworkResults.Loaded(rows)) }
+            NetworkResults.Loaded(networkRows(found, ownId, emptySet(), repository.profiles(candidates)))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             log.warn("send to username: search failed: {}", e.javaClass.simpleName)
-            _uiState.update { it.copy(network = NetworkResults.Error) }
+            NetworkResults.Error
         } catch (e: LinkageError) {
             // The SDK's native library could not load (an Error, not an Exception): a search error.
             log.warn("send to username: SDK native library unavailable")
-            _uiState.update { it.copy(network = NetworkResults.Error) }
+            NetworkResults.Error
         }
     }
 }

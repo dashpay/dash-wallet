@@ -83,13 +83,15 @@ fun ContactRequestPaneCompose(
                 if (showShieldedPay) payButton()
             }
 
-            ContactRelation.Relationship.INVITING ->
+            ContactRelation.Relationship.INVITING -> {
                 DashButton(
                     text = null,
                     style = Style.FilledBlue,
                     isLoading = true,
                     onClick = {}
                 )
+                if (showShieldedPay) payButton()
+            }
 
             ContactRelation.Relationship.INVITED -> {
                 DashButton(
