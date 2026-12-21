@@ -527,7 +527,11 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
         }
         val price = viewModel.priceOf(cards)
         val face = amount.toBigDecimal()
-        val savingsFraction = BigDecimal.ONE.subtract(price.divide(face, 6, RoundingMode.HALF_UP)).toDouble()
+        // CardsRelay: the amount's own saving (its denomination or band), as the confirmation shows
+        // it; worked back from the rounded price, a 71 bps band would read 0.73% on $12.34
+        val cardsRelayCard = cards.keys.singleOrNull()?.takeIf { isCardsRelay }
+        val savingsFraction = cardsRelayCard?.let { viewModel.getGiftCardDiscount(it) }
+            ?: BigDecimal.ONE.subtract(price.divide(face, 6, RoundingMode.HALF_UP)).toDouble()
         if (savingsFraction == 0.0) return ""
         if (isCardsRelay && savingsFraction < 0.0) {
             // a premium card, priced above its face value: say it costs more, not "-9.2% discount"
