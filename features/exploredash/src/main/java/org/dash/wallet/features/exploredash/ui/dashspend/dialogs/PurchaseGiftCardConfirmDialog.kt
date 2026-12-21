@@ -329,6 +329,14 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                     viewModel.purchaseGiftCard()
                 } catch (ex: CTXSpendException) {
                     hideLoading()
+                    // the provider's own English text, whichever message the buyer is shown
+                    log.error(
+                        "purchase gift card failed: {} {} {}: {}",
+                        ex.serviceName,
+                        ex.errorCode,
+                        ex.errorKey,
+                        ex.errorKeyText
+                    )
                     val cardsRelayError = CardsRelayOrderError.of(
                         ex,
                         isSignedIn = ex.serviceName == ServiceName.CardsRelay &&
@@ -391,6 +399,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                             }
                         }
                         ex.isOutOfStock -> {
+                            val serviceName = if (ex.serviceName == ServiceName.CTXSpend) "CTX" else "PiggyCards"
                             if (isAdded) {
                                 AdaptiveDialog.create(
                                     R.drawable.ic_error,
@@ -401,7 +410,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                 ).show(requireActivity()) { result ->
                                     if (result == true) {
                                         val intent = viewModel.createEmailIntent(
-                                            "PiggyCards Issue: Out of Stock",
+                                            "$serviceName Issue: Out of Stock",
                                             sendToService = true,
                                             ex
                                         )
@@ -426,7 +435,11 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                 AdaptiveDialog.create(
                                     R.drawable.ic_error,
                                     getString(R.string.gift_card_purchase_failed),
-                                    getString(R.string.gift_card_server_error, serviceName),
+                                    // A keyed error (maintenance, kill switch) says more than "server error":
+                                    // its translated text, else the provider's own, as in the generic dialog
+                                    ex.errorKeyMessage?.let { getString(it) }
+                                        ?: ex.errorKeyText
+                                        ?: getString(R.string.gift_card_server_error, serviceName),
                                     getString(R.string.button_close),
                                     when (ex.serviceName) {
                                         ServiceName.CTXSpend -> getString(R.string.gift_card_contact_ctx)
@@ -480,7 +493,10 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                 AdaptiveDialog.create(
                                     R.drawable.ic_error,
                                     getString(R.string.gift_card_purchase_failed),
-                                    ex.message ?: getString(R.string.gift_card_error),
+                                    ex.errorKeyMessage?.let { getString(it) }
+                                        ?: ex.errorKeyText
+                                        ?: ex.message
+                                        ?: getString(R.string.gift_card_error),
                                     getString(R.string.button_close),
                                     getString(R.string.gift_card_contact_support)
                                 ).show(requireActivity()) { result ->

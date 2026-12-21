@@ -59,6 +59,7 @@ import de.schildbach.wallet.util.toTxId
 import de.schildbach.wallet.util.toDash
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.data.TxId
+import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.payments.parsers.DashPaymentIntentParser
 import org.dash.wallet.common.payments.parsers.Scripts
@@ -68,6 +69,7 @@ import org.dash.wallet.common.services.PaymentSubmissionPendingException
 import org.dash.wallet.common.services.SendEngineNotSyncedException
 import org.dash.wallet.common.services.SendPaymentService
 import org.dash.wallet.common.services.TransactionMetadataProvider
+import org.dash.wallet.common.transactions.TransactionCategory
 import org.dash.wallet.common.services.WalletSession
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
@@ -99,9 +101,9 @@ import de.schildbach.wallet.util.toSha256Hash
  *
  * - [DASHJ]: cutover not committed — today's unchanged dashj path
  *   (byte-identical for every install until a deliberate COMMIT).
- * - [SDK_BRIDGED]: cutover committed and the send is a simple
- *   pay-to-address — broadcast via the SDK, then bridge the tx into the
- *   dashj wallet so the caller still gets the live dashj [Transaction].
+ * - [SDK]: cutover committed and the send is a simple
+ *   pay-to-address — the SDK builds and broadcasts it and the caller gets
+ *   its txid; nothing is committed into the dashj wallet.
  * - [FAIL_CLOSED]: cutover committed but the send needs dashj-only
  *   machinery the SDK has no equivalent for (a custom [CoinSelector] or a
  *   `canSendLockedOutput` predicate), OR it is an empty-wallet
@@ -118,7 +120,7 @@ import de.schildbach.wallet.util.toSha256Hash
  * `sendAll = true` — a single-shot send-max with no dependent follow-up)
  * may route a send-all to the SDK drain.
  */
-enum class CutoverSendRoute { DASHJ, SDK_BRIDGED, FAIL_CLOSED }
+enum class CutoverSendRoute { DASHJ, SDK, FAIL_CLOSED }
 
 /**
  * Phase 5d fail-closed error: the cutover is committed but this send needs
@@ -242,7 +244,7 @@ fun cutoverSendRoute(
     // deposit-all atomic (see the enum KDoc). The main-UI funnel routes
     // its send-all separately via extractSdkRoutablePayment.
     emptyWallet -> CutoverSendRoute.FAIL_CLOSED
-    else -> CutoverSendRoute.SDK_BRIDGED // simple pay-to-address
+    else -> CutoverSendRoute.SDK // simple pay-to-address
 }
 
 /**
@@ -535,10 +537,9 @@ class SendCoinsTaskRunner @Inject constructor(
         amount: Coin,
         coinSelector: CoinSelector?,
         emptyWallet: Boolean,
-        beforeSending: Consumer<Transaction>?,
         canSendLockedOutput: Predicate<TransactionOutput>?,
         originWallet: Wallet?
-    ): Transaction {
+    ): Sha256Hash {
         // Coin selection below must not be able to pick an outpoint reserved by an uncertain
         // payment whose locks have not been restored since the last process death.
         pendingPaymentVerifier.awaitRestored()
@@ -552,7 +553,7 @@ class SendCoinsTaskRunner @Inject constructor(
         // below is byte-identical to today.
         when (
             cutoverSendRoute(
-                cutoverCommitted = sdkL1SendService.cutoverCommitted(),
+                cutoverCommitted = cutoverCommittedForRouting(),
                 hasCustomSelector = coinSelector != null,
                 hasLockedOutputPredicate = canSendLockedOutput != null,
                 emptyWallet = emptyWallet
@@ -561,10 +562,9 @@ class SendCoinsTaskRunner @Inject constructor(
             CutoverSendRoute.DASHJ -> Unit // unchanged path below
             // Bound to the wallet resolved and checked above, never to the caller's possibly-null
             // [originWallet]: a wipe during the SDK call must not let the replacement pay.
-            CutoverSendRoute.SDK_BRIDGED -> return sendViaSdkBridged(
+            CutoverSendRoute.SDK -> return sendViaSdk(
                 address,
                 amount,
-                beforeSending,
                 emptyWallet,
                 originWallet = wallet
             )
@@ -579,63 +579,52 @@ class SendCoinsTaskRunner @Inject constructor(
             createSendRequest(address, amount, coinSelector, emptyWallet, canSendLockedOutput = canSendLockedOutput)
         return sendCoins(
             sendRequest,
-            beforeSending = beforeSending,
             // the wallet resolved above, which the request was built from
             originWallet = wallet
         )
     }
 
     /**
-     * Phase 5d SDK-routed send for the dashj-typed callers, used ONLY when
-     * the cutover is committed: broadcast via the SDK, then SYNCHRONOUSLY
-     * bridge the tx into the dashj wallet so the caller gets the LIVE dashj
-     * [Transaction] its listeners/metadata expect. [beforeSending] runs on
-     * the bridged instance — the tx is already broadcast at that point, so
-     * only metadata-style mutations (memo, exchange rate) take effect;
-     * that matches how every current caller uses it.
+     * Phase 5d SDK-routed send for the dashj-typed callers, used ONLY when the cutover is
+     * committed: the SDK builds, signs and broadcasts the payment, and its txid is the result.
+     * Nothing is committed into the dashj wallet: after the cutover the SDK owns L1 and dashj runs
+     * only as the Tools sync diagnostic, which finds the transaction itself if it is run. (The
+     * commit used to run here, and on a large wallet it held the send for minutes.) The send
+     * analytics run in the background once the SDK store has the transaction's bytes.
      *
      * Failure semantics (money-path, deliberately explicit):
      * - SDK [SdkWriteResult.NotBroadcast] → throw. NEVER fall back to dashj
      *   here: the held engine would queue-not-send (see [cutoverSendRoute]).
      * - [SdkWriteResult.Ambiguous] → [SdkSendOutcomeUnknownException], never
      *   retried (double-pay risk).
-     * - broadcast OK but bridge failed → [PaymentSubmissionPendingException]
-     *   naming the txid, never an ordinary failure a retry could pay twice
-     *   on. The coins ARE on the network; the wallet reconciles via the next
-     *   sync, and the error text says exactly that.
      *
-     * [onBroadcast] is told the txid as soon as the SDK reports
-     * [SdkWriteResult.Broadcast], BEFORE bridging — so a caller that must act
-     * on a payment that went out (marking a contact address paid) still does
-     * when the bridge then fails. It is ALSO called, with a null txid (the
-     * result carries none), for [SdkWriteResult.Ambiguous] just before the
-     * throw: the payment may have gone out, and treating a contact address
-     * as used costs at most one skipped address while not doing so risks
-     * reusing it. Never called for NotBroadcast (nothing left the wallet):
-     * [onNotBroadcast] is, just before the throw — the proof a caller needs
-     * to treat the payment as never sent.
+     * [onBroadcast] is told the txid as soon as the SDK reports [SdkWriteResult.Broadcast], so a
+     * caller that must act on a payment that went out (marking a contact address paid) does. It is
+     * ALSO called, with a null txid (the result carries none), for [SdkWriteResult.Ambiguous] just
+     * before the throw: the payment may have gone out, and treating a contact address as used
+     * costs at most one skipped address while not doing so risks reusing it. Never called for
+     * NotBroadcast (nothing left the wallet): [onNotBroadcast] is, just before the throw — the
+     * proof a caller needs to treat the payment as never sent.
      *
-     * The broadcast, the last ownership check, the bridge into [originWallet], [onBroadcast] and
-     * [beforeSending] all run in ONE shared hold of the wipe barrier ([sdkSendTail]; the SDK
-     * service's own hold nests inside it): a Reset Wallet either refuses the whole send (nothing
-     * sent), or cancels it and waits for it before it detaches the wallet. Cancelled after the
-     * broadcast, nothing more runs (no bridge into a wallet being wiped) and the payment is
-     * reported pending ([WalletWipedDuringSubmissionException]), never "not sent" or "cancelled".
+     * The broadcast, the last ownership check and [onBroadcast] run in ONE shared hold of the wipe
+     * barrier ([sdkSendTail]; the SDK service's own hold nests inside it): a Reset Wallet either
+     * refuses the whole send (nothing sent), or cancels it and waits for it before it detaches the
+     * wallet. Cancelled after the broadcast, nothing more runs and the payment is reported pending
+     * ([WalletWipedDuringSubmissionException]), never "not sent" or "cancelled".
      */
-    private suspend fun sendViaSdkBridged(
+    private suspend fun sendViaSdk(
         address: Address,
         amount: Coin,
-        beforeSending: Consumer<Transaction>?,
         emptyWallet: Boolean = false,
         onBroadcast: ((txid: String?) -> Unit)? = null,
         onNotBroadcast: (() -> Unit)? = null,
         /**
          * The wallet the payment was confirmed on, or the one the caller resolved when it named
-         * none: checked once more right before the broadcast, and the one the result is bridged
-         * into. Never null, so no reroute can go out unbound.
+         * none: checked once more right before the broadcast. Never null, so no reroute can go
+         * out unbound.
          */
         originWallet: Wallet
-    ): Transaction = sdkSendTail(
+    ): Sha256Hash = sdkSendTail(
         knownTxIdHex = null,
         notSent = { cause ->
             notifyNotBroadcast(onNotBroadcast)
@@ -648,38 +637,11 @@ class SendCoinsTaskRunner @Inject constructor(
         when (result) {
             is SdkWriteResult.Broadcast -> {
                 tail.reached(result.value)
-                // Stops here if a wipe was raised during the broadcast: nothing below may touch a
-                // wallet that is being detached.
+                // Stops here if a wipe was raised during the broadcast.
                 tail.ensureNotWiped(originWallet)
                 notifyBroadcast(onBroadcast, result.value)
-                // Bridged into the wallet the payment was confirmed on, never re-resolved.
-                when (val bridged = bridgedTransactionFactory.bridge(result.value, originWallet = originWallet)) {
-                    is de.schildbach.wallet.service.platform.sdk.BridgedTxResult.Bridged -> {
-                        try {
-                            beforeSending?.accept(bridged.transaction)
-                        } catch (e: Exception) {
-                            // Sent already: a failing metadata step must not read as a failure
-                            // a retry could pay twice on.
-                            throw PaymentSubmissionPendingException(
-                                result.value,
-                                e,
-                                "payment ${result.value} was broadcast, but recording it failed; " +
-                                    "it appears after the next sync"
-                            )
-                        }
-                        bridged.transaction
-                    }
-                    // Sent, so pending rather than an ordinary failure: a failure would let the
-                    // user pay again from other coins (as for an acked BIP70 payment's bridge).
-                    is de.schildbach.wallet.service.platform.sdk.BridgedTxResult.NotBridged ->
-                        throw PaymentSubmissionPendingException(
-                            result.value,
-                            bridged.cause,
-                            "send broadcast via SDK (txid ${result.value}) but the wallet display bridge " +
-                                "failed (${bridged.reason}) — the funds ARE sent; the transaction appears " +
-                                "after the next sync"
-                        )
-                }
+                bridgedTransactionFactory.logSendInBackground(result.value)
+                Sha256Hash.wrap(result.value)
             }
             is SdkWriteResult.Ambiguous -> {
                 tail.reached(null)
@@ -728,17 +690,18 @@ class SendCoinsTaskRunner @Inject constructor(
     }
 
     /**
-     * An SDK send's tail on one wallet — the broadcast, the last ownership check, the bridge,
-     * metadata and attribution, and every post-broadcast callback — in ONE shared hold of the
+     * An SDK send's tail on one wallet — the broadcast, the last ownership check, the bridge
+     * (before the cutover), metadata and attribution, and every post-broadcast callback — in ONE
+     * shared hold of the
      * wipe barrier ([FundingSelectionLock.withSharedSubmission]). The SDK service's own hold
      * nests inside it and marks the same [SubmissionMark], so a wipe is reported by what had
      * actually happened:
      * - refused before the hold, or cancelled before the SDK call was made: nothing was sent,
      *   [notSent] is thrown;
-     * - cancelled once the SDK call was made (during it, or between the broadcast and the
-     *   bridge): [WalletWipedDuringSubmissionException], a [PaymentSubmissionPendingException]
+     * - cancelled once the SDK call was made (during it, or between the broadcast and what
+     *   follows it): [WalletWipedDuringSubmissionException], a [PaymentSubmissionPendingException]
      *   naming the transaction when it is known ([knownTxIdHex], or what [SdkSendTail.reached]
-     *   recorded). Nothing after the cancellation runs, so the bridge never reaches a wallet
+     *   recorded). Nothing after the cancellation runs, so nothing after it reaches a wallet
      *   being detached.
      */
     private suspend fun <T> sdkSendTail(
@@ -845,6 +808,7 @@ class SendCoinsTaskRunner @Inject constructor(
                         emptyWallet = emptyWallet
                     ) { dashjDryRunFeeDuffs(address, amount, emptyWallet) }
                 }
+                bridgedTransactionFactory.logSendInBackground(sdkResult.value)
                 return sdkResult.value
             }
             is SdkWriteResult.Ambiguous ->
@@ -853,7 +817,7 @@ class SendCoinsTaskRunner @Inject constructor(
                 // Phase 5d: post-cutover there is no dashj fallback — the held
                 // engine would queue-not-send (see cutoverSendRoute). Pre-cutover
                 // this is the unchanged fall-through to the dashj path below.
-                if (sdkL1SendService.cutoverCommitted()) {
+                if (cutoverCommittedForRouting()) {
                     throw sdkSendNotAttemptedException(sdkResult.reason)
                 }
         }
@@ -868,7 +832,7 @@ class SendCoinsTaskRunner @Inject constructor(
         } else {
             null
         }
-        val transaction = try {
+        val txId = try {
             sendCoins(
                 dashAddress,
                 amount.toCoin(),
@@ -880,15 +844,21 @@ class SendCoinsTaskRunner @Inject constructor(
             throw t
         }
         if (baselineEstimate != null) {
-            l1SendProbeService.probeDashjSendInBackground(
-                tx = transaction,
-                addressBase58 = address,
-                amountDuffs = amount.duffs,
-                emptyWallet = emptyWallet,
-                estimatedFeeDuffs = baselineEstimate
-            )
+            // The dashj route committed it, so the wallet holds it; nothing to probe otherwise.
+            val transaction = origin.getTransaction(txId)
+            if (transaction == null) {
+                baselineEstimate.cancel()
+            } else {
+                l1SendProbeService.probeDashjSendInBackground(
+                    tx = transaction,
+                    addressBase58 = address,
+                    amountDuffs = amount.duffs,
+                    emptyWallet = emptyWallet,
+                    estimatedFeeDuffs = baselineEstimate
+                )
+            }
         }
-        return transaction.txId.toString()
+        return txId.toString()
     }
 
     /**
@@ -964,6 +934,14 @@ class SendCoinsTaskRunner @Inject constructor(
      * false and the dry-run keeps its unchanged dashj `completeTx` path.
      */
     suspend fun isCutoverCommitted(): Boolean = sdkL1SendService.cutoverCommitted()
+
+    /**
+     * Whether the SDK owns L1, for a decision that would otherwise build, commit or broadcast a
+     * send through dashj. A state that cannot be read is never "not committed": the read failure
+     * is thrown and the payment refused before anything is built, rather than funded from the
+     * dashj wallet, which after the cutover still shows the inputs of the SDK's sends as unspent.
+     */
+    private suspend fun cutoverCommittedForRouting(): Boolean = sdkL1SendService.cutoverCommittedOrThrow()
 
     /**
      * The fee reserve of a fixed payment the SDK sends: what the send screen's dry run holds
@@ -1098,7 +1076,8 @@ class SendCoinsTaskRunner @Inject constructor(
      *
      * @param paymentIntent The FINAL payment intent (fetched request)
      * @param serviceName Optional service name for transaction metadata
-     * @return The committed (bridged) transaction
+     * @return The transaction: before the cutover the dashj wallet's committed (bridged) instance,
+     *   after it the signed transaction itself
      * @throws PaymentSubmissionPendingException if the submission result is unknown, which
      *   includes an explicit nack: it is answered only after delivery, so it says nothing about
      *   whether the payee kept the transaction
@@ -1139,7 +1118,7 @@ class SendCoinsTaskRunner @Inject constructor(
             return directPayViaSdk(wallet, paymentIntent, serviceName, recovery, onTransactionCreated)
         } else {
             ensureStillOwned(wallet, "selecting coins")
-            if (sdkL1SendService.cutoverCommitted()) {
+            if (cutoverCommittedForRouting()) {
                 return payPlainIntentViaSdk(wallet, basePaymentIntent, serviceName, recovery, onTransactionCreated)
             }
             val sendRequest = createRequestFromPaymentIntent(basePaymentIntent)
@@ -1166,13 +1145,15 @@ class SendCoinsTaskRunner @Inject constructor(
             // finish while the order is being recorded. Committing to whatever is installed by
             // then would hand the replacement wallet this one's signed transaction.
             // Pinned: the order just recorded is keyed to this exact transaction.
-            return sendCoins(
+            val txId = sendCoins(
                 sendRequestForSigning,
                 txCompleted = true,
                 serviceName = serviceName,
                 originWallet = wallet,
                 recordedForDashjRoute = true
             )
+            // Recorded for the dashj route, so it went out on it: the wallet committed it.
+            return wallet.getTransaction(txId) ?: sendRequestForSigning.tx
         }
     }
 
@@ -1372,8 +1353,9 @@ class SendCoinsTaskRunner @Inject constructor(
      * The one-step SDK send could not do this: it broadcast before any transaction id existed,
      * so the order could only be written afterwards.
      *
-     * Outcomes: a broadcast commits through the bridge (bound to [wallet]), attributes and drops
-     * the quarantine; a definitive pre-network refusal releases the reservation and the
+     * Outcomes: a broadcast attributes the payment and drops the quarantine, and returns the
+     * signed transaction (nothing is committed into the dashj wallet: the SDK owns L1 here); a
+     * definitive pre-network refusal releases the reservation and the
      * quarantine and throws, so the caller discards its order; an unknown outcome keeps both and
      * throws [PaymentSubmissionPendingException].
      */
@@ -1427,7 +1409,7 @@ class SendCoinsTaskRunner @Inject constructor(
 
             // The broadcast consumes the reservation, so the watch must not hold it any more.
             pendingPaymentVerifier.detachReservation(tx.txId)
-            // The broadcast, the last ownership check, the bridge and the attribution in ONE hold
+            // The broadcast, the last ownership check and the attribution in ONE hold
             // of the wipe barrier. A wipe that refuses or cancels it before the broadcast leaves
             // nothing sent; the quarantine and the reservation then go with the wiped wallet.
             sdkSendTail(
@@ -1436,7 +1418,15 @@ class SendCoinsTaskRunner @Inject constructor(
                     IllegalStateException("the wallet that signed ${payment.txidHex} is being wiped; not broadcasting it", cause)
                 }
             ) { sdkTail ->
-                payPlainIntentTail(sdkTail, payment, tx, wallet, serviceName, recovery)
+                payPlainIntentTail(
+                    sdkTail,
+                    payment,
+                    tx,
+                    wallet,
+                    serviceName,
+                    recovery,
+                    sentPaymentMetadata(tx, payment, paymentIntent)
+                )
             }
         }
     }
@@ -1448,7 +1438,8 @@ class SendCoinsTaskRunner @Inject constructor(
         tx: Transaction,
         wallet: Wallet,
         serviceName: String?,
-        recovery: PaymentRecoveryMetadata?
+        recovery: PaymentRecoveryMetadata?,
+        metadataFallback: TransactionMetadata?
     ): Transaction {
             // Ownership asked again inside the SDK's funding hold (this one, nested).
             val result = broadcastOrPending(payment) { pendingPaymentVerifier.stillOwnedBy(wallet) }
@@ -1476,30 +1467,22 @@ class SendCoinsTaskRunner @Inject constructor(
                 }
             }
 
-            // Sent: a wipe raised by now stops everything below (reported pending), and a wallet
-            // no longer installed is never committed to.
+            // Sent: a wipe raised by now stops everything below (reported pending).
             sdkTail.ensureNotWiped(wallet)
-            val sent = when (
-                val bridged = bridgedTransactionFactory.bridge(payment.txidHex, payment.rawTxBytes, originWallet = wallet)
-            ) {
-                is de.schildbach.wallet.service.platform.sdk.BridgedTxResult.Bridged -> bridged.transaction
-                // Sent, but not yet in the wallet record: the quarantine stays and the watch
-                // commits and attributes it once the engine observes it.
-                is de.schildbach.wallet.service.platform.sdk.BridgedTxResult.NotBridged ->
-                    throw PaymentSubmissionPendingException(
-                        payment.txidHex,
-                        null,
-                        "payment ${payment.txidHex} was broadcast but the wallet display bridge failed " +
-                            "(${bridged.reason}); it appears after the next sync"
-                    )
-            }
+            // Only reached once the cutover is committed: the SDK owns L1, so nothing is
+            // committed into the dashj wallet. The signed transaction is the result.
             try {
-                applyGiftCardRecoveryMetadata(sent.txId, serviceName, recovery)
+                applyGiftCardRecoveryMetadata(tx.txId, serviceName, recovery, metadataFallback)
                 pendingPaymentVerifier.cancelQuarantine(tx, wallet)
+                // Logged once attributed: a payment kept for attribution is logged when the
+                // pending-payment watch settles it.
+                logSendTxEventContained(tx)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                log.error("could not attribute committed payment {}, keeping its recovery record", payment.txidHex, e)
+                log.error("could not attribute sent payment {}, keeping its recovery record", payment.txidHex, e)
             }
-            return sent
+            return tx
     }
 
     /**
@@ -1547,10 +1530,10 @@ class SendCoinsTaskRunner @Inject constructor(
     /**
      * Post-cutover BIP70/BIP270, the SUBMIT half: the BIP70 `Payment`
      * message carries [payment]'s signed raw bytes; ONLY a merchant ack
-     * broadcasts the tx, which then enters the dashj wallet through the
-     * same bridge every SDK send uses ([SdkBridgedTransactionFactory] —
-     * `maybeCommitTx` inside, so the "merchant broadcast it first" race
-     * is handled exactly like the dashj path).
+     * broadcasts the tx. Before the cutover it then enters the dashj wallet
+     * through the bridge ([SdkBridgedTransactionFactory] — `maybeCommitTx`
+     * inside, so the "merchant broadcast it first" race is handled exactly
+     * like the dashj path); after it nothing is committed into dashj.
      *
      * The whole submission runs in a [NonCancellable] context: once the payment message may have
      * left the device, cancelling the caller (screen lock, activity recreation) must not abandon
@@ -1573,7 +1556,8 @@ class SendCoinsTaskRunner @Inject constructor(
      *   its quarantine is left for the wipe to clear.
      * - POST-ACK: the reservation is consumed by the broadcast and never released — the merchant
      *   holds the signed tx, and releasing would let a retry select different inputs and
-     *   double-pay. A display-bridge failure throws the typed [Bip70AckedDisplayException] (a
+     *   double-pay. Before the cutover, a display-bridge failure throws the typed
+     *   [Bip70AckedDisplayException] (a
      *   [PaymentSubmissionPendingException]) and the quarantine stays to commit it later, so
      *   callers cannot mistake an acked payment for a retryable failure.
      *
@@ -1748,9 +1732,9 @@ class SendCoinsTaskRunner @Inject constructor(
                 "the wallet that signed ${payment.txidHex} was wiped before its acknowledgement; not completing it"
             )
         }
-        // The broadcast, the bridge and the attribution in ONE hold of the wipe barrier. The payee
-        // has acknowledged it, so a wipe that refuses or cancels any of it leaves the payment
-        // pending, never "not sent"; nothing after the wipe touches the wallet.
+        // The broadcast, the bridge (before the cutover) and the attribution in ONE hold of the
+        // wipe barrier. The payee has acknowledged it, so a wipe that refuses or cancels any of it
+        // leaves the payment pending, never "not sent"; nothing after the wipe touches the wallet.
         sdkSendTail(
             knownTxIdHex = payment.txidHex,
             notSent = { cause ->
@@ -1765,7 +1749,8 @@ class SendCoinsTaskRunner @Inject constructor(
             sdkTail.reached(payment.txidHex)
             // completeAckedPayment throws Bip70AckedDisplayException when the bridge fails; the
             // quarantine then stays, holding what is needed to commit and attribute it later.
-            val sent = completeAckedPayment(payment, tx, wallet, sdkTail)
+            val acked = completeAckedPayment(payment, tx, wallet, sdkTail)
+            val sent = acked.transaction
 
             // Committed, so the outcome is certain. Apply the recovery metadata first: the
             // quarantine record is the only durable copy of it, and cancelling first would leave a
@@ -1775,8 +1760,16 @@ class SendCoinsTaskRunner @Inject constructor(
                 if (!pendingPaymentVerifier.stillOwnedBy(wallet)) {
                     throw IllegalStateException("the wallet that sent ${payment.txidHex} has been wiped")
                 }
-                applyGiftCardRecoveryMetadata(sent.txId, serviceName, recovery)
+                applyGiftCardRecoveryMetadata(
+                    sent.txId,
+                    serviceName,
+                    recovery,
+                    sentPaymentMetadata(tx, payment, finalPaymentIntent)
+                )
                 pendingPaymentVerifier.cancelQuarantine(tx, wallet)
+                // Logged once attributed: a payment kept for attribution is logged when the
+                // pending-payment watch settles it.
+                if (acked.logSendOnceAttributed) logSendTxEventContained(tx)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1926,8 +1919,16 @@ class SendCoinsTaskRunner @Inject constructor(
                     // for, so the claim is not held meanwhile. Nothing was touched; retry later.
                     throw PaymentSubmissionPendingException(tx.txId.toString(), null)
                 PendingDirectPaymentVerifier.Reactivation.SETTLED -> {
-                    // settled meanwhile (restoration found it on the network): that is the result
+                    // settled meanwhile (restoration found it on the network): that is the result.
+                    // After the cutover it is settled without a dashj commit, so the network's
+                    // sighting proves it: a record discarded because a conflicting spend made it
+                    // invalid is gone too, and must not read as paid.
                     wallet.getTransaction(tx.txId)?.let { return@withContext it }
+                    if (sdkL1SendService.cutoverCommittedOrUnknown() != false &&
+                        pendingPaymentVerifier.isTransactionOnNetwork(tx)
+                    ) {
+                        return@withContext tx
+                    }
                     throw IllegalStateException("the earlier payment for this request is no longer on record")
                 }
             }
@@ -1983,13 +1984,51 @@ class SendCoinsTaskRunner @Inject constructor(
      * in the wallet. Harmless to repeat: the purchase screen writes the same thing on its success
      * path, and doing it here means it survives a process death before that runs.
      */
+    /**
+     * Marks a gift card purchase. [fallback] is the row written when neither the dashj wallet nor
+     * the SDK store holds the transaction yet: after the cutover a payment is not committed into
+     * dashj, and the SDK records its own broadcast only shortly after it.
+     */
     private suspend fun applyGiftCardRecoveryMetadata(
         txId: Sha256Hash,
         serviceName: String?,
-        recovery: PaymentRecoveryMetadata?
+        recovery: PaymentRecoveryMetadata?,
+        fallback: TransactionMetadata?
     ) {
         if (recovery?.isGiftCardPurchase == true && serviceName != null) {
-            metadataProvider.markGiftCardTransaction(txId.toTxId(), serviceName, recovery.merchantIconUrl)
+            metadataProvider.markGiftCardTransaction(txId.toTxId(), serviceName, recovery.merchantIconUrl, fallback)
+        }
+    }
+
+    /**
+     * The metadata of [tx], the signed [payment] of [paymentIntent], from the payment's own
+     * figures: a send of the recipients' total plus the fee. Null when the recipients cannot be
+     * read from the intent.
+     */
+    private fun sentPaymentMetadata(
+        tx: Transaction,
+        payment: de.schildbach.wallet.service.platform.sdk.SdkDeferredPayment,
+        paymentIntent: PaymentIntent
+    ): TransactionMetadata? {
+        val paidDuffs = extractBip70Recipients(paymentIntent, de.schildbach.wallet.Constants.ADDRESS_NETWORK)
+            ?.sumOf { it.second }
+            ?: return null
+        return TransactionMetadata(
+            txId = tx.txId.toTxId(),
+            timestamp = System.currentTimeMillis(),
+            value = org.dash.wallet.common.money.Coin.valueOf(-(paidDuffs + payment.feeDuffs)),
+            type = TransactionCategory.Sent
+        )
+    }
+
+    /** [logSendTxEvent] for a payment already sent: an analytics failure must not fail it. */
+    private suspend fun logSendTxEventContained(tx: Transaction) {
+        try {
+            logSendTxEvent(tx)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("send analytics failed for {}", tx.txId, e)
         }
     }
 
@@ -2017,8 +2056,10 @@ class SendCoinsTaskRunner @Inject constructor(
     }
 
     /**
-     * The acked tail of a BIP70 submission: broadcast, clear the mirrored locks, bridge into the
-     * wallet record, return the live transaction.
+     * The acked tail of a BIP70 submission: broadcast, clear the mirrored locks, and return the
+     * transaction. Before the cutover it is bridged into the dashj wallet of record and the
+     * wallet's live instance is returned; after it nothing is committed into dashj (the SDK owns
+     * L1) and the signed transaction is returned.
      *
      * An ack proves no delivery: a payee can acknowledge without broadcasting. Before the cutover
      * a broadcast that did not go out is tolerated, since the dashj announcement after the bridge
@@ -2027,6 +2068,9 @@ class SendCoinsTaskRunner @Inject constructor(
      * its record, its watch and its input locks - and reports it pending (review 4306185713), the
      * same rule [PendingDirectPaymentVerifier.commitAcknowledged] applies to a resubmission.
      *
+     * After the cutover the send analytics are left to the caller, once the payment is attributed
+     * ([AckedPayment.logSendOnceAttributed]); before it the bridge logs them.
+     *
      * @throws PaymentSubmissionPendingException after the cutover when the broadcast did not go out
      */
     private suspend fun completeAckedPayment(
@@ -2034,14 +2078,15 @@ class SendCoinsTaskRunner @Inject constructor(
         tx: Transaction,
         origin: Wallet,
         sdkTail: SdkSendTail
-    ): Transaction {
+    ): AckedPayment {
         // Broadcast ourselves too (identical bytes/txid; a payee broadcast makes this a harmless
         // duplicate announce), but never release.
         // Ownership asked again inside the SDK's funding hold, which a wipe drains first.
         val broadcast = broadcastOrPending(payment) { pendingPaymentVerifier.stillOwnedBy(origin) }
         // Fail closed (review 4306695898): only a state read as "not committed" takes the dashj
         // completion below; an unreadable one is treated as the SDK owning L1.
-        if (broadcast !is SdkWriteResult.Broadcast && sdkL1SendService.cutoverCommittedOrUnknown() != false) {
+        val sdkOwnsL1 = sdkL1SendService.cutoverCommittedOrUnknown() != false
+        if (broadcast !is SdkWriteResult.Broadcast && sdkOwnsL1) {
             log.warn(
                 "BIP70 tx {} acknowledged, but the SDK broadcast did not go out ({}); keeping it " +
                     "recorded and watched until the network shows it",
@@ -2050,7 +2095,7 @@ class SendCoinsTaskRunner @Inject constructor(
             )
             // The resubmission's rule: with the SDK owning L1 this keeps (or starts) the watch and
             // reports the payment pending. Returns only if the watch has settled it meanwhile.
-            return pendingPaymentVerifier.commitAcknowledged(tx, origin)
+            return AckedPayment(pendingPaymentVerifier.commitAcknowledged(tx, origin), logSendOnceAttributed = false)
         }
 
         // Delivered (or, before the cutover, relayed by the dashj announcement below): the
@@ -2081,7 +2126,11 @@ class SendCoinsTaskRunner @Inject constructor(
         // that wallet in any case, never to whatever walletData.wallet reads by then. A wipe
         // raised by now stops this here (reported pending by the enclosing hold).
         sdkTail.ensureNotWiped(origin)
-        return when (
+        if (sdkOwnsL1) {
+            // The SDK owns L1: nothing is committed into the dashj wallet.
+            return AckedPayment(tx, logSendOnceAttributed = true)
+        }
+        val committed = when (
             val bridged = bridgedTransactionFactory.bridge(
                 payment.txidHex,
                 payment.rawTxBytes,
@@ -2097,7 +2146,15 @@ class SendCoinsTaskRunner @Inject constructor(
                     "after the next sync"
             )
         }
+        return AckedPayment(committed, logSendOnceAttributed = false)
     }
+
+    /**
+     * [completeAckedPayment]'s result: the [transaction], and whether its send analytics are
+     * still to be logged once it is attributed (after the cutover; the bridge logs them before
+     * it, and the pending-payment watch when it settles the payment).
+     */
+    private class AckedPayment(val transaction: Transaction, val logSendOnceAttributed: Boolean)
 
     fun createSendRequest(
         mayEditAmount: Boolean,
@@ -2149,10 +2206,13 @@ class SendCoinsTaskRunner @Inject constructor(
 
     private fun getMaxOutputCoinSelector() = MaxOutputAmountCoinSelector()
 
+    /**
+     * Sends [sendRequest] and returns its txid: through the dashj wallet before the cutover, as
+     * the SDK's own payment of the same single recipient after it ([sendViaSdk]).
+     */
     suspend fun sendCoins(
         sendRequest: SendRequest,
         txCompleted: Boolean = false,
-        beforeSending: Consumer<Transaction>? = null,
         serviceName: String? = null,
         intendedRecipient: Address? = null,
         originWallet: Wallet? = null,
@@ -2165,7 +2225,7 @@ class SendCoinsTaskRunner @Inject constructor(
         recordedForDashjRoute: Boolean = false,
         onBroadcast: ((txid: String?) -> Unit)? = null,
         onNotBroadcast: (() -> Unit)? = null
-    ): Transaction = withContext(Dispatchers.IO) {
+    ): Sha256Hash = withContext(Dispatchers.IO) {
         // Callers may have built this request before restoration finished, so wait here too.
         // Nothing has been sent if it fails.
         try {
@@ -2193,13 +2253,22 @@ class SendCoinsTaskRunner @Inject constructor(
         // submits it here, bypassing the typed overload; observed live in the
         // first send rehearsal). Post-cutover a dashj broadcast would
         // queue-not-send on the held peergroup, so: route a simple
-        // single-recipient payment through the SDK bridge (the dashj-built tx
+        // single-recipient payment through the SDK (the dashj-built tx
         // is discarded UNCOMMITTED — the SDK does its own selection/signing),
         // including the main UI's send-max (Step B: sendAll → the SDK drain,
         // the ONE send-all route allowed post-cutover), and FAIL CLOSED on
         // anything the SDK can't reproduce (BIP70 multi-output, CrowdNode
         // selectors/locked outputs).
-        if (sdkL1SendService.cutoverCommitted()) {
+        val sdkOwnsL1 = try {
+            cutoverCommittedForRouting()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Refused before anything was built: a contact address claimed for it is released.
+            notifyNotBroadcast(onNotBroadcast)
+            throw e
+        }
+        if (sdkOwnsL1) {
             if (recordedForDashjRoute) {
                 // The cutover committed after this transaction was finalized and recorded. The held
                 // dashj engine can no longer broadcast it, and rebuilding through the SDK would
@@ -2224,7 +2293,7 @@ class SendCoinsTaskRunner @Inject constructor(
             }
             if (payment != null) {
                 log.info(
-                    "cutover committed: routing the SendRequest payment via the SDK bridge " +
+                    "cutover committed: routing the SendRequest payment via the SDK " +
                         "({} duffs to {}…{})",
                     payment.amount.value,
                     payment.address.toBase58().take(8),
@@ -2235,10 +2304,9 @@ class SendCoinsTaskRunner @Inject constructor(
                 // inside this call, so the owner is checked again right before the broadcast. A
                 // caller that named no owner still gets the check, against the wallet this call
                 // resolved above: a wipe during the SDK call must not let the replacement pay.
-                return@withContext sendViaSdkBridged(
+                return@withContext sendViaSdk(
                     payment.address,
                     payment.amount,
-                    beforeSending,
                     payment.sendAll,
                     onBroadcast,
                     onNotBroadcast,
@@ -2285,7 +2353,6 @@ class SendCoinsTaskRunner @Inject constructor(
                         wallet,
                         sendRequest,
                         txCompleted,
-                        beforeSending,
                         serviceName,
                         watch,
                         onBroadcast
@@ -2318,9 +2385,9 @@ class SendCoinsTaskRunner @Inject constructor(
             // shadow flag is off. Never affects the send result.
             runCatching { l1ShadowSyncService.noteSelfSpendBroadcast() }
                 .onFailure { log.warn("failed to record the self-spend marker", it) }
-            logSendTxEvent(transaction, wallet)
+            logSendTxEvent(transaction)
             monitorJob.cancel()
-            transaction
+            transaction.txId
         } catch (ex: Exception) {
             monitorJob.cancel()
             when (ex) {
@@ -2350,7 +2417,6 @@ class SendCoinsTaskRunner @Inject constructor(
         wallet: Wallet,
         sendRequest: SendRequest,
         txCompleted: Boolean,
-        beforeSending: Consumer<Transaction>?,
         serviceName: String?,
         watch: Stopwatch,
         onBroadcast: ((txid: String?) -> Unit)?,
@@ -2381,7 +2447,6 @@ class SendCoinsTaskRunner @Inject constructor(
             }
 
             val transaction = sendRequest.tx
-            beforeSending?.accept(transaction)
             serviceName?.let {
                 metadataProvider.setTransactionService(sendRequest.tx.txId.toTxId(), serviceName)
             }
@@ -2393,10 +2458,8 @@ class SendCoinsTaskRunner @Inject constructor(
         }
     }
 
-    suspend fun logSendTxEvent(
-        transaction: Transaction,
-        wallet: Wallet
-    ) = logSendTxEvent(transaction, wallet, identityConfig, identityRepository, analyticsService)
+    suspend fun logSendTxEvent(transaction: Transaction) =
+        logSendTxEvent(transaction, identityConfig, identityRepository, analyticsService)
 
     fun signSendRequest(sendRequest: SendRequest) =
         signSendRequest(walletData.wallet ?: throw RuntimeException(WALLET_EXCEPTION_MESSAGE), sendRequest)
@@ -2467,15 +2530,13 @@ class SendCoinsTaskRunner @Inject constructor(
 }
 
 /**
- * The dashj send tail's analytics (SEND_TX / SEND_TX_CONTACT, identity users
- * only; no amount is logged) — extracted from [SendCoinsTaskRunner] so the
- * Phase 5c.2 bridged-commit tail
- * ([de.schildbach.wallet.service.platform.sdk.SdkBridgedTransactionFactory])
- * runs the exact same hook as the dashj path.
+ * The send analytics (SEND_TX / SEND_TX_CONTACT, identity users only; no amount is logged), for
+ * every route: the dashj send tail, the SDK sends (from the signed transaction, never a dashj
+ * wallet copy) and the pre-cutover bridge
+ * ([de.schildbach.wallet.service.platform.sdk.SdkBridgedTransactionFactory]).
  */
 suspend fun logSendTxEvent(
     transaction: Transaction,
-    wallet: Wallet,
     identityConfig: BlockchainIdentityConfig,
     identityRepository: IdentityRepository,
     analyticsService: AnalyticsService

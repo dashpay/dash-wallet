@@ -102,6 +102,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         private const val EXTRA_NAVIGATION_DESTINATION = "extra_destination"
         private const val EXTRA_NAVIGATION_ARGS = "extra_destination_args"
         private const val EXTRA_SCANNED_DASH_CONNECT = "extra_scanned_dash_connect"
+        private const val STATE_PENDING_DESTINATION = "pending_destination"
 
         fun createIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
@@ -181,6 +182,14 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     private var pendingCutoverUpgradeNotice = false
 
     /**
+     * Same deferral for the crash report offered at launch. Shown over the PIN screen, its
+     * modal sheet covers the keypad and its report is never delivered while locked, so the
+     * only way on is to close it. The trace is read (and its file deleted) only when the sheet
+     * is shown, so a launch that never unlocks keeps it for the next one.
+     */
+    private var pendingCrashReport = false
+
+    /**
      * Same deferral for the "SDK setup pending" sheet, and it needs one more
      * than the others do.
      *
@@ -198,6 +207,13 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     }
 
     private var timeChangeReceiverRegistered = false
+
+    /**
+     * A cold-start destination waiting for its retry ([navigateToDestination]), saved with the
+     * state together with its arguments: a screen recreated before the retry opens this one, not
+     * the intent the system hands back, which may be an older one.
+     */
+    private var pendingDestination: RequestedDestination? = null
 
     private val timeChangeReceiver = object: BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -242,12 +258,19 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
         initViewModel()
 
-        if (savedInstanceState == null) {
-            checkAlerts()
-        }
+        // On every creation, not only a fresh one: a screen recreated under the PIN screen
+        // still has the trace to offer. Showing the sheet deletes it, so this never offers twice.
+        pendingCrashReport = CrashReporter.hasSavedCrashTrace()
         config.touchLastUsed()
 
-        handleIntent(intent)
+        handleIntent(
+            intent,
+            hasSavedState = savedInstanceState != null,
+            // An intent delivered while this screen waited for the wallet load came after its
+            // saved state, so it was never handled: handled as on a fresh start.
+            deliveredWhileWaiting = intentDeliveredWhileWaiting,
+            restoredPending = RequestedDestination.fromBundle(savedInstanceState?.getBundle(STATE_PENDING_DESTINATION))
+        )
 
         // Prevent showing dialog twice or more when activity is recreated (e.g: rotating device, etc)
         if (savedInstanceState == null) {
@@ -463,6 +486,9 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         if (pendingCutoverUpgradeNotice && !lockScreenDisplayed) {
             pendingCutoverUpgradeNotice = !CutoverSyncNoticeDialogFragment.showOnce(this)
         }
+        if (pendingCrashReport && !lockScreenDisplayed) {
+            showPendingCrashReport()
+        }
         retrySdkBindPendingSheet()
         // The periodic contact-request poll is scoped to the blockchain service
         // and can stall across service teardown/restart; force a throttled
@@ -475,6 +501,18 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     // handled by the screen created again (LockScreenActivity).
     override val handlesNewIntents: Boolean = true
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        // Put before super: LockScreenActivity's saved-state size guard runs there and must
+        // measure the arguments too, which an exported launch intent supplies. A screen waiting
+        // for the launch's wallet load never set itself up: the state it holds for the screen
+        // created again (LaunchWalletLoadWait, put by super) keeps that state's own pending
+        // destination.
+        if (!skippedWalletSetup) {
+            pendingDestination?.let { outState.putBundle(STATE_PENDING_DESTINATION, it.toBundle()) }
+        }
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         intent ?: return
@@ -483,6 +521,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         // activity replays getIntent() when it is recreated, so the extras
         // handleIntent consumes must be consumed from that same instance.
         setIntent(intent)
+        // The newer intent is what the user asked for last, whatever it opens (Connections, an
+        // invite, its own destination): a destination still waiting for its cold-start retry is
+        // dropped, as the retry itself is, so a recreated screen does not reopen it over this.
+        pendingDestination = null
         handleIntent(intent)
     }
 
@@ -545,11 +587,17 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     }
 
     /**
-     * Navigates to the Connections screen with a scanned/opened DashConnect URI. On a cold
-     * start the nav host is not ready while handleIntent runs from onCreate, so retry once
-     * the view hierarchy is laid out.
+     * Navigates to the Connections screen with a scanned/opened DashConnect URI, which [intent]
+     * carried. On a cold start the nav host is not ready while handleIntent runs from onCreate,
+     * so retry once the view hierarchy is laid out, unless a newer intent replaced [intent] by
+     * then ([navigateToDestination] has the same rule).
      */
-    private fun navigateToConnections(uri: String, openedFromUrl: Boolean, isRetry: Boolean = false) {
+    private fun navigateToConnections(
+        intent: Intent,
+        uri: String,
+        openedFromUrl: Boolean,
+        isRetry: Boolean = false
+    ) {
         try {
             findNavController(R.id.nav_host_fragment).navigate(
                 R.id.connectionsFragment,
@@ -558,14 +606,70 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             )
         } catch (e: IllegalStateException) {
             if (!isRetry) {
-                window.decorView.post { navigateToConnections(uri, openedFromUrl, isRetry = true) }
+                window.decorView.post {
+                    // A newer intent (onNewIntent) is what the user asked for last.
+                    if (intent === getIntent()) navigateToConnections(intent, uri, openedFromUrl, isRetry = true)
+                }
             } else {
                 log.warn("could not navigate to connections for DashConnect uri", e)
             }
         }
     }
 
-    private fun handleIntent(intent: Intent) {
+    /**
+     * Opens [destination], which [intent] asked for ([EXTRA_NAVIGATION_DESTINATION], with
+     * [EXTRA_NAVIGATION_ARGS]) or an earlier instance saved ([pendingDestination]). One-shot, as
+     * the invite: the intent's extras are removed once it opened, so a destination such as a
+     * contact's payment (DashPayUserBottomSheet's Pay) does not open again when this screen is
+     * recreated. On a cold start the nav host is not ready while handleIntent runs from onCreate,
+     * so it is retried once the view hierarchy is laid out, as [navigateToConnections] is.
+     */
+    private fun navigateToDestination(intent: Intent, destination: RequestedDestination, isRetry: Boolean = false) {
+        try {
+            val navController = findNavController(R.id.nav_host_fragment)
+            // A retry's included: the destination on show may be for someone else (a restored
+            // screen, then a new intent while it waited).
+            val shown = requestedDestinationShown(
+                navController.currentDestination?.id,
+                destination.id,
+                destination.args != null
+            )
+            if (!shown) {
+                navController.navigate(destination.id, destination.args)
+            }
+            intent.removeExtra(EXTRA_NAVIGATION_DESTINATION)
+            intent.removeExtra(EXTRA_NAVIGATION_ARGS)
+            pendingDestination = null
+        } catch (e: IllegalStateException) {
+            if (!isRetry) {
+                // Saved with this screen's state: if it is recreated before the retry opens the
+                // destination, the recreated screen opens it ([handleIntent]).
+                pendingDestination = destination
+                window.decorView.post {
+                    // A newer intent (onNewIntent) replaced this one before the retry ran: it is
+                    // what the user asked for last, and its own handling owns pendingDestination,
+                    // so this one is dropped.
+                    if (intent === getIntent()) navigateToDestination(intent, destination, isRetry = true)
+                }
+            } else {
+                log.warn("could not navigate to the requested destination", e)
+            }
+        }
+    }
+
+    /**
+     * [hasSavedState]: this screen is recreated with its saved state (a configuration change, or
+     * a restart after the process was stopped). Its navigation stack is restored with it, so
+     * a destination the launching intent asked for was already opened and is not opened
+     * again: the system can hand back the intent as it was first delivered, extras included.
+     * [destinationToOpen] has the exceptions ([deliveredWhileWaiting], [restoredPending]).
+     */
+    private fun handleIntent(
+        intent: Intent,
+        hasSavedState: Boolean = false,
+        deliveredWhileWaiting: Boolean = false,
+        restoredPending: RequestedDestination? = null
+    ) {
         if (intent.hasExtra(EXTRA_RESET_BLOCKCHAIN)) {
             goBack(true)
             recreate()
@@ -580,13 +684,13 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             // routed to InviteHandlerActivity by the manifest and never gets here.
             val uri = intent.data.toString()
             intent.data = null // consume, so recreation doesn't navigate again
-            navigateToConnections(uri, openedFromUrl = true)
+            navigateToConnections(intent, uri, openedFromUrl = true)
             return
         }
         if (intent.hasExtra(EXTRA_SCANNED_DASH_CONNECT)) {
             val uri = scannedDashConnect(intent)
             intent.removeExtra(EXTRA_SCANNED_DASH_CONNECT) // consume, as the VIEW path above
-            if (uri != null) navigateToConnections(uri, openedFromUrl = false)
+            if (uri != null) navigateToConnections(intent, uri, openedFromUrl = false)
             return
         }
         if (intent.hasExtra(EXTRA_INVITE)) {
@@ -599,14 +703,16 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             intent.removeExtra(EXTRA_INVITE)
             handleInvite(invite)
         }
-        if (intent.hasExtra(EXTRA_NAVIGATION_DESTINATION)) {
-            try {
-                val destination = intent.extras!!.getInt(EXTRA_NAVIGATION_DESTINATION)
-                val navController = findNavController(R.id.nav_host_fragment)
-                navController.navigate(destination, intent.getBundleExtra(EXTRA_NAVIGATION_ARGS))
-            } catch (e: IllegalStateException) {
-                // swallow for now, this happens when the MainActivity is first created?
-            }
+        val requested = if (intent.hasExtra(EXTRA_NAVIGATION_DESTINATION)) {
+            RequestedDestination(
+                intent.getIntExtra(EXTRA_NAVIGATION_DESTINATION, 0),
+                intent.getBundleExtra(EXTRA_NAVIGATION_ARGS)
+            )
+        } else {
+            null
+        }
+        destinationToOpen(requested, hasSavedState, deliveredWhileWaiting, restoredPending)?.let {
+            navigateToDestination(intent, it)
         }
         val action = intent.action
         val extras = intent.extras
@@ -631,6 +737,11 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         } else if (extras != null && extras.containsKey(MainActivityExt.NOTIFICATION_ACTION_KEY)) {
             handleFirebaseAction(extras)
         }
+    }
+
+    private fun showPendingCrashReport() {
+        pendingCrashReport = false
+        checkAlerts()
     }
 
     private fun checkAlerts() {
@@ -813,6 +924,20 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             // manager has saved state, and clearing first lost the one-time
             // explainer outright (2026-09-16 emulator upgrade test).
             pendingCutoverUpgradeNotice = !CutoverSyncNoticeDialogFragment.showOnce(this)
+        }
+
+        // Posted: the unlock calls this before it either swaps the content in or leaves for the
+        // backup reminder and finishes, and showing the sheet deletes the trace. Left for the
+        // next launch if this screen is going away, and for onResume if the app went to the
+        // background meanwhile (the sheet would wait for a resume that can lock first).
+        if (pendingCrashReport) {
+            window.decorView.post {
+                if (pendingCrashReport && !isFinishing && !isDestroyed && !lockScreenDisplayed &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                ) {
+                    showPendingCrashReport()
+                }
+            }
         }
 
         retrySdkBindPendingSheet()

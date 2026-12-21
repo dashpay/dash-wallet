@@ -45,7 +45,7 @@ import org.bitcoinj.core.Address
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.ECKey
 import org.bitcoinj.core.InsufficientMoneyException
-import org.bitcoinj.core.Transaction
+import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.wallet.FriendChainAccess
 import org.bitcoinj.wallet.SendRequest
 import org.bitcoinj.wallet.Wallet
@@ -63,7 +63,6 @@ import org.robolectric.annotation.Config
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.function.Consumer
 import kotlin.concurrent.thread
 
 /**
@@ -198,7 +197,8 @@ class SendCoinsViewModelContactResubmitTest {
         runner: SendCoinsTaskRunner,
         provider: ContactPaymentAddressProvider = provider(chain),
         gate: LookupGate = LookupGate(),
-        dryRunFails: Boolean = false
+        dryRunFails: Boolean = false,
+        identityReadFailure: Exception? = null
     ): SendCoinsViewModel {
         val wallet = mockk<Wallet>(relaxed = true) {
             every { currentReceiveAddress() } returns Address.fromKey(params, ECKey())
@@ -215,6 +215,11 @@ class SendCoinsViewModelContactResubmitTest {
         }
         val identityRepository = mockk<IdentityRepository>(relaxed = true) {
             coEvery { hasIdentity() } returns true
+            if (identityReadFailure != null) {
+                coEvery { hasIdentityPreservingErrors() } throws identityReadFailure
+            } else {
+                coEvery { hasIdentityPreservingErrors() } returns true
+            }
             coEvery { hasUsername() } returns true
             coEvery { getUsername() } returns "me"
         }
@@ -267,7 +272,6 @@ class SendCoinsViewModelContactResubmitTest {
             runner.sendCoins(
                 any<SendRequest>(),
                 any<Boolean>(),
-                any<Consumer<Transaction>>(),
                 any<String>(),
                 any<Address>(),
                 any<Wallet>(),
@@ -277,9 +281,9 @@ class SendCoinsViewModelContactResubmitTest {
             )
         } coAnswers {
             @Suppress("UNCHECKED_CAST")
-            val onBroadcast = args[7] as ((String?) -> Unit)?
+            val onBroadcast = args[6] as ((String?) -> Unit)?
             val first = synchronized(sends) {
-                sends.recipients += args[4] as Address?
+                sends.recipients += args[3] as Address?
                 sends.recipients.size == 1
             }
             if (first) {
@@ -287,7 +291,7 @@ class SendCoinsViewModelContactResubmitTest {
                 check(releaseFirst.await(10, TimeUnit.SECONDS)) { "first send never released" }
             }
             onBroadcast?.invoke("bb".repeat(32))
-            mockk<Transaction>(relaxed = true)
+            Sha256Hash.wrap("bb".repeat(32))
         }
         return runner
     }
@@ -301,7 +305,6 @@ class SendCoinsViewModelContactResubmitTest {
             runner.sendCoins(
                 any<SendRequest>(),
                 any<Boolean>(),
-                any<Consumer<Transaction>>(),
                 any<String>(),
                 any<Address>(),
                 any<Wallet>(),
@@ -311,10 +314,10 @@ class SendCoinsViewModelContactResubmitTest {
             )
         } coAnswers {
             @Suppress("UNCHECKED_CAST")
-            val onBroadcast = args[7] as ((String?) -> Unit)?
-            synchronized(sends) { sends.recipients += args[4] as Address? }
+            val onBroadcast = args[6] as ((String?) -> Unit)?
+            synchronized(sends) { sends.recipients += args[3] as Address? }
             onBroadcast?.invoke("cc".repeat(32))
-            mockk<Transaction>(relaxed = true)
+            Sha256Hash.wrap("bb".repeat(32))
         }
         return runner
     }
@@ -336,7 +339,6 @@ class SendCoinsViewModelContactResubmitTest {
             runner.sendCoins(
                 any<SendRequest>(),
                 any<Boolean>(),
-                any<Consumer<Transaction>>(),
                 any<String>(),
                 any<Address>(),
                 any<Wallet>(),
@@ -346,13 +348,13 @@ class SendCoinsViewModelContactResubmitTest {
             )
         } coAnswers {
             @Suppress("UNCHECKED_CAST")
-            val onBroadcast = args[7] as ((String?) -> Unit)?
-            sends.recipients += args[4] as Address?
+            val onBroadcast = args[6] as ((String?) -> Unit)?
+            sends.recipients += args[3] as Address?
             if (sends.recipients.size == 1) {
                 onBroadcast?.invoke("aa".repeat(32))
                 throw failure()
             }
-            mockk<Transaction>(relaxed = true)
+            Sha256Hash.wrap("bb".repeat(32))
         }
         return runner
     }
@@ -422,7 +424,6 @@ class SendCoinsViewModelContactResubmitTest {
             runner.sendCoins(
                 any<SendRequest>(),
                 any<Boolean>(),
-                any<Consumer<Transaction>>(),
                 any<String>(),
                 any<Address>(),
                 match<Wallet> { it === viewModel.wallet },
@@ -678,6 +679,39 @@ class SendCoinsViewModelContactResubmitTest {
     }
 
     @Test
+    fun contactScreenInit_identityUnreadable_showsTheIdentityError_andNothingIsSendable() {
+        // hasIdentity reads an unreadable stored id as "no identity", which would pay the link's
+        // own address instead of the contact's: an unreadable one resolves nothing.
+        val chain = FakeDashjChain(keys)
+        val sends = Sends()
+        val unreadable = java.io.IOException("identity store unreadable")
+        val viewModel = buildViewModel(chain, succeedingRunner(sends), identityReadFailure = unreadable)
+
+        var shown: SendException? = null
+        runBlocking {
+            try {
+                viewModel.initPaymentIntent(PaymentIntent.fromUserId(contactUserId))
+            } catch (ex: SendException) {
+                shown = ex
+            }
+        }
+
+        val error = requireNotNull(shown) { "the screen shows the identity error" }
+        assertTrue(
+            "the read failure is kept as the cause",
+            generateSequence(error.cause) { it.cause }.any {
+                it is java.io.IOException && it.message == unreadable.message
+            }
+        )
+        assertFalse(viewModel.everythingPlausible())
+        assertThrows(PayeeNotResolvedException::class.java) {
+            runBlocking { viewModel.signAndSendPayment(Coin.COIN, null) }
+        }
+        assertTrue("nothing was sent", sends.recipients.isEmpty())
+        assertTrue("no address was marked", chain.marks.isEmpty())
+    }
+
+    @Test
     fun contactScreenInit_lookupCancelled_cancellationPropagates() {
         val chain = FakeDashjChain(keys)
         val viewModel = buildViewModel(
@@ -768,7 +802,7 @@ class SendCoinsViewModelContactResubmitTest {
 
         // The send is held after it read its snapshot, before its claim.
         sendBuildGate.armed.set(true)
-        var outcome: Result<Transaction>? = null
+        var outcome: Result<Sha256Hash>? = null
         val send = thread {
             outcome = runCatching { runBlocking { viewModel.signAndSendPayment(Coin.COIN, null) } }
         }

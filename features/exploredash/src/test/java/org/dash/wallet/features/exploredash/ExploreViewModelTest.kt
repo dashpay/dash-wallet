@@ -18,6 +18,8 @@
 package org.dash.wallet.features.exploredash
 
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule
+import androidx.paging.PagingSource
+import androidx.paging.PagingState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -55,7 +57,35 @@ import org.junit.Test
 import org.junit.rules.TestRule
 import org.junit.rules.TestWatcher
 import org.junit.runner.Description
+import org.mockito.Mockito
 import org.mockito.kotlin.*
+import org.mockito.stubbing.Answer
+
+/**
+ * A pager asks its factory for a new [PagingSource] on every refresh and fails when it gets the one it had
+ * (a mock's null both times). That failure is thrown on the test Main dispatcher after the test has ended, and
+ * the next test to use runTest reports it. So every unstubbed paging call gets a new, empty source.
+ * The result counts are suspend functions, for which the default answer is null, not 0: the view model
+ * unboxes it on its worker scope and the NPE surfaces in a later test the same way, so they answer 0.
+ */
+private val freshPagingSources = Answer<Any?> { invocation ->
+    if (PagingSource::class.java.isAssignableFrom(invocation.method.returnType)) {
+        EmptyPagingSource<Any>()
+    } else if (invocation.method.name.let { it.endsWith("ResultCount") || it.endsWith("ResultsCount") }) {
+        0
+    } else {
+        Mockito.RETURNS_DEFAULTS.answer(invocation)
+    }
+}
+
+private fun mockDataSource(stubbing: KStubbing<ExploreDataSource>.(ExploreDataSource) -> Unit = {}): ExploreDataSource =
+    Mockito.mock(ExploreDataSource::class.java, freshPagingSources).also { KStubbing(it).stubbing(it) }
+
+private class EmptyPagingSource<T : Any> : PagingSource<Int, T>() {
+    override fun getRefreshKey(state: PagingState<Int, T>): Int? = null
+    override suspend fun load(params: LoadParams<Int>): LoadResult<Int, T> =
+        LoadResult.Page(data = emptyList(), prevKey = null, nextKey = null)
+}
 
 @ExperimentalCoroutinesApi
 class MainCoroutineRule(
@@ -286,7 +316,7 @@ class ExploreViewModelTest {
         runBlocking {
             val territory = "Texas"
             val dataSource =
-                mock<ExploreDataSource> {
+                mockDataSource {
                     on { observePhysicalMerchants(eq(""), eq(territory), eq(""), any(), any(), any(), any()) } doReturn
                         flow { emit(merchants.filter { it.territory == territory }) }
                 }
@@ -338,7 +368,7 @@ class ExploreViewModelTest {
             val bounds = GeoBounds.noBounds.apply { zoomLevel = ExploreViewModel.MIN_ZOOM_LEVEL + 1 }
 
             val dataSource =
-                mock<ExploreDataSource> {
+                mockDataSource {
                     on {
                         observePhysicalMerchants(eq(query), eq(""), eq(PaymentMethod.DASH), any(), any(), any(), any())
                     } doReturn
@@ -404,7 +434,7 @@ class ExploreViewModelTest {
             val territory = "Louisiana"
 
             val dataSource =
-                mock<ExploreDataSource> {
+                mockDataSource {
                     on {
                         observePhysicalMerchants(eq(query), eq(territory), eq(""), any(), any(), any(), any())
                     } doReturn flow {
@@ -476,7 +506,7 @@ class ExploreViewModelTest {
                 )
 
             val dataSource =
-                mock<ExploreDataSource> {
+                mockDataSource {
                     on { observePhysicalMerchants(eq(""), eq(""), eq(""), any(), any(), any(), any()) } doReturn
                         flow {
                             emit(
@@ -548,7 +578,7 @@ class ExploreViewModelTest {
         runBlocking {
             val physicalLocations = merchants.filter { it.type == MerchantType.PHYSICAL }
             val dataSource =
-                mock<ExploreDataSource> {
+                mockDataSource {
                     onBlocking {
                         observeMerchantLocations(any(), any(), any(), any(), any(), any(), any(), any())
                     } doReturn flow { emit(physicalLocations) }
@@ -610,7 +640,7 @@ class ExploreViewModelTest {
             )
             val physicalLocations = merchants.filter { it.type == MerchantType.PHYSICAL }
             val dataSource =
-                mock<ExploreDataSource> {
+                mockDataSource {
                     onBlocking {
                         observeMerchantLocations(any(), any(), any(), any(), any(), any(), any(), any())
                     } doReturn flow { emit(physicalLocations) }
@@ -727,7 +757,7 @@ class ExploreViewModelTest {
         // details screen is opened instead.
         runBlocking {
             val dataSource =
-                mock<ExploreDataSource> {
+                mockDataSource {
                     onBlocking {
                         observeMerchantLocations(any(), any(), any(), any(), any(), any(), any(), any())
                     } doReturn flow { emit(listOf(addressLessLocation(1), addressLessLocation(2))) }
@@ -751,7 +781,7 @@ class ExploreViewModelTest {
                 territory = "Alabama"
             }
             val dataSource =
-                mock<ExploreDataSource> {
+                mockDataSource {
                     onBlocking {
                         observeMerchantLocations(any(), any(), any(), any(), any(), any(), any(), any())
                     } doReturn flow { emit(listOf(addressLessLocation(2), readable)) }
@@ -772,7 +802,7 @@ class ExploreViewModelTest {
         // It used to fall through to the all-locations screen (which the seeded noBounds query
         // then filled with every location of the chain).
         runBlocking {
-            val dataSource = mock<ExploreDataSource>()
+            val dataSource = mockDataSource()
             val viewModel = viewModelWithLocationDisabled(dataSource)
             viewModel.setFilterMode(FilterMode.Online)
             val chain = multiLocationChain()
@@ -802,7 +832,7 @@ class ExploreViewModelTest {
         runBlocking {
             val physicalLocations = merchants.filter { it.type == MerchantType.PHYSICAL }
             val dataSource =
-                mock<ExploreDataSource> {
+                mockDataSource {
                     onBlocking {
                         observeMerchantLocations(any(), any(), any(), any(), any(), any(), any(), any())
                     } doReturn flow { emit(physicalLocations) }
@@ -837,7 +867,7 @@ class ExploreViewModelTest {
             )
             val physicalLocations = merchants.filter { it.type == MerchantType.PHYSICAL }
             val dataSource =
-                mock<ExploreDataSource> {
+                mockDataSource {
                     onBlocking {
                         observeMerchantLocations(any(), any(), any(), any(), any(), any(), any(), any())
                     } doReturn flow { emit(physicalLocations) }
@@ -920,7 +950,7 @@ class ExploreViewModelTest {
             )
             val physicalLocations = merchants.filter { it.type == MerchantType.PHYSICAL }
             val dataSource =
-                mock<ExploreDataSource> {
+                mockDataSource {
                     onBlocking {
                         observeMerchantLocations(any(), any(), any(), any(), any(), any(), any(), any())
                     } doReturn flow { emit(physicalLocations) }
@@ -986,7 +1016,7 @@ class ExploreViewModelTest {
             val locationMock = mock<UserLocationStateInt> {
                 onBlocking { getCountryCodeFromLocation() } doReturn "US"
             }
-            val dataSource = mock<ExploreDataSource>()
+            val dataSource = mockDataSource()
             val dataSyncStatus = mock<DataSyncStatusService> {
                 on { getSyncProgressFlow() } doReturn flow { emit(Resource.loading(50.0)) }
                 on { hasObservedLastError() } doReturn flow { emit(false) }

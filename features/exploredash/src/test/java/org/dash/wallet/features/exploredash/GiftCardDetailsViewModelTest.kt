@@ -1,0 +1,335 @@
+/*
+ * Copyright (c) 2026. Dash Core Group.
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package org.dash.wallet.features.exploredash
+
+import androidx.lifecycle.viewModelScope
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.dash.wallet.common.data.ServiceName
+import org.dash.wallet.common.data.TxId
+import org.dash.wallet.common.data.entity.GiftCard
+import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.services.TransactionMetadataProvider
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
+import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
+import org.dash.wallet.features.exploredash.repository.CTXSpendException
+import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
+import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
+import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
+import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardDetailsViewModel
+import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.IOException
+
+/** How the details sheet's view model treats an order CTX has closed without a card. */
+@ExperimentalCoroutinesApi
+class GiftCardDetailsViewModelTest {
+    private val dispatcher = StandardTestDispatcher()
+    private val txId = "00".repeat(32)
+    private val orderId = "order-1"
+
+    // No number and no link yet, so the sheet polls the provider for this card
+    private val pendingCard = GiftCard.fromHex(txId, merchantName = "Brinker", price = 5.0, note = orderId)
+
+    private val giftCardDao = mockk<GiftCardDao> {
+        every { observeCardForTransaction(any()) } returns flowOf(listOf(pendingCard))
+        coEvery { getCardForTransaction(any()) } returns listOf(pendingCard)
+    }
+    private val metadata = mockk<TransactionMetadata> {
+        every { service } returns ServiceName.CTXSpend
+    }
+    private val metadataProvider = mockk<TransactionMetadataProvider> {
+        every { observeTransactionMetadata(any<TxId>()) } returns emptyFlow()
+        coEvery { getTransactionMetadata(any<TxId>()) } returns metadata
+    }
+    private val ctxRepository = mockk<CTXSpendRepository> {
+        coEvery { getCTXSpendEmail() } returns "buyer@example.com"
+        coEvery { isUserSignedIn() } returns true
+    }
+
+    private val piggyCardsRepository = mockk<PiggyCardsRepository>(relaxed = true)
+    private val cardsRelayRepository = mockk<CardsRelayRepository>(relaxed = true)
+
+    // No purchase was timed: a delivered card logs no purchase time
+    private val ctxSpendConfig = mockk<CTXSpendConfig>(relaxed = true) {
+        coEvery { get(CTXSpendConfig.PREFS_LAST_PURCHASE_START) } returns null
+    }
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(dispatcher)
+    }
+
+    private val viewModels = mutableListOf<GiftCardDetailsViewModel>()
+
+    @After
+    fun tearDown() {
+        // A view model that is still polling would answer into the next test
+        viewModels.forEach { it.viewModelScope.cancel() }
+        Thread.sleep(100)
+        Dispatchers.resetMain()
+    }
+
+    private fun viewModel() = GiftCardDetailsViewModel(
+        mockk(relaxed = true),
+        mockk(relaxed = true),
+        giftCardDao,
+        metadataProvider,
+        mockk(relaxed = true),
+        ctxRepository,
+        piggyCardsRepository,
+        cardsRelayRepository,
+        mockk(relaxed = true),
+        ctxSpendConfig
+    ).also { viewModels.add(it) }
+
+    private fun answerWith(status: GiftCardStatus) {
+        coEvery { ctxRepository.getGiftCard(orderId) } returns listOf(
+            GiftCardInfo(orderId, merchantName = "Brinker", status = status, paymentId = "payment-1")
+        )
+    }
+
+    /**
+     * The ticker waits in virtual time, but a poll reads the provider on an IO thread and resumes in
+     * real time. Stepping both together means a poll that resumes late still has its next delay
+     * reached, so a ticker that is still running always polls again within a few steps.
+     */
+    private fun TestScope.step(times: Int = 1) = repeat(times) {
+        advanceTimeBy(100)
+        runCurrent()
+        Thread.sleep(10)
+        runCurrent()
+    }
+
+    private fun TestScope.awaitState(viewModel: GiftCardDetailsViewModel, done: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 5_000
+        while (!done() && System.currentTimeMillis() < deadline) {
+            step()
+        }
+        assertTrue("state was ${viewModel.uiState.value}", done())
+    }
+
+    private fun TestScope.firstAnswer(status: GiftCardStatus): GiftCardDetailsViewModel {
+        answerWith(status)
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == status }
+        return viewModel
+    }
+
+    private fun TestScope.assertOrderEnded(viewModel: GiftCardDetailsViewModel, messageId: Int) {
+        val state = viewModel.uiState.value
+        val error = state.error as CTXSpendException
+
+        // Shown on the first answer, not after the wait limit that an unpaid order has
+        assertEquals(1, state.queries)
+        assertTrue(state.hasOrderEnded)
+        assertTrue(state.pollingStopped)
+        assertEquals(messageId, error.resourceString?.resourceId)
+        // The message sends the buyer to CTX Support, so the report has to reach CTX
+        assertEquals(ServiceName.CTXSpend, error.serviceName)
+
+        // Sixteen more poll periods pass without another read
+        step(80)
+        assertEquals(1, viewModel.uiState.value.queries)
+        coVerify(exactly = 1) { ctxRepository.getGiftCard(orderId) }
+    }
+
+    @Test
+    fun anExpiredOrder_endsWithItsOwnMessage_andStopsPolling() = runTest(dispatcher) {
+        val viewModel = firstAnswer(GiftCardStatus.EXPIRED)
+
+        assertOrderEnded(viewModel, R.string.gift_card_expired)
+    }
+
+    @Test
+    fun anExpiredOrder_staysEnded_whenTheSheetIsCreatedAgain() = runTest(dispatcher) {
+        val viewModel = firstAnswer(GiftCardStatus.EXPIRED)
+
+        // A rotation creates the sheet's view again, which calls init on the same view model
+        viewModel.init(txId)
+        step(40)
+
+        assertTrue(viewModel.uiState.value.pollingStopped)
+        assertOrderEnded(viewModel, R.string.gift_card_expired)
+    }
+
+    @Test
+    fun anExpiredOrder_staysEnded_whenItsRowChangesWithoutCardDetails() = runTest(dispatcher) {
+        val rows = MutableStateFlow(listOf(pendingCard))
+        every { giftCardDao.observeCardForTransaction(any()) } returns rows
+        val viewModel = firstAnswer(GiftCardStatus.EXPIRED)
+
+        // A restore fills in the merchant name; the card still has no number or link
+        rows.value = listOf(GiftCard.fromHex(txId, merchantName = "Brinker International", price = 5.0, note = orderId))
+        step(40)
+
+        assertTrue(viewModel.uiState.value.pollingStopped)
+        assertOrderEnded(viewModel, R.string.gift_card_expired)
+    }
+
+    @Test
+    fun aRejectedOrder_endsWithItsOwnMessage_andStopsPolling() = runTest(dispatcher) {
+        val viewModel = firstAnswer(GiftCardStatus.REJECTED)
+
+        assertOrderEnded(viewModel, R.string.gift_card_rejected)
+    }
+
+    @Test
+    fun anOrderStillUnpaid_keepsPolling_andHasNotEnded() = runTest(dispatcher) {
+        val viewModel = firstAnswer(GiftCardStatus.UNPAID)
+
+        assertEquals(false, viewModel.uiState.value.hasOrderEnded)
+        assertEquals(false, viewModel.uiState.value.pollingStopped)
+
+        awaitState(viewModel) { viewModel.uiState.value.queries >= 3 }
+    }
+
+    @Test
+    fun aRestoredCtxCard_withoutAnOrderId_isAskedForByTransactionId() = runTest(dispatcher) {
+        // Restoring a wallet brings the card back without its order id
+        val restoredCard = GiftCard.fromHex(txId, merchantName = "Brinker", price = 5.0)
+        every { giftCardDao.observeCardForTransaction(any()) } returns flowOf(listOf(restoredCard))
+        coEvery { giftCardDao.getCardForTransaction(any()) } returns listOf(restoredCard)
+        coEvery { ctxRepository.getGiftCardByTxId(any()) } returns listOf(
+            GiftCardInfo(orderId, merchantName = "Brinker", status = GiftCardStatus.EXPIRED, paymentId = "payment-1")
+        )
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.EXPIRED }
+
+        assertTrue(viewModel.uiState.value.hasOrderEnded)
+        coVerify(exactly = 0) { ctxRepository.getGiftCard(any()) }
+    }
+
+    @Test
+    fun aRestoredCard_ofAnotherProvider_withoutAnOrderId_isNotPolled() = runTest(dispatcher) {
+        val restoredCard = GiftCard.fromHex(txId, merchantName = "Brinker", price = 5.0)
+        every { giftCardDao.observeCardForTransaction(any()) } returns flowOf(listOf(restoredCard))
+        every { metadata.service } returns ServiceName.PiggyCards
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        step(40)
+
+        assertEquals(0, viewModel.uiState.value.queries)
+        assertEquals(null, viewModel.uiState.value.status)
+        assertEquals(null, viewModel.uiState.value.error)
+        coVerify(exactly = 0) { piggyCardsRepository.getGiftCard(any()) }
+        coVerify(exactly = 0) { piggyCardsRepository.getGiftCardByTxId(any()) }
+        coVerify(exactly = 0) { ctxRepository.getGiftCard(any()) }
+        coVerify(exactly = 0) { ctxRepository.getGiftCardByTxId(any()) }
+    }
+
+    @Test
+    fun withoutACtxLogin_pollingStopsWithTheLoginMessage_beforeAnyOrderStatus() = runTest(dispatcher) {
+        coEvery { ctxRepository.isUserSignedIn() } returns false
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.pollingStopped }
+
+        val state = viewModel.uiState.value
+        assertEquals(null, state.status)
+        assertEquals(
+            R.string.log_in_to_ctxspend_account,
+            (state.error as CTXSpendException).resourceString?.resourceId
+        )
+        coVerify(exactly = 0) { ctxRepository.getGiftCard(any()) }
+    }
+
+    @Test
+    fun whenCtxCannotBeReached_pollingStopsWithTheFailure_afterItsRetries() = runTest(dispatcher) {
+        val failure = IOException("no route to host")
+        coEvery { ctxRepository.getGiftCard(orderId) } throws failure
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        // the stop and its error are published one after the other, so wait for both
+        awaitState(viewModel) { viewModel.uiState.value.pollingStopped && viewModel.uiState.value.error != null }
+
+        assertEquals(null, viewModel.uiState.value.status)
+        assertEquals(failure, viewModel.uiState.value.error)
+        // the first try and its three retries
+        coVerify(exactly = 4) { ctxRepository.getGiftCard(orderId) }
+    }
+
+    @Test
+    fun aCardThatArrivesAfterPollingStopped_clearsTheErrorThatStoppedIt() = runTest(dispatcher) {
+        // The card's details can arrive from the network while the sheet is open
+        val cards = MutableStateFlow(listOf(pendingCard))
+        every { giftCardDao.observeCardForTransaction(any()) } returns cards
+        coEvery { ctxRepository.isUserSignedIn() } returns false
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.pollingStopped }
+        assertTrue(viewModel.uiState.value.error != null)
+
+        cards.value = listOf(pendingCard.copyCard(number = "6016237254460026236"))
+        awaitState(viewModel) { viewModel.uiState.value.giftCard?.number != null }
+
+        assertEquals(null, viewModel.uiState.value.error)
+    }
+
+    @Test
+    fun aCardsRelayOrderWithCardsRefunded_showsTheRefundNotice() = runTest(dispatcher) {
+        every { metadata.service } returns ServiceName.CardsRelay
+        coEvery { cardsRelayRepository.getAccountEmail() } returns "buyer@example.com"
+        coEvery { cardsRelayRepository.isUserSignedIn() } returns true
+        // One card of the order could not be issued; the one that was has no number yet
+        coEvery { cardsRelayRepository.getGiftCard(orderId) } returns listOf(
+            GiftCardInfo(
+                orderId,
+                status = GiftCardStatus.FULFILLED,
+                cardNumber = null,
+                partialRefundCards = 1,
+                partialRefundStatus = "REFUND_PENDING"
+            )
+        )
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
+
+        val notice = viewModel.uiState.value.notice
+        assertNotNull(notice)
+        assertEquals(R.string.gift_card_partial_refund_pending, notice?.resourceId)
+    }
+}
