@@ -44,10 +44,13 @@ import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
+import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
 import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
 import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardDetailsViewModel
+import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -80,6 +83,12 @@ class GiftCardDetailsViewModelTest {
     }
 
     private val piggyCardsRepository = mockk<PiggyCardsRepository>(relaxed = true)
+    private val cardsRelayRepository = mockk<CardsRelayRepository>(relaxed = true)
+
+    // No purchase was timed: a delivered card logs no purchase time
+    private val ctxSpendConfig = mockk<CTXSpendConfig>(relaxed = true) {
+        coEvery { get(CTXSpendConfig.PREFS_LAST_PURCHASE_START) } returns null
+    }
 
     @Before
     fun setUp() {
@@ -104,9 +113,9 @@ class GiftCardDetailsViewModelTest {
         mockk(relaxed = true),
         ctxRepository,
         piggyCardsRepository,
+        cardsRelayRepository,
         mockk(relaxed = true),
-        mockk(relaxed = true),
-        mockk(relaxed = true)
+        ctxSpendConfig
     ).also { viewModels.add(it) }
 
     private fun answerWith(status: GiftCardStatus) {
@@ -297,5 +306,30 @@ class GiftCardDetailsViewModelTest {
         awaitState(viewModel) { viewModel.uiState.value.giftCard?.number != null }
 
         assertEquals(null, viewModel.uiState.value.error)
+    }
+
+    @Test
+    fun aCardsRelayOrderWithCardsRefunded_showsTheRefundNotice() = runTest(dispatcher) {
+        every { metadata.service } returns ServiceName.CardsRelay
+        coEvery { cardsRelayRepository.getAccountEmail() } returns "buyer@example.com"
+        coEvery { cardsRelayRepository.isUserSignedIn() } returns true
+        // One card of the order could not be issued; the one that was has no number yet
+        coEvery { cardsRelayRepository.getGiftCard(orderId) } returns listOf(
+            GiftCardInfo(
+                orderId,
+                status = GiftCardStatus.FULFILLED,
+                cardNumber = null,
+                partialRefundCards = 1,
+                partialRefundStatus = "REFUND_PENDING"
+            )
+        )
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
+
+        val notice = viewModel.uiState.value.notice
+        assertNotNull(notice)
+        assertEquals(R.string.gift_card_partial_refund_pending, notice?.resourceId)
     }
 }
