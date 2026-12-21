@@ -1,11 +1,11 @@
 # txMetadata migration plan for `feat/kotlin-sdk-phase-2`
 
-**Updated:** 2026-12-20
+**Updated:** 2026-12-21
 
 **Target:** Replace `org.dashj.platform` txMetadata reads and writes with the pinned Kotlin SDK, preserve existing encrypted documents, and restore every document for an identity. This is the txMetadata work needed for [dash-wallet #1540](https://github.com/dashpay/dash-wallet/issues/1540) and [#1541](https://github.com/dashpay/dash-wallet/issues/1541).
 
-**Release status** — [PR #1859](https://github.com/dashpay/dash-wallet/pull/1859) stays in draft for
-[independent QA of eight Run 71 fixes](tx-metadata-run-71-retest.md) and durable SDK recovery.
+**Review status** — [PR #1859](https://github.com/dashpay/dash-wallet/pull/1859) is ready for review.
+[Independent QA of eight Run 71 fixes](tx-metadata-run-71-retest.md) and durable SDK recovery remain open.
 The branch includes [wallet PR #1834](https://github.com/dashpay/dash-wallet/pull/1834).
 Both directions of Android compatibility passed on testnet. Restore uses int05
 `startAfter`, wallet-derived keys and atomic Room imports. Publishing uses
@@ -44,7 +44,7 @@ the test conditions. Independent QA should record its own build and results.
 | [TM-06, 08, 12](#tm-06-tm-08-and-tm-12-synthetic-gift-cards-2026-12-19) and [TM-07](#tm-07-weekly-scheduling-2026-12-19) | Filters, all 19 decoded fields, diagnostic privacy and scheduling passed, including the expired weekly interval. | Live protobuf and controlled CBOR passed. Archived CBOR with known plaintext is still unavailable. Room does not store `otherData`. |
 | [TM-09–10](#tm-09-and-tm-10-edit-fixtures-2026-12-18) and [TM-11](#tm-11c-and-tm-11d-reset-and-wallet-isolation-2026-12-18) | Tied edits, edits during publish, [memo clearing and reset](#run-71-memo-clear-and-reset-2026-12-18), interruption between batches and fresh-wallet isolation passed. | TM-11d still needs a second registered owner with encrypted history. |
 | [TM-13–16](#tm-13-through-tm-16-restore-rerun-2026-12-19) | Controlled pagination, interrupted imports, historical repair and isolated retries passed. | [Live pagination](#int05-mainnet-cursor-verification-2026-12-14) was verified separately. |
-| [TM-17–20](#tm-17-through-tm-20-on-testnet-2026-12-19) and TM-21 | TM-17–19 completed once per batch. TM-20 kept four edits and the journal pending after a completed lookup found no match. | TM-20 verified safe retention only. TM-21 requires [durable signed-transition replay](https://github.com/HashEngineering/dash-wallet-qa/blob/599b4f91eac45493ad8fc77d693f2ec0d3f7a7c1/docs/missing-kotlin-sdk/document-create-replay/dash-wallet.md) and wallet integration. Older hash-only journals still need a positive match. |
+| [TM-17–20](#tm-17-through-tm-20-on-testnet-2026-12-19) and TM-21 | TM-17–19 completed once per batch. TM-20 kept four edits and the journal pending after a completed lookup found no match. | TM-20 verified safe retention only. TM-21 requires [single-document recovery](https://github.com/HashEngineering/dash-wallet-qa/blob/fb54d24aeab5c812aa4193e3022221f6d29d5c6e/docs/missing-kotlin-sdk/document-create-replay/dash-wallet.md) and wallet integration. Older hash-only journals still need a positive match. |
 
 ## Current state and decisions
 
@@ -1147,6 +1147,9 @@ This exercises stored batch recovery. It cannot establish a single txMetadata co
 on testnet or recover an earlier hash-only receipt.
 
 ### Required Platform change and acceptance test
+
+[dash-wallet-qa PR #9](https://github.com/HashEngineering/dash-wallet-qa/pull/9) documents
+the SDK changes, the test-only patch and the restart cases for Kotlin and Swift.
 
 Reuse the pending-batch store and retry path for one wallet-managed document create.
 Preserve the single-document proof and confirmed ID. Lowering the count alone is
