@@ -414,11 +414,12 @@ class SdkTxContactResolver @Inject constructor(
                 val facts = dashjPayloadFacts(payload) ?: return@withContext null
                 val candidates = facts.outputAddresses.filterNotNull().distinct()
                 val known = HashSet<String>()
-                if (candidates.isNotEmpty()) {
-                    val placeholders = candidates.joinToString(",") { "?" }
-                    val args = ArrayList<Any?>(1 + candidates.size)
+                // Chunked under SQLite's 999-variable cap (walletId + 500).
+                for (chunk in candidates.chunked(ADDRESS_IN_CHUNK)) {
+                    val placeholders = chunk.joinToString(",") { "?" }
+                    val args = ArrayList<Any?>(1 + chunk.size)
                     args.add(walletId)
-                    args.addAll(candidates)
+                    args.addAll(chunk)
                     // This wallet's own accounts only: a contact's watch-only
                     // DIP-15 address is THEIR money, so paying it is a send.
                     sqlDb.query(
@@ -455,6 +456,9 @@ class SdkTxContactResolver @Inject constructor(
          * [SdkL1SendService].
          */
         internal const val ACCOUNT_TYPE_DASHPAY_EXTERNAL = 13
+
+        /** Addresses per `IN (…)` query in [selfTransferProofFor] — under SQLite's 999-variable cap. */
+        private const val ADDRESS_IN_CHUNK = 500
 
         /**
          * Per-chunk txid count of the [signedNetsFor] raw IN query: each chunk

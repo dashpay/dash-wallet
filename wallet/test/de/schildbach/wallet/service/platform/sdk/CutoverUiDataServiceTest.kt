@@ -5877,8 +5877,9 @@ class CutoverUiDataServiceTest {
         // change went to Standard BIP44 account 0. Two accounts touched → the
         // engine emitted two Detected events, incoming (change) first, then
         // outgoing (the whole input). Seeing both directions is not proof of a
-        // self-transfer: an output pays outside the wallet, so it is a send of
-        // the combined wallet net, and the change never notifies.
+        // self-transfer: an output pays outside the wallet, so the row is never
+        // "Internal", the change never notifies, and the SDK store's wallet-wide
+        // record makes it the send it is.
         val txid = displayHex(31)
         val store = mutableMapOf<String, TxDisplayCacheEntry>()
         val displayDao = statefulDisplayDao(store)
@@ -5906,20 +5907,20 @@ class CutoverUiDataServiceTest {
         runCurrent()
 
         assertEquals(1, store.size)
-        val row = store.getValue(txid)
-        assertEquals(resolve(R.string.transaction_row_status_sending), row.title)
-        assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
-        assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
-        assertEquals(-851_192_600L, row.valueSatoshis)
+        assertNotEquals(resolve(R.string.transaction_row_status_sent_internally), store.getValue(txid).title)
         assertTrue(notified.isEmpty()) // the change is not a coins-received push
 
-        // The SDK's definitive record lands with the fee: the row stays a send.
+        // The SDK's definitive record re-stamps the row as the send.
         source.records.value = listOf(
             record(firstByte = 31, net = -851_192_600L, fee = 22_600L, context = 1, direction = 1)
         )
         runCurrent()
-        assertEquals(resolve(R.string.transaction_row_status_sent), store.getValue(txid).title)
-        assertEquals(-851_170_000L, store.getValue(txid).valueSatoshis)
+        val row = store.getValue(txid)
+        assertEquals(resolve(R.string.transaction_row_status_sent), row.title)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
+        assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
+        assertEquals(-851_170_000L, row.valueSatoshis)
+        assertTrue(notified.isEmpty())
     }
 
     @Test
@@ -5946,16 +5947,22 @@ class CutoverUiDataServiceTest {
         events.emit(L1TxEvent.Detected(txid, 548_913_921L, null, contextCode = 0, directionCode = 0))
         runCurrent()
 
-        val row = store.getValue(txid)
-        assertEquals(resolve(R.string.transaction_row_status_sending), row.title)
-        assertEquals(-851_192_600L, row.valueSatoshis)
+        assertEquals(resolve(R.string.transaction_row_status_sending), store.getValue(txid).title)
+
+        source.records.value = listOf(
+            record(firstByte = 33, net = -851_192_600L, fee = 22_600L, context = 1, direction = 1)
+        )
+        runCurrent()
+        assertEquals(resolve(R.string.transaction_row_status_sent), store.getValue(txid).title)
+        assertEquals(-851_170_000L, store.getValue(txid).valueSatoshis)
     }
 
     @Test
-    fun engineEvent_unprovableSiblingPair_showsASendThenTheSnapshotProvesInternal() = runTest {
-        // The raw tx is not in the SDK store yet when the pair arrives: the row
-        // shows the money that left (a send of −fee), and the next snapshot pass
-        // proves the self-transfer and re-shapes it to "Internal".
+    fun engineEvent_unprovableSiblingPair_theFeeOnlySnapshotRecordMakesItInternal() = runTest {
+        // A genuine self-transfer whose raw tx is not in the SDK store yet when
+        // the pair arrives: the row stays the first sibling's until the store's
+        // record lands, whose net of exactly −fee proves the self-transfer —
+        // no in-memory marker, so a restart in between changes nothing.
         val txid = displayHex(34)
         val store = mutableMapOf<String, TxDisplayCacheEntry>()
         val displayDao = statefulDisplayDao(store)
@@ -5963,13 +5970,11 @@ class CutoverUiDataServiceTest {
         coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
         val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 8)
         val source = FakeSource(records = MutableStateFlow(emptyList()))
-        var proof: Boolean? = null
-        var probes = 0
 
         val service = buildService(
             source, configWithState("CUT_OVER"), backgroundScope,
             displayDao = displayDao, groupDao = groupDao, txEvents = events,
-            selfTransfer = { probes++; proof }
+            selfTransfer = { null }
         )
         service.start()
         runCurrent()
@@ -5981,18 +5986,12 @@ class CutoverUiDataServiceTest {
         runCurrent()
         assertEquals(resolve(R.string.transaction_row_status_sending), store.getValue(txid).title)
 
-        proof = true
         source.records.value = listOf(record(firstByte = 34, net = -146L, fee = 146L, context = 1, direction = 1))
         runCurrent()
         val row = store.getValue(txid)
         assertEquals(resolve(R.string.transaction_row_status_sent_internally), row.title)
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
-
-        // Proved once: a later pass doesn't probe again.
-        val probesAfterProof = probes
-        source.records.value = listOf(record(firstByte = 34, net = -146L, fee = 146L, context = 2, direction = 1))
-        runCurrent()
-        assertEquals(probesAfterProof, probes)
+        assertEquals(0, row.filterFlags)
     }
 
     @Test
@@ -6063,7 +6062,8 @@ class CutoverUiDataServiceTest {
             service.start()
             runCurrent()
 
-            source.records.value = listOf(record(firstByte = 35, net = -146L, fee = 146L, context = 2, direction = 1))
+            // Fee unknown: the net alone can't prove it, so the probe decides.
+            source.records.value = listOf(record(firstByte = 35, net = -146L, context = 2, direction = 1))
             runCurrent()
 
             assertEquals(
@@ -6071,6 +6071,48 @@ class CutoverUiDataServiceTest {
                 resolve(R.string.transaction_row_status_sent_internally),
                 store.getValue(txid).title
             )
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun snapshotOutgoingRecord_reStampsServiceTaggedMisreadSends() = runTest {
+        // A service tag (metadata decoration) says nothing of direction: a send
+        // shown as "Internal" (proved to pay outside the wallet) or as "Received"
+        // (the change sibling authored it) is re-stamped as a send, tag kept.
+        for ((firstByte, title) in listOf(
+            36 to resolve(R.string.transaction_row_status_sent_internally),
+            37 to resolve(R.string.transaction_row_status_received)
+        )) {
+            val txid = displayHex(firstByte)
+            val store = mutableMapOf(
+                txid to cacheEntry(rowId = txid, title = title, service = "CTX", filterFlags = 0)
+                    .copy(valueSatoshis = 548_913_921L, iconType = TxDisplayCacheEntry.ICON_INTERNAL)
+            )
+            val displayDao = statefulDisplayDao(store)
+            val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+            coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+            val source = FakeSource(records = MutableStateFlow(emptyList()))
+            val scope = kotlinx.coroutines.CoroutineScope(backgroundScope.coroutineContext + kotlinx.coroutines.Job())
+
+            val service = buildService(
+                source, configWithState("CUT_OVER"), scope,
+                displayDao = displayDao, groupDao = groupDao,
+                selfTransfer = { false }
+            )
+            service.start()
+            runCurrent()
+
+            source.records.value = listOf(
+                record(firstByte = firstByte, net = -851_192_600L, fee = 22_600L, context = 2, direction = 1)
+            )
+            runCurrent()
+
+            val row = store.getValue(txid)
+            assertEquals(title, resolve(R.string.transaction_row_status_sent), row.title)
+            assertEquals(title, TxDisplayCacheEntry.ICON_SENT, row.iconType)
+            assertEquals(title, -851_170_000L, row.valueSatoshis)
+            assertEquals(title, "CTX", row.service)
             scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
         }
     }

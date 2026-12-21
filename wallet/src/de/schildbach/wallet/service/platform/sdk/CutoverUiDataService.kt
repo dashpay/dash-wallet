@@ -1101,8 +1101,7 @@ internal fun planL1DisplaySync(
     // re-shape: an INTERNAL-direction record (either the SDK's own classification or
     // the event pipeline's proved sibling-pair reshape, see
     // [CutoverUiDataService.seenEventDirections]) corrects a plain cached row to the
-    // internal/transfer shape regardless of feed. The event pipeline passes true for
-    // a sibling pair's COMBINED record: it is the wallet-wide net, not one account's.
+    // internal/transfer shape regardless of feed.
     restampFromDefinitiveRecord: Boolean = true,
     // The asset-lock `statusRaw` per funding-lock txid (the max over its outpoints;
     // null = no lock row), read app-side before this pure planner runs. A txid is
@@ -1116,8 +1115,9 @@ internal fun planL1DisplaySync(
     shieldRecipientByTxid: Map<String, String?> = emptyMap(),
     // Txids proved NOT to be self-transfers (an output pays outside the wallet),
     // read app-side before this pure planner runs. A cached "Internal" row for one
-    // of them is a send the both-siblings rule mislabelled, and a definitive
-    // OUTGOING record may re-stamp it like a plain row. Empty = no proof read.
+    // of them is a send the old both-siblings rule mislabelled, and a definitive
+    // OUTGOING record re-stamps it like a plain row (a service-tagged one too).
+    // Empty = no proof read.
     provenSendTxids: Set<String> = emptySet()
 ): L1DisplaySyncPlan {
     val inserts = mutableListOf<TxDisplayCacheEntry>()
@@ -1311,7 +1311,34 @@ internal fun planL1DisplaySync(
         // fills a row that still has none.
         updated = withStoredRate(updated, storedRateByTxid[record.txidHex])
         if (serviceClassified) {
-            // Status transitions only (see the guard split above).
+            // Status transitions only (see the guard split above) — except a
+            // row whose DIRECTION the definitive record contradicts: a send
+            // shown as "Received" (the change sibling authored it) or as a
+            // proved-mislabelled "Internal" ([provenSendTxids]). The service
+            // tag is decoration; it says nothing of direction or amount.
+            val serviceSendMisread = restampFromDefinitiveRecord &&
+                record.direction == L1TxUiDirection.OUTGOING &&
+                record.netAmountDuffs != 0L &&
+                kindByTxid[record.txidHex] == null &&
+                contact == null &&
+                updated.contactUserId == null &&
+                (
+                    updated.title == resolve(R.string.transaction_row_status_received) ||
+                        (
+                            record.txidHex in provenSendTxids &&
+                                updated.title == resolve(R.string.transaction_row_status_sent_internally)
+                            )
+                    )
+            if (serviceSendMisread) {
+                updated = updated.copy(
+                    title = resolve(plan.titleRes),
+                    iconType = plan.iconType,
+                    iconBgType = plan.iconBgType,
+                    filterFlags = plan.filterFlags,
+                    valueSatoshis = plan.valueDuffs,
+                    statusText = if (plan.statusRes != -1) resolve(plan.statusRes) else ""
+                )
+            }
             if (updated != existing) updates += updated
             continue
         }
@@ -3374,16 +3401,6 @@ class CutoverUiDataService internal constructor(
     private val notifiedTxIds: MutableSet<String> = boundedSet(SEEN_TX_DIRECTIONS_MAX)
 
     /**
-     * Txids whose engine events showed both directions while their
-     * self-transfer proof was still unknown ([resolveSelfTransfer] null): the
-     * row was written as a send, and the next snapshot pass asks again — an
-     * answer of `true` re-shapes it to "Internal". Same cap and collector as
-     * [notifiedTxIds]. Lost on a restart in that window: the row then stays a
-     * send of −fee.
-     */
-    private val unprovenSelfTransferTxids: MutableSet<String> = boundedSet(SEEN_TX_DIRECTIONS_MAX)
-
-    /**
      * Txids [resolveSelfTransfer] proved to be self-transfers, so a snapshot
      * pass doesn't probe their "Internal" rows again. A payload never changes,
      * so the verdict holds. Same cap and collector as [notifiedTxIds].
@@ -3442,8 +3459,10 @@ class CutoverUiDataService internal constructor(
      * - incoming-first: the coins-received notification — DEFERRED by
      *   [SELF_SPEND_NOTIFY_GRACE_MS] for exactly this reason
      *   ([pendingNotifyJobs]) — is cancelled before it fires;
-     * - the row takes the combined net: "Internal" when [resolveSelfTransfer]
-     *   proves every output pays this wallet, a send otherwise.
+     * - the row becomes "Internal", with the combined net, only when
+     *   [resolveSelfTransfer] proves every output pays this wallet; otherwise
+     *   the SDK store's wallet-wide record re-stamps it on the next snapshot
+     *   pass (see [syncDisplayCache]).
      * The per-direction NETS are kept (not just membership) so the row can
      * display the tx's true wallet-wide net (out + in: ≈ −fee for a
      * self-transfer) instead of one account's partial view — the "Received
@@ -5053,7 +5072,6 @@ class CutoverUiDataService internal constructor(
         seenEventDirections.clear()
         seenEventFees.clear()
         engineNetByTxid.clear()
-        unprovenSelfTransferTxids.clear()
         provenSelfTransferTxids.clear()
     }
 
@@ -5887,10 +5905,11 @@ class CutoverUiDataService internal constructor(
      *   directions of one txid have been seen ([seenEventDirections]) the
      *   coins-received notification is suppressed (outgoing-first) or its
      *   deferred job cancelled (incoming-first — see [pendingNotifyJobs]),
-     *   and the record carries the COMBINED net (out + in). It is reshaped
-     *   to INTERNAL (the "Internal" transfer shape, keeping the row's own
-     *   timestamp) only when [resolveSelfTransfer] proves every output pays
-     *   this wallet; otherwise it is the OUTGOING send it is.
+     *   and, when [resolveSelfTransfer] proves every output pays this
+     *   wallet, the record is reshaped to INTERNAL with the COMBINED net
+     *   (out + in ≈ −fee): the "Internal" transfer shape, keeping the row's
+     *   own timestamp. Otherwise the record stays per-account and the SDK
+     *   store's wallet-wide record re-stamps the row on the next snapshot.
      * - [L1TxEvent.InstantLocked] → persist the lock (restart-safe — see
      *   [persistInstantLock]) then [planL1InstantLockRowUpdate] on the
      *   existing row (grouped dashj-era rows excluded, mirroring the
@@ -6068,9 +6087,6 @@ class CutoverUiDataService internal constructor(
                 event.feeDuffs?.let { seenEventFees.putIfAbsent(record.txidHex, it) }
                 val outgoingNet = siblingNets[L1TxUiDirection.OUTGOING]
                 val incomingNet = siblingNets[L1TxUiDirection.INCOMING]
-                // The combined record is the WALLET-WIDE net, not one account's
-                // slice, so it may re-shape the row the first sibling authored.
-                var combinedSend = false
                 if (outgoingNet != null && incomingNet != null) {
                     // The incoming sibling is this wallet's own coins coming
                     // back (change, or a self-transfer), never a receive.
@@ -6090,54 +6106,43 @@ class CutoverUiDataService internal constructor(
                             record.txidHex
                         )
                     }
-                    // The COMBINED wallet net (out + in): ≈ −fee for a
-                    // self-transfer, −(amount + fee) for a send.
-                    val combinedNet = outgoingNet + incomingNet
                     if (record.direction != L1TxUiDirection.INTERNAL) {
-                        // Whichever sibling carried it — see [seenEventFees].
-                        val fee = record.feeDuffs ?: seenEventFees[record.txidHex]
-                        when (val selfTransfer = proveSelfTransfer(record.txidHex)) {
-                            true -> {
-                                // Re-shape to INTERNAL: the planner inserts an
-                                // "Internal" row, or corrects the plain
-                                // "Sending"/"Received" row the first sibling
-                                // authored — keeping the row's own timestamp
-                                // (see planL1DisplaySync's INTERNAL re-shape).
-                                log.info(
-                                    "tx {} classified INTERNAL (outgoing {} + incoming {} = {} duffs)",
-                                    record.txidHex, outgoingNet, incomingNet, combinedNet
-                                )
-                                record = record.copy(
-                                    direction = L1TxUiDirection.INTERNAL,
-                                    netAmountDuffs = combinedNet,
-                                    feeDuffs = fee
-                                )
-                            }
-                            else -> {
-                                // A send (false), or not provable yet (null):
-                                // the row shows the money that left. An unproven
-                                // one is asked again by the next snapshot pass.
-                                if (selfTransfer == null) unprovenSelfTransferTxids += record.txidHex
-                                log.info(
-                                    "tx {} classified OUTGOING (outgoing {} + incoming {} = {} duffs): {}",
-                                    record.txidHex, outgoingNet, incomingNet, combinedNet,
-                                    if (selfTransfer == false) {
-                                        "an output pays outside this wallet"
-                                    } else {
-                                        "self-transfer not provable yet, re-checked on the next snapshot pass"
-                                    }
-                                )
-                                record = record.copy(
-                                    direction = L1TxUiDirection.OUTGOING,
-                                    netAmountDuffs = combinedNet,
-                                    feeDuffs = fee
-                                )
-                                combinedSend = true
-                            }
+                        // The COMBINED wallet net (out + in, ≈ −fee) — complete
+                        // only for a two-account tx: a second account of the
+                        // same direction is indistinguishable from a re-emit.
+                        val combinedNet = outgoingNet + incomingNet
+                        if (proveSelfTransfer(record.txidHex) == true) {
+                            // Re-shape to INTERNAL: the planner inserts an
+                            // "Internal" row, or corrects the plain
+                            // "Sending"/"Received" row the first sibling
+                            // authored — keeping the row's own timestamp (see
+                            // planL1DisplaySync's INTERNAL re-shape).
+                            log.info(
+                                "tx {} classified INTERNAL (outgoing {} + incoming {} = {} duffs)",
+                                record.txidHex, outgoingNet, incomingNet, combinedNet
+                            )
+                            record = record.copy(
+                                direction = L1TxUiDirection.INTERNAL,
+                                netAmountDuffs = combinedNet,
+                                // Whichever sibling carried it — see [seenEventFees].
+                                feeDuffs = record.feeDuffs ?: seenEventFees[record.txidHex]
+                            )
+                        } else {
+                            // A send whose input and change sit in different
+                            // accounts, or a self-transfer not provable yet. The
+                            // per-account record stays per-account: the SDK
+                            // store's wallet-wide record re-stamps the row on
+                            // the next snapshot pass (a self-transfer by its
+                            // net == −fee, see syncDisplayCache).
+                            log.info(
+                                "tx {} touched two accounts but is not a proved self-transfer " +
+                                    "(outgoing {} + incoming {} = {} duffs) — left to the store's record",
+                                record.txidHex, outgoingNet, incomingNet, combinedNet
+                            )
                         }
                     }
                 }
-                syncDisplayCache(listOf(record), fromEngineEvent = !combinedSend)
+                syncDisplayCache(listOf(record), fromEngineEvent = true)
             }
             is L1TxEvent.InstantLocked -> applyInstantLock(event.txidHex)
         }
@@ -6824,17 +6829,22 @@ class CutoverUiDataService internal constructor(
                 emptyMap()
             }
 
-            // Self-transfer proof for the rows the both-siblings rule may have
-            // got wrong — the definitive feed only:
-            // - an event pair it could not prove yet ([unprovenSelfTransferTxids]):
-            //   proved, the OUTGOING record re-shapes the row to "Internal";
-            // - a cached "Internal" row the definitive record calls OUTGOING
-            //   (written by the old rule, which took any pair for a
-            //   self-transfer): disproved, it is re-stamped as the send it is.
-            // A proved self-transfer is never probed again
-            // ([provenSelfTransferTxids]); an unanswered probe changes nothing.
+            // Self-transfers the definitive feed can show, and sends the old
+            // both-siblings rule labelled "Internal" (it took any two-account tx
+            // for a self-transfer). Definitive feed only; never contact or
+            // asset-lock rows, nor grouped ones.
+            // - An OUTGOING record whose net is exactly −fee IS a self-transfer:
+            //   with every input ours (the fee is the wallet's only when it is),
+            //   net = −fee leaves no output value outside the wallet. It plans as
+            //   INTERNAL, which re-shapes a plain row ("Sent 0") to "Internal" —
+            //   the case the event path could not prove in time.
+            // - A cached "Internal" row with any other OUTGOING record is asked
+            //   [resolveSelfTransfer]: disproved, it is re-stamped as the send it
+            //   is ([provenSendTxids]); proved, it is not asked again
+            //   ([provenSelfTransferTxids]); unanswered, nothing changes and the
+            //   next pass asks again.
             val provenSendTxids = HashSet<String>()
-            val provenSelfTransfers = HashSet<String>()
+            val feeOnlyOutgoing = HashSet<String>()
             if (!fromEngineEvent) {
                 val internalTitle = resolveString(R.string.transaction_row_status_sent_internally)
                 for (record in records) {
@@ -6844,36 +6854,35 @@ class CutoverUiDataService internal constructor(
                     ) {
                         continue
                     }
+                    val fee = record.feeDuffs
+                    if (fee != null && fee > 0L && record.netAmountDuffs == -fee) {
+                        feeOnlyOutgoing += txid
+                        continue
+                    }
                     val row = existing[txid] ?: continue
-                    if (row.contactUserId != null) continue
-                    val unproven = txid in unprovenSelfTransferTxids
-                    val stuckInternal = row.title == internalTitle && txid !in provenSelfTransferTxids
-                    if (!unproven && !stuckInternal) continue
+                    if (row.contactUserId != null || row.title != internalTitle ||
+                        txid in provenSelfTransferTxids
+                    ) {
+                        continue
+                    }
                     when (resolveSelfTransfer(txid)) {
-                        true -> {
-                            provenSelfTransferTxids += txid
-                            unprovenSelfTransferTxids -= txid
-                            if (unproven) provenSelfTransfers += txid
-                        }
+                        true -> provenSelfTransferTxids += txid
                         false -> {
-                            unprovenSelfTransferTxids -= txid
-                            if (stuckInternal) {
-                                log.info(
-                                    "tx {} shown as Internal pays outside this wallet — re-stamping it as a send",
-                                    txid
-                                )
-                                provenSendTxids += txid
-                            }
+                            log.info(
+                                "tx {} shown as Internal pays outside this wallet — re-stamping it as a send",
+                                txid
+                            )
+                            provenSendTxids += txid
                         }
                         null -> Unit
                     }
                 }
             }
-            val planRecords = if (provenSelfTransfers.isEmpty()) {
+            val planRecords = if (feeOnlyOutgoing.isEmpty()) {
                 records
             } else {
                 records.map {
-                    if (it.txidHex in provenSelfTransfers) it.copy(direction = L1TxUiDirection.INTERNAL) else it
+                    if (it.txidHex in feeOnlyOutgoing) it.copy(direction = L1TxUiDirection.INTERNAL) else it
                 }
             }
 
