@@ -448,7 +448,9 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         // A username payment a previous process may have left in flight: say so at launch, not
         // only when the user reopens the pay flow. Re-evaluated on every resume (a recreation
         // replaces the restored copy, which lost its Close action), on each state change, on
-        // each navigation, and on unlock (onLockScreenDeactivated). The controller comes from the
+        // each navigation, and on unlock (LockScreenBroadcaster.unlocked: onLockScreenDeactivated
+        // runs while the lock screen still shows, and the activity stays resumed through an unlock,
+        // so nothing else re-evaluates it then). The controller comes from the
         // NavHostFragment (as setupBottomNavigation does): Activity.findNavController fails here in
         // onCreate, before the FragmentContainerView's NavController is attached to its view. The
         // listener fires at once for the current destination, or when the graph is first set.
@@ -460,6 +462,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                launch { lockScreenBroadcaster.unlocked.collect { syncUsernamePayInterruptedNotice() } }
                 viewModel.usernamePayInterrupted.collect { syncUsernamePayInterruptedNotice() }
             }
         }
@@ -944,7 +947,6 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
     override fun onLockScreenDeactivated() {
         super.onLockScreenDeactivated()
-        syncUsernamePayInterruptedNotice()
         if (config.showNotificationsExplainer) {
             explainPushNotifications()
         }
