@@ -403,8 +403,7 @@ class SdkTxContactResolver @Inject constructor(
             val walletId = walletIdFromHex(walletIdHex) ?: return null
             val wire = hexToBytesOrNull(txDisplayHex)?.reversedArray() ?: return null
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val sqlDb = db.openHelper.readableDatabase
-                val payload = sqlDb.query(
+                val payload = db.openHelper.readableDatabase.query(
                     androidx.sqlite.db.SimpleSQLiteQuery(
                         "SELECT transactionData FROM transactions WHERE txid = ? LIMIT 1",
                         arrayOf<Any?>(wire)
@@ -412,26 +411,9 @@ class SdkTxContactResolver @Inject constructor(
                 ).use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getBlob(0) else null }
                 if (payload == null || payload.isEmpty()) return@withContext null
                 val facts = dashjPayloadFacts(payload) ?: return@withContext null
-                val candidates = facts.outputAddresses.filterNotNull().distinct()
-                val known = HashSet<String>()
-                // Chunked under SQLite's 999-variable cap (walletId + 500).
-                for (chunk in candidates.chunked(ADDRESS_IN_CHUNK)) {
-                    val placeholders = chunk.joinToString(",") { "?" }
-                    val args = ArrayList<Any?>(1 + chunk.size)
-                    args.add(walletId)
-                    args.addAll(chunk)
-                    // This wallet's own accounts only: a contact's watch-only
-                    // DIP-15 address is THEIR money, so paying it is a send.
-                    sqlDb.query(
-                        androidx.sqlite.db.SimpleSQLiteQuery(
-                            "SELECT ca.address FROM core_addresses ca " +
-                                "JOIN accounts a ON a.id = ca.accountId " +
-                                "WHERE a.walletId = ? AND a.accountType != $ACCOUNT_TYPE_DASHPAY_EXTERNAL " +
-                                "AND ca.address IN ($placeholders)",
-                            args.toTypedArray()
-                        )
-                    ).use { c -> while (c.moveToNext()) known += c.getString(0) }
-                }
+                // This wallet's own accounts only: a contact's watch-only
+                // DIP-15 address is THEIR money, so paying it is a send.
+                val known = knownWalletAddressesAmong(db, walletId, facts.outputAddresses.filterNotNull())
                 everyOutputPaysWallet(facts, known)
             }
         } catch (e: CancellationException) {
@@ -456,9 +438,6 @@ class SdkTxContactResolver @Inject constructor(
          * [SdkL1SendService].
          */
         internal const val ACCOUNT_TYPE_DASHPAY_EXTERNAL = 13
-
-        /** Addresses per `IN (…)` query in [selfTransferProofFor] — under SQLite's 999-variable cap. */
-        private const val ADDRESS_IN_CHUNK = 500
 
         /**
          * Per-chunk txid count of the [signedNetsFor] raw IN query: each chunk
