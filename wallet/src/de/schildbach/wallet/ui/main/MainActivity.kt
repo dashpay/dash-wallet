@@ -182,6 +182,14 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     private var pendingCutoverUpgradeNotice = false
 
     /**
+     * Same deferral for the crash report offered at launch. Shown over the PIN screen, its
+     * modal sheet covers the keypad and its report is never delivered while locked, so the
+     * only way on is to close it. The trace is read (and its file deleted) only when the sheet
+     * is shown, so a launch that never unlocks keeps it for the next one.
+     */
+    private var pendingCrashReport = false
+
+    /**
      * Same deferral for the "SDK setup pending" sheet, and it needs one more
      * than the others do.
      *
@@ -250,9 +258,9 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
         initViewModel()
 
-        if (savedInstanceState == null) {
-            checkAlerts()
-        }
+        // On every creation, not only a fresh one: a screen recreated under the PIN screen
+        // still has the trace to offer. Showing the sheet deletes it, so this never offers twice.
+        pendingCrashReport = CrashReporter.hasSavedCrashTrace()
         config.touchLastUsed()
 
         handleIntent(
@@ -477,6 +485,9 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         // is retried here, where the activity is provably resumed.
         if (pendingCutoverUpgradeNotice && !lockScreenDisplayed) {
             pendingCutoverUpgradeNotice = !CutoverSyncNoticeDialogFragment.showOnce(this)
+        }
+        if (pendingCrashReport && !lockScreenDisplayed) {
+            showPendingCrashReport()
         }
         retrySdkBindPendingSheet()
         // The periodic contact-request poll is scoped to the blockchain service
@@ -728,6 +739,11 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         }
     }
 
+    private fun showPendingCrashReport() {
+        pendingCrashReport = false
+        checkAlerts()
+    }
+
     private fun checkAlerts() {
         if (CrashReporter.hasSavedCrashTrace()) {
             val stackTrace = StringBuilder()
@@ -908,6 +924,20 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             // manager has saved state, and clearing first lost the one-time
             // explainer outright (2026-09-16 emulator upgrade test).
             pendingCutoverUpgradeNotice = !CutoverSyncNoticeDialogFragment.showOnce(this)
+        }
+
+        // Posted: the unlock calls this before it either swaps the content in or leaves for the
+        // backup reminder and finishes, and showing the sheet deletes the trace. Left for the
+        // next launch if this screen is going away, and for onResume if the app went to the
+        // background meanwhile (the sheet would wait for a resume that can lock first).
+        if (pendingCrashReport) {
+            window.decorView.post {
+                if (pendingCrashReport && !isFinishing && !isDestroyed && !lockScreenDisplayed &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                ) {
+                    showPendingCrashReport()
+                }
+            }
         }
 
         retrySdkBindPendingSheet()
