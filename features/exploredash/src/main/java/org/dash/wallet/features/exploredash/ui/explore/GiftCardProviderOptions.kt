@@ -21,7 +21,6 @@ import androidx.annotation.DrawableRes
 import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
-import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.DenominationType
 import org.dash.wallet.features.exploredash.utils.SavingsFormatting
 
 /**
@@ -36,31 +35,28 @@ object GiftCardProviderOptions {
     )
 
     /**
-     * One row per provider, in [displayOrder]; a provider the wallet doesn't know comes last.
+     * The rows in [displayOrder]; a provider the wallet doesn't know comes last, in the order given.
      *
      * The explore sync keeps one entry per provider and merchant (for CardsRelay, the faster delivery, and the range
-     * entry on a tie). The rows are keyed by the provider's name, so should the data hold two entries of one provider
-     * anyway, this keeps one: an active entry over an inactive one, then the range (min-max) entry, then the first
-     * (GiftCardProviderDao reads them in id order). GiftCardProviderDao.getProviderByMerchantId, which checkout uses,
-     * picks the same entry. The wallet's data has no delivery time, so it can't apply the sync's own rule.
+     * entry on a tie), so each provider has one row. The list's discount and filters and checkout's lookup
+     * (GiftCardProviderDao.getProviderByMerchantId) rely on the same guarantee.
      */
     fun forDetails(providers: List<GiftCardProvider>): List<GiftCardProvider> {
-        return providers
-            .groupBy { it.provider }
-            .values
-            .map { entries ->
-                entries.sortedWith(
-                    compareByDescending<GiftCardProvider> { it.active }
-                        .thenByDescending { it.denominationsType == DenominationType.MinMax.value }
-                ).first()
-            }
-            .sortedBy { rank(it.provider) }
+        return providers.sortedBy { rank(it.provider) }
     }
 
     /** The row selected when the details open: the first one that can be bought from, else the first one. */
     fun defaultSelection(providers: List<GiftCardProvider>): GiftCardProvider? {
         val rows = forDetails(providers)
         return rows.firstOrNull { it.active } ?: rows.firstOrNull()
+    }
+
+    /**
+     * The row to select after the open merchant's rows change (its details refresh): the user's choice
+     * [currentProvider] while it can still be bought from, else [defaultSelection].
+     */
+    fun keepOrDefault(currentProvider: String, providers: List<GiftCardProvider>): GiftCardProvider? {
+        return providers.firstOrNull { it.provider == currentProvider && it.active } ?: defaultSelection(providers)
     }
 
     @DrawableRes

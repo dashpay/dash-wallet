@@ -70,17 +70,6 @@ class GiftCardProviderOptionsTest {
     }
 
     @Test
-    fun oneRowPerProvider_preferringActiveThenRange() {
-        val inactiveRange = offer(CARDS_RELAY, savings = 500, active = false, type = FLEXIBLE)
-        val fixed = offer(CARDS_RELAY, savings = 100, type = FIXED)
-        val range = offer(CARDS_RELAY, savings = 200, type = FLEXIBLE)
-
-        assertEquals(listOf(fixed), GiftCardProviderOptions.forDetails(listOf(inactiveRange, fixed)))
-        assertEquals(listOf(range), GiftCardProviderOptions.forDetails(listOf(fixed, range)))
-        assertEquals(listOf(range), GiftCardProviderOptions.forDetails(listOf(inactiveRange, fixed, range)))
-    }
-
-    @Test
     fun ctxAndPiggyCardsRows_areUnchanged() {
         val ctx = offer(CTX, savings = 380)
         val piggy = offer(PIGGY, savings = 450, type = FLEXIBLE)
@@ -108,6 +97,26 @@ class GiftCardProviderOptionsTest {
 
         assertEquals(piggy, GiftCardProviderOptions.defaultSelection(listOf(cardsRelay, piggy)))
         assertNull(GiftCardProviderOptions.defaultSelection(emptyList()))
+    }
+
+    @Test
+    fun refresh_keepsTheUsersChoiceWhileItCanBeBought() {
+        val ctx = offer(CTX)
+        val cardsRelay = offer(CARDS_RELAY, savings = 300)
+
+        assertEquals(cardsRelay, GiftCardProviderOptions.keepOrDefault(CARDS_RELAY, listOf(ctx, cardsRelay)))
+        assertEquals(ctx, GiftCardProviderOptions.keepOrDefault(CTX, listOf(ctx, cardsRelay)))
+    }
+
+    @Test
+    fun refresh_replacesAChoiceThatCanNoLongerBeBought() {
+        val ctx = offer(CTX)
+        val disabledCardsRelay = offer(CARDS_RELAY, active = false)
+
+        assertEquals(ctx, GiftCardProviderOptions.keepOrDefault(CARDS_RELAY, listOf(ctx, disabledCardsRelay)))
+        // a provider the merchant doesn't have
+        assertEquals(ctx, GiftCardProviderOptions.keepOrDefault(PIGGY, listOf(disabledCardsRelay, ctx)))
+        assertNull(GiftCardProviderOptions.keepOrDefault(CTX, emptyList()))
     }
 
     @Test
