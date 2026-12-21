@@ -41,6 +41,7 @@ import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withResumed
 import androidx.navigation.findNavController
 import com.google.common.collect.ImmutableList
 import dagger.hilt.android.AndroidEntryPoint
@@ -624,7 +625,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
      * says it is not supported yet. One that cold-starts the app waits briefly for the state; it is
      * kept as [pendingConnect] until it is refused or the Connections screen opened
      * ([navigateToConnections], cold-start retry included), so a screen recreated before then
-     * still handles it, and one recreated after does not handle it again.
+     * still handles it, and one recreated after does not handle it again. The wait can outlast the
+     * screen's foreground, and a navigation while its state is saved is silently dropped, so the
+     * Connections screen is opened only once the screen is resumed again (withResumed); if it is
+     * destroyed first, the saved [pendingConnect] is handled by the recreated one.
      */
     private fun openConnectionsWhenEnabled(intent: Intent, uri: String, openedFromUrl: Boolean) {
         val pending = PendingConnect(uri, openedFromUrl).also { pendingConnect = it }
@@ -633,7 +637,12 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             // A newer intent (onNewIntent) is what the user asked for last; it owns pendingConnect.
             if (intent !== getIntent() || pendingConnect !== pending) return@launch
             if (enabled) {
-                navigateToConnections(intent, pending)
+                // Cancels this coroutine (LifecycleDestroyedException) if destroyed while waiting.
+                lifecycle.withResumed {
+                    if (intent === getIntent() && pendingConnect === pending) {
+                        navigateToConnections(intent, pending)
+                    }
+                }
             } else {
                 pendingConnect = null
                 Toast.makeText(this@MainActivity, R.string.dash_connect_link_not_supported_yet, Toast.LENGTH_LONG).show()
