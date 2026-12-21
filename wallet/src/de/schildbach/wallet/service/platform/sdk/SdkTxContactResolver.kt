@@ -385,6 +385,62 @@ class SdkTxContactResolver @Inject constructor(
         }
     }
 
+    /**
+     * Whether the given tx is a SELF-TRANSFER: every output pays an address
+     * of this wallet's own accounts ([everyOutputPaysWallet]). The engine's
+     * per-account events cannot tell: a send that spends a coin from one
+     * account (a DashPay receiving account, say) and returns its change to
+     * another emits an OUTGOING and an INCOMING event exactly like a sweep
+     * between two accounts does, though value left the wallet.
+     * `true` = a self-transfer, `false` = an output pays someone else,
+     * `null` = can't tell yet (SDK store not ready, or the raw tx not
+     * persisted) — the caller retries or falls back.
+     */
+    suspend fun selfTransferProofFor(txDisplayHex: String): Boolean? {
+        return try {
+            val db = sdkService.databaseOrNull() ?: return null
+            val walletIdHex = sdkService.walletManagerOrNull()?.wallets?.value?.keys?.singleOrNull() ?: return null
+            val walletId = walletIdFromHex(walletIdHex) ?: return null
+            val wire = hexToBytesOrNull(txDisplayHex)?.reversedArray() ?: return null
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val sqlDb = db.openHelper.readableDatabase
+                val payload = sqlDb.query(
+                    androidx.sqlite.db.SimpleSQLiteQuery(
+                        "SELECT transactionData FROM transactions WHERE txid = ? LIMIT 1",
+                        arrayOf<Any?>(wire)
+                    )
+                ).use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getBlob(0) else null }
+                if (payload == null || payload.isEmpty()) return@withContext null
+                val facts = dashjPayloadFacts(payload) ?: return@withContext null
+                val candidates = facts.outputAddresses.filterNotNull().distinct()
+                val known = HashSet<String>()
+                if (candidates.isNotEmpty()) {
+                    val placeholders = candidates.joinToString(",") { "?" }
+                    val args = ArrayList<Any?>(1 + candidates.size)
+                    args.add(walletId)
+                    args.addAll(candidates)
+                    // This wallet's own accounts only: a contact's watch-only
+                    // DIP-15 address is THEIR money, so paying it is a send.
+                    sqlDb.query(
+                        androidx.sqlite.db.SimpleSQLiteQuery(
+                            "SELECT ca.address FROM core_addresses ca " +
+                                "JOIN accounts a ON a.id = ca.accountId " +
+                                "WHERE a.walletId = ? AND a.accountType != $ACCOUNT_TYPE_DASHPAY_EXTERNAL " +
+                                "AND ca.address IN ($placeholders)",
+                            args.toTypedArray()
+                        )
+                    ).use { c -> while (c.moveToNext()) known += c.getString(0) }
+                }
+                everyOutputPaysWallet(facts, known)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            log.warn("self-transfer probe failed for {}", txDisplayHex, t)
+            null
+        }
+    }
+
     companion object {
         private val log = LoggerFactory.getLogger(SdkTxContactResolver::class.java)
 

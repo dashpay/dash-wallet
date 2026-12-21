@@ -162,6 +162,18 @@ internal fun dashjPayloadFacts(payload: ByteArray): TxPayloadFacts? = try {
 }
 
 /**
+ * Whether EVERY output of [payload] pays an address in [knownWalletAddresses]
+ * (this wallet's own accounts) — the self-transfer shape. An output with no
+ * address (an OP_RETURN burn, a non-standard script) or one paying an address
+ * the wallet doesn't hold means value left the wallet. False for a payload
+ * with no outputs or no per-output addresses. Pure — host-testable.
+ */
+internal fun everyOutputPaysWallet(payload: TxPayloadFacts, knownWalletAddresses: Set<String>): Boolean =
+    payload.outputCount > 0 &&
+        payload.outputAddresses.size == payload.outputCount &&
+        payload.outputAddresses.all { it != null && it in knownWalletAddresses }
+
+/**
  * Mirror-completeness guard predicate: the vout of the FIRST payload output
  * that pays an address the wallet already tracks (`core_addresses`,
  * [knownWalletAddresses]) yet has NO `txos` row ([mirroredVouts]) — or null

@@ -2168,6 +2168,12 @@ class CutoverUiDataServiceTest {
          * would incur. Noise-drop tests override per scenario.
          */
         ownedInvolvement: suspend (String) -> Boolean? = { true },
+        /**
+         * Self-transfer proof per txid. Default `true`: the pre-existing
+         * sibling-pair tests model genuine account sweeps. Send-shaped pairs
+         * override it with `false` (or `null` for "not provable yet").
+         */
+        selfTransfer: suspend (String) -> Boolean? = { true },
         /** Foreign-excluded store nets for the negative-event validation and contact rows. */
         walletNets: suspend (Set<String>) -> Map<String, Long> = { emptyMap() },
         /** Presentable metadata store for the build-time row join; default = none known. */
@@ -2215,6 +2221,7 @@ class CutoverUiDataServiceTest {
             persistedIsLocks?.let { store -> txids.filterTo(mutableSetOf()) { it in store } } ?: emptySet()
         },
         resolveOwnedInvolvement = ownedInvolvement,
+        resolveSelfTransfer = selfTransfer,
         resolveWalletNets = walletNets,
         resolveMetadata = { txids -> metadata.filterKeys { it in txids } },
         retryBind = retryBind,
@@ -5860,6 +5867,212 @@ class CutoverUiDataServiceTest {
         assertEquals("", row.statusText)
         assertEquals(bornTime, row.time) // the tx's own timestamp is kept
         assertTrue(notified.isEmpty()) // the pending push was cancelled
+    }
+
+    @Test
+    fun engineEvent_crossAccountSendToForeignAddress_isASendNotInternal() = runTest {
+        // Tester report (2026-12-18, mainnet): an ordinary send of 8.5117 DASH
+        // to someone else's address spent one 14.00106521 DASH coin held in the
+        // DashpayReceiving{0} account (a contact payment); the 5.48913921
+        // change went to Standard BIP44 account 0. Two accounts touched → the
+        // engine emitted two Detected events, incoming (change) first, then
+        // outgoing (the whole input). Seeing both directions is not proof of a
+        // self-transfer: an output pays outside the wallet, so it is a send of
+        // the combined wallet net, and the change never notifies.
+        val txid = displayHex(31)
+        val store = mutableMapOf<String, TxDisplayCacheEntry>()
+        val displayDao = statefulDisplayDao(store)
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        val notified = mutableListOf<Long>()
+        val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 8)
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao,
+            notify = { notified += it }, txEvents = events,
+            selfTransfer = { false }
+        )
+        service.start()
+        runCurrent()
+
+        events.emit(L1TxEvent.Detected(txid, 548_913_921L, null, contextCode = 0, directionCode = 0))
+        runCurrent()
+        assertEquals(resolve(R.string.transaction_row_status_received), store.getValue(txid).title)
+        events.emit(L1TxEvent.Detected(txid, -1_400_106_521L, null, contextCode = 0, directionCode = 1))
+        runCurrent()
+        testScheduler.advanceTimeBy(CutoverUiDataService.SELF_SPEND_NOTIFY_GRACE_MS + 1)
+        runCurrent()
+
+        assertEquals(1, store.size)
+        val row = store.getValue(txid)
+        assertEquals(resolve(R.string.transaction_row_status_sending), row.title)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
+        assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
+        assertEquals(-851_192_600L, row.valueSatoshis)
+        assertTrue(notified.isEmpty()) // the change is not a coins-received push
+
+        // The SDK's definitive record lands with the fee: the row stays a send.
+        source.records.value = listOf(
+            record(firstByte = 31, net = -851_192_600L, fee = 22_600L, context = 1, direction = 1)
+        )
+        runCurrent()
+        assertEquals(resolve(R.string.transaction_row_status_sent), store.getValue(txid).title)
+        assertEquals(-851_170_000L, store.getValue(txid).valueSatoshis)
+    }
+
+    @Test
+    fun engineEvent_crossAccountPairOutgoingFirst_isASendNotInternal() = runTest {
+        // The same send with the siblings in the other order.
+        val txid = displayHex(33)
+        val store = mutableMapOf<String, TxDisplayCacheEntry>()
+        val displayDao = statefulDisplayDao(store)
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 8)
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao, txEvents = events,
+            selfTransfer = { false }
+        )
+        service.start()
+        runCurrent()
+
+        events.emit(L1TxEvent.Detected(txid, -1_400_106_521L, null, contextCode = 0, directionCode = 1))
+        runCurrent()
+        events.emit(L1TxEvent.Detected(txid, 548_913_921L, null, contextCode = 0, directionCode = 0))
+        runCurrent()
+
+        val row = store.getValue(txid)
+        assertEquals(resolve(R.string.transaction_row_status_sending), row.title)
+        assertEquals(-851_192_600L, row.valueSatoshis)
+    }
+
+    @Test
+    fun engineEvent_unprovableSiblingPair_showsASendThenTheSnapshotProvesInternal() = runTest {
+        // The raw tx is not in the SDK store yet when the pair arrives: the row
+        // shows the money that left (a send of −fee), and the next snapshot pass
+        // proves the self-transfer and re-shapes it to "Internal".
+        val txid = displayHex(34)
+        val store = mutableMapOf<String, TxDisplayCacheEntry>()
+        val displayDao = statefulDisplayDao(store)
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 8)
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+        var proof: Boolean? = null
+        var probes = 0
+
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao, txEvents = events,
+            selfTransfer = { probes++; proof }
+        )
+        service.start()
+        runCurrent()
+
+        events.emit(L1TxEvent.Detected(txid, -900_146L, 146L, contextCode = 0, directionCode = 1))
+        runCurrent()
+        events.emit(L1TxEvent.Detected(txid, 900_000L, null, contextCode = 0, directionCode = 0))
+        testScheduler.advanceTimeBy(CutoverUiDataService.NEGATIVE_EVENT_MIRROR_RETRY_MS + 1)
+        runCurrent()
+        assertEquals(resolve(R.string.transaction_row_status_sending), store.getValue(txid).title)
+
+        proof = true
+        source.records.value = listOf(record(firstByte = 34, net = -146L, fee = 146L, context = 1, direction = 1))
+        runCurrent()
+        val row = store.getValue(txid)
+        assertEquals(resolve(R.string.transaction_row_status_sent_internally), row.title)
+        assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
+
+        // Proved once: a later pass doesn't probe again.
+        val probesAfterProof = probes
+        source.records.value = listOf(record(firstByte = 34, net = -146L, fee = 146L, context = 2, direction = 1))
+        runCurrent()
+        assertEquals(probesAfterProof, probes)
+    }
+
+    @Test
+    fun snapshotOutgoingRecord_reStampsAMislabelledInternalRowAsASend() = runTest {
+        // Rows the old both-siblings rule already wrote "Internal" are repaired:
+        // the definitive OUTGOING record and a proof that an output pays outside
+        // the wallet re-stamp the row as the send it is.
+        val txid = displayHex(32)
+        val store = mutableMapOf(
+            txid to cacheEntry(
+                rowId = txid,
+                title = resolve(R.string.transaction_row_status_sent_internally),
+                filterFlags = 0
+            ).copy(valueSatoshis = -851_192_600L, iconType = TxDisplayCacheEntry.ICON_INTERNAL)
+        )
+        val bornTime = store.getValue(txid).time
+        val displayDao = statefulDisplayDao(store)
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao,
+            selfTransfer = { false }
+        )
+        service.start()
+        runCurrent()
+
+        source.records.value = listOf(
+            record(firstByte = 32, net = -851_192_600L, fee = 22_600L, context = 2, direction = 1)
+        )
+        runCurrent()
+
+        val row = store.getValue(txid)
+        assertEquals(resolve(R.string.transaction_row_status_sent), row.title)
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
+        assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
+        assertEquals(-851_170_000L, row.valueSatoshis)
+        assertEquals(bornTime, row.time)
+    }
+
+    @Test
+    fun snapshotOutgoingRecord_keepsAProvenSelfTransferInternal() = runTest {
+        // The SDK can serve a genuine account sweep as OUTGOING with its −fee
+        // net: without the proof that an output left, "Internal" stands — and
+        // so it does when the proof is unavailable.
+        for (proof in listOf(true, null)) {
+            val txid = displayHex(35)
+            val store = mutableMapOf(
+                txid to cacheEntry(
+                    rowId = txid,
+                    title = resolve(R.string.transaction_row_status_sent_internally),
+                    filterFlags = 0
+                ).copy(valueSatoshis = -146L, iconType = TxDisplayCacheEntry.ICON_INTERNAL)
+            )
+            val displayDao = statefulDisplayDao(store)
+            val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+            coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+            val source = FakeSource(records = MutableStateFlow(emptyList()))
+            val scope = kotlinx.coroutines.CoroutineScope(backgroundScope.coroutineContext + kotlinx.coroutines.Job())
+
+            val service = buildService(
+                source, configWithState("CUT_OVER"), scope,
+                displayDao = displayDao, groupDao = groupDao,
+                selfTransfer = { proof }
+            )
+            service.start()
+            runCurrent()
+
+            source.records.value = listOf(record(firstByte = 35, net = -146L, fee = 146L, context = 2, direction = 1))
+            runCurrent()
+
+            assertEquals(
+                "proof=$proof",
+                resolve(R.string.transaction_row_status_sent_internally),
+                store.getValue(txid).title
+            )
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
     }
 
     @Test

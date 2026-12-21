@@ -2210,6 +2210,25 @@ class SdkTxStoreWalkerTest {
     }
 
     @Test
+    fun everyOutputPaysWallet_onlyWhenNoOutputLeavesTheWallet() {
+        val sweep = TxPayloadFacts(
+            outputsTotalDuffs = 1_000,
+            outputCount = 2,
+            inputCount = 1,
+            outputAddresses = listOf("change", "otherAccount")
+        )
+        val known = setOf("change", "otherAccount")
+        assertTrue(everyOutputPaysWallet(sweep, known))
+        // A send with change: one output pays an address the wallet doesn't hold.
+        assertFalse(everyOutputPaysWallet(sweep.copy(outputAddresses = listOf("change", "payee")), known))
+        // An address-less output (OP_RETURN burn) is value leaving the wallet.
+        assertFalse(everyOutputPaysWallet(sweep.copy(outputAddresses = listOf("change", null)), known))
+        // No per-output addresses, or no outputs: nothing proves a self-transfer.
+        assertFalse(everyOutputPaysWallet(sweep.copy(outputAddresses = emptyList()), known))
+        assertFalse(everyOutputPaysWallet(sweep.copy(outputCount = 0, outputAddresses = emptyList()), known))
+    }
+
+    @Test
     fun firstUnmirroredKnownOutput_flagsOnlyTrackedAddressGaps() {
         val payload = TxPayloadFacts(
             outputsTotalDuffs = 1_000,
