@@ -39,6 +39,7 @@ import androidx.fragment.app.Fragment
 import androidx.lifecycle.asFlow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
@@ -413,17 +414,21 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
         }
         val updated = if (isCardsRelay) {
             viewModel.refreshedMerchantDetails(merchant) ?: run {
-                // A confirmation restored with the activity (after a rotation) still holds the cart:
-                // close it too, so nothing is ordered from the data this refresh could not confirm.
-                requireActivity().supportFragmentManager.fragments
-                    .filterIsInstance<PurchaseGiftCardConfirmDialog>()
-                    .forEach { it.dismissAllowingStateLoss() }
-                Toast.makeText(
-                    requireContext(),
-                    getString(R.string.gift_card_amounts_unavailable, getString(R.string.cardsrelay_provider_name)),
-                    Toast.LENGTH_LONG
-                ).show()
-                findNavController().popBackStack()
+                // Once resumed: a pop after the state is saved (app in the background) is ignored,
+                // which would leave this screen blank with no way on.
+                viewLifecycleOwner.lifecycle.withResumed {
+                    // A confirmation restored with the activity (after a rotation) still holds the
+                    // cart: close it too, so nothing is ordered after this refresh failed.
+                    requireActivity().supportFragmentManager.fragments
+                        .filterIsInstance<PurchaseGiftCardConfirmDialog>()
+                        .forEach { it.dismissAllowingStateLoss() }
+                    Toast.makeText(
+                        requireContext(),
+                        getString(R.string.gift_card_amounts_unavailable, getString(R.string.cardsrelay_provider_name)),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    findNavController().popBackStack()
+                }
                 return
             }
         } else {
