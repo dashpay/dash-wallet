@@ -41,9 +41,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
@@ -113,8 +115,10 @@ class SendToUsernameRepository @Inject constructor(
     /**
      * Emits whenever the wallet's contacts or their profiles change (Room-backed
      * [IdentityRepository.observeContacts]), so contacts that finish syncing after the screen
-     * opened show up. Emits nothing without an identity; a failed observation stops the signal
-     * (the last contacts read stays) instead of failing the screen.
+     * opened show up. Emits nothing without an identity. A failed observation (a Room error, or
+     * an unreadable identity record, after which [IdentityRepository.observeContacts] completes)
+     * COMPLETES this signal: the screen then shows its contacts as unreadable, and Try again
+     * observes anew.
      */
     fun contactChanges(): Flow<Unit> =
         identityRepository.observeContacts("", UsernameSortOrderBy.USERNAME)
@@ -224,9 +228,22 @@ class SendToUsernameViewModel @Inject constructor(
     private val networkFound = MutableStateFlow<NetworkResults>(NetworkResults.Idle)
 
     init {
+        // The contact observation restarts on every retry: once it ends (it fails, or the
+        // identity read behind it does), the contacts are unreadable (an error with Try again)
+        // until a retry observes them again, never silently stale.
         @OptIn(ExperimentalCoroutinesApi::class)
-        combine(queries, retries, repository.contactChanges().onStart { emit(Unit) }) { query, _, _ -> query }
-            .mapLatest { query -> contactsRead.value = readContacts(query) }
+        val observingContacts = retries.flatMapLatest {
+            repository.contactChanges()
+                .map { true }
+                .onStart { emit(true) }
+                .onCompletion { cause -> if (cause == null) emit(false) }
+        }
+
+        @OptIn(ExperimentalCoroutinesApi::class)
+        combine(queries, observingContacts) { query, observing -> query to observing }
+            .mapLatest { (query, observing) ->
+                contactsRead.value = if (observing) readContacts(query) else ContactsRead.Failed
+            }
             .launchIn(viewModelScope)
 
         @OptIn(ExperimentalCoroutinesApi::class)

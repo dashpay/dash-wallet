@@ -29,6 +29,7 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -300,6 +301,26 @@ class SendToUsernameViewModelTest {
         advanceUntilIdle()
 
         assertEquals(NetworkResults.Error, vm.uiState.value.network)
+    }
+
+    @Test
+    fun aContactObservationThatEnds_isAnError_andTryAgainObservesContactsAgain() = runTest(mainRule.testDispatcher) {
+        given()
+        // The first observation ends at once (as observeContacts does after an unreadable identity).
+        every { repository.contactChanges() } returnsMany listOf(emptyFlow(), contactChanges)
+        val vm = SendToUsernameViewModel(repository)
+        advanceUntilIdle()
+        assertEquals("a lost observation offers Try again", NetworkResults.Error, vm.uiState.value.network)
+
+        vm.retry()
+        advanceUntilIdle()
+        assertEquals(NetworkResults.Idle, vm.uiState.value.network)
+
+        coEvery { repository.contacts(any()) } returns listOf(contact("bob-id", "bob"))
+        contactChanges.emit(Unit)
+        advanceUntilIdle()
+
+        assertEquals("a contact synced after the retry appears", listOf("bob-id"), vm.uiState.value.contacts.map { it.userId })
     }
 
     private val carolId = org.dashj.platform.dpp.identifier.Identifier.from(ByteArray(32) { 3 }).toString()
