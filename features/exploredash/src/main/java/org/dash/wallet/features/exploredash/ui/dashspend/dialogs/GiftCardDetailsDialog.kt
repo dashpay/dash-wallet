@@ -280,13 +280,15 @@ internal fun GiftCardDetailsView(
         }
     // An error that stopped the polling is final, so it is shown without waiting for the limit: an
     // ended order, or a failure to ask at all (not logged in, no answer) that has no order status
+    // A rejected order shows its error even while polling goes on: a CardsRelay order with a refund to
+    // come is still watched, and the error says the refund is on its way
     // A card that already has its number or link is shown as it is: an error from asking the provider
     // (for another card of the order, or an answer that came late) must not hide it
     // A restored card can have its barcode before its number: that is enough to redeem it
     val hasDetails = uiState.barcode != null ||
         uiState.giftCard?.let { it.number != null || !it.merchantUrl.isNullOrEmpty() } == true
     val shouldShowError = !uiState.accountRequired &&
-        (shouldShowTimeoutError || uiState.pollingStopped) &&
+        (shouldShowTimeoutError || uiState.pollingStopped || uiState.status == GiftCardStatus.REJECTED) &&
         uiState.error != null &&
         !hasDetails
 
