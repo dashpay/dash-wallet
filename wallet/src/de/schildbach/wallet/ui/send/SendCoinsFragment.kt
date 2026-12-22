@@ -215,14 +215,16 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         }
 
         enterAmountFragment?.setError(errorMessage)
-        enterAmountViewModel.blockContinue = errorMessage.isNotEmpty() ||
-            !viewModel.everythingPlausible() ||
-            viewModel.dryRunSuccessful.value != true ||
+        enterAmountViewModel.blockContinue = isSendBlocked(
+            errorShown = errorMessage.isNotEmpty(),
+            paymentPlausible = viewModel.everythingPlausible(),
             // Only with a dry run of the payment shown now: after an amount or
             // payee change the previous one stays published until the next
             // dry run (debounced) starts.
-            viewModel.currentDryRun() == null ||
-            viewModel.isBlockchainReplaying.value ?: false
+            dryRunConfirmable = viewModel.dryRunSuccessful.value == true && viewModel.currentDryRun() != null,
+            shortfallHiddenBehindPin = errorMessage.isEmpty() && viewModel.isCurrentPaymentUnaffordable,
+            replaying = viewModel.isBlockchainReplaying.value ?: false
+        )
 
         log.info("enterAmountViewModel.blockContinue = {}, viewModel.dryRunSuccessful.value = {}", enterAmountViewModel.blockContinue, viewModel.dryRunSuccessful.value)
 
@@ -554,6 +556,9 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         if (isRevealing && requirePin && !userAuthorizedDuring) {
             authManager.authenticate(requireActivity(), false) ?: return
             userAuthorizedDuring = true
+            // The PIN uncovers what was hidden behind it: a shortfall of the amount already entered
+            // is shown now, not only after the next amount edit or dry run.
+            updateView()
         }
 
         binding.paymentHeader.triggerRevealBalance()
@@ -569,3 +574,22 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         }
     }
 }
+
+/**
+ * Whether Send stays disabled on the enter-amount screen ([SendCoinsFragment.updateView]).
+ *
+ * Disabled while an error is shown, the payment is not plausible, the chain is replaying, or
+ * there is no successful dry run of the payment shown now ([dryRunConfirmable]) — except when
+ * that dry run found a shortfall the screen does not show because the balance is behind the PIN
+ * ([shortfallHiddenBehindPin]: a contact or quick-scan send, before the PIN was entered).
+ * Disabling Send then would tell the same as the message, with no reason given; instead Send
+ * asks for the PIN, after which the shortfall is shown ([SendCoinsFragment.authenticateOrConfirm]
+ * confirms only with a successful dry run, so nothing is sent).
+ */
+internal fun isSendBlocked(
+    errorShown: Boolean,
+    paymentPlausible: Boolean,
+    dryRunConfirmable: Boolean,
+    shortfallHiddenBehindPin: Boolean,
+    replaying: Boolean
+): Boolean = errorShown || !paymentPlausible || replaying || (!dryRunConfirmable && !shortfallHiddenBehindPin)

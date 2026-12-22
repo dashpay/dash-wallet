@@ -439,6 +439,33 @@ class SendCoinsViewModelStaleDryRunTest {
         assertEquals(false, viewModel.dryRunSuccessful.value)
     }
 
+    /**
+     * The testnet report: a contact send above the engine's Max left Send disabled with no
+     * reason. The screen tells that shortfall apart from a dry run not done yet only for the
+     * amount it was found for: an edit makes it the previous amount's.
+     */
+    @Test
+    fun aShortfall_isTheCurrentPaymentsOnly_untilTheAmountChanges() {
+        val viewModel = buildViewModel(
+            runner(Sends(), DryRunGate(), cutover = true, maxSendable = balance.subtract(Coin.valueOf(500_000))),
+            MutableStateFlow(balance)
+        )
+        idle()
+        viewModel.setAmount(balance.subtract(Coin.valueOf(100_000)))
+        runBlocking { viewModel.initPaymentIntent(PaymentIntent.fromAddress(payee1.toBase58(), null)) }
+        idle()
+
+        assertTrue(viewModel.isCurrentPaymentUnaffordable)
+
+        viewModel.setAmount(Coin.COIN)
+        assertFalse("not checked yet: the shortfall was the previous amount's", viewModel.isCurrentPaymentUnaffordable)
+        assertTrue("the previous dry run's failure is still published", viewModel.isInsufficientFunds)
+
+        fireDebounce()
+        awaitCondition("the new amount is checked") { viewModel.currentDryRun()?.amount == Coin.COIN }
+        assertFalse(viewModel.isCurrentPaymentUnaffordable)
+    }
+
     @Test
     fun aPaymentRefusedOnAPartialEngineMax_isCheckedAgain_whenTheSyncStateMoves() {
         // Mid-replay the engine's Max is partial while the shown balance is held. When the

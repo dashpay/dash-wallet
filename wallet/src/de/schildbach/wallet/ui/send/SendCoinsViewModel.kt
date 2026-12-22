@@ -438,6 +438,13 @@ class SendCoinsViewModel @Inject constructor(
     val isInsufficientFunds: Boolean
         get() = dryRunException is InsufficientMoneyException
 
+    /**
+     * Whether the dry run of the payment the screen shows now (its payee and [currentAmount],
+     * as [currentDryRun]) failed for lack of funds; false while it is not checked yet.
+     */
+    val isCurrentPaymentUnaffordable: Boolean
+        get() = currentOutcome()?.exception is InsufficientMoneyException
+
     private val _dryRunSuccessful = MutableLiveData(false)
     val dryRunSuccessful: LiveData<Boolean>
         get() = _dryRunSuccessful
