@@ -118,6 +118,11 @@ internal val UsernameSearchResult.isStandInWithoutName: Boolean
  *  - anyone else is a [PayeeLookup.NotContact], with their profile from the local data or, failing
  *    that, the network (a failed or empty search only loses the profile sheet).
  *
+ * A username whose profile is not cached is resolved on the network to an identity id, and that id
+ * is then classified by the same rule as [lookupUserId] ([localContactOf]: the requests held, not
+ * the profile cache), so a link naming a contact whose profile a restore has not fetched yet still
+ * pays through the contact channel.
+ *
  * Usernames are compared as DPNS compares them ([Names.normalizeString]). Fail-closed: when the
  * local data cannot be read, or a contact's address cannot be resolved, the answer is
  * [PayeeLookup.Unavailable] and nothing is paid, never the link's address instead.
@@ -200,7 +205,7 @@ class ContactPayeeLookup internal constructor(
             return PayeeLookup.Unavailable
         }
         if (local?.requestReceived == true) return contactOf(local)
-        return local?.let { PayeeLookup.NotContact(it) } ?: notContactFromNetwork(username)
+        return local?.let { PayeeLookup.NotContact(it) } ?: fromNetwork(username)
     }
 
     override suspend fun lookupUserId(userId: String, username: String?): PayeeLookup {
@@ -230,16 +235,41 @@ class ContactPayeeLookup internal constructor(
         return address?.let { PayeeLookup.Contact(contact, it) } ?: PayeeLookup.Unavailable
     }
 
-    private suspend fun notContactFromNetwork(username: String): PayeeLookup {
-        val profile = try {
+    /**
+     * A username the profile cache does not hold: found on the network, then classified by the
+     * identity id it names, by the requests held ([localContactById], the [lookupUserId] rule).
+     * A contact keeps the network profile for its name and picture, with the requests read
+     * locally (the channel is chosen from those). A failed read of the requests is
+     * [PayeeLookup.Unavailable], never the link's address.
+     */
+    private suspend fun fromNetwork(username: String): PayeeLookup {
+        val found = try {
             networkUser(username)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Not a contact either way (the local data says so); only the profile sheet is lost.
+            // No identity id to classify: only the profile sheet is lost.
             log.info("profile search for a payment link's user failed", e)
             null
+        } ?: return PayeeLookup.NotContact(null)
+        val held = try {
+            localContactById(found.dashPayProfile.userId, found.username)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("contact lookup for a payment link's user failed; nothing is paid until it is read", e)
+            return PayeeLookup.Unavailable
         }
-        return PayeeLookup.NotContact(profile)
+        if (held?.requestReceived == true) {
+            return contactOf(
+                UsernameSearchResult(
+                    found.username,
+                    found.dashPayProfile,
+                    held.toContactRequest,
+                    held.fromContactRequest
+                )
+            )
+        }
+        return PayeeLookup.NotContact(found)
     }
 }

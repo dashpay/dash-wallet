@@ -158,6 +158,7 @@ class ContactPayeeLookupTest {
     private fun injectedLookup(
         received: List<DashPayContactRequest>,
         sent: List<DashPayContactRequest> = emptyList(),
+        network: List<UsernameSearchResult> = emptyList(),
         addressOf: suspend (ContactPaymentTarget) -> ContactPaymentAddress? = { target ->
             askedTargets += target
             ContactPaymentAddress(target, address, ContactAddressSource.SDK)
@@ -166,9 +167,13 @@ class ContactPayeeLookupTest {
         val platformRepo = mockk<PlatformRepo> {
             // No profile cached for anyone.
             coEvery { getLocalUserDataByUserId(any()) } returns null
+            coEvery { localContactByNormalizedUsername(any()) } returns null
         }
         val identityRepository = mockk<IdentityRepository> {
             coEvery { hasIdentity() } returns true
+            coEvery { hasUsername() } returns true
+            coEvery { getUsername() } returns "me"
+            coEvery { searchUsernames(any(), true, any()) } returns network
         }
         val dao = mockk<DashPayContactRequestDao> {
             coEvery { loadToOthers("aliceId") } returns received
@@ -233,4 +238,48 @@ class ContactPayeeLookupTest {
                     .lookupUserId("aliceId", "alice")
             )
         }
+
+    /** Alice as the network finds her: her published profile, whatever the requests held say. */
+    private val aliceOnNetwork =
+        UsernameSearchResult("alice", DashPayProfile("aliceId", "alice", "Alice A."), null, null)
+
+    @Test
+    fun `a link naming a contact whose profile is not cached is paid at their contact address`() = runBlocking {
+        val result = injectedLookup(
+            received = listOf(request("aliceId", ourId, 2, 20)),
+            sent = listOf(request(ourId, "aliceId", 0, 5)),
+            network = listOf(aliceOnNetwork)
+        ).lookup("alice")
+        assertTrue(result is PayeeLookup.Contact)
+        result as PayeeLookup.Contact
+        assertEquals(address, result.address.address)
+        assertEquals(listOf(ContactPaymentTarget(ourId, "aliceId", 2)), askedTargets)
+        // Shown with the network profile, on the channel the requests held give.
+        assertEquals("Alice A.", result.userData.dashPayProfile.displayName)
+        assertTrue(result.userData.requestReceived)
+    }
+
+    @Test
+    fun `a link naming a network user with no request from them pays the link's address`() = runBlocking {
+        assertEquals(
+            PayeeLookup.NotContact(aliceOnNetwork),
+            injectedLookup(received = emptyList(), network = listOf(aliceOnNetwork)).lookup("alice")
+        )
+        // A request the network search reports but the wallet does not hold is not ours to pay on.
+        val reported = aliceOnNetwork.copy(fromContactRequest = request("aliceId", ourId, 2, 20))
+        assertEquals(
+            PayeeLookup.NotContact(reported),
+            injectedLookup(received = emptyList(), network = listOf(reported)).lookup("alice")
+        )
+        assertTrue(askedTargets.isEmpty())
+    }
+
+    @Test
+    fun `a link naming a network user whose requests cannot be read pays nothing`() = runBlocking {
+        assertEquals(
+            PayeeLookup.Unavailable,
+            lookup(network = { aliceOnNetwork }, localById = { throw IOException("database") }).lookup("alice")
+        )
+        assertTrue(askedTargets.isEmpty())
+    }
 }
