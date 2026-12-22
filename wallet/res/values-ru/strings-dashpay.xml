@@ -341,7 +341,6 @@ Dash</b></string>
     <string name="request_username_taken">Имя пользователя уже занято</string>
     <string name="username_check_failed">Не удалось проверить доступность имени пользователя. Проверьте подключение и попробуйте снова.</string>
     <string name="request_username_same_as_contested">Быстрое имя пользователя должно отличаться от оспариваемого</string>
-    <string name="username_network_slow_warning">Сейчас сеть работает медленнее обычного. Обработка вашего запроса может занять больше времени.</string>
     <string name="request_username_taken_results">Имя пользователя уже занято</string>
     <string name="requesting_your_username_title">Создание имени пользователя</string>
     <string name="requesting_your_username_message">Подаётся запрос на ваше имя пользователя %s в сети Dash. Это может занять какое-то время.</string>
