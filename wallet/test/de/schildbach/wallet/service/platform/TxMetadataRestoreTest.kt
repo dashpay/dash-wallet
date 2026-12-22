@@ -29,6 +29,7 @@ import java.io.IOException
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.entity.GiftCard
+import org.dash.wallet.common.data.entity.IconBitmap
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dash.wallet.txmetadata.TxMetadataItem
@@ -263,6 +264,15 @@ class TxMetadataRestoreTest {
                 db.giftCardDao(), db.transactionRecordsDao(), db.swapOrderDao(), queue, docs, config, mockk()
             )
             val tx = TxId.of("tied".toByteArray())
+            val firstIcon = "https://example.test/first"
+            val lastIcon = "https://example.test/last"
+            val requests = mutableListOf<String>()
+            val recording = object : TransactionMetadataProvider by provider {
+                override fun fetchPlatformIcon(txId: TxId, iconUrl: String) {
+                    assertFalse(db.inTransaction())
+                    requests += iconUrl
+                }
+            }
             rows.insert(TransactionMetadata(tx, 1, Coin.ZERO, TransactionCategory.Sent))
             val owner = org.bitcoinj.core.Base58.encode(ByteArray(32) { 42 })
             val first = "zFirst"
@@ -276,7 +286,7 @@ class TxMetadataRestoreTest {
             val newer = row("newer", 200, "AQ==")
             val reads = mutableListOf<String>()
             suspend fun sweep() {
-                val restore = TxMetadataRestore(provider, queue, docs)
+                val restore = TxMetadataRestore(recording, queue, docs)
                 restore.restore("owner", config) { since, progress ->
                     val data = readTxMetadataPages(owner, since, progress, fetchById = {
                         reads += it
@@ -296,12 +306,14 @@ class TxMetadataRestoreTest {
                             first -> TxMetadataItem(
                                 bytes, memo = memo, service = "first", taxCategory = "income",
                                 exchangeRate = 10.0, currencyCode = "USD", merchantName = "first",
-                                giftCardNumber = "first", giftCardPin = "first", originalPrice = 10.0
+                                giftCardNumber = "first", giftCardPin = "first", originalPrice = 10.0,
+                                customIconUrl = firstIcon
                             )
                             last -> TxMetadataItem(
                                 bytes, memo = memo, service = "last", taxCategory = "expense",
                                 exchangeRate = 12.0, currencyCode = "EUR", merchantName = "last",
-                                giftCardNumber = "last", giftCardPin = "last", originalPrice = 12.0
+                                giftCardNumber = "last", giftCardPin = "last", originalPrice = 12.0,
+                                customIconUrl = lastIcon
                             )
                             else -> TxMetadataItem(bytes, service = if (newerEdits) "first" else null, timestamp = 900)
                         }
@@ -317,6 +329,12 @@ class TxMetadataRestoreTest {
                 assertFalse(prefs[orderKey].isNullOrEmpty())
                 if (legacyJournal) prefs.remove(orderKey)
                 assertEquals(if (recoverFirst) expected else "original", rows.load(tx)?.memo)
+                assertEquals(if (recoverFirst) lastIcon else firstIcon, requests.single())
+                val visibleUrl = if (newerEdits) "https://example.test/local" else requests.single()
+                val visibleId = TxId.of(visibleUrl.toByteArray())
+                db.iconBitmapDao().addBitmap(IconBitmap(visibleId, byteArrayOf(1), visibleUrl, 1, 1))
+                rows.updateIconId(tx, visibleId)
+                requests.clear()
                 if (newerEdits) {
                     val cards = db.giftCardDao()
                     cards.updateGiftCard(cards.getCardForTransaction(tx.bytes).single().copy(pin = "local"))
@@ -328,6 +346,20 @@ class TxMetadataRestoreTest {
             }
             sweep()
             assertEquals(listOf(missing), reads)
+            val expectedIcons = when {
+                sameSweep -> listOf(firstIcon, lastIcon)
+                recoverFirst || newerEdits -> emptyList()
+                else -> listOf(lastIcon)
+            }
+            assertEquals(expectedIcons, requests)
+            assertEquals(lastIcon, docs.getTransactionIconUrl(tx))
+            if (lastIcon in requests) {
+                val newestId = TxId.of(lastIcon.toByteArray())
+                val staleId = TxId.of(firstIcon.toByteArray())
+                assertEquals(1, docs.attachPlatformIconIfCurrent(tx, lastIcon, newestId))
+                assertEquals(0, docs.attachPlatformIconIfCurrent(tx, firstIcon, staleId))
+                assertEquals(newestId, rows.load(tx)?.customIconId)
+            }
             assertNull(prefs[retryKey])
             assertNull(prefs[orderKey])
             assertEquals(if (localEdit) "mine" else expected, rows.load(tx)?.memo)

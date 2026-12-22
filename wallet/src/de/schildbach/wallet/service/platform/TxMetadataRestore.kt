@@ -288,8 +288,9 @@ internal class TxMetadataRestore(
         )
         val fillOnly = historical || later.isNotEmpty()
         val successors = later + stored.filter { it.timestamp > doc.updatedAt }
-        if (fillOnly && tied.size > later.size) {
-            syncTiedSuccessor(metadata, card, memo != null, tied.dropLast(later.size), successors)
+        val predecessors = tied.dropLast(later.size)
+        if (fillOnly && predecessors.isNotEmpty()) {
+            syncTiedSuccessor(metadata, card, memo != null, predecessors, successors)
         } else {
             provider.syncPlatformMetadata(txId, metadata, card, fillMissingOnly = fillOnly, memoPresent = memo != null)
         }
@@ -308,8 +309,13 @@ internal class TxMetadataRestore(
         // Room breaks timestamp ties by rowid. Restore that order inside the same transaction
         // without replaying the later documents' UI changes, queue writes or icon downloads.
         for (sibling in later) documents.insert(sibling)
-        val url = item.customIconUrl?.takeIf { it.isNotEmpty() && edits.none { it.customIconUrl != null } }
-        return url?.takeUnless { successors.any { it.customIconUrl != null } || (fillOnly && documents.hasStoredIcon(txId)) }
+        val url = item.customIconUrl?.takeIf { it.isNotEmpty() } ?: return null
+        if (edits.any { it.customIconUrl != null } || successors.any { it.customIconUrl != null }) return null
+        if (fillOnly && documents.hasStoredIcon(txId)) {
+            val previous = predecessors.asReversed().firstNotNullOfOrNull { it.customIconUrl } ?: return null
+            if (previous == url || !documents.hasIconFrom(txId, previous)) return null
+        }
+        return url
     }
 
     // A delayed edit may replace only its own predecessor's values. A later remote

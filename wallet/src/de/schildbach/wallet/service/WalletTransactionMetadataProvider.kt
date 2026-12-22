@@ -348,7 +348,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
         if (!platformIconUrl.isNullOrEmpty()) {
             try {
-                updateIcon(txId, platformIconUrl)
+                updateIcon(txId, platformIconUrl, fromPlatform = true)
             } catch (ex: Exception) {
                 log.error("Invalid transaction icon request ({})", ex.javaClass.simpleName)
             }
@@ -545,7 +545,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
     override fun fetchPlatformIcon(txId: TxId, iconUrl: String) {
         try {
-            updateIcon(txId, iconUrl)
+            updateIcon(txId, iconUrl, fromPlatform = true)
         } catch (ex: IllegalArgumentException) {
             log.warn("Invalid platform icon URL")
         }
@@ -938,7 +938,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
             }
     }
 
-    private fun updateIcon(txId: TxId, iconUrl: String) {
+    private fun updateIcon(txId: TxId, iconUrl: String, fromPlatform: Boolean = false) {
         val request = Request.Builder().url(iconUrl).get().build()
         Constants.PRIVATE_HTTP_CLIENT.newCall(request).enqueue(object: Callback {
             override fun onFailure(call: Call, e: IOException) {
@@ -958,7 +958,11 @@ class WalletTransactionMetadataProvider @Inject constructor(
                             val resizedImageData = getBitmapData(icon)
 
                             iconBitmapDao.addBitmap(IconBitmap(imageHash, resizedImageData, iconUrl, icon.height, icon.width))
-                            transactionMetadataDao.updateIconId(txId, imageHash)
+                            if (fromPlatform) {
+                                transactionMetadataDocumentDao.attachPlatformIconIfCurrent(txId, iconUrl, imageHash)
+                            } else {
+                                transactionMetadataDao.updateIconId(txId, imageHash)
+                            }
                         } catch (ex: Exception) {
                             log.error("Failed to save transaction icon ({})", ex.javaClass.simpleName)
                         }

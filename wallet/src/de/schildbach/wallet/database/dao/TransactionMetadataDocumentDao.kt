@@ -35,6 +35,27 @@ interface TransactionMetadataDocumentDao {
     @Query("SELECT EXISTS(SELECT 1 FROM transaction_metadata WHERE txId = :txId AND customIconId IS NOT NULL)")
     suspend fun hasStoredIcon(txId: TxId): Boolean
 
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM transaction_metadata t
+            JOIN icon_bitmaps b ON b.id = t.customIconId
+            WHERE t.txId = :txId AND b.originalUrl = :url)
+    """)
+    suspend fun hasIconFrom(txId: TxId, url: String): Boolean
+
+    // Downloads finish out of order. Check the current winner and the local queue
+    // in the same statement that attaches the image to the visible transaction.
+    @Query("""
+        UPDATE transaction_metadata SET customIconId = :iconId
+        WHERE txId = :txId AND :url = (
+            SELECT customIconUrl FROM transaction_metadata_platform
+            WHERE txId = :txId AND customIconUrl IS NOT NULL
+            ORDER BY timestamp DESC, rowid DESC LIMIT 1
+        ) AND NOT EXISTS (
+            SELECT 1 FROM transaction_metadata_cache WHERE txId = :txId AND customIconUrl IS NOT NULL
+        )
+    """)
+    suspend fun attachPlatformIconIfCurrent(txId: TxId, url: String, iconId: TxId): Int
+
     @Query("SELECT txId FROM transaction_metadata_platform WHERE id = :id")
     suspend fun importedTxIds(id: String): List<TxId>
 
