@@ -256,13 +256,15 @@ private fun GiftCardDetailsContent(
  * "Taking more time than usual": only while the sheet is still asking, and not for an order waiting for
  * the right account (the notice says what to do). After [waitLimitForError] answers, or for CardsRelay
  * after [GiftCardUIState.isTakingLonger]'s 30 seconds, which a count of answers at its slower rate would
- * put off by minutes.
+ * put off by minutes, also before CardsRelay has an order status to give.
  */
 internal fun showsTimeoutError(uiState: GiftCardUIState, waitLimitForError: Int): Boolean =
     !uiState.accountRequired && !uiState.pollingStopped &&
         when (uiState.status) {
             GiftCardStatus.UNPAID, GiftCardStatus.PAID ->
                 uiState.queries >= waitLimitForError || uiState.isTakingLonger
+            // CardsRelay, an order looked up by its transaction that it has not recorded yet: no status
+            null -> uiState.isTakingLonger
             else -> false
         }
 

@@ -193,6 +193,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                         serviceName = metadata.service
                     )
                 }
+                // a restored card can arrive before its provider is known: once it is, check again
+                startPollingIfNeeded(uiState.value.giftCards, metadata.service)
             }
             .launchIn(viewModelScope)
 
@@ -226,26 +228,31 @@ class GiftCardDetailsViewModel @Inject constructor(
                     // error from asking the provider for it no longer applies
                     _uiState.update { it.copy(error = null) }
                 }
-                // A card restored from the network has no order id (note). CTX can still be asked for
-                // the order by its transaction id, so such a card is polled too.
-                // CardsRelay too: it can find the order by the transaction that paid it.
-                val service = serviceOf(transactionId)
-                val needsPolling = waiting.any { it.note != null } ||
-                    (
-                        waiting.isNotEmpty() &&
-                            (service == ServiceName.CTXSpend || service == ServiceName.CardsRelay)
-                        )
-                // An ended order stays ended: a later change to its row (a restore filling in the
-                // merchant name) must not start the asking again and take its error off the screen
-                if (needsPolling && !uiState.value.hasOrderEnded && tickerJob?.isActive != true) {
-                    _uiState.update { it.copy(pollingStopped = false) }
-                    tickerJob = pollingFlow(isCardsRelay = service == ServiceName.CardsRelay)
-                        .cancellable()
-                        .onEach { fetchGiftCardInfo(transactionId) }
-                        .launchIn(viewModelScope)
-                }
+                startPollingIfNeeded(giftCards, serviceOf(transactionId))
             }
             .launchIn(viewModelScope)
+    }
+
+    /**
+     * Starts polling when a card of [giftCards] is still waiting and its order can be asked for: it has an
+     * order id (note), or [service] can find the order by its transaction (CTX, CardsRelay) for a card
+     * restored from the network without one. Called when the cards change and when the provider becomes
+     * known, which for a restored card can come later. Nothing here suspends, so the check and the start
+     * are one step on the main thread.
+     */
+    private fun startPollingIfNeeded(giftCards: List<GiftCard>, service: String?) {
+        val waiting = giftCards.filter { card -> card.number == null && card.merchantUrl.isNullOrEmpty() }
+        val needsPolling = waiting.any { it.note != null } ||
+            (waiting.isNotEmpty() && (service == ServiceName.CTXSpend || service == ServiceName.CardsRelay))
+        // An ended order stays ended: a later change to its row (a restore filling in the
+        // merchant name) must not start the asking again and take its error off the screen
+        if (needsPolling && !uiState.value.hasOrderEnded && tickerJob?.isActive != true) {
+            _uiState.update { it.copy(pollingStopped = false) }
+            tickerJob = pollingFlow(isCardsRelay = service == ServiceName.CardsRelay)
+                .cancellable()
+                .onEach { fetchGiftCardInfo(transactionId) }
+                .launchIn(viewModelScope)
+        }
     }
 
     /**
@@ -550,10 +557,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                                 uiState.value.copy(
                                     status = giftCard.status,
                                     queries = uiState.value.queries + 1,
-                                    error = CTXSpendException(
+                                    error = waitingError(
                                         "gift card status unpaid, but transaction sent",
                                         giftCard,
-                                        txid
+                                        txid,
+                                        isCardsRelay
                                     )
                                 )
                             }
@@ -562,10 +570,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                                 uiState.value.copy(
                                     status = giftCard.status,
                                     queries = uiState.value.queries + 1,
-                                    error = CTXSpendException(
+                                    error = waitingError(
                                         "gift card status paid, not fulfilled",
                                         giftCard,
-                                        txid
+                                        txid,
+                                        isCardsRelay
                                     )
                                 )
                             }
@@ -765,6 +774,15 @@ class GiftCardDetailsViewModel @Inject constructor(
                         CardsRelayOrderLookupError.OTHER_ACCOUNT -> if (orderId == null) {
                             if (++txNotFoundReads < TX_NOT_FOUND_READS_TO_SHOW) {
                                 log.info("CardsRelay has no order for this transaction yet")
+                                // kept as the error so the sheet can say it is taking longer; a sign-in was read
+                                // for this lookup, so a sign-in notice from an earlier poll no longer holds
+                                _uiState.update {
+                                    it.copy(
+                                        error = ex,
+                                        accountRequired = false,
+                                        notice = if (it.accountRequired) null else it.notice
+                                    )
+                                }
                             } else {
                                 log.warn("CardsRelay still has no order for this transaction")
                                 _uiState.update {
@@ -861,6 +879,20 @@ class GiftCardDetailsViewModel @Inject constructor(
                 giftCard,
                 ServiceName.CardsRelay
             )
+        }
+
+    /**
+     * The error kept while an order is not delivered yet. A CardsRelay one names its provider, so a
+     * support report leaves out what redeems the card; PiggyCards' keeps no provider, as before.
+     */
+    private fun waitingError(message: String, giftCard: GiftCardInfo, txid: String, isCardsRelay: Boolean) =
+        if (isCardsRelay) {
+            CTXSpendException(message, ServiceName.CardsRelay).apply {
+                giftCardResponse = giftCard
+                txId = txid
+            }
+        } else {
+            CTXSpendException(message, giftCard, txid)
         }
 
     private fun refundedMessage(txId: String?, cryptoAmount: String?): ResourceString {

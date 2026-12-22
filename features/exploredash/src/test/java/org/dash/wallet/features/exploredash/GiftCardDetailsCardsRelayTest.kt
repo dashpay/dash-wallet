@@ -21,6 +21,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -87,7 +88,9 @@ class GiftCardDetailsCardsRelayTest {
 
     private fun viewModel(
         cardsRelayRepository: CardsRelayRepository,
-        note: String? = orderId
+        note: String? = orderId,
+        // a provider that becomes known only later (a restored card), else CardsRelay from the start
+        lateMetadata: MutableStateFlow<TransactionMetadata?>? = null
     ): GiftCardDetailsViewModel {
         // paid, not delivered yet: no number or link
         val pendingCard = GiftCard.fromHex(txId, merchantName = "Merchant", price = 10.0, note = note)
@@ -99,8 +102,13 @@ class GiftCardDetailsCardsRelayTest {
             on { service } doReturn ServiceName.CardsRelay
         }
         val metadataProvider = mock<TransactionMetadataProvider> {
-            on { observeTransactionMetadata(any<TxId>()) } doReturn emptyFlow()
-            onBlocking { getTransactionMetadata(any<TxId>()) } doReturn metadata
+            if (lateMetadata == null) {
+                on { observeTransactionMetadata(any<TxId>()) } doReturn emptyFlow()
+                onBlocking { getTransactionMetadata(any<TxId>()) } doReturn metadata
+            } else {
+                on { observeTransactionMetadata(any<TxId>()) } doReturn lateMetadata
+                onBlocking { getTransactionMetadata(any<TxId>()) } doAnswer { lateMetadata.value }
+            }
         }
         return GiftCardDetailsViewModel(
             mock(),
@@ -226,6 +234,8 @@ class GiftCardDetailsCardsRelayTest {
 
         assertFalse(state.accountRequired)
         assertFalse(state.pollingStopped)
+        // named, so a support report about it leaves out what redeems the card
+        assertEquals(ServiceName.CardsRelay, (state.error as CTXSpendException).serviceName)
         verifyBlocking(cardsRelay, atLeast(3)) { getGiftCardByTxId(txId) }
         verifyBlocking(cardsRelay, never()) { getGiftCard(any()) }
     }
@@ -290,5 +300,57 @@ class GiftCardDetailsCardsRelayTest {
         assertTrue(showsError(paid.copy(isTakingLonger = true), 60))
         // CTX and PiggyCards: still after 60 answers
         assertTrue(showsTimeoutError(paid.copy(queries = 60), 60))
+    }
+
+    @Test
+    fun aRestoredCard_startsChecking_whenItsProviderBecomesKnown() {
+        val cardsRelay = signedIn {
+            onBlocking { getGiftCardByTxId(txId) } doReturn listOf(
+                GiftCardInfo(id = orderId, status = GiftCardStatus.PAID)
+            )
+        }
+        val lateMetadata = MutableStateFlow<TransactionMetadata?>(null)
+        val viewModel = viewModel(cardsRelay, note = null, lateMetadata = lateMetadata)
+        viewModel.init(txId)
+
+        // no provider yet, and the card has no order id: nothing to ask
+        repeat(10) {
+            scheduler.advanceTimeBy(500.milliseconds)
+            scheduler.runCurrent()
+            Thread.sleep(10)
+        }
+        verifyBlocking(cardsRelay, never()) { getGiftCardByTxId(any()) }
+
+        lateMetadata.value = mock { on { service } doReturn ServiceName.CardsRelay }
+        val state = viewModel.awaitState { it.status == GiftCardStatus.PAID }
+        assertFalse(state.pollingStopped)
+    }
+
+    @Test
+    fun whileCardsRelayHasNotRecordedThePayment_theWaitingMessageCanShow_andAnOldSignInNoticeGoes() {
+        val notFound = CTXSpendException(
+            "CardsRelay error 404 GET /gift-cards",
+            ServiceName.CardsRelay,
+            404,
+            """{"code":"NOT_FOUND","message":"Order not found"}"""
+        )
+        val cardsRelay = mock<CardsRelayRepository> {
+            // signed out on the first reads, then signed in
+            onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, false, true)
+            onBlocking { getAccountEmail() } doReturn "user@example.com"
+            onBlocking { getGiftCardByTxId(txId) } doAnswer { throw notFound }
+        }
+        val viewModel = viewModel(cardsRelay, note = null)
+        viewModel.init(txId)
+
+        viewModel.awaitState { it.accountRequired }
+        val state = viewModel.awaitState { !it.accountRequired && it.error === notFound }
+
+        assertEquals(null, state.notice)
+        assertEquals(null, state.status)
+        assertFalse(showsError(state, 60))
+        // after 30 seconds of asking the sheet says it is taking longer, though there is no order status yet
+        assertTrue(showsTimeoutError(state.copy(isTakingLonger = true), 60))
+        assertTrue(showsError(state.copy(isTakingLonger = true), 60))
     }
 }
