@@ -266,6 +266,7 @@
     <string name="gift_card_amount_sold_out">This amount is sold out at %s. Nothing was paid. Please choose another amount or another provider.</string>
     <string name="gift_card_provider_merchant_disabled">%s is not selling this gift card right now. Nothing was paid. Please choose another provider.</string>
     <string name="gift_card_limit_error">The purchase limits for this merchant have changed.  Please contact CTX Support for more information.</string>
+    <string name="gift_card_limit_error_support">The purchase limits for this merchant have changed. Please contact support for more information.</string>
     <string name="gift_card_server_error">For some reason we were not able to buy a gift card. Please contact %s Support to report the problem.</string>
     <string name="gift_card_server_region_error">Purchases of this gift card cannot be made from your region.</string>
     <string name="gift_card_error_denomination">This amount is not available for this gift card. Please choose another amount.</string>

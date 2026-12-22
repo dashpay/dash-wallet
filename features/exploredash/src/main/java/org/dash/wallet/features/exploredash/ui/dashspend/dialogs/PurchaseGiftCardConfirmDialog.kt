@@ -374,7 +374,13 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                 AdaptiveDialog.create(
                                     R.drawable.ic_error,
                                     getString(R.string.gift_card_purchase_failed),
-                                    getString(R.string.gift_card_limit_error),
+                                    // the CTX text names CTX Support: another provider's buyer is sent
+                                    // to that provider's support by the button below
+                                    if (ex.serviceName == ServiceName.CTXSpend) {
+                                        getString(R.string.gift_card_limit_error)
+                                    } else {
+                                        getString(R.string.gift_card_limit_error_support)
+                                    },
                                     getString(R.string.button_close),
                                     when (ex.serviceName) {
                                         ServiceName.CTXSpend -> getString(R.string.gift_card_contact_ctx)
