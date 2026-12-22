@@ -660,10 +660,11 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
     /**
      * Navigates to the Connections screen, or for a `dashpay://sign` request to its own, with a
-     * scanned/opened DashConnect URI, which [intent] carried. On a cold start the nav host is not ready while handleIntent runs from onCreate,
-     * so retry once the view hierarchy is laid out, unless a newer intent replaced [intent] by
-     * then ([navigateToDestination] has the same rule). [pending] stays saved with this screen's
-     * state until the navigation succeeded, so a screen recreated before the retry still opens it.
+     * scanned/opened DashConnect URI, which [intent] carried. On a cold start the nav host is not
+     * ready while handleIntent runs from onCreate, so retry once the view hierarchy is laid out,
+     * unless a newer intent replaced [intent] by then ([navigateToDestination] has the same rule).
+     * [pending] stays saved with this screen's state until the navigation succeeded, so a screen
+     * recreated before the retry still opens it.
      */
     private fun navigateToConnections(intent: Intent, pending: PendingConnect, isRetry: Boolean = false) {
         try {

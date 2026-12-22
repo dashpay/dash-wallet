@@ -24,6 +24,8 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.hasInitializedIdentityScope
+import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
+import de.schildbach.wallet.ui.dashpay.utils.registeredLabel
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
 import de.schildbach.wallet.ui.more.connections.protocol.DashPaySignUri
 import de.schildbach.wallet.ui.more.connections.protocol.ReturnLink
@@ -34,7 +36,9 @@ import de.schildbach.wallet.ui.more.connections.protocol.SignStatus
 import de.schildbach.wallet.ui.more.connections.protocol.SignUriException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,6 +47,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.NetworkParameters
+import org.dashj.platform.sdk.platform.DomainDocument
+import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 
@@ -77,7 +83,7 @@ sealed class SignEnd(val status: SignStatus) {
     object NoEligibleKey : SignEnd(SignStatus.FAILED)
     object SigningFailed : SignEnd(SignStatus.FAILED)
 
-    /** Platform could not be read, so nothing was signed. */
+    /** Something the request needs could not be read or stored, so nothing was sent. */
     object Unavailable : SignEnd(SignStatus.FAILED)
 
     /** The wallet's own records could not be read, so the request may have been sent before. */
@@ -127,7 +133,8 @@ class SignRequestViewModel @Inject constructor(
     savedState: SavedStateHandle,
     private val signer: AppTransitionSigner,
     private val processor: SignRequestProcessor,
-    private val identityRepository: IdentityRepository
+    private val identityRepository: IdentityRepository,
+    private val usernames: SdkUsernameQueries
 ) : ViewModel() {
 
     companion object {
@@ -177,7 +184,7 @@ class SignRequestViewModel @Inject constructor(
         val request = request ?: parse().also { request = it }
         requireNetwork(request)
         // Before the expiry, which never blocks bytes that are already signed.
-        findRecord(request)?.let { record ->
+        processor.find(request.network, request.transition)?.let { record ->
             signerId = record.identityId
             when (record.state) {
                 // The user approved it, but nothing went out: sending it is a new tap.
@@ -205,7 +212,7 @@ class SignRequestViewModel @Inject constructor(
         requireActive(reviewed.identityId)
         signerId = reviewed.identityId
         val summary = describe(reviewed.transition, reviewed.disabledKeys)
-        val username = usernameOrNull()
+        val username = usernameOrNull(reviewed.identityId)
         review = reviewed
         _uiState.update {
             it.copy(
@@ -224,14 +231,6 @@ class SignRequestViewModel @Inject constructor(
             )
         }
         watchExpiry(request)
-    }
-
-    private suspend fun findRecord(request: SignRequest): SignRecord? = try {
-        processor.find(request.network, request.transition)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        throw RefusedException(SignEnd.RecordsUnavailable)
     }
 
     private fun parse(): SignRequest = try {
@@ -309,7 +308,7 @@ class SignRequestViewModel @Inject constructor(
         val request = request ?: return
         job = viewModelScope.launch {
             try {
-                val record = findRecord(request)
+                val record = processor.find(request.network, request.transition)
                 val afterCredits = _uiState.value.end == SignEnd.NotEnoughCredits
                 if (record != null) {
                     resume(record)
@@ -405,11 +404,23 @@ class SignRequestViewModel @Inject constructor(
         if (active != identityId) throw RefusedException(SignEnd.WrongIdentity(identityId, active))
     }
 
-    private suspend fun usernameOrNull(): String? = try {
-        identityRepository.getUsername()
-    } catch (e: CancellationException) {
-        throw e
+    /**
+     * The signer's name as it was registered, from Platform: the wallet may know only its normalized
+     * form (dwmc0mpare), or a contested name the identity does not hold yet.
+     */
+    private suspend fun usernameOrNull(identityId: String): String? = try {
+        val profile = identityRepository.getLocalUserProfile()?.takeIf { it.userId == identityId }
+        val known = listOfNotNull(profile?.username, identityRepository.getUsername()).filter { it.isNotEmpty() }
+        if (known.isEmpty()) {
+            null
+        } else {
+            usernames.getDomainDocumentsByOwnerOrNull(identityId)
+                ?.map { DomainDocument(it).label }
+                ?.let { registeredLabel(known, it, Names::normalizeString) }
+        }
     } catch (e: Exception) {
+        // A cancellation from inside the SDK is a failed read; only our own ends the work.
+        currentCoroutineContext().ensureActive()
         null
     }
 
@@ -446,6 +457,7 @@ internal fun endFor(result: SubmitResult): SignEnd = when (result) {
 
 internal fun endFor(error: Exception): SignEnd = when (error) {
     is RefusedException -> error.end
+    is RecordsUnreadableException -> SignEnd.RecordsUnavailable
     is SignUriException -> if (error.status == SignStatus.UNSUPPORTED) SignEnd.Unsupported else SignEnd.Invalid
     is AppTransitionException.Unsupported, is IncompleteDescriptionException -> SignEnd.Unsupported
     is AppTransitionException.Invalid -> SignEnd.Invalid

@@ -162,7 +162,7 @@ class SignRequestProcessorTest {
         try {
             processor().approve()
             fail()
-        } catch (e: IOException) {
+        } catch (e: RecordsUnreadableException) {
             assertTrue(signer.signedWith.isEmpty())
         }
     }

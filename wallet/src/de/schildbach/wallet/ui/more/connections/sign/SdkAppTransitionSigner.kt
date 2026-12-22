@@ -198,7 +198,7 @@ internal suspend fun outcomeOf(submit: suspend () -> AppTransitionOutcome): Subm
         AppTransitionOutcome.NotSent -> SubmitOutcome.NotSent
         AppTransitionOutcome.Stale -> SubmitOutcome.Stale
         AppTransitionOutcome.InsufficientCredits -> SubmitOutcome.InsufficientCredits
-        is AppTransitionOutcome.Rejected -> SubmitOutcome.Rejected(outcome.reason)
+        is AppTransitionOutcome.Rejected -> SubmitOutcome.Rejected(outcome.message)
     }
 }
 

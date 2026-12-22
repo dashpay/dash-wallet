@@ -226,7 +226,7 @@ signs or broadcasts anything. Tips, key revocation and limit raises via
 `dashpay://sign?v=2&n=<m|t|d>&exp=<unix seconds>&st=<base64url>[&app=<id>][&cb=<https URL>]` carries
 one unsigned state transition an app built and cannot sign (App Connect DIP). It opens the sign
 request screen (`ui/more/connections/sign`) from every scanner, capped at 8 KiB, and as an Android
-browsable link, capped at 28 KiB.
+browsable link, capped at 28 KiB. Like `connect`, it is available only after the cutover.
 
 - The app owns the link, the clock, storage and the UI. The Dash Platform Kotlin SDK owns every check
   that needs Platform knowledge, the choice of key, the signature and the broadcast
@@ -243,6 +243,9 @@ browsable link, capped at 28 KiB.
   shown in full is refused. A key it disables is named only by id, so its details come from the SDK's
   store, refreshed once if needed; an unknown key is refused. Text from the request has its control
   and direction characters escaped.
+- "Signed by" shows the name as it was registered, which the SDK reads from Platform, and the identity
+  id. Without that answer it shows just the id: the wallet's own copy can be the normalized form
+  (`dwmc0mpare`) or a contested name the identity does not hold yet.
 - `DashPaySignConfig` keeps one record per network and SHA-256 of the unsigned transition: `SIGNED`
   before anything is sent, `SENT` before the bytes reach the network, `CONFIRMED` once proved. A
   request with a record is never signed again. Opening the link again resubmits a `SENT` record's

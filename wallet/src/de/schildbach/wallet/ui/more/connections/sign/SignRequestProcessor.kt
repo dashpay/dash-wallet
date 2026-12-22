@@ -81,9 +81,17 @@ class SignRequestProcessor @Inject constructor(
 
     internal var clock: () -> Long = System::currentTimeMillis
 
-    /** The record of an earlier approval of [transition], or null. An unreadable store throws. */
+    /** The record of an earlier approval of [transition], or null. Throws [RecordsUnreadableException]. */
     suspend fun find(network: DashConnectNetwork, transition: ByteArray): SignRecord? =
-        store.find(network, transitionHash(transition))
+        find(network, transitionHash(transition))
+
+    private suspend fun find(network: DashConnectNetwork, hash: String): SignRecord? = try {
+        store.find(network, hash)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        throw RecordsUnreadableException(e)
+    }
 
     /** Whether a copy of [record] could have reached a node. */
     fun mayHaveBeenSent(record: SignRecord): Boolean = record.mayHaveBeenSent(process)
@@ -106,7 +114,7 @@ class SignRequestProcessor @Inject constructor(
         checkBeforeStoring: suspend () -> Unit = {},
         onSigned: () -> Unit = {}
     ): SubmitResult = exclusively(network, transitionHash(transition)) { hash ->
-        val record = store.find(network, hash) ?: run {
+        val record = find(network, hash) ?: run {
             store.refusal(network, hash)?.takeUnless { it.canTryAgain }?.let { return@exclusively it.result }
             checkBeforeSigning()
             val signed = signer.sign(transition, review)
@@ -131,7 +139,7 @@ class SignRequestProcessor @Inject constructor(
     /** Sends the stored bytes of [record] again, or reports what is already known about it. */
     suspend fun resume(record: SignRecord): SubmitResult = exclusively(record.network, record.hash) { hash ->
         // Read again under the lock: the outcome may have been settled, or the wallet reset, meanwhile.
-        store.find(record.network, hash)?.let { submit(it) }
+        find(record.network, hash)?.let { submit(it) }
             ?: store.refusal(record.network, hash)?.result
             ?: SubmitResult.NotSent
     }
@@ -211,3 +219,6 @@ class SignRequestProcessor @Inject constructor(
         locks.getOrPut("${network.code}:$hash") { Mutex() }.withLock { block(hash) }
     }.await()
 }
+
+/** Without its records the wallet cannot tell whether a request was sent before. */
+class RecordsUnreadableException(cause: Exception) : Exception(cause.javaClass.simpleName, cause)

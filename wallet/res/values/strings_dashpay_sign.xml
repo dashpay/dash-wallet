@@ -41,6 +41,11 @@
     <string name="dashpay_sign_price">Price</string>
     <string name="dashpay_sign_to_identity">To identity</string>
     <string name="dashpay_sign_action">Action</string>
+    <string name="dashpay_sign_action_withdrawal">Withdraw from your identity balance</string>
+    <string name="dashpay_sign_action_vote">Cast a masternode vote</string>
+    <string name="dashpay_sign_action_to_addresses">Send your identity balance to addresses</string>
+    <string name="dashpay_sign_action_shield">Move your identity balance to Shielded</string>
+    <string name="dashpay_sign_action_key_limits">Change the limits of your identity’s keys</string>
     <string name="dashpay_sign_document">Document ID</string>
     <string name="dashpay_sign_document_types">Document types</string>
     <string name="dashpay_sign_contract">Data contract</string>
@@ -147,6 +152,7 @@
     <string name="dashpay_sign_signing_failed_title">Could not sign this request</string>
     <string name="dashpay_sign_signing_failed_message">Your identity’s key did not sign. Nothing was sent. Try again.</string>
     <string name="dashpay_sign_unavailable_title">Could not check this request</string>
-    <string name="dashpay_sign_unavailable_message">The wallet can’t check it right now. Check your connection and try again.</string>
+    <string name="dashpay_sign_unavailable_message">Nothing was sent. The wallet couldn’t get everything it needs for this request. It may not have reached the network, or the request may name something your identity doesn’t have, such as a key. If trying again doesn’t help, go back to the app.</string>
+    <string name="dashpay_sign_records_message">The wallet can’t read its own records right now, so it can’t tell what became of this request. Try again before you repeat it in the app.</string>
     <string name="dashpay_sign_return_to">Return to %1$s</string>
 </resources>

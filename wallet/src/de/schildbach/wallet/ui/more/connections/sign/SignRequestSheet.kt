@@ -24,6 +24,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -244,7 +245,8 @@ private fun ColumnScope.ReviewContent(
             isEnabled = step != SignStep.SIGNING,
             onClick = actions.onDeny
         ),
-        verticalPadding = 12.dp
+        verticalPadding = 12.dp,
+        growsWithText = true
     )
 }
 
@@ -374,7 +376,7 @@ private fun EffectCard(effect: SignEffect) = ConnectCard(filled = true) {
                 DetailRow(stringResource(R.string.dashpay_sign_document_types), effect.documentTypes.joinToString(", "))
             }
         }
-        is SignEffect.Other -> DetailRow(stringResource(R.string.dashpay_sign_action), effect.kindName)
+        is SignEffect.Other -> DetailRow(stringResource(R.string.dashpay_sign_action), otherAction(effect.kindName))
     }
 }
 
@@ -463,6 +465,17 @@ private fun otherTitle(kindName: String): Int = when (kindName) {
     else -> R.string.dashpay_sign_title_other
 }
 
+/** The rs-dpp kind names the SDK reports. An unknown one is shown as it is. */
+@Composable
+private fun otherAction(kindName: String): String = when (kindName) {
+    "IdentityCreditWithdrawal" -> R.string.dashpay_sign_action_withdrawal
+    "MasternodeVote" -> R.string.dashpay_sign_action_vote
+    "IdentityCreditTransferToAddresses" -> R.string.dashpay_sign_action_to_addresses
+    "ShieldFromIdentity" -> R.string.dashpay_sign_action_shield
+    "IdentityKeyLimitsUpdate" -> R.string.dashpay_sign_action_key_limits
+    else -> null
+}?.let { stringResource(it) } ?: kindName
+
 /** Key ids are unsigned 32-bit numbers, which the SDK hands over as an [Int]. */
 private fun shownKeyId(id: Int): Long = id.toUInt().toLong()
 
@@ -517,7 +530,7 @@ private fun endText(end: SignEnd): EndText = when (end) {
         stringResource(R.string.dashpay_sign_already_done_message)
     )
     SignEnd.Pending -> EndText(
-        R.drawable.ic_hourglass,
+        R.drawable.ic_hourglass_frame_1,
         stringResource(R.string.dashpay_sign_pending_title),
         stringResource(R.string.dashpay_sign_pending_message),
         canRetry = true,
@@ -575,9 +588,14 @@ private fun endText(end: SignEnd): EndText = when (end) {
         R.string.dashpay_sign_signing_failed_message,
         canRetry = true
     )
-    SignEnd.Unavailable, SignEnd.RecordsUnavailable -> warning(
+    SignEnd.Unavailable -> warning(
         R.string.dashpay_sign_unavailable_title,
         R.string.dashpay_sign_unavailable_message,
+        canRetry = true
+    )
+    SignEnd.RecordsUnavailable -> warning(
+        R.string.dashpay_sign_unavailable_title,
+        R.string.dashpay_sign_records_message,
         canRetry = true
     )
 }
@@ -593,75 +611,102 @@ private fun networkName(network: DashConnectNetwork): Int = when (network) {
     DashConnectNetwork.DEVNET -> R.string.dashpay_sign_devnet
 }
 
+private class EndButton(
+    val text: String,
+    val onClick: () -> Unit,
+    val isEnabled: Boolean = true,
+    val isLoading: Boolean = false
+)
+
 @Composable
-private fun ColumnScope.EndContent(
+private fun EndContent(
     end: SignEnd,
     returnHost: String?,
     isResuming: Boolean,
     actions: SignSheetActions
-) {
+) = BoxWithConstraints(Modifier.fillMaxWidth()) {
     val colors = LocalDashColors.current
     val text = endText(end)
-    Column(
-        Modifier
-            .weight(1f, fill = false)
-            .nestedScroll(rememberNestedScrollInteropConnection())
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 40.dp)
-            .padding(top = 40.dp, bottom = 20.dp)
-            .semantics { liveRegion = LiveRegionMode.Polite },
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Box(Modifier.padding(bottom = 8.dp).size(48.dp), contentAlignment = Alignment.Center) {
-            Image(painterResource(text.icon), contentDescription = null, modifier = Modifier.size(48.dp))
-        }
-        Text(
-            text.title,
-            style = MyTheme.Typography.HeadlineSmallBold,
-            color = colors.textPrimary,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.semantics { heading() }
-        )
-        Text(
-            text.message,
-            style = MyTheme.Typography.BodyMedium,
-            color = colors.textSecondary,
-            textAlign = TextAlign.Center
-        )
-        if (returnHost != null) {
+    // A long website name in large text must not push the buttons off the screen or hide the message.
+    val maxButtonsHeight = maxHeight * MAX_BUTTONS_SHARE
+    Column {
+        Column(
+            Modifier
+                .weight(1f, fill = false)
+                .fillMaxWidth()
+                .nestedScroll(rememberNestedScrollInteropConnection())
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 40.dp)
+                .padding(top = 40.dp, bottom = 20.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite },
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(Modifier.padding(bottom = 8.dp).size(48.dp), contentAlignment = Alignment.Center) {
+                Image(painterResource(text.icon), contentDescription = null, modifier = Modifier.size(48.dp))
+            }
             Text(
-                stringResource(R.string.dash_connect_return_warning),
-                style = MyTheme.Typography.Footnote,
-                color = colors.textTertiary,
+                text.title,
+                style = MyTheme.Typography.HeadlineSmallBold,
+                color = colors.textPrimary,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.padding(top = 8.dp)
+                modifier = Modifier.semantics { heading() }
             )
+            Text(
+                text.message,
+                style = MyTheme.Typography.BodyMedium,
+                color = colors.textSecondary,
+                textAlign = TextAlign.Center
+            )
+            if (returnHost != null) {
+                Text(
+                    stringResource(R.string.dash_connect_return_warning),
+                    style = MyTheme.Typography.Footnote,
+                    color = colors.textTertiary,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
         }
-    }
-    val buttons = buildList {
-        if (text.canBuyCredits) add(stringResource(R.string.credit_balance_button_buy) to actions.onBuyCredits)
-        if (text.canRetry) add(stringResource(text.retryText) to actions.onRetry)
-        if (returnHost != null) add(stringResource(R.string.dashpay_sign_return_to, returnHost) to actions.onReturn)
-        if (size < MAX_END_BUTTONS) add(stringResource(R.string.button_close) to actions.onClose)
-    }
-    Column(
-        Modifier.fillMaxWidth().padding(horizontal = 40.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        buttons.forEachIndexed { index, (label, onClick) ->
-            val isRetry = text.canRetry && onClick === actions.onRetry
-            DashButton(
-                text = label,
-                style = if (index == 0) Style.FilledBlue else Style.TintedGray,
-                size = Size.Large,
-                isEnabled = !isResuming,
-                isLoading = isResuming && isRetry,
-                onClick = onClick
-            )
+        // While a stored request is checked again there is no answer to act on or to report yet.
+        val buttons = buildList {
+            if (text.canBuyCredits) {
+                add(EndButton(stringResource(R.string.credit_balance_button_buy), actions.onBuyCredits, !isResuming))
+            }
+            if (text.canRetry) {
+                add(EndButton(stringResource(text.retryText), actions.onRetry, !isResuming, isLoading = isResuming))
+            }
+            if (returnHost != null) {
+                val label = stringResource(R.string.dashpay_sign_return_to, returnHost)
+                add(EndButton(label, actions.onReturn, !isResuming))
+            }
+            if (size < MAX_END_BUTTONS) add(EndButton(stringResource(R.string.button_close), actions.onClose))
+        }
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxButtonsHeight)
+                .nestedScroll(rememberNestedScrollInteropConnection())
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 40.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            buttons.forEachIndexed { index, button ->
+                DashButton(
+                    text = button.text,
+                    style = if (index == 0) Style.FilledBlue else Style.TintedGray,
+                    size = Size.Large,
+                    isEnabled = button.isEnabled,
+                    isLoading = button.isLoading,
+                    growsWithText = true,
+                    onClick = button.onClick
+                )
+            }
         }
     }
 }
+
+private const val MAX_BUTTONS_SHARE = 0.6f
 
 /** The sheet also has a close button of its own, in the corner. */
 private const val MAX_END_BUTTONS = 3

@@ -19,12 +19,15 @@ package de.schildbach.wallet.ui.more.connections.sign
 
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.IdentityRepository
+import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
 import de.schildbach.wallet.ui.more.connections.protocol.SignStatus
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +43,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.dashfoundation.dashsdk.identity.SecurityLevel
 import org.dashj.platform.dashpay.BlockchainIdentity
+import org.dashj.platform.dpp.document.Document
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -82,8 +86,15 @@ class SignRequestViewModelTest {
                 }
             }
         }
-        coEvery { repository.getUsername() } returns "alice"
+        coEvery { repository.getUsername() } returns "al1ce"
+        coEvery { repository.getLocalUserProfile() } returns null
     }
+    private val usernames = mockk<SdkUsernameQueries>().also { queries ->
+        coEvery { queries.getDomainDocumentsByOwnerOrNull(OWNER) } answers { registeredNames?.map(::domain) }
+    }
+    private var registeredNames: List<String>? = listOf("bob", "alice")
+
+    private fun domain(label: String): Document = mockk { every { data } returns mapOf("label" to label) }
 
     /** The app's one processor, which outlives every screen. */
     private val processor = SignRequestProcessor(signer, store, CoroutineScope(dispatcher + SupervisorJob()))
@@ -94,7 +105,8 @@ class SignRequestViewModelTest {
         ),
         signer,
         processor,
-        identities
+        identities,
+        usernames
     ).also { viewModel ->
         // The expiry watch waits in virtual time, so the device clock follows it.
         viewModel.clock = { startedAt + clockShift + dispatcher.scheduler.currentTime }
@@ -150,6 +162,29 @@ class SignRequestViewModelTest {
         advanceTimeBy(60_001)
         assertEquals(9, viewModel.state.review!!.minutesLeft)
         viewModel.dismiss()
+    }
+
+    @Test
+    fun `the signer's name is the registered one, never its normalized form`() = test {
+        fun shownName(): String? {
+            val viewModel = reviewing()
+            return viewModel.state.review!!.username.also { viewModel.dismiss() }
+        }
+        assertEquals("alice", shownName())
+        registeredNames = emptyList()
+        assertNull(shownName())
+        registeredNames = null
+        assertNull(shownName())
+        coEvery { identities.getLocalUserProfile() } returns DashPayProfile(OTHER_IDENTITY, "olivia")
+        assertNull(shownName())
+        coEvery { identities.getLocalUserProfile() } returns DashPayProfile(OWNER, "alice")
+        assertNull(shownName())
+        registeredNames = listOf("alice")
+        assertEquals("alice", shownName())
+        for (error in listOf(IOException(), CancellationException())) {
+            coEvery { usernames.getDomainDocumentsByOwnerOrNull(any()) } throws error
+            assertNull(shownName())
+        }
     }
 
     @Test
@@ -419,6 +454,17 @@ class SignRequestViewModelTest {
         runCurrent()
         assertEquals(SignEnd.RecordsUnavailable, viewModel.state.end)
         assertEquals("https://a.example/?ac=pending", viewModel.returnUrl())
+    }
+
+    @Test
+    fun `an approval signs nothing when the records can no longer be read`() = test {
+        val viewModel = reviewing()
+        store.readError = IOException("corrupt")
+        viewModel.approve { true }
+        runCurrent()
+        assertEquals(SignEnd.RecordsUnavailable, viewModel.state.end)
+        assertEquals("https://a.example/?ac=pending", viewModel.returnUrl())
+        assertTrue(signer.signedWith.isEmpty())
     }
 
     @Test
