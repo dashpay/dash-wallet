@@ -46,9 +46,6 @@ import org.bitcoinj.wallet.Wallet
 import org.bitcoinj.wallet.authentication.AuthenticationGroupExtension
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.BaseConfig
-import org.dashj.platform.dashpay.IdentityStatus
-import org.dashj.platform.dashpay.UsernameRequestStatus
-import org.dashj.platform.dashpay.UsernameStatus
 import org.dashj.platform.dpp.identity.Identity
 import org.dashj.platform.dpp.toHex
 import org.dashj.platform.dpp.util.Converters

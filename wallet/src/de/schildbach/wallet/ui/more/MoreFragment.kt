@@ -54,6 +54,7 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityBaseData
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.UsernameRequest
+import de.schildbach.wallet.database.entity.UsernameRequestStatus
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.service.PackageInfoProvider
 import de.schildbach.wallet.service.platform.DpnsNames
@@ -87,7 +88,6 @@ import org.dash.wallet.common.ui.viewBinding
 import org.dash.wallet.common.util.observe
 import org.dash.wallet.common.util.readRetryDelayMs
 import org.dash.wallet.common.util.safeNavigate
-import org.dashj.platform.dashpay.UsernameRequestStatus
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 

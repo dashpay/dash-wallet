@@ -31,6 +31,8 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityConfig.Companion.U
 import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.UsernameRequest
+import de.schildbach.wallet.database.entity.UsernameRequestStatus
+import de.schildbach.wallet.database.entity.UsernameStatus
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.PlatformHealth
@@ -88,8 +90,6 @@ import org.bitcoinj.wallet.Wallet
 import de.schildbach.wallet.data.WalletData
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.services.analytics.AnalyticsService
-import org.dashj.platform.dashpay.UsernameRequestStatus
-import org.dashj.platform.dashpay.UsernameStatus
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.sdk.platform.DomainDocument
 import org.slf4j.LoggerFactory

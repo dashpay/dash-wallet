@@ -19,6 +19,8 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.UsernameRequest
+import de.schildbach.wallet.database.entity.UsernameRequestStatus
+import de.schildbach.wallet.database.entity.UsernameStatus
 import de.schildbach.wallet.security.SecurityFunctions
 import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.service.platform.DpnsNames
@@ -65,8 +67,8 @@ import org.dash.wallet.common.services.analytics.AnalyticsTimer
 import org.dashj.platform.dapiclient.model.GrpcExceptionInfo
 import org.dashj.platform.dashpay.BlockchainIdentity
 import org.dashj.platform.dashpay.UsernameInfo
-import org.dashj.platform.dashpay.UsernameRequestStatus
-import org.dashj.platform.dashpay.UsernameStatus
+import org.dashj.platform.dashpay.UsernameRequestStatus as LegacyUsernameRequestStatus
+import org.dashj.platform.dashpay.UsernameStatus as LegacyUsernameStatus
 import org.dashj.platform.dashpay.callback.WalletSignerCallback
 import org.dashj.platform.dpp.errors.ConcensusErrorMetadata
 import org.dashj.platform.dpp.errors.concensus.ConcensusException
@@ -1454,7 +1456,7 @@ class CreateIdentityService : LifecycleService() {
                 }
 
                 usernameInfo.votingStartedAt = earliestCreatedAt
-                usernameInfo.requestStatus = UsernameRequestStatus.VOTING
+                usernameInfo.requestStatus = LegacyUsernameRequestStatus.VOTING
 
                 identityRepository.updateBlockchainIdentityData(blockchainIdentityData, blockchainIdentity)
 
@@ -1643,7 +1645,7 @@ class CreateIdentityService : LifecycleService() {
                     )
                     blockchainIdentity.usernameStatuses[username]?.let { info ->
                         if (!DpnsNames.isUsernameContestable(username)) {
-                            info.usernameStatus = UsernameStatus.CONFIRMED
+                            info.usernameStatus = LegacyUsernameStatus.CONFIRMED
                         }
                     }
                     identityRepository.updateBlockchainIdentityData(blockchainIdentityData)
@@ -1890,13 +1892,13 @@ class CreateIdentityService : LifecycleService() {
                             blockchainIdentity.currentUsername = name
                             // load the serialized doc to get voting period and status...
                             val usernameRequestStatus = if (winner.isEmpty) {
-                                UsernameRequestStatus.VOTING
+                                LegacyUsernameRequestStatus.VOTING
                             } else {
                                 val winnerInfo = winner.get().first
                                 when {
-                                    winnerInfo.isLocked -> UsernameRequestStatus.LOCKED
-                                    winnerInfo.isWinner(blockchainIdentity.uniqueIdentifier) -> UsernameRequestStatus.APPROVED
-                                    else -> UsernameRequestStatus.LOST_VOTE
+                                    winnerInfo.isLocked -> LegacyUsernameRequestStatus.LOCKED
+                                    winnerInfo.isWinner(blockchainIdentity.uniqueIdentifier) -> LegacyUsernameRequestStatus.APPROVED
+                                    else -> LegacyUsernameRequestStatus.LOST_VOTE
                                 }
                             }
 
@@ -1904,7 +1906,7 @@ class CreateIdentityService : LifecycleService() {
                                 clear()
                                 val usernameInfo = UsernameInfo(
                                     null,
-                                    UsernameStatus.CONFIRMED,
+                                    LegacyUsernameStatus.CONFIRMED,
                                     blockchainIdentity.currentUsername!!,
                                     usernameRequestStatus,
                                     0
@@ -1948,9 +1950,9 @@ class CreateIdentityService : LifecycleService() {
                             if (usernameInfo == null) {
                                 usernameInfo = UsernameInfo(
                                     null,
-                                    UsernameStatus.CONFIRMED,
+                                    LegacyUsernameStatus.CONFIRMED,
                                     blockchainIdentity.currentUsername!!,
-                                    UsernameRequestStatus.VOTING
+                                    LegacyUsernameRequestStatus.VOTING
                                 )
                                 blockchainIdentity.usernameStatuses[blockchainIdentity.currentUsername!!] = usernameInfo
                             }

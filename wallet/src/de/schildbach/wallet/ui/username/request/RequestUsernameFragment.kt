@@ -15,6 +15,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.navArgs
 import com.google.android.material.textfield.TextInputLayout
 import dagger.hilt.android.AndroidEntryPoint
+import de.schildbach.wallet.database.entity.UsernameRequestStatus
 import de.schildbach.wallet.service.platform.DpnsNames
 import javax.inject.Inject
 import org.dash.wallet.common.services.AuthenticationManager
@@ -37,7 +38,6 @@ import org.dash.wallet.common.ui.viewBinding
 import org.dash.wallet.common.util.KeyboardUtil
 import org.dash.wallet.common.util.observe
 import org.dash.wallet.common.util.safeNavigate
-import org.dashj.platform.dashpay.UsernameRequestStatus
 import java.util.Date
 
 @AndroidEntryPoint

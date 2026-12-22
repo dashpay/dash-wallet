@@ -19,8 +19,8 @@ package de.schildbach.wallet.ui.dashpay
 
 import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.database.entity.UsernameStatus
 import de.schildbach.wallet.ui.username.UsernameType
-import org.dashj.platform.dashpay.UsernameStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull

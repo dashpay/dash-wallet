@@ -22,13 +22,13 @@ import androidx.work.WorkManager
 import androidx.work.await
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.database.entity.UsernameRequestStatus
 import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.VerifyLinkObligation
 import de.schildbach.wallet.service.platform.VerifyLinkObligationStore
 import de.schildbach.wallet.ui.dashpay.work.BroadcastIdentityVerifyOperation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
-import org.dashj.platform.dashpay.UsernameRequestStatus
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.wallet.IdentityVerify
 import org.slf4j.LoggerFactory
