@@ -28,6 +28,7 @@ import android.view.View
 import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import androidx.navigation.fragment.findNavController
@@ -36,6 +37,7 @@ import kotlinx.coroutines.launch
 import org.dash.wallet.common.databinding.FragmentIntegrationPortalBinding
 import org.dash.wallet.common.services.ReceiveAddressUnavailableException
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
+import org.dash.wallet.common.ui.LockScreenHost
 import org.dash.wallet.common.ui.blinkAnimator
 import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.ui.setAmount
@@ -148,7 +150,10 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
                     transferPending = false
                 }
                 setConnectedState(isUserLoggedIn)
-                if (isUserLoggedIn && !viewModel.uiState.value.balance.isZero) {
+                // The resolve may end after the user left the portal or the lock screen
+                // came up: then open nothing (the user taps again) rather than wait and
+                // act on a result that may be stale by then.
+                if (isUserLoggedIn && !viewModel.uiState.value.balance.isZero && canLaunchNow()) {
                     viewModel.logEvent(AnalyticsConstants.Uphold.TRANSFER_DASH)
                     openWithdrawals()
                 }
@@ -215,7 +220,9 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
                     viewModel.refreshBalance()
                     viewModel.checkCapabilities()
                 }
-            } else if (action == LOGIN_AND_CLOSE) {
+            } else if (action == LOGIN_AND_CLOSE && canLaunchNow()) {
+                // Only while the portal is in front and unlocked: opening the browser
+                // turns off the auto-lock timer. Otherwise the Link button is shown.
                 // TODO: what event should be logged here?
                 linkAccount()
             }
@@ -292,6 +299,14 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
         viewModel.logEvent(AnalyticsConstants.Uphold.LINK_ACCOUNT)
         requireActivity().openCustomTab(url)
     }
+
+    /**
+     * The portal is in front and the lock screen is not up, so a launch that waited on the
+     * login check may run. The lock screen covers a resumed screen without pausing it.
+     */
+    private fun canLaunchNow(): Boolean =
+        viewLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            (activity as? LockScreenHost)?.lockScreenDisplayed != true
 
     private fun setConnectedState(isConnected: Boolean) {
         binding.connectedGroup.isVisible = isConnected
