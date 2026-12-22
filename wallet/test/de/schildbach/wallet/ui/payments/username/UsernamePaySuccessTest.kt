@@ -49,7 +49,8 @@ class UsernamePaySuccessTest {
             null,
             ContactTipReview(
                 FIXTURE_WALLET_ID_HEX,
-                ShieldedTipReview(ShieldedTipRecipient(identity, ByteArray(43) { 2 }), ShieldedTipRecipientChange.New, false)
+                ShieldedTipReview(ShieldedTipRecipient(identity, ByteArray(43) { 2 }), ShieldedTipRecipientChange.New, false),
+                ShieldedPaySource.IDENTITY_SHIELDED
             ),
             // 1_234_567 credits of fee: 1 234.567 duffs, shown rounded UP as on the confirm sheet.
             plannedForTest(feeCredits = 1_234_567, recipientCredits = 5_000_000_999),

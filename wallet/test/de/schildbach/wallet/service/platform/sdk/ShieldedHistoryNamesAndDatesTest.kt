@@ -191,7 +191,8 @@ class ShieldedHistoryNamesAndDatesTest {
                 org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient(ByteArray(32) { 1 }, aliceAddress),
                 org.dashfoundation.dashsdk.wallet.ShieldedTipRecipientChange.Unchanged,
                 false
-            )
+            ),
+            ShieldedPaySource.SHIELDED
         )
         val plan = ShieldedSpendPlan.Planned(sdkTransferPlan(feeCredits = 1_000, recipientCredits = 5_000_000), "ab".repeat(32))
         val request = ShieldedTipSendRequest(ShieldedPaySource.SHIELDED, "@alice", null, review, plan, displayName = "Alice A")

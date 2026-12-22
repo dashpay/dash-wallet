@@ -2259,7 +2259,7 @@ class ShieldedBalanceServiceTest {
         val recipients = Recipients { source.sentTips.size }
         val service = service(source, tipRecipients = recipients)
         assertTrue(service.ensureShieldedReady())
-        val review = checkNotNull(service.reviewShieldedTip("bob", null))
+        val review = checkNotNull(service.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", null))
         val plan = ShieldedSpendPlan.Planned(sdkTransferPlan(feeCredits = 1_000, recipientCredits = 5_000_000), walletIdHex)
         val request = ShieldedTipSendRequest(ShieldedPaySource.SHIELDED, "bob", null, review, plan, displayName = "Bob B")
 
