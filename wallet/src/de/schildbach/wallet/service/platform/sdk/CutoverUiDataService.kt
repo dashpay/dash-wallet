@@ -1314,8 +1314,9 @@ internal fun planL1DisplaySync(
             // Status transitions only (see the guard split above) — except a
             // row whose DIRECTION the definitive record contradicts: a send
             // shown as "Received" (the change sibling authored it) or as a
-            // proved-mislabelled "Internal" ([provenSendTxids]). The service
-            // tag is decoration; it says nothing of direction or amount.
+            // proved-mislabelled "Internal" ([provenSendTxids]), a send carrying
+            // one account's amount, and a self-transfer still shown as a send.
+            // The service tag is decoration; it says nothing of direction or amount.
             val serviceSendMisread = restampFromDefinitiveRecord &&
                 record.direction == L1TxUiDirection.OUTGOING &&
                 record.netAmountDuffs != 0L &&
@@ -1357,6 +1358,33 @@ internal fun planL1DisplaySync(
                 // slice (a coin from a DashPay receiving account, its change in
                 // another account) takes the wallet-wide amount. Amount only.
                 updated = updated.copy(valueSatoshis = record.sentValueWithoutFeeDuffs)
+            } else if (record.direction == L1TxUiDirection.INTERNAL &&
+                record.netAmountDuffs < 0L &&
+                kindByTxid[record.txidHex] == null &&
+                contact == null &&
+                updated.contactUserId == null
+            ) {
+                // A self-transfer — the walker's fee-only send ([feeOnlySendAsInternal])
+                // or a proved sibling pair — takes the same "Internal" shape and
+                // amount as an untagged row (the re-shape and amount repair below,
+                // which this exit skips), so history agrees with the detail screen
+                // and the CSV export. The service tag stays.
+                if (updated.title in plainDirectionTitles) {
+                    updated = updated.copy(
+                        title = resolve(plan.titleRes),
+                        iconType = plan.iconType,
+                        iconBgType = plan.iconBgType,
+                        filterFlags = plan.filterFlags,
+                        valueSatoshis = plan.valueDuffs,
+                        statusText = ""
+                    )
+                } else if (restampFromDefinitiveRecord &&
+                    record.feeDuffs != null &&
+                    updated.title == resolve(R.string.transaction_row_status_sent_internally) &&
+                    updated.valueSatoshis != plan.valueDuffs
+                ) {
+                    updated = updated.copy(valueSatoshis = plan.valueDuffs)
+                }
             }
             if (updated != existing) updates += updated
             continue

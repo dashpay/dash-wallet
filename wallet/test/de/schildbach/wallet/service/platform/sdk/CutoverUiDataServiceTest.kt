@@ -6162,6 +6162,43 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun snapshotInternalRecord_reshapesAServiceTaggedSendRowToInternal() = runTest {
+        // A merchant-tagged row the first event wrote as "Sending" for what the
+        // walker serves as a fee-only self-transfer (INTERNAL): it must not stay
+        // "Sending" — the plan's Internal title never matches the Sending→Sent
+        // edge — but take the Internal shape the detail screen and CSV show.
+        val txid = displayHex(40)
+        val store = mutableMapOf(
+            txid to cacheEntry(
+                rowId = txid,
+                title = resolve(R.string.transaction_row_status_sending),
+                service = "CTX",
+                filterFlags = TxDisplayCacheEntry.FLAG_SENT
+            ).copy(valueSatoshis = -900_000L, iconType = TxDisplayCacheEntry.ICON_SENT)
+        )
+        val displayDao = statefulDisplayDao(store)
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao
+        )
+        service.start()
+        runCurrent()
+
+        source.records.value = listOf(record(firstByte = 40, net = -146L, fee = 146L, context = 2, direction = 2))
+        runCurrent()
+        val row = store.getValue(txid)
+        assertEquals(resolve(R.string.transaction_row_status_sent_internally), row.title)
+        assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
+        assertEquals(0, row.filterFlags and TxDisplayCacheEntry.FLAG_SENT)
+        assertEquals(0L, row.valueSatoshis)
+        assertEquals("CTX", row.service)
+    }
+
+    @Test
     fun engineEvent_selfTransferFromTwoAccounts_theStoreRecordCorrectsItsAmount() = runTest {
         // A proved self-transfer that spent from two DashPay receiving accounts
         // into the main account emits two OUTGOING siblings and one INCOMING. The
