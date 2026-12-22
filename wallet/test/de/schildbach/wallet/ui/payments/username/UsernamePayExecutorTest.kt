@@ -49,7 +49,8 @@ class UsernamePayExecutorTest {
                 ShieldedTipRecipient(ByteArray(32) { 1 }, ByteArray(43) { 2 }),
                 ShieldedTipRecipientChange.New,
                 false
-            )
+            ),
+            ShieldedPaySource.SHIELDED
         ),
         plannedForTest(feeCredits = 1_000, recipientCredits = 5_000_000)
     )

@@ -57,7 +57,8 @@ class ContactPayChoiceRepositoryTest {
             recipient = ShieldedTipRecipient(ByteArray(32) { 2 }, ByteArray(43) { 4 }),
             change = ShieldedTipRecipientChange.New,
             unresolved = false
-        )
+        ),
+        ShieldedPaySource.SHIELDED
     )
 
     @Test

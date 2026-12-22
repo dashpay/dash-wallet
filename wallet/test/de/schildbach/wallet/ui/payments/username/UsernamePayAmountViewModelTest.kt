@@ -95,8 +95,13 @@ class UsernamePayAmountViewModelTest {
         override fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance> = identity
         override fun observeHasUsername(): Flow<Boolean?> = hasUsername
 
-        override suspend fun reviewRecipient(username: String, contactIdBase58: String?): ContactTipReview? {
+        override suspend fun reviewRecipient(
+            source: ShieldedPaySource,
+            username: String,
+            contactIdBase58: String?
+        ): ContactTipReview? {
             reviews += username to contactIdBase58
+            reviewSources += source
             reviewGate?.await()
             return review()
         }
@@ -111,11 +116,20 @@ class UsernamePayAmountViewModelTest {
         identity: ByteArray = ByteArray(32) { 1 },
         change: ShieldedTipRecipientChange = ShieldedTipRecipientChange.New,
         unresolved: Boolean = false,
-        walletIdHex: String = FIXTURE_WALLET_ID_HEX
-    ) = ContactTipReview(walletIdHex, ShieldedTipReview(ShieldedTipRecipient(identity, ByteArray(43) { 2 }), change, unresolved))
+        walletIdHex: String = FIXTURE_WALLET_ID_HEX,
+        // The source the review was asked from, unless a test answers for another one.
+        source: ShieldedPaySource = reviewSources.lastOrNull() ?: ShieldedPaySource.SHIELDED
+    ) = ContactTipReview(
+        walletIdHex,
+        ShieldedTipReview(ShieldedTipRecipient(identity, ByteArray(43) { 2 }), change, unresolved),
+        source
+    )
 
     /** Every review asked for: username, contact id. */
     private val reviews = mutableListOf<Pair<String, String?>>()
+
+    /** The source of every review asked for. */
+    private val reviewSources = mutableListOf<ShieldedPaySource>()
     private var reviewGate: CompletableDeferred<Unit>? = null
 
     /** The review's answer; throws to refuse. */
@@ -895,7 +909,9 @@ class UsernamePayAmountViewModelTest {
             { throw DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch("x") } to UsernamePayBlockedReason.RECIPIENT_MOVED,
             { tipReview(identity = ByteArray(32) { 9 }) } to UsernamePayBlockedReason.RECIPIENT_MOVED,
             { tipReview(unresolved = true) } to UsernamePayBlockedReason.EARLIER_PAYMENT_PENDING,
-            { tipReview(walletIdHex = "cd".repeat(32)) } to UsernamePayBlockedReason.WALLET_CHANGED
+            { tipReview(walletIdHex = "cd".repeat(32)) } to UsernamePayBlockedReason.WALLET_CHANGED,
+            // A review made from another source than the payment's is not this payment's review.
+            { tipReview(source = ShieldedPaySource.IDENTITY_SHIELDED) } to UsernamePayBlockedReason.CHECK_FAILED
         )
         val vm = viewModel()
         vm.type("0.01")
@@ -914,7 +930,7 @@ class UsernamePayAmountViewModelTest {
         review = { tipReview(change = ShieldedTipRecipientChange.Changed(ShieldedTipRecipient(ByteArray(32) { 1 }, ByteArray(43) { 5 }))) }
         val vm = confirming()
         val confirm = vm.state.confirm!!
-        assertTrue((confirm.review as UsernamePayReview.Ready).recipientChanged)
+        assertEquals(UsernamePayReviewWarning.RECIPIENT_CHANGED, (confirm.review as UsernamePayReview.Ready).warning)
         assertTrue(confirm.canConfirm)
         val notes = usernamePayConfirmNotes(confirm).map { it.text }
         assertEquals(
@@ -924,6 +940,51 @@ class UsernamePayAmountViewModelTest {
             ),
             notes
         )
+    }
+
+    @Test
+    fun aMaybePaidTip_warnsOnTheConfirm_withItsOwnText_andConfirmIsTheAcknowledgement() = runTest {
+        val earlier = ShieldedTipRecipient(ByteArray(32) { 1 }, ByteArray(43) { 2 })
+        review = { tipReview(change = ShieldedTipRecipientChange.MaybePaid(earlier)) }
+        val vm = confirming()
+        val confirm = vm.state.confirm!!
+        assertEquals(UsernamePayReviewWarning.MAYBE_PAID, (confirm.review as UsernamePayReview.Ready).warning)
+        assertTrue(confirm.canConfirm)
+        assertEquals(
+            listOf(
+                de.schildbach.wallet_test.R.string.username_pay_confirm_private_sender,
+                de.schildbach.wallet_test.R.string.username_pay_confirm_maybe_paid
+            ),
+            usernamePayConfirmNotes(confirm).map { it.text }
+        )
+        // Nothing is sent until the user confirms with the warning on show.
+        assertTrue(sends.isEmpty())
+    }
+
+    @Test
+    fun everyChangeKind_hasItsWarning() {
+        val other = ShieldedTipRecipient(ByteArray(32) { 1 }, ByteArray(43) { 5 })
+        assertNull(usernamePayReviewWarningOf(ShieldedTipRecipientChange.New))
+        assertNull(usernamePayReviewWarningOf(ShieldedTipRecipientChange.Unchanged))
+        assertEquals(
+            UsernamePayReviewWarning.RECIPIENT_CHANGED,
+            usernamePayReviewWarningOf(ShieldedTipRecipientChange.Changed(other))
+        )
+        assertEquals(
+            UsernamePayReviewWarning.MAYBE_PAID,
+            usernamePayReviewWarningOf(ShieldedTipRecipientChange.MaybePaid(other))
+        )
+    }
+
+    @Test
+    fun theConfirm_reviewsFromTheChosenSource() = runTest {
+        val vm = viewModel()
+        vm.onSourceSelected(ShieldedPaySource.IDENTITY_SHIELDED)
+        vm.type("0.01")
+        vm.onContinue()
+        assertEquals(listOf(ShieldedPaySource.IDENTITY_SHIELDED), reviewSources)
+        assertTrue(vm.state.confirm?.review is UsernamePayReview.Ready)
+        assertEquals(ShieldedPaySource.IDENTITY_SHIELDED, vm.confirmedRequest()?.review?.source)
     }
 
     @Test

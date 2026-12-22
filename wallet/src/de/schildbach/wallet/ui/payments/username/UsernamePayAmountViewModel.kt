@@ -89,12 +89,17 @@ interface UsernamePayAmountReads {
     fun observeHasUsername(): Flow<Boolean?>
 
     /**
-     * A fresh tip review of [username] ([ShieldedBalanceService.reviewShieldedTip]), with the
-     * contact's identity id [contactIdBase58] for a contact: null when the shielded runtime is
-     * not ready (never brought up for it). Throws the SDK's refusal, and
-     * [java.util.concurrent.TimeoutException] when no answer came in time.
+     * A fresh tip review of [username] from [source], the source the payment is paid from
+     * ([ShieldedBalanceService.reviewShieldedTip]), with the contact's identity id
+     * [contactIdBase58] for a contact: null when the shielded runtime is not ready (never
+     * brought up for it) or [source] has no account to review from. Throws the SDK's refusal,
+     * and [java.util.concurrent.TimeoutException] when no answer came in time.
      */
-    suspend fun reviewRecipient(username: String, contactIdBase58: String?): ContactTipReview?
+    suspend fun reviewRecipient(
+        source: ShieldedPaySource,
+        username: String,
+        contactIdBase58: String?
+    ): ContactTipReview?
 }
 
 class UsernamePayAmountRepository @Inject constructor(
@@ -138,9 +143,13 @@ class UsernamePayAmountRepository @Inject constructor(
     // The review ends in a blocking native call that cancellation cannot interrupt, so it runs
     // outside the caller's job: the caller stops waiting at the deadline, and the abandoned call
     // only reads.
-    override suspend fun reviewRecipient(username: String, contactIdBase58: String?): ContactTipReview? {
+    override suspend fun reviewRecipient(
+        source: ShieldedPaySource,
+        username: String,
+        contactIdBase58: String?
+    ): ContactTipReview? {
         val answer = boundedSdkPlatformQuery("usernamePay.reviewShieldedTip", REVIEW_DEADLINE_MS) {
-            shieldedBalanceService.reviewShieldedTip(username, contactIdBase58)
+            shieldedBalanceService.reviewShieldedTip(source, username, contactIdBase58)
         } ?: throw TimeoutException("tip review did not answer within ${REVIEW_DEADLINE_MS}ms")
         return answer.orElse(null)
     }
@@ -702,7 +711,13 @@ class UsernamePayAmountViewModel internal constructor(
         reviewJob?.cancel()
         reviewJob = viewModelScope.launch {
             val review = try {
-                usernamePayReviewOf(reads.reviewRecipient(recipient.username, recipient.contactId), recipient, plan)
+                // From the source this payment is paid from: the SDK reads what is on file for it.
+                usernamePayReviewOf(
+                    reads.reviewRecipient(state.source, recipient.username, recipient.contactId),
+                    recipient,
+                    plan,
+                    state.source
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

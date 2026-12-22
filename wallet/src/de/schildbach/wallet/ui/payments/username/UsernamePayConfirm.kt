@@ -94,8 +94,9 @@ internal fun usernamePayResultContentOf(result: ShieldedTipSendResult, afterRest
 
 /**
  * The System messages under the confirm sheet's rows, in order: that the recipient won't see
- * the sender (Needs design), a warning when the name now pays another address than last time
- * (Needs design), and the review's state while Confirm is disabled.
+ * the sender (Needs design), a warning when the name now pays another address than last time or
+ * an earlier payment to it may already have gone through (Needs design), and the review's state
+ * while Confirm is disabled.
  */
 internal fun usernamePayConfirmNotes(confirm: UsernamePayConfirm): List<ConfirmNote> {
     val username = confirm.recipientLabel.username
@@ -104,8 +105,11 @@ internal fun usernamePayConfirmNotes(confirm: UsernamePayConfirm): List<ConfirmN
     )
     when (val review = confirm.review) {
         UsernamePayReview.Checking -> notes += ConfirmNote.notInstant(R.string.username_pay_confirm_checking)
-        is UsernamePayReview.Ready -> if (review.recipientChanged) {
-            notes += warning(R.string.username_pay_confirm_recipient_changed, listOf(username))
+        is UsernamePayReview.Ready -> when (review.warning) {
+            null -> Unit
+            UsernamePayReviewWarning.RECIPIENT_CHANGED ->
+                notes += warning(R.string.username_pay_confirm_recipient_changed, listOf(username))
+            UsernamePayReviewWarning.MAYBE_PAID -> notes += warning(R.string.username_pay_confirm_maybe_paid)
         }
         is UsernamePayReview.Blocked -> notes += warning(blockedMessageOf(review.reason))
     }

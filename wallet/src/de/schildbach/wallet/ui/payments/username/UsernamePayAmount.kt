@@ -256,15 +256,42 @@ enum class UsernamePayBlockedReason {
     WALLET_CHANGED
 }
 
+/** A review result the user must acknowledge before paying ([UsernamePayReview.Ready.warning]). */
+enum class UsernamePayReviewWarning {
+    /** The name now pays another identity or address than the one this source last confirmed for it. */
+    RECIPIENT_CHANGED,
+
+    /**
+     * An earlier payment from this source to the name may already have been paid to the
+     * recipient it pays now, and the wallet can no longer tell: paying again may pay twice.
+     */
+    MAYBE_PAID
+}
+
+/**
+ * The warning for the review's [change]. Exhaustive: a change kind is never silently accepted.
+ * The SDK reports a changed recipient over a maybe-paid tip (`Changed` when the name now pays
+ * another recipient), so each review carries at most one.
+ */
+internal fun usernamePayReviewWarningOf(change: ShieldedTipRecipientChange): UsernamePayReviewWarning? =
+    when (change) {
+        ShieldedTipRecipientChange.New, ShieldedTipRecipientChange.Unchanged -> null
+        is ShieldedTipRecipientChange.Changed -> UsernamePayReviewWarning.RECIPIENT_CHANGED
+        is ShieldedTipRecipientChange.MaybePaid -> UsernamePayReviewWarning.MAYBE_PAID
+    }
+
 /** The fresh tip review the confirm sheet runs when it opens. */
 sealed interface UsernamePayReview {
     data object Checking : UsernamePayReview
 
     /** Payable: [review] is the recipient Confirm sends to. */
     data class Ready(val review: ContactTipReview) : UsernamePayReview {
-        /** The name now pays another identity or address than the one this wallet last confirmed for it. */
-        val recipientChanged: Boolean
-            get() = review.review.change is ShieldedTipRecipientChange.Changed
+        /**
+         * What the user must see on the sheet before Confirm (their Confirm, with the warning on
+         * show, is the acknowledgement); null when there is nothing to warn about.
+         */
+        val warning: UsernamePayReviewWarning?
+            get() = usernamePayReviewWarningOf(review.review.change)
 
         override fun toString(): String = "Ready(<redacted>)"
     }
@@ -274,18 +301,22 @@ sealed interface UsernamePayReview {
 
 /**
  * [review] (null: the runtime is not ready) for the recipient picked ([recipient]) and the
- * confirmed [plan]: payable only when made on the plan's wallet, naming the picked identity, with
- * no earlier payment unresolved.
+ * confirmed [plan] paid from [source]: payable only when made on the plan's wallet from that
+ * source, naming the picked identity, with no earlier payment unresolved.
  */
 internal fun usernamePayReviewOf(
     review: ContactTipReview?,
     recipient: ShieldedPayRecipient,
-    plan: ShieldedSpendPlan.Planned
+    plan: ShieldedSpendPlan.Planned,
+    source: ShieldedPaySource
 ): UsernamePayReview {
     if (review == null) return UsernamePayReview.Blocked(UsernamePayBlockedReason.NOT_READY)
     if (!review.walletIdHex.equals(plan.walletIdHex, ignoreCase = true)) {
         return UsernamePayReview.Blocked(UsernamePayBlockedReason.WALLET_CHANGED)
     }
+    // What the SDK compared (the recipient last confirmed, an earlier tip that may have been
+    // paid) is per source: a review from another source says nothing about this payment.
+    if (review.source != source) return UsernamePayReview.Blocked(UsernamePayBlockedReason.CHECK_FAILED)
     // The name shown (and its display name) was checked for this identity: a review that now
     // names another one is not the recipient the user picked, contact or not.
     if (!reviewMatchesRecipient(review, recipient.identityId)) {

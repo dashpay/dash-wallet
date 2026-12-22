@@ -3033,7 +3033,7 @@ class ShieldedBalanceServiceImpl internal constructor(
             }
         } ?: return null
         val review = withContext(Dispatchers.IO) { source.reviewShieldedTip(walletId, tipSource, username, contactId) }
-        return ContactTipReview(walletIdHex, review)
+        return ContactTipReview(walletIdHex, review, paySource)
     }
 
     override suspend fun planShieldedTransfer(
@@ -3092,24 +3092,30 @@ class ShieldedBalanceServiceImpl internal constructor(
         val contactId = request.contactIdentityIdBase58?.let {
             decodeIdentityId(it) ?: return notSent(ShieldedTipNotSentReason.GENERIC, "malformed contact identity id")
         }
-        val tipSource = when (request.source) {
-            ShieldedPaySource.SHIELDED -> ShieldedTipSource.Account(DEFAULT_SHIELDED_ACCOUNT)
-            // The identity itself, never its account number: the SDK refuses the account of a
-            // slot that holds an identity, and proves the identity's account with the notes
-            // claimed. The plan was made for the account the SDK reports for this identity
-            // ([planShieldedTransfer]); a plan for another account is ShieldedPlanChanged.
-            ShieldedPaySource.IDENTITY_SHIELDED -> {
-                val identityId = try {
-                    ownIdentityId().first()?.let(::decodeIdentityId)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    log.warn("shielded {}: own identity unreadable ({})", operation, safeErrorSummary(e))
-                    null
-                } ?: return notSent(ShieldedTipNotSentReason.GENERIC, "no readable registered identity")
-                ShieldedTipSource.Identity(identityId)
-            }
+        // The review compared the recipient with what is on file for the source it was made
+        // from: one made from another source than this payment's is not the one to send on.
+        if (request.review.source != request.source) {
+            return notSent(ShieldedTipNotSentReason.GENERIC, "the review was made for another source")
         }
+        // [tipSourceOf]: Shielded is account 0; Identity Shielded is the identity itself, never
+        // its account number (the SDK refuses the account of a slot that holds an identity, and
+        // proves the identity's account with the notes claimed). The plan was made for the
+        // account the SDK reports for this identity ([planShieldedTransfer]); a plan for another
+        // account is ShieldedPlanChanged. No readable identity: nothing is sent.
+        val ownIdentity = if (request.source == ShieldedPaySource.IDENTITY_SHIELDED) {
+            try {
+                ownIdentityId().first()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("shielded {}: own identity unreadable ({})", operation, safeErrorSummary(e))
+                null
+            }
+        } else {
+            null
+        }
+        val tipSource = tipSourceOf(request.source) { ownIdentity }
+            ?: return notSent(ShieldedTipNotSentReason.GENERIC, "no readable registered identity")
         val sdkPlan = request.plan.sdkPlan
         // Under the wallet-wipe barrier every SDK submission holds shared
         // ([FundingSelectionLock.withSharedSubmission], as the External Send's

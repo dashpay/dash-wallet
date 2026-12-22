@@ -950,6 +950,7 @@
     <!-- Needs design. %s: the recipient's username -->
     <string name="username_pay_confirm_private_sender">%s won\'t see who sent this payment.</string>
     <!-- Needs design. %s: the recipient's username -->
+    <string name="username_pay_confirm_maybe_paid">An earlier payment to this username may already have gone through. Check your shielded activity before paying again, so you don\'t pay twice.</string>
     <string name="username_pay_confirm_recipient_changed">%s now receives private payments at a different address than when you last paid them. Make sure this is the right person.</string>
     <string name="username_pay_confirm_checking">Checking the recipient…</string>
     <string name="username_pay_confirm_not_ready">Private payments aren\'t ready yet. Close this and try again in a moment.</string>

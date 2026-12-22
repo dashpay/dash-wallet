@@ -1966,9 +1966,10 @@ class ShieldedBalanceServiceTest {
         service: ShieldedBalanceServiceImpl,
         source: ShieldedPaySource = ShieldedPaySource.SHIELDED,
         contactId: String? = null,
-        planWalletIdHex: String = walletIdHex
+        planWalletIdHex: String = walletIdHex,
+        reviewSource: ShieldedPaySource = source
     ): ShieldedTipSendRequest {
-        val review = checkNotNull(service.reviewShieldedTip("bob", contactId))
+        val review = checkNotNull(service.reviewShieldedTip(reviewSource, "bob", contactId))
         val plan = ShieldedSpendPlan.Planned(sdkTransferPlan(feeCredits = 1_000, recipientCredits = 5_000_000), planWalletIdHex)
         return ShieldedTipSendRequest(source, "bob", contactId, review, plan)
     }
@@ -2013,12 +2014,35 @@ class ShieldedBalanceServiceTest {
     @Test
     fun sendShieldedTip_identityShielded_withoutAnIdentity_sendsNothing() = runBlocking {
         val source = readySource()
-        val service = service(source)
+        // Reviewed while the identity was registered; gone (or malformed) by the send.
+        val identity = MutableStateFlow<String?>(ownIdentityBase58)
+        val service = service(source, ownIdentityId = { identity })
+        assertTrue(service.ensureShieldedReady())
+        val request = tipRequest(service, ShieldedPaySource.IDENTITY_SHIELDED)
+
+        for (gone in listOf(null, "not-an-identity-id")) {
+            identity.value = gone
+            val result = service.sendShieldedTip(request)
+
+            assertEquals(ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC), result)
+        }
+        assertTrue(source.sentTips.isEmpty())
+    }
+
+    @Test
+    fun sendShieldedTip_aReviewFromAnotherSource_sendsNothing() = runBlocking {
+        val source = readySource()
+        val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) })
         assertTrue(service.ensureShieldedReady())
 
-        val result = service.sendShieldedTip(tipRequest(service, ShieldedPaySource.IDENTITY_SHIELDED))
+        for ((paid, reviewed) in listOf(
+            ShieldedPaySource.SHIELDED to ShieldedPaySource.IDENTITY_SHIELDED,
+            ShieldedPaySource.IDENTITY_SHIELDED to ShieldedPaySource.SHIELDED
+        )) {
+            val result = service.sendShieldedTip(tipRequest(service, paid, reviewSource = reviewed))
 
-        assertEquals(ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC), result)
+            assertEquals(ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC), result)
+        }
         assertTrue(source.sentTips.isEmpty())
     }
 
