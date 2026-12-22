@@ -38,6 +38,8 @@ import javax.inject.Inject
 /** One restore sweep. Publisher history reads omit this and never run restore retries. */
 internal abstract class TxMetadataReadProgress(val retryIds: Set<String>) {
     val unreadableIds = mutableSetOf<String>()
+    // Record search order before decoding. A later sweep may only see the retry by ID.
+    val pageTimestamps = linkedMapOf<String, Long>()
     var latestPageTimestamp = 0L
         private set
 
@@ -127,8 +129,8 @@ internal suspend fun readTxMetadataPages(
     txMetadataIdBytes(owner)
     val where = """[{"field":"${'$'}ownerId","operator":"=","value":"$owner"},{"field":"${'$'}updatedAt","operator":">=","value":$updatedSince}]"""
     val order = """[{"field":"${'$'}updatedAt","ascending":true}]"""
-    val fetched = mutableListOf<SdkTxMetadataDocument>()
-    val seen = mutableSetOf<String>()
+    // Replacing a null value keeps the row's original position, including across pages.
+    val rows = linkedMapOf<String, SdkTxMetadataDocument?>()
     // Every row advances pagination. Only a parsed row satisfies a journaled retry.
     val pendingRetries = progress?.retryIds.orEmpty().toMutableSet()
     var startAfter: String? = null
@@ -142,14 +144,15 @@ internal suspend fun readTxMetadataPages(
             val row = entry.asJsonObject
             val id = row.get("\$id").asString
             check(row.get("\$ownerId").asString == owner) { "txMetadata search returned an unexpected owner" }
-            check(seen.add(id)) { "txMetadata search repeated a document" }
+            check(id !in rows) { "txMetadata search repeated a document" }
             val doc = readDocumentOrNull {
                 val updated = row.get("\$updatedAt").asBigDecimal.longValueExact()
                 progress?.observeTimestamp(updated)
+                progress?.pageTimestamps?.put(id, updated)
                 row.toMetadataDocument(id, updated)
             }
+            rows[id] = doc
             if (doc != null) {
-                fetched.add(doc)
                 pendingRetries.remove(id)
             } else if (id !in pendingRetries) {
                 progress?.unreadableIds?.add(id)
@@ -162,9 +165,9 @@ internal suspend fun readTxMetadataPages(
         if (page.size() < PAGE_SIZE) break
     }
     // A failed point read must not block importing the regular pages or any other retry.
+    var addedOutsidePage = false
     if (progress != null && pendingRetries.isNotEmpty()) {
         val lookup = checkNotNull(fetchById) { "Missing txMetadata lookup" }
-        val pagedDocuments = fetched.size
         for (id in pendingRetries) {
             currentCoroutineContext().ensureActive()
             val doc = readDocumentOrNull {
@@ -172,16 +175,23 @@ internal suspend fun readTxMetadataPages(
                 check(row.get("\$id").asString == id && row.get("\$ownerId").asString == owner)
                 row.toMetadataDocument(id, row.get("\$updatedAt").asBigDecimal.longValueExact())
             }
-            if (doc != null) fetched.add(doc) else progress.unreadableIds.add(id)
+            val onPage = id in rows
+            if (doc != null) {
+                rows[id] = doc
+                if (!onPage) addedOutsidePage = true
+            } else {
+                progress.unreadableIds.add(id)
+            }
             // A malformed row already counted as fetched. Decryption checks a recovered row.
-            if (id !in seen) {
+            if (!onPage) {
                 progress.retryFetched(doc != null)
             } else if (doc == null) {
                 progress.documentChecked(false)
             }
         }
-        if (fetched.size > pagedDocuments) fetched.sortBy { it.updatedAt }
     }
+    val fetched = rows.values.filterNotNullTo(mutableListOf())
+    if (addedOutsidePage) fetched.sortBy { it.updatedAt }
     return fetched
 }
 

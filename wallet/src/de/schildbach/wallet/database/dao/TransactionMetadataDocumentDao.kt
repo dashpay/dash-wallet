@@ -74,6 +74,18 @@ interface TransactionMetadataDocumentDao {
     @Query("SELECT MAX(timestamp) FROM transaction_metadata_platform WHERE txId = :txId AND memo IS NOT NULL")
     suspend fun lastMemoTimestamp(txId: TxId): Long?
 
+    @Query("SELECT * FROM transaction_metadata_platform WHERE txId = :txId AND timestamp = :timestamp ORDER BY rowid")
+    suspend fun tiedDocuments(txId: TxId, timestamp: Long): List<TransactionMetadataDocument>
+
+    @Query("""
+        UPDATE transaction_metadata SET memo = :replacement
+        WHERE txId = :txId AND memo = :previous
+          AND NOT EXISTS (
+              SELECT 1 FROM transaction_metadata_cache WHERE txId = :txId AND memo IS NOT NULL
+          )
+    """)
+    suspend fun replaceTiedMemo(txId: TxId, previous: String, replacement: String)
+
     // Older builds recorded the clear but kept displaying the previous Platform memo.
     // Repair only a known stale value, never an unrelated local note or a queued edit.
     @Query("""

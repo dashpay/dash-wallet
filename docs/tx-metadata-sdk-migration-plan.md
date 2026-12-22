@@ -287,6 +287,12 @@ The earlier boolean completion marker did not contain skipped IDs. Each identity
 
 On each subsequent sync the [reader](../wallet/src/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueries.kt) skips an individual lookup only when it successfully parsed the journaled document from a search page. A malformed row still advances the cursor and counts for duplicate detection. For each missing or malformed journaled row, the reader makes one int05 `documents.fetch` request against the same contract and document type, checks the returned ID and owner, and uses the normal decoder and importer. A missing, mismatched or malformed response stays pending. Recovered historical data only fills gaps. The wallet shows an incomplete restore while any IDs are outstanding. A permanently unreadable ID costs at most one extra lookup per sweep.
 
+**Equal timestamps.** A lookup that repairs a malformed search row fills its original cursor position, including at a page boundary. If a tied document remains unreadable, the wallet saves the ordered IDs of that timestamp group with the owner's retry journal before importing any rows. A later sweep can use that order even after the group leaves the search window. The wallet removes the order when the group has no outstanding retries. The journal contains no memo or card data.
+
+Older retry journals contain no cursor order. If a document is already outside the search window and its position is unknown, an existing memo or clear at the same timestamp takes precedence. The wallet still records the recovered document.
+
+The [Room regression tests](../wallet/test/de/schildbach/wallet/service/platform/TxMetadataRestoreTest.kt) cover an earlier note recovered after a clear, a later replacement recovered outside the window, a legacy journal and a queued local edit. The [query tests](../wallet/test/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueriesTest.kt) cover recovery at the boundary between rows 100 and 101.
+
 The [Android fixture](../wallet/androidTest/de/schildbach/wallet/service/platform/sdk/TxMetadataTiedRestoreTest.kt) used controlled SDK responses, a real encrypted legacy batch, the int05 key helper, DataStore and an isolated on-disk Room database. Four separate emulator processes used the same run ID. The oldest two documents had invalid base64 and a truncated envelope respectively. Only the second became readable.
 
 | Process | Query lower bound (ms) | ID lookups | Outstanding IDs | Stored rows |

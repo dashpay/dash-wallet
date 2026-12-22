@@ -13,6 +13,7 @@ import de.schildbach.wallet.database.entity.TransactionMetadataDocument
 import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus.Phase
 import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus.Result
 import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataDocument
+import de.schildbach.wallet.service.platform.sdk.readTxMetadataPages
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.service.WalletTransactionMetadataProvider
 import org.dash.wallet.common.money.Coin
@@ -209,6 +210,114 @@ class TxMetadataRestoreTest {
         assertSame(failure, failed.exceptionOrNull())
         assertEquals(setOf(doc.id), prefs[retryKey])
         assertEquals(Result.FAILED, restore.status.value.result)
+    }
+
+    @Test
+    fun pointRecoveryPreservesPageOrderBeforeImportingTiedEdits() = runBlocking {
+        verifyTiedRetry(sameSweep = true)
+    }
+
+    @Test
+    fun earlierTieRecoveredAfterRestartCannotUndoAlreadyImportedClear() = runBlocking {
+        verifyTiedRetry()
+    }
+
+    @Test
+    fun earlierTieRecoveredOutsideWindowCannotUndoAlreadyImportedClear() = runBlocking {
+        verifyTiedRetry(outsideWindow = true)
+    }
+
+    @Test
+    fun legacyJournalWithoutCursorOrderPreservesAlreadyImportedClear() = runBlocking {
+        verifyTiedRetry(outsideWindow = true, legacyJournal = true)
+    }
+
+    @Test
+    fun laterTieRecoveredOutsideWindowReplacesEarlierRemoteMemo() = runBlocking {
+        verifyTiedRetry(outsideWindow = true, recoverFirst = false)
+    }
+
+    @Test
+    fun laterTieRecoveredAfterLocalEditPreservesTheQueuedMemo() = runBlocking {
+        verifyTiedRetry(outsideWindow = true, recoverFirst = false, localEdit = true)
+    }
+
+    private suspend fun verifyTiedRetry(
+        sameSweep: Boolean = false, outsideWindow: Boolean = false, recoverFirst: Boolean = true,
+        localEdit: Boolean = false, legacyJournal: Boolean = false
+    ) {
+        val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
+            .allowMainThreadQueries().build()
+        try {
+            val rows = db.transactionMetadataDao()
+            val docs = db.transactionMetadataDocumentDao()
+            val queue = db.transactionMetadataCacheDao()
+            val provider = WalletTransactionMetadataProvider(
+                rows, db.addressMetadataDao(), db.iconBitmapDao(), mockk { every { wallet } returns null },
+                db.giftCardDao(), db.transactionRecordsDao(), db.swapOrderDao(), queue, docs, config, mockk()
+            )
+            val tx = TxId.of("tied".toByteArray())
+            rows.insert(TransactionMetadata(tx, 1, Coin.ZERO, TransactionCategory.Sent))
+            val owner = org.bitcoinj.core.Base58.encode(ByteArray(32) { 42 })
+            val first = "zFirst"
+            val last = "aLast"
+            val missing = if (recoverFirst) first else last
+            val orderKey = stringSetPreferencesKey("tx_metadata_retry_order_owner")
+            val expected = if (recoverFirst) "" else "replacement"
+            fun row(id: String, time: Long, payload: String) =
+                """{"${'$'}id":"$id","${'$'}ownerId":"$owner","${'$'}updatedAt":$time,"keyIndex":1,"encryptionKeyIndex":2,"encryptedMetadata":"$payload"}"""
+            val tied = listOf(first, last).map { row(it, 100, if (it == missing) "!!" else "AQ==") }
+            val newer = row("newer", 200, "AQ==")
+            val reads = mutableListOf<String>()
+            suspend fun sweep() {
+                val restore = TxMetadataRestore(provider, queue, docs)
+                restore.restore("owner", config) { since, progress ->
+                    val data = readTxMetadataPages(owner, since, progress, fetchById = {
+                        reads += it
+                        row(it, 100, "AQ==")
+                    }) { _, _, _, _ ->
+                        val page = if (since > 100) listOf(newer) else if (outsideWindow) tied + newer else tied
+                        """{"documents":[${page.joinToString()}]}"""
+                    }
+                    data.associateWith { doc ->
+                        val memo = when (doc.id) {
+                            first -> "original"
+                            last -> expected
+                            else -> null
+                        }
+                        listOf(TxMetadataItem(tx.bytes.reversedArray(), memo = memo, service = "control"))
+                    }
+                }
+            }
+            if (sameSweep) {
+                prefs[retryKey] = setOf(missing)
+            } else {
+                sweep()
+                assertEquals(setOf(missing), prefs[retryKey])
+                assertFalse(prefs[orderKey].isNullOrEmpty())
+                if (legacyJournal) prefs.remove(orderKey)
+                assertEquals(if (recoverFirst) expected else "original", rows.load(tx)?.memo)
+                if (localEdit) {
+                    rows.updateMemo(tx, "mine")
+                    queue.insertMemo(tx, "mine", 300)
+                }
+            }
+            sweep()
+            assertEquals(listOf(missing), reads)
+            assertNull(prefs[retryKey])
+            assertNull(prefs[orderKey])
+            assertEquals(if (localEdit) "mine" else expected, rows.load(tx)?.memo)
+            assertEquals(expected, docs.getTransactionMemo(tx))
+            assertEquals(1, docs.count(first))
+            assertEquals(1, docs.count(last))
+            if (localEdit) {
+                assertEquals("mine", queue.load().single().memo)
+            } else {
+                assertTrue(queue.load().isEmpty())
+            }
+        } finally {
+            db.close()
+        }
     }
 
     @Test

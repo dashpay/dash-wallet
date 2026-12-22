@@ -93,6 +93,28 @@ class SdkTxMetadataQueriesTest {
     }
 
     @Test
+    fun recoveredPageBoundaryRowKeepsItsPlaceAmongEqualTimestamps() = runBlocking {
+        val progress = object : TxMetadataReadProgress(setOf(id(100))) {
+            override fun pageFetched(count: Int, unreadable: Int, last: Boolean) = Unit
+            override fun documentChecked(readable: Boolean) = Unit
+            override fun retryFetched(readable: Boolean) = Unit
+        }
+        val first = (1..100).map { document(it, ByteArray(33)) }
+        first.last().addProperty("encryptedMetadata", "!!")
+        val result = readTxMetadataPages(owner, TIME, progress, fetchById = { requested ->
+            assertEquals(id(100), requested)
+            document(100, ByteArray(33)).toString()
+        }) { _, _, _, cursor ->
+            if (cursor == null) page(first) else {
+                assertEquals(id(100), cursor)
+                page(listOf(document(101, ByteArray(33))))
+            }
+        }
+        assertEquals((1..101).map(::id), result.map { it.id })
+        assertEquals(emptySet<String>(), progress.unreadableIds)
+    }
+
+    @Test
     fun retriesMalformedAndMissingRowsAndIsolatesFailedOrMismatchedResponses() = runBlocking {
         val ids = (1..7).map { id(it).toString() }
         val progress = object : TxMetadataReadProgress(ids.toSet()) {
