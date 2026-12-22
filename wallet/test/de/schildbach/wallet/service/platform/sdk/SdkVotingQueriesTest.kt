@@ -263,27 +263,60 @@ class SdkVotingQueriesTest {
         assertTrue(runCatching { reads.recoveryContenders("oxford") }.isFailure)
     }
 
-    @Test
-    fun recoveryRejectsAFullPageEvenWhenEveryContenderIsValid() {
-        fun page(size: Int): String {
-            val rows = (1..size).joinToString(",") { index ->
-                val id = Identifier.from(ByteArray(32) { index.toByte() })
-                """{"identity_id":"$id","vote_count":1}"""
-            }
-            return """{"contenders":[$rows]}"""
-        }
+    private fun contenderId(index: Int) = Identifier.from(ByteArray(32) { index.toByte() })
 
-        val source = FakeSource { page(99) }
+    private fun voteState(size: Int, winnerJson: String? = null): String {
+        val rows = (1..size).joinToString(",") { index ->
+            """{"identity_id":"${contenderId(index)}","vote_count":1}"""
+        }
+        val outcome = winnerJson?.let { ""","winner_info":$it""" }.orEmpty()
+        return """{"contenders":[$rows]$outcome}"""
+    }
+
+    @Test
+    fun recoveryRejectsAFullActivePageEvenWhenEveryContenderIsValid() {
+        val source = FakeSource { voteState(99) }
         val reads = queries(source)
         assertEquals(99, runBlocking { reads.recoveryContenders("alice") }.map.size)
         assertEquals(100, source.count)
 
-        source.result = { page(100) }
+        source.result = { voteState(100) }
         assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContenders("alice") } }
         assertEquals(100, source.count)
         // The display path can still show the same 100 distinct, valid rows.
         assertEquals(100, reads.getVoteContendersOrNull("alice")!!.map.size)
         assertEquals(0, source.count)
+    }
+
+    @Test
+    fun recoveryAcceptsFinalizedContestsAtAndBeyondThePageLimit() = runBlocking {
+        val winner = contenderId(101)
+        val source = FakeSource { voteState(101, """{"type":"WonByIdentity","identity_id":"$winner"}""") }
+        val reads = queries(source)
+        val completed = reads.recoveryContenders("alice")
+        assertEquals(100, source.count)
+        assertEquals(101, completed.map.size)
+        assertTrue(completed.map.containsKey(winner))
+        assertTrue(completed.winner.get().first.isWinner(winner))
+
+        source.result = { voteState(100, "\"Locked\"") }
+        val locked = reads.recoveryContenders("alice")
+        assertEquals(100, locked.map.size)
+        assertTrue(locked.winner.get().first.isLocked)
+
+        source.result = { voteState(100, "\"NoWinner\"") }
+        assertTrue(reads.recoveryContenders("alice").winner.get().first.noWinner)
+    }
+
+    @Test
+    fun finalizationDoesNotExcuseMalformedOrDuplicateContenders() {
+        val row = """{"identity_id":"$identityId"}"""
+        for (extra in listOf("{}", row)) {
+            val source = FakeSource { """{"winner_info":"Locked","contenders":[$row,$extra]}""" }
+            assertThrows(IllegalStateException::class.java) {
+                runBlocking { queries(source).recoveryContenders("alice") }
+            }
+        }
     }
 
     private fun config(enabled: Boolean): DashPayConfig = mockk {

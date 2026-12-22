@@ -161,12 +161,13 @@ object SdkVotingMapping {
             map[identifier] = ContenderWithSerializedDocument(identifier, serializedDocument, votes)
         }
 
-        if (requireComplete) {
-            // A full page can omit this wallet's entry even when every returned row is valid.
-            val rows = contendersElement?.asJsonArray?.size() ?: return null
-            if (rows >= RECOVERY_PAGE_LIMIT || rows != map.size) return null
-        }
         val winner = winnerFromJson(root) ?: return null
+        if (requireComplete) {
+            val rows = contendersElement?.asJsonArray?.size() ?: return null
+            if (rows != map.size) return null
+            // The SDK pages active contests but returns a finalized poll's entire stored record.
+            if (!winner.isPresent && rows >= RECOVERY_PAGE_LIMIT) return null
+        }
 
         return Contenders(
             winner,

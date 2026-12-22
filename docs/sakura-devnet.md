@@ -40,8 +40,9 @@ No DashJ release or key-derivation changes are required.
   lookup, DPNS names, voting status and profile reads, uses the SDK directly.
   The SDK returns no domain creation dates. Recovery retains a confirmed
   primary name when possible, prefers contestable names and otherwise uses
-  index order. A full 100-row page of usernames, contested names or contenders
-  cannot establish completeness. Recovery defers to avoid paying for a name twice.
+  index order. Recovery defers on a full 100-row page of usernames, contested
+  names or active contenders to avoid paying for a name twice. The SDK returns
+  finalized contests in full, so recovery accepts those even at 100 or more rows.
 - For paper-wallet sweeps the selected devnet's Insight service must support
   HTTPS for both UTXO lookup and transaction broadcast.
 - If Core uses custom `-llmqdevnetparams` for `LLMQ_DEVNET`, supply both
