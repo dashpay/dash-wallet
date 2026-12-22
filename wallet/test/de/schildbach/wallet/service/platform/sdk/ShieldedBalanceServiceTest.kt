@@ -3495,6 +3495,16 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
+    fun activityEntity_carriesSpentNullifiers() {
+        val nullifiers = ByteArray(64) { (it + 1).toByte() }
+        val entry = toShieldedActivityEntry(
+            activity(entryId = 1, direction = 1, status = 1, kindTag = 3).copy(spentNullifiers = nullifiers)
+        )!!
+        assertArrayEquals(nullifiers, entry.spentNullifiers)
+        assertEquals(0, toShieldedActivityEntry(activity(entryId = 2, direction = 1, status = 1, kindTag = 3))!!.spentNullifiers.size)
+    }
+
+    @Test
     fun activityEntity_carriesCounterpartyAndIdentity_toStringRedacts() {
         val entity = activity(entryId = 1, direction = 1, status = 1, kindTag = 5, amount = 123_456_000L)
             .copy(counterparty = byteArrayOf(9, 8, 7), identityId = ByteArray(32) { 3 })

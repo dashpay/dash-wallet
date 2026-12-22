@@ -87,6 +87,14 @@ data class ShieldedActivityEntry(
      * Links an entry to its `shielded_notes` rows (see [minNotePositionOf]).
      */
     val noteCmxs: ByteArray = ByteArray(0),
+    /**
+     * The SDK's `spentNullifiers`: the concatenated 32-byte nullifiers of the entry's account's
+     * own notes it spent (a live pool spend's selected notes, or a restored spend's rho-linked
+     * ones); empty for an entry that spent no shielded notes (a shield, including one paying an
+     * Orchard address from Platform or an identity) or whose spent notes the restore could not
+     * link. Never logged.
+     */
+    val spentNullifiers: ByteArray = ByteArray(0),
     /** The Platform block height the SDK recorded the entry at, or null when it has none. */
     val blockHeight: Long? = null
 ) {

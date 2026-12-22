@@ -1289,15 +1289,24 @@ class ShieldedHistoryRowsTest {
     private val paidNote = ByteArray(32) { 0x33 }
     private val changeNote = ByteArray(32) { 0x44 }
 
-    /** The paying account's send: its outputs are the paid note and its change. */
-    private fun ownSend(fromAccount: Int, to: ByteArray, id: String = "aa".repeat(32)) = entry(
+    /**
+     * The paying account's send: its outputs are the paid note and its change; with
+     * [spentNotes] it records the notes it spent (a pool transfer), without them it is a shield
+     * paying the address from Platform or an identity.
+     */
+    private fun ownSend(
+        fromAccount: Int,
+        to: ByteArray,
+        id: String = "aa".repeat(32),
+        spentNotes: Boolean = true
+    ) = entry(
         ShieldedActivityKindTag.SENT,
         amountCredits = 5_000_000L,
         id = id,
         accountIndex = fromAccount,
         counterparty = to,
         noteCmxs = paidNote + changeNote
-    )
+    ).copy(spentNullifiers = if (spentNotes) ByteArray(32) { 0x55 } else ByteArray(0))
 
     /** The receiving account's Received of the paid note. */
     private fun ownReceipt(toAccount: Int, id: String = "bb".repeat(32), note: ByteArray = paidNote) = entry(
@@ -1375,6 +1384,31 @@ class ShieldedHistoryRowsTest {
             emptyMap<String, OwnShieldedTransferRole>(),
             ownShieldedAccountTransfers(listOf(ownSend(0, identityAddress), ownReceipt(0)))
         )
+    }
+
+    @Test
+    fun aShieldPayingTheIdentitysAddress_isNoOwnTransfer_itsReceiptStays() {
+        // An External Send from Platform or an identity to the user's own Identity Shielded
+        // address: the SDK records a Sent that spent no notes. Not Shielded → Identity Shielded.
+        val entries = listOf(ownSend(0, identityAddress, spentNotes = false), ownReceipt(identityAccount))
+        assertTrue(ownShieldedAccountTransfers(entries).isEmpty())
+        val plan = planOwn(entries)
+        assertEquals(2, plan.rows.size)
+        assertTrue(plan.rows.none { it.title == resolve(R.string.transaction_row_internal_transfer) })
+        // A malformed nullifier list proves nothing either.
+        val malformed = listOf(ownSend(0, identityAddress).copy(spentNullifiers = ByteArray(31)), ownReceipt(identityAccount))
+        assertTrue(ownShieldedAccountTransfers(malformed).isEmpty())
+    }
+
+    @Test
+    fun aReceiptOfSeveralNotes_linksOnlyTheSendListingThemAll() {
+        val second = ByteArray(32) { 0x66 }
+        val send = ownSend(0, identityAddress).copy(noteCmxs = paidNote + second + changeNote)
+        val other = ownSend(0, identityAddress, id = "cc".repeat(32)).copy(noteCmxs = paidNote)
+        val receipt = ownReceipt(identityAccount, note = paidNote + second)
+        val roles = ownShieldedAccountTransfers(listOf(send, other, receipt))
+        assertEquals(OwnShieldedTransferRole.Paid(identityAccount), roles[shieldedHistoryRowId(0, "aa".repeat(32))])
+        assertNull(roles[shieldedHistoryRowId(0, "cc".repeat(32))])
     }
 
     @Test

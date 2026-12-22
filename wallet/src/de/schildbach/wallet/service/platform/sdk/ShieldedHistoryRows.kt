@@ -616,26 +616,44 @@ sealed interface OwnShieldedTransferRole {
 /**
  * The moves between the wallet's own shielded accounts in [entries] (MO-1269), by row id
  * ([shieldedHistoryRowId]) — found from the SDK's own per-account records, no address read:
- * the SDK records such a transfer twice, as the paying account's send (a Sent (3), or a
- * ShieldedSpend (7) to an Orchard address, whose [ShieldedActivityEntry.noteCmxs] list every
- * output it can see — the payment's note included) and as the receiving account's Received
- * (2) of that note (decrypted with that account's incoming key: provably the wallet's own).
+ * the SDK records such a transfer twice, as the paying account's send and as the receiving
+ * account's Received (2) of the paid note (decrypted with that account's incoming key:
+ * provably the wallet's own).
+ *
+ * The send must provably be a spend of the paying account's own shielded notes: a Sent (3) or
+ * a ShieldedSpend (7) to an Orchard address that records the nullifiers of the notes it spent
+ * ([ShieldedActivityEntry.spentNullifiers]) and whose [ShieldedActivityEntry.noteCmxs] list
+ * every output it can see, the paid note included. A shield that pays an Orchard address from
+ * Platform or an identity (an External Send to the user's own Identity Shielded address) is a
+ * Sent too, but spends no notes: it is never linked and keeps its funding-neutral row.
+ *
  * A Received of one account whose notes are ALL among the outputs of exactly one such send of
  * ANOTHER account is that send's other half. A Received linked to several sends, or a send
  * linked by several Receiveds, is left as it is (never guessed), as is everything when the
- * receiving half is not recorded yet (the send then shows as today until the next pass). Pure.
+ * receiving half is not recorded yet (the send then shows as today until the next pass), or
+ * the send's spent notes could not be linked (a restored send the SDK found no nullifiers for).
+ * Pure.
  */
 internal fun ownShieldedAccountTransfers(entries: List<ShieldedActivityEntry>): Map<String, OwnShieldedTransferRole> {
-    val sends = entries.filter {
-        paysOrchardAddress(it) && it.direction == ShieldedActivityDirection.OUT
-    }.mapNotNull { entry -> noteCmxSetOf(entry)?.let { entry to it } }
-    if (sends.isEmpty()) return emptyMap()
+    // Each visible output commitment → the note-spending sends that list it.
+    val sendsByCmx = HashMap<String, MutableList<ShieldedActivityEntry>>()
+    for (send in entries) {
+        if (!isNoteSpendingOrchardSend(send)) continue
+        noteCmxSetOf(send)?.forEach { cmx -> sendsByCmx.getOrPut(cmx) { ArrayList(1) } += send }
+    }
+    if (sendsByCmx.isEmpty()) return emptyMap()
     val links = mutableListOf<Pair<ShieldedActivityEntry, ShieldedActivityEntry>>()
     for (receipt in entries) {
         if (receipt.kindTag != ShieldedActivityKindTag.RECEIVED) continue
         val cmxs = noteCmxSetOf(receipt) ?: continue
-        val paying = sends.filter { (send, sent) -> send.accountIndex != receipt.accountIndex && sent.containsAll(cmxs) }
-        paying.singleOrNull()?.let { (send, _) -> links += send to receipt }
+        // The sends of another account that list EVERY note of the receipt.
+        var paying: Set<ShieldedActivityEntry>? = null
+        for (cmx in cmxs) {
+            val listing = sendsByCmx[cmx].orEmpty().filterTo(HashSet()) { it.accountIndex != receipt.accountIndex }
+            paying = paying?.intersect(listing) ?: listing
+            if (paying.isEmpty()) break
+        }
+        paying?.singleOrNull()?.let { send -> links += send to receipt }
     }
     val roles = HashMap<String, OwnShieldedTransferRole>()
     for ((send, receiptsOfSend) in links.groupBy({ it.first }, { it.second })) {
@@ -645,6 +663,21 @@ internal fun ownShieldedAccountTransfers(entries: List<ShieldedActivityEntry>): 
     }
     return roles
 }
+
+/**
+ * Whether [entry] pays an Orchard address ([paysOrchardAddress]) by spending its account's own
+ * shielded notes: outgoing, with at least one well-formed spent nullifier recorded. Pure.
+ */
+private fun isNoteSpendingOrchardSend(entry: ShieldedActivityEntry): Boolean {
+    val nullifiers = entry.spentNullifiers
+    return paysOrchardAddress(entry) &&
+        entry.direction == ShieldedActivityDirection.OUT &&
+        nullifiers.isNotEmpty() &&
+        nullifiers.size % NULLIFIER_BYTES == 0
+}
+
+/** Byte length of one nullifier in [ShieldedActivityEntry.spentNullifiers]. */
+private const val NULLIFIER_BYTES = 32
 
 /** [entry]'s note commitments as lowercase wire hex, or null when it links none or the list is malformed. */
 private fun noteCmxSetOf(entry: ShieldedActivityEntry): Set<String>? {

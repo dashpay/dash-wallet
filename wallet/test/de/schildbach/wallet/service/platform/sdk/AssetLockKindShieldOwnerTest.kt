@@ -115,7 +115,9 @@ class AssetLockKindShieldOwnerTest {
     /** The wallet's default Orchard address, as the SDK answers it now (per wallet id hex). */
     private var defaultAddress: suspend (String) -> ByteArray? = { id -> if (id == walletIdHex) own else null }
 
-    private fun resolver(identityShielded: suspend () -> ByteArray? = { null }) = AssetLockKindResolver(
+    private fun resolver(
+        identityShielded: suspend () -> IdentityShieldedAddressRead = { IdentityShieldedAddressRead.NoIdentity }
+    ) = AssetLockKindResolver(
         mockk<BlockchainIdentityConfig> {
             coEvery { get(BlockchainIdentityConfig.ASSET_LOCK_TXID) } returns null
         },
@@ -131,9 +133,33 @@ class AssetLockKindShieldOwnerTest {
     fun aLockPayingTheIdentitysShieldedAccount_isAnOwnMove_unknownKeepsTheSend() = runTest {
         val identity = ByteArray(43) { 9 }
         lockRows = { listOf(lockRow(identity, 4)) }
-        assertEquals(AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED, resolver { identity }.kindForOrThrow(hex))
-        assertEquals(AssetLockKind.SHIELD_EXTERNAL, resolver { null }.kindForOrThrow(hex))
-        assertEquals(AssetLockKind.SHIELD_EXTERNAL, resolver { throw IOException("busy") }.kindForOrThrow(hex))
+        assertEquals(
+            AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED,
+            resolver { IdentityShieldedAddressRead.Address(identity) }.kindForOrThrow(hex)
+        )
+        // Decided: no identity at all, or the identity's address read and different, is a send.
+        assertEquals(AssetLockKind.SHIELD_EXTERNAL, resolver { IdentityShieldedAddressRead.NoIdentity }.kindForOrThrow(hex))
+        assertEquals(
+            AssetLockKind.SHIELD_EXTERNAL,
+            resolver { IdentityShieldedAddressRead.Address(ByteArray(43) { 1 }) }.kindForOrThrow(hex)
+        )
+        // Undecided (the account not proved after a restart, or a failed read): the row keeps
+        // what it shows, never turned into a send.
+        for (read in listOf<suspend () -> IdentityShieldedAddressRead>(
+            { IdentityShieldedAddressRead.Unknown },
+            { throw IOException("busy") }
+        )) {
+            try {
+                resolver(read).kindForOrThrow(hex)
+                fail("expected the kind to be undecided")
+            } catch (e: AssetLockKindUnavailableException) {
+                assertEquals(AssetLockKind.SHIELD_UNDECIDED, e.fallbackKind)
+            }
+            assertEquals(AssetLockKind.SHIELD_UNDECIDED, resolver(read).kindFor(hex))
+        }
+        // Account 0's own address never needs the identity read.
+        lockRows = { listOf(lockRow(own.copyOf(), 4)) }
+        assertEquals(AssetLockKind.SHIELD, resolver { throw IOException("busy") }.kindForOrThrow(hex))
         // The row of such a lock: an own "Internal Transfer", named into Identity Shielded.
         assertEquals(R.string.transaction_row_internal_transfer, assetLockRowTitleRes(AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED))
         assertEquals(R.string.username_pay_source_identity_shielded, AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED.routeLabelRes)

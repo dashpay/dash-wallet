@@ -168,7 +168,7 @@ class PlatformActivityDetailFeedTest {
         val identityAccount = ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE
         val note = ByteArray(32) { 5 }
         val send = entry(ShieldedActivityStatus.CONFIRMED, kindTag = ShieldedActivityKindTag.SENT)
-            .copy(counterparty = ByteArray(43) { 4 }, noteCmxs = note + ByteArray(32) { 6 })
+            .copy(counterparty = ByteArray(43) { 4 }, noteCmxs = note + ByteArray(32) { 6 }, spentNullifiers = ByteArray(32) { 8 })
         val receipt = entry(ShieldedActivityStatus.CONFIRMED, kindTag = ShieldedActivityKindTag.RECEIVED, id = "02".repeat(32))
             .copy(accountIndex = identityAccount, direction = ShieldedActivityDirection.IN, noteCmxs = note)
         val feed = MutableStateFlow<ShieldedActivitySnapshot?>(ShieldedActivitySnapshot(walletA, listOf(send, receipt)))

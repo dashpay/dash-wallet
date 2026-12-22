@@ -207,6 +207,7 @@ internal fun toShieldedActivityEntry(entity: ShieldedActivityEntity): ShieldedAc
         counterparty = entity.counterparty.copyOf(),
         identityId = entity.identityId.copyOf(),
         noteCmxs = entity.noteCmxs.copyOf(),
+        spentNullifiers = entity.spentNullifiers.copyOf(),
         blockHeight = entity.blockHeight.takeIf { entity.hasBlockHeight && it >= 0 }
     )
 }
