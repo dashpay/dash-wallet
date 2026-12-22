@@ -260,7 +260,9 @@ internal fun knownWalletAddressesAmong(
  *    persist a multi-account spend with the net of only ONE account's slice
  *    (dashpay/platform#4387; S22 field wallet: a 15-input sweep stored as
  *    −0.005 instead of −2.61920199). The recompute below yields the
- *    whole-wallet net; an already-correct row round-trips unchanged;
+ *    whole-wallet net; an already-correct row round-trips unchanged. The
+ *    caller applies it only when the payload facts let the completeness
+ *    guard run, so a missing change row cannot stamp −(every input);
  *  - Standard `direction == INTERNAL` with a net >= 0 — IMPOSSIBLE (an
  *    internal move pays a fee): a replayed block re-recorded it with its
  *    change alone (D-SDK-06), or an earlier recompute saw only some of its
@@ -1196,6 +1198,18 @@ internal class SdkTxStoreWalker(
             // (already correct, or a refused raise) is served as stored:
             // nothing persisted, nothing logged.
             if (coinJoin && hex !in needsFactsHexes) continue
+            // Likewise a Standard OUTGOING row is corrected only toward a
+            // negative net that differs from the stored one (needsFacts). A
+            // recompute that is not negative comes from spent marks that
+            // have not all landed (a send never gains value), and applying
+            // it would store a positive OUTGOING net that the missing-facts
+            // deferral below would then keep from being repaired.
+            if (row.typeKind == TX_TYPE_KIND_STANDARD &&
+                row.record.direction == L1TxUiDirection.OUTGOING &&
+                hex !in needsFactsHexes
+            ) {
+                continue
+            }
             val fact = facts[hex]
             if (coinJoin && fact == null) {
                 // No payload facts → the completeness guard cannot run, and a
@@ -1263,6 +1277,27 @@ internal class SdkTxStoreWalker(
                 }
                 continue
             }
+            if (row.typeKind == TX_TYPE_KIND_STANDARD &&
+                row.record.direction == L1TxUiDirection.OUTGOING &&
+                fact == null
+            ) {
+                // A Standard OUTGOING row is already sign-correct, so a
+                // pending correction only moves its net, and a corrected row
+                // whose net matches the mirror is never fetched again.
+                // Without payload facts the completeness guard cannot run: a
+                // change row the mirror dropped or has not written yet would
+                // turn a small payment into −(every input it spent), served
+                // and stored for good. Serve the stored record and retry
+                // next pass, once the payload is there to verify the mirror.
+                if (reattributionDeferredLogged.add(hex)) {
+                    log.info(
+                        "OUTGOING net recompute of {} deferred: no payload facts to verify the TXO " +
+                            "mirror is complete; serving the stored record",
+                        hex
+                    )
+                }
+                continue
+            }
             val unmirroredVout = if (fact == null) {
                 null
             } else {
@@ -1324,7 +1359,15 @@ internal class SdkTxStoreWalker(
             // correction is served from memory each pass and never written
             // back — the store is only rewritten once the real spent marks
             // prove the same thing (the exact pre-existing durable rule).
-            val persistCorrected = if (row.spentOwnedDuffs > 0L) {
+            //
+            // Nor is a negative correction the completeness guard could not
+            // verify (no payload facts): a stored Standard INCOMING row served
+            // as OUTGOING from a mirror missing its change row would be stored
+            // as −(every input), and the OUTGOING deferral above would then
+            // keep it. Left INCOMING it stays flagged, so it is served from
+            // the current mirror on every pass and heals once the row lands.
+            val verifiable = fact != null || hex !in needsFactsHexes
+            val persistCorrected = if (row.spentOwnedDuffs > 0L && verifiable) {
                 reattributeIncomingRecord(
                     record = row.record,
                     spentOwnedCount = row.spentOwnedCount,
