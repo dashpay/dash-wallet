@@ -10,9 +10,8 @@ No DashJ release or key-derivation changes are required.
 ## Prerequisites
 
 - No manual SDK install. The root `build.gradle` pins the legacy Platform SDK
-  (`dppVersion`, `5.0.0-20261016.200955-3`), which already has `NetworkConfiguration.sakura()`
-  and the explicit-network constructor, and the Kotlin SDK (`dashSdkVersion`,
-  `5.0.0-int31-20261019.192942-1`). Gradle resolves both from the snapshots repository.
+  (`dppVersion`) and the Kotlin SDK (`dashSdkVersion`). Gradle resolves both
+  from the configured repositories.
 - Set `sakuraSporkAddress` in local.properties or with `-PsakuraSporkAddress=...`.
   This is the operator's public signing address, never a private key. No other
   devnet's address is substituted. Missing values fail the devnet build; malformed
@@ -35,7 +34,9 @@ No DashJ release or key-derivation changes are required.
   unverified identity and balance results are unavailable. A failed lookup
   stops resumed registration before another identity write. The SDK may still
   prefetch remote quorum lists during construction but cannot use their keys
-  as a fallback for proof verification.
+  as a fallback for proof verification. After SDK cutover, legacy Platform
+  proof reads on devnet are unavailable because the SDK exposes only unproved
+  DAPI keys to the legacy bridge. SDK proof reads use SPV directly.
 - If Core uses custom `-llmqdevnetparams` for `LLMQ_DEVNET`, supply both
   `devnetLlmqSize` and `devnetLlmqThreshold` as Gradle properties or in
   `local.properties`. The threshold must be between 1 and the size, up to 65535.

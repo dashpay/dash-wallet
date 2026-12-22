@@ -17,6 +17,11 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.verify
+import org.dashfoundation.dashsdk.Network
+import org.dashfoundation.dashsdk.Sdk
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -104,6 +109,18 @@ class ParseQuorumThresholdKeysTest {
 }
 
 class SdkQuorumKeyCacheTest {
+
+    @Test
+    fun devnetBridgeDoesNotTrustUnprovedDapiKeys() {
+        val sdk = mockk<Sdk>()
+        every { sdk.network } returns Network.DEVNET
+        val service = mockk<DashSdkService>()
+        every { service.sdkOrNull() } returns sdk
+
+        assertTrue(SdkQuorumDataSource(service).quorumThresholdKeys().isEmpty())
+        verify { sdk.network }
+        verify(exactly = 0) { sdk.system }
+    }
 
     private var now = 0L
     private val clock: () -> Long = { now }
