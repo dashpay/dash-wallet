@@ -382,30 +382,16 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     }
 
     private fun observeContactNotifications(dashPayProfile: DashPayProfile) {
-        combine(
-            identityRepository.observeContacts(dashPayProfile.username, UsernameSortOrderBy.DATE_ADDED, true)
-                .distinctUntilChanged(),
-            // A trigger, NOT a gate. combine emits only once EVERY source has emitted, and
-            // observeMostRecentTransaction stays silent until the dashj wallet changes — post-cutover
-            // that wallet is held and empty (received contact payments are SDK-owned and never
-            // bridged into it), so without the seed the combine never fires and the whole activity
-            // list stays empty. Seeding lets the contacts + cache sources drive it.
-            walletData.observeMostRecentTransaction()
-                .map { }
-                .onStart { emit(Unit) },
-            // The SDK-owned corrected-display rows for this contact: the only source for payments
-            // that never reached dashj, and authoritative for direction/amount/status on the ones
-            // that did. Re-emits on every cache write, so rows update live.
-            txDisplayCacheDao.observeByContactUserId(dashPayProfile.userId)
-                .distinctUntilChanged(),
-            // CutoverUiDataService signals this bus after every display-cache write, covering the
-            // case where Room's InvalidationTracker misses a change and a row would otherwise
-            // linger on a stale status.
-            displayCacheRefreshBus.changes
-                .onStart { emit(Unit) }
-        ) { contacts, _, _, _ ->
-            contacts
-        }.map { contacts ->
+        contactActivityTriggers(
+            contacts = identityRepository.observeContacts(
+                dashPayProfile.username,
+                UsernameSortOrderBy.DATE_ADDED,
+                true
+            ),
+            walletChanges = walletData.observeMostRecentTransaction(),
+            cacheRows = txDisplayCacheDao.observeByContactUserId(dashPayProfile.userId),
+            refreshes = displayCacheRefreshBus.changes
+        ).map { contacts ->
             // Re-read the corrected rows FRESH on every trigger rather than trusting the reactive
             // snapshot, so a late Room invalidation still lands. Catch INSIDE the map: an exception
             // reaching the terminal catch below would COMPLETE the flow and permanently freeze the
@@ -532,6 +518,31 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
         }
     }
 }
+
+/**
+ * When a contact's activity list rebuilds: an emission of the latest [contacts] on every
+ * change of any source. combine waits for EVERY source to emit once, so each source that can
+ * stay silent is seeded and only the cached payment rows ([cacheRows], a Room query that
+ * always answers) start the list:
+ * - [contacts] waits for an identity with a username, so a wallet without one (it can still
+ *   pay a username privately) would never see the payments it made; seeded with no contacts,
+ *   and the real list merges in when it emits.
+ * - [walletChanges] (the dashj wallet) stays silent post-cutover: that wallet is held and
+ *   empty, received contact payments are SDK-owned and never bridged into it.
+ * - [refreshes] (CutoverUiDataService's signal after every display-cache write, for a change
+ *   Room's InvalidationTracker misses) fires only on writes.
+ */
+internal fun <C> contactActivityTriggers(
+    contacts: Flow<List<C>>,
+    walletChanges: Flow<*>,
+    cacheRows: Flow<*>,
+    refreshes: Flow<Unit>
+): Flow<List<C>> = combine(
+    contacts.onStart { emit(emptyList()) }.distinctUntilChanged(),
+    walletChanges.map { }.onStart { emit(Unit) },
+    cacheRows.distinctUntilChanged(),
+    refreshes.onStart { emit(Unit) }
+) { contacts, _, _, _ -> contacts }
 
 /**
  * The header after a refresh [fresh] (a local or network lookup by username, a contact-list

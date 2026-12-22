@@ -38,6 +38,7 @@ import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
+import de.schildbach.wallet.ui.dashpay.user.contactActivityTriggers
 import de.schildbach.wallet.ui.dashpay.work.SendContactRequestOperation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -45,12 +46,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import de.schildbach.wallet.data.WalletData
@@ -172,35 +170,19 @@ class DashPayUserActivityViewModel @Inject constructor(
     }
 
     private fun observeContactNotifications(dashPayProfile: DashPayProfile) {
-        combine(
-            identityRepository.observeContacts(dashPayProfile.username, UsernameSortOrderBy.DATE_ADDED, true)
-                .distinctUntilChanged(),
-            // Trigger to re-run the merge when a dashj tx changes. It must NOT gate the combine:
-            // combine only emits once EVERY source has emitted, but observeMostRecentTransaction
-            // emits nothing until the dashj wallet changes — and on a wallet whose funds are
-            // entirely SDK-owned (received contact payments are never bridged into the held dashj
-            // wallet, and no send succeeded), the dashj wallet is empty so it never emits, leaving
-            // the whole screen blank. Seed an initial Unit so the combine fires from the contacts +
-            // cache sources; the cache flow (observeByContactUserId) already supplies reactivity.
-            walletData.observeMostRecentTransaction()
-                .map { }
-                .onStart { emit(Unit) },
-            // Reactive corrected-display source: re-emits whenever any of this contact's
-            // tx_display_cache rows change, so the payment rows update LIVE (direction/amount
-            // correct within a tick, "Sending"→"Sent" flips on IS-lock) instead of being resolved
-            // once at list-build time. distinctUntilChanged suppresses no-op re-queries.
-            txDisplayCacheDao.observeByContactUserId(dashPayProfile.userId)
-                .distinctUntilChanged(),
-            // Belt-and-suspenders trigger: CutoverUiDataService signals this bus immediately
-            // after every display-cache write, so the merge re-runs (and re-reads the cache
-            // fresh) even when Room's InvalidationTracker misses the change - the root cause of
-            // a row lingering on "Sending"/"Processing" for minutes. onStart seeds the initial
-            // emission so combine fires from the contacts + cache sources on first observe.
-            displayCacheRefreshBus.changes
-                .onStart { emit(Unit) }
-        ) { contacts, _, _, _ ->
-            contacts
-        }.map { contacts ->
+        // Every trigger that can stay silent (the contacts of a payer with no username, the held
+        // dashj wallet, the refresh bus) is seeded there, so the cached payment rows alone start
+        // the list; see contactActivityTriggers.
+        contactActivityTriggers(
+            contacts = identityRepository.observeContacts(
+                dashPayProfile.username,
+                UsernameSortOrderBy.DATE_ADDED,
+                true
+            ),
+            walletChanges = walletData.observeMostRecentTransaction(),
+            cacheRows = txDisplayCacheDao.observeByContactUserId(dashPayProfile.userId),
+            refreshes = displayCacheRefreshBus.changes
+        ).map { contacts ->
             // Re-read the corrected rows FRESH on every trigger (contacts change, dashj tx
             // change, Room invalidation, or a bus signal) rather than trusting the reactive
             // Flow's snapshot - this is what makes a late/missed Room invalidation still land.
