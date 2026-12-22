@@ -39,6 +39,8 @@ import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
 import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardDetailsViewModel
 import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardUIState
+import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.showsError
+import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.showsTimeoutError
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -226,5 +228,67 @@ class GiftCardDetailsCardsRelayTest {
         assertFalse(state.pollingStopped)
         verifyBlocking(cardsRelay, atLeast(3)) { getGiftCardByTxId(txId) }
         verifyBlocking(cardsRelay, never()) { getGiftCard(any()) }
+    }
+
+    @Test
+    fun noStoredOrderId_andManyNotFound_saysItMayBeAnotherEmailsOrder_andKeepsAsking() {
+        val notFound = CTXSpendException(
+            "CardsRelay error 404 GET /gift-cards",
+            ServiceName.CardsRelay,
+            404,
+            """{"code":"NOT_FOUND","message":"Order not found"}"""
+        )
+        var lookups = 0
+        var found = false
+        val cardsRelay = signedIn {
+            onBlocking { getGiftCardByTxId(txId) } doAnswer {
+                lookups++
+                if (!found) throw notFound
+                listOf(GiftCardInfo(id = orderId, status = GiftCardStatus.PAID))
+            }
+        }
+        val viewModel = viewModel(cardsRelay, note = null)
+        viewModel.init(txId)
+
+        val notice = viewModel.awaitState { it.accountRequired }
+        assertEquals(GiftCardDetailsViewModel.TX_NOT_FOUND_READS_TO_SHOW, lookups)
+        assertEquals(R.string.gift_card_order_other_account, notice.notice?.resourceId)
+        assertFalse(notice.pollingStopped)
+
+        // the user signs in with the right email: the next answer clears the notice
+        found = true
+        val answered = viewModel.awaitState { it.status == GiftCardStatus.PAID }
+        assertFalse(answered.accountRequired)
+        assertEquals(null, answered.notice)
+    }
+
+    @Test
+    fun aClosedOrderStillWatched_showsItsMessage_withoutWaiting() {
+        val underpaid = GiftCardUIState(
+            status = GiftCardStatus.REJECTED,
+            queries = 1,
+            pollingStopped = false,
+            error = CTXSpendException(
+                org.dash.wallet.common.util.ResourceString(R.string.gift_card_order_underpaid),
+                null,
+                ServiceName.CardsRelay
+            )
+        )
+        assertTrue(showsError(underpaid, 60))
+        assertFalse(showsTimeoutError(underpaid, 60))
+    }
+
+    @Test
+    fun theWaitingMessage_followsCardsRelaysTimer_notTheNumberOfAnswers() {
+        val paid = GiftCardUIState(
+            status = GiftCardStatus.PAID,
+            queries = 40,
+            error = CTXSpendException("gift card status paid, not fulfilled")
+        )
+        assertFalse(showsTimeoutError(paid, 60))
+        assertTrue(showsTimeoutError(paid.copy(isTakingLonger = true), 60))
+        assertTrue(showsError(paid.copy(isTakingLonger = true), 60))
+        // CTX and PiggyCards: still after 60 answers
+        assertTrue(showsTimeoutError(paid.copy(queries = 60), 60))
     }
 }

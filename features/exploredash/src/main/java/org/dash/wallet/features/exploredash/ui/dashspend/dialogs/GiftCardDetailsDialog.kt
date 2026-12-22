@@ -252,6 +252,38 @@ private fun GiftCardDetailsContent(
     )
 }
 
+/**
+ * "Taking more time than usual": only while the sheet is still asking, and not for an order waiting for
+ * the right account (the notice says what to do). After [waitLimitForError] answers, or for CardsRelay
+ * after [GiftCardUIState.isTakingLonger]'s 30 seconds, which a count of answers at its slower rate would
+ * put off by minutes.
+ */
+internal fun showsTimeoutError(uiState: GiftCardUIState, waitLimitForError: Int): Boolean =
+    !uiState.accountRequired && !uiState.pollingStopped &&
+        when (uiState.status) {
+            GiftCardStatus.UNPAID, GiftCardStatus.PAID ->
+                uiState.queries >= waitLimitForError || uiState.isTakingLonger
+            else -> false
+        }
+
+/**
+ * Whether the sheet shows [GiftCardUIState.error]. An error that stopped the polling is final, so it is
+ * shown without waiting for the limit: a failure to ask at all (not logged in, no answer) that has no
+ * order status. So is an ended order ([GiftCardUIState.hasOrderEnded]), even one still watched for what
+ * comes next (CardsRelay: a refund on its way, an underpaid order). A card that already has its number or
+ * link is shown as it is: an error from asking the provider (for another card of the order, or an answer
+ * that came late) must not hide it. A restored card can have its barcode before its number: that is
+ * enough to redeem it.
+ */
+internal fun showsError(uiState: GiftCardUIState, waitLimitForError: Int): Boolean {
+    val hasDetails = uiState.barcode != null ||
+        uiState.giftCard?.let { it.number != null || !it.merchantUrl.isNullOrEmpty() } == true
+    return !uiState.accountRequired &&
+        (showsTimeoutError(uiState, waitLimitForError) || uiState.pollingStopped || uiState.hasOrderEnded) &&
+        uiState.error != null &&
+        !hasDetails
+}
+
 @Composable
 internal fun GiftCardDetailsView(
     uiState: GiftCardUIState,
@@ -270,25 +302,8 @@ internal fun GiftCardDetailsView(
     val colors = LocalDashColors.current
     var showHowToUse by remember { mutableStateOf(false) }
 
-    val hasExceededWaitLimit = uiState.queries >= waitLimitForError
-    // "Taking more time than usual" only holds while the sheet is still asking, and not for an order
-    // waiting for the right account: the notice says what to do
-    val shouldShowTimeoutError = !uiState.accountRequired && !uiState.pollingStopped &&
-        when (uiState.status) {
-            GiftCardStatus.UNPAID, GiftCardStatus.PAID -> hasExceededWaitLimit
-            else -> false
-        }
-    // An error that stopped the polling is final, so it is shown without waiting for the limit: an
-    // ended order, or a failure to ask at all (not logged in, no answer) that has no order status
-    // A card that already has its number or link is shown as it is: an error from asking the provider
-    // (for another card of the order, or an answer that came late) must not hide it
-    // A restored card can have its barcode before its number: that is enough to redeem it
-    val hasDetails = uiState.barcode != null ||
-        uiState.giftCard?.let { it.number != null || !it.merchantUrl.isNullOrEmpty() } == true
-    val shouldShowError = !uiState.accountRequired &&
-        (shouldShowTimeoutError || uiState.pollingStopped) &&
-        uiState.error != null &&
-        !hasDetails
+    val shouldShowTimeoutError = showsTimeoutError(uiState, waitLimitForError)
+    val shouldShowError = showsError(uiState, waitLimitForError)
 
     Column(
         modifier = Modifier

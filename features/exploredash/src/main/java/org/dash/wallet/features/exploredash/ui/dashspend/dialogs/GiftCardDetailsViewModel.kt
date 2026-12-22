@@ -88,6 +88,12 @@ data class GiftCardUIState(
      * lookup made after a sign-in was read clears it, whether it gets an answer or gives up.
      */
     val accountRequired: Boolean = false,
+    /**
+     * CardsRelay: the sheet has asked for about [GiftCardDetailsViewModel.CARDS_RELAY_WAIT_FOR_DELAY] without
+     * a card, so it says the card is taking longer than usual. Timed rather than counted: after that the order
+     * is checked only every 15 seconds, and a count of answers would put the message off by minutes.
+     */
+    val isTakingLonger: Boolean = false,
     // The sheet has stopped asking the provider: the card arrived, the order ended, or asking failed
     val pollingStopped: Boolean = false
 ) {
@@ -121,7 +127,8 @@ class GiftCardDetailsViewModel @Inject constructor(
 
         // CardsRelay: a card can stay paid for hours while CardsRelay retries, so after about 30 seconds
         // (when the sheet says it is taking longer than usual) the order is checked every 15 seconds
-        private val CARDS_RELAY_FAST_POLL_WINDOW = 30.seconds
+        internal val CARDS_RELAY_WAIT_FOR_DELAY = 30.seconds
+        private val CARDS_RELAY_FAST_POLL_WINDOW = CARDS_RELAY_WAIT_FOR_DELAY
         private val CARDS_RELAY_SLOW_POLL_PERIOD = 15.seconds
 
         /** The wait before the next poll, [elapsed] after the first one. */
@@ -138,6 +145,14 @@ class GiftCardDetailsViewModel @Inject constructor(
          * read is not taken as a sign-out.
          */
         private const val SIGNED_OUT_READS_TO_SHOW = 2
+
+        /**
+         * CardsRelay, an order looked up by its transaction (no order id stored): 404s in a row before the
+         * sheet says the order may belong to another email, about 10 minutes at the CardsRelay rate (some 60
+         * checks in the first 30 seconds, then one every 15 seconds). CardsRelay answers 404 until it has
+         * recorded the payment, which can take minutes for one that is too small, so the sheet keeps asking.
+         */
+        internal const val TX_NOT_FOUND_READS_TO_SHOW = 100
     }
 
     lateinit var transactionId: String
@@ -149,6 +164,9 @@ class GiftCardDetailsViewModel @Inject constructor(
 
     // CardsRelay: polls in a row whose sign-in check read none (see SIGNED_OUT_READS_TO_SHOW)
     private var signedOutReads = 0
+
+    // CardsRelay: txid lookups in a row that found no order (see TX_NOT_FOUND_READS_TO_SHOW)
+    private var txNotFoundReads = 0
 
     private val _uiState = MutableStateFlow(GiftCardUIState())
     val uiState: StateFlow<GiftCardUIState> = _uiState.asStateFlow()
@@ -236,11 +254,15 @@ class GiftCardDetailsViewModel @Inject constructor(
      * review can stay paid for minutes or hours, and needs no request twice a second.
      */
     private fun pollingFlow(isCardsRelay: Boolean): Flow<Unit> = flow {
+        _uiState.update { it.copy(isTakingLonger = false) }
         delay(POLL_INITIAL_DELAY)
         val start = System.currentTimeMillis()
         while (true) {
             emit(Unit)
             val elapsed = (System.currentTimeMillis() - start).milliseconds
+            if (isCardsRelay && elapsed >= CARDS_RELAY_WAIT_FOR_DELAY && !uiState.value.isTakingLonger) {
+                _uiState.update { it.copy(isTakingLonger = true) }
+            }
             delay(pollPeriod(elapsed, isCardsRelay))
         }
     }
@@ -519,6 +541,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                     } else {
                         repository.getGiftCardByTxId(txid)
                     }
+                    txNotFoundReads = 0
                     val giftCard = giftCards.firstOrNull()
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
@@ -738,8 +761,23 @@ class GiftCardDetailsViewModel @Inject constructor(
                         }
                         // found by its transaction: CardsRelay answers 404 until it has recorded the payment
                         // (minutes for one that is too small), so keep asking
+                        // after many, say it may be another email's order, and keep asking: an answer clears it
                         CardsRelayOrderLookupError.OTHER_ACCOUNT -> if (orderId == null) {
-                            log.info("CardsRelay has no order for this transaction yet")
+                            if (++txNotFoundReads < TX_NOT_FOUND_READS_TO_SHOW) {
+                                log.info("CardsRelay has no order for this transaction yet")
+                            } else {
+                                log.warn("CardsRelay still has no order for this transaction")
+                                _uiState.update {
+                                    it.copy(
+                                        error = ex,
+                                        notice = ResourceString(
+                                            R.string.gift_card_order_other_account,
+                                            listOf(providerName)
+                                        ),
+                                        accountRequired = true
+                                    )
+                                }
+                            }
                             return@withContext
                         } else {
                             cancelTicker()

@@ -116,7 +116,9 @@ class CardsRelayRepositoryTest {
     private fun repository(api: FakeApi): CardsRelayRepository {
         val walletData = mockk<WalletDataProvider> {
             every { freshReceiveAddressStringLive() } returns refundAddress
-            // the address the Receive screen shows is never the refund address
+            // the repository asks for a fresh address. Kept different from the current one here so the test
+            // tells them apart; in production they differ before the SDK cutover and coincide after it, until
+            // that address receives a payment (per-order issuance would belong in the wallet/SDK layer)
             every { currentReceiveAddressStringLive() } returns "yPGtdByWxvB7rhNRgBuD4GkqtFZAFCTWMp"
         }
         return CardsRelayRepository(
@@ -418,5 +420,19 @@ class CardsRelayRepositoryTest {
 
         api.order = unpaidOrder().copy(status = "rejected", reason = "REFUNDED")
         assertNull(repo.getGiftCard("x").single().refundCryptoAmount)
+    }
+
+    @Test
+    fun `a retryAfter longer than the client waits is not cut short`() = runTest {
+        val api = FakeApi(mapOf(fixedId to fixed), unpaidOrder())
+        val inProgress = cardsRelayError(409, """{"code":"REQUEST_IN_PROGRESS","message":"x","retryAfter":30}""")
+        api.orderFailures.add(inProgress)
+        val repo = repository(api)
+        repo.getMerchant(fixedId)
+
+        val thrown = failureOf { repo.orderGiftcard("DASH", "USD", tenDollarCart(), fixedId) }
+
+        assertSame(inProgress, thrown)
+        assertEquals(1, api.requests.size)
     }
 }

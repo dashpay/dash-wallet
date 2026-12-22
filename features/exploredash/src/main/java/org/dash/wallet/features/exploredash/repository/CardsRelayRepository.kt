@@ -70,7 +70,9 @@ class CardsRelayRepository(
         /** Retries of one order: the same Idempotency-Key and refund address each time. */
         const val MAX_ORDER_RETRIES = 2
         private val NO_RESPONSE_RETRY_DELAY = 1.seconds
-        private const val MAX_RETRY_AFTER_SECONDS = 10
+
+        /** The longest `retryAfter` waited out here; a longer one is left to the user to retry later. */
+        const val MAX_RETRY_AFTER_SECONDS = 10
     }
 
     private val merchantMap = ConcurrentHashMap<String, CardsRelayMerchantResponse>()
@@ -194,8 +196,9 @@ class CardsRelayRepository(
     /**
      * POST /gift-cards, retried up to [MAX_ORDER_RETRIES] times with the same [idempotencyKey] and
      * [request], so a retry can only return the order already created, never a second one: when no
-     * response came back (the order may exist), and on REQUEST_IN_PROGRESS after its `retryAfter`. Any
-     * other answer is CardsRelay's verdict and is thrown as it is.
+     * response came back (the order may exist), and on REQUEST_IN_PROGRESS after its `retryAfter`, when that
+     * is at most [MAX_RETRY_AFTER_SECONDS]: a longer wait is never cut short, the refusal is thrown instead.
+     * Any other answer is CardsRelay's verdict and is thrown as it is.
      */
     private suspend fun createOrder(idempotencyKey: String, request: CardsRelayOrderRequest): CardsRelayOrderResponse {
         var retries = 0
@@ -204,10 +207,12 @@ class CardsRelayRepository(
                 return api.createOrder(idempotencyKey, request)
             } catch (e: CTXSpendException) {
                 val error = e.cardsRelayError
-                if (error?.code != REQUEST_IN_PROGRESS || retries >= MAX_ORDER_RETRIES) {
+                val wait = (error?.retryAfterSeconds ?: 1).coerceAtLeast(1)
+                if (error?.code != REQUEST_IN_PROGRESS || retries >= MAX_ORDER_RETRIES ||
+                    wait > MAX_RETRY_AFTER_SECONDS
+                ) {
                     throw e
                 }
-                val wait = (error.retryAfterSeconds ?: 1).coerceIn(1, MAX_RETRY_AFTER_SECONDS)
                 log.info("CardsRelay order still in progress: retrying in {} s with the same key", wait)
                 delay(wait.seconds)
             } catch (e: IOException) {
