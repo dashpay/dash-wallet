@@ -19,6 +19,7 @@ package org.dash.wallet.features.exploredash.ui.dashspend.dialogs
 
 import android.content.Context
 import android.graphics.Bitmap
+import androidx.annotation.VisibleForTesting
 import androidx.core.graphics.drawable.toBitmap
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
@@ -168,6 +169,10 @@ class GiftCardDetailsViewModel @Inject constructor(
     // CardsRelay: txid lookups in a row that found no order (see TX_NOT_FOUND_READS_TO_SHOW)
     private var txNotFoundReads = 0
 
+    /** Wall-clock milliseconds the poll timer reads; a test points it at its scheduler's time. */
+    @VisibleForTesting
+    internal var clock: () -> Long = System::currentTimeMillis
+
     private val _uiState = MutableStateFlow(GiftCardUIState())
     val uiState: StateFlow<GiftCardUIState> = _uiState.asStateFlow()
 
@@ -263,14 +268,16 @@ class GiftCardDetailsViewModel @Inject constructor(
     private fun pollingFlow(isCardsRelay: Boolean): Flow<Unit> = flow {
         _uiState.update { it.copy(isTakingLonger = false) }
         delay(POLL_INITIAL_DELAY)
-        val start = System.currentTimeMillis()
+        val start = clock()
         while (true) {
             emit(Unit)
-            val elapsed = (System.currentTimeMillis() - start).milliseconds
-            if (isCardsRelay && elapsed >= CARDS_RELAY_WAIT_FOR_DELAY && !uiState.value.isTakingLonger) {
+            val elapsed = (clock() - start).milliseconds
+            // the provider can become known after polling started (a card restored before its metadata)
+            val cardsRelay = isCardsRelay || uiState.value.serviceName == ServiceName.CardsRelay
+            if (cardsRelay && elapsed >= CARDS_RELAY_WAIT_FOR_DELAY && !uiState.value.isTakingLonger) {
                 _uiState.update { it.copy(isTakingLonger = true) }
             }
-            delay(pollPeriod(elapsed, isCardsRelay))
+            delay(pollPeriod(elapsed, cardsRelay))
         }
     }
 
@@ -766,6 +773,9 @@ class GiftCardDetailsViewModel @Inject constructor(
                         // keep polling; a session the refresh dropped is caught by the next poll's sign-in check
                         CardsRelayOrderLookupError.TEMPORARY -> {
                             log.warn("CardsRelay order lookup failed for now: {}", ex.message)
+                            // kept, if nothing else is, so the sheet can say it is taking longer (and offer
+                            // support) when CardsRelay has not answered once in 30 seconds
+                            _uiState.update { if (it.error == null) it.copy(error = ex) else it }
                             return@withContext
                         }
                         // found by its transaction: CardsRelay answers 404 until it has recorded the payment

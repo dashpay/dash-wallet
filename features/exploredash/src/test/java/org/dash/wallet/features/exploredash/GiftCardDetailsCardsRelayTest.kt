@@ -353,4 +353,79 @@ class GiftCardDetailsCardsRelayTest {
         assertTrue(showsTimeoutError(state.copy(isTakingLonger = true), 60))
         assertTrue(showsError(state.copy(isTakingLonger = true), 60))
     }
+
+    @Test
+    fun after30Seconds_theSheetSaysItIsTakingLonger_andChecksEvery15Seconds() {
+        var lookups = 0
+        val cardsRelay = signedIn {
+            onBlocking { getGiftCard(orderId) } doAnswer {
+                lookups++
+                listOf(GiftCardInfo(id = orderId, status = GiftCardStatus.PAID))
+            }
+        }
+        val viewModel = viewModel(cardsRelay)
+        viewModel.clock = { scheduler.currentTime }
+        viewModel.init(txId)
+
+        viewModel.awaitState { it.status == GiftCardStatus.PAID }
+        assertFalse(viewModel.uiState.value.isTakingLonger)
+        val state = viewModel.awaitState { it.isTakingLonger }
+        assertTrue(scheduler.currentTime >= 30_000)
+        assertTrue(showsTimeoutError(state, 60))
+
+        // from here one check every 15 seconds
+        val atFlag = lookups
+        val until = scheduler.currentTime + 14_000
+        while (scheduler.currentTime < until) {
+            scheduler.advanceTimeBy(500.milliseconds)
+            scheduler.runCurrent()
+            Thread.sleep(10)
+        }
+        assertTrue("${lookups - atFlag} checks in 14 s", lookups - atFlag <= 1)
+    }
+
+    @Test
+    fun aProviderKnownOnlyAfterPollingStarted_stillGetsCardsRelaysTimer() {
+        val cardsRelay = signedIn {
+            onBlocking { getGiftCard(orderId) } doReturn listOf(
+                GiftCardInfo(id = orderId, status = GiftCardStatus.PAID)
+            )
+        }
+        val lateMetadata = MutableStateFlow<TransactionMetadata?>(null)
+        // the card has its order id, so polling starts before the provider is known
+        val viewModel = viewModel(cardsRelay, lateMetadata = lateMetadata)
+        viewModel.clock = { scheduler.currentTime }
+        viewModel.init(txId)
+        repeat(4) {
+            scheduler.advanceTimeBy(500.milliseconds)
+            scheduler.runCurrent()
+            Thread.sleep(10)
+        }
+
+        lateMetadata.value = mock { on { service } doReturn ServiceName.CardsRelay }
+
+        val state = viewModel.awaitState { it.isTakingLonger }
+        assertEquals(ServiceName.CardsRelay, state.serviceName)
+    }
+
+    @Test
+    fun lookupsThatFailForNow_beforeAnyAnswer_stillLeadToTheWaitingMessage() {
+        val unavailable = CTXSpendException(
+            "CardsRelay error 503 GET /gift-cards",
+            ServiceName.CardsRelay,
+            503,
+            """{"code":"SERVICE_UNAVAILABLE","message":"x"}"""
+        )
+        val cardsRelay = signedIn { onBlocking { getGiftCard(orderId) } doAnswer { throw unavailable } }
+        val viewModel = viewModel(cardsRelay)
+        viewModel.clock = { scheduler.currentTime }
+        viewModel.init(txId)
+
+        val state = viewModel.awaitState { it.isTakingLonger }
+
+        assertTrue(state.error === unavailable)
+        assertEquals(null, state.status)
+        assertFalse(state.pollingStopped)
+        assertTrue(showsError(state, 60))
+    }
 }
