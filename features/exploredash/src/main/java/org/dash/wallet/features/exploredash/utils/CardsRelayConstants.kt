@@ -49,6 +49,9 @@ object CardsRelayConstants {
     const val REASON_QUOTE_EXPIRED = "QUOTE_EXPIRED"
     const val REASON_CANCELLED = "CANCELLED"
 
+    /** A payment worth less than the order: CardsRelay accepts it (the order moves to paid) or refunds it. */
+    const val REASON_UNDERPAID = "UNDERPAID"
+
     /** Rejected orders whose state still moves on (to paid or to REFUNDED): keep polling them. */
-    val REFUND_TO_COME = setOf(REASON_REFUND_PENDING, REASON_QUOTE_EXPIRED, REASON_CANCELLED)
+    val REFUND_TO_COME = setOf(REASON_REFUND_PENDING, REASON_QUOTE_EXPIRED, REASON_CANCELLED, REASON_UNDERPAID)
 }

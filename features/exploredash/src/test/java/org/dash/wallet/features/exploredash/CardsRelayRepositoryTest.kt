@@ -21,6 +21,7 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayCard
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayMerchantResponse
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderRequest
@@ -35,15 +36,19 @@ import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.VerifyEmail
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.network.authenticator.TokenAuthenticator
 import org.dash.wallet.features.exploredash.network.service.cardsrelay.CardsRelayApi
+import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
 import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardOrderItem
 import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardShoppingCart
 import org.dash.wallet.features.exploredash.utils.CardsRelayConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
+import java.io.IOException
+import java.net.SocketTimeoutException
 
 class CardsRelayRepositoryTest {
     private val fixedId = "bd4f671e-ae08-5c46-8045-be47e6c63a3b-fixed"
@@ -77,6 +82,9 @@ class CardsRelayRepositoryTest {
         var order: CardsRelayOrderResponse
     ) : CardsRelayApi {
         val requests = mutableListOf<Pair<String, CardsRelayOrderRequest>>()
+
+        /** Thrown by the next POST /gift-cards calls, in order, after each is recorded. */
+        val orderFailures = ArrayDeque<Exception>()
         override suspend fun login(loginRequest: LoginRequest): Response<Unit> = Response.success(Unit)
         override suspend fun verifyEmail(verifyEmailRequest: VerifyEmailRequest): RefreshTokenResponse? = null
         override suspend fun createOrder(
@@ -84,6 +92,7 @@ class CardsRelayRepositoryTest {
             request: CardsRelayOrderRequest
         ): CardsRelayOrderResponse {
             requests.add(idempotencyKey to request)
+            orderFailures.removeFirstOrNull()?.let { throw it }
             return order
         }
         override suspend fun getOrder(id: String) = order
@@ -106,7 +115,9 @@ class CardsRelayRepositoryTest {
 
     private fun repository(api: FakeApi): CardsRelayRepository {
         val walletData = mockk<WalletDataProvider> {
-            every { currentReceiveAddressStringLive() } returns refundAddress
+            every { freshReceiveAddressStringLive() } returns refundAddress
+            // the address the Receive screen shows is never the refund address
+            every { currentReceiveAddressStringLive() } returns "yPGtdByWxvB7rhNRgBuD4GkqtFZAFCTWMp"
         }
         return CardsRelayRepository(
             api,
@@ -309,5 +320,103 @@ class CardsRelayRepositoryTest {
 
         api.order = unpaidOrder().copy(status = "under_review")
         assertEquals(GiftCardStatus.PAID, repo.getGiftCard("x").single().status)
+    }
+
+    private fun cardsRelayError(status: Int, body: String) =
+        CTXSpendException("CardsRelay error $status POST /gift-cards", ServiceName.CardsRelay, status, body)
+
+    private suspend fun failureOf(block: suspend () -> Unit): Exception? = try {
+        block()
+        null
+    } catch (e: Exception) {
+        e
+    }
+
+    private fun tenDollarCart() = GiftCardShoppingCart(listOf(GiftCardOrderItem(10.0, 1)))
+
+    @Test
+    fun `an order with no answer is retried with the same key and refund address`() = runTest {
+        val api = FakeApi(mapOf(fixedId to fixed), unpaidOrder())
+        api.orderFailures.add(SocketTimeoutException("timeout"))
+        val repo = repository(api)
+        repo.getMerchant(fixedId)
+
+        val cards = repo.orderGiftcard("DASH", "USD", tenDollarCart(), fixedId)
+
+        assertEquals("1551abb9-2ab8-4ced-979c-96c3e84a37e1", cards.single().id)
+        assertEquals(2, api.requests.size)
+        assertEquals(1, api.requests.map { it.first }.distinct().size)
+        assertEquals(listOf(refundAddress, refundAddress), api.requests.map { it.second.refundAddress })
+    }
+
+    @Test
+    fun `REQUEST_IN_PROGRESS is retried with the same key`() = runTest {
+        val api = FakeApi(mapOf(fixedId to fixed), unpaidOrder())
+        api.orderFailures.add(cardsRelayError(409, """{"code":"REQUEST_IN_PROGRESS","message":"x","retryAfter":2}"""))
+        val repo = repository(api)
+        repo.getMerchant(fixedId)
+
+        repo.orderGiftcard("DASH", "USD", tenDollarCart(), fixedId)
+
+        assertEquals(2, api.requests.size)
+        assertEquals(api.requests[0].first, api.requests[1].first)
+        assertEquals(api.requests[0].second, api.requests[1].second)
+    }
+
+    @Test
+    fun `a refusal is not retried`() = runTest {
+        val api = FakeApi(mapOf(fixedId to fixed), unpaidOrder())
+        val refused = cardsRelayError(403, """{"code":"ORDER_REFUSED","message":"x"}""")
+        api.orderFailures.add(refused)
+        val repo = repository(api)
+        repo.getMerchant(fixedId)
+
+        val thrown = failureOf { repo.orderGiftcard("DASH", "USD", tenDollarCart(), fixedId) }
+
+        assertSame(refused, thrown)
+        assertEquals(1, api.requests.size)
+    }
+
+    @Test
+    fun `retries stop after the limit and the last failure is thrown`() = runTest {
+        val api = FakeApi(mapOf(fixedId to fixed), unpaidOrder())
+        repeat(CardsRelayRepository.MAX_ORDER_RETRIES + 1) { api.orderFailures.add(IOException("reset $it")) }
+        val repo = repository(api)
+        repo.getMerchant(fixedId)
+
+        val thrown = failureOf { repo.orderGiftcard("DASH", "USD", tenDollarCart(), fixedId) }
+
+        assertEquals("reset ${CardsRelayRepository.MAX_ORDER_RETRIES}", thrown?.message)
+        assertEquals(CardsRelayRepository.MAX_ORDER_RETRIES + 1, api.requests.size)
+        assertEquals(1, api.requests.map { it.first }.distinct().size)
+    }
+
+    @Test
+    fun `a new purchase gets a new key`() = runTest {
+        val api = FakeApi(mapOf(fixedId to fixed), unpaidOrder())
+        val repo = repository(api)
+        repo.getMerchant(fixedId)
+
+        repo.orderGiftcard("DASH", "USD", tenDollarCart(), fixedId)
+        repo.orderGiftcard("DASH", "USD", tenDollarCart(), fixedId)
+
+        assertEquals(2, api.requests.map { it.first }.distinct().size)
+    }
+
+    @Test
+    fun `the refund amount is kept when the refund object has one`() = runTest {
+        val api = FakeApi(
+            emptyMap(),
+            unpaidOrder().copy(
+                status = "rejected",
+                reason = "REFUNDED",
+                refund = CardsRelayRefund("3f2a", "0.4999", refundAddress, "2026-12-01T10:00:00Z")
+            )
+        )
+        val repo = repository(api)
+        assertEquals("0.4999", repo.getGiftCard("x").single().refundCryptoAmount)
+
+        api.order = unpaidOrder().copy(status = "rejected", reason = "REFUNDED")
+        assertNull(repo.getGiftCard("x").single().refundCryptoAmount)
     }
 }

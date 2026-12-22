@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.BlockchainState
 import org.dash.wallet.common.data.entity.GiftCard
@@ -44,11 +45,14 @@ import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderDao
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GiftCardResponse
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.dashspend.model.UpdatedMerchantDetails
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.data.explore.MerchantDao
 import org.dash.wallet.features.exploredash.data.explore.model.Merchant
 import org.dash.wallet.features.exploredash.network.service.ctxspend.CTXSpendApi
+import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepositoryFactory
@@ -629,5 +633,39 @@ class DashSpendViewModelTest {
             verify(api, never()).getGiftCardByOrderId(any())
             verify(api, never()).getGiftCardByTxId(any())
         }
+    }
+
+    @Test
+    fun aCardsRelayReport_leavesOutTheCardNumberPinAndLink_butKeepsTheOrderAndErrorCode() {
+        val card = GiftCardInfo(
+            id = "order-1",
+            status = GiftCardStatus.FULFILLED,
+            cardNumber = "TEST-6A3A-36D8-F87E",
+            cardPin = "8107",
+            redeemUrl = "https://example.com/redeem/secret",
+            fiatAmount = "10.00",
+            rejectionReason = null
+        )
+        val viewModel = viewModel(mock())
+        val cardsRelay = CTXSpendException(
+            "CardsRelay error 403 POST /gift-cards",
+            ServiceName.CardsRelay,
+            403,
+            """{"code":"ORDER_REFUSED","message":"x"}"""
+        ).apply { giftCardResponse = card }
+
+        val report = viewModel.createReportEmail(cardsRelay)
+
+        assertFalse(report.contains("TEST-6A3A-36D8-F87E"))
+        assertFalse(report.contains("8107"))
+        assertFalse(report.contains("redeem/secret"))
+        assertTrue(report.contains("id: order-1"))
+        assertTrue(report.contains("fiatAmount: 10.00"))
+        assertTrue(report.contains("error code: ORDER_REFUSED"))
+
+        // other providers' reports are unchanged
+        val piggyCards = CTXSpendException("PiggyCards error", ServiceName.PiggyCards, 500, null)
+            .apply { giftCardResponse = card }
+        assertTrue(viewModel.createReportEmail(piggyCards).contains("cardNumber: TEST-6A3A-36D8-F87E"))
     }
 }

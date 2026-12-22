@@ -64,6 +64,7 @@ import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
 import javax.inject.Inject
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -117,6 +118,19 @@ class GiftCardDetailsViewModel @Inject constructor(
         private val FAST_POLL_PERIOD = 0.5.seconds
         private val FAST_POLL_WINDOW = 60.seconds
         private val SLOW_POLL_PERIOD = 5.seconds
+
+        // CardsRelay: a card can stay paid for hours while CardsRelay retries, so after about 30 seconds
+        // (when the sheet says it is taking longer than usual) the order is checked every 15 seconds
+        private val CARDS_RELAY_FAST_POLL_WINDOW = 30.seconds
+        private val CARDS_RELAY_SLOW_POLL_PERIOD = 15.seconds
+
+        /** The wait before the next poll, [elapsed] after the first one. */
+        internal fun pollPeriod(elapsed: Duration, isCardsRelay: Boolean): Duration = when {
+            isCardsRelay && elapsed < CARDS_RELAY_FAST_POLL_WINDOW -> FAST_POLL_PERIOD
+            isCardsRelay -> CARDS_RELAY_SLOW_POLL_PERIOD
+            elapsed < FAST_POLL_WINDOW -> FAST_POLL_PERIOD
+            else -> SLOW_POLL_PERIOD
+        }
 
         /**
          * CardsRelay: polls in a row that read no sign-in before the card is shown as needing one. A
@@ -196,13 +210,18 @@ class GiftCardDetailsViewModel @Inject constructor(
                 }
                 // A card restored from the network has no order id (note). CTX can still be asked for
                 // the order by its transaction id, so such a card is polled too.
+                // CardsRelay too: it can find the order by the transaction that paid it.
+                val service = serviceOf(transactionId)
                 val needsPolling = waiting.any { it.note != null } ||
-                    (waiting.isNotEmpty() && isCtxTransaction(transactionId))
+                    (
+                        waiting.isNotEmpty() &&
+                            (service == ServiceName.CTXSpend || service == ServiceName.CardsRelay)
+                        )
                 // An ended order stays ended: a later change to its row (a restore filling in the
                 // merchant name) must not start the asking again and take its error off the screen
                 if (needsPolling && !uiState.value.hasOrderEnded && tickerJob?.isActive != true) {
                     _uiState.update { it.copy(pollingStopped = false) }
-                    tickerJob = pollingFlow()
+                    tickerJob = pollingFlow(isCardsRelay = service == ServiceName.CardsRelay)
                         .cancellable()
                         .onEach { fetchGiftCardInfo(transactionId) }
                         .launchIn(viewModelScope)
@@ -212,22 +231,22 @@ class GiftCardDetailsViewModel @Inject constructor(
     }
 
     /**
-     * Polls the service for the order: every [FAST_POLL_PERIOD] for the first [FAST_POLL_WINDOW], then
-     * every [SLOW_POLL_PERIOD]. A card normally arrives within seconds; one that is being retried or
-     * held for review can stay paid for minutes or hours, and needs no request twice a second.
+     * Polls the service for the order at the rate [pollPeriod] gives: every [FAST_POLL_PERIOD] at first,
+     * then less often. A card normally arrives within seconds; one that is being retried or held for
+     * review can stay paid for minutes or hours, and needs no request twice a second.
      */
-    private fun pollingFlow(): Flow<Unit> = flow {
+    private fun pollingFlow(isCardsRelay: Boolean): Flow<Unit> = flow {
         delay(POLL_INITIAL_DELAY)
         val start = System.currentTimeMillis()
         while (true) {
             emit(Unit)
             val elapsed = (System.currentTimeMillis() - start).milliseconds
-            delay(if (elapsed < FAST_POLL_WINDOW) FAST_POLL_PERIOD else SLOW_POLL_PERIOD)
+            delay(pollPeriod(elapsed, isCardsRelay))
         }
     }
 
-    private suspend fun isCtxTransaction(txid: String) = withContext(Dispatchers.IO) {
-        metadataProvider.getTransactionMetadata(txid)?.service == ServiceName.CTXSpend
+    private suspend fun serviceOf(txid: String) = withContext(Dispatchers.IO) {
+        metadataProvider.getTransactionMetadata(txid)?.service
     }
 
     // for testing/debugging only
@@ -249,7 +268,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                     giftCardDao.updateGiftCard(it)
                 }
                 _uiState.update { it.copy(pollingStopped = false) }
-                tickerJob = pollingFlow()
+                tickerJob = pollingFlow(isCardsRelay = serviceOf(transactionId) == ServiceName.CardsRelay)
                     .cancellable()
                     .onEach { fetchGiftCardInfo(transactionId) }
                     .launchIn(viewModelScope)
@@ -717,7 +736,12 @@ class GiftCardDetailsViewModel @Inject constructor(
                             log.warn("CardsRelay order lookup failed for now: {}", ex.message)
                             return@withContext
                         }
-                        CardsRelayOrderLookupError.OTHER_ACCOUNT -> {
+                        // found by its transaction: CardsRelay answers 404 until it has recorded the payment
+                        // (minutes for one that is too small), so keep asking
+                        CardsRelayOrderLookupError.OTHER_ACCOUNT -> if (orderId == null) {
+                            log.info("CardsRelay has no order for this transaction yet")
+                            return@withContext
+                        } else {
                             cancelTicker()
                             log.error("CardsRelay did not find the order for the signed-in email")
                             _uiState.update {
@@ -778,9 +802,16 @@ class GiftCardDetailsViewModel @Inject constructor(
                 giftCard,
                 ServiceName.CardsRelay
             ).apply { isRefund = true }
+            // not final: CardsRelay may accept a payment that is only slightly short (paid), or refund it.
+            // The order can't be topped up, so the user is never asked to send the difference.
+            CardsRelayConstants.REASON_UNDERPAID -> CTXSpendException(
+                ResourceString(R.string.gift_card_order_underpaid),
+                giftCard,
+                ServiceName.CardsRelay
+            ).apply { isRefund = true }
+            // REFUNDED is what confirms the refund; the refund object that names it can be missing
             CardsRelayConstants.REASON_REFUNDED -> CTXSpendException(
-                giftCard.refundTxId?.let { ResourceString(R.string.gift_card_refunded_tx, listOf(it)) }
-                    ?: ResourceString(R.string.gift_card_refunded),
+                refundedMessage(giftCard.refundTxId, giftCard.refundCryptoAmount),
                 giftCard,
                 ServiceName.CardsRelay
             ).apply { isRefund = true }
@@ -793,6 +824,17 @@ class GiftCardDetailsViewModel @Inject constructor(
                 ServiceName.CardsRelay
             )
         }
+
+    private fun refundedMessage(txId: String?, cryptoAmount: String?): ResourceString {
+        val tx = txId?.takeIf { it.isNotBlank() }
+        val amount = cryptoAmount?.takeIf { it.isNotBlank() }
+        return when {
+            tx != null && amount != null -> ResourceString(R.string.gift_card_refunded_amount_tx, listOf(amount, tx))
+            tx != null -> ResourceString(R.string.gift_card_refunded_tx, listOf(tx))
+            amount != null -> ResourceString(R.string.gift_card_refunded_amount, listOf(amount))
+            else -> ResourceString(R.string.gift_card_refunded)
+        }
+    }
 
     /**
      * Saves a CardsRelay card in one write: its number and pin, and the barcode it gives as
