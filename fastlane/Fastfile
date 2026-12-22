@@ -331,6 +331,13 @@ platform :android do
     type = (options[:type] || "release").to_s
     group = (options[:testgroup] || "qa").to_s
 
+    # wallet/build.gradle names the R8 mapping file after the version name, so a "/" (a branch name)
+    # would fail the build only after R8 has run
+    version_name = options[:versionname]&.to_s
+    if version_name && !version_name.match?(/\A[A-Za-z0-9._+-]+\z/)
+      UI.user_error!("Invalid versionname '#{version_name}': use only letters, digits, '.', '_', '+' and '-'")
+    end
+
     if options[:appid] && flavors.size > 1
       UI.user_error!("appid: cannot be combined with flavor:all — every flavor has its own Firebase app")
     end
@@ -394,9 +401,9 @@ platform :android do
         "BUILD_PROD" => build_prod
       }
       properties["versionCode"] = version_code.to_i if version_code
-      properties["versionName"] = options[:versionname] if options[:versionname]
+      properties["versionName"] = version_name if version_name
 
-      version_label = [options[:versionname], version_code && "versionCode #{version_code}"].compact.join(", ")
+      version_label = [version_name, version_code && "versionCode #{version_code}"].compact.join(", ")
       UI.header("Building #{flavor} #{type}#{version_label.empty? ? '' : " (#{version_label})"}")
       gradle(task: task, properties: properties, print_command: false)
 
