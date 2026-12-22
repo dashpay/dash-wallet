@@ -60,4 +60,28 @@ class SendBlockedDecisionTest {
         assertTrue(blocked(dryRunConfirmable = false, shortfallHiddenBehindPin = true, paymentPlausible = false))
         assertTrue(blocked(dryRunConfirmable = false, shortfallHiddenBehindPin = true, replaying = true))
     }
+
+    // isShortfallShown: whether "Insufficient funds" waits for the PIN.
+
+    @Test
+    fun aShortfall_isShownRightAway_onAScreenThatDoesNotHideTheBalance() {
+        assertTrue(isShortfallShown(balanceBehindPin = false, reachedWhileLocked = true, authorized = false))
+        assertTrue(isShortfallShown(balanceBehindPin = false, reachedWhileLocked = false, authorized = false))
+    }
+
+    @Test
+    fun aContactSendFromTheUnlockedApp_showsTheShortfallBeforeThePin_andSendIsBlockedWithIt() {
+        val shown = isShortfallShown(balanceBehindPin = true, reachedWhileLocked = false, authorized = false)
+        assertTrue(shown)
+        // The message is shown, so the shortfall is not "hidden behind the PIN": Send is disabled with a reason.
+        assertTrue(blocked(errorShown = shown, dryRunConfirmable = false, shortfallHiddenBehindPin = !shown))
+    }
+
+    @Test
+    fun aQuickScanFromTheLockScreen_hidesTheShortfallUntilThePin() {
+        val shown = isShortfallShown(balanceBehindPin = true, reachedWhileLocked = true, authorized = false)
+        assertFalse(shown)
+        assertFalse(blocked(errorShown = shown, dryRunConfirmable = false, shortfallHiddenBehindPin = !shown))
+        assertTrue(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = true, authorized = true))
+    }
 }

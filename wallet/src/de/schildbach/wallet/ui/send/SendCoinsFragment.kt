@@ -99,10 +99,20 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         (requireActivity() as LockScreenActivity).keepUnlocked
     }
 
+    /**
+     * Whether a shortfall waits for the PIN ([isShortfallShown]): read once, at screen start
+     * ([onViewCreated]). The balance stays behind the PIN ([requirePinForBalance]) either way.
+     */
+    private val reachedWhileLocked by lazy {
+        (requireActivity() as? LockScreenActivity)?.isWalletLockedNow ?: true
+    }
+
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
         viewModel.isQuickSend = args.isQuickScan
+        // The lock state the screen was reached with, not one later (a session timing out meanwhile).
+        reachedWhileLocked
         binding.titleBar.setNavigationOnClickListener {
             requireActivity().finish()
         }
@@ -245,7 +255,13 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         )
     }
 
-    protected fun getErrorMessage(@StringRes errorMessage: Int) = if (!requirePinForBalance || userAuthorizedDuring) {
+    protected fun getErrorMessage(@StringRes errorMessage: Int) = if (
+        isShortfallShown(
+            balanceBehindPin = requirePinForBalance,
+            reachedWhileLocked = reachedWhileLocked,
+            authorized = userAuthorizedDuring
+        )
+    ) {
         getString(errorMessage)
     } else {
         ""
@@ -586,7 +602,8 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
  * Disabled while an error is shown, the payment is not plausible, the chain is replaying, or
  * there is no successful dry run of the payment shown now ([dryRunConfirmable]) — except when
  * that dry run found a shortfall the screen does not show because the balance is behind the PIN
- * ([shortfallHiddenBehindPin]: a contact or quick-scan send, before the PIN was entered).
+ * ([shortfallHiddenBehindPin]: a contact or quick-scan send reached while the wallet was locked,
+ * before the PIN was entered; see [isShortfallShown]).
  * Disabling Send then would tell the same as the message, with no reason given; instead Send
  * asks for the PIN, after which the shortfall is shown ([SendCoinsFragment.authenticateOrConfirm]
  * confirms only with a successful dry run, so nothing is sent).
@@ -598,3 +615,17 @@ internal fun isSendBlocked(
     shortfallHiddenBehindPin: Boolean,
     replaying: Boolean
 ): Boolean = errorShown || !paymentPlausible || replaying || (!dryRunConfirmable && !shortfallHiddenBehindPin)
+
+/**
+ * Whether an error that hints at the balance ([SendCoinsFragment.getErrorMessage], e.g. "Insufficient
+ * funds") is shown. A screen that hides the balance behind the PIN ([balanceBehindPin]: a contact send
+ * or a quick scan) hides it too until the PIN is entered ([authorized]) — but only when reached without
+ * an unlocked session ([reachedWhileLocked]: the lock screen's Scan to Send, or a shortcut or widget
+ * scan after the session timed out). Reached from the unlocked app, it is shown right away, and Send
+ * is disabled with it as reason ([isSendBlocked]).
+ */
+internal fun isShortfallShown(
+    balanceBehindPin: Boolean,
+    reachedWhileLocked: Boolean,
+    authorized: Boolean
+): Boolean = !balanceBehindPin || !reachedWhileLocked || authorized
