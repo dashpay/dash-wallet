@@ -65,10 +65,14 @@ import org.mockito.stubbing.Answer
  * A pager asks its factory for a new [PagingSource] on every refresh and fails when it gets the one it had
  * (a mock's null both times). That failure is thrown on the test Main dispatcher after the test has ended, and
  * the next test to use runTest reports it. So every unstubbed paging call gets a new, empty source.
+ * The result counts are suspend functions, for which the default answer is null, not 0: the view model
+ * unboxes it on its worker scope and the NPE surfaces in a later test the same way, so they answer 0.
  */
 private val freshPagingSources = Answer<Any?> { invocation ->
     if (PagingSource::class.java.isAssignableFrom(invocation.method.returnType)) {
         EmptyPagingSource<Any>()
+    } else if (invocation.method.name.let { it.endsWith("ResultCount") || it.endsWith("ResultsCount") }) {
+        0
     } else {
         Mockito.RETURNS_DEFAULTS.answer(invocation)
     }
