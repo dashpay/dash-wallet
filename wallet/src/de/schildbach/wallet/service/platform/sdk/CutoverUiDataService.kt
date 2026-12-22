@@ -1338,6 +1338,25 @@ internal fun planL1DisplaySync(
                     valueSatoshis = plan.valueDuffs,
                     statusText = if (plan.statusRes != -1) resolve(plan.statusRes) else ""
                 )
+            } else if (restampFromDefinitiveRecord &&
+                record.direction == L1TxUiDirection.OUTGOING &&
+                record.netAmountDuffs < 0L &&
+                // A row that is already a send keeps its fee-free amount until
+                // the walker knows the fee (as [giftCardRowFromRecord] does).
+                record.feeDuffs != null &&
+                kindByTxid[record.txidHex] == null &&
+                contact == null &&
+                updated.contactUserId == null &&
+                (
+                    updated.title == resolve(R.string.transaction_row_status_sending) ||
+                        updated.title == resolve(R.string.transaction_row_status_sent)
+                    ) &&
+                updated.valueSatoshis != record.sentValueWithoutFeeDuffs
+            ) {
+                // A send the first per-account event authored with that account's
+                // slice (a coin from a DashPay receiving account, its change in
+                // another account) takes the wallet-wide amount. Amount only.
+                updated = updated.copy(valueSatoshis = record.sentValueWithoutFeeDuffs)
             }
             if (updated != existing) updates += updated
             continue
@@ -1478,6 +1497,22 @@ internal fun planL1DisplaySync(
                 valueSatoshis = plan.valueDuffs,
                 statusText = ""
             )
+        } else if (restampFromDefinitiveRecord &&
+            record.direction == L1TxUiDirection.INTERNAL &&
+            record.netAmountDuffs < 0L &&
+            record.feeDuffs != null &&
+            kindByTxid[record.txidHex] == null &&
+            contact == null &&
+            updated.contactUserId == null &&
+            updated.title == resolve(R.string.transaction_row_status_sent_internally) &&
+            updated.valueSatoshis != plan.valueDuffs
+        ) {
+            // An "Internal" row takes the store's wallet-wide amount. The event
+            // pipeline's combined net (first OUTGOING + first INCOMING) is short
+            // for a self-transfer that spent from two or more accounts: a second
+            // OUTGOING sibling is indistinguishable from a re-emit. Fee known
+            // only, so a settled fee-free row never flips to the fee-included net.
+            updated = updated.copy(valueSatoshis = plan.valueDuffs)
         }
         // Re-stamp a PLAIN (non-contact, non-asset-lock) row whose cached display shape
         // DISAGREES with the SDK's definitive record. Post-cutover the SDK's
@@ -6110,6 +6145,8 @@ class CutoverUiDataService internal constructor(
                         // The COMBINED wallet net (out + in, ≈ −fee) — complete
                         // only for a two-account tx: a second account of the
                         // same direction is indistinguishable from a re-emit.
+                        // The store's record corrects a short one on the next
+                        // snapshot pass (planL1DisplaySync's "Internal" amount).
                         val combinedNet = outgoingNet + incomingNet
                         if (proveSelfTransfer(record.txidHex) == true) {
                             // Re-shape to INTERNAL: the planner inserts an

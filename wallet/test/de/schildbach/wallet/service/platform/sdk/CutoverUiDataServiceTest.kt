@@ -6119,6 +6119,88 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun snapshotOutgoingRecord_givesAServiceTaggedSendTheWalletWideAmount() = runTest {
+        // Outgoing-first, the send's row is authored by the spending account's
+        // slice (−14.00106521: the whole DashPay-received coin). A merchant tag
+        // keeps the row out of the plain re-stamp, but its amount still follows
+        // the store's wallet-wide record — once that record knows its fee.
+        val txid = displayHex(38)
+        val slice = -1_400_083_921L
+        val store = mutableMapOf(
+            txid to cacheEntry(
+                rowId = txid,
+                title = resolve(R.string.transaction_row_status_sent),
+                service = "CTX",
+                filterFlags = TxDisplayCacheEntry.FLAG_SENT
+            ).copy(valueSatoshis = slice, iconType = TxDisplayCacheEntry.ICON_SENT)
+        )
+        val displayDao = statefulDisplayDao(store)
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao
+        )
+        service.start()
+        runCurrent()
+
+        // Fee not recovered yet: the row keeps its amount.
+        source.records.value = listOf(record(firstByte = 38, net = -851_192_600L, context = 2, direction = 1))
+        runCurrent()
+        assertEquals(slice, store.getValue(txid).valueSatoshis)
+
+        source.records.value = listOf(
+            record(firstByte = 38, net = -851_192_600L, fee = 22_600L, context = 2, direction = 1)
+        )
+        runCurrent()
+        val row = store.getValue(txid)
+        assertEquals(-851_170_000L, row.valueSatoshis)
+        assertEquals(resolve(R.string.transaction_row_status_sent), row.title)
+        assertEquals("CTX", row.service)
+    }
+
+    @Test
+    fun engineEvent_selfTransferFromTwoAccounts_theStoreRecordCorrectsItsAmount() = runTest {
+        // A proved self-transfer that spent from two DashPay receiving accounts
+        // into the main account emits two OUTGOING siblings and one INCOMING. The
+        // second OUTGOING looks like a re-emit, so the combined net is short
+        // (−3.0 + 6.99999854 = +3.99999854). The store's record (−fee) sets the
+        // "Internal" row's amount right on the next snapshot pass.
+        val txid = displayHex(39)
+        val store = mutableMapOf<String, TxDisplayCacheEntry>()
+        val displayDao = statefulDisplayDao(store)
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 8)
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao, txEvents = events,
+            selfTransfer = { true }
+        )
+        service.start()
+        runCurrent()
+
+        events.emit(L1TxEvent.Detected(txid, -300_000_000L, 146L, contextCode = 0, directionCode = 1))
+        runCurrent()
+        events.emit(L1TxEvent.Detected(txid, -400_000_000L, 146L, contextCode = 0, directionCode = 1))
+        runCurrent()
+        events.emit(L1TxEvent.Detected(txid, 699_999_854L, null, contextCode = 0, directionCode = 0))
+        runCurrent()
+        assertEquals(resolve(R.string.transaction_row_status_sent_internally), store.getValue(txid).title)
+        assertNotEquals(0L, store.getValue(txid).valueSatoshis)
+
+        source.records.value = listOf(record(firstByte = 39, net = -146L, fee = 146L, context = 2, direction = 2))
+        runCurrent()
+        val row = store.getValue(txid)
+        assertEquals(resolve(R.string.transaction_row_status_sent_internally), row.title)
+        assertEquals(0L, row.valueSatoshis)
+    }
+
+    @Test
     fun engineEvent_watchOnlySpendNoise_droppedAndReceiveKeepsShapeAndNotification() = runTest {
         // The receive-side twin of the self-spend pair (verified live, S21
         // testnet 11.10.74): a CONTACT's pooled send both pays this wallet
