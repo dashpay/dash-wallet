@@ -315,8 +315,8 @@ class TransactionResultActivity : LockScreenActivity() {
             configuration.format.noCode(),
             contentBinding
         ) { }
+        // The shield, not a Core send's check mark: the binder picks it for a shielded payment.
         transactionResultViewBinder.bindShieldedPaymentSuccess(success)
-        transactionResultViewBinder.setTransactionIcon(R.drawable.check_animated)
         binding.transactionCloseBtn.setOnClickListener {
             if (isFinishing || isDestroyed) return@setOnClickListener
             finishWhenUserSheetDismissed()

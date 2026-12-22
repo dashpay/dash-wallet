@@ -1043,6 +1043,10 @@ internal fun planShieldedHistoryRows(
  * @param blockHeight the Platform block height, or null when unknown.
  * @param identityId the registered identity (Base58) — a copyable "Identity ID" row.
  * @param restoredSpend a ShieldedSpend (7): the sheet adds the restore note.
+ * @param toRecipient whom a private payment to a username paid, from the app's own record
+ *   ([tipRecipientFor], the record History names the row "Sent to <name>" by); null for every
+ *   other entry, and when the record could not be read. The sheet's To row then names the
+ *   recipient and [toAddress] moves to its own copyable "Address" row.
  */
 data class PlatformActivityDetail(
     @StringRes val titleRes: Int,
@@ -1061,7 +1065,8 @@ data class PlatformActivityDetail(
     val ownAddress: String? = null,
     val blockHeight: Long? = null,
     val identityId: String? = null,
-    val restoredSpend: Boolean = false
+    val restoredSpend: Boolean = false,
+    val toRecipient: ShieldedTipRecipient? = null
 ) {
     /** Value-free: a detail carries amounts, addresses, ids and a memo, which must never reach a log. */
     override fun toString(): String = "PlatformActivityDetail(titleRes=$titleRes, statusRes=$statusRes)"
@@ -1089,14 +1094,16 @@ fun platformActivityTypeText(detail: PlatformActivityDetail, resolveString: (Int
  * Map an entry to its detail-sheet model, or null for every entry that has no
  * Home row (the same rules, [ownership], [destinationAddress], [noteValues] and
  * [ownShieldedAddress] as [planShieldedHistoryRowOrSkip]) — a sheet is never built
- * from data the row would not show.
+ * from data the row would not show. [tipRecipient] is the entry's recorded recipient
+ * ([tipRecipientFor]); kept only for a send History names by it ([isNameableTipSend]).
  */
 fun platformActivityDetailOf(
     entry: ShieldedActivityEntry,
     ownership: CounterpartyOwnership,
     destinationAddress: String? = null,
     noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY,
-    ownShieldedAddress: ByteArray? = null
+    ownShieldedAddress: ByteArray? = null,
+    tipRecipient: ShieldedTipRecipient? = null
 ): PlatformActivityDetail? {
     val spec = kindSpec(entry, ownership, ownShieldedAddress) ?: return null
     val principal = principalDuffsOrNull(entry, spec.outgoing, noteValues) ?: return null
@@ -1118,7 +1125,8 @@ fun platformActivityDetailOf(
         blockHeight = entry.blockHeight,
         identityId = entry.identityId.takeIf { spec.showsIdentityId && it.size == IDENTITY_ID_BYTES }
             ?.let { Base58.encode(it) },
-        restoredSpend = entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND
+        restoredSpend = entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND,
+        toRecipient = tipRecipient?.takeIf { isNameableTipSend(entry) }
     )
 }
 

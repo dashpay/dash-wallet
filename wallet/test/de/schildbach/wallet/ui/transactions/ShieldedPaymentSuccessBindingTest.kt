@@ -38,6 +38,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /**
@@ -92,5 +93,9 @@ class ShieldedPaymentSuccessBindingTest {
         assertFalse(content.openExplorerCard.isVisible)
         assertFalse(content.reportIssueCard.isVisible)
         assertEquals(View.GONE, content.openTaxCategoryCard.visibility)
+        // The shield, shown at once: not a Core send's (animated, revealed later) check mark.
+        assertEquals(R.drawable.ic_shielded_balance, shadowOf(content.checkIcon.drawable).createdFromResId)
+        assertEquals(View.VISIBLE, content.checkIcon.visibility)
+        assertFalse(content.secondaryIcon.isVisible)
     }
 }

@@ -24,6 +24,7 @@ import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.dao.DashPayProfileDao
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.WalletApplication
+import de.schildbach.wallet.database.dao.ShieldedHistoryMetaDao
 import de.schildbach.wallet.database.dao.TopUpsDao
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.database.entity.TopUp
@@ -91,6 +92,7 @@ class TransactionResultViewModel @Inject constructor(
     private val sdkTopUpRecoveryService: SdkTopUpRecoveryService,
     private val shieldedBalanceService: ShieldedBalanceService,
     private val txDisplayCacheDao: TxDisplayCacheDao,
+    private val shieldedHistoryMetaDao: ShieldedHistoryMetaDao,
     private val displayCacheRefreshBus: DisplayCacheRefreshBus,
     private val unconfirmedTxRemovalService: UnconfirmedTxRemovalService,
     val analytics: AnalyticsService,
@@ -187,7 +189,10 @@ class TransactionResultViewModel @Inject constructor(
                     shieldedBalanceService,
                     rowId,
                     // L1 display writes: an own withdrawal's Core payout closes its sheet.
-                    refreshSignals = displayCacheRefreshBus.changes
+                    refreshSignals = displayCacheRefreshBus.changes,
+                    // Whom a private payment to a username paid: the To row names them, as
+                    // History's "Sent to <name>" does. A failed read shows the address only.
+                    tipRecipients = { shieldedHistoryMetaDao.getTipRecipients() }
                 ),
                 rowFacts
             ).collect { view ->
