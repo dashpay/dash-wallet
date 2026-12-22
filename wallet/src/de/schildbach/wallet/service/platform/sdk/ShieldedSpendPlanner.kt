@@ -20,6 +20,7 @@ package de.schildbach.wallet.service.platform.sdk
 import kotlinx.coroutines.CancellationException
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
+import org.dashfoundation.dashsdk.wallet.ShieldedTipSource
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount as SdkShieldedSpendAmount
@@ -38,6 +39,21 @@ enum class ShieldedPaySource {
      */
     IDENTITY_SHIELDED
 }
+
+/**
+ * The SDK's tip source for [paySource] (`reviewShieldedTip` reads what is on file for it):
+ * [ShieldedPaySource.SHIELDED] is account [ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT];
+ * [ShieldedPaySource.IDENTITY_SHIELDED] is the identity [ownIdentityIdBase58] itself, never its
+ * account number: Rust resolves the identity's account from the seed and refuses an account
+ * number of a slot that holds an identity. Null without a registered identity, or for a
+ * malformed one: nothing to review from, never a guessed account.
+ */
+internal fun tipSourceOf(paySource: ShieldedPaySource, ownIdentityIdBase58: String?): ShieldedTipSource? =
+    when (paySource) {
+        ShieldedPaySource.SHIELDED -> ShieldedTipSource.Account(ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT)
+        ShieldedPaySource.IDENTITY_SHIELDED ->
+            ownIdentityIdBase58?.let(::decodeIdentityId)?.let { ShieldedTipSource.Identity(it) }
+    }
 
 /** What a [ShieldedSpendPlanner] plans: an exact amount, or everything the source can send (Max). */
 sealed interface ShieldedSpendAmount {

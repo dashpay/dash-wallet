@@ -78,6 +78,7 @@ import org.dashfoundation.dashsdk.persistence.entities.TxoEntity
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
 import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
 import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
+import org.dashfoundation.dashsdk.wallet.ShieldedTipSource
 import org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount as SdkShieldedSpendAmount
 import org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan as SdkShieldedSpendPlan
 import org.slf4j.LoggerFactory
@@ -1064,13 +1065,17 @@ interface ShieldedSource {
         throw UnsupportedOperationException("identity shielded accounts not supported by this source")
 
     /**
-     * The SDK's review of a shielded payment from [walletId] to [username], whose contact is
-     * [contactIdentityId] (`reviewShieldedTip`). Requires a prior bind; uses the running SDK only
-     * and starts nothing (throws when it is not running). Default throws: only the production
-     * source (and fakes that exercise it) need it.
+     * The SDK's review of a shielded payment from [walletId]'s [tipSource] to [username], whose
+     * contact is [contactIdentityId] (`reviewShieldedTip`). Requires a prior bind; uses the
+     * running SDK only and starts nothing (throws when it is not running). Default throws: only
+     * the production source (and fakes that exercise it) need it.
      */
-    suspend fun reviewShieldedTip(walletId: ByteArray, username: String, contactIdentityId: ByteArray?): ShieldedTipReview =
-        throw UnsupportedOperationException("shielded tip reviews not supported by this source")
+    suspend fun reviewShieldedTip(
+        walletId: ByteArray,
+        tipSource: ShieldedTipSource,
+        username: String,
+        contactIdentityId: ByteArray?
+    ): ShieldedTipReview = throw UnsupportedOperationException("shielded tip reviews not supported by this source")
 
     /**
      * The shielded balance of the wallet identity [identityId]'s own account, as the SDK
@@ -1343,12 +1348,13 @@ internal class DashSdkShieldedSource(
 
     override suspend fun reviewShieldedTip(
         walletId: ByteArray,
+        tipSource: ShieldedTipSource,
         username: String,
         contactIdentityId: ByteArray?
     ): ShieldedTipReview {
         // The running manager only, never ensureStarted(): a review is no reason to start the SDK.
         val manager = checkNotNull(service.walletManagerOrNull()) { "SDK wallet manager is not running" }
-        return manager.reviewShieldedTip(walletId, username, contactIdentityId)
+        return manager.reviewShieldedTip(walletId, tipSource, username, contactIdentityId)
     }
 
     override suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
@@ -2943,7 +2949,11 @@ class ShieldedBalanceServiceImpl internal constructor(
         return PreparedIdentityShieldedAddress(walletIdHex, address)
     }
 
-    override suspend fun reviewShieldedTip(username: String, contactIdentityIdBase58: String?): ContactTipReview? {
+    override suspend fun reviewShieldedTip(
+        paySource: ShieldedPaySource,
+        username: String,
+        contactIdentityIdBase58: String?
+    ): ContactTipReview? {
         // Never a bring-up: a review the pay choice abandoned at its deadline keeps running, and
         // must not start (or restart after a stop) the shielded runtime. Only a runtime already
         // published is used, the same predicate as a forced pass ([forcedShieldedSync]).
@@ -2954,7 +2964,8 @@ class ShieldedBalanceServiceImpl internal constructor(
         val contactId = contactIdentityIdBase58?.let {
             requireNotNull(decodeIdentityId(it)) { "malformed contact identity id" }
         }
-        val review = withContext(Dispatchers.IO) { source.reviewShieldedTip(walletId, username, contactId) }
+        val tipSource = tipSourceOf(paySource, ownIdentityId().first()) ?: return null
+        val review = withContext(Dispatchers.IO) { source.reviewShieldedTip(walletId, tipSource, username, contactId) }
         return ContactTipReview(walletIdHex, review)
     }
 

@@ -429,18 +429,26 @@ interface ShieldedBalanceService {
     suspend fun prepareIdentityShieldedAddress(identityIdBase58: String): PreparedIdentityShieldedAddress? = null
 
     /**
-     * Review a shielded payment to the DashPay [username] from the bound wallet
+     * Review a shielded payment to the DashPay [username] from [paySource] on the bound wallet
      * (`reviewShieldedTip`, MO-1244/MO-1245): the SDK resolves the name and the shielded address
-     * its profile publishes, with proof. For a contact pass its identity id
+     * its profile publishes, with proof, and compares them with what is on file for that source
+     * (the recipient it last confirmed for the name, an earlier tip from it that may have been
+     * paid), so review from the source the payment will be paid from ([tipSourceOf]). For a
+     * contact pass its identity id
      * [contactIdentityIdBase58], and the SDK refuses with
      * `DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch` when the name now belongs to
      * another identity; for anyone else pass null. Changes nothing and moves no funds, and never brings the shielded runtime
      * up: it uses the wallet of a runtime already ready ([ensureShieldedReady] ran), and returns
-     * null otherwise (flag off, not bound, stopped): unknown, never "no address". So a review left
-     * running after its caller gave up cannot start or restart the runtime. Throws what the SDK
-     * throws.
+     * null otherwise (flag off, not bound, stopped, or [paySource] has no account to review from:
+     * [ShieldedPaySource.IDENTITY_SHIELDED] without a registered identity): unknown, never "no
+     * address". So a review left running after its caller gave up cannot start or restart the
+     * runtime. Throws what the SDK throws.
      */
-    suspend fun reviewShieldedTip(username: String, contactIdentityIdBase58: String?): ContactTipReview? = null
+    suspend fun reviewShieldedTip(
+        paySource: ShieldedPaySource,
+        username: String,
+        contactIdentityIdBase58: String?
+    ): ContactTipReview? = null
 
     /**
      * Plan a shielded transfer of [amount] from [paySource]'s account on the bound wallet

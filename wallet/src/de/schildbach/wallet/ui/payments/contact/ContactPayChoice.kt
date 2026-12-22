@@ -31,6 +31,7 @@ import de.schildbach.wallet.service.platform.sdk.boundedSdkPlatformQuery
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.payments.send.localContactOf
+import de.schildbach.wallet.ui.payments.username.DEFAULT_USERNAME_PAY_SOURCE
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -318,14 +319,17 @@ class ContactPayChoiceRepository internal constructor(
         withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) }
 
     /**
-     * [ShieldedBalanceService.reviewShieldedTip]; null when the shielded runtime is not already
-     * ready (the review never brings it up), or when no answer came within [reviewTimeoutMs]. The
+     * [ShieldedBalanceService.reviewShieldedTip] from the source the amount screen opens on
+     * ([DEFAULT_USERNAME_PAY_SOURCE]): what is on file for another source (an earlier tip from it)
+     * is not read here, so a payment from another source needs its own review. Null when the
+     * shielded runtime is not already ready (the review never brings it up), or when no answer
+     * came within [reviewTimeoutMs]. The
      * review ends in a blocking native call that cancellation cannot interrupt, so it runs outside
      * the caller's job ([boundedSdkPlatformQuery]): the caller stops waiting at the deadline, or
      * when it is cancelled, and a late answer is dropped. The abandoned call only reads.
      */
     suspend fun reviewShieldedTip(username: String, contactUserId: String?): ContactTipReview? =
         boundedSdkPlatformQuery("payChoice.reviewShieldedTip", reviewTimeoutMs) {
-            shieldedBalanceService.reviewShieldedTip(username, contactUserId)
+            shieldedBalanceService.reviewShieldedTip(DEFAULT_USERNAME_PAY_SOURCE, username, contactUserId)
         }?.orElse(null)
 }
