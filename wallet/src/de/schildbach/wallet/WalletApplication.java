@@ -371,6 +371,9 @@ public class WalletApplication extends MultiDexApplication
     de.schildbach.wallet.service.platform.sdk.WalletSecretWriteFence walletSecretWriteFence;
     @Inject
     CutoverCoordinator cutoverCoordinator;
+    // DashConnect's cutover gate (temporary: goes with the cutover)
+    @Inject
+    de.schildbach.wallet.ui.more.connections.ConnectCutoverGate connectCutoverGate;
     @Inject
     CutoverEvidenceCollector cutoverEvidenceCollector;
     @Inject
@@ -675,6 +678,9 @@ public class WalletApplication extends MultiDexApplication
 
         // resume status polling for any DEX swaps still in flight
         runStartupStage(-1, "SWAP_TRACKING", swapTrackingService::start);
+
+        // DashConnect runs only after the cutover; follow its state (temporary, goes with the cutover)
+        runStartupStage(-1, "CONNECT_CUTOVER_GATE", connectCutoverGate::bind);
 
         // THE LAUNCH-COMPLETE MILESTONE. Everything that can crash-loop the app
         // is behind us, so this launch counts as a SUCCESS right now and the

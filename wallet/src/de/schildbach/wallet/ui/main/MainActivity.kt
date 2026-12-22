@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.ui.main
 
+import android.widget.Toast
 import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -40,6 +41,7 @@ import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withResumed
 import androidx.navigation.findNavController
 import com.google.common.collect.ImmutableList
 import dagger.hilt.android.AndroidEntryPoint
@@ -55,6 +57,7 @@ import de.schildbach.wallet.ui.dashpay.*
 import de.schildbach.wallet.ui.invite.InviteHandler
 import de.schildbach.wallet.ui.invite.InviteSendContactRequestDialog
 import de.schildbach.wallet.ui.more.connections.ConnectionsFragment
+import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.main.MainActivityExt.checkLowStorageAlert
 import de.schildbach.wallet.ui.cutover.CutoverSyncNoticeDialogFragment
@@ -103,6 +106,8 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         private const val EXTRA_NAVIGATION_ARGS = "extra_destination_args"
         private const val EXTRA_SCANNED_DASH_CONNECT = "extra_scanned_dash_connect"
         private const val STATE_PENDING_DESTINATION = "pending_destination"
+        private const val STATE_PENDING_CONNECT_URI = "pending_connect_uri"
+        private const val STATE_PENDING_CONNECT_FROM_URL = "pending_connect_from_url"
 
         fun createIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
@@ -215,6 +220,19 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
      */
     private var pendingDestination: RequestedDestination? = null
 
+    /**
+     * A DashConnect link or scan whose intent was consumed, still waiting for the cutover read or
+     * for the cold-start navigation retry.
+     */
+    private class PendingConnect(val uri: String, val openedFromUrl: Boolean)
+
+    /**
+     * The [PendingConnect] being waited for, saved with this screen's state so a screen recreated
+     * during the wait or before the navigation retry routes or refuses it
+     * ([openConnectionsWhenEnabled]); null once the Connections screen opened or it was refused.
+     */
+    private var pendingConnect: PendingConnect? = null
+
     private val timeChangeReceiver = object: BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_TIME_CHANGED) {
@@ -271,6 +289,19 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             deliveredWhileWaiting = intentDeliveredWhileWaiting,
             restoredPending = RequestedDestination.fromBundle(savedInstanceState?.getBundle(STATE_PENDING_DESTINATION))
         )
+        // A link the previous instance consumed but had not yet routed when it was recreated: what
+        // the user asked for last, even when the intent handed back carries an older link
+        // (handleIntent leaves that one). Not when the intent was delivered while this screen
+        // waited for the wallet load: it came after the saved state, and its own link (or the
+        // screen it opens) replaces the saved one, as onNewIntent's does.
+        val restoredConnect = savedInstanceState?.getString(STATE_PENDING_CONNECT_URI)
+        if (restoredConnect != null && !intentDeliveredWhileWaiting) {
+            openConnectionsWhenEnabled(
+                intent,
+                restoredConnect,
+                savedInstanceState.getBoolean(STATE_PENDING_CONNECT_FROM_URL)
+            )
+        }
 
         // Prevent showing dialog twice or more when activity is recreated (e.g: rotating device, etc)
         if (savedInstanceState == null) {
@@ -509,6 +540,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         // destination.
         if (!skippedWalletSetup) {
             pendingDestination?.let { outState.putBundle(STATE_PENDING_DESTINATION, it.toBundle()) }
+            pendingConnect?.let {
+                outState.putString(STATE_PENDING_CONNECT_URI, it.uri)
+                outState.putBoolean(STATE_PENDING_CONNECT_FROM_URL, it.openedFromUrl)
+            }
         }
         super.onSaveInstanceState(outState)
     }
@@ -525,6 +560,8 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         // invite, its own destination): a destination still waiting for its cold-start retry is
         // dropped, as the retry itself is, so a recreated screen does not reopen it over this.
         pendingDestination = null
+        // Likewise a DashConnect link still waiting for the cutover read.
+        pendingConnect = null
         handleIntent(intent)
     }
 
@@ -587,28 +624,62 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     }
 
     /**
+     * Cutover gate (temporary): before the cutover a DashConnect link or scan opens the wallet and
+     * says it is not supported yet. One that cold-starts the app waits briefly for the state; it is
+     * kept as [pendingConnect] until it is refused or the Connections screen opened
+     * ([navigateToConnections], cold-start retry included), so a screen recreated before then
+     * still handles it, and one recreated after does not handle it again. The wait can outlast the
+     * screen's foreground, and a navigation while its state is saved is silently dropped, so the
+     * Connections screen is opened only once the screen is resumed again (withResumed); if it is
+     * destroyed first, the saved [pendingConnect] is handled by the recreated one.
+     */
+    private fun openConnectionsWhenEnabled(intent: Intent, uri: String, openedFromUrl: Boolean) {
+        val pending = PendingConnect(uri, openedFromUrl).also { pendingConnect = it }
+        lifecycleScope.launch {
+            val enabled = ConnectAvailability.awaitEnabled()
+            // A newer intent (onNewIntent) is what the user asked for last; it owns pendingConnect.
+            if (intent !== getIntent() || pendingConnect !== pending) return@launch
+            fun refuse() {
+                pendingConnect = null
+                Toast.makeText(this@MainActivity, R.string.dash_connect_link_not_supported_yet, Toast.LENGTH_LONG).show()
+            }
+            if (enabled) {
+                // Cancels this coroutine (LifecycleDestroyedException) if destroyed while waiting.
+                lifecycle.withResumed {
+                    if (intent === getIntent() && pendingConnect === pending) {
+                        // The gate is read again: it may have closed while this screen was away.
+                        if (ConnectAvailability.isEnabled) navigateToConnections(intent, pending) else refuse()
+                    }
+                }
+            } else {
+                refuse()
+            }
+        }
+    }
+
+    /**
      * Navigates to the Connections screen with a scanned/opened DashConnect URI, which [intent]
      * carried. On a cold start the nav host is not ready while handleIntent runs from onCreate,
      * so retry once the view hierarchy is laid out, unless a newer intent replaced [intent] by
-     * then ([navigateToDestination] has the same rule).
+     * then ([navigateToDestination] has the same rule). [pending] stays saved with this screen's
+     * state until the navigation succeeded, so a screen recreated before the retry still opens it.
      */
-    private fun navigateToConnections(
-        intent: Intent,
-        uri: String,
-        openedFromUrl: Boolean,
-        isRetry: Boolean = false
-    ) {
+    private fun navigateToConnections(intent: Intent, pending: PendingConnect, isRetry: Boolean = false) {
         try {
             findNavController(R.id.nav_host_fragment).navigate(
                 R.id.connectionsFragment,
-                bundleOf(ConnectionsFragment.ARG_SCANNED_URI to uri,
-                    ConnectionsFragment.ARG_OPENED_FROM_URL to openedFromUrl)
+                bundleOf(ConnectionsFragment.ARG_SCANNED_URI to pending.uri,
+                    ConnectionsFragment.ARG_OPENED_FROM_URL to pending.openedFromUrl)
             )
+            if (pendingConnect === pending) pendingConnect = null
         } catch (e: IllegalStateException) {
             if (!isRetry) {
                 window.decorView.post {
-                    // A newer intent (onNewIntent) is what the user asked for last.
-                    if (intent === getIntent()) navigateToConnections(intent, uri, openedFromUrl, isRetry = true)
+                    // A newer intent (onNewIntent) is what the user asked for last, and it owns
+                    // pendingConnect, so this one is dropped.
+                    if (intent === getIntent() && pendingConnect === pending) {
+                        navigateToConnections(intent, pending, isRetry = true)
+                    }
                 }
             } else {
                 log.warn("could not navigate to connections for DashConnect uri", e)
@@ -675,22 +746,27 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             recreate()
             return
         }
+        // As for a destination ([destinationToOpen]): a screen recreated with its saved state may be
+        // handed back an older intent than the one it handled last, extras and data included. Its
+        // DashConnect link was already routed, refused, or replaced by a newer one, which the saved
+        // state holds and onCreateWithWallet restores, so it is consumed and left. Except an intent
+        // delivered while the screen waited for the wallet load: it was never handled.
+        val connectHandledBefore = hasSavedState && !deliveredWhileWaiting
         if (Intent.ACTION_VIEW == intent.action &&
-            (intent.data?.scheme in setOf("dash-key", "dash-st") ||
-                intent.data?.toString()?.let { DashConnectUri.isDashPayVerbUri(it) } == true)
+            intent.data?.toString()?.let { DashConnectUri.isConnectUri(it) } == true
         ) {
-            // DashConnect login or operation URI (dash-key:, dash-st: or dashpay://connect) opened
-            // from a scanner or browser, handled by the Connections screen. dashpay://invite is
-            // routed to InviteHandlerActivity by the manifest and never gets here.
+            // DashConnect URI (dashpay://connect, or a dash-key:/dash-st: code the Connections screen
+            // refuses) opened from a scanner or browser. dashpay://invite is routed to
+            // InviteHandlerActivity by the manifest and never gets here.
             val uri = intent.data.toString()
             intent.data = null // consume, so recreation doesn't navigate again
-            navigateToConnections(intent, uri, openedFromUrl = true)
+            if (!connectHandledBefore) openConnectionsWhenEnabled(intent, uri, openedFromUrl = true)
             return
         }
         if (intent.hasExtra(EXTRA_SCANNED_DASH_CONNECT)) {
             val uri = scannedDashConnect(intent)
             intent.removeExtra(EXTRA_SCANNED_DASH_CONNECT) // consume, as the VIEW path above
-            if (uri != null) navigateToConnections(intent, uri, openedFromUrl = false)
+            if (uri != null && !connectHandledBefore) openConnectionsWhenEnabled(intent, uri, openedFromUrl = false)
             return
         }
         if (intent.hasExtra(EXTRA_INVITE)) {

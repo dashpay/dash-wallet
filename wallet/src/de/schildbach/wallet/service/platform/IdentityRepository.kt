@@ -173,7 +173,6 @@ interface IdentityRepository {
                                              state: IdentityCreationState,
                                              exception: Throwable? = null)
     suspend fun upgradeIdentity(keyParameter: KeyParameter?): Boolean
-    suspend fun ensureCriticalAuthenticationKey(expectedIdentity: Identifier, keyParameter: KeyParameter?, checkAuthorized: () -> Unit)
 
     /**
      * Discovers this wallet's identity on Platform from its first identity key, through the
@@ -694,30 +693,17 @@ class IdentityRepositoryImpl @Inject constructor(
         }
     }
 
-    /** assumes that the blockchainIdentity has been synced against platform */
-    override suspend fun ensureCriticalAuthenticationKey(expectedIdentity: Identifier, keyParameter: KeyParameter?, checkAuthorized: () -> Unit) {
-        checkAuthorized()
-        val identity = checkNotNull(_blockchainIdentity) { "Identity unavailable" }
-        check(identity.uniqueIdentifier == expectedIdentity) { "Purchase identity changed" }
-        addMissingKeys(keyParameter, identity, includeCriticalAuthenticationKey = true, checkAuthorized = checkAuthorized)
-        check(_blockchainIdentity === identity) { "Purchase identity changed" }
-        check(identity.hasCriticalAuthenticationKey()) {
-            "Unable to register the wallet purchase signing key. Check the identity balance and try again."
-        }
-    }
-
     private suspend fun addMissingKeys(keyParameter: KeyParameter?, identity: BlockchainIdentity? = _blockchainIdentity,
-                                       includeCriticalAuthenticationKey: Boolean = false, checkAuthorized: () -> Unit = {}): Boolean {
+                                       checkAuthorized: () -> Unit = {}): Boolean {
         if (hasBlockchainIdentity && identity != null) {
             walletDataProvider.wallet?.let { wallet ->
                 check(identity.wallet === wallet && _blockchainIdentity === identity) { "Wallet or identity changed" }
-                fun keysMissing() = !identity.hasTransferKey() || !identity.hasEncryptionKey() ||
-                    (includeCriticalAuthenticationKey && !identity.hasCriticalAuthenticationKey())
+                fun keysMissing() = !identity.hasTransferKey() || !identity.hasEncryptionKey()
                 if (keysMissing()) {
                     // Identities the Kotlin SDK created reach dashj without their keys issued on
                     // the identity chain, and both the key checks and the MASTER-key signature
-                    // only find issued keys. Without this an SDK identity's existing CRITICAL key
-                    // looks absent and a duplicate would be registered.
+                    // only find issued keys. Without this an SDK identity's existing keys look
+                    // absent and duplicates would be registered.
                     checkAuthorized()
                     try {
                         platformRepo.requireIdentityChainKeys(identity.identity, keyParameter)
@@ -727,13 +713,6 @@ class IdentityRepositoryImpl @Inject constructor(
                         // adds duplicates. Register nothing; the next upgrade check retries.
                         log.error("cannot verify the identity's existing keys; not adding missing keys", e)
                         dashPayConfig.set(UPGRADE_IDENTITY_REQUIRED, true)
-                        if (includeCriticalAuthenticationKey) {
-                            throw IllegalStateException(
-                                "Unable to read this wallet's identity keys, so no purchase signing key was " +
-                                    "registered. Try again.",
-                                e
-                            )
-                        }
                         return false
                     }
                     check(walletDataProvider.wallet === wallet && _blockchainIdentity === identity) {
@@ -755,7 +734,7 @@ class IdentityRepositoryImpl @Inject constructor(
                             checkAuthorized()
                             check(walletDataProvider.wallet === wallet && _blockchainIdentity === identity) { "Wallet or identity changed" }
                             WalletSignerCallback(wallet, keyParameter, checkAuthorized).use { signer ->
-                                identity.addMissingKeys(signer, includeCriticalAuthenticationKey)
+                                identity.addMissingKeys(signer)
                             }
                             updateBlockchainIdentityData()
                             dashPayConfig.set(UPGRADE_IDENTITY_REQUIRED, false)
