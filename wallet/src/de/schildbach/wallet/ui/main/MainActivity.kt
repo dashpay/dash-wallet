@@ -639,30 +639,34 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             val enabled = ConnectAvailability.awaitEnabled()
             // A newer intent (onNewIntent) is what the user asked for last; it owns pendingConnect.
             if (intent !== getIntent() || pendingConnect !== pending) return@launch
-            fun refuse() {
-                pendingConnect = null
-                Toast.makeText(this@MainActivity, R.string.dash_connect_link_not_supported_yet, Toast.LENGTH_LONG).show()
-            }
             if (enabled) {
                 // Cancels this coroutine (LifecycleDestroyedException) if destroyed while waiting.
                 lifecycle.withResumed {
                     if (intent === getIntent() && pendingConnect === pending) {
                         // The gate is read again: it may have closed while this screen was away.
-                        if (ConnectAvailability.isEnabled) navigateToConnections(intent, pending) else refuse()
+                        if (ConnectAvailability.isEnabled) navigateToConnections(intent, pending) else refuseConnect()
                     }
                 }
             } else {
-                refuse()
+                refuseConnect()
             }
         }
+    }
+
+    /** Refuses the pending DashConnect link before the cutover: it is dropped and the user told. */
+    private fun refuseConnect() {
+        pendingConnect = null
+        Toast.makeText(this, R.string.dash_connect_link_not_supported_yet, Toast.LENGTH_LONG).show()
     }
 
     /**
      * Navigates to the Connections screen with a scanned/opened DashConnect URI, which [intent]
      * carried. On a cold start the nav host is not ready while handleIntent runs from onCreate,
      * so retry once the view hierarchy is laid out, unless a newer intent replaced [intent] by
-     * then ([navigateToDestination] has the same rule). [pending] stays saved with this screen's
-     * state until the navigation succeeded, so a screen recreated before the retry still opens it.
+     * then ([navigateToDestination] has the same rule). The retry reads the cutover gate again
+     * and refuses the link ([refuseConnect]) if it closed in between. [pending] stays saved with
+     * this screen's state until the navigation succeeded or it was refused, so a screen recreated
+     * before the retry still handles it.
      */
     private fun navigateToConnections(intent: Intent, pending: PendingConnect, isRetry: Boolean = false) {
         try {
@@ -678,7 +682,12 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
                     // A newer intent (onNewIntent) is what the user asked for last, and it owns
                     // pendingConnect, so this one is dropped.
                     if (intent === getIntent() && pendingConnect === pending) {
-                        navigateToConnections(intent, pending, isRetry = true)
+                        // The gate is read again: it may have closed since the first attempt.
+                        if (ConnectAvailability.isEnabled) {
+                            navigateToConnections(intent, pending, isRetry = true)
+                        } else {
+                            refuseConnect()
+                        }
                     }
                 }
             } else {
