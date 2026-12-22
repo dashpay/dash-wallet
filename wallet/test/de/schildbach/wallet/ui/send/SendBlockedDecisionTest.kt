@@ -84,4 +84,33 @@ class SendBlockedDecisionTest {
         assertFalse(blocked(errorShown = shown, dryRunConfirmable = false, shortfallHiddenBehindPin = !shown))
         assertTrue(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = true, authorized = true))
     }
+
+    // isLockedForShortfall: which lock state the shortfall gate uses.
+
+    @Test
+    fun aQuickScan_countsAsLocked_evenWhenTheSuspendedTimerReadsUnlocked() {
+        assertTrue(isLockedForShortfall(quickScan = true, walletLockedNow = false))
+        val shown = isShortfallShown(
+            balanceBehindPin = true,
+            reachedWhileLocked = isLockedForShortfall(quickScan = true, walletLockedNow = false),
+            authorized = false
+        )
+        assertFalse(shown)
+    }
+
+    @Test
+    fun anInAppSend_followsTheSessionLockState() {
+        assertFalse(isLockedForShortfall(quickScan = false, walletLockedNow = false))
+        assertTrue(isLockedForShortfall(quickScan = false, walletLockedNow = true))
+    }
+
+    @Test
+    fun aSessionThatLocksAfterTheScreenOpened_hidesTheShortfallAgain_untilThePin() {
+        // Opened unlocked: shown before the PIN.
+        assertTrue(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = false, authorized = false))
+        // Resumed after auto-logout: the screen's lock state turns on, so the message is hidden.
+        val lockedAfterResume = isLockedForShortfall(quickScan = false, walletLockedNow = true)
+        assertFalse(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = lockedAfterResume, authorized = false))
+        assertTrue(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = lockedAfterResume, authorized = true))
+    }
 }

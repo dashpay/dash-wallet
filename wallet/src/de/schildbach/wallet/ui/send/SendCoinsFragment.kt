@@ -77,6 +77,7 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
     companion object {
         private val log = LoggerFactory.getLogger(SendCoinsFragment::class.java)
         private const val SEND_COINS_SOUND = "send_coins_broadcast_1"
+        private const val STATE_REACHED_WHILE_LOCKED = "send_coins_reached_while_locked"
     }
 
     protected val binding by viewBinding(SendCoinsFragmentBinding::bind)
@@ -100,19 +101,41 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
     }
 
     /**
-     * Whether a shortfall waits for the PIN ([isShortfallShown]): read once, at screen start
-     * ([onViewCreated]). The balance stays behind the PIN ([requirePinForBalance]) either way.
+     * Whether a shortfall waits for the PIN ([isShortfallShown]); the balance stays behind the
+     * PIN ([requirePinForBalance]) either way. Set at screen start ([onViewCreated]) and only ever
+     * turned on after that ([refreshLockState]): a session that locks while the screen is open
+     * (backgrounded past the auto-logout timeout, then resumed) hides it again until the PIN is
+     * entered on this screen. A fragment created again after a process restart starts locked
+     * ([AutoLogout.keepLockedUntilPinEntered] starts true).
      */
-    private val reachedWhileLocked by lazy {
-        (requireActivity() as? LockScreenActivity)?.isWalletLockedNow ?: true
+    private var reachedWhileLocked = true
+
+    /**
+     * Turns [reachedWhileLocked] on when the session is locked now ([isLockedForShortfall]);
+     * never off. Returns whether it changed.
+     */
+    private fun refreshLockState(): Boolean {
+        if (reachedWhileLocked) {
+            return false
+        }
+        val lockedNow = isLockedForShortfall(
+            quickScan = args.isQuickScan,
+            walletLockedNow = (activity as? LockScreenActivity)?.isWalletLockedNow ?: true
+        )
+        reachedWhileLocked = lockedNow
+        return lockedNow
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
         viewModel.isQuickSend = args.isQuickScan
-        // The lock state the screen was reached with, not one later (a session timing out meanwhile).
-        reachedWhileLocked
+        // A lock seen before a configuration change stays: never shown again without the PIN.
+        reachedWhileLocked = savedInstanceState?.getBoolean(STATE_REACHED_WHILE_LOCKED) == true ||
+            isLockedForShortfall(
+                quickScan = args.isQuickScan,
+                walletLockedNow = (requireActivity() as? LockScreenActivity)?.isWalletLockedNow ?: true
+            )
         binding.titleBar.setNavigationOnClickListener {
             requireActivity().finish()
         }
@@ -255,16 +278,28 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         )
     }
 
-    protected fun getErrorMessage(@StringRes errorMessage: Int) = if (
-        isShortfallShown(
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_REACHED_WHILE_LOCKED, reachedWhileLocked)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Back from the background: the session may have locked meanwhile.
+        if (refreshLockState()) {
+            updateView()
+        }
+    }
+
+    protected fun getErrorMessage(@StringRes errorMessage: Int): String {
+        // A lock while the screen stayed open counts too, not only one seen on resume.
+        refreshLockState()
+        val shown = isShortfallShown(
             balanceBehindPin = requirePinForBalance,
             reachedWhileLocked = reachedWhileLocked,
             authorized = userAuthorizedDuring
         )
-    ) {
-        getString(errorMessage)
-    } else {
-        ""
+        return if (shown) getString(errorMessage) else ""
     }
 
     open suspend fun authenticateOrConfirm() {
@@ -629,3 +664,13 @@ internal fun isShortfallShown(
     reachedWhileLocked: Boolean,
     authorized: Boolean
 ): Boolean = !balanceBehindPin || !reachedWhileLocked || authorized
+
+/**
+ * Whether the send screen counts as reached without an unlocked session, for [isShortfallShown].
+ * A quick scan ([quickScan]: the lock screen's Scan to Send, the launcher shortcut, the widget)
+ * always does: its scanner suspends the auto-logout timer (resetting it), so [walletLockedNow] may
+ * read unlocked though no PIN was entered. Otherwise the session's lock state
+ * ([LockScreenActivity.isWalletLockedNow]).
+ */
+internal fun isLockedForShortfall(quickScan: Boolean, walletLockedNow: Boolean): Boolean =
+    quickScan || walletLockedNow
