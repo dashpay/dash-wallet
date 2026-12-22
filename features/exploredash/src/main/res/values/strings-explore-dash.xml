@@ -262,6 +262,7 @@
     <string name="gift_card_amounts_unavailable">Could not load the amounts for this card from %s. Please try again in a few minutes.</string>
     <string name="gift_card_try_again_shortly">Too many orders were placed in a short time. Please try again in a few minutes.</string>
     <string name="gift_card_limit_error">The purchase limits for this merchant have changed.  Please contact CTX Support for more information.</string>
+    <string name="gift_card_limit_error_support">The purchase limits for this merchant have changed. Please contact support for more information.</string>
     <string name="gift_card_server_error">For some reason we were not able to buy a gift card. Please contact %s Support to report the problem.</string>
     <string name="gift_card_server_region_error">Purchases of this gift card cannot be made from your region.</string>
     <string name="gift_card_error_denomination">This amount is not available for this gift card. Please choose another amount.</string>
