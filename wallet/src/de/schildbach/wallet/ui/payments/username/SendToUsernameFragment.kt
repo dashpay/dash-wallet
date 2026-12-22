@@ -62,11 +62,10 @@ import de.schildbach.wallet.ui.dashpay.user.DashPayUserBottomSheet
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceOpening
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceSheet
-import de.schildbach.wallet.ui.send.SendCoinsActivity
+import de.schildbach.wallet.ui.payments.send.ExternalSendFragment
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
-import org.dash.wallet.common.data.PaymentIntent
 import org.dash.wallet.common.ui.components.AddressField
 import org.dash.wallet.common.ui.components.DashButton
 import org.dash.wallet.common.ui.components.DashWalletTheme
@@ -145,11 +144,12 @@ class SendToUsernameFragment : Fragment() {
     }
 
     /**
-     * The contact payment on Core: SendCoins with the contact's identity id, as the contact
-     * picker ([de.schildbach.wallet.ui.dashpay.ContactsFragment]) always paid a contact.
+     * The contact payment on Core: External Send with the contact, as the profile sheet and the
+     * contact picker ([de.schildbach.wallet.ui.dashpay.ContactsFragment]) pay a contact. Both
+     * screens are in `nav_home`, so back returns here.
      */
     private fun payOnCore(contactUserId: String) {
-        SendCoinsActivity.start(requireContext(), null, PaymentIntent.fromUserId(contactUserId), true)
+        ExternalSendFragment.payContact(findNavController(), contactUserId)
     }
 }
 

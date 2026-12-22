@@ -86,7 +86,7 @@ import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceOpening
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceSheet
-import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
+import de.schildbach.wallet.ui.payments.send.ExternalSendFragment
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet.ui.transactions.TransactionDetailsDialogFragment
 import de.schildbach.wallet_test.R
@@ -345,7 +345,7 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
             MainActivity.createIntent(
                 activity,
                 R.id.externalSendFragment,
-                bundleOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to contactUserId)
+                ExternalSendFragment.contactArgs(contactUserId)
             )
         )
         dismiss()

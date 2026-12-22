@@ -30,11 +30,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.core.os.bundleOf
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.navigation.NavController
 import androidx.navigation.fragment.findNavController
+import androidx.navigation.navOptions
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
@@ -70,6 +73,37 @@ import javax.inject.Inject
  */
 @AndroidEntryPoint
 class ExternalSendFragment : Fragment() {
+
+    companion object {
+        /**
+         * This screen's arguments to pay the DashPay contact [contactUserId] from Core, at their
+         * contact address ([ExternalSendViewModel.ARG_CONTACT_USER_ID]): every Core payment to a
+         * contact (profile sheet, contacts, Send to username) opens it with these.
+         */
+        fun contactArgs(contactUserId: String): Bundle =
+            bundleOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to contactUserId)
+
+        /**
+         * Opens this screen over [navController]'s current page to pay the contact [contactUserId]
+         * on Core, from a `nav_home` screen (MainActivity), with the slide the actions to it use.
+         * Back returns to that page. Does nothing while this screen is already on top, so a
+         * repeated result cannot stack a second one.
+         */
+        fun payContact(navController: NavController, contactUserId: String) {
+            if (navController.currentDestination?.id == R.id.externalSendFragment) return
+            navController.navigate(
+                R.id.externalSendFragment,
+                contactArgs(contactUserId),
+                navOptions {
+                    anim {
+                        enter = R.anim.slide_in_right
+                        exit = R.anim.activity_stay
+                        popExit = R.anim.slide_out_left
+                    }
+                }
+            )
+        }
+    }
 
     private val viewModel by viewModels<ExternalSendViewModel>()
 
