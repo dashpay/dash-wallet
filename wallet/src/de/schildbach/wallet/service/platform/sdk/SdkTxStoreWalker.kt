@@ -189,6 +189,45 @@ internal fun firstUnmirroredKnownOutput(
 }
 
 /**
+ * Which of [candidates] are addresses THIS wallet tracks: scoped to
+ * [walletId] (`core_addresses` carries no walletId of its own, only
+ * accountId — another wallet's address must never read as ours, see
+ * [SdkTxStoreWalker]'s own use below), excluding the watch-only DIP-15
+ * `dashpayExternalAccount` chains (a contact's own funds, never ours). Same
+ * scoped join [SdkTxStoreWalker] runs for its mirror-completeness probe
+ * ([firstUnmirroredKnownOutput]); [SdkTxDetailProvider.load] reuses it with
+ * one transaction's own output addresses as the candidate set.
+ *
+ * @param onQuery [SdkTxStoreWalker]'s own query-count test hook — passed
+ *        through so this query is counted like every other one the walker
+ *        issues (its own KDoc: "invoked once per SQL statement issued").
+ *        The detail-provider call site has no such hook and leaves it null.
+ */
+internal fun knownWalletAddressesAmong(
+    db: DashDatabase,
+    walletId: ByteArray,
+    candidates: Collection<String>,
+    onQuery: ((String) -> Unit)? = null
+): Set<String> {
+    val result = HashSet<String>()
+    for (chunk in candidates.distinct().chunked(SdkTxStoreWalker.TXID_IN_CHUNK)) {
+        val placeholders = chunk.joinToString(",") { "?" }
+        val args = ArrayList<Any?>(1 + chunk.size)
+        args.add(walletId)
+        args.addAll(chunk)
+        val sql = "SELECT ca.address FROM core_addresses ca " +
+            "JOIN accounts a ON a.id = ca.accountId " +
+            "WHERE a.walletId = ? " +
+            "AND a.accountType != ${SdkTxContactResolver.ACCOUNT_TYPE_DASHPAY_EXTERNAL} " +
+            "AND ca.address IN ($placeholders)"
+        onQuery?.invoke(sql)
+        db.openHelper.readableDatabase.query(SimpleSQLiteQuery(sql, args.toTypedArray()))
+            .use { c -> while (c.moveToNext()) result += c.getString(0) }
+    }
+    return result
+}
+
+/**
  * Correct one PROVABLY-MISATTRIBUTED stored record. The SDK's persisted
  * `transactions.direction`/`netAmount` columns come pre-computed from the
  * Rust side, which counts outputs funded on the watch-only DIP-15
@@ -209,7 +248,9 @@ internal fun firstUnmirroredKnownOutput(
  *    persist a multi-account spend with the net of only ONE account's slice
  *    (dashpay/platform#4387; S22 field wallet: a 15-input sweep stored as
  *    −0.005 instead of −2.61920199). The recompute below yields the
- *    whole-wallet net; an already-correct row round-trips unchanged;
+ *    whole-wallet net; an already-correct row round-trips unchanged. The
+ *    caller applies it only when the payload facts let the completeness
+ *    guard run, so a missing change row cannot stamp −(every input);
  *  - Standard `direction == INTERNAL` with a net >= 0 — IMPOSSIBLE (an
  *    internal move pays a fee): a replayed block re-recorded it with its
  *    change alone (D-SDK-06), or an earlier recompute saw only some of its
@@ -1104,32 +1145,9 @@ internal class SdkTxStoreWalker(
         for (row in needsFacts) {
             facts[row.record.txidHex]?.outputAddresses?.forEach { if (it != null) knownAddressCandidates += it }
         }
-        val knownWalletAddresses = HashSet<String>()
-        for (chunk in knownAddressCandidates.chunked(TXID_IN_CHUNK)) {
-            val placeholders = chunk.joinToString(",") { "?" }
-            // Scoped to THIS wallet: core_addresses is shared across every wallet
-            // in the store and carries no walletId of its own, only accountId.
-            // Another wallet's address is a foreign payee here, not a hole in
-            // our mirror — counting it as "known" would defer the correction
-            // forever, since our mirror will never gain a row for it.
-            val args = ArrayList<Any?>(1 + chunk.size)
-            args.add(walletId)
-            args.addAll(chunk)
-            // A contact's watch-only (DIP-15 external) address is left out too:
-            // the store does not mirror outputs paid to it (0 rows on 94 such
-            // addresses in both 2026-10-28 restore stores), so counting it as
-            // "known" deferred every payment to a contact forever. A row for it,
-            // where a store does write one, is foreign and never moves the
-            // owned net, so its absence cannot make the recompute wrong.
-            rawQuery(
-                "SELECT ca.address FROM core_addresses ca " +
-                    "JOIN accounts a ON a.id = ca.accountId " +
-                    "WHERE a.walletId = ? " +
-                    "AND a.accountType != ${SdkTxContactResolver.ACCOUNT_TYPE_DASHPAY_EXTERNAL} " +
-                    "AND ca.address IN ($placeholders)",
-                args.toTypedArray()
-            ) { c -> while (c.moveToNext()) knownWalletAddresses += c.getString(0) }
-        }
+        // Scoped to THIS wallet, excluding DIP-15 external accounts — see
+        // [knownWalletAddressesAmong]'s KDoc for why both matter.
+        val knownWalletAddresses = knownWalletAddressesAmong(db, walletId, knownAddressCandidates, onQuery)
         // mirroredVouts was filled above, from the SAME read as the funded sums.
 
         val needsFactsHexes = needsFacts.mapTo(HashSet()) { it.record.txidHex }
@@ -1142,6 +1160,18 @@ internal class SdkTxStoreWalker(
             // (already correct, or a refused raise) is served as stored:
             // nothing persisted, nothing logged.
             if (coinJoin && hex !in needsFactsHexes) continue
+            // Likewise a Standard OUTGOING row is corrected only toward a
+            // negative net that differs from the stored one (needsFacts). A
+            // recompute that is not negative comes from spent marks that
+            // have not all landed (a send never gains value), and applying
+            // it would store a positive OUTGOING net that the missing-facts
+            // deferral below would then keep from being repaired.
+            if (row.typeKind == TX_TYPE_KIND_STANDARD &&
+                row.record.direction == L1TxUiDirection.OUTGOING &&
+                hex !in needsFactsHexes
+            ) {
+                continue
+            }
             val fact = facts[hex]
             if (coinJoin && fact == null) {
                 // No payload facts → the completeness guard cannot run, and a
@@ -1209,6 +1239,27 @@ internal class SdkTxStoreWalker(
                 }
                 continue
             }
+            if (row.typeKind == TX_TYPE_KIND_STANDARD &&
+                row.record.direction == L1TxUiDirection.OUTGOING &&
+                fact == null
+            ) {
+                // A Standard OUTGOING row is already sign-correct, so a
+                // pending correction only moves its net, and a corrected row
+                // whose net matches the mirror is never fetched again.
+                // Without payload facts the completeness guard cannot run: a
+                // change row the mirror dropped or has not written yet would
+                // turn a small payment into −(every input it spent), served
+                // and stored for good. Serve the stored record and retry
+                // next pass, once the payload is there to verify the mirror.
+                if (reattributionDeferredLogged.add(hex)) {
+                    log.info(
+                        "OUTGOING net recompute of {} deferred: no payload facts to verify the TXO " +
+                            "mirror is complete; serving the stored record",
+                        hex
+                    )
+                }
+                continue
+            }
             val unmirroredVout = if (fact == null) {
                 null
             } else {
@@ -1270,7 +1321,15 @@ internal class SdkTxStoreWalker(
             // correction is served from memory each pass and never written
             // back — the store is only rewritten once the real spent marks
             // prove the same thing (the exact pre-existing durable rule).
-            val persistCorrected = if (row.spentOwnedDuffs > 0L) {
+            //
+            // Nor is a negative correction the completeness guard could not
+            // verify (no payload facts): a stored Standard INCOMING row served
+            // as OUTGOING from a mirror missing its change row would be stored
+            // as −(every input), and the OUTGOING deferral above would then
+            // keep it. Left INCOMING it stays flagged, so it is served from
+            // the current mirror on every pass and heals once the row lands.
+            val verifiable = fact != null || hex !in needsFactsHexes
+            val persistCorrected = if (row.spentOwnedDuffs > 0L && verifiable) {
                 reattributeIncomingRecord(
                     record = row.record,
                     spentOwnedCount = row.spentOwnedCount,
