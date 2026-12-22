@@ -409,6 +409,29 @@ class SdkUsernameQueries internal constructor(
      * found", is a failure and propagates to the caller's catch: the FFI
      * never reports "no names" as an error (`usernames.rs`).
      */
+    /**
+     * Recovery uses the SDK's records.identity index even with optional DPNS reads off.
+     * Only an explicit empty list proves there is no name. A partial list could trigger
+     * another name registration or replace the wallet's primary name.
+     */
+    internal suspend fun recoveryLabels(identity: Identifier): List<String> {
+        val id = identity.toString()
+        val json = checkNotNull(boundedSdkPlatformQuery("dpns.usernames") {
+            source.usernames(id, USERNAMES_LIMIT)
+        }?.orElse(null)) { "DPNS recovery unavailable" }
+        val rows = JsonParser.parseString(json).asJsonArray
+        check(rows.size() < USERNAMES_LIMIT) { "DPNS recovery may be incomplete" }
+        return rows.map { row ->
+            val obj = row.asJsonObject
+            val record = obj.get("recordsIdentityId") ?: obj.get("ownerId")
+            check(record?.asString == id) { "Unexpected DPNS identity" }
+            val label = obj.get("normalizedLabel")
+            check(label != null && label.isJsonPrimitive && label.asJsonPrimitive.isString &&
+                label.asString.isNotBlank()) { "Invalid DPNS recovery label" }
+            label.asString
+        }
+    }
+
     private suspend fun usernamesDocuments(identityId: String, contract: DataContract): List<Document>? {
         // Bounded per round trip (see boundedSdkPlatformQuery): this is also the
         // per-identity call of the getList batch, so a single TLS-broken node

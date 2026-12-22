@@ -53,6 +53,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import org.bitcoinj.core.TransactionConfidence
 import org.bitcoinj.evolution.AssetLockTransaction
+import org.bitcoinj.params.DevNetParams
 import org.bitcoinj.wallet.authentication.AuthenticationGroupExtension
 import org.bouncycastle.crypto.params.KeyParameter
 import org.dash.wallet.common.Configuration
@@ -778,7 +779,7 @@ class CreateIdentityService : LifecycleService() {
             val existingIdentity = identityRepository.getIdentityFromPublicKeyId()
             if (existingIdentity != null) {
                 val firstIdentityKey = platformRepo.getBlockchainIdentityKey(0, encryptionKey)!!
-                platformRepo.recoverIdentityAsync(blockchainIdentity, firstIdentityKey.pubKeyHash)
+                platformRepo.recoverIdentityAsync(blockchainIdentity, firstIdentityKey.pubKeyHash, existingIdentity)
                 if (assetLockTransaction != null) {
                     topUpRepository.topUpIdentity(assetLockTransaction, encryptionKey, blockchainIdentity)
                 }
@@ -1302,7 +1303,7 @@ class CreateIdentityService : LifecycleService() {
                 if (existingIdentity != null) {
                     val encryptionKey = platformRepo.getWalletEncryptionKey()
                     val firstIdentityKey = platformRepo.getBlockchainIdentityKey(0, encryptionKey)!!
-                    platformRepo.recoverIdentityAsync(blockchainIdentity, firstIdentityKey.pubKeyHash)
+                    platformRepo.recoverIdentityAsync(blockchainIdentity, firstIdentityKey.pubKeyHash, existingIdentity)
                 } else if (shieldedInvite != null || l1SdkInvite != null) {
                     // The SDK claim (shielded Type-20 note OR L1 DIP-13 voucher)
                     // already put the identity on chain — there is no asset lock
@@ -1745,14 +1746,10 @@ class CreateIdentityService : LifecycleService() {
             }
 
             val loadingFromAssetLockTransaction = creditFundingTransaction != null
-            val existingIdentity: Identity?
-
-            if (!loadingFromAssetLockTransaction) {
-                existingIdentity = identityRepository.getIdentityFromPublicKeyId()
-                if (existingIdentity == null) {
-                    throw IllegalArgumentException("identity $identity does not match a credit funding transaction or it doesn't exist on the network")
-                }
-            }
+            val existingIdentity = if (!loadingFromAssetLockTransaction) {
+                identityRepository.getIdentityFromPublicKeyId()
+                    ?: throw IllegalArgumentException("identity $identity does not match a credit funding transaction or it doesn't exist on the network")
+            } else null
 
             val wallet = walletApplication.wallet!!
             val encryptionKey = platformRepo.getWalletEncryptionKey()
@@ -1780,7 +1777,7 @@ class CreateIdentityService : LifecycleService() {
                 val firstIdentityKey = platformRepo.getBlockchainIdentityKey(0, encryptionKey)!!
                 platformRepo.recoverIdentityAsync(
                     blockchainIdentity,
-                    firstIdentityKey.pubKeyHash
+                    firstIdentityKey.pubKeyHash, existingIdentity
                 )
             }
             identityRepository.updateBlockchainIdentityData(blockchainIdentityData, blockchainIdentity)
@@ -1842,7 +1839,7 @@ class CreateIdentityService : LifecycleService() {
 
                 // check if the network has this name in the queue for voting
                 val contestedNames = if (listsCanMatch) {
-                    platformRepo.platform.names.getAllContestedNames()
+                    platformRepo.recoveryContestedNames(blockchainIdentity)
                 } else {
                     emptyList()
                 }
@@ -1886,7 +1883,7 @@ class CreateIdentityService : LifecycleService() {
                         )
                         break
                     }
-                    val voteContenders = platformRepo.getVoteContenders(name)
+                    val voteContenders = platformRepo.recoveryContenders(blockchainIdentity, name)
                     val winner = voteContenders.winner
                     voteContenders.map.forEach { (identifier, documentWithVotes) ->
                         if (blockchainIdentity.uniqueIdentifier == identifier) {
@@ -1924,10 +1921,10 @@ class CreateIdentityService : LifecycleService() {
                                 votingStartedAt = contestedDocument.createdAt!!
                                 label = contestedDocument.label
                             }
-                            val verifyDocument = IdentityVerify(platformRepo.platform.platform).get(
-                                blockchainIdentity.uniqueIdentifier,
-                                name
-                            )
+                            // Devnets have no identity-verify contract in SystemContractIds.
+                            val verifyDocument = if (blockchainIdentity.params is DevNetParams) null else {
+                                IdentityVerify(platformRepo.platform.platform).get(blockchainIdentity.uniqueIdentifier, name)
+                            }
 
                             usernameRequestDao.insert(
                                 UsernameRequest(

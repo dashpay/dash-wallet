@@ -61,6 +61,7 @@ import org.bitcoinj.core.*
 import org.bitcoinj.crypto.ChildNumber
 import org.bitcoinj.crypto.IDeterministicKey
 import org.bitcoinj.evolution.AssetLockTransaction
+import org.bitcoinj.params.DevNetParams
 import org.bitcoinj.wallet.AuthenticationKeyChain
 import org.bitcoinj.wallet.DeterministicSeed
 import org.bitcoinj.wallet.Wallet
@@ -212,6 +213,14 @@ class PlatformRepo @Inject constructor(
             Resource.error(e.localizedMessage!!, null)
         }
     }
+
+    internal suspend fun recoveryContestedNames(identity: BlockchainIdentity): List<String> =
+        if (identity.params is DevNetParams) sdkVotingQueries.recoveryContestedNames()
+        else platform.names.getAllContestedNames()
+
+    internal suspend fun recoveryContenders(identity: BlockchainIdentity, name: String): Contenders =
+        if (identity.params is DevNetParams) sdkVotingQueries.recoveryContenders(name)
+        else getVoteContenders(name)
 
     fun getVoteContenders(username: String): Contenders {
         return getVoteContendersOrNull(username) ?: Contenders(Optional.empty(), mapOf(), 0, 0)
@@ -397,15 +406,48 @@ class PlatformRepo @Inject constructor(
     //
     suspend fun recoverIdentityAsync(blockchainIdentity: BlockchainIdentity, creditFundingTransaction: AssetLockTransaction) {
         withContext(Dispatchers.IO) {
-            blockchainIdentity.recoverIdentity(creditFundingTransaction)
+            if (blockchainIdentity.params is DevNetParams) {
+                val id = Identifier.from(creditFundingTransaction.identityId)
+                val verified = sdkIdentityQueries.identityForRecovery(id).toLegacyIdentity()
+                blockchainIdentity.assetLockTransaction = creditFundingTransaction
+                blockchainIdentity.registrationFundingPrivateKey = creditFundingTransaction.assetLockPublicKey
+                blockchainIdentity.lockedOutpoint = creditFundingTransaction.lockedOutpoint
+                blockchainIdentity.applyRecoveredIdentity(verified)
+            } else {
+                blockchainIdentity.recoverIdentity(creditFundingTransaction)
+            }
         }
     }
 
-    suspend fun recoverIdentityAsync(blockchainIdentity: BlockchainIdentity, publicKeyHash: ByteArray) {
+    suspend fun recoverIdentityAsync(
+        blockchainIdentity: BlockchainIdentity,
+        publicKeyHash: ByteArray,
+        discovered: Identity? = null
+    ) {
         withContext(Dispatchers.IO) {
-            blockchainIdentity.registrationStatus = IdentityStatus.UNKNOWN
-            blockchainIdentity.recoverIdentity(publicKeyHash)
+            if (blockchainIdentity.params is DevNetParams) {
+                // An invite can reach recovery before the claim is visible. Never turn a
+                // missing identity into a completed recovery or an instruction to register.
+                val verified = discovered ?: checkNotNull(sdkIdentityQueries.identityByPublicKeyHash(publicKeyHash)) {
+                    "Claimed devnet identity not visible yet"
+                }.toLegacyIdentity()
+                blockchainIdentity.registrationFundingPrivateKey = checkNotNull(blockchainIdentity.authenticationGroup)
+                    .currentKey(AuthenticationKeyChain.KeyChainType.BLOCKCHAIN_IDENTITY_FUNDING) as ECKey
+                blockchainIdentity.applyRecoveredIdentity(verified)
+            } else {
+                blockchainIdentity.registrationStatus = IdentityStatus.UNKNOWN
+                blockchainIdentity.recoverIdentity(publicKeyHash)
+            }
         }
+    }
+
+    // Mirror dashj's finalizeIdentityRegistration after the SDK has verified the read.
+    private fun BlockchainIdentity.applyRecoveredIdentity(verified: Identity) {
+        uniqueId = Sha256Hash.wrap(verified.id.toBuffer())
+        uniqueIdentifier = verified.id
+        identity = verified
+        registrationStatus = IdentityStatus.REGISTERED
+        if (isLocal) saveInitial()
     }
 
     //
@@ -498,8 +540,27 @@ class PlatformRepo @Inject constructor(
     //
     // Step 5: Find the usernames in the case of recovery
     //
-    fun recoverUsernames(blockchainIdentity: BlockchainIdentity) {
-        blockchainIdentity.recoverUsernames()
+    suspend fun recoverUsernames(blockchainIdentity: BlockchainIdentity) {
+        if (blockchainIdentity.params !is DevNetParams) {
+            blockchainIdentity.recoverUsernames()
+            return
+        }
+        with(blockchainIdentity) {
+            check(registrationStatus == IdentityStatus.REGISTERED)
+            val labels = sdkUsernameQueries.recoveryLabels(uniqueIdentifier)
+            // The SDK projection has no creation timestamps. Retain an owned primary
+            // within the preferred set, then use the first result in index order.
+            val candidates = labels.filter { Names.isUsernameContestable(it) }.ifEmpty { labels }
+            val primary = candidates.firstOrNull { it == primaryUsername } ?: candidates.firstOrNull()
+            val secondary = labels.firstOrNull {
+                primary != null && it != primary && !Names.isUsernameContestable(it) && it.contains(primary)
+            }
+            labels.forEach { usernameStatuses[it] = UsernameInfo(null, UsernameStatus.CONFIRMED, it) }
+            primaryUsername = primary
+            currentUsername = primary
+            secondaryUsername = secondary
+            saveUsernames(labels, UsernameStatus.CONFIRMED)
+        }
     }
 
     fun addSeriousErrorListener(listener: SeriousErrorListener) {

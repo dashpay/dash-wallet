@@ -395,7 +395,7 @@ public final class RequestWalletBalanceTask {
 		} else if (BuildConfig.FLAVOR.equals("_testNet3") || BuildConfig.FLAVOR.equals("staging")) {
 			sendUrls.push("https://insight.testnet.networks.dash.org/insight-api/tx/send");
 		} else if (BuildConfig.FLAVOR.equals("devnet")) {
-			sendUrls.push(String.format("http://insight.%s.networks.dash.org/insight-api/tx/send",
+			sendUrls.push(String.format("https://insight.%s.networks.dash.org/insight-api/tx/send",
 					Constants.NETWORK_PARAMETERS.getDevNetName().substring("devnet-".length())));
 		}
 
@@ -497,7 +497,7 @@ public final class RequestWalletBalanceTask {
 		} else if (BuildConfig.FLAVOR.equals("_testNet3") || BuildConfig.FLAVOR.equals("staging")) {
 			blockExplorers.push(new Pair<>("https://insight.testnet.networks.dash.org/insight-api/addr/", UnspentAPI.Insight));
 		} else if (BuildConfig.FLAVOR.equals("devnet")) {
-			blockExplorers.push(new Pair<>(String.format("http://insight.%s.networks.dash.org/insight-api/addr/", Constants.NETWORK_PARAMETERS.getDevNetName().substring("devnet-".length())), UnspentAPI.Insight));
+			blockExplorers.push(new Pair<>(String.format("https://insight.%s.networks.dash.org/insight-api/addr/", Constants.NETWORK_PARAMETERS.getDevNetName().substring("devnet-".length())), UnspentAPI.Insight));
 		}
 
 		while (!blockExplorers.empty()) {
