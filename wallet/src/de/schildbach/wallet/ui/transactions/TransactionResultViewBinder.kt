@@ -436,13 +436,7 @@ class TransactionResultViewBinder(
         val value = success.rateFiatValue
         if (code != null && value != null && value > 0) {
             val rate = org.bitcoinj.utils.ExchangeRate(Coin.COIN, org.bitcoinj.utils.Fiat.valueOf(code, value))
-            binding.fiatValue.setFiatAmount(
-                Coin.valueOf(success.amountDuffs),
-                rate,
-                Constants.LOCAL_FORMAT,
-                rate.fiat?.toNeutralFiat()?.currencySymbol
-            )
-            binding.fiatValue.isVisible = true
+            bindFiatValue(success.amountDuffs, rate)
         }
 
         val inflater = LayoutInflater.from(context)
@@ -520,8 +514,22 @@ class TransactionResultViewBinder(
             binding.fiatValue.isVisible = false
             return
         }
+        bindFiatValue(detail.principalDuffs, rate)
+    }
+
+    /**
+     * Show [duffs] in fiat at [rate], or hide the fiat line when that value is more than a `Long`
+     * of fiat units holds ([fiatValueOrNull]):
+     * [org.dash.wallet.common.ui.CurrencyTextView.setFiatAmount] converts unchecked and would
+     * throw on the main thread.
+     */
+    private fun bindFiatValue(duffs: Long, rate: org.bitcoinj.utils.ExchangeRate) {
+        if (fiatValueOrNull(duffs, rate) == null) {
+            binding.fiatValue.isVisible = false
+            return
+        }
         binding.fiatValue.setFiatAmount(
-            Coin.valueOf(detail.principalDuffs),
+            Coin.valueOf(duffs),
             rate,
             Constants.LOCAL_FORMAT,
             rate.fiat?.toNeutralFiat()?.currencySymbol
@@ -1032,4 +1040,15 @@ private fun android.content.Context.findFragmentActivity(): androidx.fragment.ap
         current = current.baseContext
     }
     return null
+}
+
+/**
+ * The fiat value of |[duffs]| at [rate], as
+ * [org.dash.wallet.common.ui.CurrencyTextView.setFiatAmount] computes it, or null when it
+ * overflows a `Long` of fiat units (a huge amount at a huge rate): never a crash.
+ */
+internal fun fiatValueOrNull(duffs: Long, rate: org.bitcoinj.utils.ExchangeRate): org.bitcoinj.utils.Fiat? = try {
+    if (duffs == Long.MIN_VALUE) null else rate.coinToFiat(Coin.valueOf(kotlin.math.abs(duffs)))
+} catch (e: ArithmeticException) {
+    null
 }

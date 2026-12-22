@@ -33,6 +33,8 @@ import org.bitcoinj.wallet.Wallet
 import org.dash.wallet.common.money.MonetaryFormat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -97,5 +99,33 @@ class ShieldedPaymentSuccessBindingTest {
         assertEquals(R.drawable.ic_shielded_balance, shadowOf(content.checkIcon.drawable).createdFromResId)
         assertEquals(View.VISIBLE, content.checkIcon.visibility)
         assertFalse(content.secondaryIcon.isVisible)
+    }
+
+    @Test
+    fun anOverflowingFiatValue_hidesTheFiatLine_insteadOfCrashing() {
+        val activity = Robolectric.buildActivity(HostActivity::class.java).setup().get()
+        val binding = ActivitySuccessfulTransactionBinding.inflate(activity.layoutInflater)
+        activity.setContentView(binding.root)
+        val content = TransactionResultContentBinding.bind(binding.container)
+        val binder = TransactionResultViewBinder(mockk<Wallet>(), MonetaryFormat.BTC.noCode(), content) { }
+
+        // 10,000,000 DASH at 100,000,000 USD/DASH: 10^19 fiat units (4 decimals), more than a Long holds.
+        val huge = success.copy(amountDuffs = 10_000_000L * 100_000_000L, rateFiatValue = 100_000_000L * 10_000L)
+        binder.bindShieldedPaymentSuccess(huge)
+
+        assertFalse(content.fiatValue.isVisible)
+        assertTrue(content.dateContainer.isVisible)
+    }
+
+    @Test
+    fun fiatValueOrNull_isNullOnOverflow_andTheValueOtherwise() {
+        val rate = org.bitcoinj.utils.ExchangeRate(
+            org.bitcoinj.core.Coin.COIN,
+            org.bitcoinj.utils.Fiat.valueOf("USD", 100_000_000L * 10_000L)
+        )
+        assertNull(fiatValueOrNull(10_000_000L * 100_000_000L, rate))
+        assertNull(fiatValueOrNull(Long.MIN_VALUE, rate))
+        assertNotNull(fiatValueOrNull(100_000_000L, rate))
+        assertEquals(100_000_000L * 10_000L, fiatValueOrNull(-100_000_000L, rate)?.value)
     }
 }
