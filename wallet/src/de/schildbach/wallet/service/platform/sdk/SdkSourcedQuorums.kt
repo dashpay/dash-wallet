@@ -29,6 +29,7 @@ import org.bitcoinj.quorums.FinalCommitment
 import org.bitcoinj.quorums.LLMQParameters
 import org.bitcoinj.quorums.Quorum
 import org.bitcoinj.quorums.SimplifiedQuorumList
+import org.dashfoundation.dashsdk.Network
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -62,10 +63,9 @@ import javax.inject.Singleton
  * [SimplifiedMasternodeListManager] whose quorum list is synthesized from
  * the Kotlin SDK's `getCurrentQuorumsInfo` DAPI query (each active
  * validator-set quorum's `quorum_hash` + 48-byte BLS
- * `threshold_public_key`). That query is fetched UNPROVED over the Kotlin
- * SDK's own DAPI client, whose proofs are independently verified by the
- * SDK's `TrustedHttpContextProvider` — no dashj masternode list anywhere
- * in the chain, and no circular proof dependency.
+ * `threshold_public_key`). This query is unproved even in SPV-only mode.
+ * On devnet the bridge therefore supplies no keys. The SDK does not expose
+ * SPV-verified keys for the legacy verifier. SDK proof reads use SPV directly.
  *
  * `BlockchainServiceImpl` hands this manager to
  * `platformRepo.platform.setMasternodeListManager(...)` when the cutover
@@ -347,7 +347,9 @@ class SdkQuorumDataSource @Inject constructor(
             // answer, so the cache asks again on the next lookup instead of
             // waiting out its retry interval.
             val sdk = dashSdkService.sdkOrNull() ?: throw QuorumSourceNotReadyException()
-            sdk.system.currentQuorumsInfo()
+            // The network is fixed per app flavor. Never seed the devnet cache
+            // from a DAPI response that can supply its own verification keys.
+            if (sdk.network == Network.DEVNET) null else sdk.system.currentQuorumsInfo()
         }
     )
 

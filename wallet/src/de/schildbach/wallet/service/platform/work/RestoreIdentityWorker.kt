@@ -39,6 +39,7 @@ import de.schildbach.wallet.ui.dashpay.PreBlockStage
 import de.schildbach.wallet.ui.dashpay.work.GetUsernameVotingResultOperation
 import de.schildbach.wallet_test.R
 import org.bitcoinj.evolution.AssetLockTransaction
+import org.bitcoinj.params.DevNetParams
 import org.bitcoinj.wallet.authentication.AuthenticationGroupExtension
 import de.schildbach.wallet.data.WalletData
 import kotlinx.coroutines.CancellationException
@@ -216,7 +217,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
             val firstIdentityKey = platformRepo.getBlockchainIdentityKey(0, encryptionKey)!!
             platformRepo.recoverIdentityAsync(
                 blockchainIdentity,
-                firstIdentityKey.pubKeyHash
+                firstIdentityKey.pubKeyHash, existingIdentity
             )
 
             // Recovery only fetches the identity; it never issues the identity's keys on the
@@ -300,10 +301,12 @@ class RestoreIdentityWorker @AssistedInject constructor(
                 var voteStateFailure: Exception? = null
                 val contenderVerdict = if (contestedReregistrationCheckApplies(requestedLabel)) {
                     try {
-                        isOwnIdentityAContender(
-                            platformRepo.getVoteContendersOrThrow(requestedLabel!!).map.keys,
-                            blockchainIdentity.uniqueIdentifier
-                        )
+                        val contenders = if (blockchainIdentity.params is DevNetParams) {
+                            platformRepo.recoveryContenders(blockchainIdentity, requestedLabel!!)
+                        } else {
+                            platformRepo.getVoteContendersOrThrow(requestedLabel!!)
+                        }
+                        isOwnIdentityAContender(contenders.map.keys, blockchainIdentity.uniqueIdentifier)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -461,7 +464,9 @@ class RestoreIdentityWorker @AssistedInject constructor(
 
                 // find active voting here
                 val watch = Stopwatch.createStarted()
-                val currentlyContestedNames = if (listsCanMatch) {
+                // On devnet use one SDK index walk below for active and completed contests.
+                // The per-name vote state includes the winner when a poll has finished.
+                val currentlyContestedNames = if (listsCanMatch && blockchainIdentity.params !is DevNetParams) {
                     platformRepo.platform.names.getCurrentlyContestedNames().also {
                         log.info("getCurrentlyContestedNames returns {} names and took {}", it.size, watch)
                     }
@@ -490,7 +495,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                         )
                         break
                     }
-                    val voteContenders = platformRepo.getVoteContenders(name)
+                    val voteContenders = platformRepo.recoveryContenders(blockchainIdentity, name)
                     val winner = voteContenders.winner
                     voteContenders.map.forEach { (identifier, documentWithVotes) ->
                         if (blockchainIdentity.uniqueIdentifier == identifier) {
@@ -542,10 +547,10 @@ class RestoreIdentityWorker @AssistedInject constructor(
                                 blockchainIdentity.primaryUsername = label
                                 votingStartedAt = contestedDocument.createdAt ?: -1L
                             }
-                            val verifyDocument = IdentityVerify(platformRepo.platform.platform).get(
-                                blockchainIdentity.uniqueIdentifier,
-                                name
-                            )
+                            // Devnets have no identity-verify contract in SystemContractIds.
+                            val verifyDocument = if (blockchainIdentity.params is DevNetParams) null else {
+                                IdentityVerify(platformRepo.platform.platform).get(blockchainIdentity.uniqueIdentifier, name)
+                            }
 
                             usernameRequestDao.insert(
                                 UsernameRequest(
@@ -626,7 +631,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                     // check if the network has this name in the queue for voting
                     val watch2 = Stopwatch.createStarted()
                     val contestedNames = if (listsCanMatch) {
-                        platformRepo.platform.names.getAllContestedNames().also {
+                        platformRepo.recoveryContestedNames(blockchainIdentity).also {
                             log.info("getAllContestedNames returns {} names and took {}", it.size, watch2)
                         }
                     } else {
@@ -655,7 +660,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                             )
                             break
                         }
-                        val voteContenders = platformRepo.getVoteContenders(name)
+                        val voteContenders = platformRepo.recoveryContenders(blockchainIdentity, name)
                         val winner = voteContenders.winner
                         voteContenders.map.forEach { (identifier, documentWithVotes) ->
                             if (blockchainIdentity.uniqueIdentifier == identifier) {
@@ -703,10 +708,10 @@ class RestoreIdentityWorker @AssistedInject constructor(
                                     blockchainIdentity.primaryUsername = label
                                     votingStartedAt = contestedDocument.createdAt ?: -1L
                                 }
-                                val verifyDocument = IdentityVerify(platformRepo.platform.platform).get(
-                                    blockchainIdentity.uniqueIdentifier,
-                                    name
-                                )
+                                // Devnets have no identity-verify contract in SystemContractIds.
+                                val verifyDocument = if (blockchainIdentity.params is DevNetParams) null else {
+                                    IdentityVerify(platformRepo.platform.platform).get(blockchainIdentity.uniqueIdentifier, name)
+                                }
 
                                 usernameRequestDao.insert(
                                     UsernameRequest(

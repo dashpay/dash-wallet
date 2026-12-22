@@ -39,7 +39,6 @@ import org.bitcoinj.core.Utils
 import org.bitcoinj.params.DevNetParams
 import org.dashfoundation.dashsdk.Network
 import org.dashfoundation.dashsdk.Sdk
-import org.dashfoundation.dashsdk.config.SdkConfig
 import org.dashfoundation.dashsdk.persistence.DashDatabase
 import org.dashfoundation.dashsdk.security.KeySecurityPolicy
 import org.dashfoundation.dashsdk.security.WalletStorage
@@ -1822,7 +1821,11 @@ class DashSdkServiceImpl @Inject constructor(
      * leaving the service stopped (retryable).
      */
     private suspend fun bootstrap(): SdkRuntime {
-        val network = toSdkNetwork(Constants.NETWORK_PARAMETERS)
+        val settings = sdkNetworkSettings(
+            Constants.NETWORK_PARAMETERS, BuildConfig.DEVNET_QUORUM_URL,
+            BuildConfig.DEVNET_LLMQ_SIZE, BuildConfig.DEVNET_LLMQ_THRESHOLD
+        )
+        val network = settings.config.network
         log.info(
             "bootstrapping Dash Platform SDK for network={} (flavor={})",
             network.networkName, BuildConfig.FLAVOR
@@ -1882,10 +1885,8 @@ class DashSdkServiceImpl @Inject constructor(
             val walletStorage = WalletStorage(context, KeySecurityPolicy.DEVICE_BOUND)
             val walletManagerStore = WalletManagerStore(database, walletStorage)
 
-            // 3. Per-network SDK build — ← AppState.initializeSdk called from
-            //    bootstrap(). Mainnet/testnet need no overrides; devnet would
-            //    need a quorum URL (unsupported by this scaffold).
-            sdk = Sdk.create(SdkConfig(network = network))
+            // 3. Configure proof verification before anything can query this SDK.
+            sdk = settings.createSdk()
 
             // 4. Activate the network-locked manager, then restore any
             //    persisted SDK wallets — ← AppContainer.activateManager()
