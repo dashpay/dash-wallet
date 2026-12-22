@@ -71,6 +71,7 @@ import de.schildbach.wallet.ui.main.MainActivityExt.setupBottomNavigation
 import de.schildbach.wallet.ui.main.MainActivityExt.showFiatCurrencyChangeDetectedDialog
 import de.schildbach.wallet.ui.main.MainActivityExt.showStaleRatesToast
 import de.schildbach.wallet.ui.more.ContactSupportDialogFragment
+import de.schildbach.wallet.ui.more.connections.sign.openSignRequest
 import de.schildbach.wallet.ui.util.InputParser
 import de.schildbach.wallet.ui.widget.UpgradeWalletDisclaimerDialog
 import de.schildbach.wallet.util.CrashReporter
@@ -658,19 +659,22 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     }
 
     /**
-     * Navigates to the Connections screen with a scanned/opened DashConnect URI, which [intent]
-     * carried. On a cold start the nav host is not ready while handleIntent runs from onCreate,
+     * Navigates to the Connections screen, or for a `dashpay://sign` request to its own, with a
+     * scanned/opened DashConnect URI, which [intent] carried. On a cold start the nav host is not ready while handleIntent runs from onCreate,
      * so retry once the view hierarchy is laid out, unless a newer intent replaced [intent] by
      * then ([navigateToDestination] has the same rule). [pending] stays saved with this screen's
      * state until the navigation succeeded, so a screen recreated before the retry still opens it.
      */
     private fun navigateToConnections(intent: Intent, pending: PendingConnect, isRetry: Boolean = false) {
         try {
-            findNavController(R.id.nav_host_fragment).navigate(
-                R.id.connectionsFragment,
-                bundleOf(ConnectionsFragment.ARG_SCANNED_URI to pending.uri,
-                    ConnectionsFragment.ARG_OPENED_FROM_URL to pending.openedFromUrl)
-            )
+            val navController = findNavController(R.id.nav_host_fragment)
+            if (!navController.openSignRequest(pending.uri, pending.openedFromUrl)) {
+                navController.navigate(
+                    R.id.connectionsFragment,
+                    bundleOf(ConnectionsFragment.ARG_SCANNED_URI to pending.uri,
+                        ConnectionsFragment.ARG_OPENED_FROM_URL to pending.openedFromUrl)
+                )
+            }
             if (pendingConnect === pending) pendingConnect = null
         } catch (e: IllegalStateException) {
             if (!isRetry) {
@@ -755,9 +759,9 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         if (Intent.ACTION_VIEW == intent.action &&
             intent.data?.toString()?.let { DashConnectUri.isConnectUri(it) } == true
         ) {
-            // DashConnect URI (dashpay://connect, or a dash-key:/dash-st: code the Connections screen
-            // refuses) opened from a scanner or browser. dashpay://invite is routed to
-            // InviteHandlerActivity by the manifest and never gets here.
+            // DashConnect URI (dashpay://connect or dashpay://sign, or a dash-key:/dash-st: code the
+            // Connections screen refuses) opened from a scanner or browser. dashpay://invite is routed
+            // to InviteHandlerActivity by the manifest and never gets here.
             val uri = intent.data.toString()
             intent.data = null // consume, so recreation doesn't navigate again
             if (!connectHandledBefore) openConnectionsWhenEnabled(intent, uri, openedFromUrl = true)

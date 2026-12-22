@@ -194,8 +194,8 @@ open only after a separate, explicit host confirmation.
 The same v2 request body is also accepted as
 `dashpay://connect?v=2&n=<m|t|d>&r=<base64url body>[&cb=<https URL>]` (App Connect DIP,
 dashpay/dips#181), from the scanners and as an Android browsable link. `dashpay://invite` is
-unchanged and still goes to the invitation handler; any other `dashpay://` verb (for example
-`sign`) is refused with a "needs a newer version of the wallet" message. `r` must be canonical
+unchanged and still goes to the invitation handler; `dashpay://sign` has its own screen (below);
+any other `dashpay://` verb is refused with a "needs a newer version of the wallet" message. `r` must be canonical
 base64url (no padding, no `+` or `/`, no non-zero trailing bits). It is at most 1,366 characters
 and decodes to at most 1,024 bytes, and the whole URI is at most 4,096 bytes.
 
@@ -220,6 +220,40 @@ debit. The UI reports submitted or outcome unknown, not proof of execution,
 and the same request is blocked across restarts. Denial before approval never
 signs or broadcasts anything. Tips, key revocation and limit raises via
 `dash-st:` need their own parsers and consent flows; they are not yet supported.
+
+### `dashpay://sign`
+
+`dashpay://sign?v=2&n=<m|t|d>&exp=<unix seconds>&st=<base64url>[&app=<id>][&cb=<https URL>]` carries
+one unsigned state transition an app built and cannot sign (App Connect DIP). It opens the sign
+request screen (`ui/more/connections/sign`) from every scanner, capped at 8 KiB, and as an Android
+browsable link, capped at 28 KiB.
+
+- The app owns the link, the clock, storage and the UI. The Dash Platform Kotlin SDK owns every check
+  that needs Platform knowledge, the choice of key, the signature and the broadcast
+  (`AppTransitionSigner`). The legacy client is not involved.
+- The link, its network and its expiry are checked, in that order, before anything is read from the
+  network. The expiry is judged by the device clock and may be at most 62 minutes ahead. It is
+  checked again right before the signature, together with the wallet lock, the network and the
+  active identity, and once more before the signed bytes are stored. It never blocks bytes that are
+  already stored. The signature is bound to the SDK's hash of the review the user saw.
+- A request for an identity that is held but not active is refused by name; the wallet never
+  switches identities for a request.
+- The sheet lists everything the transition does, and what the summary does not cover as decoded
+  fields. Approve is enabled once all of it has been on the screen. A transition that cannot be
+  shown in full is refused. A key it disables is named only by id, so its details come from the SDK's
+  store, refreshed once if needed; an unknown key is refused. Text from the request has its control
+  and direction characters escaped.
+- `DashPaySignConfig` keeps one record per network and SHA-256 of the unsigned transition: `SIGNED`
+  before anything is sent, `SENT` before the bytes reach the network, `CONFIRMED` once proved. A
+  request with a record is never signed again. Opening the link again resubmits a `SENT` record's
+  exact bytes, asks for a tap for a `SIGNED` one (which counts as never sent only in the run of the app
+  that wrote it), and reports a `CONFIRMED` one as done. A definite
+  refusal (stale, not enough credits, rejected) removes the record. It is remembered until the app
+  process ends, so a refusal that comes after the sheet was closed is what the link shows next. Only
+  "not enough credits" can be approved again. A wallet reset removes the records and refusals.
+- `cb` is offered only for a request opened as a link, after the result, with
+  `ac=ok|pending|declined|stale|unsupported|invalid|failed` as its last query parameter. A scanned
+  request never offers it.
 
 The scoped Connect authorization and purchase-replay audit survives the app's
 wallet reset/wipe, while unscoped legacy rows and ordinary wallet settings are cleared.

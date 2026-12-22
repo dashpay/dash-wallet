@@ -50,6 +50,7 @@ import de.schildbach.wallet.Constants
 import de.schildbach.wallet.ui.dashpay.ContactsScreenMode
 import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
+import de.schildbach.wallet.ui.more.connections.sign.openSignRequest
 import de.schildbach.wallet.ui.payments.PaymentsFragment.Companion.ARG_SOURCE
 import de.schildbach.wallet.ui.payments.PaymentsFragmentDirections
 import de.schildbach.wallet.ui.send.SendCoinsActivity
@@ -162,7 +163,9 @@ class AdvancedSendFragment : Fragment() {
         when (action) {
             is AdvancedScanAction.DashConnect -> {
                 val navController = findNavController()
-                if (navController.currentDestination?.getAction(R.id.payments_to_connections) != null) {
+                if (navController.currentDestination?.getAction(R.id.payments_to_connections) != null &&
+                    !navController.openSignRequest(action.input)
+                ) {
                     navController.navigate(PaymentsFragmentDirections.paymentsToConnections(action.input))
                 }
             }

@@ -139,7 +139,8 @@
                 <category android:name="android.intent.category.BROWSABLE" />
             </intent-filter>
 
-            <!-- App Connect on the DashPay scheme: dashpay://connect?v=2&n=..&r=..
+            <!-- App Connect on the DashPay scheme: dashpay://connect?v=2&n=..&r=.. and
+                 dashpay://sign?v=2&n=..&st=..&exp=..
                  A separate filter: a host in the dash-key/dash-st filter above would stop those
                  opaque URIs (which have no host) from matching. dashpay://invite stays with
                  InviteHandlerActivity. -->
@@ -147,6 +148,7 @@
                 <action android:name="android.intent.action.VIEW" />
 
                 <data android:scheme="dashpay" android:host="connect" />
+                <data android:scheme="dashpay" android:host="sign" />
 
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />

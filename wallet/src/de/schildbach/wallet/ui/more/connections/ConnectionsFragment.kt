@@ -43,6 +43,7 @@ import de.schildbach.wallet.ui.compose_views.ApproveConnectionDialog
 import de.schildbach.wallet.ui.compose_views.ConnectionDetailsDialog
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.main.MainViewModel
+import de.schildbach.wallet.ui.more.connections.sign.openSignRequest
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -69,7 +70,7 @@ class ConnectionsFragment : Fragment() {
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             result.data?.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT)?.let { qrContent ->
-                viewModel.onQrScanned(qrContent)
+                if (!findNavController().openSignRequest(qrContent)) viewModel.onQrScanned(qrContent)
             }
         }
     }

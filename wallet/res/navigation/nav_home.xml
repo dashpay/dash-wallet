@@ -512,6 +512,20 @@
     </fragment>
 
     <fragment
+        android:id="@+id/signRequestFragment"
+        android:name="de.schildbach.wallet.ui.more.connections.sign.SignRequestFragment"
+        android:label="Sign request">
+
+        <argument
+            android:name="signUri"
+            app:argType="string" />
+        <argument
+            android:name="openedFromUrl"
+            android:defaultValue="false"
+            app:argType="boolean" />
+    </fragment>
+
+    <fragment
         android:id="@+id/settingsFragment"
         android:name="de.schildbach.wallet.ui.SettingsFragment"
         android:label="Settings"

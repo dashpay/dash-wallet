@@ -113,7 +113,7 @@ object DashConnectUri {
      * [AppConnectParser.parse]. The caller still compares [DashKeyRequest.network] with the
      * wallet's network before doing any network read.
      *
-     * A `dashpay://` URI whose verb this wallet does not implement (for example `sign`) fails with
+     * A `dashpay://` URI whose verb this wallet does not implement (for example `pay`) fails with
      * [NEEDS_NEWER_WALLET_ERROR].
      *
      * @throws DashConnectUriException on any malformed input or validation failure.
@@ -191,7 +191,7 @@ object DashConnectUri {
     fun isConnectUri(uri: String): Boolean = isLegacyUri(uri) || isDashPayVerbUri(uri)
 
     /** The lowercased verb (host) of a `dashpay://` URI, or null when [uri] is not one. */
-    private fun dashPayVerb(uri: String): String? {
+    internal fun dashPayVerb(uri: String): String? {
         // ASCII-only fold: startsWith(ignoreCase) would also accept look-alikes such as U+017F for 's'
         if (uri.length < DASHPAY_PREFIX.length ||
             uri.substring(0, DASHPAY_PREFIX.length).lowercase(Locale.ROOT) != DASHPAY_PREFIX) return null

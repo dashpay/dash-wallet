@@ -1,0 +1,213 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package de.schildbach.wallet.ui.more.connections.sign
+
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.slf4j.LoggerFactory
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/** What came of a submission. */
+sealed class SubmitResult {
+    /** [alreadyDone] when the wallet knew before this attempt. */
+    data class Confirmed(val transactionId: String, val alreadyDone: Boolean) : SubmitResult()
+    data class Pending(val transactionId: String) : SubmitResult()
+    object NotSent : SubmitResult()
+    object Stale : SubmitResult()
+    object InsufficientCredits : SubmitResult()
+    data class Rejected(val message: String) : SubmitResult()
+}
+
+/** A definite refusal of what [identityId] signed. */
+class Refusal(val identityId: String, val result: SubmitResult) {
+    /** More credits can make the same request succeed; nothing else can. */
+    val canTryAgain: Boolean get() = result == SubmitResult.InsufficientCredits
+}
+
+/** SHA-256 of an unsigned transition, as hex: the key of its stored record. */
+internal fun transitionHash(transition: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(transition).joinToString("") { "%02x".format(it) }
+
+/**
+ * Signs, stores and submits an approved request, in that order, and resumes a stored one.
+ *
+ * [SignRecordState.SENT] is written before the bytes are handed to the network and is only taken
+ * back when the SDK says no copy left the device, so a kill at any point leaves a record that says
+ * at least as much as happened. A request with a record is never signed again.
+ *
+ * The work runs in the application scope: closing the screen must not lose the outcome of a
+ * broadcast that already started.
+ */
+@Singleton
+class SignRequestProcessor @Inject constructor(
+    private val signer: AppTransitionSigner,
+    private val store: SignRecordStore,
+    private val applicationScope: CoroutineScope
+) {
+    companion object {
+        private val log = LoggerFactory.getLogger(SignRequestProcessor::class.java)
+    }
+
+    /** One lock per request, so two screens showing the same link cannot both sign or send it. */
+    private val locks = ConcurrentHashMap<String, Mutex>()
+
+    /** Names this run of the app: the processor lives as long as the process. */
+    private val process = UUID.randomUUID().toString()
+
+    internal var clock: () -> Long = System::currentTimeMillis
+
+    /** The record of an earlier approval of [transition], or null. An unreadable store throws. */
+    suspend fun find(network: DashConnectNetwork, transition: ByteArray): SignRecord? =
+        store.find(network, transitionHash(transition))
+
+    /** Whether a copy of [record] could have reached a node. */
+    fun mayHaveBeenSent(record: SignRecord): Boolean = record.mayHaveBeenSent(process)
+
+    /** How the network refused [transition] earlier in this run of the app, or null. */
+    fun refusal(network: DashConnectNetwork, transition: ByteArray): Refusal? =
+        store.refusal(network, transitionHash(transition))
+
+    /**
+     * Signs [transition] as reviewed and submits it. [checkBeforeSigning] runs immediately before
+     * the signature and refuses by throwing; [checkBeforeStoring] does the same right after it, so a
+     * wallet reset or an expiry meanwhile leaves no record behind. [onSigned] is called once the
+     * signed bytes are stored. A request that was refused for good is not signed again.
+     */
+    suspend fun approve(
+        network: DashConnectNetwork,
+        transition: ByteArray,
+        review: TransitionReview,
+        checkBeforeSigning: suspend () -> Unit,
+        checkBeforeStoring: suspend () -> Unit = {},
+        onSigned: () -> Unit = {}
+    ): SubmitResult = exclusively(network, transitionHash(transition)) { hash ->
+        val record = store.find(network, hash) ?: run {
+            store.refusal(network, hash)?.takeUnless { it.canTryAgain }?.let { return@exclusively it.result }
+            checkBeforeSigning()
+            val signed = signer.sign(transition, review)
+            checkBeforeStoring()
+            store.addIfAbsent(
+                SignRecord(
+                    network,
+                    hash,
+                    review.identityId,
+                    signed.transactionId,
+                    signed.bytes,
+                    SignRecordState.SIGNED,
+                    process,
+                    clock()
+                )
+            )
+        }
+        onSigned()
+        submit(record)
+    }
+
+    /** Sends the stored bytes of [record] again, or reports what is already known about it. */
+    suspend fun resume(record: SignRecord): SubmitResult = exclusively(record.network, record.hash) { hash ->
+        // Read again under the lock: the outcome may have been settled, or the wallet reset, meanwhile.
+        store.find(record.network, hash)?.let { submit(it) }
+            ?: store.refusal(record.network, hash)?.result
+            ?: SubmitResult.NotSent
+    }
+
+    private suspend fun submit(record: SignRecord): SubmitResult {
+        if (record.state == SignRecordState.CONFIRMED) {
+            return SubmitResult.Confirmed(record.transactionId, alreadyDone = true)
+        }
+        val mayHaveBeenSent = mayHaveBeenSent(record)
+        if (record.state == SignRecordState.SIGNED) {
+            // Nothing is sent without a record that says so.
+            val sending = try {
+                store.update(record, SignRecordState.SENT, process, clock())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("dashpay sign: could not record the submission: {}", e.javaClass.simpleName)
+                null
+            }
+            if (sending == null) return SubmitResult.NotSent
+        }
+        val outcome = try {
+            signer.submit(record.signedBytes, mayHaveBeenSent)
+        } catch (e: Throwable) {
+            // A cancellation from inside the SDK is a lost outcome too; only our own ends the work.
+            currentCoroutineContext().ensureActive()
+            log.warn("dashpay sign: submission failed without an outcome: {}", e.javaClass.simpleName)
+            SubmitOutcome.Pending
+        }
+        log.info("dashpay sign: submission outcome {}", outcome.javaClass.simpleName)
+        return settle(record, mayHaveBeenSent, outcome)
+    }
+
+    private suspend fun settle(record: SignRecord, mayHaveBeenSent: Boolean, outcome: SubmitOutcome): SubmitResult =
+        when (outcome) {
+            SubmitOutcome.Confirmed -> {
+                record { store.update(record, SignRecordState.CONFIRMED, process, clock()) }
+                SubmitResult.Confirmed(record.transactionId, alreadyDone = false)
+            }
+            SubmitOutcome.Pending -> SubmitResult.Pending(record.transactionId)
+            // This attempt sent nothing, but that says nothing about an earlier one.
+            SubmitOutcome.NotSent -> if (mayHaveBeenSent) {
+                SubmitResult.Pending(record.transactionId)
+            } else {
+                record { store.update(record, SignRecordState.SIGNED, process, clock()) }
+                SubmitResult.NotSent
+            }
+            SubmitOutcome.Stale -> refused(record, SubmitResult.Stale)
+            SubmitOutcome.InsufficientCredits -> refused(record, SubmitResult.InsufficientCredits)
+            is SubmitOutcome.Rejected -> refused(record, SubmitResult.Rejected(outcome.message))
+        }
+
+    private suspend fun refused(record: SignRecord, result: SubmitResult): SubmitResult {
+        record { store.refuse(record, result) }
+        return result
+    }
+
+    /**
+     * Records a known outcome. A failed write leaves the record at [SignRecordState.SENT], from which
+     * reopening the link looks the result up again, so the outcome itself is still reported.
+     */
+    private suspend fun record(write: suspend () -> Unit) {
+        try {
+            write()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("dashpay sign: could not record the outcome: {}", e.javaClass.simpleName)
+        }
+    }
+
+    private suspend fun <T> exclusively(
+        network: DashConnectNetwork,
+        hash: String,
+        block: suspend (hash: String) -> T
+    ): T = applicationScope.async {
+        locks.getOrPut("${network.code}:$hash") { Mutex() }.withLock { block(hash) }
+    }.await()
+}
