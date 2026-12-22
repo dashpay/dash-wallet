@@ -314,7 +314,7 @@ platform :android do
   #   fastlane qa flavor:_testNet3 keystore:.deploy/dash-wallet.keystore keyalias:android-apps
   #
   # Options: flavor (prod|_testNet3|staging|devnet|all), type, comment,
-  #          testgroup, versioncode, storepass, keypass, keyalias, keystore,
+  #          testgroup, versioncode, versionname, storepass, keypass, keyalias, keystore,
   #          appid, clean, refresh_explore
   desc "Build locally and distribute to Firebase, skipping CI"
   lane :qa do |options|
@@ -394,8 +394,10 @@ platform :android do
         "BUILD_PROD" => build_prod
       }
       properties["versionCode"] = version_code.to_i if version_code
+      properties["versionName"] = options[:versionname] if options[:versionname]
 
-      UI.header("Building #{flavor} #{type}#{version_code ? " (versionCode #{version_code})" : ''}")
+      version_label = [options[:versionname], version_code && "versionCode #{version_code}"].compact.join(", ")
+      UI.header("Building #{flavor} #{type}#{version_label.empty? ? '' : " (#{version_label})"}")
       gradle(task: task, properties: properties, print_command: false)
 
       apk = lane_context[SharedValues::GRADLE_APK_OUTPUT_PATH]
