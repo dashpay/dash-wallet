@@ -63,6 +63,10 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
     private var balanceAnimator: ObjectAnimator? = null
     private var action: String? = null
 
+    // A Transfer tap is resolving the login: the button stays off until it is done,
+    // whatever state updates arrive meanwhile.
+    private var transferPending = false
+
     private val authResultReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val uri = intent.extras?.get("uri") as Uri?
@@ -130,11 +134,19 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
         binding.transferBtn.setOnClickListener {
             // The connected state shown may still come from the check that only
             // sees a token is stored: resolve it before opening the transfer.
-            // The button stays disabled meanwhile, so repeated taps cannot
-            // queue more than one transfer screen.
+            // The button stays disabled meanwhile (setConnectedState keeps it so),
+            // so repeated taps cannot queue more than one transfer screen.
+            if (transferPending) {
+                return@setOnClickListener
+            }
+            transferPending = true
             binding.transferBtn.isEnabled = false
             viewLifecycleOwner.lifecycleScope.launch {
-                val isUserLoggedIn = viewModel.resolveLogin()
+                val isUserLoggedIn = try {
+                    viewModel.resolveLogin()
+                } finally {
+                    transferPending = false
+                }
                 setConnectedState(isUserLoggedIn)
                 if (isUserLoggedIn && !viewModel.uiState.value.balance.isZero) {
                     viewModel.logEvent(AnalyticsConstants.Uphold.TRANSFER_DASH)
@@ -160,10 +172,14 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
         // counts). Resolve it before observing and before the first decisions:
         // closing for LOGIN_AND_CLOSE, refreshing or linking cannot be undone
         // by a later correction. Once the prefs are warm this is immediate.
+        // Link stays off until then too: with LOGIN_AND_CLOSE a tap meanwhile and
+        // the automatic link below would open two login tabs.
+        binding.linkAccountBtn.isEnabled = false
         viewLifecycleOwner.lifecycleScope.launch {
             val isUserLoggedIn = viewModel.resolveLogin()
             // Not a logout the user saw happen: no "not logged in" dialog.
             setConnectedState(isUserLoggedIn)
+            binding.linkAccountBtn.isEnabled = true
 
             viewModel.uiState.observe(viewLifecycleOwner) { uiState ->
                 binding.balanceDash.setAmount(uiState.balance)
@@ -281,7 +297,7 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
         binding.connectedGroup.isVisible = isConnected
         binding.linkAccountBtn.isVisible = !isConnected
         binding.additionalInfo.isVisible = !isConnected
-        binding.transferBtn.isEnabled = isConnected
+        binding.transferBtn.isEnabled = isConnected && !transferPending
         binding.transferIcon.setRoundedBackground(
             if (isConnected) {
                 R.style.TransferDashCircle
