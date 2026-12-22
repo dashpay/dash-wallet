@@ -25,6 +25,7 @@ import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.ResolvedUsername
 import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
 import io.mockk.mockk
+import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipientChange
@@ -161,5 +162,104 @@ class ContactPayChoiceTest {
         assertTrue(reviewMatchesRecipient(review(unresolved = false), contactId))
         assertFalse(reviewMatchesRecipient(review(unresolved = false), Identifier.from(ByteArray(32) { 7 }).toString()))
         assertFalse("an undecodable id never matches", reviewMatchesRecipient(review(unresolved = false), "not base58!"))
+    }
+
+    private val ownId = Identifier.from(ByteArray(32) { 7 }).toString()
+
+    private fun request(from: String, to: String) =
+        DashPayContactRequest(from, to, 0, ByteArray(0), 0, 0, 1_000L, null, null)
+
+    @Test
+    fun theirRequestHeld_withoutACachedProfile_isAContact_andOffersCore() = runBlocking {
+        val theirs = request(from = contactId, to = ownId)
+        val contact = localContactOf(
+            contactId,
+            "bob",
+            cached = { null },
+            requestsFrom = { if (it == contactId) listOf(theirs) else emptyList() },
+            requestsTo = { emptyList() }
+        )
+
+        assertEquals(CoreAvailability.Available, coreAvailabilityOf(contact))
+        assertEquals(contactId, reviewContactIdOf(contactId, contact))
+        assertEquals("bob", contact?.username)
+        assertEquals(DashPayProfile(contactId, "bob"), contact?.dashPayProfile)
+        assertEquals(theirs, contact?.fromContactRequest)
+        assertNull(contact?.toContactRequest)
+    }
+
+    @Test
+    fun anEstablishedContact_withoutACachedProfile_keepsBothRequests() = runBlocking {
+        val theirs = request(from = contactId, to = ownId)
+        val ours = request(from = ownId, to = contactId)
+        val contact = localContactOf(
+            contactId,
+            "bob",
+            cached = { null },
+            requestsFrom = { if (it == contactId) listOf(theirs) else emptyList() },
+            requestsTo = { if (it == contactId) listOf(ours) else emptyList() }
+        )
+
+        assertEquals(UsernameSearchResult.Type.CONTACT_ESTABLISHED, contact?.type)
+        assertEquals(CoreAvailability.Available, coreAvailabilityOf(contact))
+    }
+
+    @Test
+    fun noRequestFromThem_isNotAContact_withOrWithoutOursAndWithoutAProfile() = runBlocking {
+        val ours = request(from = ownId, to = contactId)
+        listOf(emptyList(), listOf(ours)).forEach { sent ->
+            val contact = localContactOf(
+                contactId,
+                "bob",
+                cached = { null },
+                requestsFrom = { emptyList() },
+                requestsTo = { sent }
+            )
+            assertNull(contact)
+            assertEquals(CoreAvailability.NotOffered, coreAvailabilityOf(contact))
+            assertNull(reviewContactIdOf(contactId, contact))
+        }
+    }
+
+    @Test
+    fun aCachedProfile_answersAsBefore_withoutReadingTheRequestsAgain() = runBlocking {
+        val cachedContact = UsernameSearchResult(
+            "Bob",
+            DashPayProfile(contactId, "Bob", "Bob B."),
+            null,
+            request(from = contactId, to = ownId)
+        )
+        val contact = localContactOf(
+            contactId,
+            "bob",
+            cached = { cachedContact },
+            requestsFrom = { error("not read") },
+            requestsTo = { error("not read") }
+        )
+        assertEquals(cachedContact, contact)
+
+        val nonContact = UsernameSearchResult("Bob", DashPayProfile(contactId, "Bob"), null, null)
+        val notOffered = localContactOf(
+            contactId,
+            "bob",
+            cached = { nonContact },
+            requestsFrom = { error("not read") },
+            requestsTo = { error("not read") }
+        )
+        assertEquals(CoreAvailability.NotOffered, coreAvailabilityOf(notOffered))
+    }
+
+    @Test
+    fun aFailedRequestRead_throws_soCoreCouldNotBeChecked() = runBlocking {
+        val thrown = runCatching {
+            localContactOf(
+                contactId,
+                "bob",
+                cached = { null },
+                requestsFrom = { throw IllegalStateException("db") },
+                requestsTo = { emptyList() }
+            )
+        }.exceptionOrNull()
+        assertTrue(thrown is IllegalStateException)
     }
 }

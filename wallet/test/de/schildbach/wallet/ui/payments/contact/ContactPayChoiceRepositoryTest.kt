@@ -17,8 +17,11 @@
 
 package de.schildbach.wallet.ui.payments.contact
 
+import de.schildbach.wallet.database.dao.DashPayContactRequestDao
+import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.service.platform.sdk.ContactTipReview
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
+import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import io.mockk.coEvery
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
@@ -38,7 +41,14 @@ class ContactPayChoiceRepositoryTest {
     private val shielded = mockk<ShieldedBalanceService>()
 
     private fun repository(timeoutMs: Long) =
-        ContactPayChoiceRepository(mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true), shielded, timeoutMs)
+        ContactPayChoiceRepository(
+            mockk(relaxed = true),
+            mockk(relaxed = true),
+            mockk(relaxed = true),
+            mockk(relaxed = true),
+            shielded,
+            timeoutMs
+        )
 
     private val review = ContactTipReview(
         "ab".repeat(32),
@@ -81,5 +91,31 @@ class ContactPayChoiceRepositoryTest {
             DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch("moved")
         val thrown = runCatching { repository(timeoutMs = 5_000).reviewShieldedTip("bob", "contact") }.exceptionOrNull()
         assertTrue(thrown is DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch)
+    }
+
+    @Test
+    fun localContact_readsTheHeldRequests_whenTheProfileIsNotCached() = runBlocking {
+        val contactId = "contact"
+        val platformRepo = mockk<PlatformRepo>()
+        val requests = mockk<DashPayContactRequestDao>()
+        val theirs = DashPayContactRequest(contactId, "me", 0, ByteArray(0), 0, 0, 1_000L, null, null)
+        coEvery { platformRepo.getLocalUserDataByUserId(contactId) } returns null
+        coEvery { requests.loadToOthers(contactId) } returns listOf(theirs)
+        coEvery { requests.loadFromOthers(contactId) } returns emptyList()
+        val repository = ContactPayChoiceRepository(
+            platformRepo,
+            requests,
+            mockk(relaxed = true),
+            mockk(relaxed = true),
+            shielded,
+            5_000
+        )
+
+        val contact = repository.localContact(contactId, "bob")
+        assertEquals(CoreAvailability.Available, coreAvailabilityOf(contact))
+        assertEquals("bob", contact?.dashPayProfile?.username)
+
+        coEvery { requests.loadToOthers(contactId) } returns emptyList()
+        assertEquals(CoreAvailability.NotOffered, coreAvailabilityOf(repository.localContact(contactId, "bob")))
     }
 }

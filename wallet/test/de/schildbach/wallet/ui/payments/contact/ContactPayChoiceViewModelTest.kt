@@ -87,7 +87,7 @@ class ContactPayChoiceViewModelTest {
         tip: ContactTipReview? = review(),
         resolved: ResolvedUsername? = ResolvedUsername("bob", "bob", contactId)
     ) {
-        coEvery { repository.localContact(contactId) } returns contact
+        coEvery { repository.localContact(contactId, any()) } returns contact
         coEvery { repository.resolveUsername("bob") } returns resolved
         coEvery { repository.currentProfile(contactId) } returns profile
         coEvery { repository.reviewShieldedTip("bob", contactId) } returns tip
@@ -125,6 +125,19 @@ class ContactPayChoiceViewModelTest {
             )
         }
         coVerify(exactly = 0) { repository.reviewShieldedTip(any(), any()) }
+    }
+
+    @Test
+    fun theContactIsReadWithTheChoicesUsername_soAnUncachedProfileStillShowsTheirName() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceUntilIdle()
+
+        assertEquals(CoreAvailability.Available, vm.uiState.value.core)
+        coVerify { repository.localContact(contactId, "bob") }
+        coVerify(exactly = 0) { repository.localContact(contactId, neq("bob")) }
     }
 
     @Test
@@ -255,7 +268,7 @@ class ContactPayChoiceViewModelTest {
         givenReads()
         var contactReads = 0
         val contact = established()
-        coEvery { repository.localContact(contactId) } coAnswers {
+        coEvery { repository.localContact(contactId, any()) } coAnswers {
             contactReads++
             if (contactReads == 1) throw IllegalStateException("db") else contact
         }
@@ -296,7 +309,7 @@ class ContactPayChoiceViewModelTest {
 
         assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
         // One read for Core, one per Shielded check: Core was not read again.
-        coVerify(exactly = 3) { repository.localContact(contactId) }
+        coVerify(exactly = 3) { repository.localContact(contactId, any()) }
         assertEquals(2, profileReads)
     }
 
@@ -406,7 +419,7 @@ class ContactPayChoiceViewModelTest {
         advanceUntilIdle()
         assertEquals(CoreAvailability.NotOffered, gone.uiState.value.core)
 
-        coEvery { repository.localContact(contactId) } throws IllegalStateException("db")
+        coEvery { repository.localContact(contactId, any()) } throws IllegalStateException("db")
         val failing = viewModel()
         failing.open(cached)
         advanceUntilIdle()
@@ -425,6 +438,6 @@ class ContactPayChoiceViewModelTest {
 
         coVerify(exactly = 1) { repository.currentProfile(contactId) }
         // One read for Core, one for the Shielded check: nothing more on the second open.
-        coVerify(exactly = 2) { repository.localContact(contactId) }
+        coVerify(exactly = 2) { repository.localContact(contactId, any()) }
     }
 }

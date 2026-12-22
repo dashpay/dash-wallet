@@ -111,12 +111,13 @@ class ContactPayChoiceViewModel @Inject constructor(
 
     private fun readCore() {
         val userId = _uiState.value.contactUserId
+        val username = _uiState.value.username
         val readGeneration = ++coreGeneration
         coreJob?.cancel()
         _uiState.update { it.copy(core = CoreAvailability.Checking) }
         coreJob = viewModelScope.launch {
             val core = try {
-                coreAvailabilityOf(repository.localContact(userId))
+                coreAvailabilityOf(repository.localContact(userId, username))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -155,7 +156,7 @@ class ContactPayChoiceViewModel @Inject constructor(
         }
         return try {
             // A contact (we hold their request) is reviewed with its id; anyone else with none.
-            val contactId = reviewContactIdOf(userId, repository.localContact(userId))
+            val contactId = reviewContactIdOf(userId, repository.localContact(userId, username))
             val resolved = repository.resolveUsername(username)
             if (contactId == null) {
                 nonContactNameCheck(resolved, userId)?.let { return it }

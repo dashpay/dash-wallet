@@ -19,6 +19,9 @@ package de.schildbach.wallet.ui.payments.contact
 
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.data.UsernameSearchResult
+import de.schildbach.wallet.database.dao.DashPayContactRequestDao
+import de.schildbach.wallet.database.entity.DashPayContactRequest
+import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.sdk.ContactTipReview
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.ResolvedUsername
@@ -152,6 +155,30 @@ internal fun coreAvailabilityOf(contact: UsernameSearchResult?): CoreAvailabilit
     }
 
 /**
+ * The contact [userId] as the wallet holds it, for [coreAvailabilityOf] and [reviewContactIdOf].
+ * Whether they are a contact comes from the contact requests held, never from whether their
+ * profile is cached: during a restore or a contact sync the requests are stored before the
+ * profiles are fetched. With the profile cached, the [cached] read
+ * ([PlatformRepo.getLocalUserDataByUserId]) answers as before. Without it, a request THEY wrote
+ * ([requestsFrom], the Core rule's request) makes them a contact all the same, shown by the
+ * [username] the choice already has; the request we wrote them ([requestsTo]) is attached the way
+ * [PlatformRepo.loadContactRequestsAndReturn] attaches it. Null when we hold no request from them
+ * and no profile. A failed read throws (the caller's "could not be checked").
+ */
+internal suspend fun localContactOf(
+    userId: String,
+    username: String,
+    cached: suspend (userId: String) -> UsernameSearchResult?,
+    requestsFrom: suspend (userId: String) -> List<DashPayContactRequest>,
+    requestsTo: suspend (toUserId: String) -> List<DashPayContactRequest>
+): UsernameSearchResult? {
+    cached(userId)?.let { return it }
+    val received = requestsFrom(userId).firstOrNull() ?: return null
+    val sent = requestsTo(userId).firstOrNull()
+    return UsernameSearchResult(username, DashPayProfile(userId, username), sent, received)
+}
+
+/**
  * The contact identity id the tip review gets: the recipient's own [userId] only when the wallet
  * holds their request ([UsernameSearchResult.requestReceived], the Core rule), so the SDK refuses
  * a name that moved to someone else; null for anyone else.
@@ -249,6 +276,7 @@ class ContactPayChoiceGate @Inject constructor(private val dashPayConfig: DashPa
 /** What the pay choice reads: the held contact, the contact's profile on Platform, the tip review. */
 class ContactPayChoiceRepository internal constructor(
     private val platformRepo: PlatformRepo,
+    private val contactRequestDao: DashPayContactRequestDao,
     private val sdkProfileQueries: SdkProfileQueries,
     private val sdkUsernameQueries: SdkUsernameQueries,
     private val shieldedBalanceService: ShieldedBalanceService,
@@ -257,20 +285,34 @@ class ContactPayChoiceRepository internal constructor(
     @Inject
     constructor(
         platformRepo: PlatformRepo,
+        contactRequestDao: DashPayContactRequestDao,
         sdkProfileQueries: SdkProfileQueries,
         sdkUsernameQueries: SdkUsernameQueries,
         shieldedBalanceService: ShieldedBalanceService
     ) : this(
         platformRepo,
+        contactRequestDao,
         sdkProfileQueries,
         sdkUsernameQueries,
         shieldedBalanceService,
         ContactPayChoiceViewModel.READ_DEADLINE_MS
     )
 
-    /** The contact as the wallet holds it (profile and contact requests); throws when the read fails. */
-    suspend fun localContact(userId: String): UsernameSearchResult? =
-        withContext(Dispatchers.IO) { platformRepo.getLocalUserDataByUserId(userId) }
+    /**
+     * The contact as the wallet holds it ([localContactOf]): decided by the contact requests held,
+     * whether or not their profile is cached yet, with [username] standing in for a profile not
+     * cached. Throws when the read fails.
+     */
+    suspend fun localContact(userId: String, username: String): UsernameSearchResult? =
+        withContext(Dispatchers.IO) {
+            localContactOf(
+                userId,
+                username,
+                cached = platformRepo::getLocalUserDataByUserId,
+                requestsFrom = contactRequestDao::loadToOthers,
+                requestsTo = contactRequestDao::loadFromOthers
+            )
+        }
 
     /** The identity [username] resolves to now ([SdkUsernameQueries.resolveUsername]); null when not found, throws on failure. */
     suspend fun resolveUsername(username: String): ResolvedUsername? =
