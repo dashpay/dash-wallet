@@ -128,9 +128,13 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
             }
         }
         binding.transferBtn.setOnClickListener {
-            if (!viewModel.uiState.value.balance.isZero) {
-                viewModel.logEvent(AnalyticsConstants.Uphold.TRANSFER_DASH)
-                openWithdrawals()
+            // The connected state shown may still come from the check that only
+            // sees a token is stored: resolve it before opening the transfer.
+            viewLifecycleOwner.lifecycleScope.launch {
+                if (viewModel.resolveLogin() && !viewModel.uiState.value.balance.isZero) {
+                    viewModel.logEvent(AnalyticsConstants.Uphold.TRANSFER_DASH)
+                    openWithdrawals()
+                }
             }
         }
         binding.linkAccountBtn.setOnClickListener {
@@ -146,43 +150,54 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
         }
         this.balanceAnimator = binding.balanceHeader.blinkAnimator
 
-        viewModel.uiState.observe(viewLifecycleOwner) { uiState ->
-            binding.balanceDash.setAmount(uiState.balance)
-            uiState.fiatBalance?.let {
-                binding.balanceLocal.text = it.toFormattedString()
-            }
+        // Until the encrypted prefs load, isUserLoggedIn may come from the check
+        // that only sees a token is stored (a token that cannot be decrypted
+        // counts). Resolve it before observing and before the first decisions:
+        // closing for LOGIN_AND_CLOSE, refreshing or linking cannot be undone
+        // by a later correction. Once the prefs are warm this is immediate.
+        viewLifecycleOwner.lifecycleScope.launch {
+            val isUserLoggedIn = viewModel.resolveLogin()
+            // Not a logout the user saw happen: no "not logged in" dialog.
+            setConnectedState(isUserLoggedIn)
 
-            if (uiState.isUserLoggedIn) {
-                setConnectedState(true)
-                if (action == LOGIN_AND_CLOSE) {
-                    action = null
-                    findNavController().popBackStack()
+            viewModel.uiState.observe(viewLifecycleOwner) { uiState ->
+                binding.balanceDash.setAmount(uiState.balance)
+                uiState.fiatBalance?.let {
+                    binding.balanceLocal.text = it.toFormattedString()
                 }
-            } else if (binding.connectedGroup.isVisible) {
-                // The screen thinks it's still connected. Show the dialog and change the state.
-                showNotLoggedInDialog()
+
+                if (uiState.isUserLoggedIn) {
+                    setConnectedState(true)
+                    if (action == LOGIN_AND_CLOSE) {
+                        action = null
+                        findNavController().popBackStack()
+                    }
+                } else if (binding.connectedGroup.isVisible) {
+                    // The screen thinks it's still connected. Show the dialog and change the state.
+                    showNotLoggedInDialog()
+                }
+
+                if (uiState.isBalanceUpdating) {
+                    balanceAnimator?.start()
+                } else {
+                    binding.root.isRefreshing = false
+                    balanceAnimator?.end()
+                }
+
+                uiState.errorCode?.let {
+                    showErrorAlert(it)
+                }
             }
 
-            if (uiState.isBalanceUpdating) {
-                this.balanceAnimator?.start()
-            } else {
-                binding.root.isRefreshing = false
-                this.balanceAnimator?.end()
+            if (isUserLoggedIn) {
+                lifecycleScope.launch {
+                    viewModel.refreshBalance()
+                    viewModel.checkCapabilities()
+                }
+            } else if (action == LOGIN_AND_CLOSE) {
+                // TODO: what event should be logged here?
+                linkAccount()
             }
-
-            uiState.errorCode?.let {
-                showErrorAlert(it)
-            }
-        }
-
-        if (viewModel.uiState.value.isUserLoggedIn) {
-            lifecycleScope.launch {
-                viewModel.refreshBalance()
-                viewModel.checkCapabilities()
-            }
-        } else if (action == LOGIN_AND_CLOSE) {
-            // TODO: what event should be logged here?
-            linkAccount()
         }
 
         LocalBroadcastManager.getInstance(requireContext()).registerReceiver(

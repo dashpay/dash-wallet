@@ -117,16 +117,27 @@ class UpholdViewModel @Inject constructor(
         // loaded off Main: a token that cannot be decrypted then no longer
         // counts, and the load changes nothing in the file, so the listener
         // above would not report it.
-        viewModelScope.launch {
-            try {
-                upholdClient.loadPrefs()
-                _uiState.update { it.copy(isUserLoggedIn = upholdClient.isAuthenticated) }
-            } catch (ex: CancellationException) {
-                throw ex
-            } catch (ex: Exception) {
-                log.warn("failed to load the Uphold prefs: {}", ex.javaClass.simpleName)
-            }
+        viewModelScope.launch { resolveLogin() }
+    }
+
+    /**
+     * Loads the encrypted prefs off Main, publishes the login state they give
+     * and returns it. Until then isUserLoggedIn may come from the check that
+     * only sees a token is stored, so the portal calls this before it acts on
+     * that state. Prefs that cannot be loaded count as logged out.
+     */
+    suspend fun resolveLogin(): Boolean {
+        val loggedIn = try {
+            upholdClient.loadPrefs()
+            upholdClient.isAuthenticated
+        } catch (ex: CancellationException) {
+            throw ex
+        } catch (ex: Exception) {
+            log.warn("failed to load the Uphold prefs: {}", ex.javaClass.simpleName)
+            false
         }
+        _uiState.update { it.copy(isUserLoggedIn = loggedIn) }
+        return loggedIn
     }
 
     suspend fun refreshBalance() {
@@ -135,9 +146,8 @@ class UpholdViewModel @Inject constructor(
             // isUserLoggedIn may still come from the check that only sees a
             // token is stored. A token that cannot be decrypted must not send a
             // request: its 401 would clear whatever token is stored by then.
-            upholdClient.loadPrefs()
-            if (!upholdClient.isAuthenticated) {
-                _uiState.update { it.copy(isUserLoggedIn = false, isBalanceUpdating = false) }
+            if (!resolveLogin()) {
+                _uiState.update { it.copy(isBalanceUpdating = false) }
                 return
             }
             val balance = upholdClient.getDashBalance()
@@ -146,6 +156,9 @@ class UpholdViewModel @Inject constructor(
             val fiatBalance = exchangeRate?.dashToFiat(dash)
             _uiState.update { it.copy(balance = dash, fiatBalance = fiatBalance, isBalanceUpdating = false) }
         } catch (ex: CancellationException) {
+            // Cancelled while the prefs load (the fragment's scope ended): the
+            // retained state must not keep showing a refresh that stopped.
+            _uiState.update { it.copy(isBalanceUpdating = false) }
             throw ex
         } catch (ex: Exception) {
             log.error("Error refreshing balance: ${ex.message}")

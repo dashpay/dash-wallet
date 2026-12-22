@@ -25,7 +25,10 @@ import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -40,6 +43,7 @@ import org.dash.wallet.integrations.uphold.api.loadPrefs
 import org.dash.wallet.integrations.uphold.ui.UpholdViewModel
 import org.junit.After
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.math.BigDecimal
@@ -117,5 +121,39 @@ class UpholdBalanceRefreshTest {
 
         coVerify(exactly = 0) { upholdClient.getDashBalance() }
         assertFalse(viewModel.uiState.value.isUserLoggedIn)
+    }
+
+    @Test
+    fun `the portal resolves an undecryptable token as logged out`() = runTest {
+        val viewModel = portalViewModel()
+
+        assertFalse(viewModel.resolveLogin())
+        assertFalse(viewModel.uiState.value.isUserLoggedIn)
+    }
+
+    @Test
+    fun `a refresh cancelled while the prefs load leaves no refresh showing`() = runTest {
+        val viewModel = portalViewModel()
+        coEvery { upholdClient.loadPrefs() } coAnswers { awaitCancellation() }
+
+        val refresh = launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.refreshBalance() }
+        assertTrue(viewModel.uiState.value.isBalanceUpdating)
+        refresh.cancelAndJoin()
+
+        assertFalse(viewModel.uiState.value.isBalanceUpdating)
+    }
+
+    private fun portalViewModel(): UpholdViewModel {
+        val config = mockk<Configuration>(relaxed = true)
+        every { config.lastUpholdBalance } returns null
+        return UpholdViewModel(
+            upholdClient = upholdClient,
+            analytics = mockk(relaxed = true),
+            globalConfig = config,
+            walletUIConfig = mockk(relaxed = true),
+            topperClient = mockk(relaxed = true),
+            walletData = mockk(relaxed = true),
+            exchangeRatesProvider = mockk(relaxed = true)
+        )
     }
 }

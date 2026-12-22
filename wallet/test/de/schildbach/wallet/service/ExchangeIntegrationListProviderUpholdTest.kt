@@ -33,6 +33,7 @@ import org.dash.wallet.integrations.uphold.utils.UpholdConfig
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
 
@@ -80,5 +81,33 @@ class ExchangeIntegrationListProviderUpholdTest {
 
         assertEquals(1, uphold.size)
         assertFalse(uphold.single().isConnected)
+    }
+
+    @Test
+    fun `a cached address does not show Uphold as connected without a usable token`() = runTest {
+        val upholdClient = mockk<UpholdClient>()
+        // A 401 removed the token, but the address cached before it is still there.
+        every { upholdClient.isAuthenticated } returns false
+        coEvery { upholdClient.loadPrefs() } returns Unit
+
+        val upholdConfig = mockk<UpholdConfig>()
+        coEvery { upholdConfig.getCurrencyAddress(any()) } returns "XcachedAddress"
+        val coinbaseConfig = mockk<CoinbaseConfig>()
+        coEvery { coinbaseConfig.getCurrencyAddress(any()) } returns null
+        val coinBaseRepository = mockk<CoinBaseRepository>()
+        every { coinBaseRepository.isAuthenticated } returns false
+
+        val provider = ExchangeIntegrationListProvider(
+            coinBaseRepository,
+            coinbaseConfig,
+            upholdConfig,
+            Lazy { upholdClient }
+        )
+
+        val uphold = provider.getDepositAddresses("DASH").filter { it.id == "uphold" }
+
+        assertEquals(1, uphold.size)
+        assertFalse(uphold.single().isConnected)
+        assertNull(uphold.single().address)
     }
 }
