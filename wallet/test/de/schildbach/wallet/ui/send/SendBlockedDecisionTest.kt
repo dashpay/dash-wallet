@@ -113,4 +113,30 @@ class SendBlockedDecisionTest {
         assertFalse(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = lockedAfterResume, authorized = false))
         assertTrue(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = lockedAfterResume, authorized = true))
     }
+
+    // isNewSessionLock: when a PIN entered on the screen stops counting.
+
+    @Test
+    fun aSessionThatLocksWhileTheScreenExists_revokesTheScreensPin() {
+        assertTrue(isNewSessionLock(lockedAtLastCheck = false, lockedNow = true))
+    }
+
+    @Test
+    fun aPinEnteredAfterTheLock_isNotRevokedAgain_whileTheSessionStillReadsLocked() {
+        // The screen's own PIN leaves shouldLogout() true: every later read is locked, never new.
+        assertFalse(isNewSessionLock(lockedAtLastCheck = true, lockedNow = true))
+        // So the shortfall stays shown with that PIN.
+        assertTrue(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = true, authorized = true))
+    }
+
+    @Test
+    fun anUnlockThroughTheLockScreen_thenAnotherLock_revokesAgain() {
+        assertFalse(isNewSessionLock(lockedAtLastCheck = true, lockedNow = false))
+        assertTrue(isNewSessionLock(lockedAtLastCheck = false, lockedNow = true))
+    }
+
+    @Test
+    fun anUnlockedSession_neverRevokes() {
+        assertFalse(isNewSessionLock(lockedAtLastCheck = false, lockedNow = false))
+    }
 }
