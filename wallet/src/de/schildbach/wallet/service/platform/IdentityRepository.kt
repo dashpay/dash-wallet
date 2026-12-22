@@ -70,7 +70,6 @@ import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.identity.Identity
 import org.dashj.platform.sdk.platform.DomainDocument
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import java.util.ArrayList
 import java.util.Date
@@ -582,7 +581,7 @@ class IdentityRepositoryImpl @Inject constructor(
                     recordPrimary = username,
                     recordSecondary = usernameSecondary,
                     recoveredPrimary = recoveredPrimary,
-                    normalize = Names::normalizeString
+                    normalize = DpnsNames::normalizeLabel
                 )
                 // The record's primary is the name requested for this identity (a replacement
                 // in its vote or not landed yet) and recovery adopted another owned name: an
@@ -632,7 +631,7 @@ class IdentityRepositoryImpl @Inject constructor(
                         preorderSaltSecondary = blockchainIdentity.saltForUsername(recoveredPrimary, false)
                     }
                 } else {
-                    username = recoveredPrimary?.let { preferDisplayLabel(username, it, Names::normalizeString) }
+                    username = recoveredPrimary?.let { preferDisplayLabel(username, it, DpnsNames::normalizeLabel) }
                     if (blockchainIdentity.registrationStatus == IdentityStatus.REGISTERED) {
                         preorderSalt = blockchainIdentity.saltForUsername(blockchainIdentity.currentUsername!!, false)
                         usernameStatus = blockchainIdentity.statusOfUsername(blockchainIdentity.currentUsername!!)
@@ -653,7 +652,7 @@ class IdentityRepositoryImpl @Inject constructor(
                 // adopted the old secondary as primary): the record already has it right,
                 // primary and secondary, and must not end up with it twice.
                 val recoveredSecondaryIsRequestedPrimary = recoveredSecondary != null &&
-                    username?.let { Names.normalizeString(it) } == Names.normalizeString(recoveredSecondary)
+                    username?.let { DpnsNames.normalizeLabel(it) } == DpnsNames.normalizeLabel(recoveredSecondary)
                 if (recoveredSecondary != null && recoveredSecondaryIsRequestedPrimary && keptRequestedPrimary &&
                     blockchainIdentity.registrationStatus == IdentityStatus.REGISTERED
                 ) {
@@ -663,7 +662,7 @@ class IdentityRepositoryImpl @Inject constructor(
                     preorderSalt = blockchainIdentity.saltForUsername(recoveredSecondary, false)
                 }
                 recoveredSecondary?.takeUnless { recoveredSecondaryIsRequestedPrimary }?.let { name ->
-                    usernameSecondary = preferDisplayLabel(usernameSecondary, name, Names::normalizeString)
+                    usernameSecondary = preferDisplayLabel(usernameSecondary, name, DpnsNames::normalizeLabel)
                     usernameSecondaryStatus = blockchainIdentity.statusOfUsername(name)
                     log.info("creation: secondary username: {}, usernameSecondaryStatus = {}", name, usernameSecondaryStatus)
                     preorderSaltSecondary = blockchainIdentity.saltForUsername(name, false)
@@ -781,9 +780,9 @@ class IdentityRepositoryImpl @Inject constructor(
             // dashj either way.
             val nameDocuments = sdkUsernameQueries.searchDomainDocumentsOrNull(text, onlyExactUsername, limit)
                 ?: if (!onlyExactUsername) {
-                    platform.names.search(text, Names.DEFAULT_PARENT_DOMAIN, retrieveAll = false, limit = limit)
+                    platform.names.search(text, DpnsNames.DEFAULT_PARENT_DOMAIN, retrieveAll = false, limit = limit)
                 } else {
-                    val nameDocument = platform.names.get(text, Names.DEFAULT_PARENT_DOMAIN)
+                    val nameDocument = platform.names.get(text, DpnsNames.DEFAULT_PARENT_DOMAIN)
                     if (nameDocument != null) {
                         listOf(nameDocument)
                     } else {
@@ -837,9 +836,9 @@ class IdentityRepositoryImpl @Inject constructor(
                 if (documents.size == 1) {
                     filteredNameDocuments.addAll(documents)
                 } else {
-                    val hasContestedNames = documents.any { Names.isUsernameContestable(it.normalizedLabel) }
+                    val hasContestedNames = documents.any { DpnsNames.isUsernameContestable(it.normalizedLabel) }
                     documents.forEach { document ->
-                        if (Names.isUsernameContestable(document.normalizedLabel)) {
+                        if (DpnsNames.isUsernameContestable(document.normalizedLabel)) {
                             filteredNameDocuments.add(document)
                         } else if (!hasContestedNames) {
                             filteredNameDocuments.add(document)
@@ -897,7 +896,7 @@ class IdentityRepositoryImpl @Inject constructor(
 
             // TODO: this is only needed when Proofs don't sort results
             // This was added in v0.20
-            usernameSearchResults.sortBy { Names.normalizeString(it.username) }
+            usernameSearchResults.sortBy { DpnsNames.normalizeLabel(it.username) }
 
             return@withContext usernameSearchResults
         }
@@ -1321,7 +1320,7 @@ class IdentityRepositoryImpl @Inject constructor(
                     val username = preferDisplayLabel(
                         loadBlockchainIdentityBaseData().username,
                         recovered,
-                        Names::normalizeString
+                        DpnsNames::normalizeLabel
                     )
                     // recovery will only get the information and place it in the database
                     val profile = if (blockchainIdentity.params is DevNetParams) {
@@ -1346,7 +1345,7 @@ class IdentityRepositoryImpl @Inject constructor(
     }
 
     override suspend fun ownProfileUsername(ownedNames: Collection<String>): String? =
-        ownedRecordPrimary(loadBlockchainIdentityBaseData().username, ownedNames, Names::normalizeString)
+        ownedRecordPrimary(loadBlockchainIdentityBaseData().username, ownedNames, DpnsNames::normalizeLabel)
 
     override suspend fun updateDashPayProfile(dashPayProfile: DashPayProfile) {
         dashPayProfileDao.insert(dashPayProfile)
@@ -1425,6 +1424,6 @@ internal fun requestedPrimaryNotRecovered(
 ): Boolean {
     if (requested == null || recordPrimary == null || identityId == null) return false
     if (requested.identityIdBase58 != identityId) return false
-    val primary = Names.normalizeString(recordPrimary)
-    return Names.normalizeString(requested.username) == primary && Names.normalizeString(recoveredPrimary) != primary
+    val primary = DpnsNames.normalizeLabel(recordPrimary)
+    return DpnsNames.normalizeLabel(requested.username) == primary && DpnsNames.normalizeLabel(recoveredPrimary) != primary
 }

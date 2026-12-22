@@ -56,6 +56,7 @@ import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.service.PackageInfoProvider
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.ui.CreateUsernameActivity
 import de.schildbach.wallet.ui.EditProfileActivity
 import de.schildbach.wallet.ui.LockScreenActivity
@@ -86,7 +87,6 @@ import org.dash.wallet.common.ui.viewBinding
 import org.dash.wallet.common.util.observe
 import org.dash.wallet.common.util.readRetryDelayMs
 import org.dash.wallet.common.util.safeNavigate
-import org.dashj.platform.sdk.platform.Names
 import org.dashj.platform.dashpay.UsernameRequestStatus
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -759,7 +759,7 @@ class MoreFragment : Fragment(R.layout.fragment_more) {
                 profile.username,
                 identity?.activeUsername,
                 identity?.showSecondaryUsername == true,
-                Names::normalizeString
+                DpnsNames::normalizeLabel
             )
             if (profile.displayName.isNotEmpty()) {
                 binding.username1.text = profile.displayName

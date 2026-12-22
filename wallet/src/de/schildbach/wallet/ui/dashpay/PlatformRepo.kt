@@ -40,6 +40,7 @@ import de.schildbach.wallet.livedata.SeriousErrorListener
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.security.SecurityGuardException
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.IdentityKeyChainBackfill
 import de.schildbach.wallet.service.platform.IdentityKeyChainBackfillException
 import de.schildbach.wallet.service.platform.PlatformService
@@ -80,7 +81,6 @@ import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.identity.Identity
 import org.dashj.platform.dpp.voting.Contenders
 import org.dashj.platform.sdk.platform.DomainDocument
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import java.util.*
@@ -207,7 +207,7 @@ class PlatformRepo @Inject constructor(
         // unchanged dashj-platform path below.
         sdkUsernameQueries.getUsernameOrNull(username)?.let { return it }
         return try {
-            val nameDocument = platform.names.get(Names.normalizeString(username))
+            val nameDocument = platform.names.get(DpnsNames.normalizeLabel(username))
             Resource.success(nameDocument)
         } catch (e: Exception) {
             Resource.error(e.localizedMessage!!, null)
@@ -252,7 +252,7 @@ class PlatformRepo @Inject constructor(
         // unchanged dashj-platform path below.
         sdkVotingQueries.getVoteContendersOrNull(username)?.let { return it }
         val watch = Stopwatch.createStarted()
-        val contenders = platform.names.getVoteContenders(Names.normalizeString(username))
+        val contenders = platform.names.getVoteContenders(DpnsNames.normalizeLabel(username))
         log.info("getVoteContenders took {}", watch)
         return contenders
     }
@@ -550,10 +550,10 @@ class PlatformRepo @Inject constructor(
             val labels = sdkUsernameQueries.recoveryLabels(uniqueIdentifier)
             // The SDK projection has no creation timestamps. Retain an owned primary
             // within the preferred set, then use the first result in index order.
-            val candidates = labels.filter { Names.isUsernameContestable(it) }.ifEmpty { labels }
+            val candidates = labels.filter { DpnsNames.isUsernameContestable(it) }.ifEmpty { labels }
             val primary = candidates.firstOrNull { it == primaryUsername } ?: candidates.firstOrNull()
             val secondary = labels.firstOrNull {
-                primary != null && it != primary && !Names.isUsernameContestable(it) && it.contains(primary)
+                primary != null && it != primary && !DpnsNames.isUsernameContestable(it) && it.contains(primary)
             }
             labels.forEach { usernameStatuses[it] = UsernameInfo(null, UsernameStatus.CONFIRMED, it) }
             primaryUsername = primary
@@ -593,14 +593,14 @@ class PlatformRepo @Inject constructor(
     }
 
     /**
-     * The local contact data of the user whose username normalizes ([Names.normalizeString]) to
+     * The local contact data of the user whose username normalizes ([DpnsNames.normalizeLabel]) to
      * [normalizedUsername], or null. A profile keeps the display label (e.g. "Alice"), while a
      * payment link may carry the normalized one ("a1ice"): the exact match is tried first, then
      * the stored profiles are compared by their normalized names.
      */
     suspend fun localContactByNormalizedUsername(normalizedUsername: String): UsernameSearchResult? {
         val profile = dashPayProfileDao.loadByUsername(normalizedUsername)
-            ?: dashPayProfileDao.loadAll().firstOrNull { Names.normalizeString(it.username) == normalizedUsername }
+            ?: dashPayProfileDao.loadAll().firstOrNull { DpnsNames.normalizeLabel(it.username) == normalizedUsername }
         return loadContactRequestsAndReturn(profile)
     }
 

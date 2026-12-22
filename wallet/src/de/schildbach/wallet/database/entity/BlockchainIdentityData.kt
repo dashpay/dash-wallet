@@ -27,13 +27,13 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.google.common.base.Stopwatch
 import de.schildbach.wallet.data.InvitationLinkData
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.PendingNameOnlyRetry
 import de.schildbach.wallet.service.platform.PlatformService
 import de.schildbach.wallet.service.platform.RequestedNameContext
 import de.schildbach.wallet.service.platform.RequestedNameJournal
 import de.schildbach.wallet.service.platform.VerifyLinkObligation
 import de.schildbach.wallet.service.platform.VerifyLinkObligationStore
-import org.dashj.platform.sdk.platform.Names
 import de.schildbach.wallet.service.platform.recoverySeedRecord
 import de.schildbach.wallet.service.platform.serializeIdentityToleratingContractBounds
 import kotlinx.coroutines.flow.Flow
@@ -611,7 +611,7 @@ open class BlockchainIdentityConfig @Inject constructor(
         context.dataStore.edit { prefs ->
             val pending = verifyObligationIn(prefs) ?: return@edit
             if (pending.identityIdBase58 != identityIdBase58 ||
-                pending.normalizedLabel != Names.normalizeString(label)
+                pending.normalizedLabel != DpnsNames.normalizeLabel(label)
             ) {
                 return@edit
             }

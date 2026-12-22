@@ -101,7 +101,6 @@ import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.voting.ContestedDocumentResourceVotePoll
 import org.dashj.platform.sdk.platform.DomainDocument
-import org.dashj.platform.sdk.platform.Names
 import org.dashj.platform.wallet.IdentityVerify
 import org.dashj.platform.wallet.TxMetadataItem
 import org.dash.wallet.common.data.TxId
@@ -1759,7 +1758,7 @@ class PlatformSynchronizationService @Inject constructor(
 
                     val shouldAddName = when {
                         otherNames.isEmpty() -> true
-                        Names.isUsernameContestable(name) -> true
+                        DpnsNames.isUsernameContestable(name) -> true
                         else -> {
                             !otherNames.keys.any { name.contains(it) }
                         }
@@ -1832,8 +1831,8 @@ class PlatformSynchronizationService @Inject constructor(
             val owned = nameDocuments.filter { it.ownerId == ownId }
             if (owned.isEmpty()) return
             val chosen = identityRepository.ownProfileUsername(owned.map { it.label }) ?: return
-            val normalized = Names.normalizeString(chosen)
-            owned.firstOrNull { Names.normalizeString(it.label) == normalized }?.let { nameById[ownId] = it }
+            val normalized = DpnsNames.normalizeLabel(chosen)
+            owned.firstOrNull { DpnsNames.normalizeLabel(it.label) == normalized }?.let { nameById[ownId] = it }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

@@ -21,6 +21,7 @@ import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.security.SecurityFunctions
 import de.schildbach.wallet.security.SecurityGuard
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.service.platform.uniqueIdStringOrNull
@@ -73,7 +74,6 @@ import org.dashj.platform.dpp.errors.concensus.basic.identity.IdentityAssetLockT
 import org.dashj.platform.dpp.errors.concensus.basic.identity.InvalidInstantAssetLockProofSignatureException
 import org.dashj.platform.dpp.identity.Identity
 import org.dashj.platform.sdk.platform.DomainDocument
-import org.dashj.platform.sdk.platform.Names
 import org.dashj.platform.wallet.IdentityVerify
 import org.slf4j.LoggerFactory
 import java.util.concurrent.TimeUnit
@@ -169,7 +169,7 @@ internal fun isDualPrimaryClobbered(primary: String?, secondary: String?): Boole
             // vs "brimoztest3") passed the raw equality above unnoticed
             // (S21 2026-08-18). Compare normalized forms too.
             runCatching {
-                Names.normalizeString(primary) == Names.normalizeString(secondary)
+                DpnsNames.normalizeLabel(primary) == DpnsNames.normalizeLabel(secondary)
             }.getOrDefault(false)
         )
 
@@ -690,7 +690,7 @@ class CreateIdentityService : LifecycleService() {
             } else {
                 // don't use platformRepo.getIdentityBalance() because platformRepo.blockchainIdentity is not initialized
                 val balanceInfo = blockchainIdentityData.identity?.let { platformRepo.getIdentityBalance(it.id) }
-                val contestable = Names.isUsernameContestable(blockchainIdentityData.username!!)
+                val contestable = DpnsNames.isUsernameContestable(blockchainIdentityData.username!!)
                 // The protocol version is only consulted for a CONTESTED name, and strictly
                 // (ContestedUsernameFees.resolved) only once a top-up is actually about to be
                 // built: a non-contested resume has a fixed fee, and a resume whose identity
@@ -1406,7 +1406,7 @@ class CreateIdentityService : LifecycleService() {
         addInviteUserAlert()
 
         // check for contested username
-        if (Names.isUsernameContestable(blockchainIdentityData.username!!)) {
+        if (DpnsNames.isUsernameContestable(blockchainIdentityData.username!!)) {
             // get the createdAt date to estimate 2 week voting period
             // check that this username is contested and up for a vote
             // save the verification link in a new document
@@ -1435,7 +1435,7 @@ class CreateIdentityService : LifecycleService() {
                     UsernameRequest(
                         UsernameRequest.getRequestId(blockchainIdentity.uniqueIdString, blockchainIdentityData.username!!),
                         blockchainIdentityData.username!!,
-                        Names.normalizeString(blockchainIdentityData.username!!),
+                        DpnsNames.normalizeLabel(blockchainIdentityData.username!!),
                         document.createdAt!!,
                         blockchainIdentity.uniqueIdString,
                         blockchainIdentityData.verificationLink,
@@ -1639,10 +1639,10 @@ class CreateIdentityService : LifecycleService() {
                     advanceRecordForSdkDpnsBroadcast(
                         blockchainIdentityData,
                         usernameType,
-                        contestable = Names.isUsernameContestable(username)
+                        contestable = DpnsNames.isUsernameContestable(username)
                     )
                     blockchainIdentity.usernameStatuses[username]?.let { info ->
-                        if (!Names.isUsernameContestable(username)) {
+                        if (!DpnsNames.isUsernameContestable(username)) {
                             info.usernameStatus = UsernameStatus.CONFIRMED
                         }
                     }
@@ -2110,7 +2110,7 @@ class CreateIdentityService : LifecycleService() {
  * Delegates the normalization/blank-filtering to
  * [de.schildbach.wallet.service.platform.work.contestedNameCandidates] (the
  * restore path's helper) so both paths fold names with the same real
- * `Names.normalizeString`; the second call exists only because the creation
+ * `DpnsNames.normalizeLabel`; the second call exists only because the creation
  * path has TWO requested labels (primary + the dual-username secondary) where
  * the restore path has one.
  */

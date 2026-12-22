@@ -29,6 +29,7 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.UsernameRequest
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
@@ -51,7 +52,6 @@ import org.dashj.platform.dashpay.UsernameStatus
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.identity.Identity
 import org.dashj.platform.sdk.platform.DomainDocument
-import org.dashj.platform.sdk.platform.Names
 import org.dashj.platform.wallet.IdentityVerify
 import org.slf4j.LoggerFactory
 import java.util.concurrent.TimeUnit
@@ -394,7 +394,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
             }
 
             var foundContestedNameInVotingPeriod = false
-            val maybeDualUsernames = blockchainIdentity.currentUsername != null && !Names.isUsernameContestable(blockchainIdentity.currentUsername!!)
+            val maybeDualUsernames = blockchainIdentity.currentUsername != null && !DpnsNames.isUsernameContestable(blockchainIdentity.currentUsername!!)
             val instantUsername = blockchainIdentity.currentUsername
             // dashj's recoverUsernames() keys the recovered name on its
             // DPNS-NORMALIZED label ("c0ntested1"); for a contested name that
@@ -409,7 +409,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
             // document and restores the DISPLAY .label (and the request row),
             // while the normalized form stays the lookup key everywhere else.
             val currentIsContestable = blockchainIdentity.currentUsername
-                ?.let { Names.isUsernameContestable(it) } == true
+                ?.let { DpnsNames.isUsernameContestable(it) } == true
             if (blockchainIdentity.currentUsername == null || maybeDualUsernames || currentIsContestable) {
                 identityRepository.updateIdentityCreationState(blockchainIdentityData, IdentityCreationState.REQUESTED_NAME_CHECKING)
 
@@ -902,7 +902,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
 
     /**
      * Every name this identity could possibly be a CONTENDER for, DPNS-normalized
-     * (`Names.normalizeString`: lowercase, o→0, i/l→1 — the exact key the contested
+     * (`DpnsNames.normalizeLabel`: lowercase, o→0, i/l→1 — the exact key the contested
      * index and every `getVoteContenders` query use, and idempotent, so re-applying
      * it to an already-normalized index entry is a no-op).
      *
@@ -941,7 +941,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
 /**
  * Pure half of [RestoreIdentityWorker.ownContestedCandidates] — see its KDoc for
  * why the candidate set is exactly this. Every entry is DPNS-normalized with the
- * real `Names.normalizeString` (lowercase, o→0, i/l→1), the key the contested
+ * real `DpnsNames.normalizeLabel` (lowercase, o→0, i/l→1), the key the contested
  * index and `getVoteContenders` both use; it is idempotent, so an already-
  * normalized value passes through unchanged.
  */
@@ -955,7 +955,7 @@ internal fun contestedNameCandidates(
     listOfNotNull(currentUsername, primaryUsername, secondaryUsername, requestedLabel) + usernameStatusKeys
     )
     .filter { it.isNotBlank() }
-    .map { Names.normalizeString(it) }
+    .map { DpnsNames.normalizeLabel(it) }
     .toSet()
 
 /**
@@ -974,7 +974,7 @@ internal fun isOwnContestedCandidate(
     candidates: Set<String>,
     maybeDualUsernames: Boolean,
     instantUsername: String?
-): Boolean = candidates.contains(Names.normalizeString(name)) ||
+): Boolean = candidates.contains(DpnsNames.normalizeLabel(name)) ||
     (maybeDualUsernames && instantUsername?.contains(name) == true)
 
 /**
@@ -1010,7 +1010,7 @@ internal fun isOwnContestedCandidate(
 internal fun contestedNameListsCanMatch(
     targetedScan: Boolean,
     ownCandidateNames: Set<String>
-): Boolean = !targetedScan || ownCandidateNames.any { Names.isUsernameContestable(it) }
+): Boolean = !targetedScan || ownCandidateNames.any { DpnsNames.isUsernameContestable(it) }
 
 /**
  * Is the re-registration guard in [RestoreIdentityWorker] worth a vote-state query
@@ -1025,7 +1025,7 @@ internal fun contestedNameListsCanMatch(
  * Blank/absent label means there is nothing to re-register at all.
  */
 internal fun contestedReregistrationCheckApplies(requestedLabel: String?): Boolean =
-    !requestedLabel.isNullOrBlank() && Names.isUsernameContestable(requestedLabel)
+    !requestedLabel.isNullOrBlank() && DpnsNames.isUsernameContestable(requestedLabel)
 
 /**
  * Is [ownIdentityId] one of the [contenderIds] for a contested name?

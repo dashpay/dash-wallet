@@ -27,6 +27,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.entity.DashPayProfile
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.ui.dashpay.EditProfileViewModel
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -41,7 +42,6 @@ import org.bitcoinj.crypto.KeyCrypterException
 import org.bouncycastle.crypto.params.KeyParameter
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.ui.avatar.ProfilePictureHelper
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.io.IOException
@@ -190,7 +190,7 @@ class UpdateProfileWorker @AssistedInject constructor(
                 preferDisplayLabel(
                     identityRepository.getLocalUserProfile()?.username,
                     recoveredUsername,
-                    Names::normalizeString
+                    DpnsNames::normalizeLabel
                 ),
                 displayName,
                 publicMessage,

@@ -33,7 +33,7 @@ import org.junit.Test
  * is absent from the DPNS unique index until its vote resolves, so it reads as
  * "not taken".
  *
- * Uses the REAL `Names.normalizeString`, so the homoglyph fold (o→0, i/l→1,
+ * Uses the REAL `DpnsNames.normalizeLabel`, so the homoglyph fold (o→0, i/l→1,
  * lowercase) is genuinely exercised — that fold is what the contract's unique
  * index keys on, so two names that differ only by a homoglyph are ONE name.
  */

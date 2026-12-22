@@ -32,6 +32,7 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.livedata.Status
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.PlatformHealth
 import de.schildbach.wallet.service.platform.PlatformHealthProbe
 import de.schildbach.wallet.service.platform.TopUpRepository
@@ -91,7 +92,6 @@ import org.dashj.platform.dashpay.UsernameRequestStatus
 import org.dashj.platform.dashpay.UsernameStatus
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.sdk.platform.DomainDocument
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import kotlin.math.max
@@ -622,7 +622,7 @@ class RequestUserNameViewModel @Inject constructor(
      */
     private fun requiredShieldedDenomination(): Dash {
         val contestable = lastGateUsername?.let {
-            runCatching { Names.isUsernameContestable(it) }.getOrDefault(false)
+            runCatching { DpnsNames.isUsernameContestable(it) }.getOrDefault(false)
         } ?: false
         val fee = if (contestable) _contestedFees.value.contested else Constants.DASH_PAY_FEE
         return shieldedIdentityFundingRequirement(Dash(fee.value))
@@ -919,7 +919,7 @@ class RequestUserNameViewModel @Inject constructor(
                         _myUsernameRequest.value = UsernameRequest(
                             UsernameRequest.getRequestId(identityData.userId!!, requestedUserName!!),
                             requestedUserName!!,
-                            Names.normalizeString(requestedUserName!!),
+                            DpnsNames.normalizeLabel(requestedUserName!!),
                             identityData.votingPeriodStart ?: -1L,
                             identityData.userId!!,
                             identityData.verificationLink ?: "",
@@ -1215,7 +1215,7 @@ class RequestUserNameViewModel @Inject constructor(
         // approved instead of dead-ending in the shielded preflight
         // (QA Mo-973; see effectivePaymentSource).
         val submitSource = effectivePaymentSource(
-            submission.username?.let { Names.isUsernameContestable(it) } ?: false
+            submission.username?.let { DpnsNames.isUsernameContestable(it) } ?: false
         )
         // After the cutover an identity that already exists on chain gets ONLY its name
         // retried: the legacy reuse path below resets it to NONE and looks for a dashj
@@ -1832,7 +1832,7 @@ class RequestUserNameViewModel @Inject constructor(
     private fun recomputeBalanceGate() {
         val username = lastGateUsername ?: return
         val contestable = try {
-            Names.isUsernameContestable(username)
+            DpnsNames.isUsernameContestable(username)
         } catch (e: Exception) {
             return
         }
@@ -1856,7 +1856,7 @@ class RequestUserNameViewModel @Inject constructor(
     fun checkUsernameValid(username: String, usernameType: UsernameType): Boolean {
         val validLength = validateUsernameSize(username, usernameType)
         val (validCharacters, startOrEndWithHyphen) = validateUsernameCharacters(username)
-        val contestable = Names.isUsernameContestable(username)
+        val contestable = DpnsNames.isUsernameContestable(username)
 
         // MO-973 report 3: the instant (secondary) screen PRE-FILLS the input with
         // the contested primary and only enforces `startsWith(primary)` — nothing
@@ -1909,7 +1909,7 @@ class RequestUserNameViewModel @Inject constructor(
 
     @Throws(NullPointerException::class)
     fun isUsernameContestable(): Boolean {
-        return Names.isUsernameContestable(requestedUserName!!)
+        return DpnsNames.isUsernameContestable(requestedUserName!!)
     }
 
     /**
@@ -2025,7 +2025,7 @@ class RequestUserNameViewModel @Inject constructor(
  * primary and expects a suffix (contested `gffh` + instant `gffh-2`), but nothing
  * required the suffix to be there.
  *
- * Compared on the DPNS-NORMALIZED label (`Names.normalizeString`: lowercase,
+ * Compared on the DPNS-NORMALIZED label (`DpnsNames.normalizeLabel`: lowercase,
  * o→0, i/l→1) because that, not the typed text, is what the contract's unique
  * index keys on — `asdo` and `asd0` are the same name to DPNS and must collide
  * here too.
@@ -2059,7 +2059,7 @@ internal fun usernameCheckResultIsCurrent(checkedToken: Long, currentToken: Long
 
 internal fun secondaryNameCollidesWithPrimary(secondary: String, primary: String?): Boolean =
     !primary.isNullOrBlank() && secondary.isNotBlank() &&
-        Names.normalizeString(secondary) == Names.normalizeString(primary)
+        DpnsNames.normalizeLabel(secondary) == DpnsNames.normalizeLabel(primary)
 
 /** What the Verify button of the request flow does; see [verifyRoute]. */
 internal enum class VerifyRoute { SUBMIT_NEW, SUBMIT_REPLACEMENT, UPDATE_EXISTING_REQUEST }
@@ -2081,7 +2081,7 @@ internal fun verifyRoute(identity: BlockchainIdentityData?, requestedUsername: S
     val lostOrLocked = identity.usernameRequested == UsernameRequestStatus.LOST_VOTE ||
         identity.usernameRequested == UsernameRequestStatus.LOCKED
     val sameName = requestedUsername != null && identity.username != null &&
-        Names.normalizeString(requestedUsername) == Names.normalizeString(identity.username!!)
+        DpnsNames.normalizeLabel(requestedUsername) == DpnsNames.normalizeLabel(identity.username!!)
     return if (lostOrLocked || identity.creationStateErrorMessage != null || !sameName) {
         VerifyRoute.SUBMIT_REPLACEMENT
     } else {
