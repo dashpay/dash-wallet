@@ -383,6 +383,30 @@ internal fun needsFeeRecovery(record: L1TxUiRecord): Boolean =
         (record.direction == L1TxUiDirection.OUTGOING || record.direction == L1TxUiDirection.INTERNAL)
 
 /**
+ * A Standard OUTGOING [record] whose net is exactly its fee, served as the
+ * self-transfer it is. A known fee is the wallet's own only when every input
+ * was ours ([recoveredFeeDuffs]), and then `net = −fee` leaves no output value
+ * outside the wallet. The SDK stores such a tx OUTGOING when its input and its
+ * outputs sit in different accounts (a DashPay-received coin sent to one of
+ * the wallet's own addresses: the receiving account has no change chain).
+ * Applied to every record the walker serves, so the history row, the detail
+ * screen and the CSV export agree. Not persisted: it is recomputed from the
+ * stored net and fee on every read. Pure — host-testable.
+ */
+internal fun feeOnlySendAsInternal(record: L1TxUiRecord, typeKind: Int): L1TxUiRecord {
+    val fee = record.feeDuffs ?: return record
+    return if (typeKind == TX_TYPE_KIND_STANDARD &&
+        record.direction == L1TxUiDirection.OUTGOING &&
+        fee > 0L &&
+        record.netAmountDuffs == -fee
+    ) {
+        record.copy(direction = L1TxUiDirection.INTERNAL)
+    } else {
+        record
+    }
+}
+
+/**
  * Rust `TransactionType` discriminant for a classic (Standard) transaction —
  * the main kind [reattributeIncomingRecord] is applied to; asset locks are
  * admitted only in their known-bad shapes ([TX_TYPE_KIND_ASSET_LOCK]). Other
@@ -862,7 +886,9 @@ internal class SdkTxStoreWalker(
      * self-heals) are unchanged.
      */
     private fun reattributed(rows: List<RecordRow>): List<L1TxUiRecord> =
-        withRecoveredFees(rows, reattributedStored(rows))
+        withRecoveredFees(rows, reattributedStored(rows)).mapIndexed { i, record ->
+            feeOnlySendAsInternal(record, rows[i].typeKind)
+        }
 
     /**
      * Fill the fee the store left NULL ([needsFeeRecovery]) on [records]

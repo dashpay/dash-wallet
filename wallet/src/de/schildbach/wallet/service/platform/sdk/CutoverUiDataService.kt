@@ -6133,7 +6133,7 @@ class CutoverUiDataService internal constructor(
                             // per-account record stays per-account: the SDK
                             // store's wallet-wide record re-stamps the row on
                             // the next snapshot pass (a self-transfer by its
-                            // net == −fee, see syncDisplayCache).
+                            // net == −fee, see [feeOnlySendAsInternal]).
                             log.info(
                                 "tx {} touched two accounts but is not a proved self-transfer " +
                                     "(outgoing {} + incoming {} = {} duffs) — left to the store's record",
@@ -6829,22 +6829,18 @@ class CutoverUiDataService internal constructor(
                 emptyMap()
             }
 
-            // Self-transfers the definitive feed can show, and sends the old
-            // both-siblings rule labelled "Internal" (it took any two-account tx
-            // for a self-transfer). Definitive feed only; never contact or
-            // asset-lock rows, nor grouped ones.
-            // - An OUTGOING record whose net is exactly −fee IS a self-transfer:
-            //   with every input ours (the fee is the wallet's only when it is),
-            //   net = −fee leaves no output value outside the wallet. It plans as
-            //   INTERNAL, which re-shapes a plain row ("Sent 0") to "Internal" —
-            //   the case the event path could not prove in time.
-            // - A cached "Internal" row with any other OUTGOING record is asked
+            // Sends the old both-siblings rule labelled "Internal" (it took any
+            // two-account tx for a self-transfer). Definitive feed only; never
+            // contact or asset-lock rows, nor grouped ones. A self-transfer the
+            // event path could not prove in time needs nothing here: the walker
+            // serves an OUTGOING record whose net is exactly −fee as INTERNAL
+            // ([feeOnlySendAsInternal]), which re-shapes its plain row.
+            // - A cached "Internal" row with an OUTGOING record is asked
             //   [resolveSelfTransfer]: disproved, it is re-stamped as the send it
             //   is ([provenSendTxids]); proved, it is not asked again
             //   ([provenSelfTransferTxids]); unanswered, nothing changes and the
             //   next pass asks again.
             val provenSendTxids = HashSet<String>()
-            val feeOnlyOutgoing = HashSet<String>()
             if (!fromEngineEvent) {
                 val internalTitle = resolveString(R.string.transaction_row_status_sent_internally)
                 for (record in records) {
@@ -6852,11 +6848,6 @@ class CutoverUiDataService internal constructor(
                     if (record.direction != L1TxUiDirection.OUTGOING ||
                         txid in grouped || kindByTxid[txid] != null || txid in contactByTxid
                     ) {
-                        continue
-                    }
-                    val fee = record.feeDuffs
-                    if (fee != null && fee > 0L && record.netAmountDuffs == -fee) {
-                        feeOnlyOutgoing += txid
                         continue
                     }
                     val row = existing[txid] ?: continue
@@ -6878,16 +6869,8 @@ class CutoverUiDataService internal constructor(
                     }
                 }
             }
-            val planRecords = if (feeOnlyOutgoing.isEmpty()) {
-                records
-            } else {
-                records.map {
-                    if (it.txidHex in feeOnlyOutgoing) it.copy(direction = L1TxUiDirection.INTERNAL) else it
-                }
-            }
-
             val plan = planL1DisplaySync(
-                planRecords, existing, grouped, resolveString, nowMs(),
+                records, existing, grouped, resolveString, nowMs(),
                 incomingFiatCode = fiat?.currencyCode,
                 incomingFiatValue = fiat?.value,
                 kindByTxid = kindByTxid,

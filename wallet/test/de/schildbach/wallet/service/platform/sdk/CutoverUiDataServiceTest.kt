@@ -5958,11 +5958,12 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
-    fun engineEvent_unprovableSiblingPair_theFeeOnlySnapshotRecordMakesItInternal() = runTest {
+    fun engineEvent_unprovableSiblingPair_theWalkersInternalRecordReshapesTheRow() = runTest {
         // A genuine self-transfer whose raw tx is not in the SDK store yet when
         // the pair arrives: the row stays the first sibling's until the store's
-        // record lands, whose net of exactly −fee proves the self-transfer —
-        // no in-memory marker, so a restart in between changes nothing.
+        // record lands. The SDK stores it OUTGOING with a net of exactly −fee,
+        // which the walker serves as INTERNAL ([feeOnlySendAsInternal]) — no
+        // in-memory marker, so a restart in between changes nothing.
         val txid = displayHex(34)
         val store = mutableMapOf<String, TxDisplayCacheEntry>()
         val displayDao = statefulDisplayDao(store)
@@ -5986,7 +5987,7 @@ class CutoverUiDataServiceTest {
         runCurrent()
         assertEquals(resolve(R.string.transaction_row_status_sending), store.getValue(txid).title)
 
-        source.records.value = listOf(record(firstByte = 34, net = -146L, fee = 146L, context = 1, direction = 1))
+        source.records.value = listOf(record(firstByte = 34, net = -146L, fee = 146L, context = 1, direction = 2))
         runCurrent()
         val row = store.getValue(txid)
         assertEquals(resolve(R.string.transaction_row_status_sent_internally), row.title)
