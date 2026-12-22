@@ -28,6 +28,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -260,6 +261,29 @@ class SdkVotingQueriesTest {
         source.result = { error("unknown quorum") }
         assertTrue(runCatching { reads.recoveryContestedNames() }.isFailure)
         assertTrue(runCatching { reads.recoveryContenders("oxford") }.isFailure)
+    }
+
+    @Test
+    fun recoveryRejectsAFullPageEvenWhenEveryContenderIsValid() {
+        fun page(size: Int): String {
+            val rows = (1..size).joinToString(",") { index ->
+                val id = Identifier.from(ByteArray(32) { index.toByte() })
+                """{"identity_id":"$id","vote_count":1}"""
+            }
+            return """{"contenders":[$rows]}"""
+        }
+
+        val source = FakeSource { page(99) }
+        val reads = queries(source)
+        assertEquals(99, runBlocking { reads.recoveryContenders("alice") }.map.size)
+        assertEquals(100, source.count)
+
+        source.result = { page(100) }
+        assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContenders("alice") } }
+        assertEquals(100, source.count)
+        // The display path can still show the same 100 distinct, valid rows.
+        assertEquals(100, reads.getVoteContendersOrNull("alice")!!.map.size)
+        assertEquals(0, source.count)
     }
 
     private fun config(enabled: Boolean): DashPayConfig = mockk {

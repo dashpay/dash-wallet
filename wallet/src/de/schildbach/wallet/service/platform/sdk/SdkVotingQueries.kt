@@ -37,6 +37,9 @@ import java.util.Optional
 import javax.inject.Inject
 import javax.inject.Singleton
 
+// Both SDK voting queries return a single page without a continuation cursor.
+private const val RECOVERY_PAGE_LIMIT = 100
+
 /**
  * Seam over the Kotlin SDK's native contested-resource vote-state query
  * (`sdk.voting.contestedResourceVoteState`), so the mapping/orchestration in
@@ -125,8 +128,8 @@ object SdkVotingMapping {
 
     /**
      * Map a vote-state payload to dashj [Contenders], or null if the JSON is
-     * malformed (caller falls back to dashj). Contender entries missing
-     * required fields are skipped defensively.
+     * malformed. Ordinary reads skip invalid entries. Recovery requires a
+     * complete, untruncated list before it can conclude an identity is absent.
      *
      * The winner pair's [BlockInfo] is filled from `block_info` when present;
      * the epoch (not reported by the FFI) is a zero placeholder — no wallet
@@ -158,8 +161,11 @@ object SdkVotingMapping {
             map[identifier] = ContenderWithSerializedDocument(identifier, serializedDocument, votes)
         }
 
-        // A dropped contender could make recovery submit the same name again.
-        if (requireComplete && contendersElement?.asJsonArray?.size() != map.size) return null
+        if (requireComplete) {
+            // A full page can omit this wallet's entry even when every returned row is valid.
+            val rows = contendersElement?.asJsonArray?.size() ?: return null
+            if (rows >= RECOVERY_PAGE_LIMIT || rows != map.size) return null
+        }
         val winner = winnerFromJson(root) ?: return null
 
         return Contenders(
@@ -311,13 +317,12 @@ class SdkVotingQueries internal constructor(
     /** The FFI returns NoData for a proved empty index and currently exposes no page cursor. */
     internal suspend fun recoveryContestedNames(): List<String> {
         val contract = checkNotNull(dpnsContractId()).toString()
-        val limit = 100
         val response = checkNotNull(boundedSdkPlatformQuery("voting.contestedResources") {
-            source.contestedNames(contract, limit)
+            source.contestedNames(contract, RECOVERY_PAGE_LIMIT)
         }) { "Devnet contested-name lookup timed out" }
         val json = response.orElse(null) ?: return emptyList()
         val rows = JsonParser.parseString(json).asJsonArray
-        check(rows.size() < limit) { "Devnet contested-name index may be incomplete" }
+        check(rows.size() < RECOVERY_PAGE_LIMIT) { "Devnet contested-name index may be incomplete" }
         return rows.map {
             val value = it.asJsonObject.get("id").asJsonPrimitive
             check(value.isString && value.asString.isNotBlank()) { "Invalid contested name" }
@@ -344,7 +349,7 @@ class SdkVotingQueries internal constructor(
                 indexValuesJson = indexValuesJson(normalized),
                 resultType = RESULT_TYPE_DOCUMENTS_AND_VOTE_TALLY,
                 allowIncludeLockedAndAbstaining = true,
-                count = 0
+                count = if (requireComplete) RECOVERY_PAGE_LIMIT else 0
             )
         } ?: return null
         // The SDK's own null still means "definitively no contenders" (dashj
@@ -352,7 +357,7 @@ class SdkVotingQueries internal constructor(
         val json = payload.orElse(null) ?: return SdkVotingMapping.emptyContenders()
         val contenders = SdkVotingMapping.contendersFromVoteStateJson(json, requireComplete)
         if (contenders == null) {
-            log.warn("SDK vote-state returned malformed payload; falling back to dashj")
+            log.warn("SDK vote-state response is malformed or incomplete")
         }
         return contenders
     }
