@@ -212,6 +212,45 @@ class TxMetadataRestoreTest {
     }
 
     @Test
+    fun historicalSweepKeepsNewerMemoClearWhenOlderNoteIsImportedLast() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
+            .allowMainThreadQueries().build()
+        try {
+            val rows = db.transactionMetadataDao()
+            val docs = db.transactionMetadataDocumentDao()
+            val queue = db.transactionMetadataCacheDao()
+            val provider = WalletTransactionMetadataProvider(
+                rows, db.addressMetadataDao(), db.iconBitmapDao(), mockk { every { wallet } returns null },
+                db.giftCardDao(), db.transactionRecordsDao(), db.swapOrderDao(), queue, docs, config, mockk()
+            )
+            val restore = TxMetadataRestore(provider, queue, docs)
+            val id = TxId.of("historical".toByteArray())
+            rows.insert(TransactionMetadata(id, 1, Coin.ZERO, TransactionCategory.Sent))
+            // A prior import puts both missing documents behind the incremental window.
+            docs.insert(TransactionMetadataDocument("recent", 200, id, service = "control"))
+            val note = SdkTxMetadataDocument("note", 115, 115, 1, 1, byteArrayOf())
+            val clear = SdkTxMetadataDocument("clear", 120, 120, 1, 1, byteArrayOf())
+            restore.restore("owner", config) { since, _ ->
+                assertEquals(0L, since)
+                // Search returns ascending timestamps. Historical import visits the clear first.
+                linkedMapOf(
+                    note to listOf(TxMetadataItem(id.bytes.reversedArray(), memo = "old")),
+                    clear to listOf(TxMetadataItem(id.bytes.reversedArray(), memo = ""))
+                )
+            }
+            assertEquals(2, restore.status.value.applied)
+            assertEquals(1, docs.count(note.id))
+            assertEquals(1, docs.count(clear.id))
+            assertEquals(120L, docs.lastMemoTimestamp(id))
+            assertEquals("", docs.getTransactionMemo(id))
+            assertEquals("", rows.load(id)?.memo)
+            assertTrue(queue.load().isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun clearedMemoSurvivesRefreshAndOnlyANewerEditCanReplaceIt() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
             .allowMainThreadQueries().build()

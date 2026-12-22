@@ -129,13 +129,15 @@ internal suspend fun readTxMetadataPages(
     val order = """[{"field":"${'$'}updatedAt","ascending":true}]"""
     val fetched = mutableListOf<SdkTxMetadataDocument>()
     val seen = mutableSetOf<String>()
+    // Every row advances pagination. Only a parsed row satisfies a journaled retry.
+    val pendingRetries = progress?.retryIds.orEmpty().toMutableSet()
     var startAfter: String? = null
     while (true) {
         currentCoroutineContext().ensureActive()
         val response = search(where, order, PAGE_SIZE, startAfter)
         val page = JsonParser.parseString(checkNotNull(response) { "Missing txMetadata search response" })
             .asJsonObject.getAsJsonArray("documents")
-        val before = fetched.size
+        var unreadable = 0
         for (entry in page) {
             val row = entry.asJsonObject
             val id = row.get("\$id").asString
@@ -146,19 +148,24 @@ internal suspend fun readTxMetadataPages(
                 progress?.observeTimestamp(updated)
                 row.toMetadataDocument(id, updated)
             }
-            if (doc != null) fetched.add(doc) else progress?.unreadableIds?.add(id)
+            if (doc != null) {
+                fetched.add(doc)
+                pendingRetries.remove(id)
+            } else if (id !in pendingRetries) {
+                progress?.unreadableIds?.add(id)
+                unreadable++
+            }
             // The transport cursor also advances over documents whose payload cannot be read.
             startAfter = id
         }
-        progress?.pageFetched(page.size(), page.size() - (fetched.size - before), page.size() < PAGE_SIZE)
+        progress?.pageFetched(page.size(), unreadable, page.size() < PAGE_SIZE)
         if (page.size() < PAGE_SIZE) break
     }
     // A failed point read must not block importing the regular pages or any other retry.
-    // The inclusive query may already have returned some of the journaled documents.
-    if (progress != null && progress.retryIds.isNotEmpty()) {
+    if (progress != null && pendingRetries.isNotEmpty()) {
         val lookup = checkNotNull(fetchById) { "Missing txMetadata lookup" }
         val pagedDocuments = fetched.size
-        for (id in progress.retryIds - seen) {
+        for (id in pendingRetries) {
             currentCoroutineContext().ensureActive()
             val doc = readDocumentOrNull {
                 val row = JsonParser.parseString(checkNotNull(lookup(id))).asJsonObject
@@ -166,7 +173,12 @@ internal suspend fun readTxMetadataPages(
                 row.toMetadataDocument(id, row.get("\$updatedAt").asBigDecimal.longValueExact())
             }
             if (doc != null) fetched.add(doc) else progress.unreadableIds.add(id)
-            progress.retryFetched(doc != null)
+            // A malformed row already counted as fetched. Decryption checks a recovered row.
+            if (id !in seen) {
+                progress.retryFetched(doc != null)
+            } else if (doc == null) {
+                progress.documentChecked(false)
+            }
         }
         if (fetched.size > pagedDocuments) fetched.sortBy { it.updatedAt }
     }

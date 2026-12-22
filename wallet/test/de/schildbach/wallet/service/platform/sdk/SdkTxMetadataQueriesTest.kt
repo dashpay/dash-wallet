@@ -93,18 +93,29 @@ class SdkTxMetadataQueriesTest {
     }
 
     @Test
-    fun retriesOnlyMissingIdsAndIsolatesFailedOrMismatchedResponses() = runBlocking {
+    fun retriesMalformedAndMissingRowsAndIsolatesFailedOrMismatchedResponses() = runBlocking {
         val ids = (1..7).map { id(it).toString() }
         val progress = object : TxMetadataReadProgress(ids.toSet()) {
-            override fun pageFetched(count: Int, unreadable: Int, last: Boolean) = Unit
-            override fun documentChecked(readable: Boolean) = Unit
-            override fun retryFetched(readable: Boolean) = Unit
+            var fetched = 0
+            var skipped = 0
+            override fun pageFetched(count: Int, unreadable: Int, last: Boolean) {
+                fetched += count
+                skipped += unreadable
+            }
+            override fun documentChecked(readable: Boolean) {
+                if (!readable) skipped++
+            }
+            override fun retryFetched(readable: Boolean) {
+                if (readable) fetched++ else skipped++
+            }
         }
         val malformed = document(2, byteArrayOf()).apply { addProperty("encryptedMetadata", "!!") }
+        val stillMalformed = document(3, byteArrayOf()).apply { addProperty("keyIndex", -1) }
         val calls = mutableListOf<String>()
         val result = readTxMetadataPages(owner, TIME, progress, fetchById = { requested ->
             calls += requested
             when (requested) {
+                ids[1] -> document(2, ByteArray(33)).toString()
                 ids[2] -> null
                 ids[3] -> throw java.io.IOException("offline")
                 ids[4] -> document(99, ByteArray(33)).toString()
@@ -112,10 +123,13 @@ class SdkTxMetadataQueriesTest {
                 ids[6] -> document(7, ByteArray(33)).apply { addProperty("\$updatedAt", TIME - 1) }.toString()
                 else -> throw AssertionError("duplicate read")
             }
-        }) { _, _, _, _ -> page(listOf(document(1, ByteArray(33)), malformed)) }
-        assertEquals(ids.drop(2), calls)
-        assertEquals(listOf(ids.last(), ids.first()), result.map { it.id })
-        assertEquals(ids.subList(1, 6).toSet(), progress.unreadableIds)
+        }) { _, _, _, _ -> page(listOf(document(1, ByteArray(33)), malformed, stillMalformed)) }
+        assertEquals(ids.drop(1), calls)
+        assertEquals(listOf(ids.last(), ids.first(), ids[1]), result.map { it.id })
+        assertEquals(ids.subList(2, 6).toSet(), progress.unreadableIds)
+        // Three search rows and one additional document. Each failure counts only once.
+        assertEquals(4, progress.fetched)
+        assertEquals(4, progress.skipped)
         assertEquals(TIME, progress.latestPageTimestamp)
         val cancelled = kotlinx.coroutines.CancellationException("stop")
         val failed = runCatching {
