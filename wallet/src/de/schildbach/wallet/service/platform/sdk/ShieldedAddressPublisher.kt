@@ -445,14 +445,24 @@ class ShieldedAddressPublisher internal constructor(
     /**
      * Null when [target] is still the current wallet, network and identity with the flag on;
      * the skip otherwise. Run under both locks: the pass may have waited for the profile lock.
+     *
+     * No single bound wallet right now (null: none, e.g. while a wallet recreate waits for its
+     * rebind, or more than one) is unknown, not a switch: [ShieldedAddressPublishOutcome.Retry],
+     * so the publish is not lost until the next launch. Only another bound wallet is a switch.
      */
-    private suspend fun revalidate(target: ShieldedAddressPublishTarget): ShieldedAddressPublishOutcome? = when {
-        !source.shieldedEnabled() -> ShieldedAddressPublishOutcome.Skipped("shielded flag off")
-        source.publishableIdentityId() != target.identityId ->
-            ShieldedAddressPublishOutcome.Skipped("identity switched")
-        source.network != target.network || source.boundWalletIdHex() != target.walletIdHex ->
+    private suspend fun revalidate(target: ShieldedAddressPublishTarget): ShieldedAddressPublishOutcome? {
+        if (!source.shieldedEnabled()) return ShieldedAddressPublishOutcome.Skipped("shielded flag off")
+        if (source.publishableIdentityId() != target.identityId) {
+            return ShieldedAddressPublishOutcome.Skipped("identity switched")
+        }
+        if (source.network != target.network) return ShieldedAddressPublishOutcome.Skipped("wallet or network switched")
+        val bound = source.boundWalletIdHex()
+            ?: return ShieldedAddressPublishOutcome.Retry(REASON_NO_WALLET_BOUND, mayHaveBeenWritten = false)
+        return if (bound != target.walletIdHex) {
             ShieldedAddressPublishOutcome.Skipped("wallet or network switched")
-        else -> null
+        } else {
+            null
+        }
     }
 
     private suspend fun publishLocked(
@@ -522,6 +532,7 @@ class ShieldedAddressPublisher internal constructor(
     companion object {
         private val log = LoggerFactory.getLogger(ShieldedAddressPublisher::class.java)
 
+        internal const val REASON_NO_WALLET_BOUND = "no wallet bound"
         internal const val SKIPPED_DIFFERENT_ADDRESS = "the profile publishes a different shielded address"
     }
 }

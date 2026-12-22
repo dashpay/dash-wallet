@@ -109,6 +109,9 @@ class ShieldedAddressPublisherTest {
 
         /** The wallet bound now; null = the one [prepareAddress] reports. */
         var boundWallet: String? = null
+
+        /** No single wallet bound right now (a recreate awaiting its rebind, or more than one). */
+        var unbound = false
         var address = ADDRESS
         var runtimeReady = true
         var supported: () -> Boolean = { true }
@@ -147,7 +150,7 @@ class ShieldedAddressPublisherTest {
         override suspend fun shieldedEnabled(): Boolean = enabled
         override suspend fun publishableIdentityId(): String? = identity
 
-        override suspend fun boundWalletIdHex(): String? = boundWallet ?: walletIdHex
+        override suspend fun boundWalletIdHex(): String? = if (unbound) null else boundWallet ?: walletIdHex
 
         override suspend fun prepareAddress(identityId: String): PreparedIdentityShieldedAddress? {
             calls += "prepare"
@@ -715,6 +718,22 @@ class ShieldedAddressPublisherTest {
         assertEquals(ShieldedAddressPublishOutcome.Skipped("shielded flag off"), flagOutcome)
         assertTrue(flagOff.writes.isEmpty())
         assertNull(flagOff.recorded)
+
+        // No wallet bound while the pass waited (a recreate awaiting its rebind): unknown, not
+        // a switch, so the worker retries instead of ending the publish until the next launch.
+        val (unbound, unboundOutcome) = waitThenSwitch { this.unbound = true }
+        assertEquals(
+            ShieldedAddressPublishOutcome.Retry(ShieldedAddressPublisher.REASON_NO_WALLET_BOUND, false),
+            unboundOutcome
+        )
+        assertEquals(PublishWorkDecision.RETRY, publishWorkDecision(unboundOutcome, 0))
+        assertFalse(unbound.calls.contains("read"))
+        assertTrue(unbound.writes.isEmpty())
+        assertNull(unbound.recorded)
+
+        // Once the wallet is bound again, the retried pass publishes.
+        unbound.unbound = false
+        assertEquals(ShieldedAddressPublishOutcome.Published, publisher(unbound).publish(target()))
     }
 
     // ── Scheduler ────────────────────────────────────────────────────────
