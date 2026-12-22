@@ -51,6 +51,9 @@ class CTXSpendException(
     var resourceString: ResourceString? = null
     var giftCardResponse: GiftCardInfo? = null
     var txId: String? = null
+
+    /** The order was not fulfilled but its payment is being, or has been, refunded: nothing for the user to do. */
+    var isRefund: Boolean = false
     private val errorMap: Map<String, Any>
 
     constructor(
@@ -79,6 +82,10 @@ class CTXSpendException(
             emptyMap()
         }
     }
+
+    /** The provider's error code from a JSON error body (CardsRelay: `code`, UPPER_SNAKE), if there is one. */
+    val apiErrorCode: String?
+        get() = errorMap["code"] as? String
 
     /** CTX's key for the error, from a body of the shape {"error": "<key>", "message": "<text>"}. */
     val errorKey: String?

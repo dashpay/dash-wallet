@@ -430,8 +430,13 @@ platform :android do
     if !force && File.exist?(db) && !File.zero?(db) && cached == wanted
       UI.message("Reusing cached #{wanted} explore.db")
     else
-      explore_db(flavor: flavor)
-      File.write(marker, wanted)
+      fell_back = explore_db(flavor: flavor)
+      if fell_back
+        # The v4 stand-in is used for this build only: the next one looks for v5 again
+        File.delete(marker) if File.exist?(marker)
+      else
+        File.write(marker, wanted)
+      end
     end
   end
 
@@ -523,7 +528,8 @@ platform :android do
     if flavor == "prod" || flavor.nil?
       puts "Downloading the production database"
     else
-      file_name = "explore/explore-v4-testnet.db"
+      # CardsRelay (testnet only) is published only in the v5 dataset
+      file_name = "explore/explore-v5-testnet.db"
       puts "Downloading the test database"
     end
 
@@ -540,9 +546,21 @@ platform :android do
 
     bucket = storage.bucket bucket_name, skip_lookup: true
     file = bucket.file file_name
+    # A v5 dataset that is not published (yet, or any more) falls back to the v4 one it replaces, which
+    # has every provider but CardsRelay, so the build still gets a database
+    fallback_name = file_name.sub("explore-v5", "explore-v4")
+    fell_back = false
+    if file.nil? && fallback_name != file_name
+      UI.important("#{file_name} is not in #{bucket_name}; downloading #{fallback_name}, which has no CardsRelay merchants")
+      file = bucket.file fallback_name
+      fell_back = true
+    end
+    UI.user_error!("Neither #{file_name} nor #{fallback_name} is in #{bucket_name}") if file.nil?
     timestamp = file.updated_at.strftime("%Q")
     file.download target_file_path
 
     puts "Downloaded #{file.name} to #{target_file_path}"
+    # Returned to cached_explore_db, so a fallback copy is not kept as the flavor's database
+    fell_back
   end
 end

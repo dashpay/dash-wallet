@@ -366,7 +366,7 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                 viewModel.selectedProvider = provider
                 when (provider) {
                     GiftCardProviderType.CTX -> DashSpendUserAuthFragmentDirections.authToPurchaseGiftCardFragment()
-                    GiftCardProviderType.PiggyCards ->
+                    GiftCardProviderType.PiggyCards, GiftCardProviderType.CardsRelay ->
                         DashSpendUserAuthFragmentDirections.authToPurchaseGiftCardFragmentV2()
                 }
             }

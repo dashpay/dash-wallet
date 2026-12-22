@@ -19,12 +19,14 @@ package org.dash.wallet.features.exploredash.ui.explore.dialogs
 
 import android.os.Bundle
 import android.view.View
+import android.widget.CheckBox
 import androidx.core.view.isVisible
 import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.ui.dialogs.OffsetDialogFragment
 import org.dash.wallet.common.ui.radio_group.IconifiedViewItem
 import org.dash.wallet.common.ui.radio_group.OptionPickerDialog
@@ -32,6 +34,7 @@ import org.dash.wallet.common.ui.radio_group.RadioGroupAdapter
 import org.dash.wallet.common.ui.radio_group.setupRadioGroup
 import org.dash.wallet.common.ui.viewBinding
 import org.dash.wallet.features.exploredash.R
+import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.explore.model.PaymentMethod
 import org.dash.wallet.features.exploredash.data.explore.model.SortOption
 import org.dash.wallet.features.exploredash.databinding.DialogFiltersBinding
@@ -43,7 +46,9 @@ import org.dash.wallet.features.exploredash.ui.extensions.isLocationPermissionGr
 import org.dash.wallet.features.exploredash.ui.extensions.openAppSettings
 import org.dash.wallet.features.exploredash.ui.extensions.registerPermissionLauncher
 import org.dash.wallet.features.exploredash.ui.extensions.runLocationFlow
+import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.dash.wallet.features.exploredash.utils.exploreViewModels
+import javax.inject.Inject
 
 @AndroidEntryPoint
 class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
@@ -54,8 +59,9 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
     private var sortOption = ExploreViewModel.DEFAULT_SORT_OPTION
     private var selectedTerritory: String = ""
     private var dashPaymentOn: Boolean = true
-    private var ctxPaymentOn: Boolean = true
-    private var piggyCardsPaymentOn: Boolean = true
+
+    @Inject
+    lateinit var walletDataProvider: WalletDataProvider
     private var sortOptions = listOf<SortOption>()
 
     private val binding by viewBinding(DialogFiltersBinding::bind)
@@ -117,72 +123,29 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
     }
 
     private fun setupPaymentMethods() {
-        // Initialize spending options based on current filter state
+        // Initialize spending options based on current filter state. The provider filter holds the
+        // selected gift card providers, comma separated; empty means every provider.
         val currentPayment = viewModel.appliedFilters.value.payment
-        val currentProvider = viewModel.appliedFilters.value.provider
+        val currentProviders = viewModel.appliedFilters.value.provider
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val giftCardsOn = currentPayment != PaymentMethod.DASH
 
-        // Determine the current state based on saved filters
-        when {
-            currentPayment.isEmpty() && currentProvider.isEmpty() -> {
-                // No filters applied - show all options as selected
-                dashPaymentOn = true
-                ctxPaymentOn = true
-                piggyCardsPaymentOn = true
-            }
-            currentPayment.isEmpty() && currentProvider == "CTX" -> {
-                // Dash + CTX selected
-                dashPaymentOn = true
-                ctxPaymentOn = true
-                piggyCardsPaymentOn = false
-            }
-            currentPayment.isEmpty() && currentProvider == "PiggyCards" -> {
-                // Dash + PiggyCards selected
-                dashPaymentOn = true
-                ctxPaymentOn = false
-                piggyCardsPaymentOn = true
-            }
-            currentPayment == PaymentMethod.DASH -> {
-                // Only Dash is selected
-                dashPaymentOn = true
-                ctxPaymentOn = false
-                piggyCardsPaymentOn = false
-            }
-            currentPayment == PaymentMethod.GIFT_CARD -> {
-                // Gift card mode - check provider
-                dashPaymentOn = false
-                when (currentProvider) {
-                    "CTX" -> {
-                        ctxPaymentOn = true
-                        piggyCardsPaymentOn = false
-                    }
-                    "PiggyCards" -> {
-                        ctxPaymentOn = false
-                        piggyCardsPaymentOn = true
-                    }
-                    else -> {
-                        // No specific provider (both gift card providers selected)
-                        ctxPaymentOn = true
-                        piggyCardsPaymentOn = true
-                    }
-                }
-            }
-            else -> {
-                // Default fallback
-                dashPaymentOn = true
-                ctxPaymentOn = true
-                piggyCardsPaymentOn = true
-            }
+        // CardsRelay is testnet only for now: its merchants are published only in the v5 dataset
+        binding.cardsrelayOption.isVisible = CardsRelayConstants.isAvailable(walletDataProvider.networkId)
+
+        dashPaymentOn = currentPayment != PaymentMethod.GIFT_CARD
+        binding.dashOption.isChecked = dashPaymentOn
+        giftCardOptions().forEach { (provider, option) ->
+            option.isChecked = giftCardsOn && (currentProviders.isEmpty() || provider in currentProviders)
         }
 
-        binding.dashOption.isChecked = dashPaymentOn
-        binding.ctxOption.isChecked = ctxPaymentOn
-        binding.piggycardsOption.isChecked = piggyCardsPaymentOn
-
         binding.dashOption.setOnCheckedChangeListener { _, isChecked ->
-            if (!isChecked && !binding.ctxOption.isChecked && !binding.piggycardsOption.isChecked) {
+            if (!isChecked && !anyGiftCardOn()) {
                 // At least one option must be selected
-                binding.ctxOption.isChecked = true
-                binding.piggycardsOption.isChecked = true
+                giftCardOptions().forEach { (_, option) -> option.isChecked = true }
             }
 
             dashPaymentOn = isChecked
@@ -190,26 +153,16 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
             checkResetButton()
         }
 
-        binding.ctxOption.setOnCheckedChangeListener { _, isChecked ->
-            if (!isChecked && !binding.dashOption.isChecked && !binding.piggycardsOption.isChecked) {
-                // At least one option must be selected
-                binding.dashOption.isChecked = true
+        giftCardOptions().forEach { (_, option) ->
+            option.setOnCheckedChangeListener { _, isChecked ->
+                if (!isChecked && !binding.dashOption.isChecked && !anyGiftCardOn()) {
+                    // At least one option must be selected
+                    binding.dashOption.isChecked = true
+                }
+
+                updateGiftCardVisibility()
+                checkResetButton()
             }
-
-            ctxPaymentOn = isChecked
-            updateGiftCardVisibility()
-            checkResetButton()
-        }
-
-        binding.piggycardsOption.setOnCheckedChangeListener { _, isChecked ->
-            if (!isChecked && !binding.dashOption.isChecked && !binding.ctxOption.isChecked) {
-                // At least one option must be selected
-                binding.dashOption.isChecked = true
-            }
-
-            piggyCardsPaymentOn = isChecked
-            updateGiftCardVisibility()
-            checkResetButton()
         }
 
         binding.fixedDenomOption.isChecked = viewModel.appliedFilters.value.denominationType != DenomOption.Flexible
@@ -234,8 +187,19 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
         updateGiftCardVisibility()
     }
 
+    /** The gift card providers this build offers, by provider name, with their checkboxes. */
+    private fun giftCardOptions(): List<Pair<String, CheckBox>> = buildList {
+        add(GiftCardProviderType.CTX.name to binding.ctxOption)
+        add(GiftCardProviderType.PiggyCards.name to binding.piggycardsOption)
+        if (binding.cardsrelayOption.isVisible) {
+            add(GiftCardProviderType.CardsRelay.name to binding.cardsrelayOption)
+        }
+    }
+
+    private fun anyGiftCardOn() = giftCardOptions().any { (_, option) -> option.isChecked }
+
     private fun updateGiftCardVisibility() {
-        val hasGiftCardOptions = ctxPaymentOn || piggyCardsPaymentOn
+        val hasGiftCardOptions = anyGiftCardOn()
         val isMerchantScreen = viewModel.exploreTopic == ExploreTopic.Merchants
 
         // Only show gift card types for Merchants screen
@@ -282,7 +246,7 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
 
         val shouldHideSorting = (
             viewModel.filterMode.value == FilterMode.Online || viewModel.filterMode.value == FilterMode.All
-            ) && viewModel.exploreTopic != ExploreTopic.ATMs && !ctxPaymentOn && !piggyCardsPaymentOn
+            ) && viewModel.exploreTopic != ExploreTopic.ATMs && !anyGiftCardOn()
         binding.sortByCard.isVisible = !shouldHideSorting
         binding.sortByLabel.isVisible = !shouldHideSorting
 
@@ -416,48 +380,15 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
         // Only apply payment and denomination filters for merchants
         if (viewModel.exploreTopic == ExploreTopic.Merchants) {
             // Determine payment method and provider based on selected options
-            when {
-                dashPaymentOn && !ctxPaymentOn && !piggyCardsPaymentOn -> {
-                    // Only Dash selected
-                    paymentFilter = PaymentMethod.DASH
-                    providerFilter = ""
-                }
-                !dashPaymentOn && ctxPaymentOn && !piggyCardsPaymentOn -> {
-                    // Only CTX selected
-                    paymentFilter = PaymentMethod.GIFT_CARD
-                    providerFilter = "CTX"
-                }
-                !dashPaymentOn && !ctxPaymentOn && piggyCardsPaymentOn -> {
-                    // Only PiggyCards selected
-                    paymentFilter = PaymentMethod.GIFT_CARD
-                    providerFilter = "PiggyCards"
-                }
-                !dashPaymentOn && ctxPaymentOn && piggyCardsPaymentOn -> {
-                    // Both gift card providers selected (no Dash)
-                    paymentFilter = PaymentMethod.GIFT_CARD
-                    providerFilter = "" // Empty means both providers
-                }
-                dashPaymentOn && ctxPaymentOn && !piggyCardsPaymentOn -> {
-                    // Dash + CTX selected
-                    paymentFilter = ""
-                    providerFilter = "CTX"
-                }
-                dashPaymentOn && !ctxPaymentOn && piggyCardsPaymentOn -> {
-                    // Dash + PiggyCards selected
-                    paymentFilter = ""
-                    providerFilter = "PiggyCards"
-                }
-                dashPaymentOn && ctxPaymentOn && piggyCardsPaymentOn -> {
-                    // All three selected
-                    paymentFilter = ""
-                    providerFilter = ""
-                }
-                else -> {
-                    // Fallback (should not happen)
-                    paymentFilter = ""
-                    providerFilter = ""
-                }
+            val options = giftCardOptions()
+            val selectedProviders = options.filter { (_, option) -> option.isChecked }.map { (provider, _) -> provider }
+            paymentFilter = when {
+                !dashPaymentOn -> PaymentMethod.GIFT_CARD
+                selectedProviders.isEmpty() -> PaymentMethod.DASH
+                else -> ""
             }
+            // Empty means every provider; otherwise the selected ones, comma separated
+            providerFilter = if (selectedProviders.size == options.size) "" else selectedProviders.joinToString(",")
 
             denomOption = if (binding.fixedDenomOption.isChecked && binding.flexibleAmountOption.isChecked) {
                 DenomOption.Both
@@ -479,7 +410,7 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
 
         // Only track filter events for merchants
         if (viewModel.exploreTopic == ExploreTopic.Merchants) {
-            val hasGiftCardOptions = ctxPaymentOn || piggyCardsPaymentOn
+            val hasGiftCardOptions = anyGiftCardOn()
             viewModel.trackFilterEvents(dashPaymentOn, hasGiftCardOptions)
         }
     }
@@ -489,7 +420,7 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
 
         // Only check payment and denomination options for merchants
         if (viewModel.exploreTopic == ExploreTopic.Merchants) {
-            if (!dashPaymentOn || !ctxPaymentOn || !piggyCardsPaymentOn) {
+            if (!dashPaymentOn || giftCardOptions().any { (_, option) -> !option.isChecked }) {
                 isEnabled = true
             }
 
@@ -519,10 +450,7 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
         if (viewModel.exploreTopic == ExploreTopic.Merchants) {
             dashPaymentOn = true
             binding.dashOption.isChecked = true
-            ctxPaymentOn = true
-            binding.ctxOption.isChecked = true
-            piggyCardsPaymentOn = true
-            binding.piggycardsOption.isChecked = true
+            giftCardOptions().forEach { (_, option) -> option.isChecked = true }
 
             binding.flexibleAmountOption.isChecked = true
             binding.fixedDenomOption.isChecked = true

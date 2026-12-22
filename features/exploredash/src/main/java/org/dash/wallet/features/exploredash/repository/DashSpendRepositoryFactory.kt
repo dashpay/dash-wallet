@@ -19,12 +19,15 @@ package org.dash.wallet.features.exploredash.repository
 
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
+import org.dash.wallet.features.exploredash.network.CardsRelayRemoteDataSource
 import org.dash.wallet.features.exploredash.network.PiggyCardsRemoteDataSource
 import org.dash.wallet.features.exploredash.network.RemoteDataSource
 import org.dash.wallet.features.exploredash.network.authenticator.TokenAuthenticator
+import org.dash.wallet.features.exploredash.network.service.cardsrelay.CardsRelayApi
 import org.dash.wallet.features.exploredash.network.service.ctxspend.CTXSpendApi
 import org.dash.wallet.features.exploredash.network.service.piggycards.PiggyCardsApi
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
+import org.dash.wallet.features.exploredash.utils.CardsRelayConfig
 import org.dash.wallet.features.exploredash.utils.PiggyCardsConfig
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -33,12 +36,14 @@ import javax.inject.Singleton
 class DashSpendRepositoryFactory @Inject constructor(
     private val ctxSpendConfig: CTXSpendConfig,
     private val piggyCardsConfig: PiggyCardsConfig,
-    private val walletDataProvider: WalletDataProvider // only to get the network
+    private val cardsRelayConfig: CardsRelayConfig,
+    private val walletDataProvider: WalletDataProvider // the network, and CardsRelay's refund address
 ) {
     fun create(provider: GiftCardProviderType): DashSpendRepository {
         return when (provider) {
             GiftCardProviderType.CTX -> createCTXSpend()
             GiftCardProviderType.PiggyCards -> createPiggyCardsRepository()
+            GiftCardProviderType.CardsRelay -> createCardsRelayRepository()
         }
     }
 
@@ -56,5 +61,13 @@ class DashSpendRepositoryFactory @Inject constructor(
         val api = remoteDataSource.buildApi(PiggyCardsApi::class.java)
 
         return PiggyCardsRepository(api, piggyCardsConfig)
+    }
+
+    fun createCardsRelayRepository(): CardsRelayRepository {
+        val remoteDataSource = CardsRelayRemoteDataSource(cardsRelayConfig, walletDataProvider)
+        val tokenAuthenticator = TokenAuthenticator(remoteDataSource.buildTokenApi(), cardsRelayConfig)
+        val api = remoteDataSource.buildApi(CardsRelayApi::class.java, tokenAuthenticator)
+
+        return CardsRelayRepository(api, cardsRelayConfig, tokenAuthenticator, walletDataProvider)
     }
 }
