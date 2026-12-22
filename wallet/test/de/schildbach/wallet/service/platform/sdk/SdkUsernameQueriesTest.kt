@@ -18,9 +18,7 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import de.schildbach.wallet.livedata.Status
-import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
-import io.mockk.coEvery
-import io.mockk.mockk
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashj.platform.dpp.identifier.Identifier
@@ -34,8 +32,9 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 /**
- * Host-JVM tests for the Phase 3c DPNS read facade: the SDK-JSON → dashj
- * `Document`/`DomainDocument` mapping and the flag/fallback orchestration.
+ * Host-JVM tests for the DPNS read facade: the SDK-JSON → dashj
+ * `Document`/`DomainDocument` mapping and the facade's known / absent /
+ * unknown answers. The facade has no flag and no legacy route.
  * No native calls — the native query surface is faked via [SdkDpnsSource].
  *
  * Fixture JSON mirrors the shapes produced by the SDK's FFI layer
@@ -213,11 +212,11 @@ class SdkUsernameQueriesTest {
     }
 
     @Test
-    fun recoveryRequiresACompleteAnswerEvenWhenOptionalReadsAreOff() {
+    fun recoveryRequiresACompleteAnswer() {
         val id = Identifier.from(identityId)
         val row = """{"normalizedLabel":"a11ce","recordsIdentityId":"$identityId","ownerId":"$otherIdentityId"}"""
         fun recover(json: String?) = runBlocking {
-            queries(FakeSource(usernamesResult = { json }), enabled = false).recoveryLabels(id)
+            queries(FakeSource(usernamesResult = { json })).recoveryLabels(id)
         }
         assertEquals(listOf("a11ce"), recover("[$row]"))
         assertTrue(recover("[]").isEmpty())
@@ -227,34 +226,42 @@ class SdkUsernameQueriesTest {
         }
     }
 
-    private fun config(enabled: Boolean): DashPayConfig = mockk {
-        coEvery { get(DashPayConfig.USE_KOTLIN_SDK_DPNS_READS) } returns enabled
+    private fun queries(
+        source: SdkDpnsSource,
+        contractId: Identifier? = Identifier.from(dpnsContractId),
+        timeoutMs: Long = SDK_DPNS_READ_TIMEOUT_MS
+    ) = SdkUsernameQueries(source, { contractId }, timeoutMs)
+
+    /** A node that never answers: every call suspends until the bound abandons it. */
+    private class HangingSource : SdkDpnsSource {
+        override suspend fun resolve(name: String): String? = awaitCancellation()
+        override suspend fun search(prefix: String, limit: Int): String? = awaitCancellation()
+        override suspend fun usernames(identityId: String, limit: Int): String? = awaitCancellation()
     }
 
-    private fun queries(
-        source: FakeSource,
-        enabled: Boolean = true,
-        contractId: Identifier? = Identifier.from(dpnsContractId)
-    ) = SdkUsernameQueries(source, config(enabled), { contractId })
-
     @Test
-    fun flagOff_returnsNull_andNeverTouchesSdk() {
-        val source = FakeSource()
-        val queries = queries(source, enabled = false)
+    fun everyRead_thatRunsPastItsBound_isUnknown_notAbsent() {
+        val queries = queries(HangingSource(), timeoutMs = 50)
+        val id = Identifier.from(identityId)
 
+        // Null, never Resource.success(null) (unregistered) or an empty list (no names).
         assertNull(queries.getUsernameOrNull("alice"))
         assertNull(runBlocking { queries.searchDomainDocumentsOrNull("ali", false, 100) })
+        assertNull(runBlocking { queries.searchDomainDocumentsOrNull("alice", true, 100) })
         assertNull(runBlocking { queries.getDomainDocumentsByOwnerOrNull(identityId) })
-        assertNull(
-            runBlocking {
-                queries.getDomainDocumentsForIdentitiesOrNull(listOf(Identifier.from(identityId)))
-            }
-        )
-        assertEquals(0, source.calls)
+        assertNull(runBlocking { queries.getDomainDocumentsForIdentitiesOrNull(listOf(id)) })
+        assertThrows(IllegalStateException::class.java) { runBlocking { queries.recoveryLabels(id) } }
     }
 
     @Test
-    fun missingContractId_returnsNull_forDashjFallback() {
+    fun theDefaultBound_isTheNoFallbackOne() {
+        // With no legacy read behind these, the routing bound would cut the SDK's own failover short.
+        assertEquals(SDK_IDENTITY_READ_TIMEOUT_MS, SDK_DPNS_READ_TIMEOUT_MS)
+        assertTrue(SDK_DPNS_READ_TIMEOUT_MS > SDK_PLATFORM_QUERY_TIMEOUT_MS)
+    }
+
+    @Test
+    fun missingContractId_returnsNull_asUnknown() {
         val source = FakeSource(resolveResult = { """{"identityId":"$identityId"}""" })
         val queries = queries(source, contractId = null)
 
@@ -295,7 +302,7 @@ class SdkUsernameQueriesTest {
     }
 
     @Test
-    fun getUsername_sdkFailure_returnsNull_forDashjFallback() {
+    fun getUsername_sdkFailure_returnsNull_asUnknown() {
         val source = FakeSource(resolveResult = { throw DashSdkError.NetworkError("no quorum") })
         assertNull(queries(source).getUsernameOrNull("alice"))
 
@@ -304,7 +311,7 @@ class SdkUsernameQueriesTest {
     }
 
     @Test
-    fun getUsername_failureSayingNotFound_returnsNull_forDashjFallback() {
+    fun getUsername_failureSayingNotFound_returnsNull_asUnknown() {
         notFoundFailures.forEach { failure ->
             val source = FakeSource(resolveResult = { throw failure })
             assertNull(failure.message, queries(source).getUsernameOrNull("alice"))
@@ -371,7 +378,7 @@ class SdkUsernameQueriesTest {
     }
 
     @Test
-    fun search_exact_failureSayingNotFound_returnsNull_forDashjFallback() = runBlocking {
+    fun search_exact_failureSayingNotFound_returnsNull_asUnknown() = runBlocking {
         // An empty list would read as "nobody holds the name": a contact's link would then pay
         // its address. A failure falls back to dashj instead, whose own failure stops the payment.
         notFoundFailures.forEach { failure ->
@@ -384,7 +391,7 @@ class SdkUsernameQueriesTest {
     }
 
     @Test
-    fun search_sdkFailure_returnsNull_forDashjFallback() = runBlocking {
+    fun search_sdkFailure_returnsNull_asUnknown() = runBlocking {
         val failing = FakeSource(searchResult = { throw DashSdkError.Timeout("dapi timeout") })
         assertNull(queries(failing).searchDomainDocumentsOrNull("bob", false, 100))
 
@@ -430,7 +437,7 @@ class SdkUsernameQueriesTest {
     }
 
     @Test
-    fun byOwner_sdkFailure_returnsNull_forDashjFallback() = runBlocking {
+    fun byOwner_sdkFailure_returnsNull_asUnknown() = runBlocking {
         val failing = FakeSource(usernamesResult = { throw DashSdkError.NetworkError("no quorum") })
         assertNull(queries(failing).getDomainDocumentsByOwnerOrNull(identityId))
 
@@ -444,7 +451,7 @@ class SdkUsernameQueriesTest {
     }
 
     @Test
-    fun byOwner_failureSayingNotFound_returnsNull_forDashjFallback() = runBlocking {
+    fun byOwner_failureSayingNotFound_returnsNull_asUnknown() = runBlocking {
         // The FFI reports "no names" as [], never as an error.
         (notFoundFailures + DashSdkError.InternalError("Identity not found")).forEach { failure ->
             val source = FakeSource(usernamesResult = { throw failure })
@@ -502,7 +509,7 @@ class SdkUsernameQueriesTest {
     }
 
     @Test
-    fun forIdentities_anyIdFailing_failsWholeBatch_forDashjFallback() = runBlocking {
+    fun forIdentities_anyIdFailing_failsWholeBatch_asUnknown() = runBlocking {
         // Partial results would read as deleted usernames downstream, so one
         // bad id must invalidate the whole SDK batch.
         val failing = FakeSource(

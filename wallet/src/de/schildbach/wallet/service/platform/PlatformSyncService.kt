@@ -1713,10 +1713,9 @@ class PlatformSynchronizationService @Inject constructor(
      *
      * if lastContactRequestTime is 0, then all profiles are retrieved
      *
-     * Any size of userIdList is handled: both lookups batch the ids by 100,
-     * the profile query returns at most one document per id, and the name
-     * query pages past Drive's 100-document cap
-     * ([domainDocumentsForIdentities]).
+     * Any size of userIdList is handled: the profile lookup batches the ids
+     * by 100 and returns at most one document per id, and the name lookup
+     * asks for each identity's names separately.
      */
     private suspend fun updateContactProfiles(
         userIdList: List<String>,
@@ -1740,14 +1739,12 @@ class PlatformSynchronizationService @Inject constructor(
                     )
                 val profileById = profileDocuments.associateBy({ it.ownerId }, { it })
 
-                // Phase 3e: domain documents for the contact ids via the
-                // Kotlin SDK behind the same read flag; null = flag off or
-                // SDK path failed — fall through to the dashj query, which
-                // pages past the 100-document cap `names.getList` stops at.
-                val nameDocuments = (
+                // The contacts' names through the Kotlin SDK, one query per identity. Null
+                // is unknown for the whole batch, not "no names": it ends this pass (the
+                // catch below) so stored names are not replaced from a partial answer.
+                val nameDocuments = checkNotNull(
                     sdkUsernameQueries.getDomainDocumentsForIdentitiesOrNull(identifierList)
-                        ?: platform.platform.domainDocumentsForIdentities(identifierList)
-                    ).map { DomainDocument(it) }
+                ) { "DPNS lookup unavailable" }.map { DomainDocument(it) }
                 val documentsByName = nameDocuments.associateBy({ it.normalizedLabel }, { it })
                 val idByNameMap = nameDocuments.associateBy({ it.normalizedLabel }, { it.ownerId })
 

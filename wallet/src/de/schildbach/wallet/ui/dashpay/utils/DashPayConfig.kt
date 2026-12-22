@@ -358,14 +358,17 @@ open class DashPayConfig @Inject constructor(
         val SHIELD_LOCKS_PLATFORM_CONSUMED = stringSetPreferencesKey("shield_locks_platform_consumed")
 
         /**
-         * Phase 3c of the dashj → Kotlin SDK migration
-         * (`docs/kotlin-sdk-migration-plan.md`): route read-only DPNS
-         * username resolution/search through the Dash Platform Kotlin SDK
-         * instead of dashj-platform. Default OFF — the dashj path is
-         * untouched unless this is explicitly enabled, and any SDK-path
-         * failure falls back to dashj per call. Re-read on every lookup, so
-         * toggling either direction is instant (no restart).
-         * See [de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries].
+         * Phase 3c/3d of the dashj → Kotlin SDK migration
+         * (`docs/kotlin-sdk-migration-plan.md`): route the contested-name
+         * vote-state, profile and identity-verify reads through the Dash
+         * Platform Kotlin SDK instead of dashj-platform. Off leaves their
+         * dashj paths untouched, and any SDK-path failure falls back to dashj
+         * per call. Re-read on every lookup, so toggling either direction is
+         * instant (no restart).
+         *
+         * The DPNS name reads
+         * ([de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries]) no
+         * longer consult it: they always use the SDK and have no dashj path.
          */
         val USE_KOTLIN_SDK_DPNS_READS = booleanPreferencesKey("use_kotlin_sdk_dpns_reads")
 

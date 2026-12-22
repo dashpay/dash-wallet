@@ -58,6 +58,20 @@ import org.dash.wallet.common.util.observe
 import org.dash.wallet.common.util.onUserInteraction
 import org.dash.wallet.common.util.safeNavigate
 
+/** What a finished username search has to show. */
+internal enum class UserSearchOutcome { MATCHES, NO_MATCH, FAILED }
+
+/**
+ * A search that failed has no result list and must not read as "no users match": the name
+ * lookup has no second route, so a failure says nothing about whether the user exists.
+ * [resultCount] is null when the search returned no list.
+ */
+internal fun userSearchOutcome(status: Status, resultCount: Int?): UserSearchOutcome = when {
+    resultCount != null && resultCount > 0 -> UserSearchOutcome.MATCHES
+    resultCount == null && status == Status.ERROR -> UserSearchOutcome.FAILED
+    else -> UserSearchOutcome.NO_MATCH
+}
+
 @AndroidEntryPoint
 class SearchUserFragment : Fragment(R.layout.activity_search_dashpay_profile_root), OnItemClickListener, OnContactRequestButtonClickListener {
     private val dashPayViewModel: DashPayViewModel by viewModels()
@@ -198,14 +212,12 @@ class SearchUserFragment : Fragment(R.layout.activity_search_dashpay_profile_roo
                 }
                 if (it.data != null) {
                     adapter.results = it.data
-                    if (it.data.isEmpty()) {
-                        showEmptyResult()
-                    } else {
-                        hideEmptyResult()
-                    }
                     dashPayViewModel.reportUsernameSearchTime(it.data.size, query.length)
-                } else {
-                    showEmptyResult()
+                }
+                when (userSearchOutcome(it.status, it.data?.size)) {
+                    UserSearchOutcome.MATCHES -> hideEmptyResult()
+                    UserSearchOutcome.NO_MATCH -> showEmptyResult()
+                    UserSearchOutcome.FAILED -> showSearchFailed()
                 }
             }
         }
@@ -253,6 +265,14 @@ class SearchUserFragment : Fragment(R.layout.activity_search_dashpay_profile_roo
             emptyResultText += " \"<b>$query</b>\""
             userSearchEmptyResult.noResultsLabel.text = HtmlCompat.fromHtml(emptyResultText,
                 HtmlCompat.FROM_HTML_MODE_COMPACT)
+        }
+    }
+
+    /** A search that could not be done is not "no users match": say it failed instead. */
+    private fun showSearchFailed() {
+        binding.profile1.apply {
+            userSearchEmptyResult.root.visibility = View.VISIBLE
+            userSearchEmptyResult.noResultsLabel.text = getString(R.string.platform_communication_error)
         }
     }
 

@@ -771,27 +771,13 @@ class IdentityRepositoryImpl @Inject constructor(
             val userIdString = identity.uniqueIdString
             val userId = identity.uniqueIdentifier
 
-            // Names.search does support retrieving 100 names at a time if retrieveAll = false
             //TODO: Maybe add pagination later? Is very unlikely that a user will scroll past 100 search results
-            // Sometimes when onlyExactUsername = true, an exception is thrown here and that results in a crash
-            // it is not clear why a search for an existing username results in a failure to find it again.
-            // Phase 3c (docs/kotlin-sdk-migration-plan.md): name-document
-            // retrieval via the Kotlin SDK behind USE_KOTLIN_SDK_DPNS_READS
-            // (default off). Null means "flag off or SDK path failed" —
-            // fall through to the unchanged dashj-platform queries. The rest
-            // of this pipeline (profiles, contacts, contested filtering) is
-            // dashj either way.
-            val nameDocuments = sdkUsernameQueries.searchDomainDocumentsOrNull(text, onlyExactUsername, limit)
-                ?: if (!onlyExactUsername) {
-                    platform.names.search(text, DpnsNames.DEFAULT_PARENT_DOMAIN, retrieveAll = false, limit = limit)
-                } else {
-                    val nameDocument = platform.names.get(text, DpnsNames.DEFAULT_PARENT_DOMAIN)
-                    if (nameDocument != null) {
-                        listOf(nameDocument)
-                    } else {
-                        listOf()
-                    }
-                }
+            // The name documents come through the Kotlin SDK. Null is unknown (the read failed
+            // or timed out), not "no match": it throws, as a failed search always has, so no
+            // caller takes it for an unregistered name.
+            val nameDocuments = checkNotNull(
+                sdkUsernameQueries.searchDomainDocumentsOrNull(text, onlyExactUsername, limit)
+            ) { "DPNS lookup unavailable" }
             // determine if multiple names belong to the same identity. If so, don't show any non-contested names
             val identifierDocumentMap = hashMapOf<Identifier, ArrayList<DomainDocument>>()
             nameDocuments.forEach { document ->

@@ -113,6 +113,9 @@ class PlatformRepo @Inject constructor(
         const val TIMESPAN: Long = DateUtils.DAY_IN_MILLIS * 90 // 90 days
         const val TOP_CONTACT_COUNT = 4
 
+        /** Why a DPNS read gave no answer. Unknown is an error, never "no such name". */
+        private const val DPNS_UNAVAILABLE = "DPNS lookup unavailable"
+
         /**
          * How long a `registerIdentity` call may run before the
          * home-screen tile hints that the network is catching up —
@@ -200,19 +203,13 @@ class PlatformRepo @Inject constructor(
         }
     }
 
-    fun getUsername(username: String): Resource<Document> {
-        // Phase 3c (docs/kotlin-sdk-migration-plan.md): Kotlin-SDK read path
-        // behind USE_KOTLIN_SDK_DPNS_READS (default off). Returns null when
-        // the flag is off or on ANY SDK-path failure, falling through to the
-        // unchanged dashj-platform path below.
-        sdkUsernameQueries.getUsernameOrNull(username)?.let { return it }
-        return try {
-            val nameDocument = platform.names.get(DpnsNames.normalizeLabel(username))
-            Resource.success(nameDocument)
-        } catch (e: Exception) {
-            Resource.error(e.localizedMessage!!, null)
-        }
-    }
+    /**
+     * The DPNS record for [username], read through the Kotlin SDK. Success with a document is a
+     * registered name and success with null is a proved absence. An error is unknown (the read
+     * failed or timed out), never an unregistered name.
+     */
+    fun getUsername(username: String): Resource<Document> =
+        sdkUsernameQueries.getUsernameOrNull(username) ?: Resource.error(DPNS_UNAVAILABLE, null)
 
     internal suspend fun recoveryContestedNames(identity: BlockchainIdentity): List<String> =
         if (identity.params is DevNetParams) sdkVotingQueries.recoveryContestedNames()
@@ -258,12 +255,12 @@ class PlatformRepo @Inject constructor(
     }
 
     /**
-     * The DPNS labels [userId] owns, through the same lookup the profile refresh uses (the Kotlin
-     * SDK read, else dashj). Throws when they cannot be read: a caller deciding whether to submit
-     * a name again must not mistake an unreadable answer for "owns none".
+     * The DPNS labels [userId] owns, through the same Kotlin SDK lookup the profile refresh uses.
+     * Throws when they cannot be read: a caller deciding whether to submit a name again must not
+     * mistake an unreadable answer for "owns none".
      */
     suspend fun getOwnedUsernamesOrThrow(userId: String): List<String> =
-        (sdkUsernameQueries.getDomainDocumentsByOwnerOrNull(userId) ?: platform.names.getByOwnerId(userId))
+        checkNotNull(sdkUsernameQueries.getDomainDocumentsByOwnerOrNull(userId)) { DPNS_UNAVAILABLE }
             .map { DomainDocument(it).label }
 
     fun getFromProfiles(
@@ -517,11 +514,11 @@ class PlatformRepo @Inject constructor(
                     return false
                 }
             }
-            // Phase 3e: domain documents by owner via the Kotlin SDK behind
-            // the same read flag. Null = flag off or SDK path failed — fall
-            // through to the unchanged dashj-platform query.
-            val nameDocuments = sdkUsernameQueries.getDomainDocumentsByOwnerOrNull(userId)
-                ?: platform.names.getByOwnerId(userId)
+            // The identity's names through the Kotlin SDK. Null is unknown, not "no names":
+            // it fails this refresh (the catch below) instead of reading as a nameless identity.
+            val nameDocuments = checkNotNull(sdkUsernameQueries.getDomainDocumentsByOwnerOrNull(userId)) {
+                DPNS_UNAVAILABLE
+            }
 
             if (nameDocuments.isNotEmpty()) {
                 val username = DomainDocument(nameDocuments[0]).label

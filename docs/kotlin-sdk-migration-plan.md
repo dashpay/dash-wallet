@@ -254,7 +254,9 @@ Phases 1 and 2 are pure app work and can ship to production on dashj long before
 - ✅ **3c — first production flow on the SDK**: DPNS reads (`PlatformRepo.getUsername` resolve;
   `IdentityRepository.searchUsernames` prefix/exact) routed through `SdkUsernameQueries` behind
   `DashPayConfig.USE_KOTLIN_SDK_DPNS_READS` (default OFF; re-read per lookup; any SDK failure
-  falls back to the dashj path automatically).
+  falls back to the dashj path automatically). Since Phase 2 these name reads, and the 3e
+  `names.getByOwnerId`/`names.getList` ones, are SDK-only: no flag, no dashj path, and a failed
+  read is reported as unknown.
 - ✅ **3d — contested-name vote state + profile reads**: `SdkVotingQueries`
   (`getVoteContenders` via `sdk.voting.contestedResourceVoteState`) and `SdkProfileQueries`
   (`profiles.get`/`getList` via `sdk.documents.search` on the DashPay contract), same flag,
