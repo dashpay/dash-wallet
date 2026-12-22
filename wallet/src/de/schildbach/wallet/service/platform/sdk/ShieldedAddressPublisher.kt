@@ -55,8 +55,9 @@ sealed interface ShieldedAddressPublishOutcome {
 
     /**
      * Nothing to do now, and nothing recorded: the shielded flag is off, there is no
-     * registered identity with a confirmed username, or the wallet / identity the pass was
-     * scheduled for is no longer the current one.
+     * registered identity with a confirmed username, the wallet / identity the pass was
+     * scheduled for is no longer the current one, or the profile already publishes a
+     * different shielded address (never replaced automatically; only the user changes it).
      */
     data class Skipped(val reason: String) : ShieldedAddressPublishOutcome
 
@@ -312,17 +313,24 @@ internal class DashSdkShieldedAddressPublishSource(
  *    wallet wipe barrier ([FundingSelectionLock.withSharedSubmission]): check again that the
  *    flag is on and the wallet and identity are still the ones the pass is for (it may have
  *    waited for the lock), then read the profile from Platform; the same address already there
- *    is recorded without a write; otherwise one write sets it (creating the profile when there
- *    is none, replacing a different address) and sends no other field, so the SDK keeps the
- *    document's current displayName / publicMessage / avatar, even one another device wrote
- *    after the read;
+ *    is recorded without a write; a different address already there is left as it is (as on
+ *    iOS, the automatic publish never replaces one: it may be another device's, or one the user
+ *    chose), [ShieldedAddressPublishOutcome.Skipped] with nothing written or recorded;
+ *    otherwise (no profile, or one without a shielded address) one write sets it (creating the
+ *    profile when there is none) and sends no other field, so the SDK keeps the document's
+ *    current displayName / publicMessage / avatar, even one another device wrote after the read;
  * 5. read it back from Platform: only a profile that publishes this address is success. The
  *    local profile row is reconciled from that read (a created profile gets its createdAt, so
- *    a later Edit Profile updates instead of creating), then the success is recorded.
+ *    a later Edit Profile updates instead of creating), then the success is recorded. A
+ *    read-back that shows a different address (another device wrote one after the read) is
+ *    the same skip: left as it is, nothing recorded, not retried.
  *
  * Every pass starts from a fresh Platform read, so a pass after an ambiguous write re-reads
- * before it writes again. Fails closed: an unreadable flag, identity record, profile or
- * support answer is [ShieldedAddressPublishOutcome.Retry], never success.
+ * before it writes again, and skips if the profile then publishes a different address. A
+ * skipped pass records nothing, so each later trigger (a launch, a wallet reload) costs one
+ * Platform read and skips again until the profile has no shielded address or this one.
+ * Fails closed: an unreadable flag, identity record, profile or support answer is
+ * [ShieldedAddressPublishOutcome.Retry], never success.
  *
  * Reset Wallet: a pass does not start once the wipe barrier is up, and the wipe waits for a
  * pass under way (it cancels it, then drains it) before it tears anything down. A pass the
@@ -459,9 +467,8 @@ class ShieldedAddressPublisher internal constructor(
             recordSuccess(recordKey)
             return ShieldedAddressPublishOutcome.AlreadyPublished
         }
-        if (current?.shieldedAddress != null) {
-            log.info("the profile publishes a different shielded address; replacing it")
-        }
+        // Never replace a different address automatically (iOS does not either): leave it.
+        if (current?.shieldedAddress != null) return differentAddressSkip()
         mark.submitting()
         // Only the shielded address: the other fields are not sent, so a change another device
         // made after the read above stays (the SDK overlays only the fields that are set).
@@ -485,7 +492,10 @@ class ShieldedAddressPublisher internal constructor(
             log.warn("could not read the profile back after the write", t)
             return ShieldedAddressPublishOutcome.Retry("written, read-back failed", mayHaveBeenWritten = true)
         }
-        if (verified?.shieldedAddress?.contentEquals(address) != true) {
+        val verifiedAddress = verified?.shieldedAddress
+        // Another device published a different address after the read: leave it, as above.
+        if (verifiedAddress != null && !verifiedAddress.contentEquals(address)) return differentAddressSkip()
+        if (verified == null || verifiedAddress == null) {
             return ShieldedAddressPublishOutcome.Retry(
                 "written, but Platform does not show the address yet",
                 mayHaveBeenWritten = true
@@ -495,6 +505,9 @@ class ShieldedAddressPublisher internal constructor(
         recordSuccess(recordKey)
         return ShieldedAddressPublishOutcome.Published
     }
+
+    /** Nothing recorded and no (further) write: a different shielded address on the profile stays. */
+    private fun differentAddressSkip() = ShieldedAddressPublishOutcome.Skipped(SKIPPED_DIFFERENT_ADDRESS)
 
     /** A lost record only costs the next launch one Platform read. */
     private suspend fun recordSuccess(recordKey: String) {
@@ -508,5 +521,7 @@ class ShieldedAddressPublisher internal constructor(
 
     companion object {
         private val log = LoggerFactory.getLogger(ShieldedAddressPublisher::class.java)
+
+        internal const val SKIPPED_DIFFERENT_ADDRESS = "the profile publishes a different shielded address"
     }
 }

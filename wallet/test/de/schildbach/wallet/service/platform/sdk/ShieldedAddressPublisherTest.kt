@@ -243,8 +243,60 @@ class ShieldedAddressPublisherTest {
     }
 
     @Test
-    fun aDifferentAddressPublished_isReplaced_andTheOtherFieldsArePreserved() = runBlocking {
+    fun aDifferentAddressPublished_isLeftAsItIs_noWrite_nothingRecorded_notRetried() = runBlocking {
         val source = FakeSource().apply { platform = profile(shielded = OTHER_ADDRESS) }
+        val publisher = publisher(source)
+
+        val outcome = publisher.publish(target())
+
+        assertEquals(
+            ShieldedAddressPublishOutcome.Skipped(ShieldedAddressPublisher.SKIPPED_DIFFERENT_ADDRESS),
+            outcome
+        )
+        // Terminal for this trigger: the worker ends without a WorkManager retry.
+        assertEquals(PublishWorkDecision.SUCCESS, publishWorkDecision(outcome, 0))
+        assertTrue(source.writes.isEmpty())
+        assertNull(source.recorded)
+        assertTrue(source.reconciled.isEmpty())
+        assertArrayEquals(OTHER_ADDRESS, source.platform?.shieldedAddress)
+        assertEquals(listOf("prepare", "support", "read"), source.calls)
+
+        // The next trigger (a launch, a wallet reload) reads once and skips again.
+        source.calls.clear()
+        assertEquals(outcome, publisher.publish(target()))
+        assertEquals(listOf("prepare", "support", "read"), source.calls)
+        assertTrue(source.writes.isEmpty())
+        assertNull(source.recorded)
+    }
+
+    @Test
+    fun aDifferentAddressWrittenByAnotherDeviceAfterTheWrite_isLeftAsItIs_andNotRecorded() = runBlocking {
+        val source = FakeSource().apply {
+            platform = profile(shielded = null)
+            // Another device publishes its own address right after this pass's write.
+            onWrite = { write ->
+                val result = land(write)
+                platform = profile(shielded = OTHER_ADDRESS)
+                result
+            }
+        }
+
+        val outcome = publisher(source).publish(target())
+
+        assertEquals(
+            ShieldedAddressPublishOutcome.Skipped(ShieldedAddressPublisher.SKIPPED_DIFFERENT_ADDRESS),
+            outcome
+        )
+        assertEquals(PublishWorkDecision.SUCCESS, publishWorkDecision(outcome, 0))
+        assertEquals(1, source.writes.size)
+        assertNull(source.recorded)
+        assertTrue(source.reconciled.isEmpty())
+        assertArrayEquals(OTHER_ADDRESS, source.platform?.shieldedAddress)
+    }
+
+    @Test
+    fun aProfileWithoutAShieldedAddress_getsIt_andTheOtherFieldsArePreserved() = runBlocking {
+        val source = FakeSource().apply { platform = profile(shielded = null) }
 
         val outcome = publisher(source).publish(target())
 
@@ -465,6 +517,7 @@ class ShieldedAddressPublisherTest {
         // Another wallet (another seed, another identity address) on the same install.
         source.walletIdHex = OTHER_WALLET
         source.address = OTHER_ADDRESS
+        source.platform = profile(shielded = null)
         assertEquals(ShieldedAddressPublishOutcome.Published, publisher.publish(target(wallet = OTHER_WALLET)))
         assertEquals(2, source.writes.size)
 
