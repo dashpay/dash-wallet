@@ -355,7 +355,18 @@ class IdentityRepositorySdkReadsTest {
     }
 
     @Test
+    fun missingDevnetKeyCannotBypassDiscoveryOnResume() {
+        every { wallet.params } returns org.bitcoinj.params.OuzoDevNetParams.get()
+        every { platformRepo.getBlockchainIdentityKey(0, encryptionKey) } returns null
+        assertThrows(IdentityDiscoveryKeyUnavailableException::class.java) {
+            runBlocking { repository().getIdentityFromPublicKeyId() }
+        }
+        coVerify(exactly = 0) { source.identityJsonByPublicKeyHash(any()) }
+    }
+
+    @Test
     fun noFirstIdentityKeyIsNullWithoutAnyQuery() = runBlocking {
+        every { wallet.params } returns org.bitcoinj.params.MainNetParams.get()
         every { platformRepo.getBlockchainIdentityKey(0, encryptionKey) } returns null
         assertNull(repository().getIdentityFromPublicKeyId())
 

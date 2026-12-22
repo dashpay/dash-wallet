@@ -2075,19 +2075,11 @@ internal class DashSdkL1ShadowSource(
     override suspend fun isSpvRunning(): Boolean = manager().isSpvRunning()
 
     override suspend fun startSpv(dataDir: String) {
-        val devnet = sdkNetworkSettings(
+        // Starting or restarting a bound wallet must not require another DAPI feed request.
+        sdkNetworkSettings(
             Constants.NETWORK_PARAMETERS, BuildConfig.DEVNET_QUORUM_URL,
             BuildConfig.DEVNET_LLMQ_SIZE, BuildConfig.DEVNET_LLMQ_THRESHOLD
-        ).devnet
-        val peers = devnet?.let { withContext(Dispatchers.IO) { it.activeSpvPeers() } }.orEmpty()
-        manager().startSpv(
-            dataDir = dataDir,
-            peers = peers,
-            restrictToConfiguredPeers = devnet != null,
-            devnetName = devnet?.name,
-            llmqDevnetSize = devnet?.llmqSize ?: 0,
-            llmqDevnetThreshold = devnet?.llmqThreshold ?: 0
-        )
+        ).startSpv(manager(), dataDir)
     }
 
     override suspend fun stopSpv() = manager().stopSpv()
@@ -2528,8 +2520,8 @@ class L1ShadowSyncService internal constructor(
         scope = scope,
         // Lazy: Constants/native untouched at construction (inertness).
         spvDataDirPath = {
-            val network = toSdkNetwork(Constants.NETWORK_PARAMETERS)
-            File(context.filesDir, "l1_shadow_spv/${network.networkName}").absolutePath
+            val directory = sdkSpvDirectory(Constants.NETWORK_PARAMETERS)
+            File(context.filesDir, "l1_shadow_spv/$directory").absolutePath
         },
         recreator = DashSdkShadowWalletRecreator(
             sdkService = sdkService,

@@ -19,11 +19,15 @@ package de.schildbach.wallet.service.platform.sdk
 
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Base58
 import org.bitcoinj.core.Utils
+import org.bitcoinj.params.OuzoDevNetParams
+import org.dashfoundation.dashsdk.Sdk
 import org.dashfoundation.dashsdk.errors.DashSdkError
+import org.dashfoundation.dashsdk.queries.Identities
 import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -250,21 +254,49 @@ class SdkIdentityQueriesTest {
     }
 
     @Test
-    fun missingOrUnreachableDevnetEndpointIsUnknownForDiscoveryAndBalance() {
-        for (message in listOf("Set devnetQuorumUrl", "quorum endpoint did not return active masternodes")) {
-            val service = mockk<DashSdkService>()
-            val failure = SdkDevnetConfigurationException(message)
-            coEvery { service.ensureStarted() } throws failure
-            val production = SdkIdentityQueries(DashSdkIdentityReadSource(service))
+    fun wrongDevnetProofCannotBecomeAnAbsentIdentityOrBalance() {
+        val sdk = mockk<Sdk>()
+        val identities = mockk<Identities>()
+        val service = mockk<DashSdkService>()
+        // A working DAPI service for another chain would report absence with its own
+        // trusted keys. The selected Core chain cannot verify either of its answers.
+        var mode = Sdk.QuorumMode.AUTO
+        coEvery { sdk.setQuorumMode(any()) } answers { mode = firstArg() }
+        every { sdk.identities } returns identities
+        coEvery { identities.fetchByPublicKeyHash(hashHex) } answers {
+            if (mode == Sdk.QuorumMode.SPV) throw IllegalStateException("unknown quorum")
+            null
+        }
+        coEvery { identities.fetchByNonUniquePublicKeyHash(hashHex, null) } returns "[]"
+        coEvery { identities.fetchBalance(firstId) } answers {
+            if (mode == Sdk.QuorumMode.SPV) throw IllegalStateException("unknown quorum")
+            0L
+        }
+        val settings = sdkNetworkSettings(OuzoDevNetParams.get(), "https://quorums.bintang.example")
+        val started = runBlocking { settings.createSdk { sdk } }
+        coEvery { service.ensureStarted() } returns Unit
+        every { service.sdkOrNull() } returns started
+        val production = SdkIdentityQueries(DashSdkIdentityReadSource(service))
+        assertThrows(IllegalStateException::class.java) { runBlocking { production.identityByPublicKeyHash(hash) } }
+        assertThrows(IllegalStateException::class.java) { runBlocking { production.creditBalance(Identifier.from(firstId)) } }
+        coVerify(exactly = 0) { identities.fetchByNonUniquePublicKeyHash(any(), any()) }
+    }
 
-            // The resumed IDENTITY_REGISTERING path writes only after this
-            // lookup returns null. A configuration failure must throw instead.
-            assertSameFailure(failure, assertThrows(SdkDevnetConfigurationException::class.java) {
-                runBlocking { production.identityByPublicKeyHash(hash) }
-            })
-            assertSameFailure(failure, assertThrows(SdkDevnetConfigurationException::class.java) {
-                runBlocking { production.creditBalance(Identifier.from(firstId)) }
-            })
+    @Test
+    fun missingOrUnreachableDevnetEndpointIsUnknownForDiscoveryAndBalance() {
+        for (url in listOf(null, "https://unreachable.example")) {
+            val service = mockk<DashSdkService>()
+            coEvery { service.ensureStarted() } coAnswers {
+                sdkNetworkSettings(OuzoDevNetParams.get(), url).createSdk {
+                    throw java.io.IOException("DAPI discovery failed")
+                }
+                Unit
+            }
+            val production = SdkIdentityQueries(DashSdkIdentityReadSource(service))
+            val failure = if (url == null) SdkDevnetConfigurationException::class.java else java.io.IOException::class.java
+            assertThrows(failure) { runBlocking { production.identityByPublicKeyHash(hash) } }
+            assertThrows(failure) { runBlocking { production.creditBalance(Identifier.from(firstId)) } }
+            coVerify(exactly = 0) { service.sdkOrNull() }
         }
     }
 }

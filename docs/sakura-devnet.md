@@ -19,17 +19,26 @@ No DashJ release or key-derivation changes are required.
   addresses are also rejected when constructing the network parameters.
 - Core port defaults to `20001` by assumption; override with `-PsakuraCorePort=...`.
 - Set `devnetQuorumUrl` in `local.properties` or with
-  `-PdevnetQuorumUrl=https://<your-quorum-service>`. The Kotlin SDK reads
-  active DAPI and SPV nodes from that service's `/masternodes` endpoint and
-  quorum keys from `/quorums`. The URL belongs to whichever devnet the wallet
-  selects; the wallet does not infer a Sakura hostname. An absent, invalid, or
-  unreachable endpoint makes SDK startup fail with an unknown result for
-  identity discovery and credit balances. A resumed registration therefore
-  stops before another identity write until discovery can answer.
-- The SDK's SPV runtime receives the short devnet name from the selected
-  `DevNetParams` and peers from the active-node feed. If Core uses custom
-  `-llmqdevnetparams` for `LLMQ_DEVNET`, supply both `devnetLlmqSize` and
-  `devnetLlmqThreshold` as Gradle properties (or in `local.properties`).
+  `-PdevnetQuorumUrl=https://<your-quorum-service>`. The wallet accepts HTTPS
+  base URLs with an optional path prefix and strips trailing slashes. The SDK
+  discovers active DAPI nodes from `/masternodes` at startup. A missing,
+  malformed or unavailable service fails startup. Android cleartext traffic
+  is disabled for this flavor, including redirects from discovery.
+- Supply numeric Core seed addresses in the selected `DevNetParams` masternode
+  lists or DNS seeds. The wallet uses their configured Core port, discards
+  hostnames and refuses an empty numeric peer list. SPV starts and restarts
+  independently of the DAPI feed. Its headers are stored separately for each
+  devnet genesis hash. Reset the wallet before reusing an installation for a
+  different devnet because the SDK wallet database is shared by this flavor.
+- Devnet proof verification uses only the selected SPV chain's quorum keys.
+  Keep SDK L1 sync enabled. Until it syncs, or if DAPI serves another chain,
+  unverified identity and balance results are unavailable. A failed lookup
+  stops resumed registration before another identity write. The SDK may still
+  prefetch remote quorum lists during construction but cannot use their keys
+  as a fallback for proof verification.
+- If Core uses custom `-llmqdevnetparams` for `LLMQ_DEVNET`, supply both
+  `devnetLlmqSize` and `devnetLlmqThreshold` as Gradle properties or in
+  `local.properties`. The threshold must be between 1 and the size, up to 65535.
   Both default to zero, which tells the SDK to use its own devnet defaults.
 
 Build with `./gradlew :wallet:assembleDevnetDebug`.
@@ -58,7 +67,7 @@ into the trusted local quorum cache.
 
 Before funding the wallet, confirm Core synchronization, refresh the Platform
 protocol version, check fresh block timestamps, and fetch a data contract with
-proof verification enabled. The existing masternode-list quorum callback remains
-in use; no proof verification or TLS validation is bypassed.
+proof verification enabled. Confirm that a different devnet’s DAPI endpoint cannot supply a verified
+identity or balance and that SPV can restart during a feed outage.
 
 Source: https://status.testnet.networks.dash.org/n/devnet-sakura/connect

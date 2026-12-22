@@ -177,7 +177,8 @@ interface IdentityRepository {
     /**
      * Discovers this wallet's identity on Platform from its first identity key, through the
      * Kotlin SDK. Null only when Platform proves no identity owns that key, or when the wallet has
-     * no BLOCKCHAIN_IDENTITY authentication key chain to derive it from. Every failure propagates,
+     * no BLOCKCHAIN_IDENTITY authentication key chain on a non-devnet network. On devnet a missing
+     * key must not bypass proof verification on a resumed registration. Every failure propagates,
      * network failures and timeouts included (an unreached Platform is never "no identity"), as
      * does an encrypted wallet whose encryption key cannot be read
      * ([IdentityDiscoveryKeyUnavailableException]) and cancellation. An unencrypted wallet derives
@@ -1380,7 +1381,12 @@ class IdentityRepositoryImpl @Inject constructor(
         } else {
             null // the identity key chain is not encrypted; no key needed to derive the first key
         }
-        val firstIdentityKey = platformRepo.getBlockchainIdentityKey(0, encryptionKey) ?: return@withContext null
+        val firstIdentityKey = platformRepo.getBlockchainIdentityKey(0, encryptionKey) ?: run {
+            if (wallet.params is org.bitcoinj.params.DevNetParams) {
+                throw IdentityDiscoveryKeyUnavailableException("devnet identity discovery: missing first identity key")
+            }
+            return@withContext null
+        }
         val found = sdkIdentityQueries.identityByPublicKeyHash(firstIdentityKey.pubKeyHash)
         if (found == null) {
             log.info("identity discovery: Platform proved no identity owns the first identity key")

@@ -1831,13 +1831,6 @@ class DashSdkServiceImpl @Inject constructor(
             network.networkName, BuildConfig.FLAVOR
         )
 
-        // The SDK's own devnet discovery returns null for an unreachable or
-        // unusable /masternodes feed. Fail explicitly before opening native
-        // state; identity discovery must never read this as an absent identity.
-        settings.devnet?.let { devnet ->
-            withContext(Dispatchers.IO) { devnet.activeSpvPeers() }
-        }
-
         // 1. One-time native library load + dash_sdk_init, then logging —
         //    ← AppContainer.bootstrap() steps 1–2. Idempotent.
         Sdk.initialize()
@@ -1892,9 +1885,8 @@ class DashSdkServiceImpl @Inject constructor(
             val walletStorage = WalletStorage(context, KeySecurityPolicy.DEVICE_BOUND)
             val walletManagerStore = WalletManagerStore(database, walletStorage)
 
-            // 3. Per-network SDK build — the devnet quorum URL is also the
-            // SDK's source of active DAPI addresses and trusted quorum keys.
-            sdk = Sdk.create(settings.config)
+            // 3. Configure proof verification before anything can query this SDK.
+            sdk = settings.createSdk()
 
             // 4. Activate the network-locked manager, then restore any
             //    persisted SDK wallets — ← AppContainer.activateManager()

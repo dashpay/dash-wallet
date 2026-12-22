@@ -262,16 +262,24 @@ def sakuraSporkAddress = providers.gradleProperty("sakuraSporkAddress")
 // (in validateSakuraConfiguration), not Gradle sync or the other flavors.
 def sakuraCorePortRaw = providers.gradleProperty("sakuraCorePort").getOrElse("20001").trim()
 def sakuraCorePort = sakuraCorePortRaw.isInteger() ? sakuraCorePortRaw.toInteger() : 20001
-// The SDK uses this service for verified quorums and active DAPI/SPV nodes.
+// The SDK discovers active DAPI nodes here. Devnet proofs use the wallet's SPV chain.
 // It is supplied by the operator of the selected devnet, never inferred from its name.
 def devnetQuorumUrl = providers.gradleProperty("devnetQuorumUrl")
         .getOrElse(localProps.getProperty("devnetQuorumUrl", ""))
-def devnetLlmqSize = providers.gradleProperty("devnetLlmqSize")
-        .getOrElse(localProps.getProperty("devnetLlmqSize", "0")).toInteger()
-def devnetLlmqThreshold = providers.gradleProperty("devnetLlmqThreshold")
-        .getOrElse(localProps.getProperty("devnetLlmqThreshold", "0")).toInteger()
+// Gradle configures every flavor during sync. Reject malformed input only when building devnet.
+def devnetLlmqSizeRaw = providers.gradleProperty("devnetLlmqSize")
+        .getOrElse(localProps.getProperty("devnetLlmqSize", "0")).trim()
+def devnetLlmqThresholdRaw = providers.gradleProperty("devnetLlmqThreshold")
+        .getOrElse(localProps.getProperty("devnetLlmqThreshold", "0")).trim()
+def devnetLlmqSize = devnetLlmqSizeRaw.isInteger() ? devnetLlmqSizeRaw.toInteger() : 0
+def devnetLlmqThreshold = devnetLlmqThresholdRaw.isInteger() ? devnetLlmqThresholdRaw.toInteger() : 0
 def validateSakuraConfiguration = tasks.register("validateSakuraConfiguration") {
     doLast {
+        if (!devnetLlmqSizeRaw.isInteger() || !devnetLlmqThresholdRaw.isInteger() ||
+                !((devnetLlmqSize == 0 && devnetLlmqThreshold == 0) ||
+                  (devnetLlmqSize in 1..65535 && devnetLlmqThreshold in 1..devnetLlmqSize))) {
+            throw new GradleException("Set devnetLlmqSize and devnetLlmqThreshold to 0 or to 1 <= threshold <= size <= 65535")
+        }
         if (sakuraSporkAddress.trim().isEmpty()) {
             throw new GradleException("Set sakuraSporkAddress to Sakura's public spork address before building devnet")
         }
