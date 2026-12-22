@@ -289,6 +289,8 @@ On each subsequent sync the [reader](../wallet/src/de/schildbach/wallet/service/
 
 **Equal timestamps.** A lookup that repairs a malformed search row fills its original cursor position, including at a page boundary. If a tied document remains unreadable, the wallet saves the ordered IDs of that timestamp group with the owner's retry journal before importing any rows. A later sweep can use that order even after the group leaves the search window. The wallet removes the order when the group has no outstanding retries. The journal contains no memo or card data.
 
+A recovered successor can replace values still matching the earlier tied document. The wallet compares each field separately, keeps currency and rate together, and matches gift cards by index. Queued edits, changed local values and fields supplied by later documents take precedence.
+
 Older retry journals contain no cursor order. If a document is already outside the search window and its position is unknown, an existing memo or clear at the same timestamp takes precedence. The wallet still records the recovered document.
 
 The [Room regression tests](../wallet/test/de/schildbach/wallet/service/platform/TxMetadataRestoreTest.kt) cover an earlier note recovered after a clear, a later replacement recovered outside the window, a legacy journal and a queued local edit. The [query tests](../wallet/test/de/schildbach/wallet/service/platform/sdk/SdkTxMetadataQueriesTest.kt) cover recovery at the boundary between rows 100 and 101.

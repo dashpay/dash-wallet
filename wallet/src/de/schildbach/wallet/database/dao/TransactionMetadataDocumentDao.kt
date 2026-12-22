@@ -21,6 +21,8 @@ import androidx.room.*
 import de.schildbach.wallet.database.entity.TransactionMetadataDocument
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.ExchangeRate
+import org.dash.wallet.common.data.entity.GiftCard
+import org.dash.wallet.common.data.entity.TransactionMetadata
 
 /**
  * @author Eric Britten
@@ -56,7 +58,7 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND sentTimestamp is NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getSentTimestamp(txId: TxId): Long?
@@ -74,17 +76,15 @@ interface TransactionMetadataDocumentDao {
     @Query("SELECT MAX(timestamp) FROM transaction_metadata_platform WHERE txId = :txId AND memo IS NOT NULL")
     suspend fun lastMemoTimestamp(txId: TxId): Long?
 
-    @Query("SELECT * FROM transaction_metadata_platform WHERE txId = :txId AND timestamp = :timestamp ORDER BY rowid")
-    suspend fun tiedDocuments(txId: TxId, timestamp: Long): List<TransactionMetadataDocument>
+    @Query("SELECT * FROM transaction_metadata_platform WHERE txId = :txId AND timestamp >= :timestamp ORDER BY timestamp, rowid")
+    suspend fun storedFrom(txId: TxId, timestamp: Long): List<TransactionMetadataDocument>
 
-    @Query("""
-        UPDATE transaction_metadata SET memo = :replacement
-        WHERE txId = :txId AND memo = :previous
-          AND NOT EXISTS (
-              SELECT 1 FROM transaction_metadata_cache WHERE txId = :txId AND memo IS NOT NULL
-          )
-    """)
-    suspend fun replaceTiedMemo(txId: TxId, previous: String, replacement: String)
+    // Read the actual visible fields inside importDocument, without creating or decorating a row.
+    @Query("SELECT * FROM transaction_metadata WHERE txId = :txId")
+    suspend fun visibleMetadata(txId: TxId): TransactionMetadata?
+
+    @Query("SELECT * FROM gift_cards WHERE txId = :txId AND `index` = :cardIndex")
+    suspend fun visibleCard(txId: TxId, cardIndex: Int): GiftCard?
 
     // Older builds recorded the clear but kept displaying the previous Platform memo.
     // Repair only a known stale value, never an unrelated local note or a queued edit.
@@ -114,7 +114,7 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND service is NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getTransactionService(txId: TxId): String?
@@ -124,7 +124,7 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND taxCategory is NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getTransactionTaxCategory(txId: TxId): String?
@@ -134,7 +134,7 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND rate IS NOT NULL AND currencyCode IS NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getTransactionExchangeRate(txId: TxId): ExchangeRate?
@@ -144,7 +144,7 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND customIconUrl is NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getTransactionIconUrl(txId: TxId): String?
@@ -154,7 +154,7 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND giftCardNumber is NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getGiftCardNumber(txId: TxId): String?
@@ -164,7 +164,7 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND giftCardPin is NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getGiftCardPin(txId: TxId): String?
@@ -174,7 +174,7 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND merchantName is NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getMerchantName(txId: TxId): String?
@@ -184,7 +184,7 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND originalPrice is NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getOriginalPrice(txId: TxId): Double?
@@ -194,7 +194,7 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND barcodeValue is NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getBarcodeValue(txId: TxId): String?
@@ -204,7 +204,7 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND barcodeFormat is NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getBarcodeFormat(txId: TxId): String?
@@ -214,7 +214,7 @@ interface TransactionMetadataDocumentDao {
         FROM transaction_metadata_platform 
         WHERE txId = :txId 
             AND merchantUrl is NOT NULL
-        ORDER BY timestamp DESC
+        ORDER BY timestamp DESC, rowid DESC
         LIMIT 1
     """)
     suspend fun getMerchantUrl(txId: TxId): String?

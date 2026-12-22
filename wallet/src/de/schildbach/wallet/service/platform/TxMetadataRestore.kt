@@ -245,12 +245,11 @@ internal class TxMetadataRestore(
         doc: SdkTxMetadataDocument, txId: TxId, item: TxMetadataItem, historical: Boolean,
         positions: Map<String, Int>
     ): String? {
-        // findAfter already restricts both the transaction ID and the timestamp.
-        val edits = changes.findAfter(txId, doc.updatedAt)
         // Already imported siblings are absent from pending, but still determine precedence.
         val position = positions[doc.id]
-        val tied = if (position == null) emptyList() else documents.tiedDocuments(txId, doc.updatedAt)
-            .filter { it.id != doc.id }
+        val edits = changes.findAfter(txId, if (position == null) doc.updatedAt else Long.MIN_VALUE)
+        val stored = if (position == null) emptyList() else documents.storedFrom(txId, doc.updatedAt)
+        val tied = stored.filter { it.timestamp == doc.updatedAt && it.id != doc.id }
             .sortedBy { positions[it.id] ?: Int.MAX_VALUE }
         val later = if (position == null || position < 0) tied else tied.filter {
             (positions[it.id] ?: Int.MAX_VALUE) > position
@@ -258,7 +257,6 @@ internal class TxMetadataRestore(
         // Older point retries and historical gap fills must not undo a later clear (or edit).
         val memo = item.memo?.takeIf {
             later.none { it.memo != null } && edits.none { it.memo != null } &&
-                (position == null || changes.latestQueuedMemo(txId) == null) &&
                 (documents.lastMemoTimestamp(txId) ?: Long.MIN_VALUE) <= doc.updatedAt
         }
         val category = item.taxCategory?.let { TaxCategory.fromValue(it) }
@@ -289,13 +287,12 @@ internal class TxMetadataRestore(
             redeemUrlChallenge = item.giftCardChallenge.takeUnless { edits.any { it.giftCardChallenge != null } }
         )
         val fillOnly = historical || later.isNotEmpty()
-        if (fillOnly && memo != null) {
-            // A late successor may supersede its own predecessor, never an unrelated local edit.
-            tied.lastOrNull { it.memo != null }?.memo?.let { previous ->
-                documents.replaceTiedMemo(txId, previous, memo)
-            }
+        val successors = later + stored.filter { it.timestamp > doc.updatedAt }
+        if (fillOnly && tied.size > later.size) {
+            syncTiedSuccessor(metadata, card, memo != null, tied.dropLast(later.size), successors)
+        } else {
+            provider.syncPlatformMetadata(txId, metadata, card, fillMissingOnly = fillOnly, memoPresent = memo != null)
         }
-        provider.syncPlatformMetadata(txId, metadata, card, fillMissingOnly = fillOnly, memoPresent = memo != null)
         documents.insert(
             TransactionMetadataDocument(
                 doc.id, doc.updatedAt, txId, sentTimestamp = item.timestamp, taxCategory = category,
@@ -312,6 +309,60 @@ internal class TxMetadataRestore(
         // without replaying the later documents' UI changes, queue writes or icon downloads.
         for (sibling in later) documents.insert(sibling)
         val url = item.customIconUrl?.takeIf { it.isNotEmpty() && edits.none { it.customIconUrl != null } }
-        return url?.takeUnless { fillOnly && documents.hasStoredIcon(txId) }
+        return url?.takeUnless { successors.any { it.customIconUrl != null } || (fillOnly && documents.hasStoredIcon(txId)) }
+    }
+
+    // A delayed edit may replace only its own predecessor's values. A later remote
+    // edit wins even if its value happens to equal the predecessor's. Queued fields
+    // have already been removed from the incoming patch by applyItem.
+    private suspend fun syncTiedSuccessor(
+        metadata: TransactionMetadata, card: GiftCard, memoPresent: Boolean,
+        earlier: List<TransactionMetadataDocument>, later: List<TransactionMetadataDocument>
+    ) {
+        val txId = metadata.txId
+        val visible = documents.visibleMetadata(txId)
+        fun <T> canReplace(current: T?, field: (TransactionMetadataDocument) -> T?): Boolean =
+            later.none { field(it) != null } &&
+                (current == null || earlier.asReversed().firstNotNullOfOrNull(field) == current)
+
+        // Compare the pair in the same decimal text format used when importing a document.
+        fun ratePair(rate: String?, currency: String?): Pair<String, String>? =
+            if (rate == null || currency == null) null else rate to currency
+        val applyRate = canReplace(ratePair(visible?.rate, visible?.currencyCode)) {
+            ratePair(it.rate?.toString(), it.currencyCode)
+        }
+        val patch = metadata.copy(
+            timestamp = metadata.timestamp.takeIf {
+                canReplace(visible?.timestamp?.takeUnless { it == 0L }) { it.sentTimestamp?.takeUnless { it == 0L } }
+            } ?: 0L,
+            service = metadata.service.takeIf { canReplace(visible?.service) { it.service } },
+            taxCategory = metadata.taxCategory.takeIf { canReplace(visible?.taxCategory) { it.taxCategory } },
+            rate = metadata.rate.takeIf { applyRate },
+            currencyCode = metadata.currencyCode.takeIf { applyRate }
+        )
+        val current = documents.visibleCard(txId, card.index)
+        fun <T> cardField(value: T?, existing: T?, field: (TransactionMetadataDocument) -> T?): T? =
+            value?.takeIf { canReplace(existing) { if ((it.index ?: 0) == card.index) field(it) else null } } ?: existing
+
+        val cardPatch = card.copy(
+            merchantName = cardField(
+                card.merchantName.ifEmpty { null }, current?.merchantName?.ifEmpty { null }
+            ) { it.merchantName }.orEmpty(),
+            price = cardField(
+                card.price.takeUnless { it == 0.0 }, current?.price?.takeUnless { it == 0.0 }
+            ) { it.originalPrice } ?: 0.0,
+            number = cardField(card.number, current?.number) { it.giftCardNumber },
+            pin = cardField(card.pin, current?.pin) { it.giftCardPin },
+            barcodeValue = cardField(card.barcodeValue, current?.barcodeValue) { it.barcodeValue },
+            barcodeFormat = cardField(card.barcodeFormat, current?.barcodeFormat) { row ->
+                BarcodeFormat.values().firstOrNull { it.name == row.barcodeFormat }
+            },
+            merchantUrl = cardField(card.merchantUrl, current?.merchantUrl) { it.merchantUrl },
+            note = cardField(card.note, current?.note) { it.order },
+            redeemUrlChallenge = cardField(card.redeemUrlChallenge, current?.redeemUrlChallenge) { it.giftCardChallenge }
+        )
+        provider.syncPlatformMetadata(
+            txId, patch, cardPatch, memoPresent = memoPresent && canReplace(visible?.memo?.ifEmpty { null }) { it.memo }
+        )
     }
 }

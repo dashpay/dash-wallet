@@ -27,6 +27,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
 import org.dash.wallet.common.data.TxId
+import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
@@ -238,13 +239,18 @@ class TxMetadataRestoreTest {
     }
 
     @Test
+    fun recoveredSuccessorPreservesNewerServiceAndLocalGiftCardEdits() = runBlocking {
+        verifyTiedRetry(outsideWindow = true, recoverFirst = false, newerEdits = true)
+    }
+
+    @Test
     fun laterTieRecoveredAfterLocalEditPreservesTheQueuedMemo() = runBlocking {
         verifyTiedRetry(outsideWindow = true, recoverFirst = false, localEdit = true)
     }
 
     private suspend fun verifyTiedRetry(
         sameSweep: Boolean = false, outsideWindow: Boolean = false, recoverFirst: Boolean = true,
-        localEdit: Boolean = false, legacyJournal: Boolean = false
+        localEdit: Boolean = false, legacyJournal: Boolean = false, newerEdits: Boolean = false
     ) {
         val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AppDatabase::class.java)
             .allowMainThreadQueries().build()
@@ -285,7 +291,21 @@ class TxMetadataRestoreTest {
                             last -> expected
                             else -> null
                         }
-                        listOf(TxMetadataItem(tx.bytes.reversedArray(), memo = memo, service = "control"))
+                        val bytes = tx.bytes.reversedArray()
+                        val item = when (doc.id) {
+                            first -> TxMetadataItem(
+                                bytes, memo = memo, service = "first", taxCategory = "income",
+                                exchangeRate = 10.0, currencyCode = "USD", merchantName = "first",
+                                giftCardNumber = "first", giftCardPin = "first", originalPrice = 10.0
+                            )
+                            last -> TxMetadataItem(
+                                bytes, memo = memo, service = "last", taxCategory = "expense",
+                                exchangeRate = 12.0, currencyCode = "EUR", merchantName = "last",
+                                giftCardNumber = "last", giftCardPin = "last", originalPrice = 12.0
+                            )
+                            else -> TxMetadataItem(bytes, service = if (newerEdits) "first" else null, timestamp = 900)
+                        }
+                        listOf(item)
                     }
                 }
             }
@@ -297,6 +317,10 @@ class TxMetadataRestoreTest {
                 assertFalse(prefs[orderKey].isNullOrEmpty())
                 if (legacyJournal) prefs.remove(orderKey)
                 assertEquals(if (recoverFirst) expected else "original", rows.load(tx)?.memo)
+                if (newerEdits) {
+                    val cards = db.giftCardDao()
+                    cards.updateGiftCard(cards.getCardForTransaction(tx.bytes).single().copy(pin = "local"))
+                }
                 if (localEdit) {
                     rows.updateMemo(tx, "mine")
                     queue.insertMemo(tx, "mine", 300)
@@ -308,6 +332,20 @@ class TxMetadataRestoreTest {
             assertNull(prefs[orderKey])
             assertEquals(if (localEdit) "mine" else expected, rows.load(tx)?.memo)
             assertEquals(expected, docs.getTransactionMemo(tx))
+            val restored = checkNotNull(rows.load(tx))
+            assertEquals(if (newerEdits) "first" else "last", restored.service)
+            assertEquals(restored.service, docs.getTransactionService(tx))
+            assertEquals("last", docs.getGiftCardNumber(tx))
+            assertEquals("last", docs.getGiftCardPin(tx))
+            assertEquals(TaxCategory.Expense, restored.taxCategory)
+            assertEquals("12.0", restored.rate)
+            assertEquals("EUR", restored.currencyCode)
+            val card = db.giftCardDao().getCardForTransaction(tx.bytes).single()
+            assertEquals("last", card.merchantName)
+            assertEquals("last", card.number)
+            assertEquals(if (newerEdits) "local" else "last", card.pin)
+            assertEquals(12.0, card.price, 0.0)
+            if (outsideWindow) assertEquals(900L, restored.timestamp)
             assertEquals(1, docs.count(first))
             assertEquals(1, docs.count(last))
             if (localEdit) {
