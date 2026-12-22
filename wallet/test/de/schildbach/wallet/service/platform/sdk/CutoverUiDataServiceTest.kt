@@ -6199,6 +6199,108 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun engineEvent_serviceTaggedSelfTransferFromTwoAccounts_readsInternalThenTakesTheStoreAmount() = runTest {
+        // A merchant-tagged row the change sibling wrote as "Received", for a
+        // self-transfer that spent from two accounts. The proved pair's combined
+        // net is positive (−3.0 + 6.99999854: the second OUTGOING looks like a
+        // re-emit), and the row must still read "Internal" at once. Once the row
+        // is "Internal", the store's fee-known record sets its amount.
+        val txid = displayHex(41)
+        val store = mutableMapOf(
+            txid to cacheEntry(
+                rowId = txid,
+                title = resolve(R.string.transaction_row_status_received),
+                service = "CTX",
+                filterFlags = TxDisplayCacheEntry.FLAG_RECEIVED
+            ).copy(valueSatoshis = 699_999_854L, iconType = TxDisplayCacheEntry.ICON_RECEIVED)
+        )
+        val displayDao = statefulDisplayDao(store)
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 8)
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao, txEvents = events,
+            selfTransfer = { true }
+        )
+        service.start()
+        runCurrent()
+
+        events.emit(L1TxEvent.Detected(txid, -300_000_000L, 146L, contextCode = 0, directionCode = 1))
+        runCurrent()
+        events.emit(L1TxEvent.Detected(txid, -400_000_000L, 146L, contextCode = 0, directionCode = 1))
+        runCurrent()
+        events.emit(L1TxEvent.Detected(txid, 699_999_854L, null, contextCode = 0, directionCode = 0))
+        runCurrent()
+        var row = store.getValue(txid)
+        assertEquals(resolve(R.string.transaction_row_status_sent_internally), row.title)
+        assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
+        assertEquals(0, row.filterFlags and TxDisplayCacheEntry.FLAG_RECEIVED)
+        assertEquals("CTX", row.service)
+
+        source.records.value = listOf(record(firstByte = 41, net = -146L, fee = 146L, context = 2, direction = 2))
+        runCurrent()
+        row = store.getValue(txid)
+        assertEquals(resolve(R.string.transaction_row_status_sent_internally), row.title)
+        assertEquals(0L, row.valueSatoshis)
+        assertEquals("CTX", row.service)
+    }
+
+    @Test
+    fun engineEvent_serviceTaggedSelfTransferWithoutFee_keepsItsAmountUntilTheFeeIsKnown() = runTest {
+        // Neither sibling event carries a fee, so the pair's net (−146) still
+        // includes it. The merchant-tagged "Sending" row reads "Internal" at
+        // once but keeps its cached amount; the store's fee-known record then
+        // sets it.
+        val txid = displayHex(42)
+        val store = mutableMapOf(
+            txid to cacheEntry(
+                rowId = txid,
+                title = resolve(R.string.transaction_row_status_sending),
+                service = "CTX",
+                filterFlags = TxDisplayCacheEntry.FLAG_SENT
+            ).copy(valueSatoshis = -1_000_000L, iconType = TxDisplayCacheEntry.ICON_SENT)
+        )
+        val displayDao = statefulDisplayDao(store)
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        val events = kotlinx.coroutines.flow.MutableSharedFlow<L1TxEvent>(extraBufferCapacity = 8)
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao, txEvents = events,
+            selfTransfer = { true }
+        )
+        service.start()
+        runCurrent()
+
+        events.emit(L1TxEvent.Detected(txid, -1_000_146L, null, contextCode = 0, directionCode = 1))
+        runCurrent()
+        events.emit(L1TxEvent.Detected(txid, 1_000_000L, null, contextCode = 0, directionCode = 0))
+        runCurrent()
+        var row = store.getValue(txid)
+        assertEquals(resolve(R.string.transaction_row_status_sent_internally), row.title)
+        assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
+        assertEquals(-1_000_000L, row.valueSatoshis)
+        assertEquals("CTX", row.service)
+
+        // The store's record without its fee yet: still the cached amount.
+        source.records.value = listOf(record(firstByte = 42, net = -146L, context = 2, direction = 2))
+        runCurrent()
+        assertEquals(-1_000_000L, store.getValue(txid).valueSatoshis)
+
+        source.records.value = listOf(record(firstByte = 42, net = -146L, fee = 146L, context = 2, direction = 2))
+        runCurrent()
+        row = store.getValue(txid)
+        assertEquals(resolve(R.string.transaction_row_status_sent_internally), row.title)
+        assertEquals(0L, row.valueSatoshis)
+        assertEquals("CTX", row.service)
+    }
+
+    @Test
     fun engineEvent_selfTransferFromTwoAccounts_theStoreRecordCorrectsItsAmount() = runTest {
         // A proved self-transfer that spent from two DashPay receiving accounts
         // into the main account emits two OUTGOING siblings and one INCOMING. The

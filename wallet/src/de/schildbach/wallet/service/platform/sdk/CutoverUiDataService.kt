@@ -1359,26 +1359,29 @@ internal fun planL1DisplaySync(
                 // another account) takes the wallet-wide amount. Amount only.
                 updated = updated.copy(valueSatoshis = record.sentValueWithoutFeeDuffs)
             } else if (record.direction == L1TxUiDirection.INTERNAL &&
-                record.netAmountDuffs < 0L &&
                 kindByTxid[record.txidHex] == null &&
                 contact == null &&
                 updated.contactUserId == null
             ) {
                 // A self-transfer — the walker's fee-only send ([feeOnlySendAsInternal])
-                // or a proved sibling pair — takes the same "Internal" shape and
-                // amount as an untagged row (the re-shape and amount repair below,
-                // which this exit skips), so history agrees with the detail screen
-                // and the CSV export. The service tag stays.
+                // or a proved sibling pair — takes the same "Internal" shape as an
+                // untagged row (the re-shape below, which this exit skips), so
+                // history agrees with the detail screen and the CSV export. The
+                // service tag stays. Any net: a pair from two or more spending
+                // accounts can combine to a positive one. The amount changes only
+                // once the fee is known, as in the repairs beside it; until then
+                // the cached amount stays.
                 if (updated.title in plainDirectionTitles) {
                     updated = updated.copy(
                         title = resolve(plan.titleRes),
                         iconType = plan.iconType,
                         iconBgType = plan.iconBgType,
                         filterFlags = plan.filterFlags,
-                        valueSatoshis = plan.valueDuffs,
+                        valueSatoshis = if (record.feeDuffs != null) plan.valueDuffs else updated.valueSatoshis,
                         statusText = ""
                     )
                 } else if (restampFromDefinitiveRecord &&
+                    record.netAmountDuffs < 0L &&
                     record.feeDuffs != null &&
                     updated.title == resolve(R.string.transaction_row_status_sent_internally) &&
                     updated.valueSatoshis != plan.valueDuffs
