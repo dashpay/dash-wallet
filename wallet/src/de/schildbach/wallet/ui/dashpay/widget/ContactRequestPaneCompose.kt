@@ -108,7 +108,7 @@ fun ContactRequestPaneCompose(
             ContactRelation.Relationship.FRIENDS -> payButton()
         }
 
-        if (canSendContactRequest && relationship.showsPendingDisclaimer()) {
+        if (showsPendingDisclaimer(relationship, canSendContactRequest, showShieldedPay)) {
             DisclaimerText(
                 text = stringResource(R.string.contact_history_disclaimer_pending_plain, username)
             )
@@ -116,7 +116,16 @@ fun ContactRequestPaneCompose(
     }
 }
 
-private fun ContactRelation.Relationship.showsPendingDisclaimer(): Boolean = when (this) {
+/**
+ * "Once <user> accepts your request you can pay directly to the username": only while a contact
+ * request can still be sent or is pending, and not when a shielded Pay is already offered, since
+ * then the user can pay without the request being accepted.
+ */
+internal fun showsPendingDisclaimer(
+    relationship: ContactRelation.Relationship,
+    canSendContactRequest: Boolean,
+    showShieldedPay: Boolean
+): Boolean = canSendContactRequest && !showShieldedPay && when (relationship) {
     ContactRelation.Relationship.NONE,
     ContactRelation.Relationship.INVITING,
     ContactRelation.Relationship.INVITED -> true
