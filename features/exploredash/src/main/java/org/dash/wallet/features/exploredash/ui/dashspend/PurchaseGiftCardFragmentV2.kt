@@ -435,18 +435,18 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
             viewModel.updateMerchantDetails(merchant)
         }
         if (updated.active != true) {
-            findNavController().popBackStack()
+            popWhenResumed()
             return
         }
         viewModel.setGiftCardMerchant(updated)
         val providerName = viewModel.selectedProvider?.name
         if (providerName == null) {
-            findNavController().popBackStack()
+            popWhenResumed()
             return
         }
         val provider = updated.giftCardProviders.find { it.provider == providerName }
         if (provider == null) {
-            findNavController().popBackStack()
+            popWhenResumed()
             return
         }
         // updateMerchantDetails refreshed this provider row's denominationsType from the
@@ -459,6 +459,14 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
             null
         }
         viewModel.setIsFixedDenomination(denominationType is DenominationType.Fixed)
+    }
+
+    /**
+     * Leaves the screen once it is resumed. The live lookup can finish while the app is in the
+     * background, and a pop after the state is saved is ignored, leaving this screen blank.
+     */
+    private suspend fun popWhenResumed() {
+        viewLifecycleOwner.lifecycle.withResumed { findNavController().popBackStack() }
     }
 
     private fun buildPurchaseMode(

@@ -63,7 +63,8 @@ fun denominationIncrease(
         // before the stock: with one card per order, "only 1 card available" would mislead
         maxCardsPerOrder != null && cardCount >= maxCardsPerOrder -> DenominationIncrease.CARD_LIMIT
         stock != null && quantity >= stock -> DenominationIncrease.STOCK_LIMIT
-        total + denomination > MAX_ORDER_TOTAL_USD -> DenominationIncrease.ORDER_TOTAL_LIMIT
+        // Continue needs a total under the limit, so "+" must not reach it either
+        total + denomination >= MAX_ORDER_TOTAL_USD -> DenominationIncrease.ORDER_TOTAL_LIMIT
         else -> DenominationIncrease.ALLOWED
     }
 }

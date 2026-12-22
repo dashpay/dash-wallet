@@ -70,14 +70,14 @@ class DenominationStepperTest {
             DenominationIncrease.OTHER_AMOUNT_CHOSEN,
             increase(25.0, mapOf(10.0 to 1), maxCardsPerOrder = null)
         )
-        // no stock given: no limit but the order total
+        // no stock given: no limit but the order total, which must stay under $2,500 as Continue requires
         assertEquals(
             DenominationIncrease.ALLOWED,
-            increase(100.0, mapOf(100.0 to 24), maxCardsPerOrder = null, stock = emptyMap())
+            increase(100.0, mapOf(100.0 to 23), maxCardsPerOrder = null, stock = emptyMap())
         )
         assertEquals(
             DenominationIncrease.ORDER_TOTAL_LIMIT,
-            increase(100.0, mapOf(100.0 to 25), maxCardsPerOrder = null, stock = emptyMap())
+            increase(100.0, mapOf(100.0 to 24), maxCardsPerOrder = null, stock = emptyMap())
         )
     }
 
