@@ -40,7 +40,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.ui.compose_views.ApproveConnectionDialog
-import de.schildbach.wallet.ui.compose_views.ApproveTokenPurchaseDialog
 import de.schildbach.wallet.ui.compose_views.ConnectionDetailsDialog
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.main.MainViewModel
@@ -142,6 +141,10 @@ class ConnectionsFragment : Fragment() {
                             ).show()
                             viewModel.resetScanOutcome()
                         }
+                        is ConnectionsViewModel.ScanOutcome.LegacyCodeRefused -> {
+                            Toast.makeText(requireContext(), R.string.dash_connect_legacy_code_refused, Toast.LENGTH_LONG).show()
+                            viewModel.resetScanOutcome()
+                        }
                         is ConnectionsViewModel.ScanOutcome.IdentityMismatch,
                         is ConnectionsViewModel.ScanOutcome.Idle -> Unit
                     }
@@ -164,7 +167,7 @@ class ConnectionsFragment : Fragment() {
                     if (locked || !viewModel.isWalletUnlocked || state.recordsStatus == ConnectionRecordsStatus.UNAVAILABLE ||
                         state.recordsStatus == ConnectionRecordsStatus.NO_IDENTITY) {
                         rowDisconnect?.cancel()
-                        listOf(APPROVAL_DIALOG, PURCHASE_DIALOG, DETAILS_DIALOG).forEach { tag ->
+                        listOf(APPROVAL_DIALOG, DETAILS_DIALOG).forEach { tag ->
                             (childFragmentManager.findFragmentByTag(tag) as? androidx.fragment.app.DialogFragment)?.let {
                                 it.dialog?.hide()
                                 it.dismissAllowingStateLoss()
@@ -181,11 +184,6 @@ class ConnectionsFragment : Fragment() {
                         state.pendingRequest == null && childFragmentManager.findFragmentByTag(DETAILS_DIALOG) == null &&
                         !childFragmentManager.isStateSaved) {
                         ConnectionDetailsDialog().showNow(childFragmentManager, DETAILS_DIALOG)
-                    }
-                    if (state.recordsStatus == ConnectionRecordsStatus.READY && state.pendingPurchase != null &&
-                        childFragmentManager.findFragmentByTag(PURCHASE_DIALOG) == null &&
-                        !childFragmentManager.isStateSaved) {
-                        ApproveTokenPurchaseDialog().showNow(childFragmentManager, PURCHASE_DIALOG)
                     }
                 }
             }
@@ -242,7 +240,6 @@ class ConnectionsFragment : Fragment() {
 
     companion object {
         private const val APPROVAL_DIALOG = "approve_connection_dialog"
-        private const val PURCHASE_DIALOG = "approve_token_purchase_dialog"
         private const val DETAILS_DIALOG = "connection_details_dialog"
         /** Matches the `scannedUri` argument in nav_home.xml. */
         const val ARG_SCANNED_URI = "scannedUri"

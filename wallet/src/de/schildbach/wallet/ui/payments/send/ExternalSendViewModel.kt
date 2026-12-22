@@ -50,6 +50,7 @@ import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
+import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
@@ -67,6 +68,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -542,6 +544,8 @@ class ExternalSendViewModel internal constructor(
     private val maxRetryDelayMs: Long = ExternalSendServiceImpl.BALANCE_POLL_MS,
     /** A DashConnect link, where the build supports DashConnect ([ExternalSendUIState.addressIsConnectLink]). */
     private val isConnectLink: (String) -> Boolean = { false },
+    /** Emits when the gate [isConnectLink] reads changes, so the entered address is classified again. */
+    connectGate: Flow<Boolean> = emptyFlow(),
     /** Who a link's DashPay username names ([ExternalSendUIState.payee]). */
     private val contactPayees: ContactPayeeResolver = ContactPayeeResolver { PayeeLookup.NotContact(null) }
 ) : ViewModel() {
@@ -561,7 +565,8 @@ class ExternalSendViewModel internal constructor(
         exchangeRates,
         savedState,
         AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
-        isConnectLink = { Constants.SUPPORTS_CONNECT && DashConnectUri.isConnectUri(it) },
+        isConnectLink = { ConnectAvailability.isEnabled && DashConnectUri.isConnectUri(it) },
+        connectGate = ConnectAvailability.enabled,
         contactPayees = contactPayees
     )
 
@@ -654,6 +659,20 @@ class ExternalSendViewModel internal constructor(
         quickSendMode(quickSend, walletUIConfig.observeAdvancedMode())
             .distinctUntilChanged()
             .onEach(::onAdvancedModeChanged)
+            .launchIn(viewModelScope)
+
+        // A link entered while DashConnect was off (e.g. before the cutover state was read) is
+        // classified again once it turns on, and the other way round.
+        connectGate
+            .distinctUntilChanged()
+            .onEach {
+                _uiState.update { state ->
+                    state.copy(
+                        addressIsConnectLink = state.addressParse is DestinationParse.Invalid &&
+                            isConnectLink(state.addressInput.trim())
+                    )
+                }
+            }
             .launchIn(viewModelScope)
 
         service.observeHasIdentity()

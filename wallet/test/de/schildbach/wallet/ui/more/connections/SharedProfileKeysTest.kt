@@ -1,56 +1,36 @@
 package de.schildbach.wallet.ui.more.connections
 
-import android.app.Application
-import de.schildbach.wallet.service.platform.IdentityRepository
-import de.schildbach.wallet.service.platform.PlatformService
-import de.schildbach.wallet.ui.dashpay.PlatformRepo
-import io.mockk.*
 import kotlinx.coroutines.runBlocking
-import org.json.JSONArray
-import org.json.JSONObject
-import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.dpp.identity.*
-import org.dashj.platform.sdk.KeyType
-import org.dashj.platform.sdk.Purpose
-import org.dashj.platform.sdk.SecurityLevel
+import org.bitcoinj.core.Base58
+import org.dashfoundation.dashsdk.identity.KeyPurpose
+import org.dashfoundation.dashsdk.identity.KeyType
+import org.dashfoundation.dashsdk.identity.SecurityLevel
 import org.junit.Assert.*
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
+import java.math.BigInteger
 
-@RunWith(RobolectricTestRunner::class)
-@Config(application = Application::class, sdk = [29], manifest = Config.NONE,
-    shadows = [AppConnectKeyStateTest.ShadowSdkEnums::class])
 class SharedProfileKeysTest {
-    private val service = mockk<PlatformService>(relaxed = true)
-    private val wallet = mockk<PlatformRepo>(relaxed = true)
-    private val identities = mockk<IdentityRepository>(relaxed = true)
-    private val config = mockk<DashConnectConfig>(relaxed = true)
-    private val identityId = Identifier.from(ByteArray(32) { 15 })
-    private val dashPay = Identifier.from("Bwr4WHCPz5rFVAD87RqTs3izo4zpzwsEdKPWUT1NS1C7")
-    private val appId = Identifier.from(ByteArray(32) { 9 })
-    private val session = AppConnectSession(service, wallet, identities, config)
+    private val dashPay = Base58.decode("Bwr4WHCPz5rFVAD87RqTs3izo4zpzwsEdKPWUT1NS1C7")
+    private val appId = id32(9)
+    private val app = Base58.encode(appId)
+    private val fixture = SessionFixture()
+    private val platform = fixture.platform
+    private val session = fixture.session
 
-    private fun auth(id: Int, bounds: ContractBounds, disabledAt: Long? = null) = IdentityPublicKey(id, KeyType.ECDSA_HASH160,
-        Purpose.AUTHENTICATION, SecurityLevel.HIGH, bounds, ByteArray(20) { id.toByte() }, false, disabledAt = disabledAt)
+    private fun auth(id: Int, bounds: ConnectBounds, disabledAt: Long? = null, budget: Long? = null, expiry: Long? = null) =
+        ConnectKey(id, KeyType.ECDSA_HASH160, KeyPurpose.AUTHENTICATION, SecurityLevel.HIGH, bounds, ByteArray(20) { id.toByte() },
+            disabledAt = disabledAt, totalBudget = budget?.let { BigInteger.valueOf(it) }, expiresAt = expiry)
 
-    private val unlinked = auth(20, SingleContractDocumentType(dashPay, "profile"))
-    private val disabled = auth(21, SingleContractDocumentType(dashPay, "profile"), disabledAt = 50)
-    private val inFlight = auth(22, SingleContractDocumentType(dashPay, "profile"))
-    private val otherDocument = auth(23, SingleContractDocumentType(dashPay, "contactRequest"))
-    private val appKey = auth(24, SingleContractBounds(appId))
+    private val unlinked = auth(20, ConnectBounds.DocumentType(dashPay, "profile"))
+    private val disabled = auth(21, ConnectBounds.DocumentType(dashPay, "profile"), disabledAt = 50)
+    private val inFlight = auth(22, ConnectBounds.DocumentType(dashPay, "profile"))
+    private val otherDocument = auth(23, ConnectBounds.DocumentType(dashPay, "contactRequest"))
+    private val appKey = auth(24, ConnectBounds.SingleContract(appId))
 
     private fun setup() {
-        every { wallet.walletApplication.wallet!!.watchingKey.pubKey } returns ByteArray(33) { 1 }
-        every { wallet.walletApplication.wallet!!.isEncrypted } returns false
-        every { identities.blockchainIdentity!!.uniqueIdentifier } returns identityId
-        every { service.platform.client.getIdentity(any(), true) } returns
-            Identity(identityId, listOf(unlinked, disabled, inFlight, otherDocument, appKey), 100, 0, 14)
+        platform.keys = mutableListOf(masterKey(), unlinked, disabled, inFlight, otherDocument, appKey)
         // An approval still in flight records its keys before registering them.
-        coEvery { config.getGrants() } returns listOf(JSONObject().put("id", "pending").put("scope", session.scope())
-            .put("app", appId.toString()).put("state", "prepared")
-            .put("keys", JSONArray(listOf(JSONObject(inFlight.toJSON())))))
+        fixture.grant("pending", app, "prepared", listOf(inFlight))
     }
 
     @Test fun `only enabled DashPay profile keys without a record are listed`() = runBlocking {
@@ -61,69 +41,69 @@ class SharedProfileKeysTest {
     @Test fun `revoke submits nothing when no shown key is still unlinked`() = runBlocking(ConnectionAuthorization { true }) {
         setup()
         // Key 22 became recorded by an approval after the warning appeared; 99 was never shown as unlinked.
-        val client = service.platform.client
         session.revokeSharedProfileKeys(listOf(22, 99), session.scope())
-        // Signing an identity update starts by reading Platform time for the master key.
-        verify(exactly = 1) { client.getIdentity(any(), true) }
-        verify(exactly = 0) { client.getPlatformTime(any()) }
+        assertEquals(1, platform.identityReads)
+        assertTrue(platform.updates.isEmpty())
+    }
+
+    @Test fun `revoke disables a still unlinked key with the identity's own signer`() = runBlocking(ConnectionAuthorization { true }) {
+        setup()
+        session.revokeSharedProfileKeys(listOf(20), session.scope())
+        val update = platform.updates.single()
+        assertEquals(listOf(20), update.disable)
+        assertTrue(update.add.isEmpty())
+        assertTrue(update.signingKeys.isEmpty())
+        assertNotNull(platform.keys.single { it.id == 20 }.disabledAt)
     }
 
     @Test fun `a disconnected connection that kept its encryption key still shows what the app could do`() = runBlocking {
-        setup()
-        val revoked = IdentityPublicKey(40, KeyType.ECDSA_HASH160, Purpose.AUTHENTICATION, SecurityLevel.HIGH,
-            SingleContractBounds(appId), ByteArray(20) { 40 }, false, disabledAt = 60,
-            totalBudget = java.math.BigInteger.valueOf(50_000_000_000), expiresAt = 5_000L, version = 1)
+        val revoked = auth(40, ConnectBounds.SingleContract(appId), disabledAt = 60, budget = 50_000_000_000, expiry = 5_000L)
         // A disconnect keeps the shared encryption key enabled.
-        val encryption = IdentityPublicKey(41, KeyType.ECDSA_SECP256K1, Purpose.ENCRYPTION, SecurityLevel.MEDIUM,
-            SingleContractBounds(appId), ByteArray(33) { 41 }, false)
-        every { service.platform.client.getIdentity(any(), true) } returns
-            Identity(identityId, listOf(revoked, encryption), 100, 0, 14)
-        coEvery { config.getGrants() } returns listOf(JSONObject().put("id", "login").put("scope", session.scope())
-            .put("app", appId.toString()).put("state", "disabled").put("permanentRevocationConfirmed", true)
-            .put("appRevocationConfirmed", true)
-            .put("keys", JSONArray(listOf(revoked, encryption).map { JSONObject(it.toJSON()) })))
-        val terms = session.terms(appId.toString(), session.scope())!!
-        assertEquals(java.math.BigInteger.valueOf(50_000_000_000), terms.fundingLimit)
+        val encryption = ConnectKey(41, KeyType.ECDSA_SECP256K1, KeyPurpose.ENCRYPTION, SecurityLevel.MEDIUM,
+            ConnectBounds.SingleContract(appId), ByteArray(33) { 41 })
+        platform.keys = mutableListOf(masterKey(), revoked, encryption)
+        fixture.grant("login", app, "disabled", listOf(revoked, encryption)) {
+            it.put("permanentRevocationConfirmed", true).put("appRevocationConfirmed", true)
+        }
+        val terms = session.terms(app, session.scope())!!
+        assertEquals(BigInteger.valueOf(50_000_000_000), terms.fundingLimit)
         assertTrue(terms.capabilities.any { it.kind == AppCapabilityKind.ACT_IN_APP })
     }
 
     @Test fun `details read what is left on each enabled key of the connection`() = runBlocking {
-        setup()
-        fun budgeted(id: Int, bounds: ContractBounds, budget: Long, disabledAt: Long? = null) = IdentityPublicKey(id,
-            KeyType.ECDSA_HASH160, Purpose.AUTHENTICATION, SecurityLevel.HIGH, bounds, ByteArray(20) { id.toByte() }, false,
-            disabledAt = disabledAt, totalBudget = java.math.BigInteger.valueOf(budget), expiresAt = 5_000L, version = 1)
-        val own = budgeted(30, SingleContractBounds(appId), 50_800_000_000)
-        val profile = budgeted(31, SingleContractDocumentType(dashPay, "profile"), 200_000_000)
-        val revoked = budgeted(32, SingleContractBounds(appId), 1_000, disabledAt = 60)
-        every { service.platform.client.getIdentity(any(), true) } returns
-            Identity(identityId, listOf(own, profile, revoked), 100, 0, 14)
-        coEvery { config.getGrants() } returns listOf(JSONObject().put("id", "login").put("scope", session.scope())
-            .put("app", appId.toString()).put("state", "active")
-            .put("keys", JSONArray(listOf(own, profile, revoked).map { JSONObject(it.toJSON()) })))
-        every { service.platform.client.getIdentityKeyRemainingBudget(identityId, 30) } returns
-            java.math.BigInteger.valueOf(32_000_000_000)
-        every { service.platform.client.getIdentityKeyRemainingBudget(identityId, 31) } throws IllegalStateException("offline")
-        val terms = session.terms(appId.toString(), session.scope())!!
+        val own = auth(30, ConnectBounds.SingleContract(appId), budget = 50_800_000_000, expiry = 5_000L)
+        val profile = auth(31, ConnectBounds.DocumentType(dashPay, "profile"), budget = 200_000_000, expiry = 5_000L)
+        val revoked = auth(32, ConnectBounds.SingleContract(appId), budget = 1_000, expiry = 5_000L, disabledAt = 60)
+        platform.keys = mutableListOf(masterKey(), own, profile, revoked)
+        fixture.grant("login", app, "active", listOf(own, profile, revoked))
+        platform.budgets[30] = BigInteger.valueOf(32_000_000_000)
+        val reads = mutableListOf<Int>()
+        val budgets = object : ConnectPlatform by platform {
+            override suspend fun remainingBudget(identityId: ByteArray, keyId: Int): BigInteger? {
+                reads += keyId
+                if (keyId == 31) throw IllegalStateException("offline")
+                return platform.remainingBudget(identityId, keyId)
+            }
+        }
+        val terms = AppConnectSession(budgets, { fixture.wallet }, { fixture.identityId }, fixture.config)
+            .terms(app, session.scope())!!
         // The revoked key authorizes nothing, so its budget is not part of the connection's limit.
-        assertEquals(java.math.BigInteger.valueOf(51_000_000_000), terms.fundingLimit)
-        val funding = terms.keyFunding
+        assertEquals(BigInteger.valueOf(51_000_000_000), terms.fundingLimit)
         assertEquals(listOf(
-            KeyFunding(AppCapabilityKind.ACT_IN_APP, null, java.math.BigInteger.valueOf(50_800_000_000),
-                java.math.BigInteger.valueOf(32_000_000_000)),
-            KeyFunding(AppCapabilityKind.EDIT_DASHPAY_PROFILE, "profile", java.math.BigInteger.valueOf(200_000_000), null)
-        ), funding)
-        val client = service.platform.client
-        verify(exactly = 0) { client.getIdentityKeyRemainingBudget(any(), 32) }
+            KeyFunding(AppCapabilityKind.ACT_IN_APP, null, BigInteger.valueOf(50_800_000_000), BigInteger.valueOf(32_000_000_000)),
+            KeyFunding(AppCapabilityKind.EDIT_DASHPAY_PROFILE, "profile", BigInteger.valueOf(200_000_000), null)
+        ), terms.keyFunding)
+        assertFalse(32 in reads)
     }
 
     @Test fun `a changed wallet cannot list or revoke keys`() {
         setup()
         val scope = session.scope()
-        every { wallet.walletApplication.wallet!!.watchingKey.pubKey } returns ByteArray(33) { 2 }
+        fixture.watchingKey = ByteArray(33) { 2 }
         assertThrows(IllegalStateException::class.java) { runBlocking { session.sharedProfileKeys(scope) } }
         assertThrows(IllegalStateException::class.java) {
             runBlocking(ConnectionAuthorization { true }) { session.revokeSharedProfileKeys(listOf(20), scope) }
         }
-        verify(exactly = 0) { service.platform.client.getIdentity(any(), any()) }
+        assertEquals(0, platform.identityReads)
     }
 }

@@ -253,7 +253,8 @@ class ExternalSendViewModelTest {
         rate: ExchangeRate? = null,
         isConnectLink: (String) -> Boolean = { false },
         contactPayees: ContactPayeeResolver = ContactPayeeResolver { PayeeLookup.NotContact(null) },
-        rates: Flow<ExchangeRate?> = flowOf(rate)
+        rates: Flow<ExchangeRate?> = flowOf(rate),
+        connectGate: Flow<Boolean> = kotlinx.coroutines.flow.emptyFlow()
     ): ExternalSendViewModel {
         val walletUIConfig = mockk<WalletUIConfig> {
             every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns flowOf("USD")
@@ -265,7 +266,7 @@ class ExternalSendViewModelTest {
         }
         return ExternalSendViewModel(
             service, executor, walletUIConfig, rates, savedState, network,
-            isConnectLink = isConnectLink, contactPayees = contactPayees
+            isConnectLink = isConnectLink, connectGate = connectGate, contactPayees = contactPayees
         )
     }
 
@@ -432,6 +433,23 @@ class ExternalSendViewModelTest {
         val invoice = "dash:?r=https://example.com/invoice"
         viewModel.onClipboardRead("$invoice $platformAddress")
         assertEquals(listOf(invoice), viewModel.uiState.value.clipboardEntries)
+    }
+
+    /** A link entered while DashConnect was off is classified again when it turns on, and off. */
+    @Test
+    fun aDashConnectLink_isClassifiedAgain_whenTheGateChanges() {
+        val link = "dashpay://connect?x=1"
+        val gate = MutableStateFlow(false)
+        val viewModel = buildViewModel(isConnectLink = { gate.value && it == link }, connectGate = gate)
+        viewModel.onAddressChanged(link)
+        assertFalse(viewModel.uiState.value.addressIsConnectLink)
+        assertFalse(viewModel.uiState.value.canContinueAddress)
+        gate.value = true
+        assertTrue(viewModel.uiState.value.addressIsConnectLink)
+        assertTrue(viewModel.uiState.value.canContinueAddress)
+        gate.value = false
+        assertFalse(viewModel.uiState.value.addressIsConnectLink)
+        assertFalse(viewModel.uiState.value.canContinueAddress)
     }
 
     @Test

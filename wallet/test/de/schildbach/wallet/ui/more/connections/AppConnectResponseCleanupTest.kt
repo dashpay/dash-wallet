@@ -1,20 +1,14 @@
 package de.schildbach.wallet.ui.more.connections
 
-import android.app.Application
 import io.mockk.*
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
 
-@RunWith(RobolectricTestRunner::class)
-@Config(application = Application::class, sdk = [29], manifest = Config.NONE)
 class AppConnectResponseCleanupTest {
     private val config = mockk<DashConnectConfig>()
-    private val session = AppConnectSession(mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true), config)
+    private val session = AppConnectSession(FakeConnectPlatform(), { null }, { null }, config)
 
     private fun record(id: String, connection: String = "", state: String = "active", confirmed: Boolean = false,
                        scope: String = "wallet", app: String = "app") = JSONObject()

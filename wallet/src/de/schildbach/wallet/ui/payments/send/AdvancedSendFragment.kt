@@ -48,6 +48,7 @@ import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.ui.dashpay.ContactsScreenMode
+import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.payments.PaymentsFragment.Companion.ARG_SOURCE
 import de.schildbach.wallet.ui.payments.PaymentsFragmentDirections
@@ -154,7 +155,7 @@ class AdvancedSendFragment : Fragment() {
         val action = AdvancedSendViewModel.scanActionFor(
             input,
             AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
-            Constants.SUPPORTS_CONNECT,
+            ConnectAvailability.isEnabled,
             DashConnectUri::isConnectUri,
             advancedMode
         )

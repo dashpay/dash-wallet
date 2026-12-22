@@ -18,6 +18,7 @@
 package de.schildbach.wallet.ui.payments.send
 
 import de.schildbach.wallet.service.platform.sdk.Bech32m
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -111,10 +112,31 @@ class ScanRouteTest {
         assertEquals(ScanRoute.DashConnect("dash-key:abc"), route("dash-key:abc"))
     }
 
-    /** Where DashConnect is off, its codes fall through to the legacy unrecognised-QR error. */
+    /**
+     * Where DashConnect is off, its codes are refused before the legacy parser, which would take
+     * an address embedded in them and open the send screen.
+     */
     @Test
-    fun dashConnectOff_takesTheLegacyPath() {
-        assertEquals(ScanRoute.Legacy, route("dash-key:abc", supportsConnect = false))
+    fun dashConnectOff_isRefusedBeforeTheLegacyPath() {
+        for (
+            input in listOf(
+                "dash-key:abc", "dash-key:$coreAddress", "DASH-ST:$coreAddress", "dashpay://connect?k=$coreAddress"
+            )
+        ) {
+            assertEquals(
+                input,
+                ScanRoute.UnsupportedConnect,
+                scanRoute(input, true, network, supportsConnect = false, isDashConnect = DashConnectUri::isConnectUri)
+            )
+            // The Send tab, which never runs the legacy parser, calls it an invalid code.
+            assertEquals(
+                input,
+                AdvancedScanAction.Error(wrongNetwork = false),
+                AdvancedSendViewModel.scanActionFor(input, network, false, DashConnectUri::isConnectUri, true)
+            )
+        }
+        // Other unrecognised input still takes the legacy path.
+        assertEquals(ScanRoute.Legacy, route("garbage", supportsConnect = false))
     }
 
     /**

@@ -23,6 +23,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.hasInitializedIdentityScope
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.more.connections.protocol.DashKeyRequest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -84,9 +85,6 @@ data class ConnectionsUIState(
     val featureUnavailable: Boolean = !ConnectAvailability.isSupported,
     val isLoading: Boolean = false,
     val requiresRevocation: Boolean = false,
-    val pendingPurchase: TokenPurchaseApproval? = null,
-    val purchaseStatus: TokenPurchaseStatus = TokenPurchaseStatus.READY,
-    val purchaseError: String? = null,
     val error: String? = null,
     val selectedTab: ConnectionsTab = ConnectionsTab.ACTIVE,
     val selectedConnection: ConnectionDetailsState? = null,
@@ -123,6 +121,9 @@ class ConnectionsViewModel @Inject constructor(
         object ConnectionRequested : ScanOutcome()
 
         data class Error(val message: String?) : ScanOutcome()
+
+        /** A `dash-key:` or `dash-st:` code: refused by its scheme alone, for a scan and a link alike. */
+        object LegacyCodeRefused : ScanOutcome()
 
         data class IdentityMismatch(
             val requestedIdentityId: String,
@@ -203,13 +204,6 @@ class ConnectionsViewModel @Inject constructor(
             } catch (cancelled: CancellationException) {
                 val message = "Operation interrupted. Review its status before continuing. Any recovery records have been retained."
                 if (_approveResult.value == ApproveResult.Loading) _approveResult.value = ApproveResult.Error(message)
-                _uiState.update { state ->
-                    when (state.purchaseStatus) {
-                        TokenPurchaseStatus.SUBMITTING -> state.copy(purchaseStatus = TokenPurchaseStatus.OUTCOME_UNKNOWN, purchaseError = message)
-                        TokenPurchaseStatus.SETTING_UP_KEY -> state.copy(purchaseStatus = TokenPurchaseStatus.FAILED, purchaseError = message)
-                        else -> state
-                    }
-                }
                 throw cancelled
             }
         }.also { job -> job.invokeOnCompletion { if (singleFlight) operationInProgress = false } }
@@ -292,15 +286,20 @@ class ConnectionsViewModel @Inject constructor(
     }
 
     /**
-     * Decodes a scanned DashConnect QR code. A `dash-key:` login request builds the pending request
-     * for the approve sheet with the wallet's own verified identity for display.
+     * Decodes a scanned DashConnect QR code. A `dashpay://connect` login request builds the pending
+     * request for the approve sheet with the wallet's own verified identity for display.
      */
     fun onQrScanned(qrContent: String) = prepareRequest(qrContent, openedFromUrl = false)
 
     fun onUrlOpened(uri: String) = prepareRequest(uri, openedFromUrl = true)
 
     private fun prepareRequest(qrContent: String, openedFromUrl: Boolean) {
-        if (operationInProgress || pendingLoginRequest != null || _uiState.value.pendingPurchase != null) return
+        // Before any parse, username or busy check: these codes are never answered (iOS ADR-0080).
+        if (DashConnectUri.isLegacyUri(qrContent.trim())) {
+            _scanOutcome.value = ScanOutcome.LegacyCodeRefused
+            return
+        }
+        if (operationInProgress || pendingLoginRequest != null) return
         operationInProgress = true
         _uiState.update { it.copy(isLoading = true, error = null) }
         viewModelScope.launch {
@@ -321,13 +320,6 @@ class ConnectionsViewModel @Inject constructor(
                 // A completed load with no identity is handled by the normal preparation error.
                 identityRepository.initializationResult.filterNotNull().first().getOrThrow()
                 requireConnectionRecords()
-                if (de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri.isStUri(qrContent.trim())) {
-                    val purchase = repository.prepareTokenPurchase(
-                        de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri.parseStRequest(qrContent.trim()))
-                    _uiState.update { it.copy(pendingPurchase = purchase,
-                        purchaseStatus = TokenPurchaseStatus.READY, purchaseError = null) }
-                    return@launch
-                }
                 val payload = repository.parseQr(qrContent)
                 val plan = repository.prepareLogin(payload.request)
                 // Resolve BEFORE update {}: that is a compare-and-set retry loop, and
@@ -411,64 +403,6 @@ class ConnectionsViewModel @Inject constructor(
     } catch (e: Exception) {
         if (e is CancellationException) throw e
         null
-    }
-
-    fun approveTokenPurchase() {
-        if (!isWalletUnlocked) return
-        if (operationInProgress || _uiState.value.purchaseStatus !in setOf(TokenPurchaseStatus.READY, TokenPurchaseStatus.FAILED)) return
-        val purchase = _uiState.value.pendingPurchase ?: return
-        operationInProgress = true
-        val submission = TokenPurchaseSubmission()
-        launchAuthorizedOperation(singleFlight = true) {
-            try {
-                if (!isWalletUnlocked) return@launchAuthorizedOperation
-                requireConnectionRecords()
-                check(!purchase.requiresSigningKey) { "Set up the wallet purchase signing key before approving a purchase" }
-                _uiState.update { it.copy(purchaseStatus = TokenPurchaseStatus.SUBMITTING, purchaseError = null) }
-                withContext(submission) { repository.approveTokenPurchase(purchase) }
-                coroutineContext.connectionAuthorization()()
-                _uiState.update { it.copy(purchaseStatus = TokenPurchaseStatus.SUBMITTED) }
-            } catch (error: Exception) {
-                if (error is CancellationException) {
-                    _uiState.update { it.copy(purchaseStatus = if (submission.started)
-                        TokenPurchaseStatus.OUTCOME_UNKNOWN else TokenPurchaseStatus.FAILED,
-                        purchaseError = if (submission.started) "Purchase may have been submitted. Check your balances; do not retry."
-                            else "Purchase interrupted before submission. Unlock and approve again.") }
-                    throw error
-                }
-                log.error("failed to submit DashConnect token purchase", error)
-                _uiState.update { it.copy(purchaseStatus = if (error is TokenPurchaseOutcomeUnknown)
-                    TokenPurchaseStatus.OUTCOME_UNKNOWN else TokenPurchaseStatus.FAILED, purchaseError = error.message) }
-            } finally { operationInProgress = false }
-        }
-    }
-
-    fun setupPurchaseSigningKey() {
-        if (!isWalletUnlocked || operationInProgress) return
-        if (_uiState.value.purchaseStatus !in setOf(TokenPurchaseStatus.READY, TokenPurchaseStatus.FAILED)) return
-        val purchase = _uiState.value.pendingPurchase ?: return
-        if (!purchase.requiresSigningKey) return
-        operationInProgress = true
-        launchAuthorizedOperation(singleFlight = true) {
-            try {
-                if (!isWalletUnlocked) return@launchAuthorizedOperation
-                requireConnectionRecords()
-                _uiState.update { it.copy(purchaseStatus = TokenPurchaseStatus.SETTING_UP_KEY, purchaseError = null) }
-                repository.setupPurchaseSigningKey(purchase)
-                val refreshed = repository.prepareTokenPurchase(purchase.request)
-                coroutineContext.connectionAuthorization()()
-                _uiState.update { it.copy(pendingPurchase = refreshed, purchaseStatus = TokenPurchaseStatus.READY) }
-            } catch (error: Exception) {
-                if (error is CancellationException) throw error
-                _uiState.update { it.copy(purchaseStatus = TokenPurchaseStatus.FAILED, purchaseError = error.message) }
-            } finally { operationInProgress = false }
-        }
-    }
-
-    fun dismissTokenPurchase() {
-        if (!isWalletUnlocked) return
-        if (operationInProgress) return
-        _uiState.update { it.copy(pendingPurchase = null, purchaseStatus = TokenPurchaseStatus.READY, purchaseError = null) }
     }
 
     fun selectGrant(index: Int, encryption: Boolean, selected: Boolean) {
@@ -733,9 +667,20 @@ class ConnectionsViewModel @Inject constructor(
 
     fun disconnect(connection: DAppConnection) {
         launchAuthorizedOperation {
-            try { if (isWalletUnlocked) { requireConnectionRecords(); repository.disconnect(connection.id, connection.scope) } }
-            catch (e: Exception) {
-                if (e is CancellationException) throw e
+            try {
+                if (isWalletUnlocked) {
+                    requireConnectionRecords()
+                    repository.disconnect(connection.id, connection.scope)
+                } else {
+                    log.info("DashConnect disconnect of app {} skipped: wallet locked", connection.id)
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) {
+                    // launchAuthorizedOperation reports a cancellation only to a pending approval.
+                    log.info("DashConnect disconnect of app {} cancelled: {}", connection.id, e.message)
+                    throw e
+                }
+                log.warn("DashConnect disconnect of app {} failed", connection.id, e)
                 _scanOutcome.value = ScanOutcome.Error(e.message)
             }
         }
@@ -744,9 +689,20 @@ class ConnectionsViewModel @Inject constructor(
     /** Cancels a pending login or removes an old connection so the user can start over. */
     fun removeConnection(connection: DAppConnection) {
         launchAuthorizedOperation {
-            try { if (isWalletUnlocked) { requireConnectionRecords(); repository.removeConnection(connection.id, connection.scope) } }
-            catch (e: Exception) {
-                if (e is CancellationException) throw e
+            try {
+                if (isWalletUnlocked) {
+                    requireConnectionRecords()
+                    repository.removeConnection(connection.id, connection.scope)
+                } else {
+                    log.info("DashConnect remove of app {} skipped: wallet locked", connection.id)
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) {
+                    // launchAuthorizedOperation reports a cancellation only to a pending approval.
+                    log.info("DashConnect remove of app {} cancelled: {}", connection.id, e.message)
+                    throw e
+                }
+                log.warn("DashConnect remove of app {} failed", connection.id, e)
                 _scanOutcome.value = ScanOutcome.Error(e.message)
             }
         }
@@ -759,6 +715,7 @@ private fun ConnectionRequest.withTerms(plan: AppConnectPlan) = copy(
     capabilities = plan.capabilities(),
     fundingLimit = plan.fundingLimit(),
     expiresAt = plan.connectionExpiresAt(),
+    administeredGroup = plan.administeredGroupSelected,
     budgetPreset = AppConnectPresets.budgets.indexOf(plan.fundingTotal),
     lifetimePreset = AppConnectPresets.lifetimeDays.indexOfFirst { plan.blockTime + it * AppConnectLimits.DAY == plan.expiry },
     blockTime = plan.blockTime
