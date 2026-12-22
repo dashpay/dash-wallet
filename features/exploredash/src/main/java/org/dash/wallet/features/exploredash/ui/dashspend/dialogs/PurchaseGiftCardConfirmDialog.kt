@@ -399,7 +399,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                             }
                         }
                         ex.isOutOfStock -> {
-                            val serviceName = if (ex.serviceName == ServiceName.CTXSpend) "CTX" else "PiggyCards"
+                            val serviceName = giftCardProviderName(ex.serviceName)
                             if (isAdded) {
                                 AdaptiveDialog.create(
                                     R.drawable.ic_error,
@@ -425,11 +425,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                             }
                         }
                         ex.errorCode == 500 -> {
-                            val serviceName = when (ex.serviceName) {
-                                ServiceName.CTXSpend -> "CTX"
-                                ServiceName.CardsRelay -> "CardsRelay"
-                                else -> "PiggyCards"
-                            }
+                            val serviceName = giftCardProviderName(ex.serviceName)
                             viewModel.logError(ex, "${ex.serviceName} returned error: Error 500")
                             if (isAdded) {
                                 AdaptiveDialog.create(
@@ -1084,4 +1080,11 @@ private fun PurchaseGiftCardConfirmExpandedPreview() {
             youPayText = "$247.00"
         )
     )
+}
+
+/** The provider's name as the purchase-failure dialogs and support emails show it. */
+internal fun giftCardProviderName(serviceName: String?): String = when (serviceName) {
+    ServiceName.CTXSpend -> "CTX"
+    ServiceName.CardsRelay -> "CardsRelay"
+    else -> "PiggyCards"
 }
