@@ -1047,6 +1047,9 @@ internal fun planShieldedHistoryRows(
  *   ([tipRecipientFor], the record History names the row "Sent to <name>" by); null for every
  *   other entry, and when the record could not be read. The sheet's To row then names the
  *   recipient and [toAddress] moves to its own copyable "Address" row.
+ * @param shieldedTransfer a payment within the pool ([isShieldedTransfer]): a Received (2), a
+ *   Sent (3) or a ShieldedSpend (7) to an Orchard address. The sheet's top icon is then the
+ *   shield, not the direction arrow (the History row keeps [iconType]).
  */
 data class PlatformActivityDetail(
     @StringRes val titleRes: Int,
@@ -1066,7 +1069,8 @@ data class PlatformActivityDetail(
     val blockHeight: Long? = null,
     val identityId: String? = null,
     val restoredSpend: Boolean = false,
-    val toRecipient: ShieldedTipRecipient? = null
+    val toRecipient: ShieldedTipRecipient? = null,
+    val shieldedTransfer: Boolean = false
 ) {
     /** Value-free: a detail carries amounts, addresses, ids and a memo, which must never reach a log. */
     override fun toString(): String = "PlatformActivityDetail(titleRes=$titleRes, statusRes=$statusRes)"
@@ -1126,9 +1130,20 @@ fun platformActivityDetailOf(
         identityId = entry.identityId.takeIf { spec.showsIdentityId && it.size == IDENTITY_ID_BYTES }
             ?.let { Base58.encode(it) },
         restoredSpend = entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND,
-        toRecipient = tipRecipient?.takeIf { isNameableTipSend(entry) }
+        toRecipient = tipRecipient?.takeIf { isNameableTipSend(entry) },
+        shieldedTransfer = isShieldedTransfer(entry)
     )
 }
+
+/**
+ * Whether [entry] is a payment within the shielded pool — Orchard to Orchard: a Received (2)
+ * (into either shielded account), a Sent (3), or a ShieldedSpend (7) to an Orchard address
+ * ([ShieldedSpendTarget.SHIELDED_ADDRESS]). Every other kind leaves or enters the pool from
+ * a transparent balance (shield, unshield, withdrawal, identity funding / registration) or
+ * has an unknown target ([ShieldedSpendTarget.UNRESOLVED]): not a shielded transfer. Pure.
+ */
+internal fun isShieldedTransfer(entry: ShieldedActivityEntry): Boolean =
+    entry.kindTag == ShieldedActivityKindTag.RECEIVED || paysOrchardAddress(entry)
 
 // ── Restored own shields ──────────────────────────────────────────────
 

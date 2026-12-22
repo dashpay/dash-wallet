@@ -715,7 +715,7 @@ class TransactionResultViewBinder(
         pendingIconReveal = null
 
         val iconRes = resultIconOverrideRes(isError, shieldedSuccess != null, this.iconRes) ?: if (platformDetail != null) {
-            TxDisplayCacheEntry.iconResFor(platformDetail.iconType)
+            platformDetailIconRes(platformDetail)
         } else if (sdkDetail != null) {
             when {
                 !sdkDetail.isSent -> R.drawable.ic_transaction_received
@@ -989,6 +989,22 @@ internal fun resultIconOverrideRes(isError: Boolean, shieldedSuccess: Boolean, e
     shieldedSuccess -> R.drawable.ic_shielded_balance
     else -> explicitIconRes
 }
+
+/**
+ * The shielded-activity sheet's top icon: the shield for a payment within the pool
+ * ([PlatformActivityDetail.shieldedTransfer], a shielded send or receipt), else the kind's
+ * own icon (an internal move's, or the arrow of a kind that leaves the pool for a transparent
+ * balance: an unshield or withdrawal to someone else, an identity funding).
+ * The History row keeps the arrow ([PlatformActivityDetail.iconType]); a failure's icon comes
+ * first ([resultIconOverrideRes]). Pure.
+ */
+@DrawableRes
+internal fun platformDetailIconRes(detail: PlatformActivityDetail): Int =
+    if (detail.shieldedTransfer && detail.iconType != TxDisplayCacheEntry.ICON_INTERNAL) {
+        R.drawable.ic_shielded_balance
+    } else {
+        TxDisplayCacheEntry.iconResFor(detail.iconType)
+    }
 
 /**
  * The To side of the shielded-activity sheet.

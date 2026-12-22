@@ -19,7 +19,13 @@ package de.schildbach.wallet.ui.transactions
 
 import de.schildbach.wallet.database.entity.ShieldedTipRecipient
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
+import de.schildbach.wallet.service.platform.sdk.CounterpartyOwnership
 import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetail
+import de.schildbach.wallet.service.platform.sdk.ShieldedActivityDirection
+import de.schildbach.wallet.service.platform.sdk.ShieldedActivityEntry
+import de.schildbach.wallet.service.platform.sdk.ShieldedActivityKindTag
+import de.schildbach.wallet.service.platform.sdk.ShieldedActivityStatus
+import de.schildbach.wallet.service.platform.sdk.platformActivityDetailOf
 import de.schildbach.wallet_test.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -67,6 +73,113 @@ class TransactionResultShieldedRowsTest {
         assertNull(resultIconOverrideRes(false, false, null))
         assertEquals(R.drawable.ic_transaction_failed, resultIconOverrideRes(true, true, R.drawable.check_animated))
         assertEquals(R.drawable.ic_transaction_failed, resultIconOverrideRes(true, false, null))
+    }
+
+    // ── Detail sheet icon ────────────────────────────────────────────────
+
+    private val orchardAddress = ByteArray(43) { 4 }
+    private val platformAddress = ByteArray(21).also { it[0] = 0x00 }
+    private val coreScript = ByteArray(25) { 0x76 }
+    private val identityId = ByteArray(32) { 7 }
+
+    private fun entry(
+        kindTag: Int,
+        direction: ShieldedActivityDirection,
+        counterparty: ByteArray = ByteArray(0),
+        accountIndex: Int = 0,
+        identity: ByteArray = ByteArray(0),
+        status: ShieldedActivityStatus = ShieldedActivityStatus.CONFIRMED
+    ) = ShieldedActivityEntry(
+        id = "e$kindTag",
+        direction = direction,
+        timestampMs = 5_000L,
+        memo = null,
+        kindTag = kindTag,
+        accountIndex = accountIndex,
+        amountCredits = 1_000_000_000L,
+        feeCredits = 10_000_000L,
+        status = status,
+        counterparty = counterparty,
+        identityId = identity
+    )
+
+    private fun sheetOf(entry: ShieldedActivityEntry, ownership: CounterpartyOwnership): PlatformActivityDetail =
+        requireNotNull(platformActivityDetailOf(entry, ownership)) { "kind ${entry.kindTag} has no sheet" }
+
+    @Test
+    fun aShieldedSend_showsTheShieldOnItsSheet_whileItsRowKeepsTheArrow() {
+        val sent = sheetOf(
+            entry(ShieldedActivityKindTag.SENT, ShieldedActivityDirection.OUT, orchardAddress),
+            CounterpartyOwnership.EXTERNAL
+        )
+        assertEquals(R.drawable.ic_shielded_balance, platformDetailIconRes(sent))
+        assertEquals(TxDisplayCacheEntry.ICON_SENT, sent.iconType)
+
+        // A restored spend to an Orchard address is a shielded send too.
+        val spend = sheetOf(
+            entry(ShieldedActivityKindTag.SHIELDED_SPEND, ShieldedActivityDirection.OUT, orchardAddress),
+            CounterpartyOwnership.EXTERNAL
+        )
+        assertEquals(R.drawable.ic_shielded_balance, platformDetailIconRes(spend))
+    }
+
+    @Test
+    fun aShieldedReceipt_showsTheShieldOnItsSheet_intoEitherShieldedAccount() {
+        for (account in listOf(0, 1)) {
+            val received = sheetOf(
+                entry(ShieldedActivityKindTag.RECEIVED, ShieldedActivityDirection.IN, accountIndex = account),
+                CounterpartyOwnership.UNKNOWN
+            )
+            assertEquals(R.drawable.ic_shielded_balance, platformDetailIconRes(received))
+            assertEquals(TxDisplayCacheEntry.ICON_RECEIVED, received.iconType)
+        }
+    }
+
+    @Test
+    fun anInternalMove_keepsTheInternalIcon() {
+        val internal = listOf(
+            entry(ShieldedActivityKindTag.SHIELD, ShieldedActivityDirection.IN) to CounterpartyOwnership.OWN,
+            entry(ShieldedActivityKindTag.SHIELD_FROM_IDENTITY, ShieldedActivityDirection.IN, identity = identityId) to
+                CounterpartyOwnership.OWN,
+            entry(ShieldedActivityKindTag.UNSHIELD, ShieldedActivityDirection.OUT, platformAddress) to
+                CounterpartyOwnership.OWN,
+            entry(ShieldedActivityKindTag.WITHDRAWAL, ShieldedActivityDirection.OUT, coreScript) to
+                CounterpartyOwnership.OWN
+        )
+        for ((e, ownership) in internal) {
+            assertEquals("kind ${e.kindTag}", R.drawable.ic_internal, platformDetailIconRes(sheetOf(e, ownership)))
+        }
+        // Even if one were ever flagged a shielded transfer, an internal move keeps its icon.
+        assertEquals(
+            R.drawable.ic_internal,
+            platformDetailIconRes(detail().copy(iconType = TxDisplayCacheEntry.ICON_INTERNAL, shieldedTransfer = true))
+        )
+    }
+
+    @Test
+    fun aKindThatLeavesThePool_keepsItsArrow() {
+        val arrows = listOf(
+            entry(ShieldedActivityKindTag.UNSHIELD, ShieldedActivityDirection.OUT, platformAddress) to
+                CounterpartyOwnership.EXTERNAL,
+            entry(ShieldedActivityKindTag.WITHDRAWAL, ShieldedActivityDirection.OUT, coreScript) to
+                CounterpartyOwnership.EXTERNAL,
+            entry(ShieldedActivityKindTag.IDENTITY_TOP_UP, ShieldedActivityDirection.OUT, identity = identityId) to
+                CounterpartyOwnership.OWN,
+            entry(ShieldedActivityKindTag.IDENTITY_TOP_UP, ShieldedActivityDirection.OUT, identity = identityId) to
+                CounterpartyOwnership.EXTERNAL,
+            entry(ShieldedActivityKindTag.IDENTITY_CREATE, ShieldedActivityDirection.OUT, identity = identityId) to
+                CounterpartyOwnership.OWN,
+            // A restored spend with no recorded target: unknown destination, not a shielded send.
+            entry(ShieldedActivityKindTag.SHIELDED_SPEND, ShieldedActivityDirection.OUT) to
+                CounterpartyOwnership.UNKNOWN
+        )
+        for ((e, ownership) in arrows) {
+            assertEquals(
+                "kind ${e.kindTag}",
+                R.drawable.ic_transaction_sent,
+                platformDetailIconRes(sheetOf(e, ownership))
+            )
+        }
     }
 
     // ── To side ──────────────────────────────────────────────────────────
