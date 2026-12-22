@@ -114,7 +114,12 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
                 Toast.makeText(requireContext(), R.string.error_loading_identity, Toast.LENGTH_LONG).show()
             }
             // currentAmount requires viewModel.initPaymentIntent be executed first
-            enterAmountViewModel.amount.observe(viewLifecycleOwner) { viewModel.setAmount(it.toDashjCoin()) }
+            enterAmountViewModel.amount.observe(viewLifecycleOwner) {
+                viewModel.setAmount(it.toDashjCoin())
+                // Also after Max's PIN, which sets the amount it may already hold: no new dry run
+                // then, but a shortfall hidden behind the PIN is shown now.
+                updateView()
+            }
         }
 
         if (savedInstanceState == null) {
