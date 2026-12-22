@@ -130,8 +130,13 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
         binding.transferBtn.setOnClickListener {
             // The connected state shown may still come from the check that only
             // sees a token is stored: resolve it before opening the transfer.
+            // The button stays disabled meanwhile, so repeated taps cannot
+            // queue more than one transfer screen.
+            binding.transferBtn.isEnabled = false
             viewLifecycleOwner.lifecycleScope.launch {
-                if (viewModel.resolveLogin() && !viewModel.uiState.value.balance.isZero) {
+                val isUserLoggedIn = viewModel.resolveLogin()
+                setConnectedState(isUserLoggedIn)
+                if (isUserLoggedIn && !viewModel.uiState.value.balance.isZero) {
                     viewModel.logEvent(AnalyticsConstants.Uphold.TRANSFER_DASH)
                     openWithdrawals()
                 }

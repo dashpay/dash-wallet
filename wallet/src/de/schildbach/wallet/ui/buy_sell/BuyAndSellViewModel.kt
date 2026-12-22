@@ -127,11 +127,12 @@ class BuyAndSellViewModel @Inject constructor(
         // (no key derivation on Main). Re-read it once the encrypted prefs are
         // loaded off Main: a token that cannot be decrypted then no longer
         // counts, and nothing else would refresh the row before the next resume.
+        // The balance needs no refresh here: updateUpholdBalance loads the prefs
+        // itself before it decides.
         viewModelScope.launch {
             try {
                 upholdClient.loadPrefs()
                 updateServicesStatus()
-                updateBalances()
             } catch (ex: CancellationException) {
                 throw ex
             } catch (ex: Exception) {
