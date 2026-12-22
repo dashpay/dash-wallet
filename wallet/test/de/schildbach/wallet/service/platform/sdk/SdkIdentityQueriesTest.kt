@@ -56,6 +56,17 @@ class SdkIdentityQueriesTest {
     private val source = mockk<SdkIdentityReadSource>()
     private val queries = SdkIdentityQueries(source)
 
+    @Test
+    fun assetLockRecoveryRequiresTheExactIdentity() {
+        val id = Identifier.from(firstId)
+        coEvery { source.identityJsonById(firstId) } returns identityJson(firstId)
+        assertEquals(id, runBlocking { queries.identityForRecovery(id) }.id)
+        for (answer in listOf(null, identityJson(secondId))) {
+            coEvery { source.identityJsonById(firstId) } returns answer
+            assertThrows(IllegalStateException::class.java) { runBlocking { queries.identityForRecovery(id) } }
+        }
+    }
+
     /**
      * [actual] is [expected] or the copy kotlinx.coroutines' stack-trace recovery makes of it when
      * it crosses the bounded query's `await` (the copy keeps the original as its cause).

@@ -266,9 +266,8 @@ class IdentityRepositorySdkReadsTest {
     }
 
     /**
-     * Devnet: the wallet gives the SDK no devnet quorum URL (nor a devnet name), so `Sdk.create`
-     * fails at bootstrap: rs-sdk-ffi cannot build the trusted context provider and returns an
-     * `InternalError`.
+     * Even with a configured devnet endpoint, native SDK bootstrap can reject the
+     * provider. Exercise how callers handle that SDK error.
      * Every read fails closed through the SDK and never reaches the legacy client.
      */
     @Test

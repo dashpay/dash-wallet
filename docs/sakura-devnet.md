@@ -36,7 +36,14 @@ No DashJ release or key-derivation changes are required.
   prefetch remote quorum lists during construction but cannot use their keys
   as a fallback for proof verification. After SDK cutover, legacy Platform
   proof reads on devnet are unavailable because the SDK exposes only unproved
-  DAPI keys to the legacy bridge. SDK proof reads use SPV directly.
+  DAPI keys to the legacy bridge. Identity recovery, including asset-lock
+  lookup, DPNS names, voting status and profile reads, uses the SDK directly.
+  The SDK returns no domain creation dates. Recovery retains a confirmed
+  primary name when possible, prefers contestable names and otherwise uses
+  index order. A full 100-row username or contested-name page cannot establish
+  completeness and stops recovery instead of treating a name as absent.
+- For paper-wallet sweeps the selected devnet's Insight service must support
+  HTTPS for both UTXO lookup and transaction broadcast.
 - If Core uses custom `-llmqdevnetparams` for `LLMQ_DEVNET`, supply both
   `devnetLlmqSize` and `devnetLlmqThreshold` as Gradle properties or in
   `local.properties`. The threshold must be between 1 and the size, up to 65535.

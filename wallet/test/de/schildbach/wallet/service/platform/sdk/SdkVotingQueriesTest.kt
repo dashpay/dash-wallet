@@ -20,6 +20,7 @@ package de.schildbach.wallet.service.platform.sdk
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.mockk.coEvery
 import io.mockk.mockk
+import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertArrayEquals
@@ -219,6 +220,11 @@ class SdkVotingQueriesTest {
         var allowInclude: Boolean? = null
         var count: Int? = null
 
+        override suspend fun contestedNames(contractId: String, count: Int): String? {
+            calls++
+            return result()
+        }
+
         override suspend fun contestedResourceVoteState(
             contractId: String,
             documentTypeName: String,
@@ -238,6 +244,22 @@ class SdkVotingQueriesTest {
             this.count = count
             return result()
         }
+    }
+
+    @Test
+    fun recoveryRequiresVerifiedIndexAndVoteStateEvenWithFlagOff() = runBlocking {
+        val source = FakeSource { """[{"id":"\\0xf0rd"}]""" }
+        val reads = queries(source, enabled = false)
+        assertEquals(listOf("0xf0rd"), reads.recoveryContestedNames())
+        source.result = { null }
+        assertTrue(reads.recoveryContestedNames().isEmpty())
+        assertTrue(reads.recoveryContenders("oxford").map.isEmpty())
+        assertEquals("""["dash","\\0xf0rd"]""", source.indexValuesJson)
+        source.result = { """{"contenders":[{}]}""" }
+        assertTrue(runCatching { reads.recoveryContenders("oxford") }.isFailure)
+        source.result = { error("unknown quorum") }
+        assertTrue(runCatching { reads.recoveryContestedNames() }.isFailure)
+        assertTrue(runCatching { reads.recoveryContenders("oxford") }.isFailure)
     }
 
     private fun config(enabled: Boolean): DashPayConfig = mockk {

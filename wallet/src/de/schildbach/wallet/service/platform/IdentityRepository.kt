@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import org.bitcoinj.params.DevNetParams
 import org.bitcoinj.core.Address
 import org.bitcoinj.core.Base58
 import org.bitcoinj.core.Coin
@@ -1323,7 +1324,13 @@ class IdentityRepositoryImpl @Inject constructor(
                         Names::normalizeString
                     )
                     // recovery will only get the information and place it in the database
-                    val profile = blockchainIdentity.getProfile()
+                    val profile = if (blockchainIdentity.params is DevNetParams) {
+                        checkNotNull(sdkProfileQueries.readProfile(blockchainIdentity.uniqueIdString)) {
+                            "Devnet profile recovery unavailable"
+                        }.orElse(null)
+                    } else {
+                        blockchainIdentity.getProfile()
+                    }
 
 
                     // blockchainIdentity doesn't yet keep track of the profile, so we will load it
@@ -1382,7 +1389,7 @@ class IdentityRepositoryImpl @Inject constructor(
             null // the identity key chain is not encrypted; no key needed to derive the first key
         }
         val firstIdentityKey = platformRepo.getBlockchainIdentityKey(0, encryptionKey) ?: run {
-            if (wallet.params is org.bitcoinj.params.DevNetParams) {
+            if (wallet.params is DevNetParams) {
                 throw IdentityDiscoveryKeyUnavailableException("devnet identity discovery: missing first identity key")
             }
             return@withContext null

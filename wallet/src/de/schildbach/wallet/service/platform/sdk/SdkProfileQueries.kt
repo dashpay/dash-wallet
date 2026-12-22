@@ -309,6 +309,10 @@ class SdkProfileQueries internal constructor(
      */
     suspend fun getProfileDocumentOrNull(userId: String): Optional<Document>? {
         if (!isEnabled()) return null
+        return readProfile(userId)
+    }
+
+    internal suspend fun readProfile(userId: String): Optional<Document>? {
         return try {
             val contract = contractOrNull() ?: return null
             val ownerId = Identifier.from(userId)

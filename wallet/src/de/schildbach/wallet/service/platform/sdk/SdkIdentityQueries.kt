@@ -27,6 +27,8 @@ import javax.inject.Singleton
  * without `libdash_sdk`. Each call returns what the SDK returned; failures propagate unchanged.
  */
 interface SdkIdentityReadSource {
+    suspend fun identityJsonById(identityIdBase58: String): String?
+
     /** `identities.fetchByPublicKeyHash`: one identity's JSON, or null when no identity owns the unique key hash. */
     suspend fun identityJsonByPublicKeyHash(hashHex: String): String?
 
@@ -93,6 +95,10 @@ class SdkAmbiguousIdentityException :
 internal class DashSdkIdentityReadSource(
     private val service: DashSdkService
 ) : SdkIdentityReadSource {
+    override suspend fun identityJsonById(identityIdBase58: String): String? = nativeRead {
+        service.startedSdk().identities.fetch(identityIdBase58)
+    }
+
     override suspend fun identityJsonByPublicKeyHash(hashHex: String): String? = nativeRead {
         service.startedSdk().identities.fetchByPublicKeyHash(hashHex)
     }
@@ -154,6 +160,16 @@ class SdkIdentityQueries internal constructor(
         bounded("identities.fetchByPublicKeyHash") { source.identityJsonByPublicKeyHash(hashHex) }
             ?.let { return SdkIdentityJson.parseIdentity(it) }
         return singleNonUniqueIdentity(hashHex)
+    }
+
+    /** Recovery must find this exact asset lock's identity before advancing the saved state. */
+    suspend fun identityForRecovery(id: Identifier): SdkIdentityRecord {
+        val json = checkNotNull(bounded("identities.fetch") { source.identityJsonById(id.toString()) }) {
+            "Asset lock identity unavailable"
+        }
+        return SdkIdentityJson.parseIdentity(json).also {
+            check(it.id == id) { "Asset lock identity mismatch" }
+        }
     }
 
     private suspend fun singleNonUniqueIdentity(hashHex: String): SdkIdentityRecord? {
