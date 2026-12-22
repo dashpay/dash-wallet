@@ -156,7 +156,9 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
         ) { _, bundle ->
             val contactUserId = bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USER_ID)
             when (bundle.getString(ContactPayChoiceSheet.KEY_CHOICE)) {
-                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) startPayActivity(contactUserId)
+                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) {
+                    startPayActivity(contactUserId, bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USERNAME))
+                }
                 ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.showShieldedComingSoon(requireActivity())
             }
         }
@@ -327,7 +329,7 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
                     ContactPayChoiceSheet.show(childFragmentManager, profile)
                 } else if (userData.requestReceived) {
                     // Core only ever pays someone whose request the wallet holds (MO-1245).
-                    startPayActivity(profile.userId)
+                    startPayActivity(profile.userId, profile.username)
                 }
             } finally {
                 payChoiceOpening.release()
@@ -339,13 +341,13 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
      * Pay this contact in External Send (from Core, at their contact address), wherever the
      * sheet is shown: MainActivity hosts that screen, and brings it up over its current page.
      */
-    private fun startPayActivity(contactUserId: String) {
+    private fun startPayActivity(contactUserId: String, username: String?) {
         val activity = requireActivity()
         startActivity(
             MainActivity.createIntent(
                 activity,
                 R.id.externalSendFragment,
-                ExternalSendFragment.contactArgs(contactUserId)
+                ExternalSendFragment.contactArgs(contactUserId, username)
             )
         )
         dismiss()

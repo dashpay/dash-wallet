@@ -148,7 +148,9 @@ class ContactsFragment : Fragment(),
         ) { _, bundle ->
             val contactUserId = bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USER_ID)
             when (bundle.getString(ContactPayChoiceSheet.KEY_CHOICE)) {
-                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) payOnCore(contactUserId)
+                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) {
+                    payOnCore(contactUserId, bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USERNAME))
+                }
                 ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.showShieldedComingSoon(requireActivity())
             }
         }
@@ -530,7 +532,7 @@ class ContactsFragment : Fragment(),
                         if (contactPayChoiceGate.isEnabled()) {
                             ContactPayChoiceSheet.show(childFragmentManager, usernameSearchResult.dashPayProfile)
                         } else {
-                            payOnCore(contactUserId)
+                            payOnCore(contactUserId, usernameSearchResult.dashPayProfile.username)
                         }
                     } finally {
                         payChoiceOpening.release()
@@ -544,8 +546,8 @@ class ContactsFragment : Fragment(),
      * The contact payment on Core: External Send with the contact, as the profile sheet and Send
      * to username pay a contact. Both screens are in `nav_home`, so back returns here.
      */
-    private fun payOnCore(contactUserId: String) {
-        ExternalSendFragment.payContact(findNavController(), contactUserId)
+    private fun payOnCore(contactUserId: String, username: String?) {
+        ExternalSendFragment.payContact(findNavController(), contactUserId, username)
     }
 
     override fun onAcceptRequest(usernameSearchResult: UsernameSearchResult, position: Int) {

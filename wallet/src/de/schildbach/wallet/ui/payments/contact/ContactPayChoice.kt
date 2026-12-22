@@ -20,8 +20,6 @@ package de.schildbach.wallet.ui.payments.contact
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.dao.DashPayContactRequestDao
-import de.schildbach.wallet.database.entity.DashPayContactRequest
-import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.sdk.ContactTipReview
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.ResolvedUsername
@@ -32,6 +30,7 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.boundedSdkPlatformQuery
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
+import de.schildbach.wallet.ui.payments.send.localContactOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -145,7 +144,8 @@ internal fun shieldedAvailabilityOf(error: Throwable): ShieldedAvailability = wh
  * Core is offered exactly when the Core payment can pay the contact: when we hold their contact
  * request ([UsernameSearchResult.requestReceived]), the rule of
  * [de.schildbach.wallet.ui.payments.send.ContactPayeeLookup.lookupUserId] and
- * `SendCoinsViewModel.handleDashIdentity`. A missing local contact is not one.
+ * `SendCoinsViewModel.handleDashIdentity`, over the same contact read ([localContactOf]). A
+ * missing local contact is not one.
  */
 internal fun coreAvailabilityOf(contact: UsernameSearchResult?): CoreAvailability =
     if (contact?.requestReceived == true) {
@@ -153,30 +153,6 @@ internal fun coreAvailabilityOf(contact: UsernameSearchResult?): CoreAvailabilit
     } else {
         CoreAvailability.NotOffered
     }
-
-/**
- * The contact [userId] as the wallet holds it, for [coreAvailabilityOf] and [reviewContactIdOf].
- * Whether they are a contact comes from the contact requests held, never from whether their
- * profile is cached: during a restore or a contact sync the requests are stored before the
- * profiles are fetched. With the profile cached, the [cached] read
- * ([PlatformRepo.getLocalUserDataByUserId]) answers as before. Without it, a request THEY wrote
- * ([requestsFrom], the Core rule's request) makes them a contact all the same, shown by the
- * [username] the choice already has; the request we wrote them ([requestsTo]) is attached the way
- * [PlatformRepo.loadContactRequestsAndReturn] attaches it. Null when we hold no request from them
- * and no profile. A failed read throws (the caller's "could not be checked").
- */
-internal suspend fun localContactOf(
-    userId: String,
-    username: String,
-    cached: suspend (userId: String) -> UsernameSearchResult?,
-    requestsFrom: suspend (userId: String) -> List<DashPayContactRequest>,
-    requestsTo: suspend (toUserId: String) -> List<DashPayContactRequest>
-): UsernameSearchResult? {
-    cached(userId)?.let { return it }
-    val received = requestsFrom(userId).firstOrNull() ?: return null
-    val sent = requestsTo(userId).firstOrNull()
-    return UsernameSearchResult(username, DashPayProfile(userId, username), sent, received)
-}
 
 /**
  * The contact identity id the tip review gets: the recipient's own [userId] only when the wallet
@@ -299,9 +275,10 @@ class ContactPayChoiceRepository internal constructor(
     )
 
     /**
-     * The contact as the wallet holds it ([localContactOf]): decided by the contact requests held,
-     * whether or not their profile is cached yet, with [username] standing in for a profile not
-     * cached. Throws when the read fails.
+     * The contact as the wallet holds it ([localContactOf], the read External Send's
+     * [de.schildbach.wallet.ui.payments.send.ContactPayeeLookup.lookupUserId] pays by): decided by
+     * the contact requests held, whether or not their profile is cached yet, with [username]
+     * standing in for a profile not cached. Throws when the read fails.
      */
     suspend fun localContact(userId: String, username: String): UsernameSearchResult? =
         withContext(Dispatchers.IO) {

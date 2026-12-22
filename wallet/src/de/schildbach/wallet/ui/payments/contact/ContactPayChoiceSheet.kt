@@ -72,6 +72,9 @@ class ContactPayChoiceSheet : OffsetDialogFragment(org.dash.wallet.common.R.layo
         const val REQUEST_KEY = "ContactPayChoiceSheet_result"
         const val KEY_CHOICE = "choice"
         const val KEY_CONTACT_USER_ID = "contact_user_id"
+
+        /** The chosen recipient's username, for External Send to name a contact whose profile is not cached. */
+        const val KEY_CONTACT_USERNAME = "contact_username"
         const val CHOICE_CORE = "core"
         const val CHOICE_SHIELDED = "shielded"
 
@@ -123,16 +126,19 @@ class ContactPayChoiceSheet : OffsetDialogFragment(org.dash.wallet.common.R.layo
                 ContactPayChoiceContent(
                     state = state,
                     onClose = ::dismiss,
-                    onCore = { choose(CHOICE_CORE, state.contactUserId) },
-                    onShielded = { choose(CHOICE_SHIELDED, state.contactUserId) },
+                    onCore = { choose(CHOICE_CORE, state.contactUserId, state.username) },
+                    onShielded = { choose(CHOICE_SHIELDED, state.contactUserId, state.username) },
                     onCheckAgain = viewModel::recheck
                 )
             }
         }
     }
 
-    private fun choose(choice: String, contactUserId: String) {
-        setFragmentResult(REQUEST_KEY, bundleOf(KEY_CHOICE to choice, KEY_CONTACT_USER_ID to contactUserId))
+    private fun choose(choice: String, contactUserId: String, username: String) {
+        setFragmentResult(
+            REQUEST_KEY,
+            bundleOf(KEY_CHOICE to choice, KEY_CONTACT_USER_ID to contactUserId, KEY_CONTACT_USERNAME to username)
+        )
         dismiss()
     }
 }

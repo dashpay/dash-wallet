@@ -378,17 +378,24 @@ data class ExternalSendUIState(
     val contactPayee: PayeeLookup.Contact?
         get() = payee as? PayeeLookup.Contact
 
-    /** The username shown for a contact being paid, instead of an address; null otherwise. */
+    /**
+     * The username shown for a contact being paid, instead of an address; null otherwise, and
+     * for a contact whose profile is not cached and whose name the screen was not given
+     * ([isStandInWithoutName]): the address is shown then.
+     */
     val payeeName: String?
-        get() = contactPayee?.userData?.dashPayProfile?.username
+        get() = contactPayee?.userData?.dashPayProfile?.username?.takeIf { it.isNotBlank() }
 
-    /** The payee's profile, for the sheet offered after the payment; null when none was found. */
+    /**
+     * The payee's profile, for the sheet offered after the payment; null when none was found,
+     * or when only a nameless stand-in is held ([isStandInWithoutName]).
+     */
     val payeeUserData: UsernameSearchResult?
         get() = when (val payee = payee) {
             is PayeeLookup.Contact -> payee.userData
             is PayeeLookup.NotContact -> payee.userData
             else -> null
-        }
+        }?.takeUnless { it.isStandInWithoutName }
 
     /**
      * Nothing can be confirmed: the link names a user who is not resolved yet, or whose lookup
@@ -548,6 +555,14 @@ class ExternalSendViewModel internal constructor(
          * amount step; no address page.
          */
         const val ARG_CONTACT_USER_ID = "contactUserId"
+
+        /**
+         * Optional nav argument with [ARG_CONTACT_USER_ID]: the contact's username, as the screen
+         * that chose them shows it. Names a contact whose profile is not cached yet (a restore or
+         * contact sync stores the requests first, [localContactOf]); without it such a contact is
+         * shown by their address.
+         */
+        const val ARG_CONTACT_USERNAME = "contactUsername"
 
         /**
          * Nav argument (`nav_quick_send`): the quick send, opened while the wallet may be
@@ -981,7 +996,8 @@ class ExternalSendViewModel internal constructor(
         payeeJob?.cancel()
         _uiState.update { it.copy(contactUserId = userId, payee = null, confirm = null) }
         payeeJob = viewModelScope.launch {
-            val result = contactPayees.lookupUserId(userId)
+            val username = savedState.get<String>(ARG_CONTACT_USERNAME)?.takeIf { it.isNotBlank() }
+            val result = contactPayees.lookupUserId(userId, username)
             if (_uiState.value.contactUserId != userId) return@launch
             val contact = result as? PayeeLookup.Contact
             if (contact == null) {

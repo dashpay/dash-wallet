@@ -19,6 +19,8 @@ package de.schildbach.wallet.ui.payments.send
 
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.dao.DashPayContactRequestDao
+import de.schildbach.wallet.database.entity.DashPayContactRequest
+import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddressProvider
@@ -62,10 +64,48 @@ fun interface ContactPayeeResolver {
 
     /**
      * A contact chosen by their identity id (the profile sheet's Pay): a [PayeeLookup.Contact]
-     * when they have sent us a contact request, otherwise there is no address to pay.
+     * when they have sent us a contact request, otherwise there is no address to pay. Whether
+     * they are a contact is decided by the requests held ([localContactOf]), whether or not their
+     * profile is cached yet; [username], when the caller has it, names a contact whose profile
+     * is not cached.
      */
-    suspend fun lookupUserId(userId: String): PayeeLookup = PayeeLookup.Unavailable
+    suspend fun lookupUserId(userId: String, username: String? = null): PayeeLookup = PayeeLookup.Unavailable
 }
+
+/**
+ * The contact [userId] as the wallet holds it: the one rule both the pay choice's Core row
+ * ([de.schildbach.wallet.ui.payments.contact.coreAvailabilityOf]) and the Core payment itself
+ * ([ContactPayeeLookup.lookupUserId]) go by, so Core is offered exactly when External Send can
+ * pay it. Whether they are a contact comes from the contact requests held, never from whether
+ * their profile is cached: during a restore or a contact sync the requests are stored before the
+ * profiles are fetched. With the profile cached, the [cached] read
+ * ([PlatformRepo.getLocalUserDataByUserId]) answers as before. Without it, a request THEY wrote
+ * ([requestsFrom], the Core rule's request) makes them a contact all the same, under a stand-in
+ * profile named [username] (blank when the caller has no name: [isStandInWithoutName]); the
+ * request we wrote them ([requestsTo]) is attached the way
+ * [PlatformRepo.loadContactRequestsAndReturn] attaches it. Null when we hold no request from them
+ * and no profile. A failed read throws (the caller's "could not be checked" / retry).
+ */
+internal suspend fun localContactOf(
+    userId: String,
+    username: String?,
+    cached: suspend (userId: String) -> UsernameSearchResult?,
+    requestsFrom: suspend (userId: String) -> List<DashPayContactRequest>,
+    requestsTo: suspend (toUserId: String) -> List<DashPayContactRequest>
+): UsernameSearchResult? {
+    cached(userId)?.let { return it }
+    val received = requestsFrom(userId).firstOrNull() ?: return null
+    val sent = requestsTo(userId).firstOrNull()
+    val name = username.orEmpty()
+    return UsernameSearchResult(name, DashPayProfile(userId, name), sent, received)
+}
+
+/**
+ * A [localContactOf] stand-in for a contact whose profile is not cached and whose name the
+ * caller did not have: no name to show, nor a profile to offer.
+ */
+internal val UsernameSearchResult.isStandInWithoutName: Boolean
+    get() = dashPayProfile.username.isBlank()
 
 /**
  * [ContactPayeeResolver] over the wallet's DashPay data, as the older Send screen resolved a
@@ -86,7 +126,8 @@ class ContactPayeeLookup internal constructor(
     private val hasIdentity: suspend () -> Boolean,
     private val ownUsername: suspend () -> String?,
     private val localUser: suspend (normalizedUsername: String) -> UsernameSearchResult?,
-    private val localUserById: suspend (userId: String) -> UsernameSearchResult?,
+    /** [localContactOf]: the contact by id, decided by the requests held, profile cached or not. */
+    private val localContactById: suspend (userId: String, username: String?) -> UsernameSearchResult?,
     private val networkUser: suspend (username: String) -> UsernameSearchResult?,
     private val contactTarget: suspend (contact: UsernameSearchResult) -> ContactPaymentTarget,
     private val nextAddress: suspend (target: ContactPaymentTarget) -> ContactPaymentAddress?,
@@ -102,7 +143,15 @@ class ContactPayeeLookup internal constructor(
         hasIdentity = identityRepository::hasIdentity,
         ownUsername = { if (identityRepository.hasUsername()) identityRepository.getUsername() else null },
         localUser = platformRepo::localContactByNormalizedUsername,
-        localUserById = platformRepo::getLocalUserDataByUserId,
+        localContactById = { userId, username ->
+            localContactOf(
+                userId,
+                username,
+                cached = platformRepo::getLocalUserDataByUserId,
+                requestsFrom = contactRequestDao::loadToOthers,
+                requestsTo = contactRequestDao::loadFromOthers
+            )
+        },
         networkUser = { username ->
             identityRepository.searchUsernames(username, onlyExactUsername = true)
                 .firstOrNull { Names.normalizeString(it.username) == Names.normalizeString(username) }
@@ -154,10 +203,10 @@ class ContactPayeeLookup internal constructor(
         return local?.let { PayeeLookup.NotContact(it) } ?: notContactFromNetwork(username)
     }
 
-    override suspend fun lookupUserId(userId: String): PayeeLookup {
+    override suspend fun lookupUserId(userId: String, username: String?): PayeeLookup {
         val local = try {
             if (!hasIdentity()) return PayeeLookup.NotContact(null)
-            localUserById(userId)
+            localContactById(userId, username)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

@@ -120,7 +120,9 @@ class SendToUsernameFragment : Fragment() {
         ) { _, bundle ->
             val contactUserId = bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USER_ID)
             when (bundle.getString(ContactPayChoiceSheet.KEY_CHOICE)) {
-                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) payOnCore(contactUserId)
+                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) {
+                    payOnCore(contactUserId, bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USERNAME))
+                }
                 ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.showShieldedComingSoon(requireActivity())
             }
         }
@@ -134,7 +136,7 @@ class SendToUsernameFragment : Fragment() {
                 when (usernameRowTap(contactPayChoiceGate.isEnabled(), row)) {
                     UsernameRowTap.PAY_CHOICE ->
                         ContactPayChoiceSheet.show(childFragmentManager, row.result.dashPayProfile)
-                    UsernameRowTap.CORE -> payOnCore(row.userId)
+                    UsernameRowTap.CORE -> payOnCore(row.userId, row.result.dashPayProfile.username)
                     UsernameRowTap.PROFILE -> activity?.let { DashPayUserBottomSheet.newInstance(row.result).show(it) }
                 }
             } finally {
@@ -148,8 +150,8 @@ class SendToUsernameFragment : Fragment() {
      * contact picker ([de.schildbach.wallet.ui.dashpay.ContactsFragment]) pay a contact. Both
      * screens are in `nav_home`, so back returns here.
      */
-    private fun payOnCore(contactUserId: String) {
-        ExternalSendFragment.payContact(findNavController(), contactUserId)
+    private fun payOnCore(contactUserId: String, username: String?) {
+        ExternalSendFragment.payContact(findNavController(), contactUserId, username)
     }
 }
 

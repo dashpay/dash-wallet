@@ -2003,7 +2003,55 @@ class ExternalSendViewModelTest {
 
     private fun contactResolver(byId: suspend (String) -> PayeeLookup) = object : ContactPayeeResolver {
         override suspend fun lookup(username: String): PayeeLookup = PayeeLookup.NotContact(null)
-        override suspend fun lookupUserId(userId: String): PayeeLookup = byId(userId)
+        override suspend fun lookupUserId(userId: String, username: String?): PayeeLookup = byId(userId)
+    }
+
+    @Test
+    fun aChosenContact_withoutACachedProfile_isPaid_andNamedByTheUsernamePassed() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val asked = mutableListOf<Pair<String, String?>>()
+        val resolver = object : ContactPayeeResolver {
+            override suspend fun lookup(username: String): PayeeLookup = PayeeLookup.NotContact(null)
+            override suspend fun lookupUserId(userId: String, username: String?): PayeeLookup {
+                asked += userId to username
+                // The stand-in ContactPayeeLookup builds from the requests held (localContactOf).
+                val standIn = UsernameSearchResult(
+                    username.orEmpty(),
+                    DashPayProfile(userId, username.orEmpty()),
+                    null,
+                    contactUserData.fromContactRequest
+                )
+                return PayeeLookup.Contact(standIn, contactAddress)
+            }
+        }
+        val named = buildViewModel(
+            SavedStateHandle(
+                mapOf(
+                    ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId",
+                    ExternalSendViewModel.ARG_CONTACT_USERNAME to "bob"
+                )
+            ),
+            contactPayees = resolver
+        )
+        assertEquals(listOf("contactId" to "bob"), asked)
+        with(named.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertFalse(payeeBlocks)
+            assertEquals("bob", payeeName)
+            assertEquals("bob", payeeUserData?.dashPayProfile?.username)
+        }
+        // No name given (an older caller): still paid, shown by the address, no profile offered.
+        val nameless = buildViewModel(
+            SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId")),
+            contactPayees = resolver
+        )
+        assertEquals("contactId" to null, asked.last())
+        with(nameless.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertFalse(payeeBlocks)
+            assertNull(payeeName)
+            assertNull(payeeUserData)
+        }
     }
 
     @Test
