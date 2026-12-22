@@ -1120,6 +1120,78 @@ interface ShieldedBalanceService {
         expectedWalletIdHex: String
     ): SdkWriteResult<ShieldToAddressOutcome>
 
+    // ── Identity Shielded moves (MO-1269, the internal transfer) ──────
+    //
+    // Moves out of and into the Identity Shielded balance: the shielded account of the user's
+    // registered identity ([observeIdentityShieldedBalance]). The account is the one the SDK
+    // reports for that identity in this session (`shieldedIdentityBalance`), never a guessed
+    // one: a spend needs it proved with its ledger established
+    // ([org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance.Available]); a move into it
+    // needs it proved ([org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance.Available] or
+    // `Unavailable`). No registered identity, an account not proved, or a read that fails is a
+    // [SdkWriteResult.NotBroadcast] with nothing submitted. Every write is pinned to
+    // [expectedWalletIdHex] as the External Send's are, and blocks for the ~30s proof. The
+    // defaults (fakes) send nothing.
+
+    /**
+     * A shielded transfer (Type 16) between the wallet's two own shielded accounts: from
+     * [from]'s notes to the other one's default address — Shielded (account 0) → the identity's
+     * prepared default address ([prepareIdentityShieldedAddress]), or Identity Shielded → account
+     * 0's default address. The funds never leave the shielded pool.
+     */
+    suspend fun transferBetweenOwnShieldedAccounts(
+        from: ShieldedPaySource,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
+
+    /** [withdrawToCoreExternal] from the Identity Shielded account's notes. */
+    suspend fun withdrawIdentityShieldedToCore(
+        addressBase58: String,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
+
+    /**
+     * [withSelfUnshieldDestination] from the Identity Shielded account's notes: every call in the
+     * scope unshields to ONE held own Platform destination, with the same hold and retry rules.
+     */
+    suspend fun <T> withIdentityShieldedUnshieldDestination(
+        expectedWalletIdHex: String,
+        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
+    ): T = block { SdkWriteResult.NotBroadcast("not supported") }
+
+    /** [topUpIdentityFromShielded] from the Identity Shielded account's notes. */
+    suspend fun topUpIdentityFromIdentityShielded(
+        identityId: ByteArray,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
+
+    /**
+     * [shieldFromWallet] into the Identity Shielded account: the staged asset lock whose shield
+     * pays the identity's prepared default address (the recipient the SDK records for the lock,
+     * so a resume pays it too). As [shieldFromWalletToAddress], the recipient receives the lock
+     * less the pool fee.
+     */
+    suspend fun shieldFromWalletToIdentityShielded(
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<ShieldFromWalletOutcome> = SdkWriteResult.NotBroadcast("not supported")
+
+    /** [shieldFromCredits] into the Identity Shielded account (a Type 15 self-shield into it). */
+    suspend fun shieldFromCreditsToIdentityShielded(
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
+
+    /** [shieldFromIdentity] into the Identity Shielded account (a Type 21 self-shield into it). */
+    suspend fun shieldFromIdentityToIdentityShielded(
+        identityId: ByteArray,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
+
     /**
      * The consensus-pinned flat pool fee, in credits, of a single-note (2-action)
      * transition of [kind]; a spend selecting more notes pays more, so this is an

@@ -375,8 +375,14 @@ class ShieldedHistoryRowSync internal constructor(
         } else {
             null
         }
-        val ownShieldDuplicates =
-            ownShieldReceivedDuplicates(snapshot.entries, ownShieldNoteCredits, noteValues.outgoing.keys)
+        // The receiving half of a move between the wallet's own shielded accounts is no
+        // restored own shield: it never consumes a lock another receipt may be the duplicate of.
+        val ownTransfers = ownShieldedAccountTransfers(snapshot.entries)
+        val ownShieldDuplicates = ownShieldReceivedDuplicates(
+            snapshot.entries.filter { ownTransfers[shieldedHistoryRowId(it.accountIndex, it.id)] == null },
+            ownShieldNoteCredits,
+            noteValues.outgoing.keys
+        )
         val plan = planShieldedHistoryRows(
             snapshot.entries,
             { ownership[shieldedHistoryRowId(it.accountIndex, it.id)] ?: CounterpartyOwnership.UNKNOWN },

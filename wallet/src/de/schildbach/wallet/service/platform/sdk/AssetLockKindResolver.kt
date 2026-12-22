@@ -71,6 +71,15 @@ enum class AssetLockKind {
      */
     SHIELD_UNDECIDED,
 
+    /**
+     * A shield lock whose Orchard recipient is the default address of the user's own
+     * identity's shielded account (MO-1269: Internal Transfer Core → Identity Shielded): an
+     * own pool move like [SHIELD] ("Internal Transfer"), into Identity Shielded. Decided from
+     * the SDK-recorded recipient against the address of the account the SDK reports for the
+     * identity ([classifyShieldLock]).
+     */
+    SHIELD_TO_IDENTITY_SHIELDED,
+
     /** An AssetUnlock THIS wallet's shielded pool paid out — a self-move. */
     UNSHIELD,
 
@@ -294,6 +303,14 @@ class AssetLockKindResolver internal constructor(
     private val defaultShieldedAddress: suspend (walletId: ByteArray) -> ByteArray? = { walletId ->
         sdkService.walletManagerOrNull()?.shieldedDefaultAddress(walletId, 0)
     },
+    /**
+     * The default raw Orchard address of the user's own identity's shielded account on the SDK
+     * wallet [walletId] (Identity Shielded), or null when it cannot be told now: no registered
+     * identity, the SDK manager not up, or the SDK has not proved the identity's account in
+     * this session. Only the SDK's own answers: never a guessed account. May throw. Never
+     * triggers an SDK bring-up.
+     */
+    private val identityShieldedAddress: suspend (walletId: ByteArray) -> ByteArray? = { null },
     /** The DIP-18 HRP of this network's shielded addresses, read lazily. */
     private val shieldedDisplayHrp: () -> String = { shieldedHrp(toSdkNetwork(Constants.NETWORK_PARAMETERS)) }
 ) {
@@ -308,7 +325,8 @@ class AssetLockKindResolver internal constructor(
         topUpsDao,
         invitationsDao,
         sdkService,
-        defaultShieldedAddress = { walletId -> sdkService.walletManagerOrNull()?.shieldedDefaultAddress(walletId, 0) }
+        defaultShieldedAddress = { walletId -> sdkService.walletManagerOrNull()?.shieldedDefaultAddress(walletId, 0) },
+        identityShieldedAddress = { walletId -> sdkIdentityShieldedAddress(sdkService, blockchainIdentityConfig, walletId) }
     )
 
     /**
@@ -510,7 +528,18 @@ class AssetLockKindResolver internal constructor(
         } catch (t: Throwable) {
             throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED, t)
         } ?: throw AssetLockKindUnavailableException(AssetLockKind.SHIELD_UNDECIDED)
-        return classifyShieldLock(recipient, ownDefault)
+        if (recipient.contentEquals(ownDefault)) return AssetLockKind.SHIELD
+        // Not account 0's: the identity's own account (Core → Identity Shielded)? Unknown now
+        // (no identity, the account not proved, a failed read) keeps the verdict without it.
+        val identityShielded = try {
+            identityShieldedAddress(walletId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            log.warn("identity shielded address unreadable; the shield lock is classified without it ({})", t.javaClass.simpleName)
+            null
+        }
+        return classifyShieldLock(recipient, ownDefault, identityShielded)
     }
 
     /**
@@ -728,10 +757,38 @@ internal fun isShieldLockConsumed(statusRaw: Int?): Boolean =
  * A lock with no recorded recipient is [AssetLockKind.SHIELD_UNDECIDED] at the caller.
  * Pure — host-testable. Address data: never logged.
  */
-internal fun classifyShieldLock(recipientRaw43: ByteArray, ownDefaultRaw43: ByteArray): AssetLockKind = when {
+internal fun classifyShieldLock(
+    recipientRaw43: ByteArray,
+    ownDefaultRaw43: ByteArray,
+    identityShieldedRaw43: ByteArray? = null
+): AssetLockKind = when {
     recipientRaw43.size != ORCHARD_RAW_ADDRESS_BYTES -> AssetLockKind.SHIELD_UNDECIDED
     recipientRaw43.contentEquals(ownDefaultRaw43) -> AssetLockKind.SHIELD
+    identityShieldedRaw43 != null && identityShieldedRaw43.size == ORCHARD_RAW_ADDRESS_BYTES &&
+        recipientRaw43.contentEquals(identityShieldedRaw43) -> AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED
     else -> AssetLockKind.SHIELD_EXTERNAL
+}
+
+/**
+ * The production [AssetLockKindResolver] `identityShieldedAddress`: the registered identity's
+ * shielded account as the RUNNING SDK reports it (`shieldedIdentityBalance`: proved in this
+ * session, its ledger established or not), and that account's default address
+ * (`shieldedDefaultAddress`). Null when any of it is not known now; throws what the SDK throws.
+ */
+private suspend fun sdkIdentityShieldedAddress(
+    sdkService: DashSdkService,
+    identityConfig: BlockchainIdentityConfig,
+    walletId: ByteArray
+): ByteArray? {
+    val manager = sdkService.walletManagerOrNull() ?: return null
+    val identityId = identityConfig.ownIdentityIdOrThrow()?.let(::decodeIdentityId) ?: return null
+    val account = when (val read = manager.shieldedIdentityBalance(walletId, identityId)) {
+        is org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance.Available -> read.account
+        is org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance.Unavailable -> read.account
+        org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance.Unverified -> return null
+    }
+    if (!isIdentityShieldedAccount(account)) return null
+    return manager.shieldedDefaultAddress(walletId, account)
 }
 
 /** `AccountTypeTagFFI` discriminants of the accounts an asset lock's credit output can pay. */

@@ -1521,6 +1521,24 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
+    fun identityShielded_isNoExternalSendSource_andHasNoFiguresHere() = runBlocking {
+        // MO-1269: only the internal transfer spends it.
+        val source = source()
+        for (to in listOf(core, shielded, platform, ownIdentity, otherIdentity)) {
+            assertEquals(
+                ExternalSendResult.NotSent(NotSentReason.NOT_SUPPORTED),
+                service(source).send(SendBalance.IDENTITY_SHIELDED, to, amount, false)
+            )
+        }
+        assertTrue(source.calls.isEmpty())
+        for (to in SendBalance.entries) {
+            assertNull(service(source).estimateFee(SendBalance.IDENTITY_SHIELDED, to))
+            assertNull(service(source).maxSendable(SendBalance.IDENTITY_SHIELDED, to))
+        }
+        assertNull(service(source).observeBalance(SendBalance.IDENTITY_SHIELDED).first())
+    }
+
+    @Test
     fun shieldedFlagOff_blocksEveryShieldedLeg() = runBlocking {
         for ((from, to) in listOf(SendBalance.SHIELDED to core, SendBalance.CORE to shielded)) {
             val source = source().apply { shieldedOn = { false } }

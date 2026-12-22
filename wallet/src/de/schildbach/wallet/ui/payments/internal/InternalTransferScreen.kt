@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import de.schildbach.wallet.service.platform.sdk.InternalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.SendBalance
+import de.schildbach.wallet.service.platform.sdk.isShieldedBalance
 import de.schildbach.wallet.ui.payments.send.AmountProblemText
 import de.schildbach.wallet.ui.payments.send.ConfirmNote
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
@@ -171,11 +172,13 @@ private fun ConfirmSheet(uiState: InternalTransferUIState, confirm: InternalTran
 }
 
 /**
- * The confirm notes (AC11/AC13, reusing the External Send's): out of Shielded the transfer is not
- * instant and its amount becomes public; Identity → Core is a withdrawal that takes some time.
+ * The confirm notes (AC11/AC13, reusing the External Send's): out of Shielded or Identity Shielded
+ * into a public balance the transfer is not instant and its amount becomes public (between the two
+ * shielded balances it stays private: no note); Identity → Core is a withdrawal that takes some
+ * time.
  */
 internal fun internalConfirmNotes(from: SendBalance, to: SendBalance): List<ConfirmNote> = buildList {
-    if (from == SendBalance.SHIELDED && to != SendBalance.SHIELDED) {
+    if (isShieldedBalance(from) && !isShieldedBalance(to)) {
         add(ConfirmNote.notInstant(R.string.external_send_shielded_not_instant))
         add(
             ConfirmNote.becomesPublic(

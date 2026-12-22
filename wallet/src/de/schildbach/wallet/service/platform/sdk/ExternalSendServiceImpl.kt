@@ -418,6 +418,34 @@ private fun saturatingAdd(a: Long, b: Long): Long = try {
 internal fun shieldPoolFeeDuffs(shieldFeeCredits: Long): Long =
     Math.addExact(ceilCreditsToDuffs(shieldFeeCredits), ShieldedBalanceServiceImpl.ASSET_LOCK_BASE_COST_DUFFS)
 
+/** The flat pool fee kind of a shielded spend into a [destinationKind] balance. */
+internal fun shieldedFeeKindFor(destinationKind: SendBalance): ShieldedFeeKind = when (destinationKind) {
+    SendBalance.CORE -> ShieldedFeeKind.WITHDRAWAL
+    SendBalance.SHIELDED -> ShieldedFeeKind.TRANSFER
+    SendBalance.PLATFORM -> ShieldedFeeKind.UNSHIELD
+    SendBalance.IDENTITY -> ShieldedFeeKind.IDENTITY_TOP_UP
+    // A transfer to another own shielded account.
+    SendBalance.IDENTITY_SHIELDED -> ShieldedFeeKind.TRANSFER
+}
+
+/**
+ * The Max of a spend of a shielded [balance] into a [destinationKind] balance whose flat pool fee
+ * is [feeCredits]: the balance less that fee, null when nothing is left. To Core it is what the
+ * recipient receives (the send withdraws it plus the Core fee), offered only when that gross
+ * reaches DPP's minimum withdrawal, i.e. the recipient amount reaches
+ * PLATFORM_MIN_WITHDRAWAL_AMOUNT_CREDITS. Shared by the Shielded source of the External Send and
+ * the Identity Shielded source of the internal transfer (the same pool fee, another account).
+ */
+internal fun shieldedMaxSendable(balance: Dash, feeCredits: Long, destinationKind: SendBalance): Dash? {
+    val max = balance - Dash(ceilCreditsToDuffs(feeCredits))
+    return if (destinationKind == SendBalance.CORE) {
+        max.takeIf { it.duffs >= ceilCreditsToDuffs(platformMinWithdrawalCredits()) }
+            ?.let { it - Dash(withdrawalCoreFeeDuffs()) }
+    } else {
+        max.takeIf { it.isPositive }
+    }
+}
+
 /**
  * The [retryReadErrors] `onError` for an external-send observation: logs that [what] is
  * unreadable (so unknown) and when it is re-read ([retryDelayMs] of the attempt).
@@ -1262,6 +1290,8 @@ class ExternalSendServiceImpl internal constructor(
                 polled { _ -> this.source.identityBalanceCredits(id)?.takeIf { it >= 0 }?.let(::creditsToDash) }
             }
         }
+        // Not an External Send source (MO-1269): the internal transfer reads it itself. Unknown.
+        SendBalance.IDENTITY_SHIELDED -> flowOf(null)
     }.retryReadErrors(null, retryDelayMs, logReadRetry("$source balance", retryDelayMs)).distinctUntilChanged()
 
     /** Poll [read] (null on failure) on IO every [balancePollMs] while collected. */
@@ -1412,8 +1442,9 @@ class ExternalSendServiceImpl internal constructor(
                 SendBalance.IDENTITY -> this.source.spendableUtxoCount()?.let {
                     FeeEstimate(assetLockMaxFeeReserve(it), exact = false)
                 }
+                SendBalance.IDENTITY_SHIELDED -> null
             }
-            SendBalance.SHIELDED -> this.source.shieldedFeeCredits(shieldedKindFor(destinationKind))?.let {
+            SendBalance.SHIELDED -> this.source.shieldedFeeCredits(shieldedFeeKindFor(destinationKind))?.let {
                 val poolFee = ceilCreditsToDuffs(it)
                 val fee = if (destinationKind == SendBalance.CORE) {
                     Math.addExact(poolFee, withdrawalCoreFeeDuffs())
@@ -1428,6 +1459,7 @@ class ExternalSendServiceImpl internal constructor(
                 SendBalance.SHIELDED ->
                     this.source.shieldedFeeCredits(ShieldedFeeKind.TRANSFER)?.let(::approximateCreditsFee)
                 SendBalance.IDENTITY -> approximateCreditsFee(PLATFORM_TO_IDENTITY_FEE_ESTIMATE_CREDITS)
+                SendBalance.IDENTITY_SHIELDED -> null
             }
             SendBalance.IDENTITY -> when (destinationKind) {
                 // DPP carves the asset unlock's Core fee out of the withdrawn amount, so the
@@ -1437,8 +1469,10 @@ class ExternalSendServiceImpl internal constructor(
                     Math.addExact(IDENTITY_TO_CORE_FEE_ESTIMATE_CREDITS, withdrawalCoreFeeCredits())
                 )
                 SendBalance.PLATFORM -> approximateCreditsFee(IDENTITY_TO_PLATFORM_FEE_ESTIMATE_CREDITS)
-                SendBalance.SHIELDED, SendBalance.IDENTITY -> null
+                SendBalance.SHIELDED, SendBalance.IDENTITY, SendBalance.IDENTITY_SHIELDED -> null
             }
+            // Not an External Send source or destination (MO-1269): no figure here.
+            SendBalance.IDENTITY_SHIELDED -> null
         }
 
     /** An approximate (never exact) [FeeEstimate] of [credits], rounded up to whole duffs. */
@@ -1488,34 +1522,25 @@ class ExternalSendServiceImpl internal constructor(
                 SendBalance.CORE -> withContext(ioDispatcher) { coreToCoreMaxDuffs() }?.let(::Dash)
                 SendBalance.SHIELDED -> withContext(ioDispatcher) { coreToShieldedMaxDuffs() }?.let(::Dash)
                 SendBalance.PLATFORM -> withContext(ioDispatcher) { coreToPlatformMaxDuffsOrNull() }?.let(::Dash)
-                SendBalance.IDENTITY -> null
+                SendBalance.IDENTITY, SendBalance.IDENTITY_SHIELDED -> null
             }
             SendBalance.SHIELDED -> {
                 val balance = this.source.observeShieldedBalance().first()
                 val feeCredits = withContext(ioDispatcher) {
-                    this@ExternalSendServiceImpl.source.shieldedFeeCredits(shieldedKindFor(destinationKind))
+                    this@ExternalSendServiceImpl.source.shieldedFeeCredits(shieldedFeeKindFor(destinationKind))
                 }
                 if (balance == null || feeCredits == null) {
                     null
                 } else {
-                    val max = balance - Dash(ceilCreditsToDuffs(feeCredits))
-                    if (destinationKind == SendBalance.CORE) {
-                        // What the recipient receives: the send withdraws it plus the Core fee.
-                        // Offered only when that gross reaches DPP's minimum withdrawal, i.e. the
-                        // recipient amount reaches PLATFORM_MIN_WITHDRAWAL_AMOUNT_CREDITS.
-                        max.takeIf { it.duffs >= ceilCreditsToDuffs(platformMinWithdrawalCredits()) }
-                            ?.let { it - Dash(withdrawalCoreFeeDuffs()) }
-                    } else {
-                        max.takeIf { it.isPositive }
-                    }
+                    shieldedMaxSendable(balance, feeCredits, destinationKind)
                 }
             }
             SendBalance.PLATFORM -> when (destinationKind) {
                 SendBalance.CORE -> withContext(ioDispatcher) { platformToCoreMaxDuffsOrNull() }?.let(::Dash)
                 SendBalance.IDENTITY -> withContext(ioDispatcher) { platformToIdentityMaxDuffsOrNull() }?.let(::Dash)
-                SendBalance.SHIELDED, SendBalance.PLATFORM -> null
+                SendBalance.SHIELDED, SendBalance.PLATFORM, SendBalance.IDENTITY_SHIELDED -> null
             }
-            SendBalance.IDENTITY -> null
+            SendBalance.IDENTITY, SendBalance.IDENTITY_SHIELDED -> null
         }
     } catch (e: CancellationException) {
         throw e
@@ -1668,6 +1693,10 @@ class ExternalSendServiceImpl internal constructor(
         coreMaxFee: Dash?
     ): ExternalSendResult {
         val pair = "$source → ${kindOf(destination)}"
+        // Identity Shielded is spent only by the internal transfer (MO-1269), never here.
+        if (source == SendBalance.IDENTITY_SHIELDED) {
+            return notSent(pair, NotSentReason.NOT_SUPPORTED, "not an External Send source")
+        }
         if (!amount.isPositive) return notSent(pair, NotSentReason.GENERIC, "non-positive amount")
         // The destination must be a valid one of THIS network (the UI parsed it, but the
         // service does not trust that).
@@ -1773,6 +1802,8 @@ class ExternalSendServiceImpl internal constructor(
                 amount,
                 amountCredits
             )
+            // Refused before anything else in [sendInner]; kept exhaustive.
+            SendBalance.IDENTITY_SHIELDED -> notSent(pair, NotSentReason.NOT_SUPPORTED, "not an External Send source")
         }
     }
 
@@ -2623,11 +2654,5 @@ class ExternalSendServiceImpl internal constructor(
             is SendDestination.Identity -> "Identity"
         }
 
-        private fun shieldedKindFor(destinationKind: SendBalance): ShieldedFeeKind = when (destinationKind) {
-            SendBalance.CORE -> ShieldedFeeKind.WITHDRAWAL
-            SendBalance.SHIELDED -> ShieldedFeeKind.TRANSFER
-            SendBalance.PLATFORM -> ShieldedFeeKind.UNSHIELD
-            SendBalance.IDENTITY -> ShieldedFeeKind.IDENTITY_TOP_UP
-        }
     }
 }

@@ -28,8 +28,18 @@ import org.dash.wallet.common.payments.parsers.PaymentURI
 // which balance pays, what the typed destination is, and which pairs the
 // wallet supports. No native, no Android, no I/O.
 
-/** The four balances an Advanced-mode send can be paid from. */
-enum class SendBalance { CORE, SHIELDED, PLATFORM, IDENTITY }
+/**
+ * The user's own balances. An Advanced-mode send can be paid from the first four;
+ * [IDENTITY_SHIELDED] (MO-1269), the shielded account of the user's identity where payments to
+ * their username land, is offered by the internal transfer only ([pickerBalances]): the
+ * External Send neither lists it nor sends from it ([externalSendSupport]), and no external
+ * destination is of its kind ([balanceKindOf]).
+ */
+enum class SendBalance { CORE, SHIELDED, PLATFORM, IDENTITY, IDENTITY_SHIELDED }
+
+/** Whether [balance] is a shielded (Orchard) balance: the wallet's Shielded or Identity Shielded. */
+fun isShieldedBalance(balance: SendBalance): Boolean =
+    balance == SendBalance.SHIELDED || balance == SendBalance.IDENTITY_SHIELDED
 
 /**
  * A fully validated external destination. [display] is the canonical form to show
@@ -79,17 +89,28 @@ fun balanceKindOf(destination: SendDestination): SendBalance = when (destination
  * Send and the internal transfer.
  */
 fun balanceAllowedInMode(balance: SendBalance, advancedMode: Boolean): Boolean =
-    advancedMode || balance == SendBalance.CORE || balance == SendBalance.SHIELDED
+    advancedMode || balance == SendBalance.CORE || isShieldedBalance(balance)
 
 /**
  * The balances a source / From / To picker lists, in order: Identity only for a user known to
  * have an identity ([hasIdentity] true; unknown hides it), and only the balances
  * [advancedMode] allows ([balanceAllowedInMode]). Shielded is always listed (it shows disabled
- * when the feature is off). Shared by the External Send and the internal transfer.
+ * when the feature is off). Shared by the External Send and the internal transfer. Identity
+ * Shielded is listed only with [includeIdentityShielded] (the internal transfer, MO-1269) and,
+ * like Identity, only for a user known to have an identity; it shows disabled while the
+ * shielded feature is off.
  */
-fun pickerBalances(hasIdentity: Boolean?, advancedMode: Boolean): List<SendBalance> =
+fun pickerBalances(
+    hasIdentity: Boolean?,
+    advancedMode: Boolean,
+    includeIdentityShielded: Boolean = false
+): List<SendBalance> =
     SendBalance.entries.filter {
-        (it != SendBalance.IDENTITY || hasIdentity == true) && balanceAllowedInMode(it, advancedMode)
+        when (it) {
+            SendBalance.IDENTITY -> hasIdentity == true
+            SendBalance.IDENTITY_SHIELDED -> includeIdentityShielded && hasIdentity == true
+            else -> true
+        } && balanceAllowedInMode(it, advancedMode)
     }
 
 /**
@@ -112,7 +133,7 @@ fun defaultSendSource(
 
 /** Whether a send from [source] into a [destinationKind] balance involves a ~30 s shielded proof. */
 fun hasShieldedLeg(source: SendBalance, destinationKind: SendBalance): Boolean =
-    source == SendBalance.SHIELDED || destinationKind == SendBalance.SHIELDED
+    isShieldedBalance(source) || isShieldedBalance(destinationKind)
 
 /** The result of [detectSendDestination]. */
 sealed class DestinationParse {
@@ -490,8 +511,9 @@ fun maxBoundsAmount(source: SendBalance, destinationKind: SendBalance): Boolean 
  * - Core, Platform or Identity → Platform: [PLATFORM_MIN_OUTPUT_CREDITS] (500 duffs). DPP's
  *   `min_output_amount` bounds every explicit Platform-address output: the asset-lock funding
  *   (Core), the address funds transfer (Platform) and the identity credit transfer to addresses
- *   (Identity). Shielded → Platform (the unshield) has no output minimum in DPP.
- * - Shielded, Platform or Identity → Core (a withdrawal): the gross withdrawal must reach
+ *   (Identity). Shielded or Identity Shielded → Platform (the unshield) has no output minimum
+ *   in DPP.
+ * - Shielded, Identity Shielded, Platform or Identity → Core (a withdrawal): the gross withdrawal must reach
  *   [platformMinWithdrawalCredits] ([coreWithdrawalCreditsOrNull]). Every amount, a Max
  *   included, has [withdrawalCoreFeeCredits] withdrawn on top, so it needs 1 000 duffs. Both
  *   figures come from the SDK's Core fee rate ([WithdrawalCoreFeeRate]): while it is unreadable
@@ -506,7 +528,7 @@ fun maxBoundsAmount(source: SendBalance, destinationKind: SendBalance): Boolean 
  */
 internal fun minimumSendAmount(source: SendBalance, destinationKind: SendBalance): Dash? {
     val credits = when (destinationKind) {
-        SendBalance.PLATFORM -> PLATFORM_MIN_OUTPUT_CREDITS.takeIf { source != SendBalance.SHIELDED }
+        SendBalance.PLATFORM -> PLATFORM_MIN_OUTPUT_CREDITS.takeIf { !isShieldedBalance(source) }
         SendBalance.CORE -> if (source == SendBalance.CORE || WithdrawalCoreFeeRate.duffsPerByteOrNull() == null) {
             null
         } else {
@@ -514,7 +536,7 @@ internal fun minimumSendAmount(source: SendBalance, destinationKind: SendBalance
             platformMinWithdrawalCredits() - withdrawalCoreFeeCredits()
         }
         SendBalance.IDENTITY -> PLATFORM_MIN_IDENTITY_FUNDING_CREDITS.takeIf { source == SendBalance.PLATFORM }
-        SendBalance.SHIELDED -> null
+        SendBalance.SHIELDED, SendBalance.IDENTITY_SHIELDED -> null
     }
     return credits?.let { Dash(ceilCreditsToDuffs(it)) }
 }
@@ -605,6 +627,9 @@ fun externalSendSupport(
         }
         SendBalance.SHIELDED -> SendSupport.SUPPORTED
         SendBalance.PLATFORM -> SendSupport.SUPPORTED
+        // Not an External Send source yet (the rest of MO-1269): only the internal transfer
+        // spends it.
+        SendBalance.IDENTITY_SHIELDED -> SendSupport.NOT_SUPPORTED_YET
         SendBalance.IDENTITY -> when (destination) {
             is SendDestination.Core, is SendDestination.Shielded, is SendDestination.Platform -> SendSupport.SUPPORTED
             // A transfer from the user's identity to itself moves nothing and pays a fee.

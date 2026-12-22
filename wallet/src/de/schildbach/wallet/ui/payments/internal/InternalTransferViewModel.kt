@@ -33,6 +33,8 @@ import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
 import de.schildbach.wallet.service.platform.sdk.defaultInternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
 import de.schildbach.wallet.service.platform.sdk.internalTransferSupport
+import de.schildbach.wallet.service.platform.sdk.isShieldedBalance
+import de.schildbach.wallet.service.platform.sdk.needsIdentity
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
@@ -152,10 +154,11 @@ data class InternalTransferUIState(
     val formEditable: Boolean get() = status == ExternalSendStatus.Idle
 
     /**
-     * The balances the pickers list, in order; Identity only for a user known to have one, and
-     * only the balances this mode offers ([pickerBalances]).
+     * The balances the pickers list, in order; Identity and Identity Shielded only for a user
+     * known to have an identity, and only the balances this mode offers ([pickerBalances]).
      */
-    val balances: List<SendBalance> get() = pickerBalances(hasIdentity, advancedMode == true)
+    val balances: List<SendBalance>
+        get() = pickerBalances(hasIdentity, advancedMode == true, includeIdentityShielded = true)
 
     val support: InternalTransferSupport
         get() = supportIn(from, to)
@@ -432,16 +435,17 @@ class InternalTransferViewModel @Inject constructor(
     /**
      * Until the user changes the pair, follow the default as the flag and identity arrive. A
      * user's (or restored) pair is dropped for the default only on CONFIRMED absence: the user
-     * has no identity ([InternalTransferUIState.hasIdentity] false) for an Identity pair, or the
-     * shielded flag is read as off (false) for a Shielded pair. While either is unknown (null:
+     * has no identity ([InternalTransferUIState.hasIdentity] false) for an Identity or Identity
+     * Shielded pair, or the shielded flag is read as off (false) for a Shielded or Identity
+     * Shielded pair. While either is unknown (null:
      * not read yet, or a read error) the pair is kept and Continue stays disabled.
      */
     private fun reconcilePair() {
         val state = _uiState.value
         if (state.pairChosenByUser) {
             val sides = setOf(state.from, state.to)
-            val identityGone = SendBalance.IDENTITY in sides && state.hasIdentity == false
-            val shieldedOff = SendBalance.SHIELDED in sides && state.shieldedEnabled == false
+            val identityGone = sides.any(::needsIdentity) && state.hasIdentity == false
+            val shieldedOff = sides.any(::isShieldedBalance) && state.shieldedEnabled == false
             // Read as Basic mode (off, or a failed read): a Platform or Identity side is not offered.
             val notInMode = state.advancedMode == false && sides.any { !balanceAllowedInMode(it, advancedMode = false) }
             if (!identityGone && !shieldedOff && !notInMode) return

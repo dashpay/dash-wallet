@@ -20,6 +20,7 @@ package de.schildbach.wallet.service.platform.sdk
 import de.schildbach.wallet.payments.FundingSelectionLock
 import de.schildbach.wallet.service.platform.sdk.SendBalance.CORE
 import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY
+import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY_SHIELDED
 import de.schildbach.wallet.service.platform.sdk.SendBalance.PLATFORM
 import de.schildbach.wallet.service.platform.sdk.SendBalance.SHIELDED
 import kotlinx.coroutines.CancellationException
@@ -203,6 +204,66 @@ class InternalTransferServiceImplTest {
                 unshieldResults.removeFirstOrNull() ?: creditsResult
             }
         }
+
+        // ── Identity Shielded (MO-1269) ──
+
+        var identityShieldedBalance: Flow<IdentityShieldedBalance> =
+            flowOf(IdentityShieldedBalance.Unknown, IdentityShieldedBalance.Known(Dash.COIN))
+
+        /** The result of every Identity Shielded move, unless [identityShieldedResults] has one queued. */
+        var identityShieldedResult: SdkWriteResult<Unit> = SdkWriteResult.Broadcast(Unit)
+        val identityShieldedResults = ArrayDeque<SdkWriteResult<Unit>>()
+        var shieldFromWalletToIdentityShieldedResult: SdkWriteResult<ShieldFromWalletOutcome> =
+            SdkWriteResult.Broadcast(ShieldFromWalletOutcome.COMPLETED)
+
+        private suspend fun identityShieldedWrite(call: String): SdkWriteResult<Unit> {
+            writes += call
+            duringWrite()
+            return identityShieldedResults.removeFirstOrNull() ?: identityShieldedResult
+        }
+
+        override fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance> = identityShieldedBalance
+
+        override suspend fun transferBetweenOwnShieldedAccounts(
+            from: ShieldedPaySource,
+            amount: Dash,
+            walletIdHex: String
+        ) = identityShieldedWrite("transferBetweenOwnShieldedAccounts($from, ${amount.duffs}, $walletIdHex)")
+
+        override suspend fun withdrawIdentityShieldedToCore(address: String, amount: Dash, walletIdHex: String) =
+            identityShieldedWrite("withdrawIdentityShieldedToCore($address, ${amount.duffs}, $walletIdHex)")
+
+        /** One entry per [withIdentityShieldedUnshieldDestination] scope: the unshields it ran. */
+        val identityUnshieldScopes = mutableListOf<MutableList<Long>>()
+
+        override suspend fun <T> withIdentityShieldedUnshieldDestination(
+            walletIdHex: String,
+            block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
+        ): T {
+            val scope = mutableListOf<Long>().also { identityUnshieldScopes += it }
+            return block { amount ->
+                scope += amount.duffs
+                identityShieldedWrite("unshieldIdentityShielded(${amount.duffs}, $walletIdHex)")
+            }
+        }
+
+        override suspend fun topUpIdentityFromIdentityShielded(identityId: ByteArray, amount: Dash, walletIdHex: String) =
+            identityShieldedWrite("topUpIdentityFromIdentityShielded(${Base58.encode(identityId)}, ${amount.duffs}, $walletIdHex)")
+
+        override suspend fun shieldFromWalletToIdentityShielded(
+            amount: Dash,
+            walletIdHex: String
+        ): SdkWriteResult<ShieldFromWalletOutcome> {
+            writes += "shieldFromWalletToIdentityShielded(${amount.duffs}, $walletIdHex)"
+            duringWrite()
+            return shieldFromWalletToIdentityShieldedResult
+        }
+
+        override suspend fun shieldFromCreditsToIdentityShielded(amount: Dash, walletIdHex: String) =
+            identityShieldedWrite("shieldFromCreditsToIdentityShielded(${amount.duffs}, $walletIdHex)")
+
+        override suspend fun shieldFromIdentityToIdentityShielded(identityId: ByteArray, amount: Dash, walletIdHex: String) =
+            identityShieldedWrite("shieldFromIdentityToIdentityShielded(${Base58.encode(identityId)}, ${amount.duffs}, $walletIdHex)")
     }
 
     private val external = FakeExternal()
@@ -718,6 +779,192 @@ class InternalTransferServiceImplTest {
         assertTrue(reads >= 2)
         source.flag = MutableStateFlow<Boolean?>(null)
         assertEquals(false, service.observeShieldedEnabled().first())
+    }
+
+    // ── Identity Shielded (MO-1269) ──────────────────────────────────────────
+
+    private val allIdentityShieldedPairs = listOf(
+        IDENTITY_SHIELDED to SHIELDED, IDENTITY_SHIELDED to CORE, IDENTITY_SHIELDED to PLATFORM, IDENTITY_SHIELDED to IDENTITY,
+        SHIELDED to IDENTITY_SHIELDED, CORE to IDENTITY_SHIELDED, PLATFORM to IDENTITY_SHIELDED, IDENTITY to IDENTITY_SHIELDED
+    )
+
+    @Test
+    fun `every Identity Shielded pair takes its own move, pinned to the confirmed wallet, never the External Send`() {
+        useSdkWithdrawalCoreFeeRate()
+        for ((from, to) in allIdentityShieldedPairs) {
+            assertEquals("$from → $to", ExternalSendResult.Sent(null), transfer(from, to))
+        }
+        val identity = ownIdentity
+        val lock = amount.duffs + shieldPoolFeeDuffs(POOL_FEE_CREDITS)
+        val gross = amount.duffs + withdrawalCoreFeeDuffs()
+        assertEquals(
+            listOf(
+                // Shielded ↔ Identity Shielded: a shielded transfer, so it stays in the pool.
+                "transferBetweenOwnShieldedAccounts(IDENTITY_SHIELDED, ${amount.duffs}, $WALLET_A)",
+                // Out of the identity account: to the same own destinations as from Shielded, the
+                // Core fee withdrawn on top as for the Shielded source.
+                "withdrawIdentityShieldedToCore($unadvertised, $gross, $WALLET_A)",
+                "unshieldIdentityShielded(${amount.duffs}, $WALLET_A)",
+                "topUpIdentityFromIdentityShielded($identity, ${amount.duffs}, $WALLET_A)",
+                "transferBetweenOwnShieldedAccounts(SHIELDED, ${amount.duffs}, $WALLET_A)",
+                // Into it: Core pays amount + pool fee, as Core → Shielded.
+                "shieldFromWalletToIdentityShielded($lock, $WALLET_A)",
+                "shieldFromCreditsToIdentityShielded(${amount.duffs}, $WALLET_A)",
+                "shieldFromIdentityToIdentityShielded($identity, ${amount.duffs}, $WALLET_A)"
+            ),
+            source.writes
+        )
+        assertEquals(emptyList<Send>(), external.sends)
+    }
+
+    @Test
+    fun `Identity Shielded pairs need the shielded flag and an identity, error-preserving`() {
+        for ((from, to) in allIdentityShieldedPairs) {
+            source.shielded = false
+            assertEquals("$from → $to", ExternalSendResult.NotSent(NotSentReason.NOT_SUPPORTED), transfer(from, to))
+            source.shielded = null
+            assertEquals("$from → $to", ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(from, to))
+            source.shielded = true
+            source.identity = Result.success(null)
+            assertEquals("$from → $to", ExternalSendResult.NotSent(NotSentReason.NOT_SUPPORTED), transfer(from, to))
+            source.identity = Result.failure(IOException("unreadable"))
+            assertEquals("$from → $to", ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(from, to))
+            source.identity = Result.success(ownIdentity)
+            assertEquals("$from → $to", ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(from, to, wallet = WALLET_B))
+        }
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.NOT_SUPPORTED), transfer(IDENTITY_SHIELDED, IDENTITY_SHIELDED))
+        assertNothingSubmitted()
+    }
+
+    @Test
+    fun `Identity Shielded to and from Identity need an identity the wallet manages`() {
+        source.managedIdentities = listOf(ByteArray(32) { 7 })
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.NOT_SUPPORTED), transfer(IDENTITY_SHIELDED, IDENTITY))
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.NOT_SUPPORTED), transfer(IDENTITY, IDENTITY_SHIELDED))
+        source.managedIdentitiesThrows = IllegalStateException("SDK wallet not loaded")
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(IDENTITY_SHIELDED, IDENTITY))
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(IDENTITY, IDENTITY_SHIELDED))
+        assertNothingSubmitted()
+    }
+
+    @Test
+    fun `an identity account the SDK has not proved is Not sent`() {
+        // ShieldedBalanceService refuses before anything is built (NotBroadcast): Not sent.
+        source.identityShieldedResult = SdkWriteResult.NotBroadcast("identity shielded account not proved")
+        for ((from, to) in allIdentityShieldedPairs - (CORE to IDENTITY_SHIELDED) - (IDENTITY_SHIELDED to CORE)) {
+            assertEquals("$from → $to", ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(from, to))
+        }
+        source.shieldFromWalletToIdentityShieldedResult = SdkWriteResult.NotBroadcast("identity shielded account not proved")
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(CORE, IDENTITY_SHIELDED))
+    }
+
+    @Test
+    fun `Identity Shielded to Core without a Core fee rate or an unadvertised address is not sent`() {
+        source.coreAddress = { throw IllegalStateException("no address") }
+        useSdkWithdrawalCoreFeeRate()
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(IDENTITY_SHIELDED, CORE))
+        source.coreAddress = { unadvertised }
+        WithdrawalCoreFeeRate.clearForTests()
+        try {
+            assertEquals(ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(IDENTITY_SHIELDED, CORE))
+        } finally {
+            useSdkWithdrawalCoreFeeRate()
+        }
+        assertNothingSubmitted()
+    }
+
+    @Test
+    fun `a Max out of Identity Shielded retries once with the reported fee deficit`() {
+        val credits = dashToCredits(amount)
+        val short = SdkWriteResult.NotBroadcast("Insufficient shielded balance: available $credits, required ${credits + 1000}")
+        source.identityShieldedResults += short
+        assertEquals(ExternalSendResult.Sent(null), transfer(IDENTITY_SHIELDED, SHIELDED, isMax = true))
+        assertEquals(
+            listOf(
+                "transferBetweenOwnShieldedAccounts(IDENTITY_SHIELDED, ${amount.duffs}, $WALLET_A)",
+                "transferBetweenOwnShieldedAccounts(IDENTITY_SHIELDED, ${amount.duffs - 1}, $WALLET_A)"
+            ),
+            source.writes
+        )
+        // To Platform both attempts run in ONE held-destination scope.
+        source.writes.clear()
+        source.identityShieldedResults += short
+        assertEquals(ExternalSendResult.Sent(null), transfer(IDENTITY_SHIELDED, PLATFORM, isMax = true))
+        assertEquals(listOf(listOf(amount.duffs, amount.duffs - 1)), source.identityUnshieldScopes)
+        // Not a Max: no retry.
+        source.writes.clear()
+        source.identityShieldedResults += short
+        assertEquals(ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS), transfer(IDENTITY_SHIELDED, SHIELDED))
+        assertEquals(1, source.writes.size)
+    }
+
+    @Test
+    fun `an Identity Shielded move that may have gone through is never retried`() {
+        source.identityShieldedResult = SdkWriteResult.Ambiguous(IOException("unconfirmed"))
+        assertEquals(ExternalSendResult.MayHaveGoneThrough, transfer(IDENTITY_SHIELDED, SHIELDED, isMax = true))
+        assertEquals(1, source.writes.size)
+    }
+
+    @Test
+    fun `a wipe under way refuses every Identity Shielded route with nothing called`() {
+        useSdkWithdrawalCoreFeeRate()
+        for ((from, to) in allIdentityShieldedPairs) {
+            fundingSelection.raiseWipeBarrier()
+            source.boundReads = 0
+            assertEquals("$from → $to", ExternalSendResult.NotSent(NotSentReason.GENERIC), transfer(from, to))
+            assertEquals("$from → $to", 1, source.boundReads)
+            assertNothingSubmitted()
+            fundingSelection.lowerWipeBarrier()
+        }
+    }
+
+    @Test
+    fun `the Identity Shielded balance is the SDK's known amount only, never zero for unknown`() = runBlocking {
+        source.identityShieldedBalance = flowOf(
+            IdentityShieldedBalance.Unknown,
+            IdentityShieldedBalance.Known(Dash(5_000)),
+            IdentityShieldedBalance.None
+        )
+        assertEquals(listOf(null, Dash(5_000), null), service.observeBalance(IDENTITY_SHIELDED).toList())
+    }
+
+    @Test
+    fun `Identity Shielded fees are the Shielded ones, its Max its own balance less the pool fee`() = runBlocking {
+        useSdkWithdrawalCoreFeeRate()
+        val fee = FeeEstimate(Dash(1000), exact = false)
+        for (to in listOf(CORE, PLATFORM, IDENTITY, SHIELDED)) external.pairFees[SHIELDED to to] = fee
+        external.pairFees[CORE to SHIELDED] = fee
+        external.pairFees[PLATFORM to SHIELDED] = fee
+        for (to in listOf(CORE, PLATFORM, IDENTITY, SHIELDED)) {
+            assertEquals("IS → $to", fee, service.estimateFee(IDENTITY_SHIELDED, to))
+        }
+        assertEquals(fee, service.estimateFee(SHIELDED, IDENTITY_SHIELDED))
+        assertEquals(fee, service.estimateFee(CORE, IDENTITY_SHIELDED))
+        assertEquals(fee, service.estimateFee(PLATFORM, IDENTITY_SHIELDED))
+        // Identity → Identity Shielded is a self-shield metered by Rust: no figure.
+        assertNull(service.estimateFee(IDENTITY, IDENTITY_SHIELDED))
+        assertNull(service.maxSendable(IDENTITY, IDENTITY_SHIELDED))
+
+        // Into Identity Shielded: the Max of the same move into Shielded.
+        external.pairMax[SHIELDED to SHIELDED] = Dash(4_000)
+        external.pairMax[CORE to SHIELDED] = Dash(3_000)
+        assertEquals(Dash(4_000), service.maxSendable(SHIELDED, IDENTITY_SHIELDED))
+        assertEquals(Dash(3_000), service.maxSendable(CORE, IDENTITY_SHIELDED))
+
+        // Out of it: its known balance less the pool fee (POOL_FEE_CREDITS rounds up to 1 235 duffs).
+        val balance = Dash.COIN
+        source.identityShieldedBalance = flowOf(IdentityShieldedBalance.Unknown, IdentityShieldedBalance.Known(balance))
+        assertEquals(balance - Dash(1_235), service.maxSendable(IDENTITY_SHIELDED, SHIELDED))
+        assertEquals(balance - Dash(1_235), service.maxSendable(IDENTITY_SHIELDED, PLATFORM))
+        assertEquals(balance - Dash(1_235) - Dash(withdrawalCoreFeeDuffs()), service.maxSendable(IDENTITY_SHIELDED, CORE))
+        // Unknown balance, no identity, or an unknown fee: no Max.
+        source.identityShieldedBalance = flowOf(IdentityShieldedBalance.Unknown)
+        assertNull(service.maxSendable(IDENTITY_SHIELDED, SHIELDED))
+        source.identityShieldedBalance = flowOf(IdentityShieldedBalance.None)
+        assertNull(service.maxSendable(IDENTITY_SHIELDED, SHIELDED))
+        source.identityShieldedBalance = flowOf(IdentityShieldedBalance.Known(balance))
+        source.feeCredits = null
+        assertNull(service.maxSendable(IDENTITY_SHIELDED, SHIELDED))
     }
 
     // ── the Core top-up route preflight ──────────────────────────────────────

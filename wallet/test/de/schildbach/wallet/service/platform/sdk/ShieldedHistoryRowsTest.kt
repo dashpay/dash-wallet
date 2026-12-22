@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
+import de.schildbach.wallet.database.entity.ShieldedTipRecipient
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet_test.R
 import org.junit.Assert.assertEquals
@@ -1278,5 +1279,161 @@ class ShieldedHistoryRowsTest {
         )
         assertEquals(1, plan.rows.size)
         assertTrue(plan.skipped.isEmpty())
+    }
+
+    // ── Identity Shielded (MO-1269) ──────────────────────────────────────
+
+    private val identityAccount = ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE
+    private val identityAddress = ByteArray(43) { 0x11 }
+    private val walletAddress = ByteArray(43) { 0x22 }
+    private val paidNote = ByteArray(32) { 0x33 }
+    private val changeNote = ByteArray(32) { 0x44 }
+
+    /** The paying account's send: its outputs are the paid note and its change. */
+    private fun ownSend(fromAccount: Int, to: ByteArray, id: String = "aa".repeat(32)) = entry(
+        ShieldedActivityKindTag.SENT,
+        amountCredits = 5_000_000L,
+        id = id,
+        accountIndex = fromAccount,
+        counterparty = to,
+        noteCmxs = paidNote + changeNote
+    )
+
+    /** The receiving account's Received of the paid note. */
+    private fun ownReceipt(toAccount: Int, id: String = "bb".repeat(32), note: ByteArray = paidNote) = entry(
+        ShieldedActivityKindTag.RECEIVED,
+        amountCredits = 5_000_000L,
+        feeCredits = null,
+        id = id,
+        accountIndex = toAccount,
+        direction = ShieldedActivityDirection.IN,
+        noteCmxs = note
+    )
+
+    private fun planOwn(entries: List<ShieldedActivityEntry>, ownShieldedAddress: ByteArray? = walletAddress) =
+        planShieldedHistoryRows(entries, { CounterpartyOwnership.OWN }, resolve, ownShieldedAddress = ownShieldedAddress)
+
+    @Test
+    fun shieldedToIdentityShielded_isOneInternalTransfer_notASendToSomeoneElse() {
+        val entries = listOf(ownSend(0, identityAddress), ownReceipt(identityAccount))
+        val plan = planOwn(entries)
+
+        val row = plan.rows.single()
+        assertEquals("shielded:0:${"aa".repeat(32)}", row.rowId)
+        assertEquals(resolve(R.string.transaction_row_internal_transfer), row.title)
+        assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
+        assertTrue(row.signless)
+        assertEquals(-5_000L, row.valueSatoshis)
+        assertEquals(resolve(R.string.transaction_route_shielded), row.routeLabel)
+        assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_SENT or TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED, row.filterFlags)
+        assertEquals(mapOf(ShieldedRowSkip.OWN_ACCOUNT_TRANSFER to 1), plan.skipped)
+
+        val roles = ownShieldedAccountTransfers(entries)
+        val detail = platformActivityDetailOf(
+            entries[0], CounterpartyOwnership.UNKNOWN,
+            ownTransfer = roles[shieldedHistoryRowId(0, "aa".repeat(32))]
+        )!!
+        assertEquals(R.string.external_send_balance_name_shielded, detail.fromBalanceRes)
+        assertEquals(R.string.username_pay_source_identity_shielded, detail.toBalanceRes)
+        assertNull(detail.toAddress)
+        assertNull(detail.toRecipient)
+        assertTrue(detail.signless)
+        // The receiving half has no sheet of its own.
+        assertNull(
+            platformActivityDetailOf(
+                entries[1], CounterpartyOwnership.UNKNOWN,
+                ownTransfer = roles[shieldedHistoryRowId(identityAccount, "bb".repeat(32))]
+            )
+        )
+    }
+
+    @Test
+    fun identityShieldedToShielded_isOneInternalTransfer_notAPlainReceipt() {
+        // The identity account pays account 0's default address: alone that send has no row
+        // (a send to the wallet's own address), and account 0's Received read as income.
+        val entries = listOf(ownSend(identityAccount, walletAddress), ownReceipt(0))
+        val row = planOwn(entries).rows.single()
+        assertEquals("shielded:$identityAccount:${"aa".repeat(32)}", row.rowId)
+        assertEquals(resolve(R.string.transaction_row_internal_transfer), row.title)
+        val detail = platformActivityDetailOf(
+            entries[0], CounterpartyOwnership.UNKNOWN, ownShieldedAddress = walletAddress,
+            ownTransfer = ownShieldedAccountTransfers(entries)[shieldedHistoryRowId(identityAccount, "aa".repeat(32))]
+        )!!
+        assertEquals(R.string.username_pay_source_identity_shielded, detail.fromBalanceRes)
+        assertEquals(R.string.external_send_balance_name_shielded, detail.toBalanceRes)
+    }
+
+    @Test
+    fun withoutItsReceivingHalf_aSendShowsAsToday() {
+        // Not linked (the receiving account has not recorded the note yet): no guess.
+        val toIdentity = planOwn(listOf(ownSend(0, identityAddress))).rows.single()
+        assertEquals(resolve(R.string.transaction_row_status_sent), toIdentity.title)
+        assertTrue(planOwn(listOf(ownSend(identityAccount, walletAddress))).rows.isEmpty())
+        // A Received of another note, or of the same account, links nothing.
+        assertEquals(2, planOwn(listOf(ownSend(0, identityAddress), ownReceipt(identityAccount, note = ByteArray(32) { 9 }))).rows.size)
+        assertEquals(
+            emptyMap<String, OwnShieldedTransferRole>(),
+            ownShieldedAccountTransfers(listOf(ownSend(0, identityAddress), ownReceipt(0)))
+        )
+    }
+
+    @Test
+    fun anAmbiguousLink_isLeftAsItIs() {
+        // Two sends of other accounts both list the note: which one paid it is not told.
+        val entries = listOf(
+            ownSend(0, identityAddress, id = "aa".repeat(32)),
+            ownSend(identityAccount + 1, identityAddress, id = "cc".repeat(32)),
+            ownReceipt(identityAccount)
+        )
+        assertTrue(ownShieldedAccountTransfers(entries).isEmpty())
+        // One send, two Receiveds of the same note: left as is too.
+        val twice = listOf(ownSend(0, identityAddress), ownReceipt(identityAccount), ownReceipt(identityAccount + 1, id = "dd".repeat(32)))
+        assertTrue(ownShieldedAccountTransfers(twice).isEmpty())
+    }
+
+    @Test
+    fun usernamePaymentsInAndOutOfIdentityShielded_areUnchanged() {
+        // A receipt from someone else: no send of this wallet lists its note.
+        val receipt = ownReceipt(identityAccount)
+        val receiptRow = planOwn(listOf(receipt)).rows.single()
+        assertEquals(resolve(R.string.username_pay_source_identity_shielded), receiptRow.routeLabel)
+        assertEquals(resolve(R.string.transaction_row_status_received), receiptRow.title)
+        // A payment to someone else's username from Identity Shielded: still named after them.
+        val tip = ShieldedTipRecipient(
+            addressHex = identityAddress.joinToString("") { "%02x".format(it) },
+            identityId = "recipient-id",
+            username = "bob",
+            displayName = null,
+            updatedAtMs = 0L,
+            firstRecordedAtMs = 0L
+        )
+        val send = ownSend(identityAccount, identityAddress)
+        val row = (
+            planShieldedHistoryRowOrSkip(send, CounterpartyOwnership.UNKNOWN, resolve, tipRecipient = tip) as ShieldedRowPlan.Row
+            ).entry
+        assertEquals("recipient-id", row.contactUserId)
+    }
+
+    @Test
+    fun movesOutOfAndIntoIdentityShielded_nameItsBalance() {
+        val out = mapOf(
+            ShieldedActivityKindTag.UNSHIELD to (R.string.username_pay_source_identity_shielded to R.string.external_send_balance_name_platform),
+            ShieldedActivityKindTag.IDENTITY_TOP_UP to (R.string.username_pay_source_identity_shielded to R.string.external_send_balance_name_identity),
+            ShieldedActivityKindTag.SHIELD to (R.string.external_send_balance_name_platform to R.string.username_pay_source_identity_shielded),
+            ShieldedActivityKindTag.SHIELD_FROM_IDENTITY to (R.string.external_send_balance_name_identity to R.string.username_pay_source_identity_shielded)
+        )
+        for ((tag, fromTo) in out) {
+            val detail = detailOf(entry(tag, accountIndex = identityAccount, identityId = ByteArray(32) { 1 }))!!
+            assertEquals("tag $tag from", fromTo.first, detail.fromBalanceRes)
+            assertEquals("tag $tag to", fromTo.second, detail.toBalanceRes)
+            // The same entry of account 0 keeps "Shielded balance".
+            val zero = detailOf(entry(tag, identityId = ByteArray(32) { 1 }))!!
+            assertTrue("tag $tag", R.string.username_pay_source_identity_shielded != zero.fromBalanceRes)
+            assertTrue("tag $tag", R.string.username_pay_source_identity_shielded != zero.toBalanceRes)
+        }
+        // An own withdrawal still awaiting its payout, out of Identity Shielded.
+        val withdrawal = detailOf(entry(ShieldedActivityKindTag.WITHDRAWAL, accountIndex = identityAccount))!!
+        assertEquals(R.string.username_pay_source_identity_shielded, withdrawal.fromBalanceRes)
+        assertEquals(R.string.external_send_balance_name_core, withdrawal.toBalanceRes)
     }
 }

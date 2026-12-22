@@ -29,6 +29,7 @@ import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendBalance.CORE
 import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY
+import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY_SHIELDED
 import de.schildbach.wallet.service.platform.sdk.SendBalance.PLATFORM
 import de.schildbach.wallet.service.platform.sdk.SendBalance.SHIELDED
 import de.schildbach.wallet.service.platform.sdk.useSdkWithdrawalCoreFeeRate
@@ -198,10 +199,11 @@ class InternalTransferViewModelTest {
     // ── Basic mode (Advanced mode off): Core <-> Shielded only ──────────────
 
     @Test
-    fun `Basic mode lists Core and Shielded only and opens on Core to Shielded`() {
+    fun `Basic mode lists Core and the shielded balances only and opens on Core to Shielded`() {
         advancedMode.value = false
         val viewModel = buildViewModel()
-        assertEquals(listOf(CORE, SHIELDED), viewModel.state.balances)
+        // Identity Shielded is a shielded balance, so Basic mode offers it (MO-1269).
+        assertEquals(listOf(CORE, SHIELDED, IDENTITY_SHIELDED), viewModel.state.balances)
         assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
         assertEquals(InternalTransferSupport.SUPPORTED, viewModel.state.support)
 
@@ -1030,6 +1032,72 @@ class InternalTransferViewModelTest {
             internalConfirmNotes(IDENTITY, CORE)
         )
         assertEquals(emptyList<ConfirmNote>(), internalConfirmNotes(CORE, SHIELDED))
+        // Out of Identity Shielded into a public balance: the Shielded notes; between the two
+        // shielded balances it stays private: none.
+        assertEquals(internalConfirmNotes(SHIELDED, CORE), internalConfirmNotes(IDENTITY_SHIELDED, CORE))
+        assertEquals(internalConfirmNotes(SHIELDED, PLATFORM), internalConfirmNotes(IDENTITY_SHIELDED, PLATFORM))
+        assertEquals(internalConfirmNotes(SHIELDED, IDENTITY), internalConfirmNotes(IDENTITY_SHIELDED, IDENTITY))
+        assertEquals(emptyList<ConfirmNote>(), internalConfirmNotes(IDENTITY_SHIELDED, SHIELDED))
+        assertEquals(emptyList<ConfirmNote>(), internalConfirmNotes(SHIELDED, IDENTITY_SHIELDED))
+    }
+
+    // ── Identity Shielded (MO-1269) ──────────────────────────────────────────
+
+    @Test
+    fun `Identity Shielded is offered as From and To for a user with an identity, and transfers`() {
+        val viewModel = buildViewModel()
+        assertTrue(IDENTITY_SHIELDED in viewModel.state.balances)
+        for (picker in InternalTransferPicker.entries) assertTrue(viewModel.state.pickable(picker, IDENTITY_SHIELDED))
+
+        viewModel.onShowPicker(InternalTransferPicker.FROM)
+        viewModel.onBalancePicked(IDENTITY_SHIELDED)
+        assertEquals(IDENTITY_SHIELDED to SHIELDED, viewModel.state.from to viewModel.state.to)
+        // Its balance is unknown until the service reads it: never zero, and Continue waits.
+        viewModel.type("1")
+        assertNull(viewModel.state.balance)
+        assertFalse(viewModel.state.canContinue)
+        service.balances.getValue(IDENTITY_SHIELDED).value = twoDash
+        assertEquals(twoDash, viewModel.state.balance)
+        assertTrue(viewModel.state.canContinue)
+
+        viewModel.onContinue()
+        val request = checkNotNull(viewModel.confirmedRequest())
+        assertTrue(viewModel.submit(request))
+        assertEquals(listOf(InternalTransferRequest(IDENTITY_SHIELDED, SHIELDED, oneDash, false, WALLET_A)), service.transfers)
+
+        // As To: the swap makes it Shielded → Identity Shielded.
+        viewModel.onResultAcknowledged()
+        viewModel.onSwap()
+        assertEquals(SHIELDED to IDENTITY_SHIELDED, viewModel.state.from to viewModel.state.to)
+        assertEquals(InternalTransferSupport.SUPPORTED, viewModel.state.support)
+    }
+
+    @Test
+    fun `without an identity, or with the shielded flag off, Identity Shielded is not offered`() {
+        service.hasIdentity.value = false
+        val viewModel = buildViewModel()
+        assertFalse(IDENTITY_SHIELDED in viewModel.state.balances)
+        service.hasIdentity.value = null
+        assertFalse(IDENTITY_SHIELDED in viewModel.state.balances)
+
+        service.hasIdentity.value = true
+        service.shielded.value = false
+        // Listed (as Shielded is) but disabled: no pair with it is supported.
+        assertTrue(IDENTITY_SHIELDED in viewModel.state.balances)
+        for (picker in InternalTransferPicker.entries) assertFalse(viewModel.state.pickable(picker, IDENTITY_SHIELDED))
+    }
+
+    @Test
+    fun `a chosen Identity Shielded pair falls back to the default once the identity is confirmed gone`() {
+        val viewModel = buildViewModel()
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(IDENTITY_SHIELDED)
+        assertEquals(CORE to IDENTITY_SHIELDED, viewModel.state.from to viewModel.state.to)
+        // Unknown keeps the pair (Continue stays disabled).
+        service.hasIdentity.value = null
+        assertEquals(CORE to IDENTITY_SHIELDED, viewModel.state.from to viewModel.state.to)
+        service.hasIdentity.value = false
+        assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
     }
 
     // ── rate changes ─────────────────────────────────────────────────────────

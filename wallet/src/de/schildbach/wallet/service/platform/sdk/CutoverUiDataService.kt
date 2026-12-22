@@ -315,7 +315,7 @@ internal fun l1CategoryFlags(flags: Int, record: L1TxUiRecord, kind: AssetLockKi
             else -> return flags
         }
         else -> when (kind) {
-            AssetLockKind.SHIELD -> TxDisplayCacheEntry.FLAG_SHIELDED_SENT
+            AssetLockKind.SHIELD, AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED -> TxDisplayCacheEntry.FLAG_SHIELDED_SENT
             AssetLockKind.SHIELD_EXTERNAL, AssetLockKind.SHIELD_UNDECIDED ->
                 TxDisplayCacheEntry.FLAG_SHIELDED_SENT or TxDisplayCacheEntry.FLAG_SENT
             else -> return flags
@@ -596,7 +596,8 @@ private fun planL1TxRowShape(
  * transfer, so it keeps the sent arrow.
  */
 internal val AssetLockKind.isPoolTransfer: Boolean
-    get() = this == AssetLockKind.SHIELD || this == AssetLockKind.UNSHIELD
+    get() = this == AssetLockKind.SHIELD || this == AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED ||
+        this == AssetLockKind.UNSHIELD
 
 /**
  * A Core → Shielded lock that pays an address not provably the wallet's own: proven
@@ -634,6 +635,8 @@ internal fun assetLockRowTitleRes(kind: AssetLockKind, lockStatusRaw: Int? = nul
 internal val AssetLockKind.routeLabelRes: Int?
     get() = when (this) {
         AssetLockKind.SHIELD -> R.string.transaction_route_transparent_to_shielded
+        // Into the identity's shielded account (MO-1269): named as the Pay-from choice names it.
+        AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED -> R.string.username_pay_source_identity_shielded
         AssetLockKind.UNSHIELD -> R.string.transaction_route_shielded_to_transparent
         // A Core → Shielded payment shows its shortened recipient
         // ([L1TxRowPlan.routeLabelText]); "Shielded" only when none was recorded.
@@ -678,6 +681,7 @@ private fun assetLockStatusRes(kind: AssetLockKind, lockPending: Boolean): Int =
 internal val AssetLockKind.appliesToOutgoing: Boolean
     get() = this == AssetLockKind.UPGRADE || this == AssetLockKind.TOPUP ||
         this == AssetLockKind.INVITE || this == AssetLockKind.SHIELD ||
+        this == AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED ||
         this == AssetLockKind.PLATFORM || this == AssetLockKind.SHIELD_EXTERNAL ||
         this == AssetLockKind.SHIELD_UNDECIDED
 
@@ -697,7 +701,7 @@ internal fun assetLockTitleRes(kind: AssetLockKind): Int = when (kind) {
     // (NOT the "Invite Fee" used elsewhere), the shield-in "Shielded", the
     // unshield/withdraw "Unshielded".
     AssetLockKind.INVITE -> R.string.transaction_row_invitation
-    AssetLockKind.SHIELD -> R.string.transaction_row_shielded
+    AssetLockKind.SHIELD, AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED -> R.string.transaction_row_shielded
     // Core → Platform-address send: a payment, so the sent arrow, titled "Platform".
     AssetLockKind.PLATFORM -> R.string.transaction_row_platform
     // Core → third-party shielded-address send: a payment like PLATFORM (sent
