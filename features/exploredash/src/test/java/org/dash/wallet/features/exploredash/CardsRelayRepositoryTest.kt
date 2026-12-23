@@ -155,6 +155,39 @@ class CardsRelayRepositoryTest {
     }
 
     @Test
+    fun `an order is checked against the live details it is placed from`() = runTest {
+        val live = mutableMapOf(fixedId to fixed, rangeId to range)
+        val api = FakeApi(live, unpaidOrder())
+        val repo = repository(api)
+        suspend fun refused(cart: GiftCardShoppingCart, id: String) =
+            runCatching { repo.orderGiftcard("DASH", "USD", cart, id) }.exceptionOrNull() is IllegalArgumentException
+
+        // the cart holds $25 from an earlier read; the read now finds it sold out
+        live[fixedId] = fixed.copy(stock = mapOf("10" to 3, "25" to 0))
+        repo.getMerchant(fixedId)
+        assertTrue(refused(GiftCardShoppingCart(25.0, 1), fixedId))
+        // an amount no longer listed
+        assertTrue(refused(GiftCardShoppingCart(30.0, 1), fixedId))
+        // outside the range
+        repo.getMerchant(rangeId)
+        assertTrue(refused(GiftCardShoppingCart(4.99, 1), rangeId))
+        assertTrue(refused(GiftCardShoppingCart(200.01, 1), rangeId))
+        // a merchant disabled since
+        live[fixedId] = fixed.copy(enabled = false)
+        repo.getMerchant(fixedId)
+        assertTrue(refused(GiftCardShoppingCart(10.0, 1), fixedId))
+        // nothing reached CardsRelay
+        assertTrue(api.requests.isEmpty())
+
+        // what the live details still sell is ordered
+        live[fixedId] = fixed
+        repo.getMerchant(fixedId)
+        repo.orderGiftcard("DASH", "USD", GiftCardShoppingCart(10.0, 1), fixedId)
+        repo.orderGiftcard("DASH", "USD", GiftCardShoppingCart(200.0, 1), rangeId)
+        assertEquals(2, api.requests.size)
+    }
+
+    @Test
     fun `a premium card's saving is negative, for the denomination or the band`() = runTest {
         // Mock Premium: $10 priced at $10.92
         val premiumFixed = fixed.copy(savingsPercentage = -920, savingsByDenomination = mapOf("10" to -920))
