@@ -47,6 +47,7 @@ import de.schildbach.wallet.service.platform.sdk.assetLockFundingVerdict
 import de.schildbach.wallet.service.platform.sdk.isIdentityFundingBelowMinimumReason
 import de.schildbach.wallet.service.platform.sdk.SdkShieldedUsernameCreation
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
+import de.schildbach.wallet.service.platform.sdk.VoteOutcome
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
 import de.schildbach.wallet.service.platform.sdk.ShieldedUsernameSubmitState
@@ -1477,9 +1478,8 @@ class RequestUserNameViewModel @Inject constructor(
             val usernameBlocked = try {
                 withContext(Dispatchers.IO) {
                     val contenders = platformRepo.getVoteContendersOrThrow(username)
-                    val finishedVote = contenders.winner.orElse(null)?.first
-                    when {
-                        finishedVote == null -> {
+                    when (contenders.outcome) {
+                        null -> {
                             // no vote, or a vote that is still in progress
                             usernameContested = contenders.map.isNotEmpty()
                             val maxApprovalVotes = contenders.map.values.maxOfOrNull { it.votes } ?: 0
@@ -1491,12 +1491,12 @@ class RequestUserNameViewModel @Inject constructor(
                             firstCreatedAt == -1L && contenders.lockVoteTally > maxApprovalVotes
                         }
                         // masternodes voted to lock this name: nobody can register it
-                        finishedVote.isLocked -> true
+                        VoteOutcome.Locked -> true
                         // the vote ended without a winner, so the name can be requested again
-                        finishedVote.noWinner -> false
-                        // won by another identity; the domain document should exist, but treat it
+                        VoteOutcome.NoWinner -> false
+                        // won by another identity; the name should be registered, but treat it
                         // as taken even if the name lookup above has not caught up yet
-                        else -> {
+                        is VoteOutcome.WonBy -> {
                             usernameExists = true
                             false
                         }

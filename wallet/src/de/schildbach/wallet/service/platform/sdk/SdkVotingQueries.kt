@@ -25,9 +25,6 @@ import de.schildbach.wallet.service.platform.SystemContractIds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.dpp.voting.BlockInfo
-import org.dashj.platform.dpp.voting.ContestedDocumentVotePollWinnerInfo
-import org.dashj.platform.dpp.voting.Epoch
 import org.slf4j.LoggerFactory
 import java.util.Optional
 import javax.inject.Inject
@@ -86,18 +83,36 @@ data class VoteContender(
     val createdAt: Long?
 )
 
+/** How a finished vote poll for a contested name ended. */
+sealed interface VoteOutcome {
+    /** The poll ended and nobody got the name, which can then be requested again. */
+    data object NoWinner : VoteOutcome
+
+    /** Masternodes locked the name: nobody gets it and it cannot be requested again. */
+    data object Locked : VoteOutcome
+
+    /** The name went to [identityId]. */
+    data class WonBy(val identityId: Identifier) : VoteOutcome
+
+    /** Whether the name went to [identityId]. */
+    fun isWonBy(identityId: Identifier): Boolean = this is WonBy && this.identityId == identityId
+}
+
 /**
- * The vote state of one contested name: who asked for it, the tallies, and the winner once the
- * poll has finished ([winner] is empty while masternodes are still voting). An uncontested name
- * has no contenders and no winner.
+ * The vote state of one contested name: who asked for it, the tallies, and how the poll ended
+ * once it has ([outcome] is null while masternodes are still voting). An uncontested name has no
+ * contenders and no outcome.
  */
 class VoteContenders(
-    val winner: Optional<kotlin.Pair<ContestedDocumentVotePollWinnerInfo, BlockInfo>>,
+    val outcome: VoteOutcome?,
     val map: Map<Identifier, VoteContender>,
     val abstainVoteTally: Int,
     val lockVoteTally: Int
 ) {
     fun isEmpty() = map.isEmpty()
+
+    /** Whether the poll has finished: Platform reported how it ended. */
+    val isFinished: Boolean get() = outcome != null
 
     /**
      * When the first request for this name was created, which is when its voting period began. It
@@ -237,10 +252,8 @@ object SdkVotingMapping {
      * read, and the callers take a contender without a label for one whose
      * poll has finished.
      *
-     * The winner pair's [BlockInfo] is filled from `block_info` when present;
-     * the epoch (not reported by the FFI) is a zero placeholder — no wallet
-     * caller reads it (they read only the winner info: `isLocked`,
-     * `isWinner`, `noWinner`).
+     * `block_info`, which the FFI sends with `winner_info`, is not read: no
+     * wallet caller asks when a poll ended, only how ([VoteOutcome]).
      */
     fun contendersFromVoteStateJson(
         json: String,
@@ -266,19 +279,19 @@ object SdkVotingMapping {
             map[identifier] = VoteContender(identifier, votes, label, obj.longOrNull("created_at"))
         }
 
-        val winner = winnerFromJson(root) ?: return null
+        val outcome = (outcomeFromJson(root) ?: return null).orElse(null)
         if (requireComplete) {
             val rows = contendersElement?.asJsonArray?.size() ?: return null
             if (rows != map.size) return null
             // The SDK pages active contests but returns a finalized poll's entire stored record.
             // A full page may be cut short, which leaves "is not a contender" unknown. It
             // cannot make "is a contender" wrong.
-            val mayBeCutShort = !winner.isPresent && rows >= RECOVERY_PAGE_LIMIT
+            val mayBeCutShort = outcome == null && rows >= RECOVERY_PAGE_LIMIT
             if (mayBeCutShort && (sufficientMember == null || sufficientMember !in map)) return null
         }
 
         return VoteContenders(
-            winner,
+            outcome,
             map,
             root.intOrNull("abstain_vote_tally") ?: 0,
             root.intOrNull("lock_vote_tally") ?: 0
@@ -339,30 +352,22 @@ object SdkVotingMapping {
     private const val DPNS_CONTESTED_INDEX = "parentNameAndLabel"
 
     /** A name nobody contests: the SDK's answer when Platform has no contenders on record. */
-    fun emptyContenders(): VoteContenders = VoteContenders(Optional.empty(), mapOf(), 0, 0)
+    fun emptyContenders(): VoteContenders = VoteContenders(null, mapOf(), 0, 0)
 
     /**
-     * `winner_info` → winner pair. Absent = contest still in voting
+     * `winner_info` → how the poll ended. Absent = contest still in voting
      * (Optional.empty). Returns null (outer null = malformed, so unknown)
      * when present but unrecognizable, so a decided contest is never
      * misreported as undecided.
      */
-    private fun winnerFromJson(
-        root: JsonObject
-    ): Optional<kotlin.Pair<ContestedDocumentVotePollWinnerInfo, BlockInfo>>? {
+    private fun outcomeFromJson(root: JsonObject): Optional<VoteOutcome>? {
         val info = root.get("winner_info") ?: return Optional.empty()
 
-        val winnerInfo = when {
+        return when {
             info.isJsonPrimitive && info.asJsonPrimitive.isString -> when (info.asString) {
-                "NoWinner" -> ContestedDocumentVotePollWinnerInfo(
-                    org.dashj.platform.sdk.ContestedDocumentVotePollWinnerInfo.Tag.NoWinner,
-                    null
-                )
-                "Locked" -> ContestedDocumentVotePollWinnerInfo(
-                    org.dashj.platform.sdk.ContestedDocumentVotePollWinnerInfo.Tag.Locked,
-                    null
-                )
-                else -> return null
+                "NoWinner" -> Optional.of(VoteOutcome.NoWinner)
+                "Locked" -> Optional.of(VoteOutcome.Locked)
+                else -> null
             }
             info.isJsonObject -> {
                 val obj = info.asJsonObject
@@ -373,26 +378,10 @@ object SdkVotingMapping {
                 } catch (e: Exception) {
                     return null
                 }
-                ContestedDocumentVotePollWinnerInfo(
-                    org.dashj.platform.sdk.ContestedDocumentVotePollWinnerInfo.Tag.WonByIdentity,
-                    identifier
-                )
+                Optional.of(VoteOutcome.WonBy(identifier))
             }
-            else -> return null
+            else -> null
         }
-
-        val blockInfo = root.get("block_info")?.takeIf { it.isJsonObject }?.asJsonObject
-        return Optional.of(
-            kotlin.Pair(
-                winnerInfo,
-                BlockInfo(
-                    Epoch(0, ByteArray(0)),
-                    blockInfo?.intOrNull("height") ?: 0,
-                    blockInfo?.longOrNull("timestamp") ?: 0L,
-                    blockInfo?.longOrNull("core_height") ?: 0L
-                )
-            )
-        )
     }
 
     private fun parseOrNull(json: String): JsonElement? =

@@ -898,10 +898,10 @@ internal class DashSdkExternalSendSource(
     }
 
     override suspend fun usernameOf(identityIdBase58: String): String? {
-        val documents = checkNotNull(usernameQueries.getDomainDocumentsByOwnerOrNull(identityIdBase58)) {
+        val names = checkNotNull(usernameQueries.namesOfIdentityOrNull(identityIdBase58)) {
             "DPNS lookup unavailable"
         }
-        return documents.firstNotNullOfOrNull { it.data["label"] as? String }
+        return names.firstOrNull()?.label
     }
 
     override suspend fun shieldedFeeCredits(kind: ShieldedFeeKind): Long? =

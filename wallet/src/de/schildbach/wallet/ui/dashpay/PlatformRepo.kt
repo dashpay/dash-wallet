@@ -44,6 +44,7 @@ import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.IdentityKeyChainBackfill
 import de.schildbach.wallet.service.platform.IdentityKeyChainBackfillException
 import de.schildbach.wallet.service.platform.PlatformService
+import de.schildbach.wallet.service.platform.sdk.DpnsName
 import de.schildbach.wallet.service.platform.sdk.OpenVotePolls
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
@@ -80,11 +81,9 @@ import org.dash.wallet.common.services.analytics.AnalyticsTimer
 import org.dashj.platform.dapiclient.MaxRetriesReachedException
 import org.dashj.platform.dapiclient.NoAvailableAddressesForRetryException
 import org.dashj.platform.dashpay.*
-import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.errors.concensus.basic.identity.InvalidInstantAssetLockProofException
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.identity.Identity
-import org.dashj.platform.sdk.platform.DomainDocument
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import java.util.*
@@ -211,11 +210,11 @@ class PlatformRepo @Inject constructor(
     }
 
     /**
-     * The DPNS record for [username], read through the Kotlin SDK. Success with a document is a
+     * The DPNS record for [username], read through the Kotlin SDK. Success with a name is a
      * registered name and success with null is a proved absence. An error is unknown (the read
      * failed or timed out), never an unregistered name.
      */
-    fun getUsername(username: String): Resource<Document> =
+    fun getUsername(username: String): Resource<DpnsName> =
         sdkUsernameQueries.getUsernameOrNull(username) ?: Resource.error(DPNS_UNAVAILABLE, null)
 
     /**
@@ -299,8 +298,8 @@ class PlatformRepo @Inject constructor(
      * mistake an unreadable answer for "owns none".
      */
     suspend fun getOwnedUsernamesOrThrow(userId: String): List<String> =
-        checkNotNull(sdkUsernameQueries.getDomainDocumentsByOwnerOrNull(userId)) { DPNS_UNAVAILABLE }
-            .map { DomainDocument(it).label }
+        checkNotNull(sdkUsernameQueries.namesOfIdentityOrNull(userId)) { DPNS_UNAVAILABLE }
+            .map { name -> name.label }
 
     fun getFromProfiles(
         profiles: Map<String, DashPayProfile?>,
@@ -555,12 +554,12 @@ class PlatformRepo @Inject constructor(
             }
             // The identity's names through the Kotlin SDK. Null is unknown, not "no names":
             // it fails this refresh (the catch below) instead of reading as a nameless identity.
-            val nameDocuments = checkNotNull(sdkUsernameQueries.getDomainDocumentsByOwnerOrNull(userId)) {
+            val names = checkNotNull(sdkUsernameQueries.namesOfIdentityOrNull(userId)) {
                 DPNS_UNAVAILABLE
             }
 
-            if (nameDocuments.isNotEmpty()) {
-                val username = DomainDocument(nameDocuments[0]).label
+            if (names.isNotEmpty()) {
+                val username = names[0].label
 
                 val profile = DashPayProfile.fromDocument(profileDocument, username)
                 dashPayProfileDao.insert(profile)
@@ -611,15 +610,6 @@ class PlatformRepo @Inject constructor(
         for (listener in onSeriousErrorListeneners) {
             listener.onSeriousError(Resource.success(error))
         }
-    }
-
-    /**
-     * obtains the identity associated with the username (domain document)
-     * @throws NullPointerException if neither the unique id or alias exists
-     */
-    fun getIdentityForName(nameDocument: DomainDocument): Identifier {
-        // look at the unique identity first, followed by the alias
-        return nameDocument.dashUniqueIdentityId ?: nameDocument.dashAliasIdentityId!!
     }
 
     suspend fun getLocalUserDataByUsername(username: String): UsernameSearchResult? {

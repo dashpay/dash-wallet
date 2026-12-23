@@ -35,6 +35,7 @@ import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
+import de.schildbach.wallet.service.platform.sdk.VoteOutcome
 import de.schildbach.wallet.service.work.BaseForegroundWorker
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.PreBlockStage
@@ -497,7 +498,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                 // while the request they paid for is still being voted on.
                 for (name in currentlyContestedToCheck) {
                     val voteContenders = platformRepo.recoveryContenders(name, blockchainIdentity.uniqueIdentifier)
-                    val winner = voteContenders.winner
+                    val outcome = voteContenders.outcome
                     voteContenders.map.forEach { (identifier, documentWithVotes) ->
                         if (blockchainIdentity.uniqueIdentifier == identifier) {
                             foundContestedNameInVotingPeriod = true
@@ -507,15 +508,11 @@ class RestoreIdentityWorker @AssistedInject constructor(
                             blockchainIdentity.currentUsername = name
                             blockchainIdentity.primaryUsername = name
                             // load the serialized doc to get voting period and status...
-                            val usernameRequestStatus = if (winner.isEmpty) {
-                                UsernameRequestStatus.VOTING
-                            } else {
-                                val winnerInfo = winner.get().first
-                                when {
-                                    winnerInfo.isLocked -> UsernameRequestStatus.LOCKED
-                                    winnerInfo.isWinner(blockchainIdentity.uniqueIdentifier) -> UsernameRequestStatus.APPROVED
-                                    else -> UsernameRequestStatus.LOST_VOTE
-                                }
+                            val usernameRequestStatus = when {
+                                outcome == null -> UsernameRequestStatus.VOTING
+                                outcome == VoteOutcome.Locked -> UsernameRequestStatus.LOCKED
+                                outcome.isWonBy(blockchainIdentity.uniqueIdentifier) -> UsernameRequestStatus.APPROVED
+                                else -> UsernameRequestStatus.LOST_VOTE
                             }
 
                             blockchainIdentity.usernameStatuses.apply {
@@ -658,7 +655,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                             break
                         }
                         val voteContenders = platformRepo.recoveryContenders(name, blockchainIdentity.uniqueIdentifier)
-                        val winner = voteContenders.winner
+                        val outcome = voteContenders.outcome
                         voteContenders.map.forEach { (identifier, documentWithVotes) ->
                             if (blockchainIdentity.uniqueIdentifier == identifier) {
                                 foundContestedNameInVotingPeriod = true
@@ -668,15 +665,11 @@ class RestoreIdentityWorker @AssistedInject constructor(
                                 blockchainIdentity.currentUsername = name
                                 blockchainIdentity.primaryUsername = name
                                 // load the serialized doc to get voting period and status...
-                                val usernameRequestStatus = if (winner.isEmpty) {
-                                    UsernameRequestStatus.VOTING
-                                } else {
-                                    val winnerInfo = winner.get().first
-                                    when {
-                                        winnerInfo.isLocked -> UsernameRequestStatus.LOCKED
-                                        winnerInfo.isWinner(blockchainIdentity.uniqueIdentifier) -> UsernameRequestStatus.APPROVED
-                                        else -> UsernameRequestStatus.LOST_VOTE
-                                    }
+                                val usernameRequestStatus = when {
+                                    outcome == null -> UsernameRequestStatus.VOTING
+                                    outcome == VoteOutcome.Locked -> UsernameRequestStatus.LOCKED
+                                    outcome.isWonBy(blockchainIdentity.uniqueIdentifier) -> UsernameRequestStatus.APPROVED
+                                    else -> UsernameRequestStatus.LOST_VOTE
                                 }
 
                                 blockchainIdentity.usernameStatuses.apply {

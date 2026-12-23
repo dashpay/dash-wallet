@@ -21,6 +21,7 @@ import de.schildbach.wallet.database.entity.UsernameStatus
 import de.schildbach.wallet.livedata.Resource
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.service.DashSystemService
+import de.schildbach.wallet.service.platform.sdk.DpnsName
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
@@ -72,13 +73,11 @@ import org.dashj.platform.dashpay.callback.WalletSignerCallback
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.identity.Identity
-import org.dashj.platform.sdk.platform.DomainDocument
 import org.slf4j.LoggerFactory
 import java.util.ArrayList
 import java.util.Date
 import java.util.HashMap
 import java.util.HashSet
-import java.util.NoSuchElementException
 import javax.inject.Inject
 
 /**
@@ -772,38 +771,22 @@ class IdentityRepositoryImpl @Inject constructor(
             val userId = identity.uniqueIdentifier
 
             //TODO: Maybe add pagination later? Is very unlikely that a user will scroll past 100 search results
-            // The name documents come through the Kotlin SDK. Null is unknown (the read failed
-            // or timed out), not "no match": it throws, as a failed search always has, so no
-            // caller takes it for an unregistered name.
-            val nameDocuments = checkNotNull(
-                sdkUsernameQueries.searchDomainDocumentsOrNull(text, onlyExactUsername, limit)
+            // The names come through the Kotlin SDK. Null is unknown (the read failed or timed
+            // out), not "no match": it throws, as a failed search always has, so no caller takes
+            // it for an unregistered name.
+            val names = checkNotNull(
+                sdkUsernameQueries.searchNamesOrNull(text, onlyExactUsername, limit)
             ) { "DPNS lookup unavailable" }
             // determine if multiple names belong to the same identity. If so, don't show any non-contested names
-            val identifierDocumentMap = hashMapOf<Identifier, ArrayList<DomainDocument>>()
-            nameDocuments.forEach { document ->
-                val domainDocument = DomainDocument(document)
-                val identifier = platformRepo.getIdentityForName(domainDocument)
-                if (identifierDocumentMap.contains(identifier)) {
-                    identifierDocumentMap[identifier]?.add(domainDocument)
-                } else {
-                    val newList = arrayListOf(domainDocument)
-                    identifierDocumentMap[identifier] = newList
-                }
+            val namesByIdentity = hashMapOf<Identifier, ArrayList<DpnsName>>()
+            names.forEach { name ->
+                namesByIdentity.getOrPut(name.identityId) { arrayListOf() }.add(name)
             }
 
             val userIds = if (onlyExactUsername) {
-                val result = mutableListOf<Identifier>()
-                val exactNameDoc = try {
-                    DomainDocument(nameDocuments.first { text == it.data["normalizedLabel"] })
-                } catch (e: NoSuchElementException) {
-                    null
-                }
-                if (exactNameDoc != null) {
-                    result.add(platformRepo.getIdentityForName(exactNameDoc))
-                }
-                result
+                listOfNotNull(names.firstOrNull { text == it.normalizedLabel }?.identityId)
             } else {
-                identifierDocumentMap.keys
+                namesByIdentity.keys
             }.toSet().toList()
 
             val profileById: Map<Identifier, Document> = if (userIds.isNotEmpty()) {
@@ -815,22 +798,22 @@ class IdentityRepositoryImpl @Inject constructor(
                     ?: platform.profiles.getList(userIds)
                 profileDocuments.associateBy({ it.ownerId }, { it })
             } else {
-                log.warn("search usernames: userIdList is empty, though nameDocuments has ${nameDocuments.size} items")
+                log.warn("search usernames: userIdList is empty, though names has ${names.size} items")
                 mapOf()
             }
 
             // remove non-contested names if there are contested names for the same identity
-            val filteredNameDocuments = arrayListOf<DomainDocument>()
-            identifierDocumentMap.forEach { (identifier, documents) ->
-                if (documents.size == 1) {
-                    filteredNameDocuments.addAll(documents)
+            val filteredNames = arrayListOf<DpnsName>()
+            namesByIdentity.values.forEach { identityNames ->
+                if (identityNames.size == 1) {
+                    filteredNames.addAll(identityNames)
                 } else {
-                    val hasContestedNames = documents.any { DpnsNames.isUsernameContestable(it.normalizedLabel) }
-                    documents.forEach { document ->
-                        if (DpnsNames.isUsernameContestable(document.normalizedLabel)) {
-                            filteredNameDocuments.add(document)
+                    val hasContestedNames = identityNames.any { DpnsNames.isUsernameContestable(it.normalizedLabel) }
+                    identityNames.forEach { name ->
+                        if (DpnsNames.isUsernameContestable(name.normalizedLabel)) {
+                            filteredNames.add(name)
                         } else if (!hasContestedNames) {
-                            filteredNameDocuments.add(document)
+                            filteredNames.add(name)
                         }
                     }
                 }
@@ -843,14 +826,10 @@ class IdentityRepositoryImpl @Inject constructor(
 
             val usernameSearchResults = ArrayList<UsernameSearchResult>()
 
-            for (nameDoc in filteredNameDocuments) {
-                if (nameDoc.dashAliasIdentityId != null) {
-                    continue // skip aliases
-                }
-
-                //Remove own user document from result
-                val nameDocIdentityId = platformRepo.getIdentityForName(nameDoc)
-                if (nameDocIdentityId == userId) {
+            for (name in filteredNames) {
+                // Remove the user's own names from the result
+                val nameIdentityId = name.identityId
+                if (nameIdentityId == userId) {
                     continue
                 }
                 var toContact: DashPayContactRequest? = null
@@ -859,23 +838,23 @@ class IdentityRepositoryImpl @Inject constructor(
                 // Determine if any of our contacts match the current name's identity
                 if (toContactDocuments.isNotEmpty()) {
                     toContact = toContactDocuments.find { contact ->
-                        contact.toUserIdentifier == nameDocIdentityId
+                        contact.toUserIdentifier == nameIdentityId
                     }
                 }
 
                 // Determine if our identity is someone else's contact
                 if (fromContactDocuments.isNotEmpty()) {
                     fromContact = fromContactDocuments.find { contact ->
-                        contact.userIdentifier == nameDocIdentityId
+                        contact.userIdentifier == nameIdentityId
                     }
                 }
 
-                val username = nameDoc.label
-                val profileDoc = profileById[nameDocIdentityId]
+                val username = name.label
+                val profileDoc = profileById[nameIdentityId]
 
                 val dashPayProfile = if (profileDoc != null)
                     DashPayProfile.fromDocument(profileDoc, username)!!
-                else DashPayProfile(nameDocIdentityId.toString(), username)
+                else DashPayProfile(nameIdentityId.toString(), username)
 
                 usernameSearchResults.add(
                     UsernameSearchResult(username,

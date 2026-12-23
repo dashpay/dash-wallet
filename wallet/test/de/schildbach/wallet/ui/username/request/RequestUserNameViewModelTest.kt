@@ -22,12 +22,14 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.UsernameRequestStatus
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.PlatformHealth
 import de.schildbach.wallet.service.platform.PlatformHealthProbe
 import de.schildbach.wallet.service.platform.TopUpRepository
 import de.schildbach.wallet.service.platform.sdk.AssetLockFundingEvidence
 import de.schildbach.wallet.service.platform.sdk.ContestedUsernameFees
 import de.schildbach.wallet.service.platform.sdk.DashSdkService
+import de.schildbach.wallet.service.platform.sdk.DpnsName
 import de.schildbach.wallet.service.platform.sdk.SdkAssetLockFundingPreflight
 import de.schildbach.wallet.service.platform.sdk.SdkShieldedUsernameCreation
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
@@ -38,15 +40,12 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedUsernameCreationOutcome
 import de.schildbach.wallet.service.platform.sdk.ShieldedUsernameNameStatus
 import de.schildbach.wallet.service.platform.sdk.ShieldedUsernameSubmitState
 import de.schildbach.wallet.livedata.Resource
-import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.dpp.voting.BlockInfo
-import org.dashj.platform.dpp.voting.ContestedDocumentVotePollWinnerInfo
-import java.util.Optional
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import de.schildbach.wallet.service.platform.sdk.VoteContender
 import de.schildbach.wallet.service.platform.sdk.VoteContenders
+import de.schildbach.wallet.service.platform.sdk.VoteOutcome
 import de.schildbach.wallet.ui.dashpay.CreateIdentityService
 import de.schildbach.wallet.ui.dashpay.IdentityCreationStatusHolder
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
@@ -1364,7 +1363,7 @@ class RequestUserNameViewModelTest {
                 Resource.success(null)
             }
             every { getVoteContendersOrThrow("alice") } returns SdkVotingMapping.emptyContenders()
-            every { getUsername("bob") } returns Resource.success(mockk<Document>())
+            every { getUsername("bob") } returns Resource.success(registeredName("bob"))
             every { getVoteContendersOrThrow("bob") } returns SdkVotingMapping.emptyContenders()
         }
         val viewModel = viewModel(platformRepo)
@@ -1465,7 +1464,7 @@ class RequestUserNameViewModelTest {
                 if (aliceCalls++ == 0) {
                     firstAliceEntered.countDown()
                     firstAlice.await()
-                    Resource.success(mockk<Document>())   // stale: "taken"
+                    Resource.success(registeredName("alice"))   // stale: "taken"
                 } else {
                     Resource.success(null)                // current: "free"
                 }
@@ -1777,7 +1776,7 @@ class RequestUserNameViewModelTest {
 
     @Test
     fun checkUsername_noDocumentAndNoVote_isAvailable() = runVmTest {
-        val state = checkUsernameWith(document = null, contenders = contenders())
+        val state = checkUsernameWith(registeredName = null, contenders = contenders())
 
         assertTrue(state.usernameCheckSuccess)
         assertFalse(state.usernameExists)
@@ -1788,7 +1787,7 @@ class RequestUserNameViewModelTest {
 
     @Test
     fun checkUsername_documentExists_isTaken() = runVmTest {
-        val state = checkUsernameWith(document = mockk<Document>(), contenders = contenders())
+        val state = checkUsernameWith(registeredName = registeredName(CHECKED_NAME), contenders = contenders())
 
         assertTrue(state.usernameCheckSuccess)
         assertTrue(state.usernameExists)
@@ -1798,7 +1797,7 @@ class RequestUserNameViewModelTest {
     @Test
     fun checkUsername_voteInProgress_isContestedButNotBlocked() = runVmTest {
         val state = checkUsernameWith(
-            document = null,
+            registeredName = null,
             contenders = contenders(map = mapOf(OTHER_IDENTITY to contender(votes = 3)), lockVoteTally = 1)
         )
 
@@ -1810,14 +1809,14 @@ class RequestUserNameViewModelTest {
 
     @Test
     fun checkUsername_voteInProgressWithNoContendersAndLockVotes_isBlocked() = runVmTest {
-        val state = checkUsernameWith(document = null, contenders = contenders(lockVoteTally = 2))
+        val state = checkUsernameWith(registeredName = null, contenders = contenders(lockVoteTally = 2))
 
         assertTrue(state.usernameBlocked)
     }
 
     @Test
     fun checkUsername_lockedBallotWithEmptyContenderMap_isBlocked() = runVmTest {
-        val state = checkUsernameWith(document = null, contenders = contenders(winner = finishedVote(isLocked = true)))
+        val state = checkUsernameWith(registeredName = null, contenders = contenders(outcome = VoteOutcome.Locked))
 
         assertTrue(state.usernameCheckSuccess)
         assertTrue("masternodes locked this name, nobody can register it", state.usernameBlocked)
@@ -1827,8 +1826,8 @@ class RequestUserNameViewModelTest {
     @Test
     fun checkUsername_wonBallotBeforeDomainLookupCatchesUp_isTaken() = runVmTest {
         val state = checkUsernameWith(
-            document = null,
-            contenders = contenders(winner = finishedVote(isLocked = false, noWinner = false))
+            registeredName = null,
+            contenders = contenders(outcome = VoteOutcome.WonBy(OTHER_IDENTITY))
         )
 
         assertTrue(state.usernameCheckSuccess)
@@ -1839,8 +1838,8 @@ class RequestUserNameViewModelTest {
     @Test
     fun checkUsername_ballotEndedWithNoWinner_isAvailableAgain() = runVmTest {
         val state = checkUsernameWith(
-            document = null,
-            contenders = contenders(winner = finishedVote(isLocked = false, noWinner = true))
+            registeredName = null,
+            contenders = contenders(outcome = VoteOutcome.NoWinner)
         )
 
         assertTrue(state.usernameCheckSuccess)
@@ -1851,7 +1850,7 @@ class RequestUserNameViewModelTest {
 
     @Test
     fun hasAvailableResultFor_onlyMatchesTheCheckedAvailableName() = runVmTest {
-        val viewModel = viewModelCheckingWith(document = null, contenders = contenders())
+        val viewModel = viewModelCheckingWith(registeredName = null, contenders = contenders())
         viewModel.checkUsername(CHECKED_NAME)
         viewModel.uiState.first { it.usernameCheckSuccess }
 
@@ -1861,7 +1860,7 @@ class RequestUserNameViewModelTest {
 
     @Test
     fun hasAvailableResultFor_isFalseOnceTheInputMovesOn() = runVmTest {
-        val viewModel = viewModelCheckingWith(document = null, contenders = contenders())
+        val viewModel = viewModelCheckingWith(registeredName = null, contenders = contenders())
         viewModel.checkUsername(CHECKED_NAME)
         viewModel.uiState.first { it.usernameCheckSuccess }
 
@@ -1876,8 +1875,8 @@ class RequestUserNameViewModelTest {
     @Test
     fun hasAvailableResultFor_isFalseForALockedName() = runVmTest {
         val viewModel = viewModelCheckingWith(
-            document = null,
-            contenders = contenders(winner = finishedVote(isLocked = true))
+            registeredName = null,
+            contenders = contenders(outcome = VoteOutcome.Locked)
         )
         viewModel.checkUsername(CHECKED_NAME)
         viewModel.uiState.first { it.usernameCheckSuccess }
@@ -1993,7 +1992,7 @@ class RequestUserNameViewModelTest {
         // One contender's request time is missing. It must not reset the period to "now":
         // creation and restore count from the earliest request that has a time.
         val partlyUnreadable = checkUsernameWith(
-            document = null,
+            registeredName = null,
             contenders = contenders(map = mapOf(request(1, null), request(2, 5_000L), request(3, 4_000L)))
         )
         assertTrue(partlyUnreadable.usernameCheckSuccess)
@@ -2001,7 +2000,7 @@ class RequestUserNameViewModelTest {
 
         // A zero time is not a time: it would show a result date in 1970.
         val zeroTime = checkUsernameWith(
-            document = null,
+            registeredName = null,
             contenders = contenders(map = mapOf(request(1, 0L), request(2, 5_000L)))
         )
         assertEquals(5_000L, zeroTime.votingPeriodStart)
@@ -2012,26 +2011,26 @@ class RequestUserNameViewModelTest {
         val OTHER_IDENTITY: Identifier = Identifier.from(ByteArray(32) { 1 })
     }
 
-    private fun viewModelCheckingWith(document: Document?, contenders: VoteContenders): RequestUserNameViewModel {
+    private fun viewModelCheckingWith(registeredName: DpnsName?, contenders: VoteContenders): RequestUserNameViewModel {
         val platformRepo = mockk<PlatformRepo>(relaxed = true) {
-            every { getUsername(CHECKED_NAME) } returns Resource.success(document)
+            every { getUsername(CHECKED_NAME) } returns Resource.success(registeredName)
             every { getVoteContendersOrThrow(CHECKED_NAME) } returns contenders
         }
         return viewModel(platformRepo)
     }
 
-    private suspend fun checkUsernameWith(document: Document?, contenders: VoteContenders): RequestUserNameUIState {
-        val viewModel = viewModelCheckingWith(document, contenders)
+    private suspend fun checkUsernameWith(registeredName: DpnsName?, contenders: VoteContenders): RequestUserNameUIState {
+        val viewModel = viewModelCheckingWith(registeredName, contenders)
         viewModel.checkUsername(CHECKED_NAME)
         return viewModel.uiState.first { it.usernameCheckSuccess || it.usernameCheckFailed }
     }
 
     private fun contenders(
-        winner: ContestedDocumentVotePollWinnerInfo? = null,
+        outcome: VoteOutcome? = null,
         map: Map<Identifier, VoteContender> = mapOf(),
         lockVoteTally: Int = 0
     ): VoteContenders = VoteContenders(
-        Optional.ofNullable(winner?.let { Pair(it, mockk<BlockInfo>()) }),
+        outcome,
         map,
         0,
         lockVoteTally
@@ -2040,11 +2039,8 @@ class RequestUserNameViewModelTest {
     // no request document on record, so the voting period start stays unknown
     private fun contender(votes: Int) = VoteContender(OTHER_IDENTITY, votes, label = null, createdAt = null)
 
-    private fun finishedVote(isLocked: Boolean, noWinner: Boolean = false): ContestedDocumentVotePollWinnerInfo =
-        mockk {
-            every { this@mockk.isLocked } returns isLocked
-            every { this@mockk.noWinner } returns noWinner
-        }
+    /** [label] as a name another identity holds. */
+    private fun registeredName(label: String) = DpnsName(label, DpnsNames.normalizeLabel(label), OTHER_IDENTITY)
 
     private fun givenRequestedName(creationState: IdentityCreationState, requested: String?) {
         coEvery { identityConfig.get(BlockchainIdentityConfig.USERNAME) } returns "alice2"

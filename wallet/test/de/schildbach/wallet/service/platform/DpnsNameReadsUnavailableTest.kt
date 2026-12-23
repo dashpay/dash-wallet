@@ -20,7 +20,7 @@ package de.schildbach.wallet.service.platform
 import android.app.Application
 import de.schildbach.wallet.livedata.Resource
 import de.schildbach.wallet.livedata.Status
-import de.schildbach.wallet.service.platform.sdk.SdkDpnsMapping
+import de.schildbach.wallet.service.platform.sdk.DpnsName
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.ui.dashpay.testPlatformRepo
 import io.mockk.coEvery
@@ -29,7 +29,6 @@ import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.dashj.platform.dashpay.BlockchainIdentity
-import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -51,14 +50,7 @@ class DpnsNameReadsUnavailableTest {
     private val ownerId = Identifier.from(ByteArray(32) { 7 })
     private val queries = mockk<SdkUsernameQueries>()
 
-    private fun nameDocument(label: String): Document = checkNotNull(
-        SdkDpnsMapping.documentFromResolveJson(
-            """{"identityId":"$ownerId"}""",
-            label,
-            DpnsNames.normalizeLabel(label),
-            SdkDpnsMapping.minimalDpnsContract(Identifier.from(ByteArray(32) { 1 }))
-        )
-    )
+    private fun registeredName(label: String) = DpnsName(label, DpnsNames.normalizeLabel(label), ownerId)
 
     @Test
     fun `resolving a name the SDK could not read is an error, not an unregistered name`() {
@@ -72,8 +64,8 @@ class DpnsNameReadsUnavailableTest {
 
     @Test
     fun `resolving passes the SDK's answer through, a proved absence included`() {
-        val registered = Resource.success(nameDocument("alice"))
-        val unregistered = Resource.success<Document>(null)
+        val registered = Resource.success(registeredName("alice"))
+        val unregistered = Resource.success<DpnsName>(null)
         every { queries.getUsernameOrNull("alice") } returns registered
         every { queries.getUsernameOrNull("nobody") } returns unregistered
         val repo = testPlatformRepo(sdkUsernameQueries = queries)
@@ -84,7 +76,7 @@ class DpnsNameReadsUnavailableTest {
 
     @Test
     fun `an identity's names that could not be read throw instead of reading as none`() {
-        coEvery { queries.getDomainDocumentsByOwnerOrNull(ownerId.toString()) } returns null
+        coEvery { queries.namesOfIdentityOrNull(ownerId.toString()) } returns null
         val repo = testPlatformRepo(sdkUsernameQueries = queries)
 
         assertThrows(IllegalStateException::class.java) {
@@ -94,8 +86,8 @@ class DpnsNameReadsUnavailableTest {
 
     @Test
     fun `an identity's names are the labels the SDK returned, and none is an empty list`() = runBlocking {
-        coEvery { queries.getDomainDocumentsByOwnerOrNull(ownerId.toString()) } returnsMany listOf(
-            listOf(nameDocument("Alice"), nameDocument("alice2")),
+        coEvery { queries.namesOfIdentityOrNull(ownerId.toString()) } returnsMany listOf(
+            listOf(registeredName("Alice"), registeredName("alice2")),
             emptyList()
         )
         val repo = testPlatformRepo(sdkUsernameQueries = queries)
@@ -106,7 +98,7 @@ class DpnsNameReadsUnavailableTest {
 
     @Test
     fun `a search the SDK could not answer throws instead of returning no match`() {
-        coEvery { queries.searchDomainDocumentsOrNull(any(), any(), any()) } returns null
+        coEvery { queries.searchNamesOrNull(any(), any(), any()) } returns null
         val repository = identityRepository()
 
         for (exact in listOf(true, false)) {

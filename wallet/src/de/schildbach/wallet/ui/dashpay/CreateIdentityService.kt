@@ -38,6 +38,7 @@ import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
 import de.schildbach.wallet.service.platform.sdk.ShieldedInviteOverageTopUp
 import de.schildbach.wallet.service.platform.sdk.ShieldedUsernameSubmitState
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
+import de.schildbach.wallet.service.platform.sdk.VoteOutcome
 import de.schildbach.wallet.service.platform.work.ShieldedInviteOverageWorker
 import de.schildbach.wallet.service.platform.work.contestedNameCandidates
 import de.schildbach.wallet.service.platform.work.contestedNameListsCanMatch
@@ -1878,20 +1879,16 @@ class CreateIdentityService : LifecycleService() {
                 // has no time budget: see broadScanOutOfTime in RestoreIdentityWorker.kt.
                 for (name in contestedNamesToCheck) {
                     val voteContenders = platformRepo.recoveryContenders(name, blockchainIdentity.uniqueIdentifier)
-                    val winner = voteContenders.winner
+                    val outcome = voteContenders.outcome
                     voteContenders.map.forEach { (identifier, documentWithVotes) ->
                         if (blockchainIdentity.uniqueIdentifier == identifier) {
                             blockchainIdentity.currentUsername = name
                             // load the serialized doc to get voting period and status...
-                            val usernameRequestStatus = if (winner.isEmpty) {
-                                LegacyUsernameRequestStatus.VOTING
-                            } else {
-                                val winnerInfo = winner.get().first
-                                when {
-                                    winnerInfo.isLocked -> LegacyUsernameRequestStatus.LOCKED
-                                    winnerInfo.isWinner(blockchainIdentity.uniqueIdentifier) -> LegacyUsernameRequestStatus.APPROVED
-                                    else -> LegacyUsernameRequestStatus.LOST_VOTE
-                                }
+                            val usernameRequestStatus = when {
+                                outcome == null -> LegacyUsernameRequestStatus.VOTING
+                                outcome == VoteOutcome.Locked -> LegacyUsernameRequestStatus.LOCKED
+                                outcome.isWonBy(blockchainIdentity.uniqueIdentifier) -> LegacyUsernameRequestStatus.APPROVED
+                                else -> LegacyUsernameRequestStatus.LOST_VOTE
                             }
 
                             blockchainIdentity.usernameStatuses.apply {
@@ -1907,7 +1904,7 @@ class CreateIdentityService : LifecycleService() {
                             }
                             var votingStartedAt = -1L
                             var label = name
-                            if (winner.isEmpty) {
+                            if (outcome == null) {
                                 val contestedLabel = checkNotNull(documentWithVotes.label) {
                                     "$name is in voting but $identifier's request could not be read"
                                 }

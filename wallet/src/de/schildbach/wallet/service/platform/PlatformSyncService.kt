@@ -54,6 +54,7 @@ import de.schildbach.wallet.service.platform.sdk.LEGACY_CONTACT_QUERY_TIMEOUT_MS
 import de.schildbach.wallet.service.platform.sdk.boundedLegacyPlatformQuery
 import de.schildbach.wallet.service.platform.sdk.CutoverTxSeamService
 import de.schildbach.wallet.service.platform.sdk.CutoverUiDataService
+import de.schildbach.wallet.service.platform.sdk.DpnsName
 import de.schildbach.wallet.service.platform.sdk.SdkBlockchainStateService
 import de.schildbach.wallet.service.platform.sdk.BindHealL1Starter
 import de.schildbach.wallet.service.platform.sdk.L1ShadowSyncService
@@ -64,6 +65,7 @@ import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
+import de.schildbach.wallet.service.platform.sdk.VoteOutcome
 import de.schildbach.wallet.service.platform.work.RestoreIdentityOperation
 import de.schildbach.wallet.ui.dashpay.OnContactsUpdated
 import de.schildbach.wallet.ui.dashpay.OnPreBlockProgressListener
@@ -99,7 +101,6 @@ import org.dashj.platform.contracts.wallet.TxMetadataDocument
 import org.dashj.platform.dashpay.ContactRequest
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.sdk.platform.DomainDocument
 import org.dashj.platform.wallet.TxMetadataItem
 import org.dash.wallet.common.data.TxId
 import org.slf4j.Logger
@@ -1132,9 +1133,9 @@ class PlatformSynchronizationService @Inject constructor(
                     val votingPeriodStart = blockchainIdentityData.votingPeriodStart ?: 0L
                     if (System.currentTimeMillis() - votingPeriodStart >= timeWindow) {
                         val resource = platformRepo.getUsername(blockchainIdentityData.username!!)
-                        if (resource.status == Status.SUCCESS && resource.data != null) {
-                            val domainDocument = DomainDocument(resource.data)
-                            if (domainDocument.dashUniqueIdentityId == blockchainIdentityData.identity?.id) {
+                        val registeredName = resource.data
+                        if (resource.status == Status.SUCCESS && registeredName != null) {
+                            if (registeredName.identityId == blockchainIdentityData.identity?.id) {
                                 // DONE, not DONE_AND_DISMISS: winning the vote is the
                                 // completion the user has been waiting for, so the home
                                 // card must render and THEY dismiss it. Same rule
@@ -1740,21 +1741,21 @@ class PlatformSynchronizationService @Inject constructor(
                 // The contacts' names through the Kotlin SDK, one query per identity. Null
                 // is unknown for the whole batch, not "no names": it ends this pass (the
                 // catch below) so stored names are not replaced from a partial answer.
-                val nameDocuments = checkNotNull(
-                    sdkUsernameQueries.getDomainDocumentsForIdentitiesOrNull(identifierList)
-                ) { "DPNS lookup unavailable" }.map { DomainDocument(it) }
-                val nameById = contactNameByIdentity(nameDocuments)
+                val names = checkNotNull(
+                    sdkUsernameQueries.namesOfIdentitiesOrNull(identifierList)
+                ) { "DPNS lookup unavailable" }
+                val nameById = contactNameByIdentity(names)
 
-                preferOwnRecordPrimary(nameById, nameDocuments)
+                preferOwnRecordPrimary(nameById, names)
 
                 for (id in profileById.keys) {
                     if (nameById.containsKey(id)) {
                         updateDashPayProfile(nameById, id, profileById, checkingIntegrity)
                     } else {
-                        log.info("domain document for $id could not be found, though a profile exists")
+                        log.info("no name for $id could be found, though a profile exists")
                     }
                 }
-                // handle any domain documents without a profile
+                // handle any names without a profile
                 val remainingNames = nameById.filter { !profileById.keys.contains(it.key) }
                 for (id in remainingNames) {
                     updateDashPayProfile(nameById, id.key, mapOf(), checkingIntegrity)
@@ -1768,15 +1769,13 @@ class PlatformSynchronizationService @Inject constructor(
                         )
                     }
                     for (identityId in remainingMissingProfiles) {
-                        val nameDocument = nameById[Identifier.from(identityId)]
+                        val name = nameById[Identifier.from(identityId)]
                         // what happens if there is no username for the identity? crash
-                        if (nameDocument != null) {
-                            val username = nameDocument.label
-                            val identityIdForName = platformRepo.getIdentityForName(nameDocument)
+                        if (name != null) {
                             dashPayProfileDao.insert(
                                 DashPayProfile(
-                                    identityIdForName.toString(),
-                                    username
+                                    name.identityId.toString(),
+                                    name.label
                                 )
                             )
                         } else {
@@ -1797,13 +1796,13 @@ class PlatformSynchronizationService @Inject constructor(
      * name the heuristic above kept. Best effort: an unreadable record keeps that choice.
      */
     private suspend fun preferOwnRecordPrimary(
-        nameById: HashMap<Identifier, DomainDocument>,
-        nameDocuments: List<DomainDocument>
+        nameById: HashMap<Identifier, DpnsName>,
+        names: List<DpnsName>
     ) {
         try {
             val ownUserId = identityRepository.loadBlockchainIdentityBaseData().userId ?: return
             val ownId = Identifier.from(ownUserId)
-            val owned = nameDocuments.filter { it.namedIdentityId() == ownId }
+            val owned = names.filter { it.identityId == ownId }
             if (owned.isEmpty()) return
             val chosen = identityRepository.ownProfileUsername(owned.map { it.label }) ?: return
             val normalized = DpnsNames.normalizeLabel(chosen)
@@ -1816,14 +1815,14 @@ class PlatformSynchronizationService @Inject constructor(
     }
 
     private suspend fun updateDashPayProfile(
-        nameById: HashMap<Identifier, DomainDocument>,
+        nameById: HashMap<Identifier, DpnsName>,
         id: Identifier,
         profileById: Map<Identifier, Document>,
         checkingIntegrity: Boolean
     ) {
-        val nameDocument = nameById[id]!! // what happens if there is no username for the identity? crash
-        val username = nameDocument.label
-        val identityId = platformRepo.getIdentityForName(nameDocument)
+        val name = nameById[id]!! // what happens if there is no username for the identity? crash
+        val username = name.label
+        val identityId = name.identityId
 
         val profileDocument = profileById[id]
 
@@ -2686,7 +2685,7 @@ class PlatformSynchronizationService @Inject constructor(
 
                         voteContender.map.forEach { (identifier, contender) ->
 
-                            if (voteContender.winner.isEmpty) {
+                            if (!voteContender.isFinished) {
                                 // The label as the contender typed it; null when Platform holds no request document.
                                 val contestedLabel = contender.label
 
@@ -2742,7 +2741,7 @@ class PlatformSynchronizationService @Inject constructor(
                 .groupBy { request -> request.normalizedLabel }
                 .forEach { (normalizedLabel, requests) ->
                     val voteContender = platformRepo.getVoteContenders(normalizedLabel)
-                    if (voteContender.winner.isPresent) {
+                    if (voteContender.isFinished) {
                         requests.forEach { request -> usernameRequestDao.remove(request.requestId) }
                         // remove related votes
                         usernameVoteDao.remove(normalizedLabel)
@@ -2818,7 +2817,7 @@ class PlatformSynchronizationService @Inject constructor(
             voteContender.map.forEach { (identifier, contender) ->
                 // The label as the contender typed it; null when Platform holds no request document.
                 val contestedLabel = contender.label
-                val hasWinner = voteContender.winner.isPresent
+                val hasWinner = voteContender.isFinished
 
                 if (!hasWinner) {
                     if (contestedLabel != null) {
@@ -3147,12 +3146,11 @@ class PlatformSynchronizationService @Inject constructor(
     private fun isUsernameRegisteredToIdentity(username: String, identityId: Identifier): Boolean {
         return try {
             val resource = platformRepo.getUsername(username)
-            val document = resource.data
-            if (resource.status != Status.SUCCESS || document == null) {
+            val registeredName = resource.data
+            if (resource.status != Status.SUCCESS || registeredName == null) {
                 return false
             }
-            val domain = DomainDocument(document)
-            domain.dashUniqueIdentityId == identityId || domain.dashAliasIdentityId == identityId
+            registeredName.identityId == identityId
         } catch (e: Exception) {
             log.warn("reconcile: username lookup failed for '{}'", username, e)
             false
@@ -3191,25 +3189,25 @@ class PlatformSynchronizationService @Inject constructor(
             // query username first to load the data contract cache
             val resource = platformRepo.getUsername(identityData.username!!)
             val voteResults = platformRepo.getVoteContenders(identityData.username!!)
-            if (voteResults.winner.isPresent) {
-                val winner = voteResults.winner.get().first
+            val outcome = voteResults.outcome
+            if (outcome != null) {
                 var changed = true
                 var won = false
                 when {
-                    winner.isLocked -> identityData.usernameRequested = UsernameRequestStatus.LOCKED
+                    outcome == VoteOutcome.Locked -> identityData.usernameRequested = UsernameRequestStatus.LOCKED
 
-                    winner.isWinner(Identifier.from(identityData.userId)) -> {
+                    outcome.isWonBy(Identifier.from(identityData.userId)) -> {
                         identityData.usernameRequested = UsernameRequestStatus.APPROVED
                         won = true
                     }
 
-                    winner.noWinner -> changed = false
+                    outcome == VoteOutcome.NoWinner -> changed = false
 
                     else -> identityData.usernameRequested = UsernameRequestStatus.LOST_VOTE
                 }
-                if (resource.status == Status.SUCCESS && resource.data != null) {
-                    val domainDocument = DomainDocument(resource.data)
-                    if (domainDocument.dashUniqueIdentityId == identityData.identity?.id) {
+                val registeredName = resource.data
+                if (resource.status == Status.SUCCESS && registeredName != null) {
+                    if (registeredName.identityId == identityData.identity?.id) {
                         // DONE so the completion card renders — see the twin in
                         // checkUsernameVotingStatus. This branch is likewise reachable
                         // only from VOTING (guarded at the top of checkVotingStatus).
@@ -3378,25 +3376,19 @@ internal fun contactIdentitySkipReason(lookup: java.util.Optional<*>?): String? 
 }
 
 /**
- * The identity a DPNS name stands for: the one in its `records`, which is what the name lookups
- * match on. For an ordinary registration it is also the document's owner, but the two differ once
- * the document has changed owner. A name is always attributed to this identity, never to the owner.
- */
-internal fun DomainDocument.namedIdentityId(): Identifier = dashUniqueIdentityId ?: ownerId
-
-/**
- * The one name to show for each identity among [nameDocuments], keyed by [namedIdentityId].
+ * The one name to show for each identity among [names], keyed by the identity the name stands for
+ * ([DpnsName.identityId]: the one its document records, never merely the document's owner).
  *
  * An identity with a single name gets it. With several, every contestable name is a candidate, and
  * a non-contestable one is unless it contains another of the identity's names (the instant name
  * registered next to a contested one, such as `alice2` beside `alice`). Among the candidates the
- * last one in [nameDocuments] wins.
+ * last one in [names] wins.
  */
-internal fun contactNameByIdentity(nameDocuments: List<DomainDocument>): HashMap<Identifier, DomainDocument> {
-    val documentsByName = nameDocuments.associateBy({ it.normalizedLabel }, { it })
-    val idByNameMap = nameDocuments.associateBy({ it.normalizedLabel }, { it.namedIdentityId() })
+internal fun contactNameByIdentity(names: List<DpnsName>): HashMap<Identifier, DpnsName> {
+    val nameByLabel = names.associateBy({ it.normalizedLabel }, { it })
+    val idByNameMap = names.associateBy({ it.normalizedLabel }, { it.identityId })
 
-    val nameById = hashMapOf<Identifier, DomainDocument>()
+    val nameById = hashMapOf<Identifier, DpnsName>()
 
     idByNameMap.forEach { (name, identifier) ->
         val otherNames = idByNameMap.filter { it.value == identifier && name != it.key }
@@ -3409,8 +3401,8 @@ internal fun contactNameByIdentity(nameDocuments: List<DomainDocument>): HashMap
             }
         }
         if (shouldAddName) {
-            documentsByName[name]?.let {
-                nameById[it.namedIdentityId()] = it
+            nameByLabel[name]?.let {
+                nameById[it.identityId] = it
             }
         }
     }
