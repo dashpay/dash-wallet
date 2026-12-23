@@ -32,6 +32,7 @@ import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
 import de.schildbach.wallet.service.work.BaseForegroundWorker
@@ -51,7 +52,6 @@ import org.dashj.platform.dashpay.UsernameRequestStatus
 import org.dashj.platform.dashpay.UsernameStatus
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.identity.Identity
-import org.dashj.platform.wallet.IdentityVerify
 import org.slf4j.LoggerFactory
 import java.util.concurrent.TimeUnit
 
@@ -67,7 +67,8 @@ class RestoreIdentityWorker @AssistedInject constructor(
     val platformRepo: PlatformRepo,
     val identityConfig: BlockchainIdentityConfig,
     val usernameRequestDao: UsernameRequestDao,
-    val transparentUsernameCreation: SdkTransparentUsernameCreation
+    val transparentUsernameCreation: SdkTransparentUsernameCreation,
+    val sdkIdentityVerifyQueries: SdkIdentityVerifyQueries
 ) : BaseForegroundWorker(
     context,
     parameters,
@@ -539,9 +540,10 @@ class RestoreIdentityWorker @AssistedInject constructor(
                                 blockchainIdentity.primaryUsername = label
                                 votingStartedAt = documentWithVotes.createdAt ?: -1L
                             }
-                            // Devnets have no identity-verify contract in SystemContractIds.
-                            val verifyDocument = if (blockchainIdentity.params is DevNetParams) null else {
-                                IdentityVerify(platformRepo.platform.platform).get(blockchainIdentity.uniqueIdentifier, name)
+                            // Devnets have no identity-verify contract in SystemContractIds. Elsewhere a
+                            // link that cannot be read throws: the request must not be stored without one.
+                            val verificationLink = if (blockchainIdentity.params is DevNetParams) null else {
+                                sdkIdentityVerifyQueries.verificationUrlOrThrow(blockchainIdentity.uniqueIdentifier, name)
                             }
 
                             usernameRequestDao.insert(
@@ -554,7 +556,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                                     name,
                                     votingStartedAt,
                                     blockchainIdentity.uniqueIdString,
-                                    verifyDocument?.url, // get it from the document
+                                    verificationLink, // get it from the document
                                     documentWithVotes.votes,
                                     voteContenders.lockVoteTally,
                                     false
@@ -689,9 +691,10 @@ class RestoreIdentityWorker @AssistedInject constructor(
                                     blockchainIdentity.primaryUsername = label
                                     votingStartedAt = documentWithVotes.createdAt ?: -1L
                                 }
-                                // Devnets have no identity-verify contract in SystemContractIds.
-                                val verifyDocument = if (blockchainIdentity.params is DevNetParams) null else {
-                                    IdentityVerify(platformRepo.platform.platform).get(blockchainIdentity.uniqueIdentifier, name)
+                                // Devnets have no identity-verify contract in SystemContractIds. Elsewhere a
+                                // link that cannot be read throws: the request must not be stored without one.
+                                val verificationLink = if (blockchainIdentity.params is DevNetParams) null else {
+                                    sdkIdentityVerifyQueries.verificationUrlOrThrow(blockchainIdentity.uniqueIdentifier, name)
                                 }
 
                                 usernameRequestDao.insert(
@@ -704,7 +707,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                                         name,
                                         votingStartedAt,
                                         blockchainIdentity.uniqueIdString,
-                                        verifyDocument?.url, // get it from the document
+                                        verificationLink, // get it from the document
                                         documentWithVotes.votes,
                                         voteContenders.lockVoteTally,
                                         false

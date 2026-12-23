@@ -30,7 +30,6 @@ import de.schildbach.wallet.ui.dashpay.work.BroadcastIdentityVerifyOperation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.wallet.IdentityVerify
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import javax.inject.Provider
@@ -92,15 +91,9 @@ class VerifyLinkReconciler internal constructor(
         },
         ownsOrContends = { identityId, label -> identityOwnsOrContendsFor(platformRepo.get(), identityId, label) },
         documentPresent = { identityId, normalizedLabel ->
-            // the lookup recovery and the voting sync use: the SDK search, else dashj
+            // the lookup recovery and the voting sync use: the SDK search
             val owner = Identifier.from(identityId)
-            verifyDocumentPresence(
-                { sdkIdentityVerifyQueries.getVerificationUrl(owner, normalizedLabel) },
-                {
-                    IdentityVerify(platformRepo.get().platform.platform).get(owner, normalizedLabel)
-                        ?.let { VerifyDocument.Present(it.url) } ?: VerifyDocument.Absent
-                }
-            )
+            verifyDocumentPresence { sdkIdentityVerifyQueries.getVerificationUrl(owner, normalizedLabel) }
         },
         publicationInFlight = { label ->
             WorkManager.getInstance(application)
@@ -247,19 +240,15 @@ sealed class VerifyDocument {
  * Whether the IdentityVerify document exists: [VerifyDocument] only from a read that completed,
  * null when it is unknown (the caller must not take it as absent).
  *
- * The SDK search's own answer is definite. Without one (its flag off, or the SDK read failed)
- * the dashj query decides: it returns null only for a query that succeeded with no document, and
- * throws on any failed read (dash-sdk-kotlin 5.0.0: `DapiClient.getDocuments` rethrows or ends in
- * `MaxRetriesReachedException`, `Result.Failure.unwrap` throws, and `Documents.get` rethrows after
- * logging), which is unknown here.
+ * The SDK search is the only read. Its `Optional` is a definite answer; its null (the read
+ * failed, timed out, or returned something unreadable) and anything it throws are unknown.
  */
 internal suspend fun verifyDocumentPresence(
-    sdkSearch: suspend () -> java.util.Optional<String>?,
-    dashjQuery: suspend () -> VerifyDocument
+    sdkSearch: suspend () -> java.util.Optional<String>?
 ): VerifyDocument? = try {
     val sdk = sdkSearch()
     when {
-        sdk == null -> dashjQuery()
+        sdk == null -> null
         sdk.isPresent -> VerifyDocument.Present(sdk.get())
         else -> VerifyDocument.Absent
     }

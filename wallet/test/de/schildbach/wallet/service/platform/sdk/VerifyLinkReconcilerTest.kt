@@ -233,20 +233,11 @@ class VerifyLinkReconcilerTest {
 
     @Test
     fun `only a read that completed proves the document absent`() = runBlocking {
-        // the SDK search's own answer is definite; without it (flag off, failed) the dashj query,
-        // which returns null only for an empty result and throws on any failed read
-        assertEquals(
-            VerifyDocument.Present(link),
-            verifyDocumentPresence({ java.util.Optional.of(link) }, { error("not reached") })
-        )
-        assertEquals(VerifyDocument.Absent, verifyDocumentPresence({ java.util.Optional.empty() }, { error("not reached") }))
-        assertEquals(VerifyDocument.Present(link), verifyDocumentPresence({ null }, { VerifyDocument.Present(link) }))
-        assertEquals(VerifyDocument.Absent, verifyDocumentPresence({ null }, { VerifyDocument.Absent }))
-        assertNull(
-            "a failed read is unknown, never absent",
-            verifyDocumentPresence({ null }, { throw org.dashj.platform.dapiclient.MaxRetriesReachedException(emptyList<Exception>()) })
-        )
-        assertNull(verifyDocumentPresence({ throw java.io.IOException("search failed") }, { VerifyDocument.Absent }))
+        // the SDK search's Optional is a definite answer; its null and anything it throws are not
+        assertEquals(VerifyDocument.Present(link), verifyDocumentPresence { java.util.Optional.of(link) })
+        assertEquals(VerifyDocument.Absent, verifyDocumentPresence { java.util.Optional.empty() })
+        assertNull("an unanswered read is unknown, never absent", verifyDocumentPresence { null })
+        assertNull(verifyDocumentPresence { throw java.io.IOException("search failed") })
     }
 
     @Test
@@ -258,7 +249,7 @@ class VerifyLinkReconcilerTest {
             currentRequest = { w.current },
             ownsOrContends = { _, _ -> true },
             documentPresent = { _, _ ->
-                verifyDocumentPresence({ null }, { throw java.io.IOException("DAPI down") })
+                verifyDocumentPresence { null }
             },
             publicationInFlight = { false },
             enqueuePublication = { label, url -> w.enqueued += label to url },

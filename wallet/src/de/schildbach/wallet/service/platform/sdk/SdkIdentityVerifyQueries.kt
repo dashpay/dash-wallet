@@ -23,7 +23,6 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.JsonPrimitive
 import de.schildbach.wallet.service.platform.SystemContractIds
-import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
 import org.dashj.platform.dpp.identifier.Identifier
 import org.slf4j.LoggerFactory
@@ -125,9 +124,9 @@ object SdkIdentityVerifyQueryMapping {
      * - `Optional.of(url)` — document found with a string `url` (root or
      *   `data`-nested);
      * - `Optional.empty()` — the SDK definitively reported no document
-     *   (dashj parity: legacy `get` returns null → no link);
+     *   (an empty `documents` array);
      * - null — malformed payload (not an array / first entry not an object
-     *   / no string url on a found document): caller falls back to dashj.
+     *   / no string url on a found document): unknown.
      */
     fun urlFromSearchPayload(json: String): Optional<String>? {
         val array = documentsArray(parseOrNull(json)) ?: return null
@@ -163,90 +162,91 @@ object SdkIdentityVerifyQueryMapping {
 }
 
 /**
- * Routes the wallet's identityVerify document READ — fetching a contender's
- * username verification link for the voting UI — to the Dash Platform
- * Kotlin SDK's generic document search, behind the SAME runtime flag as the
- * other Platform document reads, [DashPayConfig.USE_KOTLIN_SDK_DPNS_READS]
- * (default OFF). Companion of [SdkIdentityVerifyWrites] (dashpay/platform
- * #4088 evaluated: the generic API suffices, no dedicated SDK surface).
+ * The wallet's identityVerify document READ: the verification link a contender published for a
+ * contested name, through the Dash Platform Kotlin SDK's generic document search. Companion of
+ * [SdkIdentityVerifyWrites] (dashpay/platform #4088 evaluated: the generic API suffices, no
+ * dedicated SDK surface).
  *
- * ## Contract (identical to [SdkUsernameQueries] / [SdkProfileQueries])
+ * There is no legacy route and no flag. [getVerificationUrl] returns **null when the answer is
+ * unknown**: the SDK failed to start, the query failed or ran past its bound, the payload was
+ * malformed, or the call completed with no payload. Null is never "no link was published", which
+ * is `Optional.empty()`. The SDK's document search always answers with a `documents` array, empty
+ * when nothing matches (`rs-sdk-ffi/src/document/queries/search.rs`), so a missing payload is not
+ * a proved absence.
  *
- * - [getVerificationUrl] returns **null when the SDK path must not be
- *   used** — flag off, SDK bootstrap failure, native query failure, or
- *   malformed payload — and the call site runs its legacy dashj-platform
- *   code unchanged.
- * - Flag off (the default) leaves the dashj path byte-for-byte intact.
- * - The flag is re-read per lookup; toggles take effect on the next call.
+ * Callers and what they do with unknown:
+ * - `PlatformSynchronizationService.updateUsernameRequestsWithVotes` and
+ *   `updateUsernameRequestWithVotes` (the voting screens' per-contender links) keep the link
+ *   already stored for that request.
+ * - [VerifyLinkReconciler] takes no action until the document's presence is known.
+ * - `RestoreIdentityWorker` and `CreateIdentityService` (the identity's own link during recovery)
+ *   use [verificationUrlOrThrow] and fail, to be retried.
  *
- * Routed call sites (the voting UI's per-contender link reads):
- * - `PlatformSynchronizationService.updateUsernameRequestsWithVotes`
- * - `PlatformSynchronizationService.updateUsernameRequestWithVotes`
- * NOT routed (stay legacy, same query shape, candidates for later):
- * - `CreateIdentityService` / `RestoreIdentityWorker` own-identity link
- *   reads during identity restore.
+ * A network without an identity-verify contract (devnet) has no contract id, so every read there
+ * is unknown; the recovery callers skip the read on devnet.
  */
 @Singleton
 class SdkIdentityVerifyQueries internal constructor(
     private val source: SdkIdentityVerifySearchSource,
-    private val dashPayConfig: DashPayConfig
+    private val timeoutMs: Long = SDK_VERIFY_LINK_READ_TIMEOUT_MS
 ) {
     @Inject
     constructor(
         sdkService: DashSdkService,
-        dashPayConfig: DashPayConfig,
         systemContractIds: SystemContractIds
     ) : this(
         source = DashSdkIdentityVerifySearchSource(
             sdkService,
             // Null on a network without an identity-verify contract: the
-            // source then fails and the read falls back to dashj.
+            // source then fails and the read is unknown.
             { systemContractIds.contractId(SdkIdentityVerifyMapping.APP_NAME) }
-        ),
-        dashPayConfig = dashPayConfig
+        )
     )
 
     /**
-     * SDK-path replacement for the legacy
-     * `IdentityVerify(platform).get(ownerId, username)?.url`.
+     * The verification link [ownerId] published for the contested name [username].
      *
-     * @return `Optional.of(url)` when the contender published a link,
-     *   `Optional.empty()` when the SDK definitively reported none, or
-     *   **null** when the caller must fall back to dashj.
+     * @return `Optional.of(url)` when a link was published, `Optional.empty()` when the SDK
+     *   definitively reported none, or **null** when the answer is unknown.
      */
     suspend fun getVerificationUrl(ownerId: Identifier, username: String): Optional<String>? {
-        if (!isEnabled()) return null
         return try {
-            // Bounded per round trip: a DAPI node with an expired TLS cert
-            // otherwise costs ~1.8 min before the existing dashj fallback runs.
-            // A timeout takes that identical fallback path.
-            val payload = boundedSdkPlatformQuery("identityVerify.search") {
+            // Bounded per round trip, so a hung native call cannot stall the caller without
+            // limit. A timeout is unknown, like every other failure here.
+            val payload = boundedSdkPlatformQuery("identityVerify.search", timeoutMs) {
                 source.search(
                     whereJson = SdkIdentityVerifyQueryMapping.whereOwnerAndLabel(ownerId, username),
                     orderByJson = SdkIdentityVerifyQueryMapping.ORDER_BY_NORMALIZED_LABEL,
                     limit = 1
                 )
             } ?: return null
-            // The SDK's own null still means "definitively no link published".
-            val json = payload.orElse(null) ?: return Optional.empty()
+            // No payload is unknown: the search answers "nothing matched" with an empty array.
+            val json = payload.orElse(null)
+            if (json == null) {
+                log.warn("SDK identityVerify search returned no payload; the link is unknown")
+                return null
+            }
             val url = SdkIdentityVerifyQueryMapping.urlFromSearchPayload(json)
             if (url == null) {
-                log.warn("SDK identityVerify search returned malformed payload; falling back to dashj")
+                log.warn("SDK identityVerify search returned malformed payload; the link is unknown")
             }
             url
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            log.warn("SDK identityVerify search failed; falling back to dashj", t)
+            log.warn("SDK identityVerify search failed; the link is unknown", t)
             null
         }
     }
 
-    private suspend fun isEnabled(): Boolean = try {
-        dashPayConfig.get(DashPayConfig.USE_KOTLIN_SDK_DPNS_READS) == true
-    } catch (e: Exception) {
-        log.warn("failed to read USE_KOTLIN_SDK_DPNS_READS; keeping dashj path", e)
-        false
-    }
+    /**
+     * [getVerificationUrl] with unknown THROWN, for identity recovery: the link, or null when
+     * none was published. A recovered request must not be stored as having no link because the
+     * read failed.
+     */
+    suspend fun verificationUrlOrThrow(ownerId: Identifier, username: String): String? =
+        checkNotNull(getVerificationUrl(ownerId, username)) {
+            "Verification link unavailable for $username"
+        }.orElse(null)
 
     companion object {
         private val log = LoggerFactory.getLogger(SdkIdentityVerifyQueries::class.java)

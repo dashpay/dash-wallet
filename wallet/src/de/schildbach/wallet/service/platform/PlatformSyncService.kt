@@ -100,7 +100,6 @@ import org.dashj.platform.dashpay.ContactRequest
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.sdk.platform.DomainDocument
-import org.dashj.platform.wallet.IdentityVerify
 import org.dashj.platform.wallet.TxMetadataItem
 import org.dash.wallet.common.data.TxId
 import org.slf4j.Logger
@@ -2691,21 +2690,8 @@ class PlatformSynchronizationService @Inject constructor(
                                 val contestedLabel = contender.label
 
                                 if (contestedLabel != null) {
-                                    // dashpay/platform#4088 (light way): the contender's
-                                    // verification link via the Kotlin SDK's generic
-                                    // document search behind USE_KOTLIN_SDK_DPNS_READS
-                                    // (default off); null = flag off or SDK path failed —
-                                    // fall through to the unchanged dashj query.
-                                    // Optional.empty() = the SDK definitively reported no
-                                    // link, so dashj is NOT queried again.
-                                    val sdkUrl = sdkIdentityVerifyQueries.getVerificationUrl(identifier, name)
-                                    val verificationUrl = if (sdkUrl != null) {
-                                        sdkUrl.orElse(null)
-                                    } else {
-                                        IdentityVerify(platform.platform).get(identifier, name)?.url
-                                    }
-
                                     val requestId = UsernameRequest.getRequestId(identifier.toString(), normalizedLabel)
+                                    val verificationUrl = contenderLink(identifier, name, requestId)
                                     val lastVote = votes.lastOrNull()
                                     val usernameRequest = UsernameRequest(
                                         requestId = requestId,
@@ -2780,6 +2766,18 @@ class PlatformSynchronizationService @Inject constructor(
     }
 
     /**
+     * The verification link the contender [identifier] published for [normalizedLabel], through
+     * the Kotlin SDK's document search (dashpay/platform#4088, the generic API).
+     *
+     * A read that could not be answered is unknown, not "no link": the link already stored for
+     * [requestId] is kept, so a failed read never blanks a link the list was showing.
+     */
+    private suspend fun contenderLink(identifier: Identifier, normalizedLabel: String, requestId: String): String? {
+        val read = sdkIdentityVerifyQueries.getVerificationUrl(identifier, normalizedLabel)
+        return if (read != null) read.orElse(null) else usernameRequestDao.getRequest(requestId)?.link
+    }
+
+    /**
      * update databases for a single username (normalized)
      */
     override suspend fun updateUsernameRequestWithVotes(name: String) {
@@ -2793,18 +2791,8 @@ class PlatformSynchronizationService @Inject constructor(
 
                 if (!hasWinner) {
                     if (contestedLabel != null) {
-                        // dashpay/platform#4088 (light way): same routing as
-                        // updateUsernameRequestsWithVotes above — SDK first
-                        // behind USE_KOTLIN_SDK_DPNS_READS, dashj fallback
-                        // only when the SDK path was not used.
-                        val sdkUrl = sdkIdentityVerifyQueries.getVerificationUrl(identifier, name)
-                        val verificationUrl = if (sdkUrl != null) {
-                            sdkUrl.orElse(null)
-                        } else {
-                            IdentityVerify(platform.platform).get(identifier, name)?.url
-                        }
-
                         val requestId = UsernameRequest.getRequestId(identifier.toString(), name)
+                        val verificationUrl = contenderLink(identifier, name, requestId)
                         val votes = usernameVoteDao.getVotes(name)
                         val lastVote = votes.lastOrNull()
 

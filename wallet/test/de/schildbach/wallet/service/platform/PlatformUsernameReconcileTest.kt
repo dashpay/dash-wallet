@@ -567,4 +567,44 @@ class PlatformUsernameReconcileTest {
         // Nothing is pruned on a list that may be missing polls.
         coVerify(exactly = 0) { votes.remove(any()) }
     }
+
+    @Test
+    fun aVerificationLinkThatIsUnknown_keepsTheLinkAlreadyStoredForThatRequest() = runBlocking {
+        val votes = openPollForAlice()
+        val contenders = contenderFor("alice")
+        val requestId = UsernameRequest.getRequestId(contenders.keys.single().toString(), "alice")
+        every { platformRepo.getVoteContendersOrNull("alice") } returns
+            VoteContenders(Optional.empty(), contenders, 0, 0)
+        val stored = UsernameRequest(requestId, "alice", "alice", 1_000L, "identity", "https://example.org/alice", 0, 0, false)
+        val requests = mockk<UsernameRequestDao>(relaxed = true) {
+            coEvery { getRequest(requestId) } returns stored
+        }
+        // Unknown: the read could not be answered. It is not "this contender has no link".
+        val verifyQueries = mockk<SdkIdentityVerifyQueries> {
+            coEvery { getVerificationUrl(any(), any()) } returns null
+        }
+
+        service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
+
+        coVerify(exactly = 1) { requests.insert(match { it.requestId == requestId && it.link == "https://example.org/alice" }) }
+    }
+
+    @Test
+    fun aVerificationLinkTheSdkReportsAbsent_clearsTheStoredLink() = runBlocking {
+        val votes = openPollForAlice()
+        val contenders = contenderFor("alice")
+        val requestId = UsernameRequest.getRequestId(contenders.keys.single().toString(), "alice")
+        every { platformRepo.getVoteContendersOrNull("alice") } returns
+            VoteContenders(Optional.empty(), contenders, 0, 0)
+        val requests = mockk<UsernameRequestDao>(relaxed = true)
+        val verifyQueries = mockk<SdkIdentityVerifyQueries> {
+            coEvery { getVerificationUrl(any(), any()) } returns Optional.empty()
+        }
+
+        service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
+
+        // A definite "no link" is taken as such, and the stored row is not consulted.
+        coVerify(exactly = 1) { requests.insert(match { it.requestId == requestId && it.link == null }) }
+        coVerify(exactly = 0) { requests.getRequest(any()) }
+    }
 }
