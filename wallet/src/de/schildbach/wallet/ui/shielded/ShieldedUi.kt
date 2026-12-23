@@ -163,10 +163,11 @@ fun parseDecimalOrNull(text: String): BigDecimal? = try {
 }
 
 /**
- * Dash → fiat at [rate] (fiat value of 1 DASH); null when no rate, or when the fiat value is
- * more than a `Long` of fiat units holds (a huge amount): never a crash.
+ * Dash → fiat at [rate] (fiat value of 1 DASH); null when no rate or one that is not
+ * positive (no usable rate), or when the fiat value is more than a `Long` of fiat units holds (a
+ * huge amount): never a crash.
  */
-fun Dash.toFiatAt(rate: Fiat?): Fiat? = rate?.let {
+fun Dash.toFiatAt(rate: Fiat?): Fiat? = rate?.takeIf { it.isPositive }?.let {
     try {
         org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).coinToFiat(Coin.valueOf(duffs)).toNeutralFiat()
     } catch (e: ArithmeticException) {
@@ -175,11 +176,12 @@ fun Dash.toFiatAt(rate: Fiat?): Fiat? = rate?.let {
 }
 
 /**
- * Fiat → Dash at [rate] (fiat value of 1 DASH); null when no rate, when [rate] is of another
- * currency (a rate not yet updated after the currency changed), or when the amount is more Dash
- * than a `Long` of duffs holds (a huge typed fiat amount): never a crash.
+ * Fiat → Dash at [rate] (fiat value of 1 DASH); null when no rate or one that is not
+ * positive (no usable rate), when [rate] is of another currency (a rate not yet updated after the
+ * currency changed), or when the amount is more Dash than a `Long` of duffs holds (a huge typed
+ * fiat amount): never a crash.
  */
-fun Fiat.toDashAt(rate: Fiat?): Dash? = rate?.let {
+fun Fiat.toDashAt(rate: Fiat?): Dash? = rate?.takeIf { it.isPositive }?.let {
     try {
         Dash(org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).fiatToCoin(this.toDashjFiat()).value)
     } catch (e: ArithmeticException) {

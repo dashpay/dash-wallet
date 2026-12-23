@@ -88,4 +88,13 @@ class ShieldedUiFormatTest {
         assertEquals(null, Fiat.parseFiat("EUR", "30").toDashAt(usd))
         assertEquals(Dash.parse("1"), Fiat.parseFiat("USD", "30").toDashAt(usd))
     }
+
+    @Test
+    fun `a rate that is not positive is no rate, never a crash`() {
+        listOf("0", "-30").forEach { rate ->
+            assertEquals(null, Dash.parse("1").toFiatAt(Fiat.parseFiat("USD", rate)))
+            assertEquals(null, Dash.ZERO.toFiatAt(Fiat.parseFiat("USD", rate)))
+            assertEquals(null, Fiat.parseFiat("USD", "30").toDashAt(Fiat.parseFiat("USD", rate)))
+        }
+    }
 }

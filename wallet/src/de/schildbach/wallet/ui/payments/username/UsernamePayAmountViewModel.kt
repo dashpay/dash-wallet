@@ -30,6 +30,8 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendAmount
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlanner
+import de.schildbach.wallet.service.platform.sdk.dashToCredits
+import de.schildbach.wallet.service.platform.sdk.shieldedBalanceSettled
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -38,15 +40,18 @@ import de.schildbach.wallet.ui.shielded.toKeypadString
 import de.schildbach.wallet.ui.shielded.toKeypadStringTwoDecimals
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
@@ -57,6 +62,7 @@ import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.ui.enter_amount.processAmountKeyInput
+import org.dash.wallet.common.util.readRetryDelayMs
 import org.dash.wallet.common.util.retryReadErrors
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -66,7 +72,7 @@ interface UsernamePayAmountReads {
     /** The Shielded balance (account 0); null while unknown. */
     fun observeShieldedBalance(): Flow<Dash?>
 
-    /** The Identity Shielded balance of the user's identity. */
+    /** The Identity Shielded balance of the user's identity; unknown while a shielded spend settles. */
     fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance>
 
     /** Whether the user has a username; null while it cannot be read. */
@@ -81,8 +87,22 @@ class UsernamePayAmountRepository @Inject constructor(
     // Known only while the pool is READY and not stale after a spend; never throws.
     override fun observeShieldedBalance(): Flow<Dash?> = externalSendService.observeBalance(SendBalance.SHIELDED)
 
+    // Observed anew each time the balance settles: the account is read again after a spend, so
+    // the amount read before it is never offered.
+    @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance> =
-        shieldedBalanceService.observeIdentityShieldedBalance()
+        combine(
+            shieldedBalanceService.shieldedSyncStatus,
+            shieldedBalanceService.shieldedSpendReconciling,
+            ::shieldedBalanceSettled
+        ).distinctUntilChanged()
+            .flatMapLatest { settled ->
+                if (settled) {
+                    shieldedBalanceService.observeIdentityShieldedBalance()
+                } else {
+                    flowOf(IdentityShieldedBalance.Unknown)
+                }
+            }
             // A failed read is unknown while it is retried, never "no identity account".
             .retryReadErrors(IdentityShieldedBalance.Unknown) { e, attempt ->
                 log.warn("identity shielded balance read failed (attempt {}): {}", attempt, e.javaClass.simpleName)
@@ -199,7 +219,7 @@ data class UsernamePayAmountUIState(
             val amount = amount
             if (!amount.isPositive || amount.isGreaterThan(known)) return null
             val credits = try {
-                creditsOf(amount)
+                dashToCredits(amount)
             } catch (e: ArithmeticException) {
                 return null // more credits than a Long holds: never planned
             }
@@ -237,11 +257,12 @@ data class UsernamePayAmountUIState(
     /**
      * Continue: a recipient, a positive amount, a plan for exactly it, and nothing against it.
      * In fiat only once the rate is read: until then the fiat number on show (a restored draft's)
-     * is not known to be the amount paid.
+     * is not known to be the amount paid. Nor for an amount no fiat value fits (a Max in a very
+     * small currency unit): the number on show is not it.
      */
     val canContinue: Boolean
         get() = recipient != null && amount.isPositive && currentPlan is ShieldedSpendPlan.Planned && problem == null &&
-            (dashMode || rate != null)
+            (dashMode || amount.toFiatAt(rate) != null)
 
     /**
      * Whether the amount page offers the DASH/fiat picker. Entering fiat needs a rate
@@ -263,7 +284,8 @@ data class UsernamePayAmountUIState(
  * needs a plan for exactly the amount, source and balance on show, an amount above the
  * payment's own fee, and a source that covers it and the fee. Whenever the source, the amount
  * or the balance changes, the plan is made again and the old one is dropped ([PlanKey]); a plan
- * being made when its key changes is cancelled.
+ * being made when its key changes is cancelled. While there is nothing to plan from
+ * ([ShieldedSpendPlan.Unavailable]) the same key is planned again until there is.
  *
  * Nothing is sent here: Continue leads to the confirm step (MO-1247).
  */
@@ -371,7 +393,14 @@ class UsernamePayAmountViewModel internal constructor(
             .filterNotNull()
             // The code is published with the rate of that same currency, never before it: a fiat
             // amount in a new currency is never converted at the old currency's rate.
-            .flatMapLatest { code -> exchangeRates.observeExchangeRate(code).map { code to it?.fiat } }
+            .flatMapLatest { code ->
+                exchangeRates.observeExchangeRate(code)
+                    .map { code to usableRateOrNull(it) }
+                    // A failed read is no rate while it is retried: DASH entry goes on without one.
+                    .retryReadErrors(code to null) { e, attempt ->
+                        log.warn("exchange rate read failed (attempt {}): {}", attempt, e.javaClass.simpleName)
+                    }
+            }
             .onEach { (code, rate) -> onRateChanged(code, rate) }
             .launchIn(viewModelScope)
 
@@ -382,9 +411,10 @@ class UsernamePayAmountViewModel internal constructor(
                     _uiState.update { it.copy(maxPlan = null) }
                 } else {
                     _uiState.update { it.copy(maxPlan = PlanReading(key, null)) }
-                    val plan = plan(key)
-                    _uiState.update { it.copy(maxPlan = PlanReading(key, plan)) }
-                    onMaxPlanned()
+                    planUntilAvailable(key) { plan ->
+                        _uiState.update { it.copy(maxPlan = PlanReading(key, plan)) }
+                        onMaxPlanned()
+                    }
                 }
             }
         }
@@ -394,10 +424,27 @@ class UsernamePayAmountViewModel internal constructor(
                     _uiState.update { it.copy(amountPlan = null) }
                 } else {
                     _uiState.update { it.copy(amountPlan = PlanReading(key, null)) }
-                    val plan = plan(key)
-                    _uiState.update { it.copy(amountPlan = PlanReading(key, plan)) }
+                    planUntilAvailable(key) { plan ->
+                        _uiState.update { it.copy(amountPlan = PlanReading(key, plan)) }
+                    }
                 }
             }
+        }
+    }
+
+    /**
+     * Plan [key] and [publish] the answer. [ShieldedSpendPlan.Unavailable] is published and asked
+     * again ([readRetryDelayMs]) until there is something to plan from: the account can become
+     * ready with its balance reading the same, and then no new key asks for it. Its collector
+     * cancels it when the key changes.
+     */
+    private suspend fun planUntilAvailable(key: PlanKey, publish: (ShieldedSpendPlan) -> Unit) {
+        var attempt = 0L
+        while (true) {
+            val plan = plan(key)
+            publish(plan)
+            if (plan != ShieldedSpendPlan.Unavailable) return
+            delay(readRetryDelayMs(attempt++))
         }
     }
 
@@ -466,18 +513,27 @@ class UsernamePayAmountViewModel internal constructor(
             // Only a known absence moves the payment: an unknown keeps the selection (blocked meanwhile).
             val gone = state.source == ShieldedPaySource.IDENTITY_SHIELDED &&
                 (state.hasUsername == false || state.identityShieldedBalance == null)
-            if (gone) state.copy(source = DEFAULT_USERNAME_PAY_SOURCE, isMax = false) else state
+            if (!gone) {
+                state
+            } else {
+                state.copy(
+                    source = DEFAULT_USERNAME_PAY_SOURCE,
+                    isMax = false,
+                    // A Max was all of the source that is gone, never an amount to pay from this one.
+                    amountText = if (state.isMax) "0" else state.amountText
+                )
+            }
         }
         saveDraft()
     }
 
     fun onKeyInput(key: String) {
         val state = _uiState.value
-        // Editing a Max edits the amount on show.
-        val base = if (state.isMax) displayTextFor(state.amount, state.dashMode, state.rate) else state.amountText
+        // Editing a Max edits the amount on show, also while its plan is made again.
         val decimals = if (state.dashMode) DASH_DECIMALS else FIAT_DECIMALS
-        val text = processAmountKeyInput(base, key, decimals)
-        if (text == state.amountText && !state.isMax) return
+        val text = processAmountKeyInput(state.amountText, key, decimals)
+        // A key that changes nothing leaves a Max or pinned amount exactly as it is.
+        if (text == state.amountText) return
         _uiState.update { it.copy(amountText = text, isMax = false, pinnedAmount = null) }
         saveDraft()
     }

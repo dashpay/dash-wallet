@@ -20,8 +20,11 @@ package de.schildbach.wallet.ui.payments.username
 import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
+import de.schildbach.wallet.service.platform.sdk.dashToCredits
 import de.schildbach.wallet.service.platform.sdk.plannedForTest
+import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.money.Fiat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -78,8 +81,8 @@ class UsernamePayAmountTest {
 
     @Test
     fun credits_areExact_withEightDecimals() {
-        assertEquals(12_345_678_000L, creditsOf(Dash(12_345_678)))
-        assertEquals(100_000_000_000L, creditsOf(Dash.parse("1")))
+        assertEquals(12_345_678_000L, dashToCredits(Dash(12_345_678)))
+        assertEquals(100_000_000_000L, dashToCredits(Dash.parse("1")))
         assertEquals(Dash(1), dashOfCredits(1_999))
         // A fee is never shown smaller than it is.
         assertEquals(Dash(2), feeDashOf(1_001))
@@ -142,6 +145,15 @@ class UsernamePayAmountTest {
         assertNull(fiatTextToDashOrNull("10000000000000", "USD", rate)) // too many duffs
         assertNull(fiatTextToDashOrNull("1000000000000000000000", "USD", rate)) // too many fiat units
         assertNull(fiatTextToDashOrNull("30", "USD", null))
+    }
+
+    @Test
+    fun aRateThatIsMalformedOrNotPositive_isNoRate() {
+        assertEquals(Fiat.parseFiat("USD", "30"), usableRateOrNull(ExchangeRate("USD", "30")))
+        listOf(null, "", "abc", "NaN", "0", "0.000000001", "-30").forEach { rate ->
+            assertNull("rate $rate", usableRateOrNull(ExchangeRate("USD", rate)))
+        }
+        assertNull(usableRateOrNull(null))
     }
 
     @Test

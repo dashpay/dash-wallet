@@ -26,8 +26,10 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedSpendAmount
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
 import de.schildbach.wallet.service.platform.sdk.ceilCreditsToDuffs
 import de.schildbach.wallet.service.platform.sdk.creditsToDash
+import de.schildbach.wallet.service.platform.sdk.dashToCredits
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
+import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
 import java.util.Locale
@@ -134,9 +136,6 @@ internal fun usernamePaySources(hasUsername: Boolean?, identityAccountExists: Bo
  */
 internal val DEFAULT_USERNAME_PAY_SOURCE = ShieldedPaySource.SHIELDED
 
-/** Credits of [amount] (8 decimals, so a multiple of 1000 credits); exact, never floating point. */
-internal fun creditsOf(amount: Dash): Long = Math.multiplyExact(amount.duffs, CREDITS_PER_DUFF)
-
 /**
  * The most credits a source balance [shown] in Dash can hold: the balance readers floor credits
  * to whole duffs ([creditsToDash]), so a source shown as `n` duffs holds `n * 1000` to
@@ -146,20 +145,32 @@ internal fun creditsOf(amount: Dash): Long = Math.multiplyExact(amount.duffs, CR
  * instead of overflowing.
  */
 internal fun maxCreditsOf(shown: Dash): Long = try {
-    Math.addExact(creditsOf(shown), CREDITS_PER_DUFF - 1)
+    Math.addExact(dashToCredits(shown), CREDITS_PER_DUFF - 1)
 } catch (e: ArithmeticException) {
     Long.MAX_VALUE
 }
 
+/** [rate] as fiat per DASH; null (no rate) when it is absent, malformed or not positive. */
+internal fun usableRateOrNull(rate: ExchangeRate?): Fiat? {
+    if (rate?.rate == null) return null
+    val fiat = try {
+        rate.fiat
+    } catch (e: NumberFormatException) {
+        return null
+    }
+    return fiat.takeIf { it.isPositive }
+}
+
 /**
  * Typed fiat [text] in [fiatCode] as Dash at [rate]: null when it does not parse, without a
- * rate, or when it is more than a `Long` holds (in fiat units or in duffs). Exact: a huge amount
- * is never wrapped into another one.
+ * rate, or when it is not a whole number of fiat units or more than a `Long` holds (in fiat
+ * units or in duffs). Exact: a huge amount is never wrapped into another one.
  */
 internal fun fiatTextToDashOrNull(text: String, fiatCode: String, rate: Fiat?): Dash? {
     val value = parseDecimalOrNull(text) ?: return null
     val units = try {
-        value.scaleByPowerOfTen(Fiat.SMALLEST_UNIT_EXPONENT).toBigInteger().longValueExact()
+        // BigDecimal's own: BigInteger.longValueExact is missing before Android 12 (API 31).
+        value.scaleByPowerOfTen(Fiat.SMALLEST_UNIT_EXPONENT).longValueExact()
     } catch (e: ArithmeticException) {
         return null
     }
