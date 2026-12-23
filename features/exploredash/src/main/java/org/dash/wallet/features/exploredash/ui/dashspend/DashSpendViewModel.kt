@@ -415,6 +415,13 @@ class DashSpendViewModel @Inject constructor(
     @Volatile
     private var cardsRelayLiveDetailsFor: String? = null
 
+    /**
+     * Whether [purchaseGiftCard] can order from the merchant now held: always for CTX and PiggyCards, and for
+     * CardsRelay only while that merchant's live details are loaded.
+     */
+    fun canOrderFromHeldDetails(): Boolean = selectedProvider != GiftCardProviderType.CardsRelay ||
+        _giftCardMerchant.value?.merchantId.let { it != null && it == cardsRelayLiveDetailsFor }
+
     fun setGiftCardMerchant(merchant: Merchant?) {
         log.info(
             "setGiftCardMerchant called with merchant: ${merchant?.name}, denominations: ${merchant?.denominations}"

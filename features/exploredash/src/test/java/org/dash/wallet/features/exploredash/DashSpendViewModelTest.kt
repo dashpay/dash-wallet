@@ -383,8 +383,11 @@ class DashSpendViewModelTest {
         viewModel.setGiftCardMerchant(merchant)
         viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "10"), 1)
         assertTrue(refused())
+        // what the confirmation reads when a payment ends, to close rather than offer Confirm again
+        assertFalse(viewModel.canOrderFromHeldDetails())
 
         assertTrue(viewModel.refreshedMerchantDetails(merchant) != null)
+        assertTrue(viewModel.canOrderFromHeldDetails())
         viewModel.purchaseGiftCard()
         verify(cardsRelay, times(1)).orderGiftcard(any(), any(), any(), any())
 
@@ -392,6 +395,7 @@ class DashSpendViewModelTest {
         live = null
         assertEquals(null, viewModel.refreshedMerchantDetails(merchant))
         assertTrue(refused())
+        assertFalse(viewModel.canOrderFromHeldDetails())
         live = UpdatedMerchantDetails(
             id = "cardsrelay-source",
             denominations = listOf(10.0),
@@ -400,6 +404,7 @@ class DashSpendViewModelTest {
         )
         viewModel.refreshedMerchantDetails(merchant)
         assertTrue(refused())
+        assertFalse(viewModel.canOrderFromHeldDetails())
         verify(cardsRelay, times(1)).orderGiftcard(any(), any(), any(), any())
     }
 
@@ -415,6 +420,9 @@ class DashSpendViewModelTest {
 
         assertEquals(null, viewModel.refreshedMerchantDetails(merchant))
         assertEquals(merchant, viewModel.updateMerchantDetails(merchant))
+        // a confirmation for them is kept when a payment ends, as before
+        viewModel.setGiftCardMerchant(merchant)
+        assertTrue(viewModel.canOrderFromHeldDetails())
     }
 
     @Test

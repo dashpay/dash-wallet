@@ -21,6 +21,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
@@ -207,7 +208,24 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
         // Held by the view model, so a dialog rebuilt after activity recreation starts out
         // knowing a purchase is outstanding instead of offering Confirm again.
         viewLifecycleOwner.lifecycleScope.launch {
+            var previousState: GiftCardSubmissionState? = null
             viewModel.submissionState.collect { state ->
+                val paymentEnded = previousState != null && previousState != GiftCardSubmissionState.IDLE &&
+                    state == GiftCardSubmissionState.IDLE
+                previousState = state
+                // A payment kept this confirmation open while the purchase screen could not read CardsRelay's
+                // details again, then failed: its amounts are from before that read, and purchaseGiftCard()
+                // would refuse Confirm. Close it, saying why, as the purchase screen does when the read fails.
+                if (paymentEnded && !viewModel.canOrderFromHeldDetails()) {
+                    log.warn("CardsRelay live details are not loaded after the payment ended: closing")
+                    Toast.makeText(
+                        requireContext(),
+                        getString(R.string.gift_card_amounts_unavailable, getString(R.string.cardsrelay_provider_name)),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    dismissAllowingStateLoss()
+                    return@collect
+                }
                 // Confirm is offered again: show the amounts as priced now. A dialog kept open
                 // through a payment that then failed would otherwise show the price from before
                 // the merchant's details were read again, while checkout prices the cart anew.
