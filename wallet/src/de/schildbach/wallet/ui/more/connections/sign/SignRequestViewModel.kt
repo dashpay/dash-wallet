@@ -313,21 +313,27 @@ class SignRequestViewModel @Inject constructor(
         }
     }
 
-    /** "Check again" and "Try again": resumes a stored request, or starts over when nothing was signed. */
+    /** "Check again" and "Try again": resumes a stored request, or starts over when no copy can be out. */
     fun retry() {
         // The job, not only the state: a second tap can come before the first one shows.
-        if (job?.isActive == true || _uiState.value.isWorking || _uiState.value.end == null) return
+        if (job?.isActive == true || _uiState.value.isWorking) return
+        val end = _uiState.value.end ?: return
         val request = request ?: return
         job = viewModelScope.launch {
             try {
                 val record = processor.find(request.network, request.transition)
-                val afterCredits = _uiState.value.end == SignEnd.NotEnoughCredits
                 if (record != null) {
                     resume(record)
+                } else if (end == SignEnd.Pending || end == SignEnd.RecordsUnavailable) {
+                    // The record is gone, as after a wallet reset. That settles nothing while a copy may be out.
+                    processor.refusal(request.network, request.transition)?.let {
+                        signerId = it.identityId
+                        finish(endFor(it.result))
+                    }
                 } else {
                     review = null
                     _uiState.update { it.copy(review = null, step = SignStep.REVIEW, end = null) }
-                    checkRequest(afterCredits = afterCredits)
+                    checkRequest(afterCredits = end == SignEnd.NotEnoughCredits)
                 }
             } catch (e: CancellationException) {
                 throw e

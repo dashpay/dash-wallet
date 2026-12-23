@@ -255,10 +255,32 @@ class SignRequestProcessorTest {
     }
 
     @Test
-    fun `resuming a record that a wallet reset removed sends nothing`() = runTest {
-        val record = stored(SignRecordState.SENT)
+    fun `a record that a wallet reset removed sends nothing and stays pending while a copy may be out`() = runTest {
+        // An earlier run's "signed" proves nothing either: the store may be an older copy of itself.
+        listOf(SignRecordState.SENT, SignRecordState.SIGNED).forEach { state ->
+            val record = stored(state)
+            store.reset()
+            assertEquals(SubmitResult.Pending(TX_ID), processor().resume(record))
+        }
+        assertTrue(signer.submissions.isEmpty())
+    }
+
+    @Test
+    fun `a record that a wallet reset removed is not sent when no copy left the device`() = runTest {
+        signer.outcome = { SubmitOutcome.NotSent }
+        val processor = processor()
+        processor.approve()
+        val record = store.records.single()
         store.reset()
-        assertEquals(SubmitResult.NotSent, processor().resume(record))
+        assertEquals(SubmitResult.NotSent, processor.resume(record))
+        assertEquals(1, signer.submissions.size)
+    }
+
+    @Test
+    fun `a sent mark that cannot be stored is no proof that an earlier run sent nothing`() = runTest {
+        val record = stored(SignRecordState.SIGNED)
+        store.writeError = { state -> IOException("disk full").takeIf { state == SignRecordState.SENT } }
+        assertEquals(SubmitResult.Pending(TX_ID), processor().resume(record))
         assertTrue(signer.submissions.isEmpty())
     }
 

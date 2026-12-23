@@ -141,8 +141,12 @@ class SignRequestProcessor @Inject constructor(
         // Read again under the lock: the outcome may have been settled, or the wallet reset, meanwhile.
         find(record.network, hash)?.let { submit(it) }
             ?: store.refusal(record.network, hash)?.result
-            ?: SubmitResult.NotSent
+            ?: unsent(record, mayHaveBeenSent(record))
     }
+
+    /** Nothing was sent now, which settles nothing while an earlier copy may be out. */
+    private fun unsent(record: SignRecord, mayHaveBeenSent: Boolean): SubmitResult =
+        if (mayHaveBeenSent) SubmitResult.Pending(record.transactionId) else SubmitResult.NotSent
 
     private suspend fun submit(record: SignRecord): SubmitResult {
         if (record.state == SignRecordState.CONFIRMED) {
@@ -159,7 +163,7 @@ class SignRequestProcessor @Inject constructor(
                 log.warn("dashpay sign: could not record the submission: {}", e.javaClass.simpleName)
                 null
             }
-            if (sending == null) return SubmitResult.NotSent
+            if (sending == null) return unsent(record, mayHaveBeenSent)
         }
         val outcome = try {
             signer.submit(record.signedBytes, mayHaveBeenSent)
@@ -180,12 +184,9 @@ class SignRequestProcessor @Inject constructor(
                 SubmitResult.Confirmed(record.transactionId, alreadyDone = false)
             }
             SubmitOutcome.Pending -> SubmitResult.Pending(record.transactionId)
-            // This attempt sent nothing, but that says nothing about an earlier one.
-            SubmitOutcome.NotSent -> if (mayHaveBeenSent) {
-                SubmitResult.Pending(record.transactionId)
-            } else {
-                record { store.update(record, SignRecordState.SIGNED, process, clock()) }
-                SubmitResult.NotSent
+            SubmitOutcome.NotSent -> {
+                if (!mayHaveBeenSent) record { store.update(record, SignRecordState.SIGNED, process, clock()) }
+                unsent(record, mayHaveBeenSent)
             }
             SubmitOutcome.Stale -> refused(record, SubmitResult.Stale)
             SubmitOutcome.InsufficientCredits -> refused(record, SubmitResult.InsufficientCredits)

@@ -470,6 +470,35 @@ class SignRequestViewModelTest {
     }
 
     @Test
+    fun `a pending request whose record is gone stays pending and is not offered for approval again`() = test {
+        signer.outcome = { SubmitOutcome.Pending }
+        val viewModel = reviewing()
+        viewModel.approve { true }
+        runCurrent()
+        store.reset()
+        viewModel.retry()
+        runCurrent()
+        assertEquals(SignEnd.Pending, viewModel.state.end)
+        assertEquals("https://a.example/?ac=pending", viewModel.returnUrl())
+        viewModel.approve { true }
+        runCurrent()
+        assertEquals(1, signer.signedWith.size)
+    }
+
+    @Test
+    fun `a request whose records could not be read is not offered for approval when its record is gone`() = test {
+        store.readError = IOException("corrupt")
+        val viewModel = viewModel()
+        assertEquals(SignEnd.RecordsUnavailable, ended(viewModel))
+        store.readError = null
+        viewModel.retry()
+        runCurrent()
+        assertEquals(SignEnd.RecordsUnavailable, viewModel.state.end)
+        assertNull(viewModel.state.review)
+        assertEquals(0, signer.reviews)
+    }
+
+    @Test
     fun `an approval signs nothing when the records can no longer be read`() = test {
         val viewModel = reviewing()
         store.readError = IOException("corrupt")
