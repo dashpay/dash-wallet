@@ -370,7 +370,8 @@ class SdkUsernameQueries internal constructor(
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            log.warn("SDK DPNS search failed; falling back to dashj for searchUsernames", t)
+            // Class names only: an SDK message may carry the name searched for.
+            log.warn("SDK DPNS search failed ({}); falling back to dashj for searchUsernames", safeErrorSummary(t))
             null
         }
     }

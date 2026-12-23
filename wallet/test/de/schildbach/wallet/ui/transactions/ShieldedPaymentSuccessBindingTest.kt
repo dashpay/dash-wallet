@@ -23,6 +23,8 @@ import android.view.View
 import android.widget.TextView
 import androidx.core.view.isVisible
 import androidx.fragment.app.FragmentActivity
+import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
+import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetail
 import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.ui.payments.username.ShieldedPaymentSuccess
 import de.schildbach.wallet_test.R
@@ -33,8 +35,6 @@ import org.bitcoinj.wallet.Wallet
 import org.dash.wallet.common.money.MonetaryFormat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -118,14 +118,37 @@ class ShieldedPaymentSuccessBindingTest {
     }
 
     @Test
-    fun fiatValueOrNull_isNullOnOverflow_andTheValueOtherwise() {
-        val rate = org.bitcoinj.utils.ExchangeRate(
+    fun theDetailSheet_hidesAnOverflowingFiatValue_andShowsOneThatFits() {
+        val activity = Robolectric.buildActivity(HostActivity::class.java).setup().get()
+        val binding = ActivitySuccessfulTransactionBinding.inflate(activity.layoutInflater)
+        activity.setContentView(binding.root)
+        val content = TransactionResultContentBinding.bind(binding.container)
+        val binder = TransactionResultViewBinder(mockk<Wallet>(), MonetaryFormat.BTC.noCode(), content) { }
+        fun rate(value: Long) = org.bitcoinj.utils.ExchangeRate(
             org.bitcoinj.core.Coin.COIN,
-            org.bitcoinj.utils.Fiat.valueOf("USD", 100_000_000L * 10_000L)
+            org.bitcoinj.utils.Fiat.valueOf("USD", value)
         )
-        assertNull(fiatValueOrNull(10_000_000L * 100_000_000L, rate))
-        assertNull(fiatValueOrNull(Long.MIN_VALUE, rate))
-        assertNotNull(fiatValueOrNull(100_000_000L, rate))
-        assertEquals(100_000_000L * 10_000L, fiatValueOrNull(-100_000_000L, rate)?.value)
+        // 10,000,000 DASH received.
+        val detail = PlatformActivityDetail(
+            titleRes = R.string.transaction_details_amount_received,
+            iconType = TxDisplayCacheEntry.ICON_RECEIVED,
+            principalDuffs = 10_000_000L * 100_000_000L,
+            outgoing = false,
+            signless = false,
+            feeDuffs = null,
+            timestampMs = 1_700_000_000_000L,
+            statusRes = R.string.transaction_details_status_confirmed,
+            memo = null,
+            routeRes = null,
+            fromBalanceRes = null,
+            toBalanceRes = null
+        )
+        binder.bindPlatformActivityDetail(detail)
+
+        binder.setPlatformActivityRate(rate(30L * 10_000L))
+        assertTrue(content.fiatValue.isVisible)
+        assertTrue(content.fiatValue.text.isNotEmpty())
+        binder.setPlatformActivityRate(rate(100_000_000L * 10_000L))
+        assertFalse(content.fiatValue.isVisible)
     }
 }

@@ -30,8 +30,10 @@ import androidx.room.PrimaryKey
  * the SDK's Sent activity row names only the 43-byte [addressHex], and `sendShieldedTip`
  * returns no activity id, so History and the recipient's profile match Sent rows to this by
  * address. Written durably BEFORE the payment is handed to the SDK, and dropped again when that
- * attempt created it and provably sent nothing; the latest snapshot per address and identity
- * wins ([updatedAtMs]). Two identities can publish one address: keyed by both, and a Sent row
+ * attempt created it and provably sent nothing. An existing record is refreshed only once a
+ * payment was, or may have been, sent: the latest such snapshot per address and identity wins
+ * ([updatedAtMs]), and an attempt that sent nothing leaves it as it was.
+ * Two identities can publish one address: keyed by both, and a Sent row
  * to an address recorded for more than one identity is named after none of them.
  *
  * @property addressHex the raw 43-byte Orchard address the payment went to, lowercase hex.

@@ -36,7 +36,7 @@ import kotlinx.coroutines.flow.Flow
  */
 @Dao
 interface ShieldedHistoryMetaDao {
-    /** Record (or refresh: the latest snapshot per address and identity wins) whom a payment to an address paid. */
+    /** Write [recipient] over any record of its (address, identity); payments use the two below. */
     @Upsert
     suspend fun upsertTipRecipient(recipient: ShieldedTipRecipient)
 
@@ -44,17 +44,26 @@ interface ShieldedHistoryMetaDao {
     suspend fun getTipRecipient(addressHex: String, identityId: String): ShieldedTipRecipient?
 
     /**
-     * [upsertTipRecipient], in one transaction with the check whether it existed: true when this
-     * created the (address, identity) record, false when it refreshed one (its
-     * [ShieldedTipRecipient.firstRecordedAtMs] is kept).
+     * Before a payment: record whom it pays unless the (address, identity) is recorded already.
+     * True when this created the record, false when one existed: it is left as it was, so an
+     * attempt that sends nothing never renames the payments it names ([refreshTipRecipient]).
      */
     @Transaction
     suspend fun recordTipRecipient(recipient: ShieldedTipRecipient): Boolean {
-        val existing = getTipRecipient(recipient.addressHex, recipient.identityId)
-        upsertTipRecipient(
-            if (existing == null) recipient else recipient.copy(firstRecordedAtMs = existing.firstRecordedAtMs)
-        )
-        return existing == null
+        if (getTipRecipient(recipient.addressHex, recipient.identityId) != null) return false
+        upsertTipRecipient(recipient)
+        return true
+    }
+
+    /**
+     * After a payment that was, or may have been, sent: the latest snapshot per address and
+     * identity wins. Keeps the record's [ShieldedTipRecipient.firstRecordedAtMs]; no record,
+     * nothing to refresh.
+     */
+    @Transaction
+    suspend fun refreshTipRecipient(recipient: ShieldedTipRecipient) {
+        val existing = getTipRecipient(recipient.addressHex, recipient.identityId) ?: return
+        upsertTipRecipient(recipient.copy(firstRecordedAtMs = existing.firstRecordedAtMs))
     }
 
     @Query("DELETE FROM shielded_tip_recipients WHERE addressHex = :addressHex AND identityId = :identityId")

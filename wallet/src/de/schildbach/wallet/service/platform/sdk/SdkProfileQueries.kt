@@ -480,7 +480,8 @@ class SdkProfileQueries internal constructor(
             documents
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            log.warn("SDK profile getList failed; falling back to dashj for profiles.getList", t)
+            // Class names only: an SDK message may carry the identity ids read.
+            log.warn("SDK profile getList failed ({}); falling back to dashj for profiles.getList", safeErrorSummary(t))
             null
         }
     }

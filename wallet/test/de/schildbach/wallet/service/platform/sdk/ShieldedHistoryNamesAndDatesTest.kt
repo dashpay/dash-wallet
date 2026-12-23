@@ -225,6 +225,23 @@ class ShieldedHistoryNamesAndDatesTest {
         assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED, identity.filterFlags)
     }
 
+    @Test
+    fun aMemo_neverHidesThatAReceiptLandedInIdentityShielded_andShowsOnTheSheet() {
+        fun withMemo(accountIndex: Int) =
+            received("03".repeat(32), 3, accountIndex = accountIndex, timestampMs = 1L).copy(memo = "rent")
+
+        fun rowOf(entry: ShieldedActivityEntry) =
+            row(planShieldedHistoryRowOrSkip(entry, CounterpartyOwnership.UNKNOWN, resolve))
+
+        assertEquals("res:${R.string.username_pay_source_identity_shielded}", rowOf(withMemo(1)).routeLabel)
+        // A receipt into the ordinary Shielded balance still shows its memo.
+        assertEquals("rent", rowOf(withMemo(0)).routeLabel)
+
+        val detail = checkNotNull(platformActivityDetailOf(withMemo(1), CounterpartyOwnership.UNKNOWN))
+        assertEquals("rent", platformActivityTypeText(detail, resolve))
+        assertEquals(R.string.username_pay_source_identity_shielded, detail.toBalanceRes)
+    }
+
     // ── First-seen dates ─────────────────────────────────────────────────
 
     private val positions = mapOf(cmxHex(1) to 10L, cmxHex(2) to 20L, cmxHex(3) to 30L)

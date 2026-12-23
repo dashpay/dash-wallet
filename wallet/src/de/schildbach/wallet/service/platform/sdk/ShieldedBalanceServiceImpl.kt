@@ -1910,6 +1910,9 @@ class ShieldedBalanceServiceImpl internal constructor(
             override suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) =
                 shieldedHistoryMetaDao.recordTipRecipient(recipient)
 
+            override suspend fun refresh(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) =
+                shieldedHistoryMetaDao.refreshTipRecipient(recipient)
+
             override suspend fun forget(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) =
                 shieldedHistoryMetaDao.deleteTipRecipient(recipient.addressHex, recipient.identityId)
         }
@@ -3197,6 +3200,22 @@ class ShieldedBalanceServiceImpl internal constructor(
                     throw e
                 } catch (e: Exception) {
                     log.warn("shielded {}: could not drop the unused recipient record ({})", operation, safeErrorSummary(e))
+                }
+            }
+            // Sent, or it may have been: only now may a record an earlier payment wrote take this
+            // payment's names. A failed refresh leaves the earlier names, and never changes the
+            // outcome (NonCancellable: a wipe waits for it, it cannot turn Sent into unknown).
+            if (!recordCreated && outcome !is ShieldedTipSendResult.NotSent) {
+                withContext(NonCancellable) {
+                    try {
+                        withContext(Dispatchers.IO) { tipRecipients.refresh(recipientRecord) }
+                    } catch (e: Exception) {
+                        log.warn(
+                            "shielded {}: could not refresh the recipient record ({})",
+                            operation,
+                            safeErrorSummary(e)
+                        )
+                    }
                 }
             }
             outcome

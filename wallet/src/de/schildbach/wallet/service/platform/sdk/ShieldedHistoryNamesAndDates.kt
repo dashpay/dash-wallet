@@ -45,12 +45,8 @@ private const val TIP_ADDRESS_BYTES = 43
 /** Byte length of one note commitment in [ShieldedActivityEntry.noteCmxs]. */
 private const val CMX_BYTES = 32
 
-private fun hexOf(bytes: ByteArray, from: Int = 0, to: Int = bytes.size): String = buildString((to - from) * 2) {
-    for (i in from until to) append("%02x".format(bytes[i]))
-}
-
 /** The [ShieldedTipRecipient.addressHex] of a raw 43-byte Orchard address, or null for any other length. */
-fun tipAddressHexOf(address: ByteArray): String? = address.takeIf { it.size == TIP_ADDRESS_BYTES }?.let { hexOf(it) }
+fun tipAddressHexOf(address: ByteArray): String? = address.takeIf { it.size == TIP_ADDRESS_BYTES }?.let(::wireHexOf)
 
 /**
  * Whether [entry] is a payment this wallet sent to a shielded address that the app may have
@@ -113,7 +109,7 @@ internal fun ownNotesOf(entry: ShieldedActivityEntry, positionsByCmx: Map<String
     val cmxs = entry.noteCmxs
     if (cmxs.isEmpty() || cmxs.size % CMX_BYTES != 0 || positionsByCmx.isEmpty()) return emptyList()
     return (0 until cmxs.size / CMX_BYTES).mapNotNull { i ->
-        val hex = hexOf(cmxs, i * CMX_BYTES, (i + 1) * CMX_BYTES)
+        val hex = wireHexOf(cmxs.copyOfRange(i * CMX_BYTES, (i + 1) * CMX_BYTES))
         positionsByCmx[hex]?.takeIf { it >= 0 }?.let { hex to it }
     }
 }

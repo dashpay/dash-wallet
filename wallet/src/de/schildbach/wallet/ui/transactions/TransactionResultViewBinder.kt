@@ -521,21 +521,15 @@ class TransactionResultViewBinder(
 
     /**
      * Show [duffs] in fiat at [rate], or hide the fiat line when that value is more than a `Long`
-     * of fiat units holds ([fiatValueOrNull], the same check
-     * [org.dash.wallet.common.ui.CurrencyTextView.setFiatAmount] makes).
+     * of fiat units holds ([org.dash.wallet.common.ui.CurrencyTextView.setFiatAmount] reports it).
      */
     private fun bindFiatValue(duffs: Long, rate: org.bitcoinj.utils.ExchangeRate) {
-        if (fiatValueOrNull(duffs, rate) == null) {
-            binding.fiatValue.isVisible = false
-            return
-        }
-        binding.fiatValue.setFiatAmount(
+        binding.fiatValue.isVisible = binding.fiatValue.setFiatAmount(
             Coin.valueOf(duffs),
             rate,
             Constants.LOCAL_FORMAT,
             rate.fiat?.toNeutralFiat()?.currencySymbol
         )
-        binding.fiatValue.isVisible = true
     }
 
     /**
@@ -1057,15 +1051,4 @@ private fun android.content.Context.findFragmentActivity(): androidx.fragment.ap
         current = current.baseContext
     }
     return null
-}
-
-/**
- * The fiat value of |[duffs]| at [rate], as
- * [org.dash.wallet.common.ui.CurrencyTextView.setFiatAmount] computes it, or null when it
- * overflows a `Long` of fiat units (a huge amount at a huge rate): never a crash.
- */
-internal fun fiatValueOrNull(duffs: Long, rate: org.bitcoinj.utils.ExchangeRate): org.bitcoinj.utils.Fiat? = try {
-    if (duffs == Long.MIN_VALUE) null else rate.coinToFiat(Coin.valueOf(kotlin.math.abs(duffs)))
-} catch (e: ArithmeticException) {
-    null
 }

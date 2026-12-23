@@ -136,9 +136,16 @@ private fun notSent(reason: ShieldedTipNotSentReason) = ShieldedTipSendResult.No
 interface ShieldedTipRecipientRecorder {
     /**
      * Returns once [recipient] is durable: true when this created its (address, identity) record,
-     * false when one existed (it is refreshed). Throws otherwise, and the payment is then not sent.
+     * false when one existed (left as it was, see [refresh]). Throws otherwise, and the payment
+     * is then not sent.
      */
     suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient): Boolean
+
+    /**
+     * Bring an existing (address, identity) record up to [recipient]: the payment was, or may have
+     * been, sent. Never for one that sent nothing: that would rename the earlier payments.
+     */
+    suspend fun refresh(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient)
 
     /** Drop the (address, identity) record of [recipient]: the attempt that created it sent nothing. */
     suspend fun forget(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient)
@@ -147,6 +154,7 @@ interface ShieldedTipRecipientRecorder {
         /** Records nothing: for constructions that never send a tip (tests). */
         val NONE = object : ShieldedTipRecipientRecorder {
             override suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) = false
+            override suspend fun refresh(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) = Unit
             override suspend fun forget(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) = Unit
         }
     }

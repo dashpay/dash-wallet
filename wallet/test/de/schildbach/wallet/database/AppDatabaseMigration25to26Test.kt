@@ -110,9 +110,14 @@ class AppDatabaseMigration25to26Test {
             assertTrue(meta.getTipRecipients().isEmpty())
             assertNull(meta.getBaseline("aa"))
 
-            // Created, then refreshed: the latest snapshot per address and identity wins.
-            assertTrue(meta.recordTipRecipient(ShieldedTipRecipient("07".repeat(43), "id", "alice", null, 1L)))
-            assertFalse(meta.recordTipRecipient(ShieldedTipRecipient("07".repeat(43), "id", "alice", "Alice", 2L)))
+            // Created; recording it again before another payment leaves it as it was.
+            val first = ShieldedTipRecipient("07".repeat(43), "id", "alice", null, 1L)
+            val renamed = ShieldedTipRecipient("07".repeat(43), "id", "alice", "Alice", 2L)
+            assertTrue(meta.recordTipRecipient(first))
+            assertFalse(meta.recordTipRecipient(renamed))
+            assertEquals(first, meta.getTipRecipients().single())
+            // Refreshed once that payment was sent: the latest snapshot wins.
+            meta.refreshTipRecipient(renamed)
             assertEquals("Alice", meta.getTipRecipients().single().displayName)
             // A refresh keeps when the record was first written: it names no older send.
             assertEquals(1L, meta.getTipRecipients().single().firstRecordedAtMs)

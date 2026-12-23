@@ -2241,11 +2241,17 @@ class ShieldedBalanceServiceTest {
         )
         var sentWhenRecorded: Int? = null
         var failRecord: Exception? = null
+        var failRefresh: Exception? = null
 
         override suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient): Boolean {
             failRecord?.let { throw it }
             sentWhenRecorded = sentTips()
-            return rows.put(recipient.addressHex to recipient.identityId, recipient) == null
+            return rows.putIfAbsent(recipient.addressHex to recipient.identityId, recipient) == null
+        }
+
+        override suspend fun refresh(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) {
+            failRefresh?.let { throw it }
+            rows.computeIfPresent(recipient.addressHex to recipient.identityId) { _, _ -> recipient }
         }
 
         override suspend fun forget(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) {
@@ -2399,6 +2405,48 @@ class ShieldedBalanceServiceTest {
             attempt { throw DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("unknown") }
         )
         assertEquals(1, recipients.rows.size)
+    }
+
+    @Test
+    fun aRepeatTip_renamesTheRecipient_onlyOnceItMayHavePaid() = runBlocking {
+        val recipients = Recipients { 0 }
+        suspend fun attempt(displayName: String, sdk: () -> Unit): ShieldedTipSendResult {
+            val source = readySource()
+            source.tipSend = sdk
+            val service = service(source, tipRecipients = recipients)
+            assertTrue(service.ensureShieldedReady())
+            val review = checkNotNull(service.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", null))
+            val sdkPlan = sdkTransferPlan(feeCredits = 1_000, recipientCredits = 5_000_000)
+            val plan = ShieldedSpendPlan.Planned(sdkPlan, walletIdHex)
+            return service.sendShieldedTip(
+                ShieldedTipSendRequest(ShieldedPaySource.SHIELDED, "bob", null, review, plan, displayName = displayName)
+            )
+        }
+        fun recordedName() = recipients.rows.values.single().displayName
+
+        assertEquals(ShieldedTipSendResult.Sent, attempt("Bob B") {})
+        assertEquals("Bob B", recordedName())
+
+        // Refused, nothing sent: the earlier payment keeps the name it was made under.
+        assertEquals(
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.PLAN_CHANGED),
+            attempt("Renamed") { throw DashSdkError.PlatformWallet.ShieldedPlanChanged("moved") }
+        )
+        assertEquals("Bob B", recordedName())
+
+        // It may have paid, or it did: the latest snapshot wins.
+        assertEquals(
+            ShieldedTipSendResult.MayHaveGoneThrough,
+            attempt("Robert") { throw DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("unknown") }
+        )
+        assertEquals("Robert", recordedName())
+        assertEquals(ShieldedTipSendResult.Sent, attempt("Bobby") {})
+        assertEquals("Bobby", recordedName())
+
+        // A refresh that fails never changes what happened to the payment.
+        recipients.failRefresh = java.io.IOException("disk full")
+        assertEquals(ShieldedTipSendResult.Sent, attempt("Rob") {})
+        assertEquals("Bobby", recordedName())
     }
 
     @Test

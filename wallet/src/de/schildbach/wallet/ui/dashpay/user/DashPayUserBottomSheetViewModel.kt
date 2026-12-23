@@ -40,6 +40,7 @@ import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
+import de.schildbach.wallet.service.platform.sdk.safeErrorSummary
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
 import de.schildbach.wallet.ui.payments.contact.shieldedPrecheck
@@ -266,11 +267,13 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
             if (userData.toContactRequest == null && userData.fromContactRequest == null) {
                 try {
                     platformRepo.getLocalUserDataByUsername(username)?.let { fresh ->
-                        log.info("obtained local user data for $username")
+                        log.info("obtained local user data")
                         _uiState.update { state -> state.copy(userData = refreshPinned(state.userData, fresh)) }
                     }
                 } catch (ex: Exception) {
-                    log.error("failed to obtain local user data for $username", ex)
+                    // The sheet names whom a private payment paid: class names only, a message may
+                    // carry the username or the identity id.
+                    log.error("failed to obtain local user data ({})", safeErrorSummary(ex))
                 }
             }
 
@@ -279,7 +282,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
                     _uiState.update { state -> state.copy(userData = refreshPinned(state.userData, fresh)) }
                 }
             } catch (ex: Exception) {
-                log.error("Failed to load Profile", ex)
+                log.error("Failed to load Profile ({})", safeErrorSummary(ex))
             }
 
             if (SendContactRequestOperation.hasActiveOperation(context, userData.dashPayProfile.userId)) {
@@ -484,7 +487,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
                     ?.getContactTransactions(Identifier.from(userId), accountReference)
                     ?: emptyList()
             } catch (ex: Exception) {
-                log.warn("getContactTransactions failed; rendering SDK-sourced rows only", ex)
+                log.warn("getContactTransactions failed ({}); rendering SDK-sourced rows only", safeErrorSummary(ex))
                 emptyList()
             }
 

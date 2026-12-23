@@ -484,7 +484,8 @@ private enum class DestinationRole {
  * @param signless a move between the wallet's own balances: the amount renders without
  *   a sign ([TxDisplayCacheEntry.signless]; the stored value keeps its sign).
  * @param routeRes the route pill ("Platform → Shielded", …); null = the shortened
- *   destination address, else "Shielded". A memo always wins over it.
+ *   destination address, else "Shielded". On a row a memo wins over it, except on an
+ *   Identity Shielded receipt ([routeLabelOf]).
  * @param awaitsCorePayout an own withdrawal still in Platform's queue: "Pending" until
  *   its Core payout lands (unless the entry failed or is unknown).
  * @param showsIdentityId the detail names the funded identity (an identity registration).
@@ -816,7 +817,9 @@ private fun shortenMiddle(value: String, keep: Int): String =
 /**
  * The route pill of a row of [spec] (dashwallet-ios `detailsText`): the memo when
  * there is one, else the kind's route, else the shortened [destinationAddress],
- * else "Shielded".
+ * else "Shielded". An Identity Shielded receipt ([isIdentityShieldedReceipt]) always shows
+ * its route: the payer writes the memo, and it must not hide which balance the funds
+ * landed in. Its sheet shows the memo ([platformActivityTypeText]).
  */
 private fun routeLabelOf(
     spec: ShieldedKindSpec,
@@ -824,7 +827,7 @@ private fun routeLabelOf(
     destinationAddress: String?,
     resolveString: (Int) -> String
 ): String =
-    entry.memo?.takeIf { it.isNotBlank() }
+    entry.memo?.takeIf { it.isNotBlank() && !isIdentityShieldedReceipt(entry) }
         ?: spec.routeRes?.let(resolveString)
         ?: destinationAddress?.let(::shortenForRow)
         ?: resolveString(R.string.transaction_route_shielded)
@@ -1086,7 +1089,8 @@ fun PlatformActivityDetail.datedBy(rowTime: Long?): PlatformActivityDetail =
 
 /**
  * The sheet's "Type" text: the memo when there is one, else the route, else the
- * shortened destination, else "Shielded" — the Home row's route pill. Pure.
+ * shortened destination, else "Shielded" — the Home row's route pill, except that an
+ * Identity Shielded receipt's memo shows only here (its To row names the balance). Pure.
  */
 fun platformActivityTypeText(detail: PlatformActivityDetail, resolveString: (Int) -> String): String =
     detail.memo?.takeIf { it.isNotBlank() }
