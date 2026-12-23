@@ -714,6 +714,15 @@ private fun isNoteSpendingOrchardSend(entry: ShieldedActivityEntry): Boolean {
         nullifiers.size % NULLIFIER_BYTES == 0
 }
 
+/**
+ * Whether [entry] provably spent none of its account's notes: the SDK recorded it as it was made,
+ * with every note it spent, and lists none (a shield paid by Platform or an identity). On a
+ * restored entry an empty list only means that the scan could not link the notes, and a
+ * malformed one proves nothing: unknown, so false. Pure.
+ */
+private fun isKnownToSpendNoNotes(entry: ShieldedActivityEntry): Boolean =
+    isRecordedLive(entry) && entry.spentNullifiers.isEmpty()
+
 /** Byte length of one nullifier in [ShieldedActivityEntry.spentNullifiers]. */
 private const val NULLIFIER_BYTES = 32
 
@@ -744,9 +753,10 @@ private val IDENTITY_SHIELDED_RECEIVED_OVERRIDE: (ShieldedKindSpec) -> ShieldedK
 
 /**
  * How an entry that is no known move between the own shielded accounts renders. A send to
- * account 0's own default address has no row, except one that spent the identity's notes: a
- * restored one [ownShieldedAccountTransfers] did not link may include a payment to someone else
- * in the same block, so it shows as any other send rather than vanish.
+ * account 0's own default address has no row, except one the identity's account recorded that is
+ * not known to have spent no notes ([isKnownToSpendNoNotes]): a restored one
+ * [ownShieldedAccountTransfers] did not link may include a payment to someone else in the same
+ * block, so it shows as any other send rather than vanish. Its receipt then keeps its own row.
  */
 private fun baseKindSpec(
     entry: ShieldedActivityEntry,
@@ -754,7 +764,7 @@ private fun baseKindSpec(
     ownShieldedAddress: ByteArray?
 ): ShieldedKindSpec? =
     if (isOwnShieldedAddressSpend(entry, ownShieldedAddress) &&
-        !(isIdentityShieldedAccount(entry.accountIndex) && isNoteSpendingOrchardSend(entry))
+        !(isIdentityShieldedAccount(entry.accountIndex) && !isKnownToSpendNoNotes(entry))
     ) {
         null
     } else if (entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND) {

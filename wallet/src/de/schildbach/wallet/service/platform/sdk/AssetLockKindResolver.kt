@@ -308,8 +308,9 @@ class AssetLockKindResolver internal constructor(
      * wallet [walletId] (Identity Shielded): [IdentityShieldedAddressRead.NoIdentity] when the
      * user has no registered identity (decided: no such account), otherwise the address, or
      * [IdentityShieldedAddressRead.Unknown] when it cannot be told now (the SDK manager not up,
-     * or the SDK has not proved the identity's account in this session). Only the SDK's own
-     * answers: never a guessed account. May throw (unknown). Never triggers an SDK bring-up.
+     * the SDK has not proved the identity's account in this session, or the identity's id is not
+     * recovered yet). Only the SDK's own answers: never a guessed account. May throw (unknown).
+     * Never triggers an SDK bring-up.
      */
     private val identityShieldedAddress: suspend (walletId: ByteArray) -> IdentityShieldedAddressRead =
         { IdentityShieldedAddressRead.NoIdentity },
@@ -780,7 +781,7 @@ internal fun classifyShieldLock(
 
 /** What [AssetLockKindResolver] learns of the Identity Shielded address. Address data: never logged. */
 sealed interface IdentityShieldedAddressRead {
-    /** The user has no registered identity: decided, there is no Identity Shielded account. */
+    /** The wallet has no identity and no trace of one: decided, there is no Identity Shielded account. */
     data object NoIdentity : IdentityShieldedAddressRead
 
     /** The address cannot be told now: undecided. */
@@ -794,9 +795,10 @@ sealed interface IdentityShieldedAddressRead {
 
 /**
  * The production [AssetLockKindResolver] `identityShieldedAddress`: no registered identity
- * ([observeOwnRegisteredIdentityId]) is [IdentityShieldedAddressRead.NoIdentity]; otherwise the
- * identity's shielded account as the RUNNING SDK reports it (`shieldedIdentityBalance`: proved
- * in this session, its ledger established or not) and that account's default address (`shieldedDefaultAddress`), or
+ * ([observeOwnRegisteredIdentityId]) is [IdentityShieldedAddressRead.NoIdentity], unless the SDK
+ * wallet still shows one ([identityShieldedAddressWithoutId]); otherwise the identity's shielded
+ * account as the RUNNING SDK reports it (`shieldedIdentityBalance`: proved in this session, its
+ * ledger established or not) and that account's default address (`shieldedDefaultAddress`), or
  * [IdentityShieldedAddressRead.Unknown] when any of it is not known now. Throws what the SDK and
  * the identity record throw (unknown at the caller).
  */
@@ -806,7 +808,7 @@ internal suspend fun sdkIdentityShieldedAddress(
     walletId: ByteArray
 ): IdentityShieldedAddressRead {
     val identity = identityConfig.observeOwnRegisteredIdentityId().first()
-        ?: return IdentityShieldedAddressRead.NoIdentity
+        ?: return identityShieldedAddressWithoutId(sdkService, walletId)
     val identityId = decodeIdentityId(identity) ?: return IdentityShieldedAddressRead.Unknown
     val manager = sdkService.walletManagerOrNull() ?: return IdentityShieldedAddressRead.Unknown
     val account = when (val read = manager.shieldedIdentityBalance(walletId, identityId)) {
@@ -821,6 +823,27 @@ internal suspend fun sdkIdentityShieldedAddress(
     } else {
         IdentityShieldedAddressRead.Unknown
     }
+}
+
+/**
+ * What a missing identity id means for the SDK wallet [walletId]. A blockchain rescan clears the
+ * id but keeps the SDK wallet, so an identity the SDK manages for it, or the viewing key of an
+ * identity's shielded account, says that there is an identity whose id is not recovered yet:
+ * [IdentityShieldedAddressRead.Unknown]. The SDK stores that key before it gives out the account's
+ * address, scans for its notes or spends them, so it covers a lock not consumed yet and an account
+ * whose notes are all spent. Without either, [IdentityShieldedAddressRead.NoIdentity]. Unknown too
+ * while the SDK or this wallet is not loaded; a failed read throws (unknown at the caller).
+ */
+private suspend fun identityShieldedAddressWithoutId(
+    sdkService: DashSdkService,
+    walletId: ByteArray
+): IdentityShieldedAddressRead {
+    val wallet = sdkService.walletManagerOrNull()?.wallets?.value?.get(wireHexOf(walletId))
+        ?: return IdentityShieldedAddressRead.Unknown
+    val database = sdkService.databaseOrNull() ?: return IdentityShieldedAddressRead.Unknown
+    val hasIdentity = wallet.inMemoryIdentityStates().any { !it.watched } ||
+        database.shieldedDao().getViewingKeysByWallet(walletId).any { isIdentityShieldedAccount(it.accountIndex) }
+    return if (hasIdentity) IdentityShieldedAddressRead.Unknown else IdentityShieldedAddressRead.NoIdentity
 }
 
 /** `AccountTypeTagFFI` discriminants of the accounts an asset lock's credit output can pay. */

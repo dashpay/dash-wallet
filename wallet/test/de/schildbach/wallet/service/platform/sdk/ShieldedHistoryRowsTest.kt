@@ -1440,6 +1440,46 @@ class ShieldedHistoryRowsTest {
     }
 
     @Test
+    fun aRestoredIdentitySend_whoseSpentNotesAreUnknown_keepsItsRow_besideItsReceipt() {
+        // The restore scan could not link the notes it spent (or left a malformed list): unknown,
+        // not "spent none". It is linked to no receipt, so both show and neither hides the other.
+        val restored = ownSend(identityAccount, walletAddress).copy(timestampMs = 0L)
+        val merged = restored.copy(
+            amountCredits = 15_000_000L,
+            noteCmxs = paidNote + ByteArray(32) { 0x66 } + changeNote
+        )
+        for (send in listOf(restored, merged)) {
+            for (nullifiers in listOf(ByteArray(0), ByteArray(31))) {
+                val entries = listOf(send.copy(spentNullifiers = nullifiers), ownReceipt(0))
+                assertTrue(ownShieldedAccountTransfers(entries, walletAddress).isEmpty())
+                val rows = planOwn(entries).rows.associateBy { it.rowId }
+                assertEquals(2, rows.size)
+                val sent = rows.getValue("shielded:$identityAccount:${"aa".repeat(32)}")
+                assertEquals(resolve(R.string.transaction_row_status_sent), sent.title)
+                assertEquals(-send.amountCredits / 1_000L, sent.valueSatoshis)
+                val received = rows.getValue("shielded:0:${"bb".repeat(32)}")
+                assertEquals(resolve(R.string.transaction_row_status_received), received.title)
+                // The row opens its sheet.
+                val detail = platformActivityDetailOf(
+                    entries[0], CounterpartyOwnership.UNKNOWN, ownShieldedAddress = walletAddress
+                )!!
+                assertEquals(send.amountCredits / 1_000L, detail.principalDuffs)
+            }
+        }
+        // Without a recorded principal it takes the value of the note it paid, or has no row
+        // because its amount is unknown, not because it moved nothing.
+        val noPrincipal = restored.copy(amountCredits = 0L, spentNullifiers = ByteArray(0))
+        val values = ShieldedNoteValues(emptyMap(), mapOf("33".repeat(32) to 5_000_000L))
+        val rebuilt = planShieldedHistoryRowOrSkip(
+            noPrincipal, CounterpartyOwnership.UNKNOWN, resolve, noteValues = values, ownShieldedAddress = walletAddress
+        ) as ShieldedRowPlan.Row
+        assertEquals(-5_000L, rebuilt.entry.valueSatoshis)
+        assertEquals(mapOf(ShieldedRowSkip.AMOUNT_UNKNOWN to 1), planOwn(listOf(noPrincipal)).skipped)
+        // Account 0's restored send to its own address is still its own change.
+        assertTrue(planOwn(listOf(restored.copy(accountIndex = 0, spentNullifiers = ByteArray(0)))).rows.isEmpty())
+    }
+
+    @Test
     fun aShieldPayingTheIdentitysAddress_isNoOwnTransfer_itsReceiptStays() {
         // An External Send from Platform or an identity to the user's own Identity Shielded
         // address: the SDK records a Sent that spent no notes. Not Shielded → Identity Shielded.

@@ -34,6 +34,10 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.money.Dash
+import org.dashfoundation.dashsdk.persistence.DashDatabase
+import org.dashfoundation.dashsdk.persistence.dao.ShieldedDao
+import org.dashfoundation.dashsdk.persistence.entities.ShieldedViewingKeyEntity
+import org.dashfoundation.dashsdk.wallet.ManagedPlatformWallet
 import org.dashfoundation.dashsdk.wallet.PlatformWalletManager
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
 import org.junit.Assert.assertEquals
@@ -43,6 +47,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.IOException
 
 /**
  * [InternalTransferServiceImpl] over the production [DashSdkInternalTransferSource]: which
@@ -138,14 +143,68 @@ class DashSdkInternalTransferSourceTest {
         val address = ByteArray(43) { 9 }
         val account = ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE
         val manager = mockk<PlatformWalletManager> {
+            every { wallets } returns MutableStateFlow(mapOf("00".repeat(32) to sdkWallet))
             coEvery { shieldedIdentityBalance(any(), any()) } returns ShieldedIdentityBalance.Available(account, 1L)
             coEvery { shieldedDefaultAddress(any(), account) } returns address
         }
-        val sdk = mockk<DashSdkService> { every { walletManagerOrNull() } returns manager }
+        val sdk = sdkOf(manager)
         assertEquals(IdentityShieldedAddressRead.NoIdentity, sdkIdentityShieldedAddress(sdk, config, ByteArray(32)))
 
         config.insert(BlockchainIdentityData(IdentityCreationState.IDENTITY_REGISTERING, null, null, null, identityId, true))
         val read = sdkIdentityShieldedAddress(sdk, config, ByteArray(32))
         assertTrue("$read", (read as? IdentityShieldedAddressRead.Address)?.raw43.contentEquals(address))
+    }
+
+    /** What the SDK wallet still holds: its identities and its shielded accounts' viewing keys. */
+    private var identities: () -> List<ManagedPlatformWallet.IdentityState> = { emptyList() }
+    private var viewingKeyAccounts: () -> List<Int> = { listOf(0) }
+    private val sdkWallet = mockk<ManagedPlatformWallet> {
+        coEvery { inMemoryIdentityStates() } answers { identities() }
+    }
+
+    private fun sdkOf(manager: PlatformWalletManager?, hasDatabase: Boolean = true): DashSdkService {
+        val shieldedDao = mockk<ShieldedDao> {
+            coEvery { getViewingKeysByWallet(any()) } answers {
+                viewingKeyAccounts().map { ShieldedViewingKeyEntity(ByteArray(32), it, ByteArray(96)) }
+            }
+        }
+        val database = mockk<DashDatabase> { every { shieldedDao() } returns shieldedDao }
+        return mockk {
+            every { walletManagerOrNull() } returns manager
+            every { databaseOrNull() } returns database.takeIf { hasDatabase }
+        }
+    }
+
+    private fun identityState(watched: Boolean) = ManagedPlatformWallet.IdentityState(
+        ByteArray(32) { 1 }, if (watched) -1L else 0L, watched, ManagedPlatformWallet.IdentityStatus.ACTIVE
+    )
+
+    @Test
+    fun aMissingIdentityId_isNoIdentity_onlyWhenTheSdkWalletShowsNone() = runBlocking {
+        config.clear()
+        val loaded = mockk<PlatformWalletManager> {
+            every { wallets } returns MutableStateFlow(mapOf("00".repeat(32) to sdkWallet))
+        }
+        suspend fun read(sdk: DashSdkService = sdkOf(loaded)) = sdkIdentityShieldedAddress(sdk, config, ByteArray(32))
+        // No identity: decided. One the wallet only watches is not its own.
+        assertEquals(IdentityShieldedAddressRead.NoIdentity, read())
+        identities = { listOf(identityState(watched = true)) }
+        assertEquals(IdentityShieldedAddressRead.NoIdentity, read())
+
+        // After a rescan, either trace is enough.
+        identities = { listOf(identityState(watched = false)) }
+        assertEquals(IdentityShieldedAddressRead.Unknown, read())
+        identities = { emptyList() }
+        viewingKeyAccounts = { listOf(0, ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE) }
+        assertEquals(IdentityShieldedAddressRead.Unknown, read())
+
+        // Not readable now is unknown, never "none".
+        viewingKeyAccounts = { listOf(0) }
+        assertEquals(IdentityShieldedAddressRead.Unknown, read(sdkOf(null)))
+        assertEquals(IdentityShieldedAddressRead.Unknown, read(sdkOf(loaded, hasDatabase = false)))
+        val notLoaded = mockk<PlatformWalletManager> { every { wallets } returns MutableStateFlow(emptyMap()) }
+        assertEquals(IdentityShieldedAddressRead.Unknown, read(sdkOf(notLoaded)))
+        viewingKeyAccounts = { throw IOException("disk") }
+        assertTrue(runCatching { read() }.exceptionOrNull() is IOException)
     }
 }
