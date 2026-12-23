@@ -25,6 +25,7 @@ import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddressProvider
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentTarget
+import de.schildbach.wallet.service.platform.sdk.safeErrorSummary
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import kotlinx.coroutines.CancellationException
 import org.dashj.platform.sdk.platform.Names
@@ -200,8 +201,11 @@ class ContactPayeeLookup internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Never the username or the link: only that the read failed.
-            log.warn("contact lookup for a payment link failed; nothing is paid until it is read", e)
+            // Never the username or the link, nor a message that may quote them: only what failed.
+            log.warn(
+                "contact lookup for a payment link failed; nothing is paid until it is read ({})",
+                safeErrorSummary(e)
+            )
             return PayeeLookup.Unavailable
         }
         if (local?.requestReceived == true) return contactOf(local)
@@ -215,7 +219,7 @@ class ContactPayeeLookup internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn("contact lookup by id failed; nothing is paid until it is read", e)
+            log.warn("contact lookup by id failed; nothing is paid until it is read ({})", safeErrorSummary(e))
             return PayeeLookup.Unavailable
         }
         if (local?.requestReceived == true) return contactOf(local)
@@ -229,7 +233,7 @@ class ContactPayeeLookup internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn("a contact's payment address could not be resolved; nothing is paid", e)
+            log.warn("a contact's payment address could not be resolved; nothing is paid ({})", safeErrorSummary(e))
             null
         }
         return address?.let { PayeeLookup.Contact(contact, it) } ?: PayeeLookup.Unavailable
@@ -249,7 +253,7 @@ class ContactPayeeLookup internal constructor(
             throw e
         } catch (e: Exception) {
             // No identity id to classify: only the profile sheet is lost.
-            log.info("profile search for a payment link's user failed", e)
+            log.info("profile search for a payment link's user failed ({})", safeErrorSummary(e))
             null
         } ?: return PayeeLookup.NotContact(null)
         val held = try {
@@ -257,7 +261,10 @@ class ContactPayeeLookup internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn("contact lookup for a payment link's user failed; nothing is paid until it is read", e)
+            log.warn(
+                "contact lookup for a payment link's user failed; nothing is paid until it is read ({})",
+                safeErrorSummary(e)
+            )
             return PayeeLookup.Unavailable
         }
         if (held?.requestReceived == true) {

@@ -17,6 +17,10 @@
 
 package de.schildbach.wallet.ui.payments.send
 
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.classic.spi.IThrowableProxy
+import ch.qos.logback.core.AppenderBase
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.dao.DashPayContactRequestDao
 import de.schildbach.wallet.database.entity.DashPayContactRequest
@@ -37,6 +41,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.slf4j.LoggerFactory
 import java.io.IOException
 
 /**
@@ -281,5 +286,39 @@ class ContactPayeeLookupTest {
             lookup(network = { aliceOnNetwork }, localById = { throw IOException("database") }).lookup("alice")
         )
         assertTrue(askedTargets.isEmpty())
+    }
+
+    @Test
+    fun `a failed lookup logs no username, identity id or address, exception messages included`() = runBlocking {
+        // What the SDK, dashj and Room put in a message: the input they were called with.
+        val failure = IOException("lookup of alice failed", IllegalStateException("aliceId at $address"))
+        val logger = LoggerFactory.getLogger(ContactPayeeLookup::class.java) as Logger
+        val events = mutableListOf<ILoggingEvent>()
+        val appender = object : AppenderBase<ILoggingEvent>() {
+            override fun append(event: ILoggingEvent) {
+                events += event
+            }
+        }
+        appender.context = logger.loggerContext
+        appender.start()
+        logger.addAppender(appender)
+        try {
+            lookup(local = { throw failure }).lookup("alice")
+            lookup(network = { throw failure }).lookup("alice")
+            lookup(network = { aliceOnNetwork }, localById = { throw failure }).lookup("alice")
+            lookup(localById = { throw failure }).lookupUserId("aliceId", "alice")
+            lookup(local = { aliceContact }, nextAddress = { throw failure }).lookup("alice")
+        } finally {
+            logger.detachAppender(appender)
+        }
+        assertEquals("every failure is logged", 5, events.size)
+        events.forEach { event ->
+            val logged = event.formattedMessage +
+                generateSequence<IThrowableProxy>(event.throwableProxy) { it.cause }.joinToString { it.message.orEmpty() }
+            listOf("alice", address.toString()).forEach { secret ->
+                assertFalse("names who is paid: $logged", logged.contains(secret, ignoreCase = true))
+            }
+            assertTrue("says what failed: $logged", logged.contains("IOException <- IllegalStateException"))
+        }
     }
 }
